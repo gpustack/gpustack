@@ -43,6 +43,14 @@ class Diagnosis(BaseModel):
     restatement of the error."""
 
 
+_BUS_ERROR_SUMMARY = (
+    "The process hit a bus error (SIGBUS), commonly caused by exhausting "
+    "/dev/shm or reading a truncated memory-mapped file. Raise "
+    "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB (within available node RAM; if "
+    "host IPC is enabled, resize host /dev/shm or set "
+    "GPUSTACK_HOST_IPC=false), or verify the model files."
+)
+
 # Ordered by nothing but readability: the scan reports the EARLIEST match in the
 # log, not the first pattern in this list, so the order here carries no
 # precedence. Each pattern is a signature observed in a real failure, and each
@@ -218,11 +226,29 @@ _SIGNATURES: Tuple[Tuple[str, str, str], ...] = (
         "all the engine got and the duplication is inside it — read the "
         "connectors listed in kv_connector_extra_config.",
     ),
+    (
+        "bus error",
+        r"(?i:insufficient shared memory)|"
+        r"(?i:unexpected bus error)|"
+        r"\bBus error\b|"
+        r"\bSIGBUS\b",
+        _BUS_ERROR_SUMMARY,
+    ),
+    (
+        "no space left on device",
+        r"(?i:no space left on device)|\bENOSPC\b|(?i:\berrno[\s:=]+28\b)",
+        "The container ran out of space (ENOSPC). Check worker disk space "
+        "and /dev/shm usage — if /dev/shm is exhausted, raise "
+        "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB (within available node RAM; "
+        "if host IPC is enabled, resize host /dev/shm or set "
+        "GPUSTACK_HOST_IPC=false).",
+    ),
 )
 
 _COMPILED = tuple(
     (name, re.compile(pattern), summary) for name, pattern, summary in _SIGNATURES
 )
+_SIGBUS_EXIT_CODE = 135
 
 _PORT_IN_LINE = re.compile(r"(?<!\d)(\d{4,5})(?!\d)")
 
@@ -234,6 +260,8 @@ carried for context, not for archival."""
 def diagnose(
     log_text: Optional[str],
     named_ports: Optional[Mapping[str, object]] = None,
+    *,
+    exit_codes: Optional[Sequence[int]] = None,
 ) -> Optional[Diagnosis]:
     """The earliest recognised failure in `log_text`, or None.
 
@@ -246,11 +274,12 @@ def diagnose(
     `named_ports` lets an "address already in use" be attributed to the band it
     belongs to, which turns "port 40031 is taken" into "the kv_side_channel
     band is taken" — the difference between a number and a thing to fix.
-    """
-    if not log_text:
-        return None
 
-    lines = log_text.splitlines()
+    When no non-warning log signature matches, a structured SIGBUS exit code
+    (135) is still diagnosed because a SIGBUS kill often terminates the process
+    before it can flush anything to stdout.
+    """
+    lines = log_text.splitlines() if log_text else []
     warned: Optional[Diagnosis] = None
 
     for raw_line in lines:
@@ -280,6 +309,15 @@ def diagnose(
             if warned is None:
                 warned = found
             break
+
+    if exit_codes and _SIGBUS_EXIT_CODE in exit_codes:
+        if warned is not None and warned.signature == "bus error":
+            return warned
+        return Diagnosis(
+            signature="bus error",
+            line="",
+            summary=_BUS_ERROR_SUMMARY,
+        )
 
     if warned is not None and not _has_unrecognised_fatal(lines):
         # No fatal error we failed to recognise, so the warning is the best

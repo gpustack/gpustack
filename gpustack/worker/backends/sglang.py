@@ -17,12 +17,18 @@ from gpustack_runtime.deployer import (
     create_workload,
     ContainerRestartPolicyEnum,
 )
-from gpustack_runtime.deployer.__utils__ import compare_versions
 
+from gpustack.logging import log_export_configured
+from gpustack.observability.tracing import (
+    allows_managed_engine_tracing,
+    set_engine_trace_instance,
+    set_engine_trace_service_name,
+)
 from gpustack.scheduler.model_registry import is_multimodal_model
 from gpustack.schemas.inference_backend import is_built_in_backend_custom_version
 from gpustack.schemas.models import (
     BackendEnum,
+    get_engine_version,
     LoraListEntry,
     ModelInstance,
     ModelInstanceComponent,
@@ -30,33 +36,35 @@ from gpustack.schemas.models import (
     ModelInstanceWorkloadStateEnum,
     ROUTER_DEFAULT_CPU,
     ROUTER_DEFAULT_MEMORY,
-    SpeculativeAlgorithmEnum,
-    CategoryEnum,
+    is_image_or_video_model,
     ModelInstanceDeploymentMetadata,
 )
 from gpustack.utils.command import (
+    backend_version_in_range,
     find_bool_parameter,
     find_parameter,
     extend_args_no_exist,
     format_backend_parameters,
 )
 from gpustack.utils.envs import sanitize_env
+from gpustack.utils.runtime import set_container_rdma
 from gpustack.utils.sglang_port_layout import (
     SGLangPortBindings,
     SGLangPortLayout,
     cp_uses_attention_tcp,
     sglang_port_layout_for_instance,
 )
+from gpustack.utils.version import version_in_range
 from gpustack.utils.model_config import get_hf_text_config
 from gpustack.worker.backends.base import (
     InferenceServer,
     cal_distributed_parallelism_arguments,
     is_ascend,
-    is_ascend_310p,
     read_lora_max_rank,
 )
 
 from gpustack.utils.model_instance_workers import (
+    sglang_algorithm_name,
     get_model_instance_workloads,
     sglang_policy_parameters,
     sglang_smg_mode,
@@ -65,17 +73,48 @@ from gpustack.utils.model_instance_workers import (
 )
 
 
+def normalize_sglang_smg_router_version(
+    router_version: Optional[str],
+) -> Optional[str]:
+    """Normalize a declared sglang-router version and reject unsupported ones."""
+    if router_version is None:
+        return None
+    public: Optional[str] = None
+    if isinstance(router_version, str):
+        try:
+            public = Version(router_version).public
+        except InvalidVersion:
+            public = None
+    if public != "0.3.2":
+        raise ValueError(
+            f"SGLang SMG requires sglang-router 0.3.2, but the selected image "
+            f"declares {router_version!r}"
+        )
+    return public
+
+
+def resolve_sglang_smg_router_version(
+    dependencies: Optional[Dict[str, str]],
+) -> Optional[str]:
+    """Resolve the supported SMG version from probed metadata, or None when unprobed."""
+    if dependencies is None:
+        return None
+    if "sglang-router" not in dependencies or dependencies["sglang-router"] is None:
+        raise ValueError(
+            "SGLang SMG requires sglang-router 0.3.2, but the selected image "
+            "metadata does not include sglang-router"
+        )
+    return normalize_sglang_smg_router_version(dependencies["sglang-router"])
+
+
 def split_sglang_smg_parameters(
     parameters: Optional[List[str]],
-    dependencies: Optional[Dict[str, str]],
+    router_version: Optional[str],
     *,
     tokenized: bool = False,
 ) -> Tuple[List[str], str]:
-    """Use only the policy capabilities of the selected Engine image's SMG wheel."""
-    if not dependencies or dependencies.get("sglang-router") != "0.3.2":
-        raise ValueError(
-            "SGLang SMG requires trusted sglang-router 0.3.2 image metadata"
-        )
+    """Split policy flags for the supported SMG command and reject known mismatches."""
+    normalize_sglang_smg_router_version(router_version)
     engine, policy, _ = sglang_policy_parameters(parameters, tokenized=tokenized)
     return engine, policy
 
@@ -194,10 +233,11 @@ class SGLangServer(InferenceServer):
     """
 
     is_diffusion = False
+    _smg_router_version: Optional[str] = None
 
     def start(self):
         try:
-            if CategoryEnum.IMAGE in self._model.categories:
+            if is_image_or_video_model(self._model):
                 self.is_diffusion = True
             self._start()
         except Exception as e:
@@ -237,7 +277,9 @@ class SGLangServer(InferenceServer):
         )
 
         managed = get_model_instance_workloads(self._model_instance) is not None
-        if managed and not sglang_smg_mode(self._model):
+        if managed and not sglang_smg_mode(
+            self._model, backend_family=self._backend_family
+        ):
             raise ValueError(
                 "Managed components require ordinary multi-rank SGLang DP/DPA"
             )
@@ -261,21 +303,23 @@ class SGLangServer(InferenceServer):
         if not image:
             raise ValueError("Can't find compatible SGLang image")
 
-        validate_sglang_dpa_version(self._model)
+        validate_sglang_dpa_version(self._model, backend_family=self._backend_family)
 
         if managed:
-            self._smg_image_dependencies = dict(self._resolved_image_dependencies or {})
+            self._smg_router_version = resolve_sglang_smg_router_version(
+                self._resolved_image_dependencies
+            )
+            if self._smg_router_version is None:
+                logger.warning(
+                    "No dependency metadata for SGLang image %s; attempting "
+                    "managed SMG startup assuming sglang-router 0.3.2 compatibility",
+                    image,
+                )
             split_sglang_smg_parameters(
-                self._model.backend_parameters, self._smg_image_dependencies
+                self._model.backend_parameters, self._smg_router_version
             )
 
-        command = ["sglang", "serve"]
-        if self.inference_backend:
-            entrypoint = self.inference_backend.get_container_entrypoint(
-                self._model.backend_version
-            )
-            if entrypoint:
-                command = entrypoint
+        command = self._get_configured_entrypoint(["sglang", "serve"])
 
         command_script = self._get_serving_command_script(env)
 
@@ -291,6 +335,7 @@ class SGLangServer(InferenceServer):
                 is_distributed=deployment_metadata.distributed,
                 is_distributed_leader=deployment_metadata.distributed_leader,
                 entrypoint=command,
+                env=env,
             )
 
         try:
@@ -321,15 +366,15 @@ class SGLangServer(InferenceServer):
         env: Dict[str, str],
         image: str,
     ):
+        engine_version = get_engine_version(self._model) if self.is_diffusion else None
         if (
-            self.is_diffusion
-            and self._model.backend_version is not None
+            engine_version is not None
             and not is_built_in_backend_custom_version(
                 BackendEnum.SGLANG,
                 self._model.backend_version,
                 self._model.image_name,
             )
-            and compare_versions(self._model.backend_version, "0.5.5") < 0
+            and version_in_range(engine_version, "<0.5.5") is True
         ):
             raise ValueError(
                 "SGLang versions <= 0.5.5 do not support Diffusion models."
@@ -372,6 +417,13 @@ class SGLangServer(InferenceServer):
             mounts=mounts,
             ports=ports,
         )
+        if self._should_enable_rdma(resources):
+            set_container_rdma(run_container)
+
+        host_ipc = self._host_ipc_enabled()
+        shm_size = self._resolve_shm_size(
+            container_config, resources, host_ipc=host_ipc
+        )
 
         logger.info(f"Creating SGLang container workload: {deployment_metadata.name}")
         logger.info(
@@ -379,6 +431,8 @@ class SGLangServer(InferenceServer):
             f"command: [{' '.join(command) if command else ''}], "
             f"arguments: [{' '.join(command_args) if command_args else ''}], "
             f"ports: [{','.join([str(port.internal) for port in ports])}], "
+            f"shm_size: {self._format_shm_size_for_log(shm_size, host_ipc)}, "
+            f"host_ipc: {host_ipc}, "
             f"envs(inconsistent input items mean unchangeable):{os.linesep}"
             f"{os.linesep.join(f'{k}={v}' for k, v in sorted(sanitize_env(env).items()))}"
         )
@@ -386,8 +440,8 @@ class SGLangServer(InferenceServer):
         workload_plan = WorkloadPlan(
             name=deployment_metadata.name,
             host_network=True,
-            host_ipc=self._host_ipc_enabled(),
-            shm_size=int(container_config.shm_size_gib * (1 << 30)),
+            host_ipc=host_ipc,
+            shm_size=shm_size,
             containers=[run_container],
             run_as_user=container_config.user,
             run_as_group=container_config.group,
@@ -411,8 +465,9 @@ class SGLangServer(InferenceServer):
         callback = getattr(self, "_workload_plan_callback", None)
         if not callable(callback):
             raise ValueError("Managed SGLang requires the parent preparation channel")
+        router_version = normalize_sglang_smg_router_version(self._smg_router_version)
         _, policy = split_sglang_smg_parameters(
-            self._model.backend_parameters, self._smg_image_dependencies
+            self._model.backend_parameters, router_version
         )
         mi, worker = self._model_instance, self._worker
         primary = mi.worker_id == worker.id
@@ -442,7 +497,7 @@ class SGLangServer(InferenceServer):
                     api_port=mi.port if primary else None,
                     dp_size=dp_size if primary else None,
                     image=image,
-                    router_version=self._smg_image_dependencies["sglang-router"],
+                    router_version=router_version,
                 ),
             )
         ]
@@ -524,55 +579,14 @@ class SGLangServer(InferenceServer):
 
         return env
 
-    def _set_distributed_env(self, env: Dict[str, str]):
-        """
-        Set up environment variables for distributed execution.
-        """
-
-        if is_ascend(self._get_selected_gpu_devices()):
-            # See https://vllm-ascend.readthedocs.io/en/latest/tutorials/multi-node_dsv3.2.html.
-            if "HCCL_SOCKET_IFNAME" not in env:
-                env["HCCL_IF_IP"] = self._worker.ip
-                env["HCCL_SOCKET_IFNAME"] = f"={self._worker.ifname}"
-                env["GLOO_SOCKET_IFNAME"] = self._worker.ifname
-                env["TP_SOCKET_IFNAME"] = self._worker.ifname
-            return
-
-        if "NCCL_SOCKET_IFNAME" not in env:
-            env["NCCL_SOCKET_IFNAME"] = f"={self._worker.ifname}"
-            env["GLOO_SOCKET_IFNAME"] = self._worker.ifname
-
-    def _set_ascend_env(self, env: Dict[str, str]):
-        """
-        Set up environment variables for Ascend devices.
-        """
-
-        # -- Optimize Pytorch NPU operations delivery performance.
-        env["TASK_QUEUE_ENABLE"] = env.pop("TASK_QUEUE_ENABLE", "1")
-        # -- Enable NUMA coarse-grained binding.
-        env["CPU_AFFINITY_CONF"] = env.pop("CPU_AFFINITY_CONF", "1")
-        # -- Reuse memory in multi-streams.
-        env["PYTORCH_NPU_ALLOC_CONF"] = env.pop(
-            "PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True"
-        )
-        # -- Increase HCCL connection timeout to avoid issues in large clusters.
-        env["HCCL_CONNECT_TIMEOUT"] = env.pop("HCCL_CONNECT_TIMEOUT", "7200")
-        # -- Enable RDMA PCIe direct post with no strict mode for better performance.
-        env["HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT"] = env.pop(
-            "HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT", "TRUE"
-        )
-        if not is_ascend_310p(self._get_selected_gpu_devices()):
-            # -- Disable HCCL execution timeout for better stability.
-            env["HCCL_EXEC_TIMEOUT"] = env.pop("HCCL_EXEC_TIMEOUT", "0")
-            # -- Enable the communication is scheduled by AI Vector directly with ROCE, instead of AI CPU.
-            env["HCCL_OP_EXPANSION_MODE"] = env.pop("HCCL_OP_EXPANSION_MODE", "AIV")
-
     def _build_command_args(
         self,
         port: int,
         is_distributed: bool,
         is_distributed_leader: bool,
         entrypoint: Optional[List[str]] = None,
+        *,
+        env: Optional[Dict[str, str]] = None,
     ) -> Tuple[List[str], List[str]]:
         """
         Build SGLang command arguments for container execution.
@@ -583,22 +597,15 @@ class SGLangServer(InferenceServer):
             added by GPUStack, excluding the entrypoint and user-specified
             backend parameters.
         """
-        arguments = [
+        default_arguments = [
             "--model-path",
             self._model_path,
         ]
 
         # Allow version-specific command override if configured (before appending extra args)
-        arguments = self.build_versioned_command_args(arguments)
-
-        specified_max_model_len = find_parameter(
-            self._model.backend_parameters,
-            ["context-length"],
+        arguments, uses_default_command = self.build_versioned_command_args(
+            default_arguments
         )
-        if specified_max_model_len is None:
-            derived_max_model_len = self._derive_max_model_len()
-            if derived_max_model_len and derived_max_model_len > 8192:
-                arguments.extend(["--context-length", "8192"])
 
         # Add auto parallelism arguments if needed
         auto_parallelism_arguments = get_auto_parallelism_arguments(
@@ -614,13 +621,13 @@ class SGLangServer(InferenceServer):
 
         # Suppress high-frequency /metrics access logs by default.
         access_log_arguments = get_access_log_arguments(
-            self._model.backend_parameters, self._model.backend_version
+            self._model.backend_parameters, get_engine_version(self._model)
         )
         arguments.extend(access_log_arguments)
 
         # Expose prefix-cache hits as cached_tokens in OpenAI usage.
         cache_report_arguments = get_cache_report_arguments(
-            self._model.backend_parameters, self._model.backend_version
+            self._model.backend_parameters, get_engine_version(self._model)
         )
         arguments.extend(cache_report_arguments)
 
@@ -683,7 +690,16 @@ class SGLangServer(InferenceServer):
         user_backend_parameters = self._flatten_backend_param()
         if get_model_instance_workloads(self._model_instance) is not None:
             user_backend_parameters, _ = split_sglang_smg_parameters(
-                user_backend_parameters, self._smg_image_dependencies, tokenized=True
+                user_backend_parameters, self._smg_router_version, tokenized=True
+            )
+        if (
+            env is not None
+            and entrypoint == ["sglang", "serve"]
+            and uses_default_command
+            and not self._model.run_command
+        ):
+            arguments.extend(
+                self._get_observability_arguments(user_backend_parameters, env)
             )
         arguments.extend(user_backend_parameters)
 
@@ -707,6 +723,74 @@ class SGLangServer(InferenceServer):
 
         return arguments, injected
 
+    def _get_observability_arguments(
+        self, user_args: List[str], env: Dict[str, str]
+    ) -> List[str]:
+        """Build engine arguments and enable the request ID header in native logs."""
+        config = self._config
+        trace_endpoint = self._engine_trace_endpoint()
+        log_enabled = log_export_configured(config)
+        if not (log_enabled or trace_endpoint) or env.get("PYPI_PACKAGES_INSTALL"):
+            return []
+
+        options = {argument.partition("=")[0] for argument in user_args}
+        if "--config" in options:
+            return []
+
+        engine_version = get_engine_version(self._model)
+        arguments: List[str] = []
+        # SGLang 0.5.7 added --log-requests-format json and 0.5.9 added
+        # SGLANG_LOG_REQUEST_HEADERS for platform request ID correlation.
+        if (
+            log_enabled
+            and version_in_range(engine_version or "", ">=0.5.9")
+            and not env.get("SGLANG_LOG_REQUEST_HEADERS")
+            and options.isdisjoint(
+                (
+                    "--log-requests",
+                    "--log-requests-level",
+                    "--log-requests-format",
+                    "--log-requests-target",
+                )
+            )
+        ):
+            # SGLang's native rid is independent of the ID propagated by GPUStack.
+            env.setdefault("SGLANG_LOG_REQUEST_HEADERS", "x-request-id")
+            arguments.extend(
+                [
+                    "--log-requests",
+                    "--log-requests-level",
+                    "0",
+                    "--log-requests-format",
+                    "json",
+                ]
+            )
+        # SGLang 0.5.12 added SGLANG_TRACE_LEVEL to avoid per-step decode span storms.
+        # Restrict auto-injection to managed runner images with known OTel packages.
+        if (
+            trace_endpoint
+            and getattr(self, "_resolved_runner_image", False)
+            and version_in_range(engine_version or "", ">=0.5.12")
+            and options.isdisjoint(("--enable-trace", "--otlp-traces-endpoint"))
+            and allows_managed_engine_tracing(env)
+        ):
+            # Keep the major stages while omitting per-step decode spans.
+            env.setdefault("SGLANG_TRACE_LEVEL", "1")
+            self._set_engine_trace_headers(env)
+            if "--otlp-service-name" not in options:
+                set_engine_trace_service_name(env, "sglang", self._model_instance.role)
+            set_engine_trace_instance(
+                env,
+                self._model_instance.id,
+                self._model_instance.name,
+                self._model_instance.model_id,
+                self._model_instance.role,
+            )
+            arguments.extend(
+                ["--enable-trace", "--otlp-traces-endpoint", trace_endpoint]
+            )
+        return arguments
+
     def _build_command_args_for_diffusion(
         self, port: int, entrypoint: Optional[List[str]] = None
     ) -> Tuple[List[str], List[str]]:
@@ -716,7 +800,7 @@ class SGLangServer(InferenceServer):
         ]
 
         # Allow version-specific command override if configured (before appending extra args)
-        arguments = self.build_versioned_command_args(arguments)
+        arguments, _ = self.build_versioned_command_args(arguments)
 
         # Add auto parallelism arguments if needed
         auto_parallelism_arguments = get_auto_parallelism_arguments(
@@ -826,7 +910,9 @@ class SGLangServer(InferenceServer):
 
     def _port_layout(self, parameters: Optional[List[str]] = None) -> SGLangPortLayout:
         """Refine possible CP port demand using the launch's cached model config."""
-        layout = sglang_port_layout_for_instance(self._model, self._model_instance)
+        layout = sglang_port_layout_for_instance(
+            self._model, self._model_instance, backend_family=self._backend_family
+        )
         tokenized = parameters is not None
         parameters = (
             self._model.backend_parameters if parameters is None else parameters
@@ -855,7 +941,10 @@ class SGLangServer(InferenceServer):
         if is_mla is None:
             return layout
         return sglang_port_layout_for_instance(
-            self._model, self._model_instance, is_mla=is_mla
+            self._model,
+            self._model_instance,
+            is_mla=is_mla,
+            backend_family=self._backend_family,
         )
 
     def _port_bindings(
@@ -883,16 +972,8 @@ class SGLangServer(InferenceServer):
         if not speculative_config or not speculative_config.enabled:
             return []
 
-        sglang_speculative_algorithm_mapping = {
-            SpeculativeAlgorithmEnum.EAGLE3: "EAGLE3",
-            SpeculativeAlgorithmEnum.MTP: "EAGLE",  # SGLang uses "EAGLE" for MTP
-            SpeculativeAlgorithmEnum.NGRAM: "NGRAM",
-        }
-
         arguments = []
-        method = sglang_speculative_algorithm_mapping.get(
-            speculative_config.algorithm, None
-        )
+        method = sglang_algorithm_name(speculative_config.algorithm)
         if method:
             arguments.extend(
                 [
@@ -909,7 +990,8 @@ class SGLangServer(InferenceServer):
                     ]
                 )
 
-            supports_bounds = _supports_ngram_match_window(self._model.backend_version)
+            engine_version = get_engine_version(self._model)
+            supports_bounds = _supports_ngram_match_window(engine_version)
             if (
                 speculative_config.ngram_min_match_length
                 or speculative_config.ngram_max_match_length
@@ -921,7 +1003,7 @@ class SGLangServer(InferenceServer):
                     "SGLang 0.5.10; using SGLang's own n-gram defaults.",
                     speculative_config.ngram_min_match_length,
                     speculative_config.ngram_max_match_length,
-                    self._model.backend_version or 'unknown',
+                    engine_version or 'unknown',
                 )
 
             if supports_bounds and speculative_config.ngram_max_match_length:
@@ -954,7 +1036,13 @@ class SGLangServer(InferenceServer):
             topk = find_parameter(
                 self._model.backend_parameters, ["speculative-eagle-topk"]
             )
-            if num_steps is None and topk is None:
+            # The defaults are the EAGLE family's; another algorithm, e.g.
+            # DFLASH, takes SGLang's own or what the parameters set.
+            if (
+                num_steps is None
+                and topk is None
+                and method in _SPECULATIVE_STEP_ALGORITHMS
+            ):
                 default_steps, default_topk = self._get_default_speculative_steps_topk()
                 arguments.extend(
                     [
@@ -986,6 +1074,11 @@ class SGLangServer(InferenceServer):
         else:
             # The default value for all other models
             return (5, 4)
+
+
+# The algorithms GPUStack gives SGLang's default steps and top-k when the
+# parameters set neither.
+_SPECULATIVE_STEP_ALGORITHMS = ("EAGLE", "EAGLE3", "NGRAM")
 
 
 def _supports_ngram_match_window(backend_version: Optional[str]) -> bool:
@@ -1077,9 +1170,7 @@ def get_access_log_arguments(
     Get default SGLang access log filter arguments.
     --uvicorn-access-log-exclude-prefixes was introduced in SGLang v0.5.8.post1.
     """
-    if not backend_version:
-        return []
-    if compare_versions(backend_version, "0.5.8.post1") < 0:
+    if not backend_version_in_range(backend_version, ">=0.5.8.post1"):
         return []
 
     access_log_filter = find_parameter(
@@ -1101,9 +1192,7 @@ def get_cache_report_arguments(
     SGLang v0.3.4. RadixAttention prefix caching is on by default, so no
     separate cache-enable flag is needed.
     """
-    if not backend_version:
-        return []
-    if compare_versions(backend_version, "0.3.4") < 0:
+    if not backend_version_in_range(backend_version, ">=0.3.4"):
         return []
     if find_bool_parameter(backend_parameters, ["enable-cache-report"]):
         return []

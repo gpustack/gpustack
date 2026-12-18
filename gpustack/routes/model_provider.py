@@ -5,6 +5,7 @@ import hashlib
 from urllib.parse import urlparse
 from typing import List, Dict, Any, Optional, Union
 from datetime import datetime, timezone
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
@@ -28,10 +29,15 @@ from gpustack.schemas.model_provider import (
     ProviderModel,
     OpenAIConfig,
     V1_MODELS_URI,
+    get_openai_output_token_limit,
+    requires_qwen_thinking,
 )
 from gpustack.routes.plugins.decision_service.providers import (
     DECISION_PROVIDER_TYPES,
+    assert_routes_accept_decision_contract,
     is_decision_config,
+    provider_target_route_ids,
+    refresh_routes_decision_image_input,
 )
 from gpustack.routes.plugins.decision_service.plugin import (
     decision_referencing_route_ids,
@@ -209,7 +215,7 @@ def validate_provider(provider: Union[ModelProviderCreate, ModelProviderUpdate])
     # Decision services fail over their keys inside the wasm plugin, not
     # through ai-proxy's failover config, so they never need an llm model
     # for the multi-token requirement.
-    if len(provider.api_tokens) > 1 and not is_decision_config(provider.config):
+    if len(provider.api_tokens or []) > 1 and not is_decision_config(provider.config):
         llm_model = next(
             (model for model in provider.models or [] if model.category == "llm"),
             None,
@@ -294,7 +300,7 @@ async def create_model_provider(
         )
         existing_tokens = clone_from.api_tokens or []
     input_dict["api_tokens"] = parse_api_tokens(
-        existing_tokens=existing_tokens, api_tokens=input.api_tokens
+        existing_tokens=existing_tokens, api_tokens=input.api_tokens or []
     )
     input_dict["owner_principal_id"] = target_org_id
     try:
@@ -341,6 +347,9 @@ async def update_model_provider(
     id: int,
     input: ModelProviderUpdate,
 ):
+    # Unlocked, deliberately: the cascade below deletes target rows while
+    # this row would be held, the reverse of the target write path's order
+    # (target rows, then provider reads); locking here would deadlock.
     provider = await ModelProvider.one_by_id(session=session, id=id)
     assert_resource_visible(
         ctx,
@@ -366,30 +375,40 @@ async def update_model_provider(
                 message=f"Model provider with name '{input.name}' already exists."
             )
     deleted_models = deleted_model_names(provider.models or [], input.models or [])
-    # An ordinary provider already serving inference targets cannot become a
-    # decision service: the targets would survive the type flip (their
-    # validation only runs on target writes) while the provider drops out
-    # of the ai-proxy catalogue -- routes pointing at nothing.
-    if is_decision_config(input.config) and not is_decision_config(provider.config):
-        existing_targets = await ModelRouteTarget.all_by_field(
-            session, "provider_id", id
-        )
-        if existing_targets:
-            raise InvalidException(
-                message=(
-                    f"provider {provider.name} is referenced by "
-                    f"{len(existing_targets)} inference route target(s); it "
-                    "cannot change to a decision-service type "
-                    "(gpustack-lb-typesafe) while those targets exist. "
-                    "Remove the targets first."
+    # A decision service is a legitimate inference target too (a passthrough
+    # provider), so a provider may move onto or off the decision types while
+    # targets reference it. The move changes the decision image spelling the
+    # referencing routes publish, so they are refreshed once the write lands.
+    was_decision = is_decision_config(provider.config)
+    type_changes = is_decision_config(input.config) != was_decision
+    # Collected before the write: removing models deletes their targets,
+    # and a route that loses its last one is no longer found afterwards.
+    route_ids = []
+    if type_changes or deleted_models:
+        route_ids = await provider_target_route_ids(session, id)
+    if not was_decision and is_decision_config(input.config):
+        # Target validation only runs on target writes: a route already
+        # sharing this provider with an images-only decision deployment
+        # must not gain an assets-only target by moving the provider. Only
+        # routes with a target that survives this write's model removals
+        # count: one losing its last target on the provider is not mixed
+        # once the write lands.
+        await assert_routes_accept_decision_contract(
+            session,
+            (
+                route_ids
+                if not deleted_models
+                else await provider_target_route_ids(
+                    session, id, dropping_model_names=deleted_models
                 )
-            )
+            ),
+        )
     try:
         input_dict = input.model_dump(exclude={"api_tokens"})
         if input.api_tokens is not None:
             input_dict["api_tokens"] = parse_api_tokens(
                 existing_tokens=provider.api_tokens or [],
-                api_tokens=input.api_tokens,
+                api_tokens=input.api_tokens or [],
             )
         await provider.update(
             session=session, source=input_dict, auto_commit=len(deleted_models) == 0
@@ -409,8 +428,61 @@ async def update_model_provider(
         raise InternalServerErrorException(
             message=f"Failed to update provider {id}: {e}"
         )
-    updated_provider = await ModelProvider.one_by_id(session=session, id=id)
-    return ModelProvider._convert_to_public_class(updated_provider)
+    # Reloaded: ``update`` leaves the ORM ``config`` as the raw input dict,
+    # which the decision predicate would read as non-decision -- both the
+    # type-change check below and the route derivation (the same instance
+    # through the identity map) need the hydrated config.
+    updated_provider = await ModelProvider.one_by_id(
+        session=session, id=id, refresh=True
+    )
+    # Serialized before the refresh: its rollback expires the instance, and
+    # the response must describe the write that committed regardless.
+    result = (
+        ModelProvider._convert_to_public_class(updated_provider)
+        if updated_provider is not None
+        else None
+    )
+    # Either the spelling the provider serves changed, or the targets the
+    # routes add up to did; both can move the declaration.
+    if updated_provider is not None and (type_changes or deleted_models):
+        await _refresh_routes_decision_image_input_best_effort(session, id, route_ids)
+    return result
+
+
+async def _refresh_routes_decision_image_input_best_effort(
+    session: AsyncSession, provider_id: int, route_ids: List[int]
+) -> None:
+    """Refresh the routes' decision image declaration after a provider write
+    has committed, without failing the request on a refresh error.
+
+    The provider write is already durable when this runs: a DB error while
+    re-deriving meta must not turn it into a 500, and the session must be
+    rolled back so the caller's remaining work does not hit
+    PendingRollbackError. The route reconcile re-runs the same derivation
+    (route events and the periodic resync), so a missed refresh is
+    repaired there.
+
+    Args:
+        session: Database session.
+        provider_id: The provider whose routes are refreshed; for the log.
+        route_ids: The routes to refresh.
+    """
+    try:
+        await refresh_routes_decision_image_input(session, route_ids)
+    except Exception:
+        try:
+            await session.rollback()
+        except Exception:
+            logger.exception(
+                "Rollback failed while recovering the decision_image_input "
+                "refresh for provider %s routes",
+                provider_id,
+            )
+        logger.exception(
+            "Failed to refresh decision_image_input for the routes of "
+            "provider %s after the write; the reconcile will retry",
+            provider_id,
+        )
 
 
 @router.delete(
@@ -467,12 +539,24 @@ async def delete_model_provider(session: SessionDep, ctx: TenantContextDep, id: 
                         + ", ".join(names)
                     )
                 )
+    # The cascade removes the provider's targets, so the routes to refresh
+    # are collected first; a decision provider's routes drop their ``assets``
+    # declaration (or fall back to a remaining deployment's) right here
+    # rather than at their next write.
+    decision_route_ids = (
+        await provider_target_route_ids(session, id)
+        if is_decision_config(existing.config)
+        else []
+    )
     try:
         await existing.delete(session=session)
     except Exception as e:
         raise InternalServerErrorException(
             message=f"Failed to delete provider {id}: {e}"
         )
+    await _refresh_routes_decision_image_input_best_effort(
+        session, id, decision_route_ids
+    )
 
 
 def get_model_name(model: Dict[str, Any]) -> Optional[str]:
@@ -717,16 +801,6 @@ async def get_models_from_specific_provider(
     )
 
 
-def _get_model_output_token_dict(model_name: str) -> Dict[str, Any]:
-    name = model_name.lower().rsplit("/", 1)[-1]
-    max_token_key = (
-        "max_completion_tokens"
-        if name.startswith(("gpt-5", "o1", "o3", "o4"))
-        else "max_tokens"
-    )
-    return {max_token_key: 16}
-
-
 @router.post(
     "/test-model",
     response_model=TestProviderModelResult,
@@ -749,7 +823,11 @@ async def try_model_with_provider(
         None if _is_provider_default_endpoint(input.config, endpoint) else endpoint,
         input.proxy_url,
     )
-    max_output_token_dict = _get_model_output_token_dict(input.model_name)
+    max_output_token_dict = (
+        {"max_tokens": 16}
+        if input.config.type == ModelProviderTypeEnum.CLAUDE
+        else get_openai_output_token_limit(input.config, input.model_name, 16)
+    )
     data = {
         "model": input.model_name,
         "messages": [{"role": "user", "content": "Ping"}],
@@ -760,14 +838,7 @@ async def try_model_with_provider(
         proxy=input.proxy_url,
         trust_env=True,
     ) as client:
-        headers = {}
-        if input.config.type == ModelProviderTypeEnum.CLAUDE:
-            headers["X-API-Key"] = input.api_token
-            headers["anthropic-version"] = (
-                getattr(input.config, "claudeVersion", None) or ANTHROPIC_API_VERSION
-            )
-        else:
-            headers["Authorization"] = f"Bearer {input.api_token}"
+        headers = input.config.get_chat_headers(input.api_token)
         for attempt in range(2):
             try:
                 response = await client.post(
@@ -781,7 +852,9 @@ async def try_model_with_provider(
             except httpx.HTTPStatusError as exc:
                 if (
                     attempt == 0
-                    and _is_thinking_restricted_qwen_rejection(input.config.type, exc)
+                    and requires_qwen_thinking(
+                        input.config.type, exc.response.status_code, exc.response.text
+                    )
                     and "enable_thinking" not in data
                 ):
                     # A thinking-only Qwen model (e.g. qwen3.7-max) rejects the
@@ -799,23 +872,6 @@ async def try_model_with_provider(
                 raise InternalServerErrorException(
                     message=f"Network error: {exc.__class__.__name__}: {exc}"
                 )
-
-
-def _is_thinking_restricted_qwen_rejection(
-    provider_type: ModelProviderTypeEnum, exc: httpx.HTTPStatusError
-) -> bool:
-    """Whether a failed ping should be retried with ``enable_thinking`` set.
-
-    Only the one rejection DashScope words as a thinking-mode restriction
-    qualifies, and only for the Qwen provider -- anything else (bad token,
-    quota, a non-thinking model) answers the same on a retry, so the first
-    error is reported as-is.
-    """
-    return (
-        provider_type == ModelProviderTypeEnum.QWEN
-        and exc.response.status_code == 400
-        and "enable_thinking" in exc.response.text
-    )
 
 
 # The decision-service ping question: two synthetic candidates, so the

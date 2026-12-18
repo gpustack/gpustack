@@ -145,9 +145,11 @@ async def _load_catalog(session: AsyncSession) -> List[CacheProvider]:
     ]
 
 
-async def _get_catalog(session: AsyncSession) -> List[CacheProvider]:
+async def _get_catalog(
+    session: Optional[AsyncSession] = None,
+) -> List[CacheProvider]:
     global _catalog, _catalog_revision
-    if session.in_transaction():
+    if session is not None and session.in_transaction():
         # A caller holding a connection must not wait for a loader that needs
         # another pool slot. Read its transaction's view even when the shared
         # cache is warm, and keep that view out of the shared snapshot.
@@ -168,9 +170,20 @@ async def _get_catalog(session: AsyncSession) -> List[CacheProvider]:
         return _catalog
 
 
-async def get_cache_providers(session: AsyncSession) -> List[CacheProvider]:
-    """The catalog in card order, with independent objects per caller."""
-    return [provider.model_copy(deep=True) for provider in await _get_catalog(session)]
+async def get_cache_providers(
+    session: Optional[AsyncSession] = None,
+    *,
+    copy: bool = True,
+) -> List[CacheProvider]:
+    """The catalog in card order, with independent objects by default.
+
+    Read-only callers may pass ``copy=False`` and omit ``session`` so cache
+    hits avoid deep copies and eager DB connections.
+    """
+    providers = await _get_catalog(session)
+    if not copy:
+        return list(providers)
+    return [provider.model_copy(deep=True) for provider in providers]
 
 
 async def get_cache_provider(

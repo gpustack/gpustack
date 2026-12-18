@@ -6,6 +6,8 @@ READY event must re-check completion even when its progress already reached 100.
 """
 
 import contextlib
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -23,14 +25,18 @@ from gpustack.schemas.models import (
     ModelSource,
     SourceEnum,
 )
+from gpustack.schemas.pd_modes import PDPeerStyleEnum
+from gpustack.server import controllers
 from gpustack.server.controllers import (
     _first_resolved_path,
     _refresh_instance_download_progress,
     _sync_main_worker_ready,
     _sync_subordinate_worker,
+    ensure_instance_model_file,
     sync_distributed_model_file_state,
     sync_main_worker_model_file_state,
 )
+from gpustack.utils.lora_model_source import lora_entry_to_model_source
 from tests.utils.model import new_model, new_model_instance
 
 MAIN_WORKER_ID = 1
@@ -79,6 +85,552 @@ def _distributed_instance(sub_download_progress: Optional[float]) -> ModelInstan
         _model_file(20, SUB_WORKER_ID, ModelFileStateEnum.READY, ["/cache/sub"]),
     ]
     return instance
+
+
+@pytest.fixture(
+    params=[
+        pytest.param(
+            ModelSource(source=SourceEnum.LOCAL_PATH, local_path="/models/base"),
+            id="local-exact",
+        ),
+        pytest.param(
+            ModelSource(source=SourceEnum.LOCAL_PATH, local_path="/models/base/"),
+            id="local-normalized",
+        ),
+        pytest.param(
+            ModelSource(source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/base"),
+            id="huggingface",
+        ),
+    ]
+)
+def base_model_lora(request):
+    adapter = request.param
+    base = adapter.model_dump()
+    if adapter.source == SourceEnum.LOCAL_PATH:
+        base["local_path"] = "/models/base"
+    model = Model(
+        id=1,
+        name="base",
+        lora_list=[
+            LoraListEntry(
+                lora_name="adapter",
+                source=adapter.source.value,
+                local_path=adapter.local_path,
+                lora_repo_name=adapter.huggingface_repo_id,
+            )
+        ],
+        **base,
+    )
+    instance = ModelInstance(
+        id=1, name="instance", model_id=1, model_name="base", worker_id=1, **base
+    )
+    file = ModelFile(
+        id=1,
+        worker_id=1,
+        source_index=adapter.model_source_index,
+        state=ModelFileStateEnum.READY,
+        resolved_paths=["/cache/base"],
+        **adapter.model_dump(),
+    )
+    return model, instance, file
+
+
+@pytest.mark.asyncio
+async def test_lora_acquisition_skips_base_model_source(
+    monkeypatch, caplog, base_model_lora
+):
+    model, instance, file = base_model_lora
+    lookup = AsyncMock(return_value=[file])
+    update = AsyncMock()
+    create = AsyncMock()
+    monkeypatch.setattr(ModelFile, "all_by_field", lookup)
+    monkeypatch.setattr(ModelFile, "update", update)
+    monkeypatch.setattr(ModelFile, "create", create)
+    monkeypatch.setattr(controllers, "_get_worker_tenant_scopes", AsyncMock())
+
+    assert (
+        await controllers.get_or_create_lora_model_files_for_instance(
+            MagicMock(), instance, model, []
+        )
+        == []
+    )
+    assert not file.is_lora
+    assert file.base_model is None
+    lookup.assert_not_awaited()
+    update.assert_not_awaited()
+    create.assert_not_awaited()
+    assert "matches the base model source" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_lora", [False, True])
+async def test_lora_acquisition_persists_flag_with_matching_base_descriptor(
+    monkeypatch, is_lora
+):
+    instance = _distributed_instance(None)
+    model = new_model(1, "base", huggingface_repo_id="org/base")
+    entry = LoraListEntry(lora_name="adapter", lora_repo_name="org/adapter")
+    model.lora_list = [entry]
+    adapter = lora_entry_to_model_source(entry)
+    file = ModelFile(
+        id=30,
+        worker_id=MAIN_WORKER_ID,
+        source_index=adapter.model_source_index,
+        is_lora=is_lora,
+        base_model="org/base",
+        **adapter.model_dump(),
+    )
+    session = MagicMock()
+    update = AsyncMock()
+    monkeypatch.setattr(ModelFile, "all_by_field", AsyncMock(return_value=[file]))
+    monkeypatch.setattr(ModelFile, "update", update)
+    monkeypatch.setattr(controllers, "_get_worker_tenant_scopes", AsyncMock())
+    instance.distributed_servers = None
+
+    result = await controllers.get_or_create_lora_model_files_for_instance(
+        session, instance, model, []
+    )
+
+    assert result == [file]
+    assert file.is_lora
+    if is_lora:
+        update.assert_not_awaited()
+    else:
+        update.assert_awaited_once_with(session, auto_commit=False)
+
+
+@pytest.mark.asyncio
+async def test_mounted_loras_skip_base_file_marked_as_lora(
+    monkeypatch, base_model_lora
+):
+    model, instance, file = base_model_lora
+    file.is_lora = True
+    instance.model_files = [file]
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+
+    mounted, skipped = await controllers._build_mounted_loras_payload(
+        MagicMock(), instance
+    )
+
+    assert mounted == []
+    assert skipped == ["LoRA 'adapter' skipped: matches the base model source"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "mislabeled-local",
+        "mislabeled-local-normalized",
+        "shared-cache-row",
+        "mislabeled-cache-row",
+        "shared-cache-path",
+    ],
+)
+async def test_local_base_file_keeps_primary_role_when_preparing_loras(
+    monkeypatch, case
+):
+    base_path = "/cache/base"
+    base = ModelSource(source=SourceEnum.LOCAL_PATH, local_path=base_path)
+    cached = ModelSource(source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/base")
+    mislabeled_local = case.startswith("mislabeled-local")
+    if mislabeled_local:
+        adapter = LoraListEntry(
+            lora_name="adapter", source="local_path", local_path="/cache/adapter"
+        )
+        entries = [adapter]
+    else:
+        adapter = LoraListEntry(
+            lora_name="adapter",
+            lora_repo_name="org/base",
+            huggingface_filename="adapter.safetensors",
+        )
+        entries = [
+            LoraListEntry(lora_name="collision", lora_repo_name="org/base"),
+            adapter,
+        ]
+    model = Model(id=1, name="base", lora_list=entries, **base.model_dump())
+    instance = ModelInstance(
+        id=1,
+        name="instance",
+        model_id=1,
+        model_name="base",
+        worker_id=MAIN_WORKER_ID,
+        state=ModelInstanceStateEnum.INITIALIZING,
+        **base.model_dump(),
+    )
+
+    def ready_file(id, source, path, *, is_lora=False, base_model=None):
+        return ModelFile(
+            id=id,
+            worker_id=MAIN_WORKER_ID,
+            source_index=source.model_source_index,
+            state=ModelFileStateEnum.READY,
+            resolved_paths=[path],
+            is_lora=is_lora,
+            base_model=base_model,
+            **source.model_dump(),
+        )
+
+    direct = ready_file(
+        10,
+        base,
+        base_path,
+        is_lora=mislabeled_local,
+        base_model={
+            "mislabeled-local": base_path,
+            "mislabeled-local-normalized": f"{base_path}/",
+        }.get(case),
+    )
+    cache_file = ready_file(
+        11,
+        cached,
+        "/cache/base/" if case == "shared-cache-path" else base_path,
+        is_lora=case == "mislabeled-cache-row",
+        base_model=base_path if case == "mislabeled-cache-row" else None,
+    )
+    lora_file = ready_file(
+        12,
+        lora_entry_to_model_source(adapter),
+        "/cache/adapter",
+        is_lora=True,
+        base_model=base_path,
+    )
+    primary = (
+        cache_file if case in ("shared-cache-row", "mislabeled-cache-row") else direct
+    )
+    files = [primary, lora_file]
+    if mislabeled_local:
+        instance.model_files = files
+    if case == "shared-cache-path":
+        files.append(cache_file)
+
+    async def read_source(_session, field, index):
+        assert field == "source_index"
+        return [file for file in files if file.source_index == index]
+
+    async def link(_session, _instance_id, linked):
+        instance.model_files = linked
+
+    session = MagicMock()
+    session.commit = AsyncMock()
+    lookup = AsyncMock(side_effect=read_source)
+    monkeypatch.setattr(ModelFile, "all_by_field", lookup)
+    model_files = AsyncMock(return_value=files)
+    monkeypatch.setattr(ModelFile, "all_by_fields", model_files)
+    save = AsyncMock()
+    monkeypatch.setattr(ModelFile, "save", save)
+    monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=instance))
+    monkeypatch.setattr(
+        ModelInstance, "one_by_id_with_model_files", AsyncMock(return_value=instance)
+    )
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(controllers, "_get_worker_tenant_scopes", AsyncMock())
+    monkeypatch.setattr(controllers, "_link_instance_primary_model_files", link)
+    update_instance = AsyncMock()
+    monkeypatch.setattr(controllers.ModelInstanceService, "update", update_instance)
+
+    await controllers.ensure_instance_model_file(session, instance)
+
+    assert instance.model_files == [primary, lora_file]
+    assert instance.state == ModelInstanceStateEnum.STARTING
+    assert instance.resolved_path == base_path
+    assert [(entry.model_file_id, entry.path) for entry in instance.mounted_loras] == [
+        (lora_file.id, "/cache/adapter")
+    ]
+    assert lora_file.is_lora
+    assert lora_file.base_model == base_path
+    if mislabeled_local:
+        assert not primary.is_lora
+        assert primary.base_model is None
+        save.assert_awaited_once_with(session, auto_commit=False)
+    else:
+        assert cache_file.is_lora == (case == "mislabeled-cache-row")
+        save.assert_not_awaited()
+    assert [call.args[2] for call in lookup.await_args_list] == [
+        base.model_source_index,
+        *([cached.model_source_index] if case == "shared-cache-path" else []),
+        lora_file.source_index,
+    ]
+    model_files.assert_awaited_once()
+    update_instance.assert_awaited_once_with(instance)
+
+
+@pytest.mark.asyncio
+async def test_mounted_loras_skip_linked_cache_copy_with_base_path(monkeypatch):
+    instance = _distributed_instance(0)
+    instance.source = SourceEnum.LOCAL_PATH
+    instance.local_path = "/cache/main"
+    model = new_model(1, "base", huggingface_repo_id="org/base")
+    model.lora_list = [LoraListEntry(lora_name="adapter", lora_repo_name="org/adapter")]
+    duplicate = _model_file(
+        30, MAIN_WORKER_ID, ModelFileStateEnum.READY, ["/cache/main/"]
+    )
+    duplicate.huggingface_repo_id = "org/adapter"
+    duplicate.is_lora = True
+    instance.model_files.append(duplicate)
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+
+    mounted, skipped = await controllers._build_mounted_loras_payload(
+        MagicMock(), instance
+    )
+
+    assert mounted == []
+    assert len(skipped) == 1
+
+
+@pytest.mark.asyncio
+async def test_standalone_sglang_without_tokenizer_detaches_old_model_files(
+    monkeypatch,
+):
+    from gpustack.server import controllers
+
+    instance = new_model_instance(
+        1, 'router', 2, worker_id=1, state=ModelInstanceStateEnum.INITIALIZING
+    )
+    instance.role = 'router'
+    instance.pd_revision_id = 1
+    instance.resolved_path = '/models/old'
+    instance.model_files = [_model_file(20, 1, ModelFileStateEnum.ERROR, [])]
+    model = new_model(2, 'model', huggingface_repo_id='Qwen/Qwen3-0.6B')
+    frozen = SimpleNamespace(
+        roles=[],
+        _frozen_pd_router=SimpleNamespace(
+            backend='sgl-router',
+            image_source='role_catalog',
+            run_command=None,
+            backend_parameters=[],
+            env={},
+        ),
+        _frozen_pd_mode=SimpleNamespace(
+            router=SimpleNamespace(
+                peers=SimpleNamespace(style=PDPeerStyleEnum.SGLANG_WORKER_URLS),
+                command=['sgl-router', '--no-tokenizer'],
+                adapter=None,
+                protocol=None,
+                env={},
+            )
+        ),
+    )
+    session = MagicMock()
+    service = MagicMock()
+    service.update = AsyncMock()
+    monkeypatch.setattr(ModelInstance, 'one_by_id', AsyncMock(return_value=instance))
+    monkeypatch.setattr(Model, 'one_by_id', AsyncMock(return_value=model))
+    monkeypatch.setattr(controllers.Worker, 'one_by_id', AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        controllers, 'load_pd_execution_model', AsyncMock(return_value=frozen)
+    )
+    monkeypatch.setattr(
+        controllers, 'ModelInstanceService', MagicMock(return_value=service)
+    )
+    acquire_files = AsyncMock()
+    monkeypatch.setattr(
+        controllers, 'get_or_create_model_files_for_instance', acquire_files
+    )
+
+    await ensure_instance_model_file(session, instance)
+
+    assert instance.state == ModelInstanceStateEnum.STARTING
+    assert instance.resolved_path is None
+    assert not instance.model_files
+    assert not instance.draft_model_files
+    service.update.assert_awaited_once_with(instance)
+    acquire_files.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "local_path, supported", [(None, True), ("/models/qwen", True), (None, False)]
+)
+async def test_standalone_sglang_tokenizer_uses_only_required_files(
+    monkeypatch, local_path, supported
+):
+    from gpustack.server import controllers
+
+    instance = new_model_instance(
+        1, "router", 2, worker_id=1, state=ModelInstanceStateEnum.INITIALIZING
+    )
+    instance.role = "router"
+    instance.pd_revision_id = 1
+    instance.resolved_path = "/models/old"
+    instance.draft_model_resolved_path = "/models/draft"
+    instance.draft_model_source = ModelSource(
+        source=SourceEnum.HUGGING_FACE, huggingface_repo_id="Qwen/Qwen3-0.6B"
+    )
+    instance.model_files = [_model_file(20, 1, ModelFileStateEnum.ERROR, [])]
+    instance.draft_model_files = [_model_file(21, 1, ModelFileStateEnum.ERROR, [])]
+    instance.local_path = local_path
+    if local_path:
+        instance.source = SourceEnum.LOCAL_PATH
+    model = new_model(2, "model", huggingface_repo_id="Qwen/Qwen3-0.6B")
+    frozen = SimpleNamespace(
+        roles=[],
+        _frozen_pd_router=SimpleNamespace(
+            backend="sgl-router",
+            image_source="role_catalog",
+            run_command=None,
+            backend_parameters=[],
+            required_args=["--tokenizer-path", "{{model_path}}/tokenizer.json"],
+            env={},
+        ),
+        _frozen_pd_mode=SimpleNamespace(
+            router=SimpleNamespace(
+                peers=SimpleNamespace(style=PDPeerStyleEnum.SGLANG_WORKER_URLS),
+                command=["sgl-router", "--tokenizer-path", "{{model_path}}"],
+                sglang_kv_events=True,
+                adapter=None,
+                protocol=None,
+                env={},
+            )
+        ),
+    )
+    session = MagicMock()
+    session.commit = AsyncMock()
+    service = SimpleNamespace(update=AsyncMock())
+    acquire = AsyncMock(return_value=[])
+    lora = AsyncMock(return_value=[])
+    monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=instance))
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(
+        controllers.Worker,
+        "one_by_id",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                status=SimpleNamespace(
+                    pd_execution_features=["sglang_tokenizer_only"] if supported else []
+                )
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        controllers, "load_pd_execution_model", AsyncMock(return_value=frozen)
+    )
+    monkeypatch.setattr(controllers, "ModelInstanceService", lambda session: service)
+    monkeypatch.setattr(controllers, "get_or_create_model_files_for_instance", acquire)
+    monkeypatch.setattr(
+        controllers, "get_or_create_lora_model_files_for_instance", lora
+    )
+    monkeypatch.setattr(controllers, "sync_instance_files_state", AsyncMock())
+
+    await ensure_instance_model_file(session, instance)
+
+    if not supported:
+        assert acquire.await_count == 2
+        acquire.assert_any_await(session, instance)
+        acquire.assert_any_await(session, instance, is_draft_model=True)
+        lora.assert_awaited_once()
+        return
+
+    assert not instance.model_files
+    assert not instance.draft_model_files
+    assert instance.draft_model_resolved_path is None
+    assert instance.resolved_path == local_path
+    lora.assert_not_awaited()
+    if local_path:
+        assert instance.state == ModelInstanceStateEnum.STARTING
+        acquire.assert_not_awaited()
+    else:
+        acquire.assert_awaited_once_with(session, instance, tokenizer_only=True)
+
+
+def test_model_file_watch_preserves_the_tokenizer_only_marker():
+    file = _model_file(20, 1, ModelFileStateEnum.DOWNLOADING, [])
+    file.source_index = f"tokenizer-only:{'a' * 64}"
+    file.created_at = file.updated_at = datetime.now(timezone.utc)
+    event_data = ModelFile._convert_to_public_class(file).model_dump()
+
+    watched = ModelFile.model_validate(event_data)
+    assert watched.source_index == file.source_index
+    assert watched.tokenizer_only
+
+
+@pytest.mark.asyncio
+async def test_full_model_lookup_does_not_adopt_tokenizer_paths(monkeypatch):
+    from gpustack.server.services import ModelFileService
+
+    full = _model_file(20, 1, ModelFileStateEnum.READY, ["/models/qwen"])
+    tokenizer = _model_file(21, 1, ModelFileStateEnum.READY, ["/models/qwen"])
+    tokenizer.source_index = f"tokenizer-only:{'a' * 64}"
+    monkeypatch.setattr(
+        ModelFile, "all_by_fields", AsyncMock(return_value=[full, tokenizer])
+    )
+
+    assert await ModelFileService(MagicMock()).get_by_resolved_path("/models/qwen") == [
+        full
+    ]
+
+
+@pytest.mark.asyncio
+async def test_tokenizer_files_do_not_reuse_a_full_model_or_follow_subordinates(
+    monkeypatch,
+):
+    from gpustack.schemas.model_files import tokenizer_only_source_index
+    from gpustack.server import controllers
+
+    instance = _distributed_instance(0)
+    instance.huggingface_repo_id = "Qwen/Qwen3-0.6B"
+    index = tokenizer_only_source_index(instance, MAIN_WORKER_ID)
+    full = instance.model_files[0]
+    full.source_index = instance.model_source_index
+    created = []
+    session = MagicMock()
+
+    async def create(_session, file, *, auto_commit):
+        assert not auto_commit
+        created.append(file)
+
+    async def read(_session, field, value, *, for_update):
+        assert field == "source_index"
+        assert for_update
+        return [file for file in [full, *created] if file.source_index == value]
+
+    monkeypatch.setattr(ModelFile, "create", create)
+    monkeypatch.setattr(ModelFile, "all_by_field", read)
+    monkeypatch.setattr(
+        controllers,
+        "_get_worker_tenant_scopes",
+        AsyncMock(return_value={MAIN_WORKER_ID: (5, 6)}),
+    )
+    selected = await controllers.get_or_create_model_files_for_instance(
+        session, instance, tokenizer_only=True
+    )
+    reused = await controllers.get_or_create_model_files_for_instance(
+        session, instance, tokenizer_only=True
+    )
+
+    assert selected == reused == created
+    [file] = created
+    assert file.source_index == index != full.source_index
+    assert index != tokenizer_only_source_index(instance, SUB_WORKER_ID)
+    assert (file.worker_id, file.cluster_id, file.owner_principal_id) == (
+        MAIN_WORKER_ID,
+        5,
+        6,
+    )
+
+
+@pytest.mark.asyncio
+async def test_tokenizer_ready_promotes_router_without_a_draft_or_loras(monkeypatch):
+    from gpustack.schemas.model_files import tokenizer_only_source_index
+    from gpustack.server import controllers
+
+    instance = _distributed_instance(0)
+    instance.role = "router"
+    instance.draft_model_source = ModelSource(
+        source=SourceEnum.HUGGING_FACE, huggingface_repo_id="Qwen/Qwen3-0.6B"
+    )
+    file = instance.model_files[0]
+    file.source_index = tokenizer_only_source_index(instance, MAIN_WORKER_ID)
+    instance.model_files = [file]
+    lora = AsyncMock()
+    monkeypatch.setattr(controllers, "_build_mounted_loras_payload", lora)
+
+    assert not controllers._is_draft_model_file(file, instance)
+    assert await controllers._promote_to_starting_if_complete(MagicMock(), instance)
+    assert instance.resolved_path == "/cache/main"
+    assert instance.state == ModelInstanceStateEnum.STARTING
+    lora.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -178,6 +730,91 @@ async def test_promotion_backfills_resolved_path_from_ready_primary_file():
 
     assert instance.state == ModelInstanceStateEnum.STARTING
     assert instance.resolved_path == "/cache/main"
+
+
+@pytest.mark.asyncio
+async def test_promotion_uses_primary_path_when_ready_adapter_is_first():
+    instance = _distributed_instance(sub_download_progress=100)
+    adapter = _model_file(
+        30, MAIN_WORKER_ID, ModelFileStateEnum.READY, ["/cache/adapter"]
+    )
+    adapter.huggingface_repo_id = "org/adapter"
+    adapter.is_lora = True
+    adapter.base_model = "org/base"
+    sub_file = instance.model_files[1]
+    instance.model_files.insert(0, adapter)
+
+    with _patched(instance):
+        await sync_distributed_model_file_state(MagicMock(), sub_file, instance)
+
+    assert instance.state == ModelInstanceStateEnum.STARTING
+    assert instance.resolved_path == "/cache/main"
+    assert adapter.is_lora
+    assert adapter.base_model == "org/base"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_lora", [False, True])
+@pytest.mark.parametrize("main_worker_event", [False, True])
+@pytest.mark.parametrize(
+    "local_path,ready_weights",
+    [
+        pytest.param(
+            "/cache/repo/B.gguf",
+            ["/cache/./repo/B.gguf", "/cache/repo/B.gguf"],
+            id="prefer-exact",
+        ),
+        pytest.param(
+            "/cache/./repo/B.gguf", ["/cache/repo/B.gguf"], id="equivalent-at-ready"
+        ),
+    ],
+)
+async def test_local_base_uses_selected_path_from_shared_cache(
+    is_lora, main_worker_event, local_path, ready_weights
+):
+    instance = _distributed_instance(sub_download_progress=100)
+    instance.source = SourceEnum.LOCAL_PATH
+    instance.local_path = local_path
+    main_file, sub_file = instance.model_files
+    for file in (main_file, sub_file):
+        file.state = ModelFileStateEnum.DOWNLOADING
+        file.resolved_paths = [instance.local_path]
+        file.is_lora = is_lora
+        file.base_model = "org/base" if is_lora else None
+
+    session = MagicMock()
+    with (
+        patch.object(ModelFile, "all_by_field", AsyncMock(return_value=[])),
+        patch.object(
+            ModelFile, "all_by_fields", AsyncMock(return_value=[main_file, sub_file])
+        ),
+    ):
+        instance.model_files = await controllers.get_model_files_for_instance(
+            session, instance
+        )
+    assert instance.model_files == [main_file, sub_file]
+
+    main_file.resolved_paths = [
+        "/cache/repo/mmproj-base.gguf",
+        "/cache/repo/A.gguf",
+        *ready_weights,
+    ]
+    main_file.state = ModelFileStateEnum.READY
+
+    with _patched(instance) as service:
+        if main_worker_event:
+            await sync_main_worker_model_file_state(session, main_file, instance)
+            assert instance.state == ModelInstanceStateEnum.DOWNLOADING
+        else:
+            sub_file.resolved_paths = ["/cache/repo/B.gguf"]
+            sub_file.state = ModelFileStateEnum.READY
+            await sync_distributed_model_file_state(session, sub_file, instance)
+            assert instance.state == ModelInstanceStateEnum.STARTING
+
+    assert instance.resolved_path == "/cache/repo/B.gguf"
+    assert main_file.is_lora is is_lora
+    assert main_file.base_model == ("org/base" if is_lora else None)
+    service.update.assert_awaited_once_with(instance)
 
 
 @pytest.mark.asyncio
@@ -382,7 +1019,8 @@ async def test_file_sync_rechecks_generation_after_each_commit(monkeypatch):
     subordinate.assert_not_awaited()
 
 
-def test_first_resolved_path_skips_mmproj():
+@pytest.mark.parametrize("prefer_projector", [False, True])
+def test_first_resolved_path_skips_mmproj(prefer_projector):
     # The primary resolved path feeds `-m`; projector files must never be
     # picked even when they lead the list (stale or reordered records).
     file = _model_file(
@@ -396,9 +1034,37 @@ def test_first_resolved_path_skips_mmproj():
     )
 
     assert (
-        _first_resolved_path([file])
-        == "/cache/model_scope/ggml-org/vllm-d3-mini-GGUF/vllm-d3-mini-BF16.gguf"
+        _first_resolved_path(
+            [file],
+            preferred_cached_path=file.resolved_paths[0] if prefer_projector else None,
+        )
+        == file.resolved_paths[1]
     )
+
+
+def test_first_resolved_path_preserves_local_shard_order():
+    paths = ["/models/model-00001-of-00002.gguf", "/models/model-00002-of-00002.gguf"]
+    file = ModelFile(
+        source=SourceEnum.LOCAL_PATH, local_path=paths[1], resolved_paths=paths
+    )
+
+    assert _first_resolved_path([file], preferred_cached_path=paths[1]) == paths[0]
+
+
+def test_equivalent_resolved_path_does_not_reclassify_local_lora():
+    instance = _distributed_instance(sub_download_progress=100)
+    instance.source = SourceEnum.LOCAL_PATH
+    instance.local_path = "/models/./base"
+    adapter = ModelFile(
+        worker_id=MAIN_WORKER_ID,
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/adapter",
+        resolved_paths=["/models/base"],
+        is_lora=True,
+        base_model="/models/base",
+    )
+
+    assert not controllers._is_primary_instance_model_file(adapter, instance)
 
 
 @pytest.mark.asyncio
@@ -455,3 +1121,19 @@ async def test_main_worker_ready_skips_update_when_only_mmproj_resolved(monkeypa
 
     assert instance.resolved_path is None
     assert need_update is False
+
+
+@pytest.mark.asyncio
+async def test_projector_only_ready_files_finish_download_sync():
+    instance = _distributed_instance(sub_download_progress=100)
+    for file in instance.model_files:
+        file.resolved_paths = ["/cache/mmproj-vllm-d3-mini-Q8_0.gguf"]
+
+    with _patched(instance) as service:
+        await sync_main_worker_model_file_state(
+            MagicMock(), instance.model_files[0], instance
+        )
+
+    assert instance.state == ModelInstanceStateEnum.STARTING
+    assert instance.resolved_path is None
+    service.update.assert_awaited_once_with(instance)

@@ -469,6 +469,28 @@ class TestBuildCommandArgs:
         ):
             assert args[args.index(flag) + 1] == expected
 
+    @pytest.mark.parametrize(
+        "warmup,cooldown,expected",
+        [
+            (None, None, {}),
+            (0, 0, {}),
+            (0, 0.25, {"--cooldown": {"percent": 0.25, "mode": "requests"}}),
+            (2, 0, {"--warmup": {"value": 2, "mode": "requests"}}),
+        ],
+    )
+    def test_only_enabled_transient_phases_are_forwarded(
+        self, warmup, cooldown, expected
+    ):
+        args = BenchmarkRunner._build_command_args(
+            self._runner(warmup=warmup, cooldown=cooldown)
+        )
+
+        assert {
+            flag: json.loads(args[args.index(flag) + 1])
+            for flag in ("--warmup", "--cooldown")
+            if flag in args
+        } == expected
+
     def test_max_error_rate_is_forwarded_only_when_guidellm_accepts_it(self):
         # guidellm's MaxErrorRateConstraint takes a fraction in (0, 1) and rejects
         # the endpoints. 1.0 ("tolerate everything") used to be forwarded verbatim
@@ -993,11 +1015,12 @@ class _Rep:
         ]
 
     def to_metrics(self):
-        return SimpleNamespace(
+        return bm_schemas.BenchmarkMetrics(
             tokens_per_second_mean=self._tps,
             time_to_first_token_mean=self._ttft,
             inter_token_latency_mean=self._tpot,
             request_total=self._total,
+            request_successful=self._successful,
             request_errored=self._errored,
             request_incomplete=self._incomplete,
         )
@@ -1153,6 +1176,52 @@ class TestCollectResultsResilience:
         )
         mgr = _bare_manager(tmp_path)
         assert mgr._collect_results(b).report is worst
+
+    def test_collects_request_counts_without_dumping_metrics(
+        self, tmp_path, monkeypatch
+    ):
+        benchmark = self._benchmark(tmp_path, 2)
+        healthy = _Rep(20)
+        failed = _Rep(10, errored=1, successful=99)
+        self._patch_loader(monkeypatch, {"5__p0.json": healthy, "5__p1.json": failed})
+
+        def unexpected_dump(*args, **kwargs):
+            pytest.fail("request accounting should not serialize the report")
+
+        monkeypatch.setattr(bm_schemas.BenchmarkMetrics, "model_dump", unexpected_dump)
+
+        collected = _bare_manager(tmp_path)._collect_results(benchmark)
+
+        assert collected.loaded == 2
+        assert collected.report is failed
+
+    def test_multi_point_metrics_preserve_representative_termination(
+        self, tmp_path, monkeypatch
+    ):
+        benchmark = self._benchmark(tmp_path, 1)
+        termination = {"reason": "min_requests", "cancelled_at_boundary": 8}
+        selected = _point(
+            2,
+            20,
+            1,
+            total=65,
+            ok=54,
+            request_incomplete=11,
+            raw_metrics={"termination": termination},
+        )
+        report = SimpleNamespace(
+            to_results=lambda **_kwargs: [_point(1, 10, 1), selected],
+            to_metrics=lambda: bm_schemas.BenchmarkMetrics(tokens_per_second_mean=20),
+        )
+        self._patch_loader(monkeypatch, {"5__p0.json": report})
+
+        collected = _bare_manager(tmp_path)._collect_results(benchmark)
+
+        assert collected.metrics.request_total == 65
+        assert collected.metrics.raw_metrics == {
+            "benchmarks": [{"termination": termination}],
+            "termination": termination,
+        }
 
     def test_saturation_probe_is_a_trailing_row_not_a_ramp_point(
         self, tmp_path, monkeypatch
@@ -2236,6 +2305,71 @@ class TestTerminalSyncReportsLostPoints:
         )
 
 
+@pytest.mark.parametrize("with_results", [True, False])
+def test_terminal_failure_log_accounts_for_sampling_cancellations(
+    with_results, monkeypatch
+):
+    from gpustack.worker.schemas.benchmark_runner import GenerativeRequestStats
+
+    termination = {"reason": "min_requests", "cancelled_at_boundary": 8}
+    point = _point(
+        1,
+        5,
+        1,
+        total=65,
+        ok=54,
+        request_incomplete=11,
+        request_errored=0,
+        raw_metrics={"termination": termination},
+    )
+    metrics = bm_schemas.BenchmarkMetrics(
+        request_total=65,
+        request_successful=54,
+        request_errored=0,
+        request_incomplete=11,
+        raw_metrics={"benchmarks": [{"termination": termination}]},
+    )
+    sample = GenerativeRequestStats.model_validate(
+        {
+            "request_id": "interrupted",
+            "info": {"status": "cancelled", "error": "upstream interrupted"},
+            "input_metrics": {},
+            "output_metrics": {},
+        }
+    )
+    log_messages = []
+    state_messages = []
+    mgr = _bare_manager()
+    mgr._collect_results = lambda _b: CollectedResults(
+        results=[point] if with_results else [],
+        metrics=metrics,
+        report=None,
+        loaded=1,
+        skipped=0,
+    )
+    mgr._load_request_samples = lambda _r, limit=None: ([], [sample])
+    mgr._append_benchmark_log = lambda _b, message: log_messages.append(message)
+    mgr._update_benchmark_state_sync = lambda _id, **kwargs: state_messages.append(
+        kwargs["state_message"]
+    )
+    mgr._post_metrics_and_results = lambda *_args: None
+    mgr._write_best_points_and_validity = lambda *_args: None
+
+    def unexpected_dump(*args, **kwargs):
+        pytest.fail("request accounting should not serialize the report")
+
+    monkeypatch.setattr(bm_schemas.BenchmarkMetrics, "model_dump", unexpected_dump)
+
+    mgr._sync_benchmark_metrics(SimpleNamespace(id=1, name="partial"))
+
+    assert "errored=0, incomplete=3" in state_messages[0]
+    assert "upstream interrupted" in log_messages[0]
+    assert (
+        "total=65 successful=54 errored=0 incomplete=3 cancelled_at_boundary=8"
+        in log_messages[0]
+    )
+
+
 class TestAllSloThresholdsReachTheRunner:
     """SLO_THRESHOLDS is the single source of truth. The runner used to keep its own
     hand-written copy of the nine flags, so a threshold added to the model but not to
@@ -2885,6 +3019,41 @@ def _itl_kwargs(metrics):
     )
 
 
+def test_worker_report_upload_keeps_per_stage_image_workload(tmp_path):
+    from gpustack.schemas.benchmark import BenchmarkResultCreate
+    from gpustack.worker.schemas.benchmark_runner import (
+        GenerativeBenchmarksReport,
+        SchedulerMetrics,
+    )
+
+    image_data = {
+        "generator_version": "tiled_rgb_v1",
+        "seed": 42,
+    }
+    point = {
+        "config": {"strategy": {"type_": "constant", "rate": 2}},
+        "scheduler_metrics": {key: 100.0 for key in SchedulerMetrics.model_fields},
+        "metrics": _metrics().model_dump(),
+        "start_time": 100.0,
+        "end_time": 106.0,
+        "duration": 6.0,
+        "request_modalities": {
+            "image": {"request_total": 4, "request_successful": 3, "image_count": 8},
+            "text": {"request_total": 6, "request_successful": 6},
+        },
+        "image_workload": image_data,
+    }
+    file = tmp_path / "image-stage.json"
+    file.write_text(json.dumps({"benchmarks": [point]}))
+    report = GenerativeBenchmarksReport.load_file(str(file))
+    result = BenchmarkResultCreate.model_validate(report.to_results()[0])
+
+    assert result.rate == 2
+    assert result.raw_metrics["image_workload"] == image_data
+    assert result.raw_metrics["request_modalities"]["image"]["image_count"] == 8
+    assert result.raw_metrics["request_modalities"]["text"]["request_successful"] == 6
+
+
 class TestMeasuredItlMapping:
     """The per-interval ITL is a different metric from the per-request TPOT.
 
@@ -3336,7 +3505,7 @@ class TestADeletedRowDoesNotBlockTheQueue:
 
         assert seen == [1, 2]
 
-    def _mgr_with_get(self, status_code=None, error=None):
+    def _mgr_with_get(self, status_code=None, error=None, payload=None):
         mgr = self._mgr()
         asked = []
 
@@ -3344,6 +3513,8 @@ class TestADeletedRowDoesNotBlockTheQueue:
             asked.append(path)
             if error is not None:
                 raise error
+            if payload is not None:
+                return SimpleNamespace(status_code=status_code, json=lambda: payload)
             return SimpleNamespace(status_code=status_code)
 
         mgr._clientset_getter = lambda: SimpleNamespace(
@@ -3455,3 +3626,226 @@ class TestADeletedRowDoesNotBlockTheQueue:
         asyncio.run(mgr._enqueue_benchmark(benchmark))
 
         assert 258 in mgr._canceled_ids
+
+    @pytest.mark.parametrize(
+        "state",
+        [
+            bm_schemas.BenchmarkStateEnum.PENDING,
+            bm_schemas.BenchmarkStateEnum.QUEUED,
+            bm_schemas.BenchmarkStateEnum.RUNNING,
+        ],
+    )
+    def test_reap_skips_starting_execution_in_non_terminal_states(self, state):
+        """While a worker is transitioning a benchmark to RUNNING, a matching
+        PENDING, QUEUED, or RUNNING row on the server is still active and must
+        not be reaped.
+        """
+        mgr = self._mgr_with_get(
+            status_code=200,
+            payload={
+                "id": 255,
+                "state": state.value,
+                "worker_id": 7,
+                "run_id": "run-1",
+            },
+        )
+        mgr._mark_starting_benchmark(255)
+        mgr._active_benchmark_id = 255
+        mgr._benchmark_by_id[255] = SimpleNamespace(
+            id=255, name="b255", namespace=None, run_id="run-1"
+        )
+
+        mgr._reap_deleted_active_benchmark(listed_ids=set())
+
+        assert mgr._asked == ["/benchmarks/255"]
+        assert mgr._active_benchmark_id == 255
+        assert not mgr._is_torn_down(255)
+
+    @pytest.mark.parametrize(
+        "state",
+        [
+            bm_schemas.BenchmarkStateEnum.COMPLETED,
+            bm_schemas.BenchmarkStateEnum.STOPPED,
+            bm_schemas.BenchmarkStateEnum.ERROR,
+            bm_schemas.BenchmarkStateEnum.UNREACHABLE,
+        ],
+    )
+    def test_reap_stops_active_benchmark_in_terminal_states(self, monkeypatch, state):
+        """Terminal states (and UNREACHABLE) confirm the active run ended even
+        if a start transition is still in flight.
+        """
+        deleted = []
+        monkeypatch.setattr(
+            bm, "delete_workload", lambda *a, **k: deleted.append("workload")
+        )
+        mgr = self._mgr_with_get(
+            status_code=200,
+            payload={
+                "id": 255,
+                "state": state.value,
+                "worker_id": 7,
+                "run_id": "run-1",
+            },
+        )
+        mgr._mark_starting_benchmark(255)
+        mgr._active_benchmark_id = 255
+        mgr._finalize_partial_analysis = lambda _b: None
+        mgr._dump_benchmark_logs_to_file = lambda _b: None
+        mgr._benchmark_by_id[255] = SimpleNamespace(
+            id=255, name="b255", namespace=None, run_id="run-1"
+        )
+
+        mgr._reap_deleted_active_benchmark(listed_ids=set())
+
+        assert deleted == ["workload"]
+        assert mgr._active_benchmark_id is None
+        assert mgr._is_torn_down(255)
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"id": 255, "state": "queued", "worker_id": 99, "run_id": "run-1"},
+            {"id": 255, "state": "queued", "worker_id": 7, "run_id": "run-2"},
+        ],
+        ids=["different-worker", "different-run-id"],
+    )
+    def test_reap_still_stops_queued_row_owned_by_another_execution(
+        self, monkeypatch, payload
+    ):
+        """A QUEUED row reassigned to another worker or restarted with a new run_id
+        is no longer this worker's active execution, even while starting.
+        """
+        deleted = []
+        monkeypatch.setattr(
+            bm, "delete_workload", lambda *a, **k: deleted.append("workload")
+        )
+        mgr = self._mgr_with_get(status_code=200, payload=payload)
+        mgr._mark_starting_benchmark(255)
+        mgr._active_benchmark_id = 255
+        mgr._benchmark_by_id[255] = SimpleNamespace(
+            id=255, name="b255", namespace=None, run_id="run-1"
+        )
+
+        mgr._reap_deleted_active_benchmark(listed_ids=set())
+
+        assert deleted == ["workload"]
+        assert mgr._active_benchmark_id is None
+        assert mgr._is_torn_down(255)
+
+    def test_start_benchmark_survives_sync_tick_before_running_patch_commits(
+        self, tmp_path, monkeypatch
+    ):
+        """A sync tick that observes QUEUED while _start_benchmark's RUNNING patch
+        is in flight must leave the provisioning process alive, preserve the active
+        slot, and avoid recording the benchmark as torn down.
+        """
+        import asyncio
+
+        server_row = {
+            "id": 2,
+            "state": bm_schemas.BenchmarkStateEnum.QUEUED.value,
+            "worker_id": 7,
+            "run_id": "run-2",
+        }
+        terminated = []
+
+        class _FakeProcess:
+            pid = 1921
+
+            def __init__(self, target=None, args=()):
+                self.alive = False
+
+            def start(self):
+                self.alive = True
+
+            def is_alive(self):
+                return self.alive
+
+            def join(self, timeout=None):
+                pass
+
+        monkeypatch.setattr(bm.multiprocessing, "Process", _FakeProcess)
+        monkeypatch.setattr(
+            bm,
+            "terminate_multiprocessing_process",
+            lambda p: (terminated.append(p), setattr(p, "alive", False)),
+        )
+        monkeypatch.setattr(bm, "delete_workload", lambda *a, **k: None)
+
+        log_dir = tmp_path / "logs"
+        bench_dir = tmp_path / "benchmarks"
+        log_dir.mkdir()
+        bench_dir.mkdir()
+
+        mgr = self._mgr()
+        mgr._benchmark_log_dir = str(log_dir)
+        mgr._benchmark_dir = str(bench_dir)
+        mgr._config = SimpleNamespace(
+            system_default_container_registry=None,
+            benchmark_max_duration_seconds=None,
+        )
+
+        async def _no_adopt(_b):
+            return False
+
+        mgr._adopt_queued_workload = _no_adopt
+
+        clientset = SimpleNamespace(
+            headers={},
+            benchmarks=SimpleNamespace(
+                list=lambda params=None: SimpleNamespace(
+                    items=(
+                        [
+                            SimpleNamespace(
+                                id=2,
+                                name="bench-2",
+                                worker_id=7,
+                                state=bm_schemas.BenchmarkStateEnum.RUNNING,
+                                run_id="run-2",
+                            )
+                        ]
+                        if server_row["state"]
+                        == bm_schemas.BenchmarkStateEnum.RUNNING.value
+                        else []
+                    )
+                )
+            ),
+            http_client=SimpleNamespace(
+                get_httpx_client=lambda: SimpleNamespace(
+                    get=lambda _path: SimpleNamespace(
+                        status_code=200, json=lambda: dict(server_row)
+                    )
+                )
+            ),
+        )
+        mgr._clientset_getter = lambda: clientset
+
+        async def _patch_running(benchmark_id, **kwargs):
+            # Sync tick fires while the row is still QUEUED on the server.
+            mgr.sync_benchmark_state()
+            server_row["state"] = kwargs["state"].value
+            return True
+
+        mgr._update_benchmark_state = _patch_running
+
+        benchmark = SimpleNamespace(
+            id=2,
+            name="bench-2",
+            namespace=None,
+            worker_id=7,
+            state=bm_schemas.BenchmarkStateEnum.QUEUED,
+            run_id="run-2",
+        )
+        asyncio.run(mgr._start_benchmark(benchmark))
+
+        assert terminated == []
+        assert mgr._active_benchmark_id == 2
+        assert not mgr._is_starting_benchmark(2)
+        assert not mgr._is_torn_down(2)
+        assert mgr._provisioning_processes[2].is_alive()
+
+        # Subsequent sync tick sees the RUNNING row and does not skip it as torn down.
+        synced = []
+        mgr._sync_single_benchmark_state = lambda b: synced.append(b.id)
+        mgr.sync_benchmark_state()
+        assert synced == [2]

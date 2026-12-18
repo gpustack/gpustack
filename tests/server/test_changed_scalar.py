@@ -1,6 +1,6 @@
 import pytest
 
-from gpustack.server.controllers import _changed_scalar
+from gpustack.server.coordinator.base import changed_scalar
 
 
 @pytest.mark.parametrize(
@@ -15,4 +15,4 @@ from gpustack.server.controllers import _changed_scalar
     ],
 )
 def test_changed_scalar_normalizes_both_event_shapes(value, expected):
-    assert _changed_scalar(value) == expected
+    assert changed_scalar(value) == expected

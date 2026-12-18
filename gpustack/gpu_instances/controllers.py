@@ -2,6 +2,7 @@ import json
 import logging
 import asyncio
 import re
+from dataclasses import replace
 from datetime import datetime, timezone
 from http import HTTPStatus
 from typing import Any, Dict, List, NamedTuple, Tuple, Optional
@@ -62,7 +63,13 @@ from gpustack.schemas.workers import (
     WorkerStateEnum,
 )
 
-from gpustack.server.bus import Event, EventType, event_field, resolve_event_id
+from gpustack.server.bus import (
+    Event,
+    EventType,
+    event_changed,
+    event_field,
+    resolve_event_id,
+)
 from gpustack.server.workqueue import WorkEvent, WorkEventType, WorkQueue
 from gpustack import envs
 from gpustack.server.db import async_session
@@ -317,11 +324,34 @@ class GPUInstanceController:
 
         Only invoked when a pending event already occupies the slot. The consumer
         always re-fetches the row, so a superseded event's stale snapshot never
-        matters — the only thing worth preserving is the terminal delete intent.
+        matters — the only things worth preserving are terminal delete intent and
+        a pending spec/unknown-change signal that triggers SSH key resync.
         """
-        if existing.type == WorkEventType.DELETED:
-            return existing
-        return incoming
+        winner, other = (
+            (existing, incoming)
+            if existing.type == WorkEventType.DELETED
+            else (incoming, existing)
+        )
+        winner_ev = winner.object
+        other_ev = other.object
+        if (
+            isinstance(winner_ev, Event)
+            and isinstance(other_ev, Event)
+            and event_changed(other_ev, "spec")
+            and not event_changed(winner_ev, "spec")
+        ):
+            if "spec" in (other_ev.changed_fields or {}):
+                merged_fields = dict(winner_ev.changed_fields or {})
+                merged_fields["spec"] = other_ev.changed_fields["spec"]
+                merged_ev = replace(winner_ev, changed_fields=merged_fields)
+            else:
+                merged_ev = replace(winner_ev, changes_unknown=True)
+            return WorkEvent(
+                keys=winner.keys,
+                type=winner.type,
+                object=merged_ev,
+            )
+        return winner
 
     @staticmethod
     def _to_work_event(iid: Any, event: Event) -> WorkEvent:
@@ -335,10 +365,7 @@ class GPUInstanceController:
 
     def _enqueue(self, event: Event):
         """Map a bus event onto the work queue (coalescing happens in the queue)."""
-        # resolve_event_id rather than ``event.data.id``: the latter raises on
-        # an id-only payload (see Event). This topic is not registered for
-        # cross-instance enrichment today, so nothing reaches here in that
-        # shape -- registering it later should not be what discovers that.
+        # resolve_event_id handles both ORM rows and id-only cross-instance payloads.
         iid = resolve_event_id(event)
         if iid is None:
             return
@@ -564,13 +591,19 @@ class GPUInstanceController:
     # ======================================================================= #
 
     async def _reconcile(self, event: Event):
-        instance: GPUInstance = event.data
-        if instance is None or instance.id is None:
+        iid = resolve_event_id(event)
+        if iid is None:
             return
         # The event is only a trigger: the phase state machine re-fetches the row
         # and branches on its phase. ``changed_fields`` (upstream spec edits only;
-        # empty for requeue / downstream triggers) drives the SSH resync.
-        await self._reconcile_instance(instance.id, event.changed_fields or {})
+        # empty for requeue / downstream triggers) drives the SSH resync; when a
+        # remote update has ``changes_unknown`` (no cached prior snapshot), resync
+        # defensively so spec edits are not missed.
+        await self._reconcile_instance(
+            iid,
+            event.changed_fields or {},
+            changes_unknown=event.changes_unknown,
+        )
 
     async def _ops_create_instance_and_assets(  # noqa: C901
         self,
@@ -694,7 +727,11 @@ class GPUInstanceController:
         await ops.delete_ssh_public_key(name)
 
     async def _reconcile_instance(  # noqa: C901
-        self, iid: Any, changed_fields: Dict[str, Tuple[Any, Any]]
+        self,
+        iid: Any,
+        changed_fields: Dict[str, Tuple[Any, Any]],
+        *,
+        changes_unknown: bool = False,
     ):
         """Reconcile one GPUInstance by its DB phase (the upstream state machine).
 
@@ -726,7 +763,11 @@ class GPUInstanceController:
             principal_identifier = built.principal_identifier
             async with ops:
                 # Update referenced SSH public keys if needed.
-                if "spec" in changed_fields:
+                if (
+                    not fresh.is_deleting()
+                    and not fresh.is_creating()
+                    and (changes_unknown or "spec" in changed_fields)
+                ):
                     try:
                         data = await self._aggregate_ssh_public_key_data(session, fresh)
                         await ops.upsert_ssh_public_key(
@@ -1699,10 +1740,10 @@ class _PersistentVolumeFinalizeController:
             _ = self._inflight.pop(keys, None)
 
     async def _reconcile(self, event: Event):
-        row = event.data
-        if row is None or row.id is None:
+        row_id = resolve_event_id(event)
+        if row_id is None:
             return
-        await self._finalize(row.id)
+        await self._finalize(row_id)
 
     async def _finalize(self, row_id: int):
         async with async_session() as session:

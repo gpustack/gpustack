@@ -1,3 +1,7 @@
+import logging
+
+from pydantic import ValidationError
+
 from gpustack.gateway.client.extensions_higress_io_v1_api import (
     WasmPluginMatchRule,
     WasmPluginSpec,
@@ -9,9 +13,14 @@ from gpustack.routes.plugins.lb.config import LBPolicyConfig
 from gpustack.routes.plugins.lb.reconciler import (
     CONTEXT_CR_NAME,
     _build_candidate,
-    cluster_header_envoy_filter,
+    lb_route_envoy_filter,
     envoy_filter_name,
     sync_model_route_lb,
+)
+from gpustack.schemas.model_routes import (
+    ModelRoute,
+    ModelRouteTarget,
+    TargetStateEnum,
 )
 
 
@@ -36,13 +45,224 @@ class TestLBPolicyConfig:
         assert rule["health"] == {"failOpen": False, "unhealthyThreshold": 3}
         assert rule["reject"] == {"status": 503, "message": "busy"}
         assert rule["maxBodyBytes"] == 4096
-        # an all-defaults policy contributes only the reject response
+        # an all-defaults policy contributes the reject response and the
+        # two re-selection budgets (written even at their default of 0)
         assert LBPolicyConfig.model_validate({}).to_gateway_rule() == {
-            "reject": {"status": 503, "message": "no healthy model instance available"}
+            "reject": {
+                "status": 503,
+                "message": "no healthy model instance available",
+            },
+            "maxReselections": 0,
+            "fallbackMaxReselections": 0,
         }
 
 
 class TestBuildCandidate:
+    @pytest.mark.parametrize(
+        "bad_name", ["Vip", "1vip", "-vip", "vip_", "vi p", "a" * 64, ""]
+    )
+    def test_group_name_shape_enforced(self, bad_name):
+        # The name is the selector targets list, so both sides validate
+        # against one DNS-label style pattern.
+        with pytest.raises(ValidationError):
+            LBPolicyConfig.model_validate({"groups": [{"name": bad_name}]})
+
+    def test_duplicate_group_names_rejected(self):
+        # The plugin treats a duplicate as a silent in-place override; the
+        # API refuses it instead so the writer sees the conflict.
+        with pytest.raises(ValidationError):
+            LBPolicyConfig.model_validate(
+                {"groups": [{"name": "vip"}, {"name": "vip"}]}
+            )
+
+    @pytest.mark.parametrize(
+        "match",
+        [
+            {"headers": [{"name": "x"}]},
+            {"headers": [{"name": "x", "exact": "a", "prefix": "b"}]},
+            {"context_length": {"min": 10, "max": 5}},
+            {"context_length": {"min": -1}},
+            {"context_tokens": {"min": 10, "max": 5}},
+            {"context_tokens": {"max": -1}},
+            # The plugin contract carries a request-model condition, but a
+            # route serves one model name; the API refuses the key by name.
+            {"model": "deepseek-r1*"},
+            # A non-bool is refused rather than coerced: False is a real
+            # condition ("no vision"), so "yes" -> False would silently
+            # move every image request off the group.
+            {"has_image": "yes"},
+            # Bytes and tokens in one group: the plugin keeps bytes only.
+            {
+                "context_length": {"min": 65536},
+                "context_tokens": {"min": 32000},
+            },
+            # An unknown key is refused, not dropped: a misspelled condition
+            # left behind would render an empty match -- a catch-all that
+            # narrows every request to the group.
+            {"contextTokens": {"min": 4096}},
+            {"context_tokens": {"minimum": 4096}},
+            {"headers": [{"name": "x", "regex": "a.*"}]},
+            # An empty pair is refused too: it renders no condition, and the
+            # group left behind would be an empty match.
+            {"context_length": {}},
+            {"context_tokens": {}},
+            # A key misplaced one level up is refused the same way: dropped,
+            # it would leave the group with an empty match.
+            {"name": "g", "matches": {"headers": [{"name": "x", "exact": "a"}]}},
+        ],
+    )
+    def test_group_match_rejects_malformed_conditions(self, match):
+        with pytest.raises(ValidationError):
+            LBPolicyConfig.model_validate({"groups": [{"name": "g", "match": match}]})
+
+    def test_group_level_unknown_key_refused(self):
+        with pytest.raises(ValidationError):
+            LBPolicyConfig.model_validate(
+                {"groups": [{"name": "g", "headers": [{"name": "x", "exact": "a"}]}]}
+            )
+
+    def test_groups_render_in_gateway_shape(self):
+        config = LBPolicyConfig.model_validate(
+            {
+                "groups": [
+                    {
+                        "name": "vip",
+                        "match": {
+                            "headers": [{"name": "x-api-key", "prefix": "sk-vip-*"}],
+                            "context_length": {"min": 65536},
+                        },
+                    },
+                    {
+                        "name": "long-prompt",
+                        "match": {"context_tokens": {"min": 32000}},
+                    },
+                    {"name": "vision", "match": {"has_image": True}},
+                    {"name": "text-only", "match": {"has_image": False}},
+                    {"name": "catch-all"},
+                ]
+            }
+        )
+        # contextLength / contextTokens are lowerCamel on the wire; hasImage
+        # is a bool whose False is rendered, not dropped; an empty match
+        # renders as {} (the plugin's catch-all); order is preserved (first
+        # match wins).
+        assert config.to_gateway_rule()["groups"] == [
+            {
+                "name": "vip",
+                "match": {
+                    "headers": [{"name": "x-api-key", "prefix": "sk-vip-*"}],
+                    "contextLength": {"min": 65536},
+                },
+            },
+            {"name": "long-prompt", "match": {"contextTokens": {"min": 32000}}},
+            {"name": "vision", "match": {"hasImage": True}},
+            {"name": "text-only", "match": {"hasImage": False}},
+            {"name": "catch-all", "match": {}},
+        ]
+
+    def test_no_groups_renders_no_key(self):
+        assert "groups" not in LBPolicyConfig.model_validate({}).to_gateway_rule()
+
+    # stored policy key -> the matchRule key the wasm plugin reads
+    KEYS = {
+        "max_reselections": "maxReselections",
+        "fallback_max_reselections": "fallbackMaxReselections",
+    }
+
+    @pytest.mark.parametrize("key", ["max_reselections", "fallback_max_reselections"])
+    @pytest.mark.parametrize("bad", [-1, 101, 2.5, "three"])
+    def test_reselection_bounds(self, key, bad):
+        with pytest.raises(ValidationError):
+            LBPolicyConfig.model_validate({key: bad})
+
+    @pytest.mark.parametrize("key", ["max_reselections", "fallback_max_reselections"])
+    def test_reselection_zero_is_a_configured_value(self, key):
+        # 0 is legal and means "do not re-select this tier"; the plugin
+        # reads it from the matchRule, so it must be rendered, not dropped.
+        config = LBPolicyConfig.model_validate({key: 0})
+        assert getattr(config, key) == 0
+        assert config.to_gateway_rule()[self.KEYS[key]] == 0
+
+    def test_reselection_unset_takes_the_callers_default(self):
+        # Unset is not 0: the reconciler passes the adaptive default it
+        # computed from the route's candidates, and the rendered rule says
+        # exactly that -- a route's numbers must be readable off its rule,
+        # never left to the plugin's compiled-in value. A plain call has no
+        # route to compute from and states 0; explicit 0 outranks any
+        # default; the fallback tier has no adaptive default at all.
+        rule = LBPolicyConfig.model_validate({}).to_gateway_rule(
+            default_max_reselections=3
+        )
+        assert rule["maxReselections"] == 3
+        assert rule["fallbackMaxReselections"] == 0
+        assert (
+            LBPolicyConfig.model_validate({}).to_gateway_rule()["maxReselections"] == 0
+        )
+        off = LBPolicyConfig.model_validate({"max_reselections": 0})
+        assert off.to_gateway_rule(default_max_reselections=3)["maxReselections"] == 0
+
+    def test_reselection_reaches_the_wasm_rule(self):
+        config = LBPolicyConfig.model_validate(
+            {"max_reselections": 3, "fallback_max_reselections": 1}
+        )
+        rule = config.to_gateway_rule()
+        assert rule["maxReselections"] == 3
+        assert rule["fallbackMaxReselections"] == 1
+        assert "max_retries" not in rule
+
+    def test_safety_valve_covers_the_plugin_budgets(self):
+        # The valve is 2 + both budgets: the hop into the fallback tier and
+        # the pass on which the plugin answers an exhausted request itself,
+        # plus one per re-selection. A default route gets the deployment
+        # default, not 2.
+        from gpustack.routes.plugins.lb.reconciler import _ensure_envoy_filter
+
+        written = {}
+
+        class _Api:
+            async def create_envoyfilter(self, namespace, body):
+                written["body"] = body
+
+        import asyncio
+
+        asyncio.run(
+            _ensure_envoy_filter(
+                namespace="ns",
+                ingress_name="ai-route-route-2.internal",
+                istio_networking_api=_Api(),
+                present=True,
+                max_internal_redirects=2 + 3 + 1,
+            )
+        )
+        action = (
+            written["body"]
+            .spec.configPatches[1]
+            .patch.value["typed_per_filter_config"][
+                "envoy.filters.http.custom_response"
+            ]["value"]["custom_response_matcher"]["matcher_list"]["matchers"][0][
+                "on_match"
+            ][
+                "action"
+            ][
+                "typed_config"
+            ][
+                "value"
+            ]
+        )
+        assert action["max_internal_redirects"] == 6
+
+    def test_keep_groups_narrows_definitions(self):
+        # A definition no target lists is left out so the plugin config
+        # says exactly what is in force; None keeps every definition.
+        config = LBPolicyConfig.model_validate(
+            {"groups": [{"name": "vip"}, {"name": "ghost"}]}
+        )
+        rendered = config.to_gateway_rule(keep_groups={"vip"})["groups"]
+        assert [group["name"] for group in rendered] == ["vip"]
+        assert "groups" not in config.to_gateway_rule(keep_groups=set())
+        assert len(config.to_gateway_rule()["groups"]) == 2
+        assert config.group_names() == {"vip", "ghost"}
+
     def test_weight_omitted_when_unset_or_zero(self):
         # weight presence is the weighted-dice vs capability-scoring
         # switch; 0 means "unset" here, matching the column default.
@@ -189,18 +409,331 @@ class TestRenderRoute:
                 candidates, _ = asyncio.run(render_route(None, route))
             assert [c["weight"] for c in candidates] == expected
 
+    def test_fallback_target_renders_as_fallback_tier(self):
+        # A fallback-declared target renders as a candidate carrying
+        # fallback: true and NO weight (the tier is ordinal, after the
+        # main pool), so the gateway plugin keeps it out of normal
+        # selection entirely; a mixed weighted main pool plus an
+        # unweighted fallback target stays legal.
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from gpustack.routes.plugins.lb import reconciler
+        from gpustack.routes.plugins.lb.reconciler import render_route
+        from gpustack.schemas.model_routes import (
+            ModelRoute,
+            ModelRouteTarget,
+            TargetStateEnum,
+        )
+
+        def _registry(name):
+            return SimpleNamespace(port=80, get_service_name=lambda: name)
+
+        async def destinations(session, target):
+            return [(1, f"m{target.id}", _registry(f"model-{target.id}.static"))]
+
+        route = ModelRoute(id=1, name="r", targets=0, ready_targets=0)
+        targets = [
+            ModelRouteTarget(
+                id=1,
+                name="main",
+                route_name="r",
+                route_id=1,
+                weight=100,
+                state=TargetStateEnum.ACTIVE,
+            ),
+            ModelRouteTarget(
+                id=2,
+                name="fb",
+                route_name="r",
+                route_id=1,
+                weight=None,
+                state=TargetStateEnum.ACTIVE,
+                fallback_status_codes=["5xx"],
+            ),
+        ]
+
+        async def shim(cls, session, field=None, value=None, _targets=targets):
+            return _targets
+
+        with (
+            patch.object(ModelRouteTarget, "all_by_field", classmethod(shim)),
+            patch.object(reconciler, "_destinations_for_target", destinations),
+        ):
+            candidates, mappers = asyncio.run(render_route(None, route))
+
+        assert len(candidates) == 2
+        fb = [c for c in candidates if c["targetId"] == "2"]
+        assert len(fb) == 1
+        assert fb[0]["fallback"] is True
+        assert "weight" not in fb[0]
+        main = [c for c in candidates if c["targetId"] == "1"]
+        assert "fallback" not in main[0]
+        assert main[0]["weight"] == 100
+        # The fallback target still gets its model rewrite group.
+        assert "2" in mappers
+
+
+class TestRenderTargetGroups:
+    """A target's ``groups`` ride its candidates. Only names the route
+    defines reach the plugin — it rejects the whole matchRule on an
+    unknown name — so a dangling membership is dropped with a warning
+    instead of taking the route's LB down."""
+
+    def _render(self, route, targets):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from gpustack.routes.plugins.lb import reconciler
+        from gpustack.routes.plugins.lb.reconciler import render_route
+
+        def _registry(name):
+            return SimpleNamespace(port=80, get_service_name=lambda: name)
+
+        async def destinations(session, target):
+            return [(1, f"m{target.id}", _registry(f"model-{target.id}.static"))]
+
+        async def shim(cls, session, field=None, value=None, _targets=targets):
+            return _targets
+
+        with (
+            patch.object(ModelRouteTarget, "all_by_field", classmethod(shim)),
+            patch.object(reconciler, "_destinations_for_target", destinations),
+        ):
+            return asyncio.run(render_route(None, route))
+
+    @staticmethod
+    def _target(id, weight=100, groups=None, fallback=False):
+        return ModelRouteTarget(
+            id=id,
+            name=f"t{id}",
+            route_name="r",
+            route_id=1,
+            weight=weight,
+            state=TargetStateEnum.ACTIVE,
+            groups=groups,
+            fallback_status_codes=["429"] if fallback else None,
+        )
+
+    def test_fallback_target_takes_part_in_no_group(self, caplog):
+        # The fallback tier is entered whatever group matched, so a fallback
+        # candidate carries no membership: a group narrows the main tier,
+        # and one listed by a fallback candidate would exclude it from a
+        # matched request's pool before the tier is reached. The
+        # configuration is ignored and named in the log.
+        route = ModelRoute(
+            id=1,
+            name="r",
+            targets=0,
+            ready_targets=0,
+            meta={"lb": {"groups": [{"name": "vip"}]}},
+        )
+        targets = [
+            self._target(1, groups=["vip"]),
+            self._target(2, groups=["vip"], fallback=True),
+        ]
+        with caplog.at_level(
+            logging.WARNING, logger="gpustack.routes.plugins.lb.reconciler"
+        ):
+            candidates, _ = self._render(route, targets)
+        by_id = {candidate["targetId"]: candidate for candidate in candidates}
+        assert by_id["1"]["groups"] == ["vip"]
+        assert by_id["2"]["fallback"] is True
+        assert "groups" not in by_id["2"]
+        assert "fallback target 2 lists LB group(s) 'vip'" in caplog.text
+
+    def test_fallback_replicas_do_not_rescale_main_weights(self):
+        # Fallback targets take no share of the weights, so their endpoint
+        # count stays out of the LCM: a fallback model scaled 1 -> 3
+        # replicas must leave every main-tier candidate's rendered weight
+        # alone, rather than churning the rule on each replica change.
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from gpustack.routes.plugins.lb import reconciler
+        from gpustack.routes.plugins.lb.reconciler import render_route
+
+        def _registry(name):
+            return SimpleNamespace(port=80, get_service_name=lambda: name)
+
+        async def destinations(session, target):
+            if target.fallback_status_codes:
+                return [(i, "mf", _registry(f"model-f-{i}.static")) for i in range(3)]
+            return [(1, f"m{target.id}", _registry(f"model-{target.id}.static"))]
+
+        targets = [
+            self._target(1, weight=1),
+            self._target(2, weight=2),
+            self._target(3, fallback=True),
+        ]
+
+        async def shim(cls, session, field=None, value=None):
+            return targets
+
+        route = ModelRoute(id=1, name="r", targets=0, ready_targets=0)
+        with (
+            patch.object(ModelRouteTarget, "all_by_field", classmethod(shim)),
+            patch.object(reconciler, "_destinations_for_target", destinations),
+        ):
+            candidates, _ = asyncio.run(render_route(None, route))
+        weights = {c["targetId"]: c.get("weight") for c in candidates}
+        assert weights == {"1": 1, "2": 2, "3": None}
+
+    def test_target_groups_ride_the_candidate(self):
+        route = ModelRoute(
+            id=1,
+            name="r",
+            targets=0,
+            ready_targets=0,
+            meta={"lb": {"groups": [{"name": "vip"}, {"name": "long"}]}},
+        )
+        targets = [
+            self._target(1, 50, groups=["vip", "long"]),
+            self._target(2, 50),
+        ]
+        candidates, _ = self._render(route, targets)
+        by_id = {candidate["targetId"]: candidate for candidate in candidates}
+        assert by_id["1"]["groups"] == ["vip", "long"]
+        # Absent means "in no group"; an empty list is not rendered.
+        assert "groups" not in by_id["2"]
+
+    def test_dangling_target_group_dropped_with_warning(self, caplog):
+        route = ModelRoute(
+            id=1,
+            name="r",
+            targets=0,
+            ready_targets=0,
+            meta={"lb": {"groups": [{"name": "vip"}]}},
+        )
+        targets = [self._target(1, groups=["vip", "ghost"])]
+        with caplog.at_level(
+            logging.WARNING, logger="gpustack.routes.plugins.lb.reconciler"
+        ):
+            candidates, _ = self._render(route, targets)
+        assert candidates[0]["groups"] == ["vip"]
+        assert "ghost" in caplog.text
+
+    def test_memberships_without_definitions_are_all_dropped(self):
+        # A route that defines no groups keeps serving: the memberships
+        # are ignored (with a warning), never rendered for the plugin to
+        # reject.
+        route = ModelRoute(id=1, name="r", targets=0, ready_targets=0)
+        candidates, _ = self._render(route, [self._target(1, groups=["vip"])])
+        assert "groups" not in candidates[0]
+
+
+class _LiveFilterApi:
+    """istio networking API answering the staging probe with a filter in
+    the given shape: absent (404), plain, or a redirect typed by its
+    predicate input, carrying the published valve and pool annotation."""
+
+    def __init__(self, state, valve=0, provider=None):
+        self.state = state
+        self.valve = valve
+        # provider=None leaves the pool annotation off entirely: the
+        # pre-annotation reading of an upgraded cluster.
+        self.provider = provider
+
+    async def get_envoyfilter(self, namespace, name):
+        from kubernetes_asyncio.client import ApiException
+
+        if self.state == "absent":
+            raise ApiException(status=404, reason="gone")
+        metadata = {}
+        if self.provider is not None:
+            metadata["annotations"] = {
+                "gpustack.ai/lb-pool": "provider" if self.provider else "instances"
+            }
+        if self.state == "plain":
+            # cluster_header patch only: no custom_response yet.
+            return {
+                "metadata": metadata,
+                "spec": {
+                    "configPatches": [
+                        {"patch": {"value": {"route": {"cluster_header": "x"}}}}
+                    ]
+                },
+            }
+        # A live redirect patch, typed by its trigger: the exact code
+        # rides HttpResponseStatusCodeMatchInput, the classes ride the
+        # Class input -- the probe classifies on these, and reads the
+        # published valve off the redirect policy.
+        input_type = (
+            "HttpResponseStatusCodeMatchInput"
+            if self.state == "redirect503"
+            else "HttpResponseStatusCodeClassMatchInput"
+        )
+        return {
+            "metadata": metadata,
+            "spec": {
+                "configPatches": [
+                    {"patch": {"value": {"route": {"cluster_header": "x"}}}},
+                    {
+                        "patch": {
+                            "value": {
+                                "typed_per_filter_config": {
+                                    "envoy.filters.http.custom_response": {
+                                        "@type": input_type,
+                                        "value": {
+                                            "custom_response_matcher": {
+                                                "on_match": {
+                                                    "action": {
+                                                        "value": {
+                                                            "max_internal_redirects": (
+                                                                self.valve
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    },
+                ]
+            },
+        }
+
 
 class TestSyncModelRouteLb:
     """The LB matchRule is declared on the collector, not written
     directly: one declaration for the shared CR (upsert when candidates
     render, strip otherwise), the EnvoyFilter written directly."""
 
-    def _run(self, monkeypatch, rendered, meta=None, delete=False):
+    def _run(
+        self,
+        monkeypatch,
+        rendered,
+        meta=None,
+        delete=False,
+        candidates=None,
+        targets=None,
+        fresh=None,
+        filter_state="absent",
+        filter_valve=0,
+        filter_provider=None,
+        api=None,
+    ) -> None:
         import asyncio
+
+        from datetime import datetime
+
+        from types import SimpleNamespace
 
         from gpustack.routes.plugins.artifacts import RouteArtifactCollector
         from gpustack.routes.plugins.lb import reconciler as rec
         from gpustack.schemas.model_routes import ModelRoute
+
+        rendered_candidates = (
+            candidates
+            if candidates is not None
+            else ([{"cluster": "c"}] if rendered else [])
+        )
 
         class _Cfg:
             gateway_namespace = "ns"
@@ -218,24 +751,78 @@ class TestSyncModelRouteLb:
         envoy_filter_present = []
 
         async def fake_one_by_id(cls, session, id, **kw):
+            # What a fresh read finds once the row is gone: nothing at all,
+            # or the soft-deleted row.
+            if fresh == "missing":
+                return None
+            if fresh == "deleted":
+                gone = ModelRoute(id=1, name="r", targets=0, ready_targets=0, meta=meta)
+                gone.deleted_at = datetime(2026, 12, 14)
+                return gone
             return route
 
         async def fake_render(session, route):
-            return ([{"cluster": "c"}], {"10": {"*": "m"}}) if rendered else None
+            if not rendered:
+                return None
+            return (
+                candidates if candidates is not None else [{"cluster": "c"}],
+                {"10": {"*": "m"}},
+            )
 
-        async def fake_filter(namespace, ingress_name, istio_networking_api, present):
-            envoy_filter_present.append(present)
+        async def fake_targets(cls, session, field, value, **kw):
+            # The group definitions are narrowed to the names the target
+            # rows list; absent explicit rows, every candidate stands for
+            # one live target with the same membership.
+            if targets is not None:
+                return targets
+            return [
+                SimpleNamespace(
+                    id=i,
+                    deleted_at=None,
+                    groups=c.get("groups"),
+                    fallback_status_codes=None,
+                )
+                for i, c in enumerate(rendered_candidates)
+            ]
+
+        async def fake_filter(
+            namespace,
+            ingress_name,
+            istio_networking_api,
+            present,
+            max_internal_redirects=None,
+            reselect=True,
+            reentry_status_codes=None,
+            pool_has_provider=False,
+        ):
+            write_order.append("filter")
+            envoy_filter_present.append(
+                (
+                    present,
+                    max_internal_redirects,
+                    reselect,
+                    reentry_status_codes,
+                )
+            )
 
         monkeypatch.setattr(rec.ModelRoute, "one_by_id", classmethod(fake_one_by_id))
+        monkeypatch.setattr(
+            rec.ModelRouteTarget, "all_by_field", classmethod(fake_targets)
+        )
         monkeypatch.setattr(rec, "render_route", fake_render)
         monkeypatch.setattr(rec, "_ensure_envoy_filter", fake_filter)
 
         collector = RouteArtifactCollector()
+        # Shared with the fakes so an aborting pass (a raised probe)
+        # leaves the partial order visible to the test, not the prior one.
+        self.write_order = []
+        write_order = self.write_order
 
         # The restricted flush inside sync_model_route_lb now runs for a
         # local collector too (the create-direction ordering); these
         # tests assert the declarations, so the k8s write is stubbed.
         async def fake_flush(self, cfg, extensions_api, only_cr=None):
+            write_order.append("flush")
             return None
 
         monkeypatch.setattr(RouteArtifactCollector, "flush", fake_flush)
@@ -244,12 +831,14 @@ class TestSyncModelRouteLb:
                 cfg=_Cfg(),
                 session=None,
                 collector=collector,
-                istio_networking_api=object(),
+                istio_networking_api=api
+                or _LiveFilterApi(filter_state, filter_valve, filter_provider),
                 model_route=route,
                 ingress_name="ai-route-route-1.internal",
                 event_is_delete=delete,
             )
         )
+        self.write_order = list(write_order)
         return collector, envoy_filter_present
 
     def _updates(self, collector):
@@ -264,7 +853,364 @@ class TestSyncModelRouteLb:
         assert updates[0].ingresses == ["ai-route-route-1.internal"]
         assert updates[0].rules[0].config["candidates"] == [{"cluster": "c"}]
         assert updates[0].create_base is None  # missing CR is not recreated
-        assert filters == [True]
+        # No policy section and one cluster: the adaptive default is 0
+        # (nothing to move to), so no redirect policy -- and the budgets
+        # are still stated.
+        assert filters == [(True, None, False, ["503"])]
+        config = updates[0].rules[0].config
+        assert config["maxReselections"] == 0
+        assert config["fallbackMaxReselections"] == 0
+
+    def test_safety_valve_is_sized_from_the_budgets(self, monkeypatch):
+        # With a policy on the route the valve is 2 + both budgets (the
+        # fallback-entry hop and the terminal pass, plus one per
+        # re-selection), and the budgets themselves ride the rendered rule
+        # for the wasm plugin. Two main-tier clusters: the budget has a
+        # cluster to move to.
+        collector, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            meta={"lb": {"max_reselections": 2, "fallback_max_reselections": 4}},
+            candidates=[
+                {"cluster": "c", "targetId": "1"},
+                {"cluster": "d", "targetId": "2"},
+            ],
+        )
+        updates = self._updates(collector)
+        config = updates[0].rules[0].config
+        assert config["maxReselections"] == 2
+        assert config["fallbackMaxReselections"] == 4
+        assert filters == [(True, 8, True, ["503"])]
+
+    def test_redirect_policy_only_where_there_is_reselection(self, monkeypatch):
+        # A re-entry with nowhere to move the request ends in the plugin's
+        # no_candidate 503, so the redirect policy must stay off there:
+        # the upstream's own 4xx/5xx (an over-long prompt's 400, a
+        # provider's 401, a 429) has to reach the client. It goes on for a
+        # route with a fallback-tier candidate, or with an effective
+        # main-tier budget and a second main CLUSTER to move to -- the
+        # plugin dispatches per cluster, so one target's instances are a
+        # re-selection pool among themselves. Without a fallback tier the
+        # trigger is the connectivity code 503; with one the builder's
+        # 4xx/5xx classes stand, since entering the tier is those failures'
+        # answer. The valve follows the effective budgets.
+        one = [{"cluster": "c", "targetId": "1"}]
+        two = one + [{"cluster": "d", "targetId": "2"}]
+        same_target = one + [{"cluster": "e", "targetId": "1"}]
+        with_fallback = one + [{"cluster": "f", "targetId": "3", "fallback": True}]
+        budget = {"lb": {"max_reselections": 1}}
+        cases = [
+            (dict(rendered=True), (True, None, False, ["503"])),
+            (dict(rendered=True, meta={"lb": {}}), (True, None, False, ["503"])),
+            (
+                dict(rendered=True, meta=budget, candidates=one),
+                (True, None, False, ["503"]),
+            ),
+            (
+                dict(rendered=True, meta=budget, candidates=two),
+                (True, 3, True, ["503"]),
+            ),
+            (dict(rendered=True, candidates=with_fallback), (True, 2, True, None)),
+        ]
+        for kwargs, expected in cases:
+            _, filters = self._run(monkeypatch, **kwargs)
+            assert filters == [expected], kwargs
+
+        # The same-target pair re-selects too: the gate is a second
+        # CLUSTER, not a second target -- one model route target with two
+        # instance clusters is a drainable pool.
+        _, filters = self._run(monkeypatch, rendered=True, candidates=same_target)
+        assert filters == [(True, 3, True, ["503"])]
+
+    def test_multi_cluster_route_defaults_to_reselection(self, monkeypatch):
+        # The scale-up race: a route whose instances are clusters of ONE
+        # model target, no policy section. The adaptive budget drains the
+        # main pool (clusters - 1) so a connectivity failure re-enters and
+        # a healthy peer answers, and the redirect rides the 503 trigger
+        # alone -- a deterministic 400/500 must still reach the client.
+        four = [{"cluster": f"c{i}", "targetId": "1"} for i in range(1, 5)]
+        collector, filters = self._run(monkeypatch, rendered=True, candidates=four)
+        config = self._updates(collector)[0].rules[0].config
+        assert config["maxReselections"] == 3
+        assert config["fallbackMaxReselections"] == 0
+        # valve: 2 + 3 + 0
+        assert filters == [(True, 5, True, ["503"])]
+
+    def test_narrow_trigger_installs_before_the_pool(self, monkeypatch):
+        # The exact-503 trigger can never mask an application error, so
+        # installing it may run ahead of the rule: plain -> 503 is the
+        # first scale-up (dispatches into not-yet-created clusters get
+        # their re-entry before the pool appears), and class -> 503 is a
+        # fallback tier being removed (the wide trigger must be withdrawn
+        # before the tier-less pool is published, or a deterministic 400
+        # drains and answers as no_candidate).
+        four = [{"cluster": f"c{i}", "targetId": "1"} for i in range(1, 5)]
+        self._run(monkeypatch, rendered=True, candidates=four, filter_state="plain")
+        assert self.write_order == ["filter", "flush"]
+
+        self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=four,
+            filter_state="redirectclass",
+        )
+        assert self.write_order == ["filter", "flush"]
+
+    def test_wide_and_withdrawing_transitions_follow_the_pool(self, monkeypatch):
+        # Initial switch (no filter): candidates must precede the
+        # cluster_header. A class trigger never runs ahead of the pool
+        # that answers it: adding a first fallback to a PLAIN route (the
+        # 400 would mask on a tier-less pool) and widening an existing
+        # 503 redirect to classes both flush first. Scale-down keeps
+        # rule-first too: the pool contracts while dispatches into the
+        # retiring cluster still have their (503-only) re-entry.
+        one = [{"cluster": "c", "targetId": "1"}]
+        two = one + [{"cluster": "d", "targetId": "1"}]
+        with_fallback = two + [{"cluster": "f", "targetId": "3", "fallback": True}]
+        cases = [
+            dict(candidates=two, filter_state="absent"),
+            dict(candidates=with_fallback, filter_state="plain"),
+            # live 503 with valve 3: the class install's new valve is
+            # 2+0+0=2 (fallback routes keep the drain default off), so
+            # nothing grows and the widening stays rule-first.
+            dict(
+                candidates=with_fallback,
+                filter_state="redirect503",
+                filter_valve=3,
+            ),
+            dict(
+                candidates=one,
+                meta={"lb": {"max_reselections": 0}},
+                filter_state="redirect503",
+            ),
+        ]
+        for kwargs in cases:
+            self._run(monkeypatch, rendered=True, **kwargs)
+            assert self.write_order == ["flush", "filter"], kwargs
+
+    def test_withdrawing_a_wide_trigger_runs_ahead_of_the_rule(self, monkeypatch):
+        # Coverage removal from a class redirect splits by what remains:
+        # a route that keeps no re-selection at all must lose the wide
+        # trigger before the no-fallback rule publishes (400 masking),
+        # while the 503-only withdrawal path of the narrow tests covers
+        # the rest.
+        one = [{"cluster": "c", "targetId": "1"}]
+        self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=one,
+            filter_state="redirectclass",
+        )
+        assert self.write_order == ["filter", "flush"]
+
+    def test_published_provider_pool_blocks_the_plain_staging(self, monkeypatch):
+        # A route whose LIVE rule still carries a provider (its filter
+        # annotation says so) must not get the narrow trigger staged: the
+        # old zero-budget rule would answer the provider's genuine 503s
+        # (load-sheds with Retry-After) with no_candidate until the new
+        # rule lands. Rule-first, the window costs only the transient
+        # visible 503 that predated this change.
+        four = [{"cluster": f"c{i}", "targetId": "1"} for i in range(1, 5)]
+        self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=four,
+            filter_state="plain",
+            filter_provider=True,
+        )
+        assert self.write_order == ["flush", "filter"]
+        # The same live state with the instances annotation -- or with no
+        # annotation at all (a pre-upgrade cluster, read instances-only) --
+        # stages.
+        self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=four,
+            filter_state="plain",
+            filter_provider=False,
+        )
+        assert self.write_order == ["filter", "flush"]
+        self._run(monkeypatch, rendered=True, candidates=four, filter_state="plain")
+        assert self.write_order == ["filter", "flush"]
+
+    def test_valve_growth_runs_ahead_of_the_larger_pool(self, monkeypatch):
+        # 2 -> 6 clusters on a draining route: publishing maxReselections=5
+        # while the live valve still caps at 3 surfaces 503s before the
+        # chain can reach the healthy fifth or sixth candidate, so the
+        # bigger valve lands first. An equal valve keeps rule-first.
+        six = [{"cluster": f"c{i}", "targetId": "1"} for i in range(1, 7)]
+        two = six[:2]
+        self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=six,
+            filter_state="redirect503",
+            filter_valve=3,
+        )
+        assert self.write_order == ["filter", "flush"]
+        self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=two,
+            filter_state="redirect503",
+            filter_valve=7,
+        )
+        assert self.write_order == ["flush", "filter"]
+
+    def test_unanswerable_probe_aborts_the_pass(self, monkeypatch):
+        # A probe that times out or 5xxs must not guess: guessing absent
+        # flushes a tier-less rule under a possibly-live wide matcher
+        # (application errors drain into no_candidate), and the failed
+        # filter write would leave that mismatch until a later event.
+        # The raise propagates -- dispatch_route_reconcile aborts the
+        # pass, so NEITHER resource is written and the retry starts from
+        # a fresh probe. A confirmed 404 still reads as absent above.
+        from kubernetes_asyncio.client import ApiException
+
+        class _TimeoutApi:
+            async def get_envoyfilter(self, namespace, name):
+                raise ApiException(status=504, reason="gateway timeout")
+
+        four = [{"cluster": f"c{i}", "targetId": "1"} for i in range(1, 5)]
+        with pytest.raises(ApiException):
+            self._run(
+                monkeypatch,
+                rendered=True,
+                candidates=four,
+                api=_TimeoutApi(),
+            )
+        assert self.write_order == []
+
+    def test_ceiling_prewrite_widens_the_predicate_only_after_the_rule(
+        self, monkeypatch
+    ):
+        # Fallback added to a draining 503 route with a growing ceiling:
+        # the ceiling must accommodate the new budgets before the rule
+        # takes effect, but the class widening must trail the tier
+        # candidates the flush publishes -- so the pass writes twice,
+        # 503-armed first, classes last, with the flush between.
+        two = [{"cluster": "c", "targetId": "1"}, {"cluster": "d", "targetId": "1"}]
+        with_fb = two + [
+            {"cluster": "f", "targetId": "3", "fallback": True},
+            {"cluster": "g", "targetId": "4", "fallback": True},
+        ]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=with_fb,
+            meta={"lb": {"fallback_max_reselections": 3}},
+            filter_state="redirect503",
+            filter_valve=3,
+        )
+        assert self.write_order == ["filter", "flush", "filter"]
+        # first write: narrow predicate, grown valve (2 + main budget 0
+        # (fallback route keeps the drain default off) + 3 fb = 5 > 3);
+        # second write: the class trigger, same ceiling.
+        assert filters[0] == (True, 5, True, ["503"])
+        assert filters[1] == (True, 5, True, None)
+
+    def test_staged_narrowing_keeps_the_larger_valve(self, monkeypatch):
+        # Fallback tier removed while the new main budget is smaller: the
+        # staged write runs ahead of the rule, and a ceiling below the
+        # live one would truncate the chains the PUBLISHED budgets still
+        # walk (a 503 chain that should reach the fourth fallback
+        # candidate surfaces instead). The staged valve takes the max;
+        # the rule-first write of a later event shrinks it back.
+        two = [{"cluster": "c", "targetId": "1"}, {"cluster": "d", "targetId": "1"}]
+        _, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=two,
+            filter_state="redirectclass",
+            filter_valve=5,
+        )
+        # new_valve would be 2 + 1 = 3; staged keeps the live 5.
+        assert filters == [(True, 5, True, ["503"])]
+        assert self.write_order == ["filter", "flush"]
+
+    def test_provider_joining_a_draining_pool_withdraws_the_trigger_first(
+        self, monkeypatch
+    ):
+        # Adding a provider to an already-draining pool: the new rule
+        # turns re-selection off (provider pools keep the opt-in), and
+        # while it sits under the live 503 trigger the provider's genuine
+        # load-shed would drain into no_candidate. The redirect goes
+        # first; the window costs one transient visible 503 (the old
+        # behavior), never a masked one.
+        with_provider = [{"cluster": "c", "targetId": "1"}] + [
+            {"cluster": "p", "targetId": "2", "kind": "provider"}
+        ]
+        self._run(
+            monkeypatch,
+            rendered=True,
+            candidates=with_provider,
+            filter_state="redirect503",
+            filter_valve=3,
+        )
+        assert self.write_order == ["filter", "flush"]
+
+    def test_provider_pool_keeps_the_drain_default_off(self, monkeypatch):
+        # A provider candidate answers with real application 503s (a
+        # load-shed with a backoff hint), and the predicate cannot tell
+        # them from Envoy's connectivity 503s on the bundled Envoy -- so
+        # the drain default stays with managed-instance pools, and a pool
+        # touching a provider behaves exactly as before: budgets 0, no
+        # redirect, an explicit budget still installs the chain.
+        provider = [{"cluster": "p", "targetId": "1", "kind": "provider"}]
+        mixed = [{"cluster": "c", "targetId": "1"}] + provider
+        collector, filters = self._run(monkeypatch, rendered=True, candidates=mixed)
+        config = self._updates(collector)[0].rules[0].config
+        assert config["maxReselections"] == 0
+        assert filters == [(True, None, False, ["503"])]
+
+        collector, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            meta={"lb": {"max_reselections": 1}},
+            candidates=mixed,
+        )
+        assert filters == [(True, 3, True, ["503"])]
+
+    def test_fallback_tier_route_keeps_failover_default(self, monkeypatch):
+        # Configuring a fallback tier says the first failure belongs there:
+        # the adaptive budget stays off, the class trigger stands, and an
+        # explicit budget still overrides.
+        one = [{"cluster": "c", "targetId": "1"}]
+        with_fallback = (
+            one
+            + [{"cluster": "d", "targetId": "1"}]
+            + [{"cluster": "f", "targetId": "3", "fallback": True}]
+        )
+        collector, filters = self._run(
+            monkeypatch, rendered=True, candidates=with_fallback
+        )
+        config = self._updates(collector)[0].rules[0].config
+        assert config["maxReselections"] == 0
+        assert filters == [(True, 2, True, None)]
+
+        collector, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            meta={"lb": {"max_reselections": 2}},
+            candidates=with_fallback,
+        )
+        config = self._updates(collector)[0].rules[0].config
+        assert config["maxReselections"] == 2
+        assert filters == [(True, 4, True, None)]
+
+    def test_explicit_zero_reselection_overrides_the_default(self, monkeypatch):
+        # 0 is a decision, not an absence: a four-cluster route that sets
+        # it explicitly runs with no redirect policy at all.
+        four = [{"cluster": f"c{i}", "targetId": "1"} for i in range(1, 5)]
+        collector, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            meta={"lb": {"max_reselections": 0}},
+            candidates=four,
+        )
+        config = self._updates(collector)[0].rules[0].config
+        assert config["maxReselections"] == 0
+        assert filters == [(True, None, False, ["503"])]
 
     def test_policy_knobs_ride_the_rendered_rule(self, monkeypatch):
         # health/reject/maxBodyBytes reach the gateway through the same
@@ -285,15 +1231,99 @@ class TestSyncModelRouteLb:
         assert config["health"] == {"unhealthyThreshold": 3}
         assert config["reject"] == {"status": 503, "message": "busy"}
 
+    def test_unreferenced_group_definition_not_rendered(self, monkeypatch, caplog):
+        # The reconciler sees which names the rendered candidates list; a
+        # definition nothing joins is dropped so the plugin config says
+        # exactly what is in force, and the log names it.
+        collector, _ = self._run(
+            monkeypatch,
+            rendered=True,
+            meta={"lb": {"groups": [{"name": "vip"}, {"name": "ghost"}]}},
+            candidates=[{"cluster": "c", "groups": ["vip"]}],
+        )
+        config = self._updates(collector)[0].rules[0].config
+        assert [group["name"] for group in config["groups"]] == ["vip"]
+        assert "ghost" in caplog.text
+
+    def test_no_referenced_group_renders_no_groups_key(self, monkeypatch):
+        collector, _ = self._run(
+            monkeypatch,
+            rendered=True,
+            meta={"lb": {"groups": [{"name": "vip"}]}},
+            candidates=[{"cluster": "c"}],
+        )
+        assert "groups" not in self._updates(collector)[0].rules[0].config
+
+    def test_group_stays_rendered_while_all_its_members_are_down(self, monkeypatch):
+        # Membership is a routing constraint, so it is read from the target
+        # rows, not from the rendered candidates: a target without a usable
+        # destination renders no candidate, and a group dropped with it
+        # would let the requests it narrows fall through to the rest of the
+        # pool. Kept, it selects nothing and the plugin answers no_candidate
+        # until a member is back. A deleted target's rows do not count.
+        from types import SimpleNamespace
+
+        collector, _ = self._run(
+            monkeypatch,
+            rendered=True,
+            meta={
+                "lb": {
+                    "groups": [
+                        {"name": "private"},
+                        {"name": "ghost"},
+                        {"name": "spare"},
+                    ]
+                }
+            },
+            candidates=[{"cluster": "c"}],
+            targets=[
+                SimpleNamespace(
+                    id=1, deleted_at=None, groups=[], fallback_status_codes=None
+                ),
+                SimpleNamespace(
+                    id=2,
+                    deleted_at=None,
+                    groups=["private"],
+                    fallback_status_codes=None,
+                ),
+                SimpleNamespace(
+                    id=3,
+                    deleted_at="2026-12-14",
+                    groups=["ghost"],
+                    fallback_status_codes=None,
+                ),
+                # Fallback targets never take part in groups: a name only
+                # they list selects nothing and is not rendered.
+                SimpleNamespace(
+                    id=4,
+                    deleted_at=None,
+                    groups=["spare"],
+                    fallback_status_codes=["429"],
+                ),
+            ],
+        )
+        config = self._updates(collector)[0].rules[0].config
+        assert [group["name"] for group in config["groups"]] == ["private"]
+
     def test_unusable_route_declares_strip(self, monkeypatch):
         collector, filters = self._run(monkeypatch, rendered=False)
         assert self._updates(collector)[0].rules == []
-        assert filters == [False]
+        assert filters == [(False, None, False, None)]
 
     def test_delete_event_declares_strip(self, monkeypatch):
         collector, filters = self._run(monkeypatch, rendered=True, delete=True)
         assert self._updates(collector)[0].rules == []
-        assert filters == [False]
+        assert filters == [(False, None, False, None)]
+
+    def test_route_gone_since_the_event_declares_strip(self, monkeypatch):
+        # The event object outlives its row when a delete fires after the
+        # event was queued. The render reads the fresh row only, so no
+        # candidates, matchRule or EnvoyFilter are published for a route
+        # that no longer exists.
+        for fresh in ("missing", "deleted"):
+            collector, filters = self._run(monkeypatch, rendered=True, fresh=fresh)
+            assert self._updates(collector)[0].rules == [], fresh
+            assert filters == [(False, None, False, None)], fresh
 
     def test_disabled_policy_declares_strip(self, monkeypatch):
         collector, _ = self._run(
@@ -328,17 +1358,307 @@ class TestSyncModelRouteLb:
 
 
 class TestEnvoyFilter:
+    # One filter per LB route, both patches addressed to that route: the
+    # cluster_header the plugin selects through, and the re-selection
+    # custom_response (the fallback plugin's legacy filter is removed, see
+    # its own tests).
     def test_names_and_shape(self):
         assert envoy_filter_name("ai-route-route-2.internal") == (
             "gpustack-lb-ai-route-route-2.internal"
         )
-        body = cluster_header_envoy_filter("n", "ns", "ai-route-route-2.internal")
-        patch = body.spec.configPatches[0]
-        route_match = patch.match.routeConfiguration.vhost.route
-        assert route_match.name == "ai-route-route-2.internal"
-        assert patch.patch.value == {
+        body = lb_route_envoy_filter("n", "ns", "ai-route-route-2.internal")
+        cluster_patch, redirect_patch = body.spec.configPatches
+        for patch in (cluster_patch, redirect_patch):
+            route_match = patch.match.routeConfiguration.vhost.route
+            assert route_match.name == "ai-route-route-2.internal"
+        assert cluster_patch.patch.value == {
             "route": {"cluster_header": "x-higress-target-cluster"}
         }
+        policy = redirect_patch.patch.value["typed_per_filter_config"][
+            "envoy.filters.http.custom_response"
+        ]["value"]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+        action = policy["on_match"]["action"]["typed_config"]["value"]
+        # The LB variant: no response-side marker, the re-entry marker as a
+        # request header, the deployment default budget when unset.
+        assert action["max_internal_redirects"] == 10
+        assert action["request_headers_to_add"] == [
+            {
+                "append": False,
+                "header": {
+                    "key": "x-higress-fallback-from",
+                    "value": "ai-route-route-2.internal",
+                },
+            }
+        ]
+        assert action["only_redirect_upstream_code"] is False
+
+    def test_reentry_codes_shape_the_status_predicate(self):
+        # The LB re-entry trigger for a route without a fallback tier is
+        # the exact connectivity code: a plain status-code predicate (the
+        # bundled Envoy is 1.36, which predates the local-reply matcher
+        # input, so upstream replies share the code and provider pools are
+        # kept out of the drain default by pool composition instead -- see
+        # test_provider_pool_keeps_the_drain_default_off). A class keeps
+        # the class input, and either way the plugin's own rejections are
+        # excluded by header so a rejection is never re-entered.
+        def _predicate(codes):
+            body = lb_route_envoy_filter(
+                "n", "ns", "r.internal", reentry_status_codes=codes
+            )
+            _, redirect_patch = body.spec.configPatches
+            matcher = redirect_patch.patch.value["typed_per_filter_config"][
+                "envoy.filters.http.custom_response"
+            ]["value"]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+            return matcher["predicate"]["and_matcher"]["predicate"]
+
+        status, rejection_exclusion = _predicate(["503"])
+        assert "and_matcher" not in status
+        assert status["single_predicate"]["input"]["typed_config"]["@type"].endswith(
+            "HttpResponseStatusCodeMatchInput"
+        )
+        assert status["single_predicate"]["value_match"] == {"exact": "503"}
+        assert "not_matcher" in rejection_exclusion
+
+        status, _ = _predicate(None)
+        assert status["or_matcher"]["predicate"][0]["single_predicate"]["input"][
+            "typed_config"
+        ]["@type"].endswith("HttpResponseStatusCodeClassMatchInput")
+        assert status["or_matcher"]["predicate"][0]["single_predicate"][
+            "value_match"
+        ] == {"exact": "4xx"}
+
+        status, _ = _predicate(["400", "503"])
+        exacts = [
+            p["single_predicate"]["value_match"]["exact"]
+            for p in status["or_matcher"]["predicate"]
+        ]
+        assert exacts == ["400", "503"]
+
+    def test_budget_reaches_the_redirect_policy(self):
+        from gpustack.routes.plugins.lb.reconciler import _ensure_envoy_filter
+
+        written = {}
+
+        class _Api:
+            async def create_envoyfilter(self, namespace, body):
+                written["body"] = body
+
+        import asyncio
+
+        asyncio.run(
+            _ensure_envoy_filter(
+                namespace="ns",
+                ingress_name="ai-route-route-2.internal",
+                istio_networking_api=_Api(),
+                present=True,
+                max_internal_redirects=3,
+            )
+        )
+        redirect_patch = written["body"].spec.configPatches[1]
+        action = redirect_patch.patch.value["typed_per_filter_config"][
+            "envoy.filters.http.custom_response"
+        ]["value"]["custom_response_matcher"]["matcher_list"]["matchers"][0][
+            "on_match"
+        ][
+            "action"
+        ][
+            "typed_config"
+        ][
+            "value"
+        ]
+        assert action["max_internal_redirects"] == 3
+
+    def test_without_reselection_only_the_cluster_patch(self):
+        # Nothing to re-select to: the redirect policy stays off so the
+        # upstream's own 4xx/5xx reaches the client, and the filter carries
+        # the cluster_header patch alone.
+        body = lb_route_envoy_filter(
+            "n", "ns", "ai-route-route-2.internal", reselect=False
+        )
+        (cluster_patch,) = body.spec.configPatches
+        assert cluster_patch.patch.value == {
+            "route": {"cluster_header": "x-higress-target-cluster"}
+        }
+
+
+class TestFilterUpdate:
+    def test_annotation_only_change_is_reconciled(self):
+        # The pool moved (a provider joined or left) while the redirect
+        # stayed identical: comparing only the spec would skip the write
+        # and leave the staging probe reading a stale composition forever
+        # -- the exact misreading that makes a later transition stage a
+        # 503 matcher over a still-published provider pool.
+        import asyncio
+
+        from kubernetes_asyncio.client import ApiException
+
+        from gpustack.routes.plugins.lb.reconciler import _ensure_envoy_filter
+
+        desired = lb_route_envoy_filter(
+            "n",
+            "ns",
+            "r.internal",
+            max_internal_redirects=3,
+            reselect=True,
+            reentry_status_codes=["503"],
+            pool_has_provider=True,
+        )
+        stale = lb_route_envoy_filter(
+            "n",
+            "ns",
+            "r.internal",
+            max_internal_redirects=3,
+            reselect=True,
+            reentry_status_codes=["503"],
+            pool_has_provider=False,
+        )
+        assert desired.spec == stale.spec  # only the annotation moved
+        edited = {}
+
+        class _Api:
+            async def create_envoyfilter(self, namespace, body):
+                raise ApiException(status=409, reason="exists")
+
+            async def get_envoyfilter(self, namespace, name):
+                return stale.model_dump(by_alias=True, exclude_none=True)
+
+            async def edit_envoyfilter(self, name, namespace, body):
+                edited["body"] = body
+
+        asyncio.run(
+            _ensure_envoy_filter(
+                namespace="ns",
+                ingress_name="r.internal",
+                istio_networking_api=_Api(),
+                present=True,
+                reselect=True,
+                max_internal_redirects=3,
+                reentry_status_codes=["503"],
+                pool_has_provider=True,
+            )
+        )
+        assert (
+            edited["body"].metadata["annotations"]["gpustack.ai/lb-pool"] == "provider"
+        )
+
+    def test_identical_filter_is_not_edited(self):
+        # Nothing moved (spec and annotation both current): the update
+        # stays a no-op, so steady-state reconciles write nothing.
+        import asyncio
+
+        from kubernetes_asyncio.client import ApiException
+
+        from gpustack.routes.plugins.lb.reconciler import _ensure_envoy_filter
+
+        body = lb_route_envoy_filter(
+            "n",
+            "ns",
+            "r.internal",
+            max_internal_redirects=3,
+            reselect=True,
+            reentry_status_codes=["503"],
+            pool_has_provider=True,
+        )
+        calls = []
+
+        class _Api:
+            async def create_envoyfilter(self, namespace, body):
+                raise ApiException(status=409, reason="exists")
+
+            async def get_envoyfilter(self, namespace, name):
+                return body.model_dump(by_alias=True, exclude_none=True)
+
+            async def edit_envoyfilter(self, name, namespace, body):
+                calls.append(body)
+
+        asyncio.run(
+            _ensure_envoy_filter(
+                namespace="ns",
+                ingress_name="r.internal",
+                istio_networking_api=_Api(),
+                present=True,
+                reselect=True,
+                max_internal_redirects=3,
+                reentry_status_codes=["503"],
+                pool_has_provider=True,
+            )
+        )
+        assert calls == []
+
+
+class TestStagingDecisionMatrix:
+    """The ordering matrix as a pure function: the live filter's trigger,
+    published valve and published pool composition against the new
+    state's trigger, valve and composition. Outcomes: none (rule-first),
+    target (this filter first), ceiling (valve prewrite under the live
+    narrow predicate, target after the flush)."""
+
+    def _live(self, trigger, valve=0, provider=False):
+        from gpustack.routes.plugins.lb.reconciler import _LiveFilter
+
+        return _LiveFilter(trigger, valve, provider)
+
+    def _decision(self, live, new_trigger, new_valve=0, new_has_provider=False):
+        from gpustack.routes.plugins.lb.reconciler import _staging_decision
+
+        return _staging_decision(live, new_trigger, new_valve, new_has_provider)
+
+    def test_absent_never_stages(self):
+        # The initial switch: candidates must precede cluster_header.
+        live = self._live("absent")
+        for trigger in ("none", "503", "class"):
+            assert self._decision(live, trigger, new_valve=9) == "none"
+
+    def test_wide_install_relaxes_ceiling_only_ahead(self):
+        # A class install over an equal/smaller valve is a widening, and
+        # widenings follow the pool. Over an equal-state class matcher or
+        # a growing ceiling it is only a relaxation and runs ahead.
+        assert self._decision(self._live("plain"), "class", 9) == "none"
+        assert (
+            self._decision(self._live("redirectclass", valve=9), "class", 9) == "none"
+        )
+        assert (
+            self._decision(self._live("redirectclass", valve=3), "class", 9) == "target"
+        )
+        # Over a live 503 the predicate widening must trail: only the
+        # ceiling may prewrite.
+        assert (
+            self._decision(self._live("redirect503", valve=3), "class", 9) == "ceiling"
+        )
+        assert self._decision(self._live("redirect503", valve=9), "class", 3) == "none"
+
+    def test_narrow_install_matrix(self):
+        # plain: stage unless the published pool carried a provider.
+        assert self._decision(self._live("plain"), "503", 9) == "target"
+        assert self._decision(self._live("plain", provider=True), "503", 9) == "none"
+        # class -> 503: withdraw the wide trigger before the rule.
+        assert self._decision(self._live("redirectclass"), "503", 5) == "target"
+        # 503 -> 503: only valve growth runs ahead.
+        assert self._decision(self._live("redirect503", valve=3), "503", 5) == "target"
+        assert self._decision(self._live("redirect503", valve=5), "503", 5) == "none"
+        assert self._decision(self._live("redirect503", valve=7), "503", 5) == "none"
+
+    def test_withdrawal_matrix(self):
+        # Wide coverage is withdrawn before the rule whatever the new pool.
+        assert self._decision(self._live("redirectclass"), "none") == "target"
+        assert (
+            self._decision(self._live("redirectclass"), "none", new_has_provider=True)
+            == "target"
+        )
+        # Narrow coverage stays up while the pool contracts -- unless the
+        # new rule is provider-bearing, where the trigger goes down and
+        # the provider annotation goes up conservatively first (a failed
+        # flush can only over-announce from there, never under-report).
+        assert self._decision(self._live("redirect503"), "none") == "none"
+        assert (
+            self._decision(self._live("redirect503"), "none", new_has_provider=True)
+            == "target"
+        )
+        assert (
+            self._decision(self._live("plain"), "none", new_has_provider=True)
+            == "target"
+        )
+        assert self._decision(self._live("plain"), "none") == "none"
 
 
 class TestGatewayEntriesDegrade:
@@ -839,6 +2159,27 @@ class TestEnrichFromMeta:
         )
         sections = asyncio.run(LBPlugin().enrich_routes([route], session=None))
         assert sections == {1: {"mode": "invalid", "config": {"enabled": False}}}
+
+    def test_groups_are_reported_without_a_mode(self):
+        # All targets at weight 0 and no capability plugin derive no mode,
+        # yet the reconciler routes such a route by its target groups: the
+        # stored policy must still be reported, or a client sees nothing
+        # to edit.
+        import asyncio
+
+        from gpustack.routes.plugins.lb.plugin import LBPlugin
+        from gpustack.schemas.model_routes import ModelRoute
+
+        config = {"groups": [{"name": "vip", "match": {}}]}
+        route = ModelRoute(
+            id=1,
+            name="r",
+            targets=0,
+            ready_targets=0,
+            meta={"lb": config},
+        )
+        sections = asyncio.run(LBPlugin().enrich_routes([route], session=None))
+        assert sections == {1: {"mode": None, "config": config}}
 
     def test_no_section_without_stored_mode(self):
         import asyncio

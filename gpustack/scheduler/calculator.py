@@ -1,5 +1,7 @@
 import argparse
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 import dataclasses
 import json
 from enum import Enum
@@ -8,7 +10,7 @@ import os
 import subprocess
 from dataclasses import dataclass
 import time
-from typing import List, Optional, Dict, Tuple, Any
+from typing import List, Optional, Dict, Tuple, Any, Iterator
 from dataclasses_json import dataclass_json
 
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
@@ -20,28 +22,34 @@ from gpustack.schemas.models import (
     BackendEnum,
     Model,
     SourceEnum,
+    get_backend,
     get_mmproj_filename,
     CategoryEnum,
     is_audio_model,
+    require_backend_family,
 )
 from gpustack.schemas.workers import Worker
 from gpustack.utils.compat_importlib import pkg_resources
 from gpustack.utils.command import flatten_to_argv, rewrite_value_bool_flags
 from gpustack.utils.convert import parse_duration, safe_int
+from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.utils.hub import (
     filter_filename,
     list_repo,
     match_hugging_face_files,
     match_model_scope_file_paths,
     get_pretrained_config,
+    get_diffusers_model_index,
     read_repo_file_content,
     sum_weight_file_sizes,
 )
 from gpustack.utils.model_config import safe_pretrained_config_from_dict
 from gpustack.utils import platform
+from gpustack.utils.diffusion import normalize_diffusers_model_index
 
 logger = logging.getLogger(__name__)
 fetch_file_timeout_in_seconds = 15
+_DIFFUSERS_INDEX_TIMEOUT_SECONDS = fetch_file_timeout_in_seconds
 
 
 class GPUOffloadEnum(str, Enum):
@@ -714,10 +722,45 @@ async def _try_parse_on_workers(
     )
 
 
+_CACHED_PRETRAINED_CONFIG: ContextVar[Optional[Tuple[Any, Any]]] = ContextVar(
+    "_CACHED_PRETRAINED_CONFIG", default=None
+)
+_PRETRAINED_CONFIGS: ContextVar[Optional[Dict[Any, Any]]] = ContextVar(
+    "_PRETRAINED_CONFIGS", default=None
+)
+
+
+@contextmanager
+def reuse_pretrained_configs(configs: Dict[Any, Any]) -> Iterator[None]:
+    """Share successful model configuration reads during a group placement."""
+    token = _PRETRAINED_CONFIGS.set(configs)
+    try:
+        yield
+    finally:
+        _PRETRAINED_CONFIGS.reset(token)
+
+
+def _pretrained_config_cache_key(model: Model) -> Optional[Tuple[Any, str]]:
+    source = getattr(model, "source", None)
+    if source == SourceEnum.HUGGING_FACE:
+        identifier = getattr(model, "huggingface_repo_id", None)
+    elif source == SourceEnum.MODEL_SCOPE:
+        identifier = getattr(model, "model_scope_model_id", None)
+    elif source == SourceEnum.LOCAL_PATH:
+        identifier = getattr(model, "local_path", None)
+    else:
+        return None
+    if not identifier:
+        return None
+    return (source, identifier)
+
+
 async def get_pretrained_config_with_workers(
     model: Model,
     workers: Optional[List[Worker]] = None,
     trust_remote_code: bool = False,
+    *,
+    backend_family: Optional[str] = None,
 ) -> Optional[Any]:
     """
     Unified async entry point for getting pretrained config.
@@ -737,8 +780,20 @@ async def get_pretrained_config_with_workers(
     Raises:
         ValueError: If config is required but cannot be loaded
     """
+    cached = _CACHED_PRETRAINED_CONFIG.get()
+    if (
+        cached is not None
+        and cached[0] == getattr(model, "model_source_key", None)
+        and cached[1] is not None
+    ):
+        return cached[1]
+
     pretrained_config = None
     timeout_in_seconds = 15
+    configs = _PRETRAINED_CONFIGS.get()
+    cache_key = _pretrained_config_cache_key(model)
+    if configs is not None and cache_key and cache_key in configs:
+        return configs[cache_key]
 
     try:
         if model.source == SourceEnum.LOCAL_PATH and not os.path.exists(
@@ -750,6 +805,7 @@ async def get_pretrained_config_with_workers(
             pretrained_config = await get_pretrained_config_from_workers(
                 model,
                 workers,
+                backend_family=backend_family,
             )
         else:
             logger.info(f"Trying to get pretrained config from {model.source}")
@@ -757,8 +813,10 @@ async def get_pretrained_config_with_workers(
                 asyncio.to_thread(get_pretrained_config, model),
                 timeout=timeout_in_seconds,
             )
+        if configs is not None and cache_key and pretrained_config is not None:
+            configs[cache_key] = pretrained_config
     except Exception as e:
-        if should_fallback_load_config_json(e, model):
+        if should_fallback_load_config_json(e, model, backend_family=backend_family):
             config_dict = await asyncio.wait_for(
                 asyncio.to_thread(
                     read_repo_file_content,
@@ -769,7 +827,10 @@ async def get_pretrained_config_with_workers(
                 timeout=timeout_in_seconds,
             )
             if config_dict:
-                return safe_pretrained_config_from_dict(config_dict)
+                pretrained_config = safe_pretrained_config_from_dict(config_dict)
+                if configs is not None and cache_key and pretrained_config is not None:
+                    configs[cache_key] = pretrained_config
+                return pretrained_config
 
             # If config_dict is None for LOCAL_PATH, provide a clearer error message
             if model.source == SourceEnum.LOCAL_PATH:
@@ -778,12 +839,14 @@ async def get_pretrained_config_with_workers(
                     f"Please ensure the model files are available at the specified path."
                 )
 
-        if model.env and model.env.get("GPUSTACK_SKIP_MODEL_EVALUATION"):
+        if getattr(
+            model, "_deployment_skip_model_evaluation", False
+        ) or should_skip_model_evaluation(model.env):
             return pretrained_config
 
         if model.categories and any(
             cat in model.categories
-            for cat in [CategoryEnum.IMAGE, CategoryEnum.UNKNOWN]
+            for cat in [CategoryEnum.IMAGE, CategoryEnum.VIDEO, CategoryEnum.UNKNOWN]
         ):
             return pretrained_config
 
@@ -792,7 +855,9 @@ async def get_pretrained_config_with_workers(
     return pretrained_config
 
 
-def should_fallback_load_config_json(e: Exception, model: Model) -> bool:
+def should_fallback_load_config_json(
+    e: Exception, model: Model, *, backend_family: Optional[str] = None
+) -> bool:
     """
     Determine whether to fallback to loading config.json based on the exception and model.
 
@@ -809,7 +874,9 @@ def should_fallback_load_config_json(e: Exception, model: Model) -> bool:
     ):
         return False
 
-    if model.backend == BackendEnum.VLLM and is_audio_model(model):
+    if (
+        require_backend_family(get_backend(model), backend_family)
+    ) == BackendEnum.VLLM and is_audio_model(model):
         # TODO(michelia): Qwen3-ASR is currently supported by vLLM but not yet by Hugging Face Transformers.
         # Track upstream progress: https://github.com/huggingface/transformers/issues/43837
         return True
@@ -833,53 +900,71 @@ def should_fallback_load_config_json(e: Exception, model: Model) -> bool:
     )
 
 
-async def check_diffusers_model_index_from_workers(
+async def get_diffusers_model_index_with_workers(
     model: Model,
-    workers: List[Worker],
-) -> bool:
-    """
-    Check if a LOCAL_PATH model is a diffusers model by querying workers.
-
-    This function is specifically for LOCAL_PATH models that are not available
-    locally on the server. It uses the optimized worker query strategy.
-
-    Args:
-        model: Model with source LOCAL_PATH
-        workers: List of workers to query
-
-    Returns:
-        True if model_index.json contains _diffusers_version, False otherwise
-    """
-    if not workers:
-        return False
-
-    # Read model_index.json from workers
+    workers: Optional[List[Worker]] = None,
+    *,
+    backend_family: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Return confirmed metadata or absence; raise when inspection is unavailable."""
+    if model.source not in (
+        SourceEnum.HUGGING_FACE,
+        SourceEnum.MODEL_SCOPE,
+        SourceEnum.LOCAL_PATH,
+    ):
+        return None
     try:
-        data = await read_local_path_file_from_workers(
-            model, "model_index.json", workers
+        data = await asyncio.wait_for(
+            asyncio.to_thread(
+                get_diffusers_model_index,
+                model,
+                token=get_global_config().huggingface_token,
+            ),
+            timeout=_DIFFUSERS_INDEX_TIMEOUT_SECONDS,
         )
-    except Exception as e:
-        logger.info(f"Failed to read model_index.json from workers: {e}")
-        return False
-
-    if data is None:
-        return False
-
-    # Check for _diffusers_version key
-    if isinstance(data, dict) and "_diffusers_version" in data:
-        return True
-    if isinstance(data, list):
-        for item in data:
-            if isinstance(item, dict) and "_diffusers_version" in item:
-                return True
-
-    return False
+        if data is None and model.source == SourceEnum.LOCAL_PATH:
+            cluster_id = getattr(model, "cluster_id", None)
+            workers = [
+                worker
+                for worker in (workers or [])
+                if cluster_id is None or worker.cluster_id == cluster_id
+            ]
+            data = await asyncio.wait_for(
+                read_local_path_file_from_workers(
+                    model,
+                    "model_index.json",
+                    workers,
+                    missing_ok=True,
+                    backend_family=backend_family,
+                ),
+                timeout=_DIFFUSERS_INDEX_TIMEOUT_SECONDS,
+            )
+        return normalize_diffusers_model_index(data)
+    except asyncio.TimeoutError:
+        logger.warning(
+            "Timed out inspecting Diffusers metadata for model %s (%s)",
+            getattr(model, "id", None),
+            model.readable_source,
+            exc_info=True,
+        )
+        raise
+    except Exception:
+        logger.warning(
+            "Could not inspect Diffusers metadata for model %s (%s)",
+            getattr(model, "id", None),
+            model.readable_source,
+            exc_info=True,
+        )
+        raise
 
 
 async def read_local_path_file_from_workers(  # noqa: C901
     model: Model,
     file_path: str,
     workers: List[Worker],
+    *,
+    backend_family: Optional[str] = None,
+    missing_ok: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
     Read a file from LOCAL_PATH model by querying workers.
@@ -892,6 +977,7 @@ async def read_local_path_file_from_workers(  # noqa: C901
         model: Model with source LOCAL_PATH
         file_path: Relative path to the file (e.g., "config.json", "model_index.json")
         workers: List of workers to query
+        missing_ok: Return None only when every matching worker confirms absence.
 
     Returns:
         File content as dict if successful
@@ -908,18 +994,23 @@ async def read_local_path_file_from_workers(  # noqa: C901
     fp = os.path.join(model.local_path, file_path)
 
     worker_errors: Dict[str, str] = {}
+    missing_workers = set()
 
     async def try_read_from_worker(worker: Worker) -> Optional[Dict[str, Any]]:
         """Try to read file from a single worker."""
         try:
             async with WorkerFilesystemClient() as filesystem_client:
                 logger.info(f"Trying to read {file_path} from worker {worker.name}")
-                content = await filesystem_client.read_model_config(worker, fp)
-                if content:
+                content = await filesystem_client.read_model_config(
+                    worker, fp, missing_ok=missing_ok
+                )
+                if content or (missing_ok and content is not None):
                     logger.info(
                         f"Successfully read {file_path} from worker {worker.name}"
                     )
                     return content
+                if missing_ok:
+                    missing_workers.add(id(worker))
                 worker_errors[worker.name] = "file not found or empty"
                 return None
         except Exception as e:
@@ -942,7 +1033,7 @@ async def read_local_path_file_from_workers(  # noqa: C901
 
     # Apply LabelMatchingFilter
     if model.worker_selector:
-        label_filter = LabelMatchingFilter(model)
+        label_filter = LabelMatchingFilter(model, backend_family=backend_family)
         filtered_workers, label_messages = await label_filter.filter(filtered_workers)
         filter_messages.extend(label_messages)
 
@@ -984,7 +1075,7 @@ async def read_local_path_file_from_workers(  # noqa: C901
     try:
         for completed_task in asyncio.as_completed(tasks):
             result = await completed_task
-            if result:
+            if result or (missing_ok and result is not None):
                 return result
     finally:
         pending = [t for t in tasks if not t.done()]
@@ -992,6 +1083,9 @@ async def read_local_path_file_from_workers(  # noqa: C901
             t.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+
+    if missing_ok and len(missing_workers) == len(filtered_workers):
+        return None
 
     error_items = list(worker_errors.items())
     shown_errors = ";\n".join(f"{name}: {err}" for name, err in error_items[:3])
@@ -1007,6 +1101,8 @@ async def read_local_path_file_from_workers(  # noqa: C901
 async def get_pretrained_config_from_workers(
     model: Model,
     workers: List[Worker],
+    *,
+    backend_family: Optional[str] = None,
 ) -> Optional[Any]:
     """
     Get pretrained config from remote workers for LOCAL_PATH models.
@@ -1021,7 +1117,9 @@ async def get_pretrained_config_from_workers(
     Raises:
         ValueError: If config.json cannot be read from any worker.
     """
-    config_dict = await read_local_path_file_from_workers(model, "config.json", workers)
+    config_dict = await read_local_path_file_from_workers(
+        model, "config.json", workers, backend_family=backend_family
+    )
 
     return safe_pretrained_config_from_dict(config_dict)
 
@@ -1030,6 +1128,8 @@ async def _calculate_from_workers(  # noqa: C901
     model: Model,
     workers: List[Worker],
     offload: GPUOffloadEnum,
+    *,
+    backend_family: Optional[str] = None,
     **kwargs,
 ) -> ModelResourceClaim:
     """
@@ -1067,7 +1167,7 @@ async def _calculate_from_workers(  # noqa: C901
             LabelMatchingFilter,
         )
 
-        label_filter = LabelMatchingFilter(model)
+        label_filter = LabelMatchingFilter(model, backend_family=backend_family)
         filtered_workers, label_messages = await label_filter.filter(filtered_workers)
         filter_messages.extend(label_messages)
 
@@ -1110,6 +1210,8 @@ async def calculate_gguf_model_resource_claim(
     model: Model,
     offload: GPUOffloadEnum = GPUOffloadEnum.Full,
     workers: Optional[List[Worker]] = None,
+    *,
+    backend_family: Optional[str] = None,
     **kwargs,
 ) -> ModelResourceClaim:
     """
@@ -1128,7 +1230,9 @@ async def calculate_gguf_model_resource_claim(
                 f"Model path '{model.local_path}' does not exist on the server node. "
                 f"Running gguf-parser on workers for model {model.name}..."
             )
-            return await _calculate_from_workers(model, workers, offload, **kwargs)
+            return await _calculate_from_workers(
+                model, workers, offload, backend_family=backend_family, **kwargs
+            )
 
         # Skip the calculation if the model is not available, policies like spread strategy still apply.
         # TODO Support user provided resource claim for better scheduling.

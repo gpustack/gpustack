@@ -12,7 +12,14 @@ from gpustack.api.exceptions import BadRequestException, register_handlers
 from gpustack.routes import models
 from gpustack.routes import models as models_routes
 from gpustack.routes.models import _validate_categories_update
-from gpustack.schemas.models import Model, ModelUpdate, ModelCreate, SourceEnum
+from gpustack.schemas.models import (
+    BackendEnum,
+    LoraListEntry,
+    Model,
+    ModelUpdate,
+    ModelCreate,
+    SourceEnum,
+)
 from gpustack.server.deps import get_session, get_tenant_context
 
 
@@ -73,6 +80,249 @@ def _payload(categories) -> dict:
 
 def _stored(categories) -> Model:
     return Model(id=1, name="m", categories=categories)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "adapter",
+    [
+        {"local_path": "/models/base", "lora_repo_name": "/models/adapter"},
+        {"lora_repo_name": "/models/base"},
+        {"local_path": "/models/base/"},
+    ],
+)
+async def test_local_lora_cannot_use_base_directory(adapter):
+    model = ModelCreate(
+        name="base",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/base",
+        backend="vLLM",
+        lora_list=[LoraListEntry(lora_name="v5", source="local_path", **adapter)],
+    )
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), model)
+    assert "v5" in error.value.message
+    assert "different local path" in error.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_dict", [False, True])
+async def test_local_lora_checks_stored_adapters_on_base_path_update(as_dict):
+    adapter = LoraListEntry(
+        lora_name="base:v5", source="local_path", local_path="/models/v5"
+    )
+    stored = Model(
+        id=1,
+        name="base",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/base",
+        backend="vLLM",
+        lora_list=[adapter.model_dump() if as_dict else adapter],
+    )
+    update = ModelUpdate(name="base", source="local_path", local_path="/models/v5")
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), update, stored=stored)
+    assert "different local path" in error.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source,repo_field,file_field",
+    [
+        ("huggingface", "huggingface_repo_id", "huggingface_filename"),
+        ("model_scope", "model_scope_model_id", "model_scope_file_path"),
+    ],
+)
+@pytest.mark.parametrize(
+    "base_file,adapter_file,conflict",
+    [
+        ("base.safetensors", "base.safetensors", True),
+        ("base.safetensors", "adapter.safetensors", False),
+        (None, "", True),
+        ("", None, True),
+        (None, "adapter.safetensors", False),
+    ],
+)
+async def test_remote_lora_must_use_different_source(
+    source, repo_field, file_field, base_file, adapter_file, conflict
+):
+    model = ModelCreate(
+        name="base",
+        source=source,
+        backend="vLLM",
+        lora_list=[
+            {
+                "lora_name": "v5",
+                "source": source,
+                "lora_repo_name": "org/model",
+                file_field: adapter_file,
+            }
+        ],
+        **{repo_field: "org/model", file_field: base_file},
+    )
+    if conflict:
+        with pytest.raises(BadRequestException) as error:
+            await models.validate_model_in(MagicMock(), model)
+        assert "different source" in error.value.message
+    else:
+        await models.validate_model_in(MagicMock(), model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("update", [False, True], ids=["create", "update"])
+@pytest.mark.parametrize(
+    "base,adapter_source,message",
+    [
+        (
+            {"source": "local_path", "local_path": "/models/base"},
+            "unknown",
+            "Unsupported LoRA source: unknown",
+        ),
+        (
+            {"source": "huggingface", "huggingface_repo_id": "org/base"},
+            "local_path",
+            "is required for local_path LoRA entries",
+        ),
+        (
+            {"source": "model_scope", "model_scope_model_id": "org/base"},
+            "local_path",
+            "is required for local_path LoRA entries",
+        ),
+    ],
+    ids=["unknown-source", "hf-missing-local-path", "ms-missing-local-path"],
+)
+async def test_invalid_lora_source_returns_400(base, adapter_source, message, update):
+    model = ModelCreate(
+        name="base",
+        backend="vLLM",
+        lora_list=[LoraListEntry(lora_name="adapter", source=adapter_source)],
+        **base,
+    )
+    if update:
+        stored = Model(id=1, **model.model_dump())
+        incoming = ModelUpdate(name=model.name, replicas=2, **base)
+    else:
+        stored = None
+        incoming = model
+
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), incoming, stored=stored)
+
+    assert error.value.status_code == 400
+    assert message in error.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_source", ["unknown", "local_path"])
+@pytest.mark.parametrize(
+    "backend,declared_family,supports_lora",
+    [
+        ("Custom", None, False),
+        ("independent", None, False),
+        ("VoxBox", None, False),
+        ("vllm", None, True),
+        ("sglang", None, True),
+        ("mindie", None, True),
+        ("custom-vllm", BackendEnum.VLLM, True),
+        ("custom-sglang", BackendEnum.SGLANG, True),
+    ],
+)
+async def test_sparse_replica_update_validates_lora_by_backend_family(
+    backend, declared_family, supports_lora, adapter_source
+):
+    base = {"name": "base", "source": "huggingface", "huggingface_repo_id": "org/base"}
+    adapter = LoraListEntry(lora_name="base:adapter", source=adapter_source)
+    stored = Model(id=1, backend=backend, lora_list=[adapter], **base)
+    incoming = ModelUpdate(replicas=2, **base)
+    backend_families = {backend: declared_family} if declared_family else {}
+
+    if supports_lora:
+        with pytest.raises(BadRequestException) as error:
+            await models.validate_model_in(
+                MagicMock(), incoming, stored=stored, backend_families=backend_families
+            )
+        assert error.value.status_code == 400
+        assert "LoRA" in error.value.message
+    else:
+        await models.validate_model_in(
+            MagicMock(), incoming, stored=stored, backend_families=backend_families
+        )
+        assert "lora_list" not in incoming.model_fields_set
+        assert stored.lora_list == [adapter]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"replicas": 1},
+        {"local_path": "/models/base/"},
+        {
+            "lora_list": [
+                {
+                    "lora_name": "new",
+                    "source": "local_path",
+                    "local_path": "/models/base",
+                }
+            ]
+        },
+    ],
+    ids=["start", "base-path", "adapter"],
+)
+async def test_manual_stop_requires_unchanged_legacy_lora_config(change):
+    stored = Model(
+        id=1,
+        name="base",
+        source="local_path",
+        local_path="/models/base",
+        backend="vLLM",
+        replicas=0 if change.get("replicas") else 1,
+        lora_list=[
+            LoraListEntry(
+                lora_name="base:adapter", source="local_path", local_path="/models/base"
+            )
+        ],
+    )
+    payload = {
+        "name": "base",
+        "source": "local_path",
+        "local_path": "/models/base",
+        "replicas": 0,
+        "pd_plan_commit": None,
+    }
+    incoming = ModelUpdate.model_validate(payload | change)
+
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), incoming, stored=stored)
+
+    assert "different local path" in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_local_lora_uses_explicit_adapter_path_and_ignores_remote_paths():
+    model = ModelUpdate(
+        name="base",
+        source="local_path",
+        local_path="/models/base",
+        backend="vLLM",
+        lora_list=[
+            LoraListEntry(
+                lora_name="v5",
+                source="local_path",
+                local_path="/models/v5",
+                lora_repo_name="/models/base",
+            ),
+            LoraListEntry(
+                lora_name="remote",
+                source="huggingface",
+                local_path="/models/base",
+                lora_repo_name="org/adapter",
+            ),
+        ],
+    )
+    await models.validate_model_in(MagicMock(), model)
+    assert model.lora_list[0].local_path == "/models/v5"
+    assert model.lora_list[0].lora_name == "base:v5"
 
 
 @pytest.mark.parametrize(
@@ -248,6 +498,33 @@ def test_manual_dp_uses_merged_environment_for_sparse_updates():
         ),
         stored,
     )
+
+
+def test_sparse_effective_spec_keeps_stored_values_for_omitted_fields():
+    from gpustack.schemas.models import PlacementStrategyEnum
+    from gpustack.validation.pd.common import effective_model_spec
+
+    stored = Model(
+        id=1,
+        name="example",
+        replicas=0,
+        worker_selector={"zone": "inference"},
+        placement_strategy=PlacementStrategyEnum.BINPACK,
+        description="keep unless explicitly cleared",
+    )
+    request = ModelUpdate(
+        name="example",
+        source="local_path",
+        local_path="/models/example",
+        description=None,
+    )
+    effective = effective_model_spec(request, stored)
+
+    assert effective.replicas == 0
+    assert effective.worker_selector == {"zone": "inference"}
+    assert effective.placement_strategy == PlacementStrategyEnum.BINPACK
+    assert effective.description is None
+    assert "replicas" not in request.model_fields_set
 
 
 @pytest.mark.asyncio
@@ -474,3 +751,140 @@ async def test_gpu_layers_rejects_other_values(monkeypatch, parameters):
     with pytest.raises(BadRequestException) as error:
         await models.validate_model_in(MagicMock(), model)
     assert 'Invalid backend parameter --gpu-layers' in error.value.message
+
+
+def _schedule_payload(*crons) -> dict:
+    return {
+        "name": "m",
+        "source": "huggingface",
+        "huggingface_repo_id": "x/y",
+        "scaling_schedule": {
+            "enabled": True,
+            "baseline_replicas": 0,
+            "rules": [
+                {"start_cron": cron, "duration_seconds": 3600, "replicas": 1}
+                for cron in crons
+            ],
+        },
+    }
+
+
+def _stored_schedule(*crons) -> Model:
+    return Model(
+        id=1,
+        name="m",
+        scaling_schedule=ModelUpdate.model_validate(
+            _schedule_payload(*crons)
+        ).scaling_schedule,
+    )
+
+
+def test_create_schema_rejects_a_six_field_cron():
+    # croniter reads a sixth field as seconds after day-of-week, so the
+    # Quartz-style "0 0 8 * * *" (08:00 daily) would open the window at 00:00
+    # on the 8th of each month.
+    with pytest.raises(ValidationError, match="five fields"):
+        ModelCreate.model_validate(_schedule_payload("0 0 8 * * *"))
+    ModelCreate.model_validate(_schedule_payload("0 8 * * *"))
+
+
+def test_update_rejects_a_new_six_field_cron():
+    with pytest.raises(BadRequestException) as exc_info:
+        models_routes._validate_scaling_schedule_update(
+            ModelUpdate.model_validate(_schedule_payload("0 0 8 * * *")),
+            _stored_schedule("0 8 * * *"),
+        )
+    assert "five fields" in exc_info.value.message
+
+
+def test_update_keeps_a_stored_six_field_cron_round_tripping():
+    # Whole-object PUTs echo the stored schedule; a stored six-field rule must
+    # not block the row's other updates.
+    stored = _stored_schedule("0 0 8 * * *")
+    models_routes._validate_scaling_schedule_update(
+        ModelUpdate.model_validate(_schedule_payload("0 0 8 * * *")), stored
+    )
+    models_routes._validate_scaling_schedule_update(
+        ModelUpdate.model_validate(_schedule_payload("0 0 8 * * *", "0 20 * * *")),
+        stored,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gpu_ids", [None, []])
+async def test_validate_gpu_ids_rejects_gpus_per_replica_without_gpu_ids(gpu_ids):
+    from gpustack.schemas.models import GPUSelector
+
+    model = ModelCreate(
+        name="count-only",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/qwen",
+        backend="vLLM",
+        gpu_selector=GPUSelector(gpu_ids=gpu_ids, gpus_per_replica=8),
+    )
+    with pytest.raises(BadRequestException) as exc_info:
+        await models_routes.validate_gpu_ids(MagicMock(), model, cluster_id=1)
+    assert "gpu_selector.gpu_ids" in exc_info.value.message
+
+
+def test_validate_platform_backend_parameters_handles_null_gpu_ids():
+    from gpustack.schemas.models import GPUSelector
+
+    model = ModelCreate(
+        name="cpu-only",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/qwen.gguf",
+        backend="llama-box",
+        backend_parameters=["--gpu-layers", "0"],
+        gpu_selector=GPUSelector(gpu_ids=None, gpus_per_replica=1),
+    )
+    models_routes._validate_platform_backend_parameters(model)
+
+
+@pytest.mark.asyncio
+async def test_stored_count_only_gpu_selector_allows_sparse_updates_and_rejects_changes(
+    monkeypatch,
+):
+    from gpustack.schemas.models import GPUSelector
+
+    monkeypatch.setattr(models, "validate_pd_config", AsyncMock())
+    stored = Model(
+        id=1,
+        name="legacy-count-only",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/qwen",
+        backend="vLLM",
+        replicas=0,
+        gpu_selector=GPUSelector(gpu_ids=None, gpus_per_replica=8),
+    )
+
+    # Sparse updates and equivalent empty-list echoes that do not alter the
+    # stored selector remain allowed.
+    for patch in (
+        {"replicas": 1},
+        {"env": {"A": "1"}},
+        {"replicas": 1, "gpu_selector": {"gpu_ids": [], "gpus_per_replica": 8}},
+    ):
+        incoming = ModelUpdate.model_validate(
+            {
+                "name": stored.name,
+                "source": stored.source,
+                "local_path": stored.local_path,
+                **patch,
+            }
+        )
+        await models.validate_model_in(MagicMock(), incoming, stored=stored)
+
+    # Changing a count-only selector without supplying gpu_ids is rejected.
+    changed = ModelUpdate.model_validate(
+        {
+            "name": stored.name,
+            "source": stored.source,
+            "local_path": stored.local_path,
+            "replicas": 1,
+            "gpu_selector": {"gpu_ids": None, "gpus_per_replica": 4},
+        }
+    )
+    with pytest.raises(BadRequestException) as exc_info:
+        await models.validate_model_in(MagicMock(), changed, stored=stored)
+    assert "gpu_selector.gpu_ids" in exc_info.value.message

@@ -1,7 +1,9 @@
 import asyncio
+from contextlib import contextmanager
+from contextvars import ContextVar
 import logging
 import os
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
@@ -15,10 +17,14 @@ from gpustack.schemas.models import (
     ModelInstance,
     Model,
     CategoryEnum,
+    RoleEffectiveModel,
+    role_takes_no_accelerator,
+    is_image_or_video_model,
     SourceEnum,
     is_llm_model,
     get_backend,
     BackendEnum,
+    require_backend_family,
 )
 from gpustack.schemas.workers import Worker, GPUDevicesStatus, GPUDeviceStatus
 from pydantic import BaseModel
@@ -29,6 +35,7 @@ from gpustack.utils.lora_model_source import (
     lora_entry_to_model_source,
     normalized_lora_list,
 )
+from gpustack.utils.math import largest_power_of_2_leq
 from gpustack.utils.vllm_topology import manual_dp_enabled
 
 logger = logging.getLogger(__name__)
@@ -244,21 +251,55 @@ def get_vram_claim_from_model_env(model: Model) -> Optional[int]:
     return None
 
 
-def should_skip_gpu_count_check(model: Model) -> bool:
+def should_skip_gpu_count_check(
+    model: Model, *, backend_family: Optional[str] = None
+) -> bool:
     """
     Whether manual DP or GPUSTACK_SKIP_GPU_COUNT_CHECK bypasses the world-size check.
     Only honored when GPUs are manually selected; auto-scheduling is unaffected.
     """
+    family = require_backend_family(get_backend(model), backend_family)
     if not (model.gpu_selector and model.gpu_selector.gpu_ids):
         return False
     if not model.env:
         return False
-    if get_backend(model) == BackendEnum.VLLM and manual_dp_enabled(model.env):
+    if family == BackendEnum.VLLM and manual_dp_enabled(model.env):
         return True
     value = model.env.get("GPUSTACK_SKIP_GPU_COUNT_CHECK")
     if value is None:
         return False
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def gpu_pool_width(model: Model) -> Optional[int]:
+    """Only explicit ID or label pools constrain the physical GPU selectors."""
+    selector = model.gpu_selector
+    if not selector or model.gpu_type_selector:
+        return None
+    if selector.gpu_ids or selector.label_selector:
+        return selector.gpus_per_replica or None
+    return None
+
+
+def default_manual_gpu_count(model: Model, *, backend_family: str) -> int:
+    """Size a manual pool for one replica when no parallel width was specified."""
+    replicas = model.replicas or 1
+    if model.roles and not isinstance(model, RoleEffectiveModel):
+        # A group's replicas field is an on/off switch. Only the engine
+        # roles inheriting this pool compete for these cards.
+        replicas = (
+            sum(
+                role.replicas
+                for role in model.roles
+                if role.gpu_selector is None
+                and not role_takes_no_accelerator(model, role.name)
+            )
+            or 1
+        )
+    count = max(1, len(model.gpu_selector.gpu_ids) // replicas)
+    if should_skip_gpu_count_check(model, backend_family=backend_family):
+        return count
+    return largest_power_of_2_leq(count)
 
 
 async def _get_cached_model_size(
@@ -332,9 +373,8 @@ async def estimate_lora_weights_bytes(
                     cluster_id=model.cluster_id,
                     access_policy=getattr(model, 'access_policy', None),
                 )
-                w = await asyncio.wait_for(
-                    asyncio.to_thread(get_model_weight_size, lm, token),
-                    timeout=15,
+                w = await _get_remote_model_weight_size(
+                    lm, token, 15, is_diffusion=False
                 )
                 total += int(w or 0)
             elif (
@@ -358,6 +398,84 @@ async def estimate_lora_weights_bytes(
     return total
 
 
+_CACHED_ESTIMATE_VRAM: ContextVar[Optional[Tuple[Any, int]]] = ContextVar(
+    "_CACHED_ESTIMATE_VRAM", default=None
+)
+_MODEL_WEIGHT_SIZES: ContextVar[Optional[Dict[Any, int]]] = ContextVar(
+    "_MODEL_WEIGHT_SIZES", default=None
+)
+
+
+@contextmanager
+def reuse_model_weight_sizes(sizes: Dict[Any, int]) -> Iterator[None]:
+    """Share positive model weight size reads during a group placement."""
+    token = _MODEL_WEIGHT_SIZES.set(sizes)
+    try:
+        yield
+    finally:
+        _MODEL_WEIGHT_SIZES.reset(token)
+
+
+def _weight_size_cache_key(
+    model: Model, *, is_diffusion: bool = False
+) -> Optional[Tuple[Any, str, bool]]:
+    source = getattr(model, "source", None)
+    if source == SourceEnum.HUGGING_FACE:
+        identifier = getattr(model, "huggingface_repo_id", None)
+    elif source == SourceEnum.MODEL_SCOPE:
+        identifier = getattr(model, "model_scope_model_id", None)
+    elif source == SourceEnum.LOCAL_PATH:
+        identifier = getattr(model, "local_path", None)
+    else:
+        return None
+    if not identifier:
+        return None
+    return (source, identifier, is_diffusion)
+
+
+def _store_weight_size(cache_key: Optional[Tuple[Any, str, bool]], size: int) -> int:
+    sizes = _MODEL_WEIGHT_SIZES.get()
+    if sizes is not None and cache_key and size and size > 0:
+        sizes[cache_key] = size
+    return size
+
+
+async def _get_remote_model_weight_size(
+    model: Model,
+    token: Optional[str],
+    timeout_in_seconds: int,
+    *,
+    is_diffusion: bool = False,
+) -> int:
+    sizes = _MODEL_WEIGHT_SIZES.get()
+    cache_key = _weight_size_cache_key(model, is_diffusion=is_diffusion)
+    if sizes is not None and cache_key and cache_key in sizes:
+        return sizes[cache_key]
+
+    weight_size = 0
+    if is_diffusion:
+        try:
+            weight_size = await asyncio.wait_for(
+                asyncio.to_thread(get_diffusion_model_weight_size, model, token),
+                timeout=timeout_in_seconds,
+            )
+        except asyncio.TimeoutError:
+            raise
+        except Exception as e:
+            logger.debug(
+                "Diffusion weight sizing via model_index.json failed for %s (%s); "
+                "falling back to standard model weight sizing.",
+                model.name,
+                e,
+            )
+    if not weight_size:
+        weight_size = await asyncio.wait_for(
+            asyncio.to_thread(get_model_weight_size, model, token),
+            timeout=timeout_in_seconds,
+        )
+    return _store_weight_size(cache_key, weight_size)
+
+
 async def estimate_model_vram(
     model: Model,
     token: Optional[str] = None,
@@ -370,7 +488,7 @@ async def estimate_model_vram(
     This is the minimum requirement to help us decide how many GPUs are needed for the model.
     If users explicitly set parameters like tp & pp, this estimation is not needed.
 
-    Formula for Diffusion (Image) models:
+    Formula for diffusion image and video generation models:
 
         VRAM = WEIGHT_SIZE
 
@@ -392,23 +510,26 @@ async def estimate_model_vram(
         # Use as a potential workaround if the empirical vram estimation is far beyond the expected value.
         return env_vram_claim
 
+    cached_vram = _CACHED_ESTIMATE_VRAM.get()
+    if (
+        cached_vram is not None
+        and cached_vram[0] == getattr(model, "model_source_key", None)
+        and cached_vram[1] > 0
+    ):
+        return cached_vram[1]
+
     weight_size = 0
     timeout_in_seconds = 15
 
     try:
-        if model.categories and CategoryEnum.IMAGE in model.categories:
-            weight_size = await asyncio.wait_for(
-                estimate_diffusion_model_vram(model, token, workers, session),
-                timeout=timeout_in_seconds,
-            )
-            return weight_size
+        if is_image_or_video_model(model):
+            return await estimate_diffusion_model_vram(model, token, workers, session)
         elif (
             model.source == SourceEnum.HUGGING_FACE
             or model.source == SourceEnum.MODEL_SCOPE
         ):
-            weight_size = await asyncio.wait_for(
-                asyncio.to_thread(get_model_weight_size, model, token),
-                timeout=timeout_in_seconds,
+            weight_size = await _get_remote_model_weight_size(
+                model, token, timeout_in_seconds, is_diffusion=False
             )
         elif model.source == SourceEnum.LOCAL_PATH:
             # Try to get cached size from ModelFile first
@@ -459,16 +580,53 @@ async def estimate_model_vram(
     )
 
 
+async def _estimate_local_diffusion_weight_size(
+    model: Model,
+    workers: Optional[List[Worker]],
+    session: Optional[AsyncSession],
+    timeout_in_seconds: int,
+) -> int:
+    cached_size = await _get_cached_model_size(session, model)
+    if cached_size:
+        return cached_size
+    weight_size = 0
+    try:
+        weight_size = await asyncio.wait_for(
+            get_local_model_weight_size(model.local_path, workers, is_diffusion=True),
+            timeout=timeout_in_seconds,
+        )
+    except asyncio.TimeoutError:
+        raise
+    except Exception as e:
+        logger.debug(
+            "Local diffusion weight sizing failed for %s (%s); "
+            "falling back to standard local weight sizing.",
+            model.name,
+            e,
+        )
+    if not weight_size and os.path.exists(model.local_path):
+        weight_size = await asyncio.wait_for(
+            get_local_model_weight_size(model.local_path, workers, is_diffusion=False),
+            timeout=timeout_in_seconds,
+        )
+    return weight_size
+
+
 async def estimate_diffusion_model_vram(
     model: Model,
     token: Optional[str] = None,
     workers: Optional[List[Worker]] = None,
     session: Optional[AsyncSession] = None,
 ) -> int:
-    """ """
-    if model.env and 'GPUSTACK_MODEL_VRAM_CLAIM' in model.env:
-        # Use as a potential workaround if the empirical vram estimation is far beyond the expected value.
-        return int(model.env['GPUSTACK_MODEL_VRAM_CLAIM'])
+    """Estimate VRAM weight size for image/video diffusion and hybrid models.
+
+    Uses ``model_index.json`` component sizing when present and falls back to
+    standard repository weight sizing for models without ``model_index.json``
+    (such as hybrid AR+diffusion checkpoints like BAGEL).
+    """
+    env_vram_claim = get_vram_claim_from_model_env(model)
+    if env_vram_claim is not None:
+        return env_vram_claim
     weight_size = 0
     timeout_in_seconds = 15
     try:
@@ -476,20 +634,13 @@ async def estimate_diffusion_model_vram(
             model.source == SourceEnum.HUGGING_FACE
             or model.source == SourceEnum.MODEL_SCOPE
         ):
-            weight_size = await asyncio.wait_for(
-                asyncio.to_thread(get_diffusion_model_weight_size, model, token),
-                timeout=timeout_in_seconds,
+            weight_size = await _get_remote_model_weight_size(
+                model, token, timeout_in_seconds, is_diffusion=True
             )
         elif model.source == SourceEnum.LOCAL_PATH:
-            # Try to get cached size from ModelFile first
-            cached_size = await _get_cached_model_size(session, model)
-            if cached_size:
-                weight_size = cached_size
-            else:
-                # Fall back to querying workers with is_diffusion=True
-                weight_size = await get_local_model_weight_size(
-                    model.local_path, workers, is_diffusion=True
-                )
+            weight_size = await _estimate_local_diffusion_weight_size(
+                model, workers, session, timeout_in_seconds
+            )
     except asyncio.TimeoutError:
         logger.warning(f"Timeout when getting weight size for model {model.name}")
     except Exception as e:
@@ -646,6 +797,13 @@ async def get_local_model_weight_size(
     Returns:
         Total size in bytes
     """
+    sizes = _MODEL_WEIGHT_SIZES.get()
+    cache_key = (
+        (SourceEnum.LOCAL_PATH, local_path, is_diffusion) if local_path else None
+    )
+    if sizes is not None and cache_key and cache_key in sizes:
+        return sizes[cache_key]
+
     if os.path.exists(local_path):
         if not os.path.isdir(local_path):
             raise NotADirectoryError(
@@ -653,7 +811,9 @@ async def get_local_model_weight_size(
             )
         try:
             # Use utility function to calculate size
-            return calculate_local_model_weight_size(local_path, is_diffusion)
+            return _store_weight_size(
+                cache_key, calculate_local_model_weight_size(local_path, is_diffusion)
+            )
         except Exception as e:
             logger.error(f"Failed to calculate size locally for {local_path}: {e}")
             raise e
@@ -686,7 +846,11 @@ async def get_local_model_weight_size(
     for completed_task in asyncio.as_completed(tasks):
         result = await completed_task
         if result is not None:
-            return result
+            return _store_weight_size(cache_key, result)
+
+    raise FileNotFoundError(
+        f"No worker returned a model weight size for '{local_path}'."
+    )
 
 
 def group_worker_gpu_by_memory(

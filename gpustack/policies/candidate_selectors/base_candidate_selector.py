@@ -5,16 +5,22 @@ import logging
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 from transformers import PretrainedConfig
+from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.config import Config
 from gpustack.policies.event_recorder.recorder import EventCollector, EventLevelEnum
 from gpustack.schemas.models import (
+    get_backend,
     ModelInstance,
     BackendEnum,
     CategoryEnum,
     ComputedResourceClaim,
     Model,
     ModelInstanceSubordinateWorker,
+    RoleEffectiveModel,
+    find_role,
+    get_backend_family,
     is_omni_model,
+    require_backend_family,
 )
 from gpustack.schemas.workers import Worker
 from gpustack.utils.model_config import get_hf_text_config, get_max_model_len
@@ -32,14 +38,20 @@ from gpustack.policies.base import (
 )
 from gpustack.policies.utils import (
     ListMessageBuilder,
+    default_manual_gpu_count,
     get_computed_ram_claim,
     get_model_num_attention_heads,
     get_model_vision_num_attention_heads,
     get_worker_model_instances,
+    gpu_pool_width,
     ram_not_enough,
     should_skip_gpu_count_check,
     sort_gpu_indexes_by_allocatable_rate,
     sort_selected_workers_by_gpu_type_and_resource,
+)
+from gpustack.utils.context_length import (
+    candidate_per_gpu_reserved_vram,
+    placement_parallelism,
 )
 from gpustack.utils.unit import byte_to_gib
 
@@ -103,6 +115,12 @@ class ModelParameters:
     is_multimodel: bool = False
     vision_config: Optional[Union[Dict, PretrainedConfig]] = None
     vision_num_attention_heads: Optional[int] = None
+
+    @property
+    def is_moe(self) -> bool:
+        return bool(self.moe_num_experts) or any(
+            "moe" in architecture.lower() for architecture in self.architectures or []
+        )
 
     def from_model_pretrained_config(  # noqa: C901
         self, model: Model, pretrained_config: Any
@@ -195,7 +213,7 @@ class ModelParameters:
                 "num_experts",
             ]:
                 if value := getattr(pretrained_config, key, None):
-                    setattr(self, "moe_num_experts", value)
+                    self.moe_num_experts = value
                     break
         if self.moe_num_experts and not self.moe_num_shared_experts:
             for key in [
@@ -203,7 +221,7 @@ class ModelParameters:
                 "num_shared_experts",
             ]:
                 if value := getattr(pretrained_config, key, None):
-                    setattr(self, "moe_num_shared_experts", value)
+                    self.moe_num_shared_experts = value
                     break
 
     def is_attention_free(self) -> bool:
@@ -286,10 +304,16 @@ class ScheduleCandidatesSelector(ABC):
         model: Model,
         model_instances: List[ModelInstance],
         *,
+        backend_family: Optional[str] = None,
+        families_by_owner: Optional[ScopedBackendFamilies] = None,
         resource_view: ResourceView,
     ):
         self._config = config
         self._model = model
+        self._backend_family = require_backend_family(
+            get_backend(model), backend_family
+        )
+        self._families_by_owner = families_by_owner or {}
         self._model_instances = model_instances
         self._resource_view = resource_view
         self._model_params = ModelParameters()
@@ -358,7 +382,7 @@ class ScheduleCandidatesSelector(ABC):
         pass
 
     async def _init_model_parameters(self, workers: List[Worker]):
-        if is_omni_model(self._model):
+        if is_omni_model(self._model, backend_family=self._backend_family):
             # Current model parameters are for llm-like models.
             return
 
@@ -366,6 +390,7 @@ class ScheduleCandidatesSelector(ABC):
             pretrained_config = await get_pretrained_config_with_workers(
                 self._model,
                 workers,
+                backend_family=self._backend_family,
             )
             self._pretrained_config = pretrained_config
 
@@ -389,7 +414,14 @@ class ScheduleCandidatesSelector(ABC):
         strategies: Optional[List[str]] = None,
     ):
         model = self._model
-        if model.gpu_selector and model.gpu_selector.gpu_ids:
+        self._explicit_parallelism = bool(world_size)
+        selector = model.gpu_selector
+        width = gpu_pool_width(model)
+        if width is not None:
+            if width < 1:
+                raise ValueError("gpus_per_replica must be positive.")
+            self._gpu_count = width
+        if selector and selector.gpu_ids:
             gpu_indexes_by_gpu_type_and_worker = (
                 group_gpu_indexes_by_gpu_type_and_worker(model.gpu_selector.gpu_ids)
             )
@@ -399,15 +431,21 @@ class ScheduleCandidatesSelector(ABC):
                 gpu_indexes_by_gpu_type_and_worker
             )
 
-            self._gpu_count = model.gpu_selector.gpus_per_replica or len(
-                model.gpu_selector.gpu_ids
-            )
+            # Role selectors are projected after the model defaults are
+            # applied. Size their pool using the role's own replica count.
+            if not self._gpu_count and isinstance(model, RoleEffectiveModel):
+                self._gpu_count = world_size or default_manual_gpu_count(
+                    model, backend_family=self._backend_family
+                )
+            self._gpu_count = self._gpu_count or len(selector.gpu_ids)
 
-        # When world_size is set.
+        # Only explicit GPU IDs allow manual world-size exceptions.
         if world_size and world_size > 0:
             if self._gpu_count and self._gpu_count != world_size:
                 # Both gpu selector and parallelism are set, validate they match.
-                if should_skip_gpu_count_check(model):
+                if should_skip_gpu_count_check(
+                    model, backend_family=self._backend_family
+                ):
                     logger.warning(
                         f"Model {model.name}: world size ({world_size}) does not match "
                         f"selected gpu count ({self._gpu_count}); skipping the check due "
@@ -422,6 +460,59 @@ class ScheduleCandidatesSelector(ABC):
                 )
 
             self._gpu_count = world_size
+
+    def _can_span_workers(self, per_node: int) -> bool:
+        """Automatic multi-worker allocation uses complete, equal-size nodes."""
+        if self._gpu_count and (
+            self._gpu_count <= per_node or self._gpu_count % per_node
+        ):
+            return False
+        return self._explicit_parallelism or self._is_tp_size_divisible(per_node)
+
+    def _fits_parallelism(self, candidate: ModelInstanceScheduleCandidate) -> bool:
+        """Check a physical vLLM or SGLang allocation against its launch parameters."""
+        if should_skip_gpu_count_check(
+            self._model, backend_family=self._backend_family
+        ):
+            return True
+        counts = [
+            len(member.gpu_indexes or [])
+            for member in [candidate, *(candidate.subordinate_workers or [])]
+        ]
+        try:
+            layout = placement_parallelism(self._model, self._backend_family, counts)
+        except ValueError as error:
+            if self._selected_gpu_workers and candidate.subordinate_workers:
+                # The backend validates execution topology for explicit placements.
+                return True
+            self._add_message(str(error))
+            return False
+        required = layout.weight_shards * layout.dp * layout.pcp
+        if sum(counts) != required:
+            self._add_message(
+                f"Parallelism requires {required} GPUs, but the allocation has {sum(counts)}."
+            )
+            return False
+        if message := self._check_tp_size_divisibility(layout.tp):
+            self._add_message(message)
+            return False
+        # DP and prefill-CP duplicate dense weights. Expert placement can
+        # shard the weights differently, so the dense bound does not apply.
+        if layout.dp * layout.pcp > 1 and not self._model_params.is_moe:
+            reserved = candidate_per_gpu_reserved_vram(candidate)
+            if reserved and min(reserved) * layout.weight_shards < self._vram_claim:
+                self._add_message(
+                    f"Each model copy needs approximately {byte_to_gib(self._vram_claim)} GiB "
+                    f"across {layout.weight_shards} GPUs (TP={layout.tp}, PP={layout.pp}, "
+                    f"DP={layout.dp}, PCP={layout.pcp})."
+                )
+                return False
+        candidate.parallelism = {"tp": layout.tp, "pp": layout.pp, "dp": layout.dp}
+        if layout.pcp > 1:
+            candidate.parallelism["pcp"] = layout.pcp
+        if layout.attention_dp > 1:
+            candidate.parallelism["attention_dp"] = layout.attention_dp
+        return True
 
     def get_worker_allocatable_resource(
         self, worker: Worker, gpu_type: Optional[str] = None
@@ -546,7 +637,7 @@ class ScheduleCandidatesSelector(ABC):
     ) -> Optional[int]:
         return get_computed_ram_claim(self._model, vram_claim, static_ram)
 
-    def _finalize_candidate_ram(
+    def _finalize_candidate_ram(  # noqa: B027
         self, candidate: ModelInstanceScheduleCandidate
     ) -> None:
         """Allow backends to refine RAM claims using the complete candidate layout."""
@@ -817,6 +908,8 @@ class ScheduleCandidatesSelector(ABC):
         gpu_memory_utilization: Dict[str, float],
         request: RequestEstimateUsage,
         event_collector: EventCollector,
+        *,
+        multi_worker_block_reason: Optional[str] = None,
     ) -> List[ModelInstanceScheduleCandidate]:
         """
         Find candidates for manual GPU selection based on user-specified GPU IDs.
@@ -827,6 +920,8 @@ class ScheduleCandidatesSelector(ABC):
             gpu_memory_utilization: Required GPU memory utilization ratio by GPU type, key is the GPU type, * is for all types.
             request: The estimated resource usage request.
             event_collector: Event collector for logging events.
+            multi_worker_block_reason: Message to report if this placement requires
+                multiple workers and the engine configuration disallows it.
         """
         # Skip if no manual GPU selection is specified
         if not self._selected_gpu_workers:
@@ -913,6 +1008,13 @@ class ScheduleCandidatesSelector(ABC):
             # Multi-worker multi-GPU selection
             if not candidates:
                 for gpu_type, selected_workers in selected_workers_by_gpu_type.items():
+                    if len(selected_workers) > 1 and multi_worker_block_reason:
+                        event_collector.add(
+                            EventLevelEnum.INFO,
+                            EVENT_ACTION_MANUAL_MULTI,
+                            str(ListMessageBuilder(multi_worker_block_reason)),
+                        )
+                        return []
                     gpu_memory_utilization_for_type = gpu_memory_utilization.get(
                         gpu_type,
                         gpu_memory_utilization.get("*", 0),
@@ -1139,34 +1241,47 @@ class ScheduleCandidatesSelector(ABC):
 
     def _validate_distributed_limit_per_worker(self, worker: Worker) -> bool:
         """Keep the legacy limit outside port-isolated managed vLLM groups."""
+        if not self._model.backend:
+            return True
+        family = self._backend_family
         instances = get_worker_model_instances(self._model_instances, worker)
         for instance in instances:
+            servers = instance.distributed_servers
             model = getattr(instance, "model", None)
+            if not (servers and servers.subordinate_workers and model):
+                continue
+            role = find_role(model, getattr(instance, "role", None))
+            if not (model.backend or (role and role.backend)):
+                continue
+            existing_family = getattr(
+                instance, "backend_family", None
+            ) or get_backend_family(
+                model,
+                self._families_by_owner.get(getattr(model, "owner_principal_id", None)),
+                role,
+            )
+            if existing_family != family:
+                continue
             if (
-                instance.distributed_servers
-                and instance.distributed_servers.subordinate_workers
-                and (model and model.backend and model.backend == self._model.backend)
+                family == BackendEnum.VLLM
+                and getattr(servers, "workloads", None) is not None
             ):
-                if (
-                    model.backend == BackendEnum.VLLM
-                    and getattr(instance.distributed_servers, "workloads", None)
-                    is not None
-                ):
-                    # Managed groups reserve their communication ports per
-                    # instance; device and memory claims still constrain fits.
-                    continue
-                name = getattr(instance, "name", None) or (
-                    f"planned member of {getattr(model, 'name', 'deployment')}"
-                )
-                self._messages = [
-                    str(
-                        ListMessageBuilder(
-                            f"Each worker can run only one distributed vLLM instance. Worker '{worker.name}' already has '{name}'."
-                        )
-                    ),
-                ]
+                # Managed groups reserve their communication ports per
+                # instance; device and memory claims still constrain fits.
+                continue
+            name = getattr(instance, "name", None) or (
+                f"planned member of {getattr(model, 'name', 'deployment')}"
+            )
+            family_name = getattr(family, "value", family)
+            self._messages = [
+                str(
+                    ListMessageBuilder(
+                        f"Each worker can run only one distributed {family_name} instance. Worker '{worker.name}' already has '{name}'."
+                    )
+                ),
+            ]
 
-                return False
+            return False
 
         return True
 
@@ -1263,7 +1378,10 @@ class ScheduleCandidatesSelector(ABC):
 
     def _missing_attention_heads(self) -> bool:
         """Whether LLM tensor-parallel checks lack a positive head count per layer."""
-        if is_omni_model(self._model) or self._model_params.is_attention_free():
+        if (
+            is_omni_model(self._model, backend_family=self._backend_family)
+            or self._model_params.is_attention_free()
+        ):
             return False
         heads = self._model_params.num_attention_heads_per_layer or [
             self._num_attention_heads

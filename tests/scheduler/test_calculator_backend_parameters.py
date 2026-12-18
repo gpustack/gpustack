@@ -138,3 +138,38 @@ async def test_gguf_parser_command_offload_arguments(monkeypatch, offload, expec
     model = SimpleNamespace(backend_version=None, backend_parameters=[])
     command = await calculator._gguf_parser_command(model, offload)
     assert command[-2:] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'tensor_split,expected',
+    [
+        # llama.cpp split weights are relative proportions, so the parser
+        # accepts them as given, fractions included.
+        ([12.0, 11.0, 11.0, 10.0], ['--tensor-split', '12.0,11.0,11.0,10.0']),
+        ([0.25, 0.25, 1.0, 1.0], ['--tensor-split', '0.25,0.25,1.0,1.0']),
+        # System-computed VRAM splits arrive at a byte-sized magnitude and
+        # are converted to MiB to prevent overflow; user weights arrive from
+        # the selector scaled below that magnitude.
+        (
+            [51539607552.0, 47244640256.0, 47244640256.0, 42949672960.0],
+            ['--tensor-split', '49152,45056,45056,40960'],
+        ),
+    ],
+)
+async def test_gguf_parser_command_tensor_split_arguments(
+    monkeypatch, tensor_split, expected
+):
+    monkeypatch.setattr(
+        calculator.pkg_resources, 'files', lambda _: Path('/opt/gguf-parser')
+    )
+    monkeypatch.setattr(
+        calculator,
+        '_gguf_parser_command_args_from_source',
+        AsyncMock(return_value=[]),
+    )
+    model = SimpleNamespace(backend_version=None, backend_parameters=[])
+    command = await calculator._gguf_parser_command(
+        model, GPUOffloadEnum.Partial, tensor_split=tensor_split
+    )
+    assert command[-2:] == expected

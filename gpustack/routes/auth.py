@@ -22,13 +22,14 @@ from gpustack.schemas.users import UpdatePassword
 from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.users import User, AuthProviderEnum
 from gpustack.security import JWTManager
-from gpustack import envs
 from gpustack.api.auth import (
     SESSION_COOKIE_NAME,
     OIDC_ID_TOKEN_COOKIE_NAME,
     OIDC_STATE_COOKIE_NAME,
     SSO_LOGIN_COOKIE_NAME,
     authenticate_user,
+    authorize_login,
+    is_policy_rejection,
 )
 from gpustack.server.deps import CurrentUserDep, SessionDep
 from gpustack.server.passwords import change_password, is_password_change_required
@@ -169,21 +170,20 @@ def _sso_callback_errors_to_redirect(fn):
     """Decorator: turn auth failures inside an SSO callback into a
     redirect to ``/login?error=<code>``.
 
-    ``ConflictException`` maps to ``source_conflict`` (specific
-    actionable case). Any other exception — typed auth errors,
-    malformed-IdP-response errors, even programming errors — maps to
-    the generic ``auth_failed`` code and is logged with stacktrace so
-    the cause is recoverable from server-side logs without exposing
-    the original message to the browser.
+    Account source conflicts map to ``source_conflict``. All other
+    errors, including a policy hook raising ``ConflictException``, are
+    logged with a stack trace and map to ``auth_failed`` to keep the
+    original message out of the browser.
     """
 
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
         try:
             return await fn(*args, **kwargs)
-        except ConflictException:
-            return _source_conflict_redirect()
         except Exception as exc:
+            if isinstance(exc, ConflictException) and not is_policy_rejection(exc):
+                return _source_conflict_redirect()
+
             # ``HTTPException`` subclasses store the description on
             # ``.message`` and don't pass it to ``Exception.__init__``,
             # so ``str(exc)`` (and thus the traceback's tail line) is
@@ -641,6 +641,7 @@ async def saml_callback(request: Request, session: SessionDep):
         is_active=not config.external_auth_default_inactive,
     )
 
+    await authorize_login(request, session, user)
     await _sync_saml_groups_if_enabled(session, user, attributes, config)
 
     jwt_manager: JWTManager = request.app.state.jwt_manager
@@ -652,8 +653,8 @@ async def saml_callback(request: Request, session: SessionDep):
         key=SESSION_COOKIE_NAME,
         value=access_token,
         httponly=True,
-        max_age=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
-        expires=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
+        max_age=jwt_manager.expires_in_seconds,
+        expires=jwt_manager.expires_in_seconds,
         samesite="lax",
         secure=request.url.scheme == "https",
     )
@@ -661,8 +662,8 @@ async def saml_callback(request: Request, session: SessionDep):
         key=SSO_LOGIN_COOKIE_NAME,
         value="true",
         httponly=True,
-        max_age=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
-        expires=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
+        max_age=jwt_manager.expires_in_seconds,
+        expires=jwt_manager.expires_in_seconds,
         samesite="lax",
         secure=request.url.scheme == "https",
     )
@@ -918,6 +919,7 @@ async def oidc_callback(request: Request, session: SessionDep):
         is_active=not config.external_auth_default_inactive,
     )
 
+    await authorize_login(request, session, user)
     await _sync_oidc_groups_if_enabled(session, user, user_data, config)
 
     jwt_manager: JWTManager = request.app.state.jwt_manager
@@ -930,8 +932,8 @@ async def oidc_callback(request: Request, session: SessionDep):
         key=SESSION_COOKIE_NAME,
         value=access_token,
         httponly=True,
-        max_age=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
-        expires=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
+        max_age=jwt_manager.expires_in_seconds,
+        expires=jwt_manager.expires_in_seconds,
         samesite="lax",
         secure=request.url.scheme == "https",
     )
@@ -942,8 +944,8 @@ async def oidc_callback(request: Request, session: SessionDep):
                 key=OIDC_ID_TOKEN_COOKIE_NAME,
                 value=id_token,
                 httponly=True,
-                max_age=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
-                expires=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
+                max_age=jwt_manager.expires_in_seconds,
+                expires=jwt_manager.expires_in_seconds,
                 samesite="lax",
                 secure=request.url.scheme == "https",
             )
@@ -951,8 +953,8 @@ async def oidc_callback(request: Request, session: SessionDep):
                 key=SSO_LOGIN_COOKIE_NAME,
                 value="true",
                 httponly=True,
-                max_age=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
-                expires=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
+                max_age=jwt_manager.expires_in_seconds,
+                expires=jwt_manager.expires_in_seconds,
                 samesite="lax",
                 secure=request.url.scheme == "https",
             )
@@ -1042,7 +1044,7 @@ async def validate_cas_ticket(
         f"?ticket={quote(ticket, safe='')}"
         f"&service={quote(service, safe='')}"
     )
-    logger.debug("Validating CAS ticket against %s", validate_url)
+    logger.debug("Validating CAS service ticket")
 
     try:
         response = await client.get(validate_url)
@@ -1050,9 +1052,11 @@ async def validate_cas_ticket(
     except httpx.HTTPStatusError as e:
         raise UnauthorizedException(
             message=f"CAS validation HTTP error: {e.response.status_code}"
-        )
+        ) from None
     except httpx.HTTPError as e:
-        raise UnauthorizedException(message=f"CAS validation request failed: {e}")
+        raise UnauthorizedException(
+            message=f"CAS validation request failed: {type(e).__name__}"
+        ) from None
 
     try:
         # Parse the raw bytes so the XML declaration's ``encoding=``
@@ -1068,16 +1072,26 @@ async def validate_cas_ticket(
         )
         root = etree.fromstring(response.content, parser=parser)
     except etree.XMLSyntaxError as e:
-        raise UnauthorizedException(message=f"Failed to parse CAS response: {e}")
+        line, column = e.position
+        raise UnauthorizedException(
+            message=f"Failed to parse CAS response at line {line}, column {column}"
+        ) from None
 
     success_elem = _cas_find(root, "authenticationSuccess")
     if success_elem is None:
         failure_elem = _cas_find(root, "authenticationFailure")
         if failure_elem is not None:
-            code = failure_elem.get("code", "UNKNOWN")
-            message = (failure_elem.text or "Authentication failed").strip()
+            code = failure_elem.get("code")
+            known_codes = {
+                "INVALID_REQUEST",
+                "INVALID_TICKET",
+                "INVALID_SERVICE",
+                "INTERNAL_ERROR",
+            }
+            # The CAS server's free-form error message can echo the ticket.
+            safe_code = code if code in known_codes else "UNKNOWN"
             raise UnauthorizedException(
-                message=f"CAS authentication failed: {code} - {message}"
+                message=f"CAS authentication failed: {safe_code}"
             )
         raise UnauthorizedException(
             message="CAS authentication failed: invalid response"
@@ -1167,11 +1181,7 @@ async def cas_callback(request: Request, session: SessionDep):
     if config.cas_avatar_attribute:
         avatar_url = _first(user_data.get(config.cas_avatar_attribute))
 
-    # The JWT is keyed by ``username``; CAS has no group-sync step
-    # that would need the principal row, so the helper's return value
-    # is discarded once the resolve-or-provision side effects have
-    # run.
-    await _resolve_or_provision_external_user(
+    user = await _resolve_or_provision_external_user(
         session,
         username,
         AuthProviderEnum.CAS,
@@ -1180,6 +1190,7 @@ async def cas_callback(request: Request, session: SessionDep):
         is_active=not config.external_auth_default_inactive,
     )
 
+    await authorize_login(request, session, user)
     jwt_manager: JWTManager = request.app.state.jwt_manager
     access_token = jwt_manager.create_jwt_token(username=username)
     response = RedirectResponse(url="/")
@@ -1187,8 +1198,8 @@ async def cas_callback(request: Request, session: SessionDep):
         key=SESSION_COOKIE_NAME,
         value=access_token,
         httponly=True,
-        max_age=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
-        expires=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
+        max_age=jwt_manager.expires_in_seconds,
+        expires=jwt_manager.expires_in_seconds,
         samesite="lax",
         secure=request.url.scheme == "https",
     )
@@ -1196,8 +1207,8 @@ async def cas_callback(request: Request, session: SessionDep):
         key=SSO_LOGIN_COOKIE_NAME,
         value="true",
         httponly=True,
-        max_age=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
-        expires=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
+        max_age=jwt_manager.expires_in_seconds,
+        expires=jwt_manager.expires_in_seconds,
         samesite="lax",
         secure=request.url.scheme == "https",
     )
@@ -1216,6 +1227,7 @@ async def login(
     password: Annotated[str, Form()] = "",
 ):
     user = await authenticate_user(session, username, password)
+    await authorize_login(request, session, user)
     jwt_manager: JWTManager = request.app.state.jwt_manager
     access_token = jwt_manager.create_jwt_token(
         username=user.name,
@@ -1224,8 +1236,8 @@ async def login(
         key=SESSION_COOKIE_NAME,
         value=access_token,
         httponly=True,
-        max_age=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
-        expires=envs.JWT_TOKEN_EXPIRE_MINUTES * 60,
+        max_age=jwt_manager.expires_in_seconds,
+        expires=jwt_manager.expires_in_seconds,
         samesite="lax",
         secure=request.url.scheme == "https",
     )

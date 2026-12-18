@@ -1,19 +1,67 @@
+import logging
 import shlex
 from datetime import datetime
 from enum import Enum
 from typing import Dict, List, Optional, Tuple
 
 from gpustack_runtime.deployer.__utils__ import compare_versions
-from pydantic import BaseModel, Field, RootModel
-from sqlalchemy import JSON, Column, ForeignKey, Integer, Text, UniqueConstraint
+from pydantic import (
+    BaseModel,
+    Field,
+    RootModel,
+    ValidationInfo,
+    field_validator,
+)
+from sqlalchemy import (
+    JSON,
+    Column,
+    Enum as SAEnum,
+    ForeignKey,
+    Integer,
+    Text,
+    UniqueConstraint,
+)
 from sqlmodel import SQLModel, Field as SQLField
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack.server.cache import delete_cache_by_key, evaluation_defaults_revision
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.source import SourceTypeEnum
 from gpustack.utils.template import deployment_variables, render
 from .common import pydantic_column_type, PaginatedList
 from .models import BackendEnum, BackendSourceEnum, Model
+
+logger = logging.getLogger(__name__)
+
+KV_CONDUCTOR_TUNING = {
+    '--maintenance-interval-secs': '30',
+    '--pending-ttl-secs': '60',
+    '--content-ttl-secs': '300',
+    '--offload-ttl-secs': '600',
+}
+
+SGLANG_ROUTER_FAMILY = 'SGLang Router'
+SGLANG_ROUTER_PROGRAMS = ('sgl-router', 'SGLang Model Gateway')
+
+_BUILT_IN_PD_ROUTERS = {
+    'vLLM Router': 'Official standalone vLLM Router for compatible P/D and E/P/D recipes.',
+    'sgl-router': 'Native SGLang Router from a compatible SGLang Runner.',
+    'SGLang Model Gateway': 'SGLang Model Gateway from a compatible SGLang Runner.',
+    'MindIE-Motor': 'Managed ARM64 CPU Coordinator for Ascend Mooncake P/D deployments.',
+}
+_BUILT_IN_PD_ROUTER_NAMES = frozenset(name.casefold() for name in _BUILT_IN_PD_ROUTERS)
+
+
+def is_built_in_pd_router(backend_name: Optional[str]) -> bool:
+    return is_sglang_router_family(backend_name) or bool(
+        backend_name and backend_name.casefold() in _BUILT_IN_PD_ROUTER_NAMES
+    )
+
+
+def is_sglang_router_family(backend_name: Optional[str]) -> bool:
+    return bool(
+        backend_name and backend_name.casefold() == SGLANG_ROUTER_FAMILY.casefold()
+    )
 
 
 class ParameterFormatEnum(str, Enum):
@@ -29,6 +77,7 @@ class ContainerEnvConfig(BaseModel):
     user: Optional[int] = None
     group: Optional[int] = None
     shm_size_gib: float = 10.0
+    shm_size_explicit: bool = False
 
 
 class VersionConfig(BaseModel):
@@ -72,6 +121,7 @@ class InferenceBackendBase(SQLModel):
 
     Attributes:
         backend_name: Name of the backend (e.g., 'SGLang')
+        backend_family: Optional engine compatibility declaration for an independent backend
         version_configs: Dictionary mapping version strings to their configurations
         default_version: Default version to use if not specified
         default_backend_param: Default parameters to pass to the backend
@@ -88,6 +138,19 @@ class InferenceBackendBase(SQLModel):
     # plus optional one row per Org with the same backend_name (Hybrid
     # model). Composite unique is declared on the table class below.
     backend_name: str = SQLField(index=True)
+    backend_family: Optional[BackendEnum] = SQLField(
+        default=None,
+        sa_column=Column(
+            SAEnum(
+                BackendEnum,
+                native_enum=False,
+                values_callable=lambda members: [member.value for member in members],
+                length=255,
+                validate_strings=True,
+            ),
+            nullable=True,
+        ),
+    )
     # Tenant scope. NULL = global (admin-managed). Non-NULL = an Org's
     # extension/override of a built-in or its own custom backend.
     owner_principal_id: Optional[int] = SQLField(
@@ -131,19 +194,35 @@ class InferenceBackendBase(SQLModel):
         sa_column=Column(JSON), default=None
     )
 
+    @field_validator("backend_family")
+    @classmethod
+    def validate_backend_family(
+        cls, family: Optional[BackendEnum], info: ValidationInfo
+    ) -> Optional[BackendEnum]:
+        if family is None:
+            return None
+        if family not in (BackendEnum.VLLM, BackendEnum.SGLANG):
+            raise ValueError("backend_family must be vLLM, SGLang or null")
+        if is_built_in_backend(info.data.get("backend_name")):
+            raise ValueError("backend_family cannot be set on a built-in backend")
+        return family
+
     def resolve_target_version(self, version: Optional[str] = None) -> Optional[str]:
         """
         Resolve the target version to use based on the requested version, default version,
         and available version configs.
 
         Logic:
-        - If requested/default version exists in version_configs, return it.
+        - If a version is requested, return it only when it exists.
+        - If the default version exists in version_configs, return it.
         - If using a non-built-in backend and version_configs exist, return the latest version
           (by compare_versions, falling back to lexicographical sort).
         - Otherwise, return None.
         """
         version_configs_dict = self.version_configs.root
-        target_version = version or self.default_version
+        if version is not None:
+            return version if version in version_configs_dict else None
+        target_version = self.default_version
 
         # 1) Requested/default version exists
         if target_version in version_configs_dict:
@@ -151,21 +230,25 @@ class InferenceBackendBase(SQLModel):
 
         # 2) For non-built-in backends, auto-select the latest available version
         if version_configs_dict and not self.is_built_in:
-            try:
-                version_list = list(version_configs_dict.keys())
-                latest_version = version_list[0]
-                for ver in version_list[1:]:
-                    if compare_versions(ver, latest_version) > 0:
-                        latest_version = ver
-                return latest_version
-            except Exception:
-                sorted_versions = sorted(version_configs_dict.keys())
-                return sorted_versions[-1] if sorted_versions else None
+            return self._latest_configured_version()
 
         # 3) No suitable version found
         return None
 
-    def get_version_config(self, version: Optional[str] = None) -> (VersionConfig, str):
+    def _latest_configured_version(self) -> str:
+        versions = iter(self.version_configs.root)
+        latest = next(versions)
+        try:
+            for version in versions:
+                if compare_versions(version, latest) > 0:
+                    latest = version
+        except Exception:
+            return max(self.version_configs.root)
+        return latest
+
+    def get_version_config(
+        self, version: Optional[str] = None
+    ) -> Tuple[VersionConfig, str]:
         """
         Get configuration for a specific version.
 
@@ -185,10 +268,34 @@ class InferenceBackendBase(SQLModel):
             )
         return self.version_configs.root[target_version], target_version
 
+    def _get_runtime_version_config(
+        self, version: Optional[str]
+    ) -> Tuple[VersionConfig, str]:
+        """Resolve live engine configuration for deployments without a bound plan."""
+        try:
+            return self.get_version_config(version or None)
+        except KeyError:
+            configs = self.version_configs.root
+            # Legacy custom and community engines keep launching when a catalog
+            # refresh removes a version. PD role artifacts keep explicit pins.
+            if (
+                not version
+                or not configs
+                or self.is_built_in
+                or is_built_in_pd_router(self.backend_name)
+            ):
+                raise
+            resolved = self._latest_configured_version()
+            logger.warning(
+                "Backend '%s' version '%s' not found; falling back to latest configured version '%s'",
+                self.backend_name,
+                version,
+                resolved,
+            )
+            return configs[resolved], resolved
+
     def get_run_command(self, version: Optional[str] = None) -> str:
-        if not version:
-            version = self.default_version
-        version_config, _ = self.get_version_config(version)
+        version_config, _ = self._get_runtime_version_config(version)
         return version_config.run_command or self.default_run_command
 
     def get_backend_env(self, version: Optional[str] = None):
@@ -201,7 +308,7 @@ class InferenceBackendBase(SQLModel):
                 env_dict[k] = v
         if version:
             try:
-                version_config, _ = self.get_version_config(version)
+                version_config, _ = self._get_runtime_version_config(version)
                 if version_config.env:
                     for k, v in version_config.env.items():
                         env_dict[k] = v
@@ -259,7 +366,7 @@ class InferenceBackendBase(SQLModel):
             return None
         try:
             # Resolve concrete version and fetch its configuration
-            version_config, _ = self.get_version_config(version)
+            version_config, _ = self._get_runtime_version_config(version)
         except KeyError:
             # Version not found or cannot be resolved
             return None
@@ -284,7 +391,7 @@ class InferenceBackendBase(SQLModel):
             return "", ""
         try:
             # Resolve concrete version and fetch its configuration
-            version_config, version = self.get_version_config(version)
+            version_config, version = self._get_runtime_version_config(version)
         except KeyError:
             # Version not found or cannot be resolved
             return "", ""
@@ -313,14 +420,15 @@ class InferenceBackend(InferenceBackendBase, BaseModelMixin, table=True):
     )
     id: Optional[int] = SQLField(default=None, primary_key=True)
 
+    @classmethod
+    async def _invalidate_cached_all(cls):
+        await super()._invalidate_cached_all()
+        await delete_cache_by_key(evaluation_defaults_revision)
 
-class VersionListItem(BaseModel):
-    run_command: Optional[str] = Field(None)
+
+class VersionListItem(VersionConfig):
     version: str = Field(...)
     is_deprecated: bool = Field(default=False)
-    env: Optional[Dict[str, str]] = Field(None)
-    source_name: Optional[str] = Field(None)
-    source_type: Optional[SourceTypeEnum] = Field(None)
 
 
 class InferenceBackendListItem(BaseModel):
@@ -332,6 +440,7 @@ class InferenceBackendListItem(BaseModel):
     default_run_command: Optional[str] = Field(None)
 
     backend_name: str = Field(...)
+    backend_family: Optional[BackendEnum] = Field(None)
     is_built_in: Optional[bool] = Field(None)
     default_version: Optional[str] = Field(None)
     default_backend_param: Optional[List[str]] = Field(None)
@@ -358,7 +467,7 @@ class InferenceBackendCreate(InferenceBackendBase):
     pass
 
 
-class InferenceBackendUpdate(InferenceBackendBase):
+class InferenceBackendUpdate(InferenceBackendCreate):
     pass
 
 
@@ -397,6 +506,20 @@ def built_in_backend_names_by_service() -> Dict[str, str]:
     }
 
 
+def canonical_builtin_backend_name(name: Optional[str]) -> Optional[str]:
+    """Resolve built-in names case-insensitively and preserve other backend names."""
+    if name is None:
+        return None
+    return next(
+        (
+            backend.value
+            for backend in BackendEnum
+            if backend.value.lower() == name.strip().lower()
+        ),
+        name,
+    )
+
+
 async def deployed_backend_versions(
     session: AsyncSession,
 ) -> Dict[Tuple[str, str], List[str]]:
@@ -427,7 +550,10 @@ async def deployed_backend_versions(
 
 def is_built_in_backend(backend_name: Optional[str]) -> bool:
     """
-    Check if a backend is a built-in backend.
+    Check if a backend is a built-in model engine or the legacy Custom stub.
+
+    Router families use recipe resolution and are never dispatched as model
+    engines by the Worker.
 
     Args:
         backend_name: The name of the backend to check
@@ -438,11 +564,9 @@ def is_built_in_backend(backend_name: Optional[str]) -> bool:
     if not backend_name:
         return False
 
-    built_in_backends = get_built_in_backend()
-    built_in_backend_names = {
-        backend.backend_name.lower() for backend in built_in_backends
+    return backend_name.casefold() in {
+        backend.value.casefold() for backend in BackendEnum
     }
-    return backend_name.lower() in built_in_backend_names
 
 
 def is_custom_backend(backend_name: Optional[str]) -> bool:

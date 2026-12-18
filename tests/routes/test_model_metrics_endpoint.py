@@ -3,15 +3,13 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
 from gpustack.api.auth import get_current_user
-from gpustack.api.exceptions import register_handlers
 from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.routes import models as route
-from gpustack.routes.routes import SYSTEM_ROUTES, management_router
+from gpustack.routes.routes import SYSTEM_ROUTES
 from gpustack.schemas.model_metrics import (
     ModelMetrics,
     ModelResourceMetrics,
@@ -22,7 +20,7 @@ from gpustack.server.db import get_session
 
 
 @pytest.fixture
-def monitoring_api(monkeypatch):
+def monitoring_api(management_app, monkeypatch):
     user = SimpleNamespace(
         id=7,
         name='reader',
@@ -79,12 +77,11 @@ def monitoring_api(monkeypatch):
     monkeypatch.setattr(
         route, 'collect_model_resource_metrics', hardware, raising=False
     )
-    app = FastAPI()
-    register_handlers(app)
+    app = management_app
+    monkeypatch.setattr(app, 'dependency_overrides', {})
     app.dependency_overrides[get_current_user] = lambda: user
     app.dependency_overrides[get_tenant_context] = lambda: context
     app.dependency_overrides[get_session] = lambda: None
-    app.include_router(management_router)
     return SimpleNamespace(
         app=app,
         ctx=context,
@@ -334,3 +331,25 @@ def test_monitoring_endpoints_are_not_worker_runtime_allowlist_entries(monitorin
     assert ('GET', route.get_model_metrics) not in SYSTEM_ROUTES
     assert ('GET', route.get_model_resource_metrics) not in SYSTEM_ROUTES
     assert ('GET', route.get_model_monitoring_capabilities) not in SYSTEM_ROUTES
+
+
+def test_conductor_monitoring_uses_the_same_ownership_boundary(
+    monitoring_api, monkeypatch
+):
+    api = monitoring_api
+    api.instance.role = 'kv-conductor'
+    snapshot = AsyncMock(return_value=route.KVConductorStatus(model_id=9))
+    monkeypatch.setattr(route, 'router_worker_ips', AsyncMock(return_value={}))
+    monkeypatch.setattr(route, 'collect_kv_conductor_status', snapshot)
+    with TestClient(api.app) as client:
+        response = client.get('/v2/models/9/kv-conductor-status')
+        assert response.status_code == 200
+        assert response.json() == {'model_id': 9, 'instances': []}
+        assert snapshot.await_args.args[1] == [api.instance]
+        response = client.get('/v2/models/9/metrics?role=kv-conductor')
+        assert response.status_code == 200
+        assert api.runtime.await_args.kwargs['role'] == 'kv-conductor'
+        api.model.owner_principal_id = 99
+        response = client.get('/v2/models/9/kv-conductor-status')
+        assert response.status_code == 404
+        assert snapshot.await_count == 1

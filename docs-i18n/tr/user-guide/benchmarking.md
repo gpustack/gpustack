@@ -39,6 +39,8 @@ Yerleşik ShareGPT veri kümesinde giriş token uzunluğu için isteğe bağlı 
 2. Görüntülemek istediğiniz kriteri bulun.
 3. Sonuçları ve yapılandırma anlık görüntüsünü görüntülemek için kıyaslama adına tıklayın.
 
+PD kıyaslaması sırasında Prefill veya Decode motorunun günlüğünde `/v1/chat/completions/render` için HTTP 403 görürseniz asıl `/v1/chat/completions` isteğinin sonucunu ayrıca kontrol edin. Ayrıntılar için [İstem oluşturma isteklerinde HTTP 403](pd-disaggregation.md#http-403-on-render-requests) bölümüne bakın.
+
 ## Kaydedilen izleme verileri { #saved-monitoring }
 
 GPUStack, yeni kıyaslamaların izleme verilerini sunucu veritabanına kaydeder. Varsayılan olarak gömülü PostgreSQL kullanılır. `--database-url` ile başka bir veritabanı yapılandırılabilir. Dağıtım kaynakları kaldırıldıktan sonra da **Stages and Monitoring** görünümünde kıyaslamanın tamamına ve ölçüm aşamalarına ait mevcut grafikler açılabilir. Kaynak metrikleri eksikse arşiv kısmi olabilir. Arşivlenmiş donanım ayrıntılarını görüntüleme yetkisi olan kullanıcılar, kayıt durumunun yanında sıkıştırılmış boyutu görebilir. Kıyaslama sonuçları arşivden bağımsız olarak görüntülenebilir.
@@ -52,6 +54,12 @@ Platform yöneticileri **Benchmarks** sayfasındaki **Archive Storage** bölüm�
 Her kayıt, sıkıştırılmış arşivi tek bir veritabanı deyimiyle yazar. MySQL uyumlu bir veritabanı için geçerli `max_allowed_packet` değerini kontrol edin. `--benchmark-archive-max-run-bytes` değerini paket sınırının altında tutarak SQL kodlaması ve üst veriler için pay bırakın. [MySQL paket sınırları](https://dev.mysql.com/doc/refman/8.0/en/packet-too-large.html) · [OceanBase paket sınırları](https://en.oceanbase.com/docs/common-oceanbase-database-10000000003681766)
 
 Tamamlanan bir arşiv, önceki onarım denemesinin bitiminden en az bir arşiv yazma aralığı (varsayılan olarak 60 saniye) sonra tekrar onarılabilir.
+
+## Karşılaştırma yapılandırmasını yeniden kullanma { #reuse-a-benchmark-configuration }
+
+`POST /v2/benchmarks/export-config` uç noktasına en fazla 20 karşılaştırma kimliği içeren bir JSON dizisi (örneğin `[12, 13]`) gönderin. Yanıt, yapılandırmaların JSON dizisidir. `source` alanında önceki hedef adları bilgi amaçlı yer alır. Dışa aktarma sırasında hassas anahtarlar filtrelenir ve URL'lerdeki kimlik bilgileri maskelenir. Dosyayı paylaşmadan veya çalıştırmadan önce `env` alanını inceleyin ve gerekli kimlik bilgilerini hedef sunucuda yeniden girin.
+
+Her yapılandırmaya benzersiz bir `name` verin ve hedef kümenin kimliğini kullanarak `{"model_name": "new-model", "cluster_id": 3}` gibi bir `target` ekleyin. Model adı yerine yerel `model_id` kullanabilir, belirli bir `model_instance_name` seçebilir veya yönlendirme modunda `route_name` ekleyebilirsiniz. `POST /v2/benchmarks/import-config` uç noktasına tek bir yapılandırma veya en fazla 20 yapılandırma içeren bir dizi gönderin. GPUStack tüm yapılandırmaları doğruladıktan sonra çalıştırmaları oluşturur. Sentetik veri kümelerinde sabit tohum korunur ve `dataset_seed_random` değeri `true` olduğunda yeni bir tohum üretilir.
 
 ## Karşılaştırma Sonuçlarını Dışa Aktarma { #export-benchmark-results }
 

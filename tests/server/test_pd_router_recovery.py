@@ -14,7 +14,8 @@ from gpustack.schemas.models import (
     RoleSpec,
     SourceEnum,
 )
-from gpustack.server import controllers, pd_membership, workqueue
+from gpustack.server import controllers, workqueue
+from gpustack.server.pd import membership as pd_membership
 from gpustack.server.bus import Event, EventType
 from gpustack.server.controllers import sync_model_status
 
@@ -35,6 +36,158 @@ class RegistryResponse:
 
     async def __aexit__(self, *exc):
         return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'parameters,persisted_policy,requires_stop',
+    [
+        (['--tp-size=2'], None, True),
+        (['--elastic-ep-backend=mooncake'], None, False),
+        (['--elastic-ep-backend=mooncake'], True, True),
+    ],
+)
+async def test_controller_recovers_legacy_role_with_scoped_family(
+    monkeypatch, parameters, persisted_policy, requires_stop
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import DistributedServers, ModelInstance
+    from gpustack.schemas.workers import Worker
+    from gpustack.server.services import ModelInstanceService
+    from tests.utils.model import make_model, new_model_instance
+
+    backend = 'decode-nightly'
+    model = make_model(
+        backend='vLLM',
+        owner_principal_id=17,
+        roles=[RoleSpec(name='decode', backend=backend, backend_parameters=parameters)],
+    )
+    model.id = 26
+    instance = new_model_instance(1, 'decode', model.id, worker_id=1)
+    instance.role = 'decode'
+    instance.backend = backend
+    instance.state = ModelInstanceStateEnum.RUNNING
+    instance.distributed_servers = DistributedServers.model_validate(
+        {
+            'mode': 'initialize_later',
+            'group_recovery': persisted_policy,
+            'subordinate_workers': [{'worker_id': 2, 'state': 'error'}],
+        }
+    )
+    session = AsyncMock()
+    definitions = {
+        owner: InferenceBackend(
+            backend_name=backend, owner_principal_id=owner, backend_family=family
+        )
+        for owner, family in ((18, 'vLLM'), (17, 'SGLang'))
+    }
+    monkeypatch.setattr(
+        InferenceBackend,
+        'cached_all',
+        AsyncMock(return_value=list(definitions.values())),
+    )
+    monkeypatch.setattr(
+        InferenceBackend,
+        'one_by_fields',
+        AsyncMock(
+            side_effect=lambda session, fields: definitions.get(
+                fields['owner_principal_id']
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        ModelInstance, 'all_by_field', AsyncMock(return_value=[instance])
+    )
+    monkeypatch.setattr(ModelInstance, 'one_by_id', AsyncMock(return_value=instance))
+    monkeypatch.setattr(
+        Model, 'one_by_id', AsyncMock(side_effect=lambda *a, **k: model.model_copy())
+    )
+    monkeypatch.setattr(
+        Worker,
+        'one_by_id',
+        AsyncMock(
+            side_effect=lambda session, id, **k: SimpleNamespace(
+                system_principal_id=id + 10
+            )
+        ),
+    )
+    update = AsyncMock()
+    monkeypatch.setattr(ModelInstanceService, 'update', update)
+
+    controller = object.__new__(controllers.ModelController)
+    due = await controller._sync_managed_model_instances(session, model)
+
+    assert due is None
+    if requires_stop:
+        update.assert_awaited_once()
+        source = update.await_args.args[1]
+        assert source['state'] == ModelInstanceStateEnum.ERROR
+        assert source['distributed_servers'].legacy_stop is not None
+        assert instance.backend == backend
+    else:
+        update.assert_not_awaited()
+    if persisted_policy is not None:
+        InferenceBackend.cached_all.assert_not_awaited()
+        InferenceBackend.one_by_fields.assert_not_awaited()
+    else:
+        InferenceBackend.cached_all.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('family', ['vLLM', 'SGLang'])
+async def test_managed_restart_resolves_family_before_rebinding_launch_inputs(
+    monkeypatch, family
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import DistributedServers
+    from gpustack.server.services import ModelInstanceService
+    from tests.utils.model import (
+        make_model,
+        new_model_instance,
+        new_model_instance_workload,
+    )
+
+    backend = 'vendor-engine'
+    model = make_model(
+        backend=backend, backend_version='release-key', owner_principal_id=17
+    )
+    model.id = 26
+    instance = new_model_instance(99, 'engine', model.id, worker_id=1)
+    instance.backend = backend
+    instance.backend_version = 'old-key'
+    instance.api_detected_backend_version = '0.27.1'
+    instance.spec_digest = 'old'
+    instance.distributed_servers = DistributedServers.model_validate(
+        {'workloads': [new_model_instance_workload(state='stopped')]}
+    )
+    definition = InferenceBackend(
+        backend_name=backend, owner_principal_id=17, backend_family=family
+    )
+    monkeypatch.setattr(Model, 'one_by_id', AsyncMock(return_value=model))
+    monkeypatch.setattr(controllers, 'model_spec_digest', AsyncMock(return_value='new'))
+    monkeypatch.setattr(
+        InferenceBackend, 'one_by_fields', AsyncMock(side_effect=[None, definition])
+    )
+    service = ModelInstanceService(AsyncMock())
+
+    async def rebind(current, launch_model, *, backend_family):
+        assert current is instance
+        assert backend_family == family
+        assert launch_model.backend == backend
+        return {'model_config_snapshot': None}
+
+    monkeypatch.setattr(service, '_managed_restart_configuration', rebind)
+
+    source, due = await service._managed_restart(
+        instance, instance.distributed_servers.workloads
+    )
+
+    assert due is None
+    assert source['state'] == ModelInstanceStateEnum.SCHEDULED
+    assert source['restart_count'] == 1
+    assert source['backend'] == backend
+    assert source['backend_version'] == 'release-key'
+    assert source['api_detected_backend_version'] is None
 
 
 @pytest.fixture
@@ -96,7 +249,7 @@ def recovery(monkeypatch, config):
 
     @asynccontextmanager
     async def session():
-        yield MagicMock()
+        yield MagicMock(commit=AsyncMock())
 
     clock = SimpleNamespace(monotonic=lambda: state.now)
     monkeypatch.setattr(pd_membership, "time", clock)
@@ -113,7 +266,7 @@ def recovery(monkeypatch, config):
         controllers, "_router_dial", AsyncMock(return_value=("10.0.0.1", None, None))
     )
     monkeypatch.setattr(
-        Model, "one_by_id", AsyncMock(side_effect=lambda *args: state.model)
+        Model, "one_by_id", AsyncMock(side_effect=lambda *args, **kwargs: state.model)
     )
     state.sync_replicas = AsyncMock(side_effect=lambda *args: state.drain_due)
     monkeypatch.setattr(controllers, "sync_replicas", state.sync_replicas)
@@ -294,6 +447,93 @@ def test_successful_membership_resets_failure_backoff(recovery):
     assert pd_membership.reconcile_after(recovery.model) == 5.0
 
 
+def test_servable_registry_with_stale_entries_retries_before_periodic_check(recovery):
+    model_id = recovery.model.id
+    pd_membership.note_settled(model_id, "membership")
+    pd_membership.record(
+        model_id,
+        pd_membership.MembershipOutcome(
+            ok=True, reason="stale member still registered"
+        ),
+    )
+    assert not pd_membership.settled(model_id, "membership")
+    assert controllers.upstream_registration_ready(recovery.model)
+    assert pd_membership.reconcile_after(recovery.model) == 5.0
+
+
+@pytest.mark.asyncio
+async def test_bound_static_recipe_does_not_schedule_dynamic_membership_timer(
+    monkeypatch, recovery
+):
+    from gpustack.schemas.models import PDRevisionState
+    from gpustack.server.pd.mode_catalog import load_pd_mode_catalog
+
+    model = recovery.model
+    model.pd_revision_state = PDRevisionState(running_revision_id=7)
+    for member in recovery.instances:
+        member.group_id = "active"
+        member.pd_revision_id = 7
+    recipe = next(
+        recipe
+        for recipe in load_pd_mode_catalog().recipes["vllm-nixl"]
+        if recipe.topology == "epd"
+    )
+    effective = model.model_copy(deep=True)
+    effective.disaggregation.topology = "epd"
+    effective._frozen_pd_mode = recipe.mode_spec
+    load = AsyncMock(return_value=effective)
+    monkeypatch.setattr(controllers, "load_pd_execution_model", load)
+
+    assert pd_membership.reconcile_after(model) == 5.0
+    assert await controllers._router_membership_due(None, model) is None
+    load.assert_awaited_once_with(None, model, 7)
+
+
+@pytest.mark.asyncio
+async def test_static_sglang_epd_retries_transient_encoder_registration(
+    monkeypatch, recovery
+):
+    from gpustack.server.pd import sglang_epd
+    from gpustack.server.pd.mode_catalog import load_pd_mode_catalog
+
+    model = recovery.model
+    model.disaggregation = DisaggregationSpec(mode="sglang-nixl", topology="epd")
+    recipe = next(
+        recipe
+        for recipe in load_pd_mode_catalog().recipes["sglang-nixl"]
+        if recipe.topology == "epd"
+    )
+    model._frozen_pd_mode = recipe.mode_spec
+    model.roles[-1].run_command = "router --prefills {{prefill_urls | join(',')}}"
+    reconcile = AsyncMock(return_value="Encoder registry temporarily unavailable")
+    monkeypatch.setattr(sglang_epd, "reconcile_sglang_encoders", reconcile)
+    static_reasons = []
+
+    async def static_membership(session, model, instances, encoder_reason):
+        # The startup peers still match; only the Encoder wait holds the group.
+        static_reasons.append(encoder_reason)
+        pd_membership.record(
+            model.id,
+            controllers._with_encoder_wait(
+                pd_membership.MembershipOutcome(ok=True), encoder_reason
+            ),
+        )
+
+    monkeypatch.setattr(
+        controllers, "_record_static_router_membership", static_membership
+    )
+    await controllers._reconcile_router_membership(None, model, recovery.instances)
+    assert static_reasons == ["Encoder registry temporarily unavailable"]
+    assert pd_membership.outcome_for(model.id).ok is False
+    assert pd_membership.reconcile_after(model) == 5.0
+
+    reconcile.return_value = None
+    for member in recovery.instances:
+        member.state = ModelInstanceStateEnum.STARTING
+    await controllers._reconcile_router_membership(None, model, recovery.instances)
+    assert pd_membership.reconcile_after(model) is None
+
+
 @pytest.mark.asyncio
 async def test_persistent_membership_failure_does_not_self_trigger_a_loop(
     recovery, monkeypatch
@@ -351,3 +591,152 @@ async def test_persistent_membership_failure_does_not_self_trigger_a_loop(
 
     assert pd_membership.consecutive_failures(state.model.id) == 7
     assert update.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_router_restart_resets_only_the_recreated_routers_streak(monkeypatch):
+    model_id = 4302
+    model = SimpleNamespace(id=model_id, name="pd", pd_revision_state=None)
+
+    def router(router_id):
+        return SimpleNamespace(
+            id=router_id,
+            name=f"router-{router_id}",
+            role="router",
+            state=ModelInstanceStateEnum.RUNNING,
+            draining_since=None,
+            group_id=None,
+            pd_revision_id=None,
+        )
+
+    first, second = router(1), router(2)
+    deleted = []
+
+    async def delete(instance):
+        deleted.append(instance.id)
+
+    monkeypatch.setattr(
+        controllers,
+        "ModelInstanceService",
+        lambda session: SimpleNamespace(delete=delete),
+    )
+    limit = pd_membership.RESTART_AFTER_UNREADABLE_PASSES
+    pd_membership.forget(model_id)
+    try:
+        pd_membership.record(
+            model_id,
+            pd_membership.MembershipOutcome(
+                ok=False, unreadable=True, unreadable_router_ids=[1]
+            ),
+        )
+        for _ in range(limit - 1):
+            pd_membership.record(
+                model_id,
+                pd_membership.MembershipOutcome(
+                    ok=False, unreadable=True, unreadable_router_ids=[1, 2]
+                ),
+            )
+        await controllers._restart_unreachable_routers(None, model, [first, second])
+        assert deleted == [1]
+        assert pd_membership._unreadable[model_id] == {2: limit - 1}
+    finally:
+        pd_membership.forget(model_id)
+
+
+@pytest.mark.asyncio
+async def test_router_restart_preserves_streak_when_delete_fails(monkeypatch):
+    model_id = 4303
+    model = SimpleNamespace(id=model_id, name="pd", pd_revision_state=None)
+
+    def router(router_id):
+        return SimpleNamespace(
+            id=router_id,
+            name=f"router-{router_id}",
+            role="router",
+            state=ModelInstanceStateEnum.RUNNING,
+            draining_since=None,
+            group_id=None,
+            pd_revision_id=None,
+        )
+
+    failing, succeeding = router(1), router(2)
+    deleted = []
+
+    async def delete(instance):
+        if instance.id == 1:
+            raise RuntimeError("transient db error")
+        deleted.append(instance.id)
+
+    monkeypatch.setattr(
+        controllers,
+        "ModelInstanceService",
+        lambda session: SimpleNamespace(delete=delete),
+    )
+    limit = pd_membership.RESTART_AFTER_UNREADABLE_PASSES
+    pd_membership.forget(model_id)
+    try:
+        for _ in range(limit):
+            pd_membership.record(
+                model_id,
+                pd_membership.MembershipOutcome(
+                    ok=False, unreadable=True, unreadable_router_ids=[1, 2]
+                ),
+            )
+        await controllers._restart_unreachable_routers(
+            None, model, [failing, succeeding]
+        )
+        assert deleted == [2]
+        assert pd_membership.should_restart_router(model_id, 1)
+        assert not pd_membership.should_restart_router(model_id, 2)
+    finally:
+        pd_membership.forget(model_id)
+
+
+@pytest.mark.asyncio
+async def test_sglang_epd_prefill_dial_falls_back_when_worker_not_in_batch_map(
+    monkeypatch, recovery
+):
+    from gpustack.server.pd import sglang_epd
+    from gpustack.server.pd.mode_catalog import load_pd_mode_catalog
+
+    model = recovery.model
+    model.disaggregation = DisaggregationSpec(mode="sglang-nixl", topology="epd")
+    recipe = next(
+        recipe
+        for recipe in load_pd_mode_catalog().recipes["sglang-nixl"]
+        if recipe.topology == "epd"
+    )
+    model._frozen_pd_mode = recipe.mode_spec
+    model.roles[-1].run_command = "router --prefills {{prefill_urls | join(',')}}"
+    for member in recovery.instances:
+        member.group_id = "grp-1"
+
+    worker_1 = SimpleNamespace(id=1, name="w1")
+    dial_kwargs = []
+
+    async def fake_router_dial(dial_session, instance, workers_by_id=None):
+        dial_kwargs.append((instance.worker_id, workers_by_id))
+        return "10.0.0.1", "http://proxy:8080", "tok"
+
+    async def fake_reconcile(session, current_model, instances, prefill_dial):
+        await prefill_dial(session, SimpleNamespace(worker_id=1, worker_ip="10.0.0.1"))
+        await prefill_dial(
+            session, SimpleNamespace(worker_id=99, worker_ip="10.0.0.99")
+        )
+        return None
+
+    monkeypatch.setattr(
+        controllers, "_load_workers_by_id", AsyncMock(return_value={1: worker_1})
+    )
+    monkeypatch.setattr(controllers, "_router_dial", fake_router_dial)
+    monkeypatch.setattr(sglang_epd, "reconcile_sglang_encoders", fake_reconcile)
+    monkeypatch.setattr(controllers, "_record_static_router_membership", AsyncMock())
+
+    await controllers._reconcile_router_membership(
+        SimpleNamespace(), model, recovery.instances
+    )
+
+    assert dial_kwargs == [
+        (1, {1: worker_1}),
+        (99, None),
+    ]

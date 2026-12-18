@@ -17,8 +17,7 @@ function download_deps() {
   fi
   # uv sync --all-extras to install all dependencies
   uv sync --locked
-  if [[ "${DEPS_ONLY:-false}" == "false" ]]; then
-    uv pip install pre-commit==3.7.1
+  if [[ "${DEPS_ONLY:-false}" == "false" && "${CI:-false}" != "true" ]]; then
     uv run pre-commit install
   fi
 }
@@ -79,8 +78,7 @@ function copy_extra_static() {
 # Runs after copy_extra_static, never before: download_ui does `rm -rf` on the
 # whole ui directory, so anything written there earlier is lost.
 #
-# The chart is packaged as committed, with only its dependencies vendored. Its
-# own version and appVersion are left alone: the values file the server
+# The chart's version and appVersion are left alone: the values file the server
 # generates names every image explicitly, so the chart's defaults never decide
 # what gets deployed, and the served URL stays version-free.
 function package_chart() {
@@ -104,8 +102,8 @@ function package_chart() {
   # into a failed build.
   #
   # Whether they satisfy it is helm's answer, not a test of our own — `helm
-  # dependency list` reports each dependency as `ok`, `missing` or `wrong
-  # version`. Asking only whether charts/ is non-empty is not enough: a moved
+  # dependency list` reports valid dependencies as `ok` or `unpacked`.
+  # Asking only whether charts/ is non-empty is not enough: a moved
   # pin with a stale tgz still sitting there packages the old dependency and
   # says `Successfully packaged`, and nothing before a running cluster would
   # show it.
@@ -114,7 +112,7 @@ function package_chart() {
   # refuses a repository that was never `helm repo add`-ed.
   local unsatisfied
   if ! unsatisfied=$(helm dependency list "${chart_path}" 2>/dev/null |
-    awk 'NR > 1 && NF && $NF != "ok" { print $1 }'); then
+    awk 'NR > 1 && NF && $NF != "ok" && $NF != "unpacked" { print $1 }'); then
     # No answer is not the same as "they are fine": vendor rather than package
     # whatever happens to be sitting in charts/.
     unsatisfied="(could not read the chart's dependencies)"

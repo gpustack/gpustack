@@ -63,7 +63,13 @@ GPUStack は次の順序で確認し、最初に見つかったコマンドを�
 この 2 つは、バックエンド、バージョン、イメージ、コマンドとは別に設定します。
 
 - **パラメーター：** Prefill または Decode に専用のパラメーター一覧がある場合、その一覧でデプロイ側の一覧全体を置き換えます。Router は自身のパラメーター一覧を使用し、Router コマンドの後ろに追加します。バックエンドを選択すると、その既定のパラメーターがフォームに入力されます。起動時に渡す内容は、ロールに保存した一覧で決まります。
-- **環境変数：** ロールに専用の環境変数を設定した場合、その一式でデプロイ側の環境変数全体を置き換えます。Prefill と Decode では、バックエンドの既定値からフォームに入力された変数も、ロールの設定として保存されます。Router は起動時にも既定の環境変数を読み込みます。同じ変数名がある場合の優先順位は、ロールの設定値（ロールで未設定ならデプロイ側の設定値）→ 選択したバックエンドのバージョン設定 → バックエンドの既定値 → 適用される PD 方式の既定値、の順です。
+- **環境変数。** デプロイ側で環境変数を設定すると、ロールごとに環境変数のモードを選択できます。新規ロールの既定値は **継承して上書き** です。
+    - **継承して上書き**（`env_mode: merge`）では、デプロイとロールの変数を組み合わせます。同名の変数はロールの値が優先されます。
+    - **ロールの変数のみを使用**（`env_mode: replace`）では、ロール側のマップだけを使用します。マップが空の場合、そのロールにはユーザー設定の環境変数が渡りません。
+
+    デプロイ側に環境変数がなく選択欄が非表示になっても、モードは保存されます。`env_mode` を省略するか `null` にした場合、ロールの `env: null` はデプロイ側の変数を継承します。空の `{}` を含む明示的なマップは、デプロイ側の変数全体を置き換えます。
+
+    Prefill と Decode では、フォームに入力されたバックエンドの既定値もロールの設定として保存されます。Router は、ロールの有効な環境変数、選択したバックエンドのバージョン設定、バックエンドの既定値、適用される PD 方式の既定値の順に、各変数の値を確認します。
 
 Prefill と Decode で使用するバックエンドとバージョンは、選択した PD 方式の要件を満たす必要があります。自分で指定するイメージには、必要な起動プログラムが含まれ、対応するコネクタープロトコルがサポートされている必要があります。
 
@@ -99,7 +105,7 @@ my-router --listen {{worker_ip}} --listen-port {{port}}
 
 変数の値、エンドポイントまたは URL リストの単一階層ループ、固定区切り文字での URL 結合のみ対応します。不明な名前や未対応の構文は保存時に拒否し、利用できない名前付きポートは起動時にエラーになります。任意の関数呼び出し、インポート、条件、入れ子ループ、他のフィルターには対応しません。改行は引数を区切ります。これは argv テンプレートで、暗黙のシェル実行は行いません。空白や引用符を含む値も 1 つの引数として維持します。
 
-テンプレートは `{{ROUTER_CONFIG}}` など、明示的に設定した環境変数も参照できます。ロールの環境変数マップがあればそれを使用し、なければデプロイの環境変数を継承します。カタログの値は既定値として下位にマージし、同名の実行時テンプレート変数が優先します。
+テンプレートは `{{ROUTER_CONFIG}}` など、明示的に設定した環境変数も参照できます。Router は環境変数のモードで決まる有効な環境変数を使用します。カタログの既定値はより低い優先順位で適用されます。同名の実行時テンプレート変数が優先されます。
 
 Router は親のイメージとバージョンを継承できますが、どの PD モードでも推論コマンドは継承しません。独立して選択したバックエンドのバージョンの `run_command` または `default_run_command` を使用し、entrypoint と引数の組み合わせを維持します。ロールの `run_command` は完全な起動コマンドとして entrypoint を上書きします。`custom` PD モードを含め、利用できるコマンドがなければ保存時に拒否します。
 
@@ -122,6 +128,12 @@ Router またはデプロイのイメージを明示した場合、完全なコ�
 3. ルーターが起動すると、グループのエンドポイントを登録します。登録するのはルーターだけです。Prefill と Decode のメンバーは独自のポートで OpenAI 形式の API を提供しますが、単独では完全なリクエストに応答できません。
 
 そのため、サービス提供前にしばらく `Partially ready` と表示されます。これは正常な経路であり、障害ではありません。
+
+### Router の CPU 配置 { #router-cpu-placement }
+
+GPUStack は Worker が報告する CPU 容量から他の PD Router の予約を差し引き、Router の要求（既定は 2 コア）を満たすか確認します。CPU はコンテナーの作成前、配置の確定時に予約されます。CPU 容量が未報告の Worker は対象外です。旧バージョンで CPU 予約なしに配置されたインスタンスは、再配置時から計上されます。
+
+この計算は GPUStack 内の予約のみを扱い、Kubernetes ノードの空き容量を示すものではありません。Pod が `OutOfcpu` で拒否された場合、GPUStack はその理由を保持します。エラー時の再起動が有効で Worker が停止確認に対応していれば、古い Pod の削除を待ち、今回の復旧でまだ Router を拒否していない適格な Worker を優先します。すべての適格な Worker を試した後は、待機時間を経て新しいサイクルを開始できます。ローリングアップグレード中も、停止確認に未対応の Worker は同じノードで再試行します。
 
 ## グループ状態の読み方 { #reading-a-groups-state }
 
@@ -167,11 +179,11 @@ Router またはデプロイのイメージを明示した場合、完全なコ�
 
 | モード | キャッシュなし | プロセス内キャッシュ | キャッシュサービス |
 | --- | --- | --- | --- |
-| `vllm-nixl`（NVIDIA の既定） | `NixlConnector` | `NixlConnector` + `LMCacheConnectorV1` | Prefill のみ：`NixlConnector` + LMCache。LMCache のみ |
-| `vllm-mooncake`（NVIDIA） | `MooncakeConnector` | `MooncakeConnector` + `LMCacheConnectorV1` | `MooncakeConnector` + `MooncakeStoreConnector`。Mooncake のみ |
+| `vllm-nixl`（NVIDIA の既定） | `NixlConnector` | `NixlConnector` + `SimpleCPUOffloadConnector` | Prefill のみ：`NixlConnector` + LMCache。LMCache のみ |
+| `vllm-mooncake`（NVIDIA） | `MooncakeConnector` | `MooncakeConnector` + `SimpleCPUOffloadConnector` | `MooncakeConnector` + `MooncakeStoreConnector`。Mooncake のみ |
 | `vllm-ascend-mooncake` | モデルに応じて選択する Mooncake PD コネクター | PD コネクター + `SimpleCPUOffloadConnector` | PD コネクター + `AscendStoreConnector`。Mooncake のみ |
 
-プロセス内 LMCache の子コネクターは、両方のロールで `kv_both` を使用します。NIXL で共有 LMCache を使用できるのは Prefill だけです。MP コネクターは、MultiConnector がリクエストの読み込みを NIXL に割り当てた場合でも、キャッシュ済みプレフィックスを読み込むことがあり、2 回目の非同期完了で Decode がクラッシュする可能性があります（[vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)）。NVIDIA Mooncake Store は Prefill で `kv_both`、Decode で `kv_consumer` を使用します。Ascend Store は Prefill で `kv_producer`、Decode で `kv_consumer` を使用します。これらの構成は、[vLLM 0.29 Mooncake Store](https://docs.vllm.ai/en/v0.29.0/features/mooncake_store_connector_usage/#disaggregated-prefill-decode-xpyd) と [vLLM-Ascend 0.23 KV pool](https://docs.vllm.ai/projects/ascend/en/v0.23.0/user_guide/feature_guide/kv_pool.html) に従います。
+プロセス内の `SimpleCPUOffloadConnector` 子コネクターは、両方のロールで `kv_both` を使用します。NIXL で共有 LMCache を使用できるのは Prefill だけです。MP コネクターは、MultiConnector がリクエストの読み込みを NIXL に割り当てた場合でも、キャッシュ済みプレフィックスを読み込むことがあり、2 回目の非同期完了で Decode がクラッシュする可能性があります（[vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)）。NVIDIA Mooncake Store は Prefill で `kv_both`、Decode で `kv_consumer` を使用します。Ascend Store は Prefill で `kv_producer`、Decode で `kv_consumer` を使用します。これらの構成は、[vLLM 0.29 Mooncake Store](https://docs.vllm.ai/en/v0.29.0/features/mooncake_store_connector_usage/#disaggregated-prefill-decode-xpyd) と [vLLM-Ascend 0.23 KV pool](https://docs.vllm.ai/projects/ascend/en/v0.23.0/user_guide/feature_guide/kv_pool.html) に従います。
 
 Ascend は、Qwen3、GLM-5、DeepSeek V3.1 などの標準 KV レイアウトでは `MooncakeConnectorV1`、DeepSeek V4、V4 Flash、V4 Pro などのハイブリッドレイアウトでは `MooncakeHybridConnector` を選択します。選択はデプロイ名ではなく、圧縮 Attention や再帰層を含む事前学習構成を参照します。両ロールは保存された同じ選択を使用します。レイアウトメタデータを取得できない場合は、ハイブリッドコネクターが標準レイアウトへのフォールバックを処理します。GPUStack は、デプロイのモデル入力に対する選択を保持するため、あるメンバーの起動後にメタデータが利用可能になっても、別のメンバーが異なるコネクターを使用することはありません。
 
@@ -185,6 +197,16 @@ NVIDIA Mooncake で共有 Store を使用する場合には、さらに 0.29 以
 
 NVIDIA Mooncake は、推論イメージ内に転送エンジンのランタイムと RDMA 対応が必要です。GPUStack runner イメージは Mooncake の転送および期限切れメトリクスも公開し、転送カウンターは Prefill で読み取ります。GPUStack は一意の Prefill ブートストラップポートを割り当て、ルーターに渡します。vllm-router 0.1.15 では、メンバーシップの変更時にルーターを再起動してブートストラップメタデータを更新するため、トラフィックが短時間中断する場合があります。
 
+### スタンドアロン SGLang Router 向けのトークナイザーファイル { #tokenizer-files-for-the-standalone-sglang-router }
+
+スタンドアロンの `sgl-router` は、KV Event Routing が有効な場合にプレフィックスマッチングのためにモデルのトークナイザーを使用します。ルーターは Docker と Kubernetes の両方でトークナイザーディレクトリを読み取り専用でマウントします。
+
+- Hugging Face および ModelScope のモデルでは、Router Worker はトークナイザーファイルをモデルキャッシュ配下の `_tokenizers` にダウンロードします。これらのファイルはモデルの重みとは別の ModelFile レコードを使用します。
+- `local_path` モデルでは、対象となる各 Router Worker の指定パスでモデルディレクトリを利用できるようにし、`tokenizer.json` と `tokenizer_config.json` を含めてください。ルーターは UID/GID 1000 で動作するため、ディレクトリの通過権限とファイルの読み取り権限が必要です。標準的な所有権では、ディレクトリモード `0755` とファイルモード `0644` で動作します。Kubernetes では、ディレクトリが Worker ボリュームの一部である場合は読み取り専用の subpath を、その他のノードローカルディレクトリの場合は読み取り専用のホストパスを使用します。
+- レシピの `--no-tokenizer` 起動では、モデルのダウンロードとトークナイザーのマウントをスキップします。
+
+リモートモデルでトークナイザーのみのダウンロードパスを使用するには、Server と Router Worker の両方を更新してください。
+
 ## ネットワーク要件 { #networking-requirements }
 
 ### Kubernetes：Pod がクラスターに要求するもの { #on-kubernetes-what-the-pods-ask-the-cluster-for }
@@ -193,14 +215,20 @@ NVIDIA Mooncake は、推論イメージ内に転送エンジンのランタイ�
 
 ### KV 転送のインターフェース { #the-kv-transfer-interface }
 
-KV キャッシュは毎回ネットワークを通るため、使用するインターフェースは重要です。転送層は、自動選択ではコンテナブリッジ（`docker0`、`br-*`、`flannel.1`）を選び、ピアから到達できないアドレスを公開することがあります。この場合、構成エラーではなく、ハンドシェイク時のコネクターエラーになります。
+組み込みの vLLM NIXL と SGLang NIXL のデプロイでは、UCX が `docker0`、`br-*`、`flannel.1` などのコンテナブリッジを選択する場合があります。UCX がピアから到達できないアドレスを通知すると、ハンドシェイクに失敗します。GPUStack は Worker ごとに次の優先順で KV 転送インターフェースを選択します。
 
-GPUStack は Worker ごとにインターフェースを導出します。
+1. **Workerを編集**の **KV 転送インターフェース**。
+2. Worker の起動設定（`--kv-transfer-ifname`、`GPUSTACK_KV_TRANSFER_IFNAME`、または Worker のローカル YAML の `kv_transfer_ifname`）。
+3. クラスターの **Worker Configuration** YAML の `kv_transfer_ifname`。
+4. 自動検出。候補のインターフェースが複数ある場合、インスタンスのエラーメッセージに候補が表示されます。使用するインターフェースを明示的に指定してください。
 
-- **ルーティング可能なインターフェースが 1 つ** — それを使用します。設定は不要です。
-- **ルーティング可能なインターフェースが複数** — GPUStack は推測しません。その Worker の `--kv-transfer-ifname`、Worker 構成キー `kv_transfer_ifname`、または `GPUSTACK_KV_TRANSFER_IFNAME` に、KV トラフィックを流すインターフェースを設定してください。検出した候補は Worker ログに表示します。
+GPUStack は空白文字だけの値を未設定として扱います。インスタンスの起動時に、カンマ区切りの各項目の前後にある空白文字を取り除き、デバイス名とポートを指定順に `UCX_NET_DEVICES` で UCX に渡します。設定例には、Linux インターフェース `ens5f0`、ローカルの RDMA HCA ポート `mlx5_2:1`、カンマ区切りのデバイス一覧 `ens5f0,ens6f0` があります。
 
-管理用 NIC と RDMA NIC を持つ場合など、複数のネットワーク系統があるマシンでは明示的に設定してください。管理用 NIC が適切なことは、ほとんどありません。
+スケールアウト時や障害からの復旧時も含め、Prefill または Decode インスタンスが起動するたびに、最新の Worker 個別設定とクラスターの既定値が読み込まれます。実行中のインスタンスは、起動時に選択されたデバイスを使い続けます。すべてのインスタンスに変更を適用するには、PD デプロイを再起動してください。
+
+### Ascend Mooncake のネットワーク設定 { #ascend-mooncake-networking }
+
+`vllm-ascend-mooncake` では、ホスト側のハンドシェイクに Worker の登録 IP アドレス（`worker_ip`）と、そのアドレスが割り当てられているホストインターフェース（`Worker.ifname`）を使用します。KV データは NPU 側の RoCE ポートを通じて転送されます。GPUStack はローカルの `/etc/hccn.conf` を Prefill と Decode の両方のコンテナにマウントします。
 
 ### ポート { #ports }
 
@@ -226,18 +254,25 @@ GPUStack は Worker ごとにインターフェースを導出します。
 
 ## 制約 { #constraints }
 
-グループが誤った応答を提供する構成は、実行時ではなく保存時に拒否します。
+利用可能なテンソル並列構成は、推論エンジンのバージョン、モデル、KV コネクタによって決まります。互換性のない構成では、起動時や KV 転送時にエラーが発生することがあります。両方のロールが起動したら、推論リクエストを送り、Decode がリモート KV を受信することを確認します。
+
+デプロイのトップレベルの `env` で `GPUSTACK_SKIP_MODEL_EVALUATION` に `1` などの空でない値を設定すると、モデルのメタデータ評価でエラーが発生してもプレビューを続行します。カタログのモデル仕様でこの値を既定値として指定できます。プレビューでは引き続き入力を検証し、複数のマシンにまたがる必要があるロールを表示して、可能な場合はリソースを見積もります。
+
+PD では、この設定でアクセラレータ種別の事前確認と、プレビュー時、保存時、スケジューラーの解析時に行う P/D ペアの互換性チェックを省略します。GPUStack は引き続きデプロイ構造を検証し、実際のスケジューリングで適格なワーカーを確認してリソースとポートを割り当てます。
+
+既定では、GPUStack は次の設定を保存時にチェックします。
 
 - **Prefill と Decode は同じコンテキスト長を宣言する必要があります。** エンジンはこの一致を確認せず、不一致は長いプロンプトが来るまで分かりません。
-- **Decode のテンソル並列度は Prefill 以上である必要があります。** エンジンも検証しますが、構成問題ではなく Decode 内部のエラーとして報告します。
 - 両側で、**データ型、KV キャッシュのデータ型、ブロックサイズ、KV キャッシュレイアウトが一致する必要があります**。
 - **ロールのエンジンは、選択したモードで構成できるものに限ります。** ロール間で異なるエンジンを使うには `custom` モードが必要で、接続パラメーターは自分で指定します。
 - **`custom` モードの分離デプロイでは、拡張 KV キャッシュを併用できません。** 他のすべてのモードは両者を組み合わせます（[共有 KV キャッシュとの併用](#using-a-shared-kv-cache-with-it)を参照）。`custom` はコネクター構成を注入しないため、キャッシュを組み合わせる先がありません。組み合わせた構成を自分で記述してください。
 - **スケジュールに基づくスケーリングと分離は併用できません。**
 
+`vllm-nixl` で再帰状態と Attention を組み合わせたハイブリッドモデルを使う場合、または `vllm-mooncake` で Qwen3 Gated DeltaNet モデルを使う場合、Prefill と Decode の片方だけでマルチトークン予測（MTP）を有効にすると、モデル評価で警告が表示されます。キャッシュのレイアウトが異なると、起動に成功しても最初の KV 転送で失敗することがあります。両方のロールで互換性のある MTP を設定するか、両方で無効にしてください。使用するランタイムがこの組み合わせに対応していれば、そのままデプロイを続行できます。起動構成をカスタマイズする場合は、ランタイムのコネクター要件を確認してください。
+
 `vllm-nixl` の互換性チェックには、ロール固有の環境変数も含まれます。`VLLM_KV_CACHE_LAYOUT` は、同等の別名（`NHD`/`LBNHC`、`HND`/`LBHNC`）を受け入れます。MLA モデルでは、`VLLM_MLA_DISABLE` によって互換性のある潜在 KV 表現が得られる必要があります。NIXL の再帰状態転送は、対応ランタイムで `VLLM_SSM_CONV_STATE_LAYOUT=DS` を必要とします。チャンク化ローカル Attention では、`VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE` と HMA フラグを合わせて確認します。明示的な Attention バックエンドの選択も比較します。
 
-ロールの環境が未設定の場合は、デプロイの環境を継承します。明示的な辞書は、空の辞書も含めて置き換えます。モデル依存のチェックには、ソース構成とロールの上書きを使います。不明な構成、ランタイムバージョン、転送レイアウトは `pairing_unverified` で報告します。ネットワークアドレス、ポート、デバイス名、性能設定は、ロール間で異なっていて構いません。実験的なレイアウトの置換には、エンジンの方向と HMA の制限が引き続き適用されます。
+これらのチェックには、各ロールのモードで決まる有効な環境変数を使用します。モデル依存のチェックでは、ソース構成も使用します。不明な構成、ランタイムバージョン、転送レイアウトは `pairing_unverified` で報告します。ネットワークアドレス、ポート、デバイス名、性能設定は、ロール間で異なっていて構いません。実験的なレイアウトの置換には、エンジンの方向と HMA の制限が引き続き適用されます。
 
 ## 制限事項 { #limitations }
 
@@ -248,4 +283,15 @@ GPUStack は Worker ごとにインターフェースを導出します。
 - **アイドル中に停止したメンバーは、次のリクエストで初めて検出されます。** 検出はリクエスト経路に沿うため、トラフィックがなければ検出の契機がありません。ルーターのバックグラウンド確認は 1 分ごとです。アイドル後の最初のリクエストは再試行され、その後は停止メンバーを避けてルーティングします。
 - グループのすべてのメンバーは、同じ GPU タイプを使用する必要があります。カードの種類が混在するグループは、アトミックに受け入れられません。
 - ロールは Prefill、Decode、Router に限られます。
-- **プレフィックスを考慮したルーティングは Prefill の選択に使い、Decode の選択には使いません。** 共有プレフィックスの利点があるのは Prefill なので、組み込みモードは近似プレフィックス一致でルーティングします。Decode は生成中ずっとリクエストを保持するため、ラウンドロビンで分散します。`vllm-ascend-mooncake` を含むすべての組み込みモードで、`--prefill-policy cache_aware` と `--decode-policy round_robin` を明示的に設定します。別のポリシーが必要な場合は、ルーターロールのパラメーターで上書きしてください。
+- **ルーティングポリシー。** `vllm-nixl` と `vllm-ascend-mooncake` では、`--enable-igw` が有効な場合、Prefill と Decode は同じグローバルポリシーを使用します。既定値は `cache_aware` です。変更するには Router ロールで `--policy` を指定します。静的な `vllm-mooncake` や SGLang など、段階別ポリシーに対応するモードでは、`--prefill-policy` と `--decode-policy` で個別に設定できます。
+
+### レンダリングリクエストの HTTP 403 { #http-403-on-render-requests }
+
+`cache_aware` を使用すると、vLLM Router は `/v1/chat/completions` リクエストの転送先を決める前に、Prefill と Decode の両方のエンジンにプロンプトのレンダリングを依頼することがあります。vLLM エンジンを `--enable-scale-out` なしで起動すると、Router からの `POST /v1/chat/completions/render` に対する HTTP 403 がそのエンジンのアクセスログに記録されることがあります。エンジンの起動ログに `Scale-out endpoints are disabled` とあれば、スケールアウト用のエンドポイントが無効になっています。
+
+Router はこの 403 を `preparation_rejected` に分類し、`/tokenize` へのフォールバックを行いません。プレフィックスの一致度を評価するためのプロンプトトークンが得られないため、該当する段階では Router が最も負荷の低いワーカーを選択することがあります。元のチャットリクエストはその場合でも成功することがあります。
+
+両方の段階で `cache_aware` を使用する場合、Router の Prometheus カウンター `vllm_router_kv_routing_inputs_total{transport="pd_decode",result="preparation_rejected"}` は Decode 側の準備リクエストが拒否された回数だけを記録します。このカウンターでは HTTP ステータスコードを判別できず、Prefill 側の拒否やチャットの失敗もカウントされません。
+
+- キャッシュを考慮したルーティングが不要で、Router がグローバルポリシーを使用している場合は、Router ロールに `--policy round_robin` を設定します。
+- キャッシュを考慮したルーティングを維持するには、該当する vLLM エンジンで `--enable-scale-out` の使用を検討してください。このフラグは他のエンドポイントも有効にするため、事前にアクセス制御を確認してください。

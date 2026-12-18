@@ -12,8 +12,16 @@ from prometheus_client.core import (  # noqa: F401
     UnknownMetricFamily,
 )
 from prometheus_client import CollectorRegistry
+from gpustack.utils.inference_backend import backend_family_from_definition
 from gpustack.client.generated_clientset import ClientSet
 from gpustack.utils.command import find_parameter
+from gpustack.utils.pd_router_command import router_peer_url_host
+from gpustack.utils.motor_kv_conductor import KV_CONDUCTOR_ROLE, kv_conductor_host
+from gpustack.worker.kv_conductor_metrics import add_kv_conductor_metric
+from gpustack.worker.motor_router_metrics import (
+    add_motor_router_metric,
+    has_motor_router_ingress_counter,
+)
 from gpustack.utils.metrics import (
     get_builtin_metrics_config,
     get_runtime_metrics_config,
@@ -22,8 +30,11 @@ from gpustack.utils.metrics import (
 from gpustack.utils.model_instance_workers import (
     ModelInstanceMetricsSource,
     get_model_instance_workloads,
+    is_motor_metrics_router,
     model_instance_metrics_sources,
 )
+from gpustack.schemas.inference_backend import is_built_in_backend
+from gpustack.worker.inference_backend_manager import InferenceBackendManager
 from gpustack.worker.runtime_metrics_client import (
     Config as RunTimeMetricsClientConfig,
 )
@@ -35,7 +46,8 @@ from gpustack.schemas.models import (
     ModelInstanceUpdate,
     get_backend,
     is_audio_model,
-    is_image_model,
+    is_image_or_video_model,
+    role_effective_model,
 )
 import logging
 import uuid
@@ -59,13 +71,19 @@ class _RuntimeMetricsEndpoint:
     source: ModelInstanceMetricsSource
     host: str
     worker_name: str
+    runtime: str
+    runtime_family: str
     worker_identity: tuple = ()
+    conductor_identity: tuple = ()
 
     def same_owner(self, other) -> bool:
         return (
             self.source == other.source
             and self.host == other.host
             and self.worker_identity == other.worker_identity
+            and self.runtime == other.runtime
+            and self.runtime_family == other.runtime_family
+            and self.conductor_identity == other.conductor_identity
         )
 
 
@@ -110,12 +128,16 @@ def runtime_metrics_values(cache: Optional[dict], kind: str) -> Iterator:
         yield from metrics.values()
 
 
+_WORKER_IDENTITY_CACHE_TTL_SECONDS = 30.0
+
+
 class RuntimeMetricsAggregator:
     def __init__(
         self,
         cache: dict = None,
         worker_id_getter=Callable[[], int],
         clientset: ClientSet = None,
+        inference_backend_manager: Optional[InferenceBackendManager] = None,
     ):
         self._cache = cache
         self._metrics_client_config = RunTimeMetricsClientConfig(
@@ -124,6 +146,9 @@ class RuntimeMetricsAggregator:
         self._metrics_client = RuntimeMetricsClient(self._metrics_client_config)
         self._worker_id_getter = worker_id_getter
         self._clientset = clientset
+        self._inference_backend_manager = inference_backend_manager
+        self._worker = None
+        self._worker_fetched_at: Optional[float] = None
 
         self._runtime_version_cache = TTLCache(maxsize=1024, ttl=300)
 
@@ -186,7 +211,22 @@ class RuntimeMetricsAggregator:
         )
 
         # 3. Batch fetch metrics from all endpoints
-        endpoint_metrics = self._metrics_client.fetch_metrics_from_endpoints(endpoints)
+        conductors = {
+            ep: context.conductor_identity[0]
+            for ep, context in endpoint_to_instance.items()
+            if context.conductor_identity
+        }
+        motor_routers = {
+            ep
+            for ep, context in endpoint_to_instance.items()
+            if context.source.kind == 'motor_router'
+        }
+        options = {"conductors": conductors} if conductors else {}
+        if motor_routers:
+            options["motor_routers"] = motor_routers
+        endpoint_metrics = self._metrics_client.fetch_metrics_from_endpoints(
+            endpoints, **options
+        )
 
         # Version probes are per instance, never per sample or logical rank.
         runtime_versions = self._fetch_source_versions(
@@ -194,7 +234,8 @@ class RuntimeMetricsAggregator:
         )
 
         # A request can finish after a task was replaced, stopped, or reassigned.
-        # Re-read the entire scoped set once, rather than issuing a GET per sample.
+        # Force a fresh worker-identity read and re-read the scoped set once.
+        self._worker_fetched_at = None
         _, current_sources, _ = self._find_active_model_endpoints(
             worker_id, metrics_config
         )
@@ -211,9 +252,8 @@ class RuntimeMetricsAggregator:
             try:
                 mi = current.instance
                 m = instance_id_to_model.get(mi.id)
-                runtime = get_backend(m)
                 runtime_version = runtime_versions.get(mi.id)
-                base_labels = self._build_base_labels(mi, m, runtime, current)
+                base_labels = self._build_base_labels(mi, m, current.runtime, current)
                 self._add_scrape_status(
                     unified_metrics, raw_metrics, base_labels, metrics
                 )
@@ -222,7 +262,7 @@ class RuntimeMetricsAggregator:
                 self._process_endpoint_metrics(
                     metrics,
                     base_labels,
-                    runtime,
+                    current.runtime_family,
                     runtime_version,
                     unified_metrics,
                     raw_metrics,
@@ -246,7 +286,7 @@ class RuntimeMetricsAggregator:
         for endpoint, context in endpoints.items():
             mi, source = context.instance, context.source
             if (
-                source.kind == "sglang_smg"
+                source.kind in ("sglang_smg", "motor_router", "kv_conductor")
                 or mi.id in versions
                 or not endpoint_metrics.get(endpoint)
             ):
@@ -258,17 +298,24 @@ class RuntimeMetricsAggregator:
                 # PD routers expose metrics but do not serve engine version APIs.
                 versions[mi.id] = mi.backend_version
                 continue
-            key = (mi.id, source, context.host, context.worker_identity, mi.backend)
+            key = (
+                mi.id,
+                source,
+                context.host,
+                context.worker_identity,
+                context.runtime,
+                context.runtime_family,
+            )
             if key in self._runtime_version_cache:
                 versions[mi.id] = self._runtime_version_cache[key]
             else:
                 versions[mi.id] = mi.backend_version
-                api = f"{context.host}:{source.api_port}"
-                pending.setdefault(mi.backend, {})[api] = (mi, key)
+                api = f"{router_peer_url_host(context.host)}:{source.api_port}"
+                pending.setdefault(context.runtime_family, {})[api] = (mi, key)
         # Probe each runtime concurrently within one shared batch deadline.
         probes = {api: runtime for runtime, items in pending.items() for api in items}
         detected = self._metrics_client.fetch_runtime_versions(probes) if probes else {}
-        for runtime, items in pending.items():
+        for items in pending.values():
             for api, (mi, key) in items.items():
                 detected_version = detected.get(api)
                 value = detected_version or mi.backend_version
@@ -307,7 +354,7 @@ class RuntimeMetricsAggregator:
             return model_instance.backend_version
 
         api_endpoint = api_endpoint or (
-            f"{model_instance.worker_ip}:{_api_port(model_instance)}"
+            f"{router_peer_url_host(model_instance.worker_ip)}:{_api_port(model_instance)}"
         )
         if api_endpoint != endpoint:
             # Version APIs belong to the API listener, which can use a different
@@ -317,7 +364,10 @@ class RuntimeMetricsAggregator:
                 f"probing the API port {api_endpoint} for its runtime version."
             )
         version = self._metrics_client.fetch_runtime_version_from_endpoint(
-            api_endpoint, model_instance.backend
+            api_endpoint,
+            self._runtime_family(
+                model_instance.backend, model_id=model_instance.model_id
+            ),
         )
         if version is not None:
             fence = (
@@ -331,6 +381,37 @@ class RuntimeMetricsAggregator:
             return version
 
         return model_instance.backend_version
+
+    def _runtime_family(
+        self,
+        backend: Optional[str],
+        *,
+        model: Optional[Model] = None,
+        model_id: Optional[int] = None,
+    ) -> Optional[str]:
+        """Read the backend declaration in the deployment owner's scope."""
+        if (
+            not backend
+            or self._inference_backend_manager is None
+            or is_built_in_backend(backend)
+        ):
+            return backend
+        if model is None:
+            try:
+                model = self._clientset.models.get(model_id)
+            except Exception as e:
+                logger.warning(
+                    "Cannot resolve backend family owner for model %s: %s",
+                    model_id,
+                    e,
+                )
+                return backend
+        if model is None:
+            return backend
+        definition = self._inference_backend_manager.get_backend_by_name(
+            backend, model.owner_principal_id
+        )
+        return backend_family_from_definition(backend, definition)
 
     def _find_active_model_endpoints(
         self, worker_id: int, metrics_config: dict
@@ -349,10 +430,21 @@ class RuntimeMetricsAggregator:
         conflicting = set()
         for mi in model_instances.items:
             model = model_id_to_model.get(mi.model_id)
-            if mi.cluster_id != self._worker.cluster_id or self._should_skip_endpoint(
-                model=model,
-                model_instance=mi,
-                metrics_config=metrics_config,
+            if model is None or mi.cluster_id != self._worker.cluster_id:
+                continue
+            # PD routers expose metrics in the deployment's mapping domain.
+            # The router's launch backend does not select an engine probe.
+            effective = role_effective_model(
+                model, mi.role if mi.role != 'router' else None
+            )
+            runtime = (
+                mi.backend
+                if mi.role != 'router' and mi.backend
+                else get_backend(effective)
+            )
+            runtime_family = self._runtime_family(runtime, model=model)
+            if self._should_skip_endpoint(
+                effective, runtime_family, metrics_config, model_instance=mi
             ):
                 logger.trace(f"Skipping model instance {mi.id} in metrics aggregation.")
                 continue
@@ -360,7 +452,21 @@ class RuntimeMetricsAggregator:
             for source in model_instance_metrics_sources(mi):
                 if source.worker_id != worker_id:
                     continue
-                endpoint = f"{self._worker.ip}:{source.metrics_port}"
+                conductor_identity = ()
+                if source.kind == 'kv_conductor':
+                    if mi.worker_ip != self._worker.ip or not kv_conductor_host(
+                        mi.worker_ip
+                    ):
+                        continue
+                    conductor_identity = (
+                        model.name,
+                        mi.group_id,
+                        mi.pid,
+                        mi.spec_digest,
+                    )
+                endpoint = (
+                    f"{router_peer_url_host(self._worker.ip)}:{source.metrics_port}"
+                )
                 if endpoint in conflicting:
                     continue
                 context = _RuntimeMetricsEndpoint(
@@ -368,10 +474,13 @@ class RuntimeMetricsAggregator:
                     source,
                     self._worker.ip,
                     self._worker.name,
+                    runtime,
+                    runtime_family,
                     (
                         self._worker.cluster_id,
                         getattr(self._worker, "system_principal_id", None),
                     ),
+                    conductor_identity,
                 )
                 previous = endpoint_to_instance.get(endpoint)
                 if previous is not None and not previous.same_owner(context):
@@ -394,12 +503,22 @@ class RuntimeMetricsAggregator:
         """
         Read the full scoped set; worker_id only filters primary ownership.
         """
-        self._worker = self._clientset.workers.get(id=worker_id, use_cache=False)
+        now = monotonic()
+        if (
+            self._worker is None
+            or self._worker.id != worker_id
+            or self._worker_fetched_at is None
+            or (now - self._worker_fetched_at) >= _WORKER_IDENTITY_CACHE_TTL_SECONDS
+        ):
+            self._worker = self._clientset.workers.get(id=worker_id, use_cache=False)
+            self._worker_fetched_at = now
         if (
             self._worker.id != worker_id
             or self._worker.cluster_id is None
             or getattr(self._worker, "me", None) is not True
         ):
+            self._worker = None
+            self._worker_fetched_at = None
             raise ValueError("Runtime metrics require the current cluster-bound Worker")
         model_instances = self._clientset.model_instances.list(
             params={"cluster_id": self._worker.cluster_id},
@@ -474,6 +593,9 @@ class RuntimeMetricsAggregator:
         Process metrics for a single endpoint, aggregate to unified and raw.
         """
         instance_id = base_labels.get("model_instance_id", "")
+        motor_request_fallback = base_labels.get(
+            "source_kind"
+        ) == "motor_router" and not has_motor_router_ingress_counter(metrics)
         for source_family_name, family in metrics.items():
             warn_key = ("family", instance_id, source_family_name)
             try:
@@ -486,6 +608,7 @@ class RuntimeMetricsAggregator:
                     unified_metrics,
                     raw_metrics,
                     metrics_config,
+                    motor_request_fallback=motor_request_fallback,
                 )
                 self._warned.pop(warn_key, None)
             except Exception as e:
@@ -505,13 +628,21 @@ class RuntimeMetricsAggregator:
         unified_metrics,
         raw_metrics,
         metrics_config,
+        *,
+        motor_request_fallback: bool = True,
     ):
         """
         Aggregate a single metric family into the unified and raw collections.
         """
-        mapping_domain = (
-            "SGLangSMG" if base_labels.get("source_kind") == "sglang_smg" else runtime
-        )
+        source_kind = base_labels.get("source_kind")
+        if source_kind == 'kv_conductor':
+            add_kv_conductor_metric(family, base_labels, unified_metrics, raw_metrics)
+            return
+        if source_kind == 'motor_router' and not source_family_name.startswith(
+            'motor:'
+        ):
+            return
+        mapping_domain = "SGLangSMG" if source_kind == "sglang_smg" else runtime
         resolved = get_unified_metric_family_name(
             metrics_config, source_family_name, mapping_domain, runtime_version
         )
@@ -546,6 +677,15 @@ class RuntimeMetricsAggregator:
                 value=sample.value,
                 timestamp=sample.timestamp,
             )
+            if source_kind == 'motor_router':
+                add_motor_router_metric(
+                    unified_metrics,
+                    family,
+                    sample,
+                    platform_labels,
+                    allow_endpoint_request_fallback=motor_request_fallback,
+                )
+                continue
             if not (can_unify and unified_name and cfg):
                 continue
             if unified_name not in unified_metrics:
@@ -580,8 +720,10 @@ class RuntimeMetricsAggregator:
     def _sample_scope(self, sample, base_labels, runtime):
         labels = dict(base_labels)
         kind = labels.get("source_kind")
-        if kind == "sglang_smg":
+        if kind in ("sglang_smg", "motor_router"):
             labels["exposition_scope"] = "router"
+            labels.pop("gpu_indexes", None)
+            labels.pop("endpoint_dp_rank", None)
             return labels, True
         if kind == "sglang_engine":
             labels["exposition_scope"] = "shared_engine"
@@ -607,20 +749,28 @@ class RuntimeMetricsAggregator:
         return labels, owns_engine
 
     def _should_skip_endpoint(
-        self, model: Model, model_instance: ModelInstance, metrics_config: dict
+        self,
+        model: Model,
+        runtime: str,
+        metrics_config: dict,
+        model_instance: Optional[ModelInstance] = None,
     ) -> bool:
         # model and model instance must be valid
         if not model:
             return True
 
-        # skip image and audio models
-        if is_image_model(model) or is_audio_model(model):
+        # Skip image, video, and audio generation models.
+        if is_image_or_video_model(model) or is_audio_model(model):
             return True
 
-        runtime = model.backend
+        if model_instance is not None and (
+            model_instance.role == KV_CONDUCTOR_ROLE
+            or is_motor_metrics_router(model_instance)
+        ):
+            return bool(model.env and model.env.get("GPUSTACK_DISABLE_METRICS"))
+
         if not runtime:
             return True
-
         # check runtime metrics config
         runtime_cfg = get_runtime_metrics_config(metrics_config, runtime)
         if not runtime_cfg:

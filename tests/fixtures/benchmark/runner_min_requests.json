@@ -1,0 +1,1442 @@
+{
+  "benchmarks": [
+    {
+      "config": {
+        "run_index": 0,
+        "strategy": {
+          "max_concurrency": 16,
+          "streams": 16,
+          "type_": "concurrent"
+        }
+      },
+      "duration": 0.12097382545471191,
+      "end_time": 1796179973.6104271,
+      "metrics": {
+        "inter_token_latency_ms": {
+          "errored": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "incomplete": {
+            "count": 33,
+            "max": 7.225990295410156,
+            "mean": 7.05700209646514,
+            "median": 7.04193115234375,
+            "min": 7.006327311197917,
+            "percentiles": {
+              "p25": 7.026513417561849,
+              "p50": 7.04193115234375,
+              "p75": 7.062991460164388,
+              "p90": 7.069587707519531,
+              "p95": 7.225990295410156,
+              "p99": 7.225990295410156
+            },
+            "std_dev": 0.05605820809366474
+          },
+          "successful": {
+            "count": 159,
+            "max": 7.3617299397786455,
+            "mean": 7.0280413957511865,
+            "median": 7.025559743245442,
+            "min": 6.428003311157227,
+            "percentiles": {
+              "p25": 6.990353266398112,
+              "p50": 7.025559743245442,
+              "p75": 7.0768992106119795,
+              "p90": 7.121165593465169,
+              "p95": 7.307211558024089,
+              "p99": 7.3617299397786455
+            },
+            "std_dev": 0.12675043975264558
+          },
+          "total": {
+            "count": 192,
+            "max": 7.3617299397786455,
+            "mean": 7.033019016186396,
+            "median": 7.030804951985677,
+            "min": 6.428003311157227,
+            "percentiles": {
+              "p25": 6.995280583699544,
+              "p50": 7.030804951985677,
+              "p75": 7.062991460164388,
+              "p90": 7.121165593465169,
+              "p95": 7.225990295410156,
+              "p99": 7.3617299397786455
+            },
+            "std_dev": 0.11816888770420807
+          }
+        },
+        "inter_token_latency_per_chunk_ms": {
+          "errored": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "incomplete": {
+            "count": 33,
+            "max": 7.491111755371094,
+            "mean": 7.057002096465139,
+            "median": 7.071733474731445,
+            "min": 6.860017776489258,
+            "percentiles": {
+              "p25": 7.0343017578125,
+              "p50": 7.071733474731445,
+              "p75": 7.088184356689453,
+              "p90": 7.106542587280273,
+              "p95": 7.11512565612793,
+              "p99": 7.491111755371094
+            },
+            "std_dev": 0.10176899649314083
+          },
+          "successful": {
+            "count": 159,
+            "max": 7.918357849121094,
+            "mean": 7.028041395751186,
+            "median": 7.073640823364258,
+            "min": 5.105257034301758,
+            "percentiles": {
+              "p25": 7.018566131591797,
+              "p50": 7.073640823364258,
+              "p75": 7.087469100952148,
+              "p90": 7.107973098754883,
+              "p95": 7.162570953369141,
+              "p99": 7.836580276489258
+            },
+            "std_dev": 0.23271852856643035
+          },
+          "total": {
+            "count": 192,
+            "max": 7.918357849121094,
+            "mean": 7.033019016186396,
+            "median": 7.073640823364258,
+            "min": 5.105257034301758,
+            "percentiles": {
+              "p25": 7.018566131591797,
+              "p50": 7.073640823364258,
+              "p75": 7.087469100952148,
+              "p90": 7.107019424438477,
+              "p95": 7.129907608032227,
+              "p99": 7.836580276489258
+            },
+            "std_dev": 0.21621516581982675
+          }
+        },
+        "iter_tokens_per_iteration": {
+          "errored": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "incomplete": {
+            "count": 33,
+            "max": 1.0,
+            "mean": 1.0,
+            "median": 1.0,
+            "min": 1.0,
+            "percentiles": {
+              "p25": 1.0,
+              "p50": 1.0,
+              "p75": 1.0,
+              "p90": 1.0,
+              "p95": 1.0,
+              "p99": 1.0
+            },
+            "std_dev": 0.0
+          },
+          "successful": {
+            "count": 159,
+            "max": 1.0,
+            "mean": 1.0,
+            "median": 1.0,
+            "min": 1.0,
+            "percentiles": {
+              "p25": 1.0,
+              "p50": 1.0,
+              "p75": 1.0,
+              "p90": 1.0,
+              "p95": 1.0,
+              "p99": 1.0
+            },
+            "std_dev": 0.0
+          },
+          "total": {
+            "count": 192,
+            "max": 1.0,
+            "mean": 1.0,
+            "median": 1.0,
+            "min": 1.0,
+            "percentiles": {
+              "p25": 1.0,
+              "p50": 1.0,
+              "p75": 1.0,
+              "p90": 1.0,
+              "p95": 1.0,
+              "p99": 1.0
+            },
+            "std_dev": 0.0
+          }
+        },
+        "output_token_count": {
+          "errored": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "incomplete": {
+            "count": 11,
+            "max": 4.0,
+            "mean": 4.0,
+            "median": 4.0,
+            "min": 4.0,
+            "percentiles": {
+              "p25": 4.0,
+              "p50": 4.0,
+              "p75": 4.0,
+              "p90": 4.0,
+              "p95": 4.0,
+              "p99": 4.0
+            },
+            "std_dev": 0.0
+          },
+          "successful": {
+            "count": 53,
+            "max": 4.0,
+            "mean": 4.0,
+            "median": 4.0,
+            "min": 4.0,
+            "percentiles": {
+              "p25": 4.0,
+              "p50": 4.0,
+              "p75": 4.0,
+              "p90": 4.0,
+              "p95": 4.0,
+              "p99": 4.0
+            },
+            "std_dev": 0.0
+          },
+          "total": {
+            "count": 64,
+            "max": 4.0,
+            "mean": 4.0,
+            "median": 4.0,
+            "min": 4.0,
+            "percentiles": {
+              "p25": 4.0,
+              "p50": 4.0,
+              "p75": 4.0,
+              "p90": 4.0,
+              "p95": 4.0,
+              "p99": 4.0
+            },
+            "std_dev": 0.0
+          }
+        },
+        "output_tokens_per_iteration": {
+          "errored": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "incomplete": {
+            "count": 44,
+            "max": 1.0,
+            "mean": 1.0,
+            "median": 1.0,
+            "min": 1.0,
+            "percentiles": {
+              "p25": 1.0,
+              "p50": 1.0,
+              "p75": 1.0,
+              "p90": 1.0,
+              "p95": 1.0,
+              "p99": 1.0
+            },
+            "std_dev": 0.0
+          },
+          "successful": {
+            "count": 212,
+            "max": 1.0,
+            "mean": 1.0,
+            "median": 1.0,
+            "min": 1.0,
+            "percentiles": {
+              "p25": 1.0,
+              "p50": 1.0,
+              "p75": 1.0,
+              "p90": 1.0,
+              "p95": 1.0,
+              "p99": 1.0
+            },
+            "std_dev": 0.0
+          },
+          "total": {
+            "count": 256,
+            "max": 1.0,
+            "mean": 1.0,
+            "median": 1.0,
+            "min": 1.0,
+            "percentiles": {
+              "p25": 1.0,
+              "p50": 1.0,
+              "p75": 1.0,
+              "p90": 1.0,
+              "p95": 1.0,
+              "p99": 1.0
+            },
+            "std_dev": 0.0
+          }
+        },
+        "output_tokens_per_second": {
+          "errored": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "incomplete": {
+            "count": 44,
+            "max": 8473.341414141414,
+            "mean": 363.71504194906987,
+            "median": 20.82346516269325,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 20.82346516269325,
+              "p75": 20.82346516269325,
+              "p90": 1640.964006259781,
+              "p95": 1837.1896627244853,
+              "p99": 3984.4559848005065
+            },
+            "std_dev": 885.9235749729074
+          },
+          "successful": {
+            "count": 212,
+            "max": 13595.799027552674,
+            "mean": 1752.445202118246,
+            "median": 1389.7627567925779,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 513.8818916932124,
+              "p50": 1389.7627567925779,
+              "p75": 1916.5199908613206,
+              "p90": 4080.0622568093386,
+              "p95": 5096.3596597812875,
+              "p99": 7921.254013220019
+            },
+            "std_dev": 1700.2702774984855
+          },
+          "total": {
+            "count": 256,
+            "max": 15572.910891089108,
+            "mean": 2116.160244067316,
+            "median": 1568.2572443447373,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 1008.7311207311208,
+              "p50": 1568.2572443447373,
+              "p75": 2438.5488372093023,
+              "p90": 4364.520291363164,
+              "p95": 6089.733575317604,
+              "p99": 9269.180110497238
+            },
+            "std_dev": 1890.6678439717305
+          }
+        },
+        "prompt_token_count": {
+          "errored": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "incomplete": {
+            "count": 11,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "successful": {
+            "count": 53,
+            "max": 5.0,
+            "mean": 5.0,
+            "median": 5.0,
+            "min": 5.0,
+            "percentiles": {
+              "p25": 5.0,
+              "p50": 5.0,
+              "p75": 5.0,
+              "p90": 5.0,
+              "p95": 5.0,
+              "p99": 5.0
+            },
+            "std_dev": 0.0
+          },
+          "total": {
+            "count": 64,
+            "max": 5.0,
+            "mean": 4.140625,
+            "median": 5.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 5.0,
+              "p50": 5.0,
+              "p75": 5.0,
+              "p90": 5.0,
+              "p95": 5.0,
+              "p99": 5.0
+            },
+            "std_dev": 1.8863588230702557
+          }
+        },
+        "prompt_tokens_per_second": {
+          "errored": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "incomplete": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "successful": {
+            "count": 265,
+            "max": 49344.75294117647,
+            "mean": 2190.556502647807,
+            "median": 398.2740808264965,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 372.0861573400518,
+              "p50": 398.2740808264965,
+              "p75": 841.3849548645937,
+              "p90": 7592.874728457639,
+              "p95": 13774.3973727422,
+              "p99": 22969.901423877327
+            },
+            "std_dev": 5209.7346621916595
+          },
+          "total": {
+            "count": 265,
+            "max": 49344.75294117647,
+            "mean": 2190.556502647807,
+            "median": 398.2740808264965,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 364.8109104825523,
+              "p50": 398.2740808264965,
+              "p75": 841.3849548645937,
+              "p90": 7592.874728457639,
+              "p95": 13774.3973727422,
+              "p99": 22969.901423877327
+            },
+            "std_dev": 5228.593910178623
+          }
+        },
+        "request_concurrency": {
+          "errored": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "incomplete": {
+            "count": 11,
+            "max": 11.0,
+            "mean": 2.1517734494019525,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 11.0,
+              "p95": 11.0,
+              "p99": 11.0
+            },
+            "std_dev": 4.2812857831202225
+          },
+          "successful": {
+            "count": 53,
+            "max": 16.0,
+            "mean": 12.900362829399231,
+            "median": 16.0,
+            "min": 2.0,
+            "percentiles": {
+              "p25": 10.0,
+              "p50": 16.0,
+              "p75": 16.0,
+              "p90": 16.0,
+              "p95": 16.0,
+              "p99": 16.0
+            },
+            "std_dev": 4.462988164029339
+          },
+          "total": {
+            "count": 64,
+            "max": 16.0,
+            "mean": 15.052136278801186,
+            "median": 16.0,
+            "min": 2.0,
+            "percentiles": {
+              "p25": 16.0,
+              "p50": 16.0,
+              "p75": 16.0,
+              "p90": 16.0,
+              "p95": 16.0,
+              "p99": 16.0
+            },
+            "std_dev": 2.1359002355774312
+          }
+        },
+        "request_latency": {
+          "errored": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "incomplete": {
+            "count": 11,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "successful": {
+            "count": 53,
+            "max": 0.031563520431518555,
+            "mean": 0.029550655832830463,
+            "median": 0.02918219566345215,
+            "min": 0.028647899627685547,
+            "percentiles": {
+              "p25": 0.028995037078857422,
+              "p50": 0.02918219566345215,
+              "p75": 0.03005242347717285,
+              "p90": 0.030556678771972656,
+              "p95": 0.03076028823852539,
+              "p99": 0.031563520431518555
+            },
+            "std_dev": 0.0007107939174593329
+          },
+          "total": {
+            "count": 64,
+            "max": 0.031563520431518555,
+            "mean": 0.02447163686156273,
+            "median": 0.029093503952026367,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.028839826583862305,
+              "p50": 0.029093503952026367,
+              "p75": 0.029953956604003906,
+              "p90": 0.030530929565429688,
+              "p95": 0.030750513076782227,
+              "p99": 0.031563520431518555
+            },
+            "std_dev": 0.01116737658582514
+          }
+        },
+        "request_streaming_iterations_count": {
+          "errored": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "incomplete": {
+            "count": 11,
+            "max": 4.0,
+            "mean": 4.0,
+            "median": 4.0,
+            "min": 4.0,
+            "percentiles": {
+              "p25": 4.0,
+              "p50": 4.0,
+              "p75": 4.0,
+              "p90": 4.0,
+              "p95": 4.0,
+              "p99": 4.0
+            },
+            "std_dev": 0.0
+          },
+          "successful": {
+            "count": 53,
+            "max": 6.0,
+            "mean": 6.0,
+            "median": 6.0,
+            "min": 6.0,
+            "percentiles": {
+              "p25": 6.0,
+              "p50": 6.0,
+              "p75": 6.0,
+              "p90": 6.0,
+              "p95": 6.0,
+              "p99": 6.0
+            },
+            "std_dev": 0.0
+          },
+          "total": {
+            "count": 64,
+            "max": 6.0,
+            "mean": 5.65625,
+            "median": 6.0,
+            "min": 4.0,
+            "percentiles": {
+              "p25": 6.0,
+              "p50": 6.0,
+              "p75": 6.0,
+              "p90": 6.0,
+              "p95": 6.0,
+              "p99": 6.0
+            },
+            "std_dev": 0.7545435292281023
+          }
+        },
+        "request_totals": {
+          "errored": 0,
+          "incomplete": 11,
+          "successful": 53,
+          "total": 64
+        },
+        "requests_per_second": {
+          "errored": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "incomplete": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "successful": {
+            "count": 50,
+            "max": 6141.0014641288435,
+            "mean": 413.31254766939765,
+            "median": 80.61008610086101,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 75.01750997120423,
+              "p50": 80.61008610086101,
+              "p75": 247.7438865918488,
+              "p90": 1521.6049337928532,
+              "p95": 2319.858407079646,
+              "p99": 4529.48596112311
+            },
+            "std_dev": 901.0136776982926
+          },
+          "total": {
+            "count": 50,
+            "max": 6141.0014641288435,
+            "mean": 413.31254766939765,
+            "median": 80.61008610086101,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 75.01750997120423,
+              "p50": 80.61008610086101,
+              "p75": 247.7438865918488,
+              "p90": 1521.6049337928532,
+              "p95": 2319.858407079646,
+              "p99": 4529.48596112311
+            },
+            "std_dev": 901.0136776982926
+          }
+        },
+        "time_per_output_token_ms": {
+          "errored": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "incomplete": {
+            "count": 44,
+            "max": 5.535006523132324,
+            "mean": 5.461963740262118,
+            "median": 5.470633506774902,
+            "min": 5.3765177726745605,
+            "percentiles": {
+              "p25": 5.413711071014404,
+              "p50": 5.470633506774902,
+              "p75": 5.503952503204346,
+              "p90": 5.508661270141602,
+              "p95": 5.535006523132324,
+              "p99": 5.535006523132324
+            },
+            "std_dev": 0.046232924570192666
+          },
+          "successful": {
+            "count": 212,
+            "max": 6.070256233215332,
+            "mean": 5.535054881617707,
+            "median": 5.467414855957031,
+            "min": 5.359947681427002,
+            "percentiles": {
+              "p25": 5.426228046417236,
+              "p50": 5.467414855957031,
+              "p75": 5.645155906677246,
+              "p90": 5.727589130401611,
+              "p95": 5.80519437789917,
+              "p99": 6.070256233215332
+            },
+            "std_dev": 0.14903674635995406
+          },
+          "total": {
+            "count": 256,
+            "max": 6.070256233215332,
+            "mean": 5.522492341697216,
+            "median": 5.467414855957031,
+            "min": 5.359947681427002,
+            "percentiles": {
+              "p25": 5.425095558166504,
+              "p50": 5.467414855957031,
+              "p75": 5.611717700958252,
+              "p90": 5.725264549255371,
+              "p95": 5.801916122436523,
+              "p99": 6.070256233215332
+            },
+            "std_dev": 0.13972131359374976
+          }
+        },
+        "time_to_first_token_ms": {
+          "errored": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "incomplete": {
+            "count": 11,
+            "max": 0.9551048278808594,
+            "mean": 0.6768486716530542,
+            "median": 0.7381439208984375,
+            "min": 0.3802776336669922,
+            "percentiles": {
+              "p25": 0.5090236663818359,
+              "p50": 0.7381439208984375,
+              "p75": 0.8153915405273438,
+              "p90": 0.8635520935058594,
+              "p95": 0.9551048278808594,
+              "p99": 0.9551048278808594
+            },
+            "std_dev": 0.18092103054859598
+          },
+          "successful": {
+            "count": 53,
+            "max": 3.4973621368408203,
+            "mean": 1.056095339217276,
+            "median": 0.9253025054931641,
+            "min": 0.3631114959716797,
+            "percentiles": {
+              "p25": 0.5962848663330078,
+              "p50": 0.9253025054931641,
+              "p75": 1.3797283172607422,
+              "p90": 1.737833023071289,
+              "p95": 2.3381710052490234,
+              "p99": 3.4973621368408203
+            },
+            "std_dev": 0.6308792191840402
+          },
+          "total": {
+            "count": 64,
+            "max": 3.4973621368408203,
+            "mean": 0.9909123182296753,
+            "median": 0.8022785186767578,
+            "min": 0.3631114959716797,
+            "percentiles": {
+              "p25": 0.576019287109375,
+              "p50": 0.8022785186767578,
+              "p75": 1.1296272277832031,
+              "p90": 1.6374588012695312,
+              "p95": 2.1028518676757812,
+              "p99": 3.4973621368408203
+            },
+            "std_dev": 0.5964045311383431
+          }
+        },
+        "tokens_per_second": {
+          "errored": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "incomplete": {
+            "count": 44,
+            "max": 8473.341414141414,
+            "mean": 363.71504194906987,
+            "median": 20.82346516269325,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 20.82346516269325,
+              "p75": 20.82346516269325,
+              "p90": 1640.964006259781,
+              "p95": 1837.1896627244853,
+              "p99": 3984.4559848005065
+            },
+            "std_dev": 885.9235749729074
+          },
+          "successful": {
+            "count": 477,
+            "max": 59213.70352941177,
+            "mean": 3943.0017047660535,
+            "median": 1607.0130268199234,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 910.8152008686211,
+              "p50": 1607.0130268199234,
+              "p75": 4144.569169960474,
+              "p90": 9457.280721533258,
+              "p95": 16529.27684729064,
+              "p99": 30030.816229116946
+            },
+            "std_dev": 6324.465566693877
+          },
+          "total": {
+            "count": 521,
+            "max": 59213.70352941177,
+            "mean": 4306.716746715123,
+            "median": 1890.4615384615386,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 1389.7627567925779,
+              "p50": 1890.4615384615386,
+              "p75": 4647.428254847646,
+              "p90": 9882.514824268605,
+              "p95": 16529.27684729064,
+              "p99": 30030.816229116946
+            },
+            "std_dev": 6273.154417004753
+          }
+        },
+        "total_token_count": {
+          "errored": {
+            "count": 0,
+            "max": 0.0,
+            "mean": 0.0,
+            "median": 0.0,
+            "min": 0.0,
+            "percentiles": {
+              "p25": 0.0,
+              "p50": 0.0,
+              "p75": 0.0,
+              "p90": 0.0,
+              "p95": 0.0,
+              "p99": 0.0
+            },
+            "std_dev": 0.0
+          },
+          "incomplete": {
+            "count": 11,
+            "max": 4.0,
+            "mean": 4.0,
+            "median": 4.0,
+            "min": 4.0,
+            "percentiles": {
+              "p25": 4.0,
+              "p50": 4.0,
+              "p75": 4.0,
+              "p90": 4.0,
+              "p95": 4.0,
+              "p99": 4.0
+            },
+            "std_dev": 0.0
+          },
+          "successful": {
+            "count": 53,
+            "max": 9.0,
+            "mean": 9.0,
+            "median": 9.0,
+            "min": 9.0,
+            "percentiles": {
+              "p25": 9.0,
+              "p50": 9.0,
+              "p75": 9.0,
+              "p90": 9.0,
+              "p95": 9.0,
+              "p99": 9.0
+            },
+            "std_dev": 0.0
+          },
+          "total": {
+            "count": 64,
+            "max": 9.0,
+            "mean": 8.140625,
+            "median": 9.0,
+            "min": 4.0,
+            "percentiles": {
+              "p25": 9.0,
+              "p50": 9.0,
+              "p75": 9.0,
+              "p90": 9.0,
+              "p95": 9.0,
+              "p99": 9.0
+            },
+            "std_dev": 1.8863588230702557
+          }
+        }
+      },
+      "requests_truncated": {
+        "incomplete": [
+          {
+            "info": {
+              "error": "Request was cancelled",
+              "request_id": "request-1",
+              "status": "cancelled",
+              "timings": {
+                "finalized": 1796179973.6148837,
+                "request_end": null,
+                "request_start": 1796179973.588142,
+                "resolve_end": 1796179973.6124296,
+                "resolve_start": 1796179973.5877295
+              },
+              "traceback": null
+            },
+            "input_metrics": {},
+            "output_metrics": {},
+            "request_id": "request-1"
+          },
+          {
+            "info": {
+              "error": "Request was cancelled",
+              "request_id": "request-2",
+              "status": "cancelled",
+              "timings": {
+                "finalized": 1796179973.615285,
+                "request_end": null,
+                "request_start": 1796179973.587959,
+                "resolve_end": 1796179973.6123862,
+                "resolve_start": 1796179973.5872593
+              },
+              "traceback": null
+            },
+            "input_metrics": {},
+            "output_metrics": {},
+            "request_id": "request-2"
+          },
+          {
+            "info": {
+              "error": "Request was cancelled",
+              "request_id": "request-3",
+              "status": "cancelled",
+              "timings": {
+                "finalized": 1796179973.6155934,
+                "request_end": null,
+                "request_start": 1796179973.5869336,
+                "resolve_end": 1796179973.6125288,
+                "resolve_start": 1796179973.586036
+              },
+              "traceback": null
+            },
+            "input_metrics": {},
+            "output_metrics": {},
+            "request_id": "request-3"
+          },
+          {
+            "info": {
+              "error": "Request was cancelled",
+              "request_id": "request-4",
+              "status": "cancelled",
+              "timings": {
+                "finalized": 1796179973.616569,
+                "request_end": null,
+                "request_start": 1796179973.5856297,
+                "resolve_end": 1796179973.6124797,
+                "resolve_start": 1796179973.5842528
+              },
+              "traceback": null
+            },
+            "input_metrics": {},
+            "output_metrics": {},
+            "request_id": "request-4"
+          },
+          {
+            "info": {
+              "error": "Request was cancelled",
+              "request_id": "request-5",
+              "status": "cancelled",
+              "timings": {
+                "finalized": 1796179973.6168597,
+                "request_end": null,
+                "request_start": 1796179973.5879235,
+                "resolve_end": 1796179973.61357,
+                "resolve_start": 1796179973.587074
+              },
+              "traceback": null
+            },
+            "input_metrics": {},
+            "output_metrics": {},
+            "request_id": "request-5"
+          },
+          {
+            "info": {
+              "error": "Request was cancelled",
+              "request_id": "request-6",
+              "status": "cancelled",
+              "timings": {
+                "finalized": 1796179973.617363,
+                "request_end": null,
+                "request_start": 1796179973.6116598,
+                "resolve_end": 1796179973.613385,
+                "resolve_start": 1796179973.6111214
+              },
+              "traceback": null
+            },
+            "input_metrics": {},
+            "output_metrics": {},
+            "request_id": "request-6"
+          },
+          {
+            "info": {
+              "error": "Request was cancelled",
+              "request_id": "request-7",
+              "status": "cancelled",
+              "timings": {
+                "finalized": 1796179973.617824,
+                "request_end": null,
+                "request_start": 1796179973.5865154,
+                "resolve_end": 1796179973.6134498,
+                "resolve_start": 1796179973.5858858
+              },
+              "traceback": null
+            },
+            "input_metrics": {},
+            "output_metrics": {},
+            "request_id": "request-7"
+          },
+          {
+            "info": {
+              "error": "Request was cancelled",
+              "request_id": "request-8",
+              "status": "cancelled",
+              "timings": {
+                "finalized": 1796179973.6184516,
+                "request_end": null,
+                "request_start": 1796179973.5850368,
+                "resolve_end": 1796179973.612533,
+                "resolve_start": 1796179973.5845342
+              },
+              "traceback": null
+            },
+            "input_metrics": {},
+            "output_metrics": {},
+            "request_id": "request-8"
+          },
+          {
+            "info": {
+              "error": "Request was cancelled",
+              "request_id": "request-9",
+              "status": "cancelled",
+              "timings": {
+                "finalized": 1796179973.6188033,
+                "request_end": null,
+                "request_start": 1796179973.585709,
+                "resolve_end": 1796179973.6128654,
+                "resolve_start": 1796179973.5846686
+              },
+              "traceback": null
+            },
+            "input_metrics": {},
+            "output_metrics": {},
+            "request_id": "request-9"
+          },
+          {
+            "info": {
+              "error": "Request was cancelled",
+              "request_id": "request-10",
+              "status": "cancelled",
+              "timings": {
+                "finalized": 1796179973.6191304,
+                "request_end": null,
+                "request_start": 1796179973.6116483,
+                "resolve_end": 1796179973.6134777,
+                "resolve_start": 1796179973.6106918
+              },
+              "traceback": null
+            },
+            "input_metrics": {},
+            "output_metrics": {},
+            "request_id": "request-10"
+          },
+          {
+            "info": {
+              "error": "Request was cancelled",
+              "request_id": "request-11",
+              "status": "cancelled",
+              "timings": {
+                "finalized": 1796179973.6194413,
+                "request_end": null,
+                "request_start": 1796179973.5846064,
+                "resolve_end": 1796179973.6136107,
+                "resolve_start": 1796179973.5837197
+              },
+              "traceback": null
+            },
+            "input_metrics": {},
+            "output_metrics": {},
+            "request_id": "request-11"
+          },
+          {
+            "info": {
+              "error": "Request was cancelled",
+              "request_id": "request-12",
+              "status": "cancelled",
+              "timings": {
+                "finalized": 1796179973.619799,
+                "request_end": null,
+                "request_start": 1796179973.5879183,
+                "resolve_end": 1796179973.6135416,
+                "resolve_start": 1796179973.5869737
+              },
+              "traceback": null
+            },
+            "input_metrics": {},
+            "output_metrics": {},
+            "request_id": "request-12"
+          },
+          {
+            "info": {
+              "error": "Request was cancelled",
+              "request_id": "request-13",
+              "status": "cancelled",
+              "timings": {
+                "finalized": 1796179973.6200893,
+                "request_end": null,
+                "request_start": 1796179973.5881884,
+                "resolve_end": 1796179973.612969,
+                "resolve_start": 1796179973.5874453
+              },
+              "traceback": null
+            },
+            "input_metrics": {},
+            "output_metrics": {},
+            "request_id": "request-13"
+          },
+          {
+            "info": {
+              "error": "Request was cancelled",
+              "request_id": "request-14",
+              "status": "cancelled",
+              "timings": {
+                "finalized": 1796179973.6204882,
+                "request_end": null,
+                "request_start": 1796179973.613158,
+                "resolve_end": 1796179973.613685,
+                "resolve_start": 1796179973.613101
+              },
+              "traceback": null
+            },
+            "input_metrics": {},
+            "output_metrics": {},
+            "request_id": "request-14"
+          }
+        ]
+      },
+      "scheduler_metrics": {
+        "end_time": 1796179973.620649,
+        "measure_end_time": 1796179973.6104271,
+        "measure_start_time": 1796179973.4894533,
+        "request_end_time": 1796179973.6104271,
+        "request_start_time": 1796179973.4894533,
+        "start_time": 1796179973.486831
+      },
+      "scheduler_state": {
+        "cancelled_requests": 22,
+        "end_processing_constraints": {
+          "min_requests": {
+            "metadata": {
+              "create_exceeded": true,
+              "created_requests": 74,
+              "min_requests": 50,
+              "processed_exceeded": true,
+              "processed_requests": 50,
+              "remaining_requests": 0,
+              "stop_time": 1796179973.6104271
+            },
+            "progress": {
+              "remaining_duration": null,
+              "remaining_requests": 0.0,
+              "stop_time": 1796179973.6104271,
+              "total_duration": null,
+              "total_requests": 50.0
+            },
+            "request_processing": "stop_local",
+            "request_queuing": "stop",
+            "stopping_scope": "current"
+          }
+        },
+        "end_processing_time": 1796179973.6110508,
+        "end_queuing_constraints": {
+          "min_requests": {
+            "metadata": {
+              "create_exceeded": true,
+              "created_requests": 74,
+              "min_requests": 50,
+              "processed_exceeded": true,
+              "processed_requests": 50,
+              "remaining_requests": 0,
+              "stop_time": 1796179973.6104271
+            },
+            "progress": {
+              "remaining_duration": null,
+              "remaining_requests": 0.0,
+              "stop_time": 1796179973.6104271,
+              "total_duration": null,
+              "total_requests": 50.0
+            },
+            "request_processing": "stop_local",
+            "request_queuing": "stop",
+            "stopping_scope": "current"
+          }
+        },
+        "end_queuing_time": 1796179973.6110477,
+        "end_time": 1796179973.620649,
+        "processed_requests": 75,
+        "scheduler_constraints": {
+          "max_duration": {
+            "metadata": {
+              "current_time": 1796179973.6206577,
+              "duration_exceeded": false,
+              "elapsed_time": 0.13120436668395996,
+              "max_duration": 16.0,
+              "start_time": 1796179973.4894533,
+              "stop_time": null
+            },
+            "progress": {
+              "remaining_duration": 15.86879563331604,
+              "remaining_requests": null,
+              "stop_time": null,
+              "total_duration": 16.0,
+              "total_requests": null
+            },
+            "request_processing": "continue",
+            "request_queuing": "continue",
+            "stopping_scope": "current"
+          },
+          "min_requests": {
+            "metadata": {
+              "create_exceeded": true,
+              "created_requests": 75,
+              "min_requests": 50,
+              "processed_exceeded": true,
+              "processed_requests": 75,
+              "remaining_requests": 0,
+              "stop_time": 1796179973.6131115
+            },
+            "progress": {
+              "remaining_duration": null,
+              "remaining_requests": 0.0,
+              "stop_time": 1796179973.6131115,
+              "total_duration": null,
+              "total_requests": 50.0
+            },
+            "request_processing": "stop_local",
+            "request_queuing": "stop",
+            "stopping_scope": "current"
+          }
+        },
+        "start_time": 1796179973.486831
+      },
+      "start_time": 1796179973.4894533
+    }
+  ]
+}

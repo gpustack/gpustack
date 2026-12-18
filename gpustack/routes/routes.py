@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Request
 from gpustack.routes import (
     api_keys,
     artifact_storage,
+    assistant,
     auth,
     cache_providers,
     cacerts,
@@ -13,6 +14,7 @@ from gpustack.routes import (
     cluster_access,
     config,
     dashboard,
+    dashboard_overview,
     debug,
     draft_models,
     gpu_devices,
@@ -33,7 +35,12 @@ from gpustack.routes import (
     pd_modes,
     probes,
     proxy,
+    recipes,
+    request_traces,
+    skills,
+    custom_recipes,
     source_probe,
+    system_diagnostics,
     update,
     user_groups,
     users,
@@ -41,6 +48,8 @@ from gpustack.routes import (
     openai,
     workers,
     usage,
+    usage_details,
+    usage_requests,
     resource_usage,
     resource_monitoring,
     cloud_credentials,
@@ -95,6 +104,8 @@ SYSTEM_ROUTES = frozenset(
         ("PUT", models.update_model),
         ("GET", model_instances.get_model_instances),
         ("GET", model_instances.get_model_instance),
+        ("GET", model_instances.get_pd_execution_config),
+        ("GET", model_instances.get_motor_router_launch_config),
         ("POST", model_instances.create_model_instance),
         ("PUT", model_instances.update_model_instance),
         ("PUT", model_instances.report_model_instance_workloads),
@@ -124,6 +135,7 @@ SYSTEM_ROUTES = frozenset(
         ("GET", inference_backend.list_backend_configs),
         ("GET", metrics.get_metrics_config),
         ("GET", metrics.get_default_metrics_config),
+        ("POST", request_traces.ingest_worker_traces),
     }
 )
 # Cluster credentials serve bootstrap and controller Kubernetes operations.
@@ -182,6 +194,15 @@ v1_base_router.include_router(users.me_router, prefix="/users", tags=["Users"])
 v1_base_router.include_router(users.directory_router, tags=["Users"])
 v1_base_router.include_router(api_keys.router, prefix="/api-keys", tags=["API Keys"])
 v1_base_router.include_router(usage.router, prefix="/usage", tags=["Usage"])
+# Per-request audit list over model_usage_details (+ archive). Mounted on the
+# authenticated router, but the handler is a door: it refuses anyone who
+# cannot see a whole Org's usage — an ordinary user, and a worker / cluster
+# service account — since a detail row names the API key behind each call.
+v1_base_router.include_router(usage_details.router, prefix="/usage", tags=["Usage"])
+# A user's own requests, over the same rows as the audit list. Open to every
+# user: the rows are pinned to the caller and the item carries nothing about
+# the serving side or anybody else.
+v1_base_router.include_router(usage_requests.router, prefix="/usage", tags=["Usage"])
 v1_base_router.include_router(resource_usage.router, prefix="/usage", tags=["Usage"])
 v1_base_router.include_router(
     me_orgs.router,
@@ -247,6 +268,12 @@ cluster_client_router.add_api_route(
 model_routers = [
     {
         "router": models.router,
+        "prefix": "/models",
+        "tags": ["Models"],
+        "dependencies": _org_owner_only,
+    },
+    {
+        "router": request_traces.router,
         "prefix": "/models",
         "tags": ["Models"],
         "dependencies": _org_owner_only,
@@ -355,10 +382,17 @@ worker_client_router.add_api_route(
     response_model=inference_backend.RunnerOverrideEntriesPublic,
     tags=["Inference Backend"],
 )
+worker_client_router.add_api_route(
+    path="/traces/otlp",
+    endpoint=request_traces.ingest_worker_traces,
+    methods=["POST"],
+    include_in_schema=False,
+)
 
 # Tenant-aware routers: any logged-in user can hit them; the handlers
 # filter by TenantContext (owner_principal_id / cluster visibility).
 tenant_routers = model_routers + [
+    {"router": assistant.router, "prefix": "/assistant", "tags": ["Assistant"]},
     {"router": resource_monitoring.router, "tags": ["Resource Monitoring"]},
     {
         "router": model_revisions.router,
@@ -385,6 +419,22 @@ tenant_routers = model_routers + [
         "tags": ["Model Evaluations"],
         "dependencies": _org_owner_only,
     },
+    # Deployment recipes are platform content, but only someone who can deploy
+    # a model has a use for them; evaluation reads the caller's cluster.
+    {
+        "router": recipes.router,
+        "prefix": "/recipes",
+        "tags": ["Recipes"],
+        "dependencies": _org_owner_only,
+    },
+    # Recipes managed in the UI. An Org owner manages the Org's own, which no
+    # other Org sees. An admin in All manages platform recipes visible to every Org.
+    {
+        "router": custom_recipes.router,
+        "prefix": "/custom-recipes",
+        "tags": ["Custom Recipes"],
+        "dependencies": _org_management_only,
+    },
     # Read-only platform catalogs (no tenant data) — every logged-in user
     # needs them to deploy models, including Org owners/managers.
     {"router": model_sets.router, "prefix": "/model-sets", "tags": ["Model Sets"]},
@@ -403,6 +453,17 @@ tenant_routers = model_routers + [
         "prefix": "/pd-modes",
         "tags": ["PD Modes"],
     },
+    {
+        "router": pd_modes.recipe_router,
+        "prefix": "/pd-recipes",
+        "tags": ["PD Modes"],
+    },
+    {
+        "router": pd_modes.deployment_router,
+        "prefix": "/pd-deployments",
+        "tags": ["PD Modes"],
+        "dependencies": _org_management_only,
+    },
     # Inference backends are platform-wide (admin curates) but every Org
     # owner/manager needs to read them to pick a backend at deploy time.
     # Worker / cluster system principals also reach this through
@@ -419,6 +480,11 @@ tenant_routers = model_routers + [
     # aggregate ``GET /dashboard``, and ``/usage`` require platform admin
     # or Org owner permissions and use the caller's tenant scope.
     {"router": dashboard.router, "prefix": "/dashboard", "tags": ["Dashboard"]},
+    {
+        "router": dashboard_overview.router,
+        "prefix": "/dashboard",
+        "tags": ["Dashboard"],
+    },
     # cluster_access GET is open to anyone who can see the cluster
     # (cluster-detail audience); POST / DELETE gate inside the
     # handler to platform admin OR cluster owner Org owner
@@ -442,6 +508,12 @@ tenant_routers = model_routers + [
 
 # Platform-only routers — admin can manage globally; non-admin gets 403.
 admin_routers = [
+    {
+        "router": system_diagnostics.router,
+        "prefix": "/system",
+        "tags": ["System Diagnostics"],
+        "include_in_schema": _EXTENDED_API_IN_SCHEMA,
+    },
     {
         'router': artifact_storage.router,
         'prefix': '/artifact-storage',
@@ -480,14 +552,16 @@ for admin_router in admin_routers:
 
 # Shared routes authenticate users and service accounts through get_current_user.
 # The management-level gate applies SYSTEM_ROUTES to the dispatched endpoint;
-# worker-only paths additionally require get_worker_principal.
-management_router.include_router(
-    v1_base_router, dependencies=[Depends(get_current_user)], prefix=versioned_prefix
-)
+# worker-only paths additionally require get_worker_principal. Register
+# worker_client_router ahead of v1_base_router so frequent worker heartbeats
+# and status reports match early in Starlette's linear route scan.
 management_router.include_router(
     worker_client_router,
     dependencies=[Depends(get_worker_principal)],
     prefix=versioned_prefix,
+)
+management_router.include_router(
+    v1_base_router, dependencies=[Depends(get_current_user)], prefix=versioned_prefix
 )
 management_router.include_router(
     cluster_client_router,
@@ -593,12 +667,19 @@ benchmark_proxy_router.include_router(
     tags=["Benchmark inference proxy"],
 )
 
+# Mount high-frequency internal gateway and probe routes first so Starlette's
+# linear route scan matches them before traversing management and inference
+# routes. These routes do not check api scope.
 api_router.include_router(
-    benchmark_proxy_router,
-    prefix=f"{versioned_prefix}/benchmark-proxy",
+    gateway_metrics_router,
+    prefix=f"{versioned_prefix}/usage",
+    include_in_schema=False,
 )
-
-# Following routes should not check api scope as it is publicly accessible and used for authentication by external services.
+api_router.include_router(
+    router=token.router,
+    prefix="/token-auth",
+    include_in_schema=False,
+)
 api_router.include_router(probes.router, tags=["Probes"])
 # Workers retrieve this public-key material before they can authenticate. The
 # registration command's checksum gates what an unverified download may install.
@@ -607,19 +688,15 @@ api_router.include_router(
 )
 api_router.include_router(auth.router, prefix="/auth", tags=["Auth"])
 api_router.include_router(
-    router=token.router,
-    prefix="/token-auth",
-    include_in_schema=False,
+    benchmark_proxy_router,
+    prefix=f"{versioned_prefix}/benchmark-proxy",
 )
+# Only bundled public skill documentation is served here, with no cluster or tenant data.
+api_router.include_router(skills.router, include_in_schema=False)
 
 api_router.include_router(management_router)
 api_router.include_router(inference_router)
 api_router.include_router(higress_plugins_router, include_in_schema=False)
-api_router.include_router(
-    gateway_metrics_router,
-    prefix=f"{versioned_prefix}/usage",
-    include_in_schema=False,
-)
 api_router.include_router(
     message_server_router,
     tags=["WebSocket Proxy"],

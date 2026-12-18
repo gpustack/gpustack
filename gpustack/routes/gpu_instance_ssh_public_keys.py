@@ -70,6 +70,7 @@ async def get_gpu_instance_ssh_public_keys(
                 ctx,
                 fields=fields,
                 fuzzy_fields=fuzzy_fields,
+                send_delete_for_previously_delivered=True,
             ),
             media_type="text/event-stream",
         )

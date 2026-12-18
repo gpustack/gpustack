@@ -2,8 +2,9 @@ import json
 import logging
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from gpustack_runtime.deployer import (
     Container,
@@ -17,36 +18,61 @@ from gpustack_runtime.deployer import (
     ContainerRestartPolicyEnum,
     ContainerFile,
 )
-from gpustack_runtime.deployer.__utils__ import compare_versions
-from gpustack_runtime.detector import ManufacturerEnum, manufacturer_to_backend
+from gpustack.logging import log_export_configured
+from gpustack.observability.tracing import (
+    allows_managed_engine_tracing,
+    set_engine_trace_instance,
+    set_engine_trace_service_name,
+)
+from gpustack.policies.omni_profiles import (
+    resolve_omni_platform,
+    should_skip_auto_omni_tp,
+)
 from gpustack.schemas.models import (
     BackendEnum,
     ModelInstance,
-    SpeculativeAlgorithmEnum,
+    PDModeEnum,
     SpeculativeConfig,
     ModelInstanceDeploymentMetadata,
     get_backend,
-    is_audio_model,
+    get_engine_version,
     is_omni_model,
     DPRankPlacement,
     ModelInstanceWorkload,
     ModelInstanceComponent,
     ModelInstanceWorkloadStateEnum,
+    RoleNameEnum,
+    find_role,
+    require_backend_family,
 )
+from gpustack.schemas.pd_mode_resolution import VLLM_KV_EVENT_WRAPPER
 from gpustack.utils import network
 from gpustack.utils.command import (
     ExecutorBackend,
+    backend_version_in_range,
     find_parameter,
     find_last_parameter,
     find_bool_parameter,
-    find_int_parameter,
+    find_last_int_parameter,
     extend_args_no_exist,
     format_backend_parameters,
     resolve_executor_backend,
 )
 from gpustack.utils.envs import sanitize_env
+from gpustack.utils.hybrid_attention import is_hybrid_attention
 from gpustack.utils.unit import byte_to_gib
-from gpustack.utils.vllm_kv_cache import ascend_local_kv_cache_unsupported_reason
+from gpustack.utils.vllm_kv_cache import (
+    supports_vllm_pipeline_offload,
+    is_vllm_local_kv_cache_vendor_supported,
+    is_vllm_prefix_caching_disabled,
+    uses_ascend_offloading_connector,
+    uses_vllm_native_cpu_offload,
+    vllm_local_kv_cache_unsupported_reason,
+)
+from gpustack.worker.speculative import (
+    compose_speculative_config,
+    without_speculative_config,
+)
 from gpustack.utils.vllm_topology import (
     MultinodeShape,
     MultinodeUserParallelism,
@@ -60,9 +86,17 @@ from gpustack.utils.vllm_topology import (
     external_lb_fragments,
     vllm_lb_mode,
     normalize_vllm_parameters,
+    model_executor_backend,
+    vllm_executor_parameter,
 )
+from gpustack.utils.version import version_in_range
 from gpustack.utils.model_config import get_hf_text_config
+from gpustack.utils.runtime import set_container_rdma
 from gpustack.utils.template import render_values
+from gpustack.validation.pd.effective import (
+    NIXL_SIDE_CHANNEL_ENV,
+    suppressed_environment,
+)
 from gpustack.worker.pd_injection import managed_pd_engine_id
 from gpustack.utils.model_instance_workers import get_model_instance_workloads
 from gpustack.worker.kv_transfer import (
@@ -83,6 +117,7 @@ logger = logging.getLogger(__name__)
 # vLLM only accepts a fixed set of values for --max-lora-rank; a rank in between
 # must be rounded up to the next allowed value.
 _VLLM_LORA_RANK_CHOICES = (8, 16, 32, 64, 128, 256, 320, 512)
+_MOONCAKE_BOOTSTRAP_PORT_ENV = "VLLM_MOONCAKE_BOOTSTRAP_PORT"
 
 _DEVICE_TASK_EXEC = """import json, os, sys
 key, count, indexes = sys.argv[1], int(sys.argv[2]), json.loads(sys.argv[3])
@@ -105,7 +140,25 @@ os.execvpe(sys.argv[4], sys.argv[4:], os.environ)
 """
 
 
-def _top_level_only_keys(model) -> Tuple[str, ...]:
+def _router_uses_reserved_bootstrap_port(model) -> bool:
+    from gpustack.server.pd.mode_catalog import pd_mode_for_model
+    from gpustack.utils.pd_router_launch import resolve_router_launch
+
+    if (
+        find_role(model, RoleNameEnum.ROUTER) is None
+        or resolve_router_launch(model).command
+    ):
+        return False
+    mode = pd_mode_for_model(model)
+    peers = mode.router.peers if mode and mode.router else None
+    return peers is not None and "{{peer.ports.bootstrap}}" in (
+        peers.prefill or {}
+    ).get("value", "")
+
+
+def _top_level_only_keys(
+    model, *, backend_family: Optional[str] = None
+) -> Tuple[str, ...]:
     """Settings this engine reads only off a top-level connector descriptor.
 
     Declared in `pd-modes.yaml` under `composed_cache.top_level_only` and read
@@ -114,10 +167,11 @@ def _top_level_only_keys(model) -> Tuple[str, ...]:
     launch: the composition still happens, just without lifting anything, which
     is the behaviour of every release before the declaration existed.
     """
+    family = require_backend_family(get_backend(model), backend_family)
     try:
-        from gpustack.server.pd_mode_catalog import get_composed_cache
+        from gpustack.server.pd.mode_catalog import get_composed_cache
 
-        declared = get_composed_cache(get_backend(model))
+        declared = get_composed_cache(family)
     except Exception as e:  # noqa: BLE001 - catalog is advisory here
         logger.debug("Could not read the composed-cache declaration: %s", e)
         return TOP_LEVEL_ONLY_KEYS
@@ -198,9 +252,10 @@ class _VLLMArgsContext:
     executor_backend: ExecutorBackend
     topology: Optional["MultinodeTopology"]
     is_omni: bool
-    is_audio: bool
     entrypoint: Optional[List[str]]
     deployment_metadata: Optional[ModelInstanceDeploymentMetadata]
+    generated_arguments: Optional[List[str]] = None
+    user_arguments: Optional[List[str]] = None
 
 
 class VLLMServer(InferenceServer):
@@ -223,26 +278,18 @@ class VLLMServer(InferenceServer):
         # Prepare distributed information.
         deployment_metadata = self._get_deployment_metadata()
 
+        # Resolve image first so that Auto-selected backend_version is populated
+        # before building env and command args (both depend on it).
+        image = self._get_configured_image()
+        if not image:
+            raise ValueError("Failed to get vLLM backend image")
+
         env = self._get_configured_env(
             is_distributed=deployment_metadata.distributed,
             deployment_metadata=deployment_metadata,
         )
 
-        # Resolve image first so that backend_version is populated before
-        # building command args (version-gated arguments depend on it).
-        image = self._get_configured_image()
-        if not image:
-            raise ValueError("Failed to get vLLM backend image")
-
-        command = ["vllm", "serve"]
-        if self.inference_backend:
-            entrypoint = self.inference_backend.get_container_entrypoint(
-                self._model.backend_version
-            )
-            if entrypoint:
-                command = entrypoint
-
-        command_script = self._get_serving_command_script(env)
+        command = self._get_configured_entrypoint(["vllm", "serve"])
 
         command_args, injected = self._build_command_args(
             port=self._get_serving_port(),
@@ -252,7 +299,10 @@ class VLLMServer(InferenceServer):
             ),
             entrypoint=command,
             deployment_metadata=deployment_metadata,
+            env=env,
         )
+        self._set_epd_nixl_conv_state_layout(env, command_args)
+        command_script = self._get_serving_command_script(env)
 
         try:
             self._update_model_instance(
@@ -322,14 +372,10 @@ class VLLMServer(InferenceServer):
             files=self._get_configured_files(),
             ports=ports,
         )
+        if self._should_enable_rdma(resources):
+            set_container_rdma(run_container)
 
-        executor_backend = resolve_executor_backend(
-            self._model.backend_parameters,
-            self._model.backend_version,
-            self._model.image_name,
-        )
-        if managed:
-            executor_backend = "mp"
+        executor_backend = "mp" if managed else self._executor_backend()
 
         # Adjust run container for distributed follower (Ray path only).
         # For MP multi-node followers, --headless and topology args injected
@@ -404,6 +450,11 @@ class VLLMServer(InferenceServer):
                 ports=ray_ports,
             )
 
+        host_ipc = self._host_ipc_enabled()
+        shm_size = self._resolve_shm_size(
+            container_config, resources, host_ipc=host_ipc
+        )
+
         logger.info(
             "%s vLLM workload: %s",
             "Preparing" if managed else "Creating",
@@ -414,19 +465,33 @@ class VLLMServer(InferenceServer):
             f"command: [{' '.join(command) if command else ''}], "
             f"arguments: [{' '.join(command_args) if command_args else ''}], "
             f"ports: [{','.join([str(port.internal) for port in ports])}], "
+            f"shm_size: {self._format_shm_size_for_log(shm_size, host_ipc)}, "
+            f"host_ipc: {host_ipc}, "
             f"envs(inconsistent input items mean unchangeable):{os.linesep}"
             f"{os.linesep.join(f'{k}={v}' for k, v in sorted(sanitize_env(env).items()))}"
         )
 
+        # The ray-head sidecar keeps the raylet outside the driver
+        # container's PID namespace, and ray >= 2.55
+        # (ray-project/ray#61029) resolves the driver's node by scanning
+        # locally visible raylet processes. Always request the shared PID
+        # namespace when the sidecar exists: the runtime prefers a resolved
+        # host_pid (explicit, or the Ascend A5 derivation) over this field,
+        # so A5 keeps the host namespace its CPU binding needs, while every
+        # other backend joins the pause container's shared namespace and
+        # the driver's scan sees the sidecar's raylet.
+        pid_shared = bool(sidecar_container)
+
         workload_plan = WorkloadPlan(
             name=deployment_metadata.name,
             host_network=True,
+            pid_shared=pid_shared,
             # Host IPC only when a shared cache service is attached: its
             # CUDA-IPC transfer path imports the engine's KV buffers by IPC
             # handle. Everything else keeps the private /dev/shm sized by
             # shm_size.
-            host_ipc=self._host_ipc_enabled(),
-            shm_size=int(container_config.shm_size_gib * (1 << 30)),
+            host_ipc=host_ipc,
+            shm_size=shm_size,
             containers=(
                 [run_container]
                 if not sidecar_container
@@ -951,11 +1016,14 @@ class VLLMServer(InferenceServer):
     ) -> List[str]:
         """Keep non-managed options from a direct vllm serve command."""
         argv = normalize_vllm_parameters(arguments, tokenized=True)
-        if not (len(argv) > 1 and Path(argv[0]).name == "vllm" and argv[1] == "serve"):
+        entrypoints = {"vllm", VLLM_KV_EVENT_WRAPPER}
+        if not (
+            len(argv) > 1 and Path(argv[0]).name in entrypoints and argv[1] == "serve"
+        ):
             argv = normalize_vllm_parameters(list(command or []) + argv, tokenized=True)
         if (
             len(argv) < 3
-            or Path(argv[0]).name != "vllm"
+            or Path(argv[0]).name not in entrypoints
             or argv[1] != "serve"
             or any(token in {"&&", "||", "|", ";", ">", "<", "&"} for token in argv)
         ):
@@ -1157,6 +1225,8 @@ class VLLMServer(InferenceServer):
         """Validate the connector endpoint shared by managed PD launch modes."""
         injection = self._pd_injection(dp_rank=dp_rank, port=port)
         arguments = list(argv)
+        if injection is not None:
+            arguments = injection.apply_kv_transfer_override(arguments)
         positions = [
             index
             for index, token in enumerate(arguments)
@@ -1183,7 +1253,7 @@ class VLLMServer(InferenceServer):
             getattr(getattr(self._model, "disaggregation", None), "mode", "")
         )
         if mode_name == "vllm-ascend-mooncake":
-            from gpustack.server.pd_mode_catalog import get_pd_mode
+            from gpustack.server.pd.mode_catalog import get_pd_mode
 
             band = (self._model_instance.named_ports or {}).get("kv_port")
             if band is None:
@@ -1199,17 +1269,33 @@ class VLLMServer(InferenceServer):
         if dp_rank is not None:
             variables["dp_rank"] = dp_rank
         env = dict(injection.env) if injection else {}
-        supplied = render_values(self._model.env or {}, variables) or {}
-        for name in (
-            "VLLM_NIXL_SIDE_CHANNEL_HOST",
-            "VLLM_NIXL_SIDE_CHANNEL_PORT",
-            "VLLM_MOONCAKE_BOOTSTRAP_PORT",
-            "HCCL_IF_IP",
+        if injection:
+            variables.update(injection.variables)
+        supplied = render_values(self._model_env_for_launch(injection), variables) or {}
+        endpoint_overrides = [
+            name
+            for name in (
+                *NIXL_SIDE_CHANNEL_ENV,
+                _MOONCAKE_BOOTSTRAP_PORT_ENV,
+                "HCCL_IF_IP",
+            )
+            if name in env and name in supplied and supplied[name] != env[name]
+        ]
+        if _MOONCAKE_BOOTSTRAP_PORT_ENV in endpoint_overrides and (
+            _router_uses_reserved_bootstrap_port(self._model_spec or self._model)
         ):
-            if name in env and name in supplied and supplied[name] != env[name]:
-                raise ValueError(
-                    f"{name} conflicts with the reserved connector endpoint managed by GPUStack"
-                )
+            raise ValueError(
+                f"{_MOONCAKE_BOOTSTRAP_PORT_ENV} must use the reserved Mooncake "
+                "bootstrap port advertised by the managed Router"
+            )
+        if endpoint_overrides:
+            logger.warning(
+                "Instance %s%s overrides GPUStack's PD connector defaults for %s. "
+                "The engine will use the configured values.",
+                self._model_instance.id,
+                f" DP rank {dp_rank}" if dp_rank is not None else "",
+                ", ".join(endpoint_overrides),
+            )
         env.update(supplied)
         for path, content in (injection.files if injection else {}).items():
             rank_path = (
@@ -1251,6 +1337,37 @@ class VLLMServer(InferenceServer):
                 VLLMServer._pd_engine_identity(child, engine_id)
                 child.pop("engine_id", None)
 
+    def _set_epd_nixl_conv_state_layout(
+        self, env: Dict[str, str], command_args: List[str]
+    ) -> None:
+        # NIXL's three-read transfer requires the dimension-first (DS) layout
+        # for the recurrent layers of a hybrid model.
+        variable = "VLLM_SSM_CONV_STATE_LAYOUT"
+        role = self._model_instance.role
+        disaggregation = self._model.disaggregation
+        version = self._model.backend_version
+        if (
+            variable in env
+            or role not in (RoleNameEnum.PREFILL, RoleNameEnum.DECODE)
+            or disaggregation is None
+            or disaggregation.topology != "epd"
+            or disaggregation.mode == PDModeEnum.CUSTOM
+            or not backend_version_in_range(version, ">=0.32.0")
+            or variable in suppressed_environment(find_role(self._model_spec, role))
+        ):
+            return
+
+        descriptor = descriptor_in(command_args)
+        if not descriptor or descriptor.get("kv_connector") != "NixlConnector":
+            return
+        try:
+            model_config = self._get_pretrained_config()
+        except RuntimeError as exc:
+            logger.debug("Could not detect the model's NIXL state layout: %s", exc)
+            return
+        if is_hybrid_attention(model_config):
+            env[variable] = "DS"
+
     def _get_configured_env(
         self,
         is_distributed: bool,
@@ -1278,8 +1395,8 @@ class VLLMServer(InferenceServer):
         # Persist the torch compile cache so repeated starts don't recompile.
         self._set_cache_env(env, "VLLM_CACHE_ROOT", "vllm")
 
-        # Apply LMCache environment variables if extended KV cache is enabled
-        self._set_lmcache_env(env)
+        # Apply extended KV cache environment variables if enabled
+        self._set_extended_kv_cache_env(env)
 
         # Apply distributed environment variables
         if is_distributed:
@@ -1291,9 +1408,12 @@ class VLLMServer(InferenceServer):
 
         return env
 
-    def _set_lmcache_env(self, env: Dict[str, str]):
-        """
-        Set up LMCache environment variables if extended KV cache is enabled.
+    def _set_extended_kv_cache_env(self, env: Dict[str, str]):
+        """Set up environment variables for extended KV cache.
+
+        Shared mode applies snapshotted provider env vars. Native CPU
+        offload uses ``--kv-transfer-config``. Older CUDA/ROCm releases retain
+        LMCacheConnectorV1 and its ``LMCACHE_*`` sizing variables.
         """
         extended_kv_cache = self._model.extended_kv_cache
         if not (extended_kv_cache and extended_kv_cache.enabled):
@@ -1315,10 +1435,10 @@ class VLLMServer(InferenceServer):
             return
 
         vendor, _, _ = self._get_device_info()
-        if vendor == manufacturer_to_backend(ManufacturerEnum.ASCEND):
-            # Ascend runs the connector vllm-ascend ships rather than LMCache,
-            # and takes its sizing from --kv-transfer-config; LMCache reads
-            # none of these variables there.
+        version = get_engine_version(self._model)
+        if not is_vllm_local_kv_cache_vendor_supported(
+            vendor
+        ) or uses_vllm_native_cpu_offload(vendor, version):
             return
 
         if extended_kv_cache.chunk_size and extended_kv_cache.chunk_size > 0:
@@ -1331,8 +1451,45 @@ class VLLMServer(InferenceServer):
                 int(gib) if gib.is_integer() else gib
             )
 
-    def _resolve_local_kv_cache_bytes(self) -> Optional[int]:
-        """Host RAM the local KV cache may occupy on this worker, in bytes.
+    def _resolve_local_kv_cache_ranks(self) -> int:
+        """Number of local engine ranks sharing this worker's KV cache budget.
+
+        Uses the selected GPU devices when concrete indices are assigned, and
+        falls back to the scheduled whole-card claim count (e.g. Kubernetes
+        InstanceType deployments where ``gpu_indexes`` is None).
+        """
+        selected = self._get_selected_gpu_devices()
+        if selected:
+            return len(selected)
+
+        worker_id = getattr(self._worker, "id", None)
+        instance_worker_id = getattr(self._model_instance, "worker_id", None)
+        if (
+            worker_id is not None
+            and instance_worker_id is not None
+            and worker_id != instance_worker_id
+        ):
+            dservers = getattr(self._model_instance, "distributed_servers", None)
+            subworkers = (
+                dservers.subordinate_workers
+                if dservers and dservers.subordinate_workers
+                else []
+            )
+            for subworker in subworkers:
+                if subworker.worker_id == worker_id:
+                    claim = getattr(subworker, "computed_resource_claim", None)
+                    vram = getattr(claim, "vram", None) if claim else None
+                    if vram:
+                        return max(len(vram), 1)
+                    break
+            return 1
+
+        return self._whole_card_count()
+
+    def _resolve_local_kv_cache_bytes(
+        self, *, vram_bytes: Optional[int] = None
+    ) -> Optional[int]:
+        """Host RAM the local KV cache may occupy on a worker, in bytes.
 
         The explicitly configured size wins; otherwise the ratio applies to
         the instance's VRAM claim on this worker. ``None`` when the deployment
@@ -1347,7 +1504,9 @@ class VLLMServer(InferenceServer):
             return extended_kv_cache.ram_size * 1024**3
 
         if extended_kv_cache.ram_ratio and extended_kv_cache.ram_ratio > 0:
-            return int(self._get_total_vram_claim() * extended_kv_cache.ram_ratio)
+            if vram_bytes is None:
+                vram_bytes = self._get_total_vram_claim()
+            return int(vram_bytes * extended_kv_cache.ram_ratio)
 
         return None
 
@@ -1363,7 +1522,7 @@ class VLLMServer(InferenceServer):
             return cal_multinode_topology(
                 self._model_instance,
                 deployment_metadata,
-                parse_user_parallelism(self._model.backend_parameters),
+                parse_user_parallelism(self._model.backend_parameters, last_wins=True),
             ).shape
         except ValueError:
             return None
@@ -1381,11 +1540,7 @@ class VLLMServer(InferenceServer):
         env["VLLM_HOST_IP"] = self._worker.ip
 
         ports = self._model_instance.ports or []
-        executor_backend = resolve_executor_backend(
-            self._model.backend_parameters,
-            self._model.backend_version,
-            self._model.image_name,
-        )
+        executor_backend = self._executor_backend()
         if executor_backend == "mp":
             # VLLM_DP_MASTER_PORT belongs to the DP coordinator path
             # (vllm-project/vllm#42585). mp_only has dp=1 and no DP master,
@@ -1409,79 +1564,46 @@ class VLLMServer(InferenceServer):
             env["RAY_LOG_TO_STDERR"] = env.pop("RAY_LOG_TO_STDERR", "0")
             env["RAY_BACKEND_LOG_LEVEL"] = env.pop("RAY_BACKEND_LOG_LEVEL", "warning")
 
-        if is_ascend(self._get_selected_gpu_devices()):
-            # See https://vllm-ascend.readthedocs.io/en/latest/tutorials/multi-node_dsv3.2.html.
-            if "HCCL_SOCKET_IFNAME" not in env:
-                env["HCCL_IF_IP"] = self._worker.ip
-                env["HCCL_SOCKET_IFNAME"] = f"={self._worker.ifname}"
-                env["GLOO_SOCKET_IFNAME"] = self._worker.ifname
-                env["TP_SOCKET_IFNAME"] = self._worker.ifname
-            return
+        super()._set_distributed_env(env)
 
-        if "NCCL_SOCKET_IFNAME" not in env:
-            env["NCCL_SOCKET_IFNAME"] = f"={self._worker.ifname}"
-            env["GLOO_SOCKET_IFNAME"] = self._worker.ifname
+    def _speculative_config(self) -> Optional[Dict[str, Any]]:
+        """The speculative config the deployment's speculative_config sets,
+        as vLLM's --speculative-config holds it; None without one."""
+        speculative_config: SpeculativeConfig = self._model.speculative_config
+        if not speculative_config or not speculative_config.enabled:
+            return None
 
-    def _set_ascend_env(self, env: Dict[str, str]):
-        """
-        Set up environment variables for Ascend devices.
-        """
+        # GPUStack's names are vLLM's; any other is vLLM's own method name.
+        method = speculative_config.algorithm
+        draft_model = speculative_config.draft_model and self._draft_model_path
+        # Without a method, vLLM takes it from the draft model's config.
+        if not method and not draft_model:
+            return None
 
-        # -- Optimize Pytorch NPU operations delivery performance.
-        env["TASK_QUEUE_ENABLE"] = env.pop("TASK_QUEUE_ENABLE", "1")
-        # -- Enable NUMA coarse-grained binding.
-        env["CPU_AFFINITY_CONF"] = env.pop("CPU_AFFINITY_CONF", "1")
-        # -- Reuse memory in multi-streams.
-        env["PYTORCH_NPU_ALLOC_CONF"] = env.pop(
-            "PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True"
-        )
-        # -- Increase HCCL connection timeout to avoid issues in large clusters.
-        env["HCCL_CONNECT_TIMEOUT"] = env.pop("HCCL_CONNECT_TIMEOUT", "7200")
-        # -- Enable RDMA PCIe direct post with no strict mode for better performance.
-        env["HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT"] = env.pop(
-            "HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT", "TRUE"
-        )
-        if not is_ascend_310p(self._get_selected_gpu_devices()):
-            # -- Disable HCCL execution timeout for better stability.
-            env["HCCL_EXEC_TIMEOUT"] = env.pop("HCCL_EXEC_TIMEOUT", "0")
-            # -- Enable the communication is scheduled by AI Vector directly with ROCE, instead of AI CPU.
-            env["HCCL_OP_EXPANSION_MODE"] = env.pop("HCCL_OP_EXPANSION_MODE", "AIV")
+        sp_dict: Dict[str, Any] = {}
+        if method:
+            sp_dict["method"] = method
+        if speculative_config.num_draft_tokens:
+            sp_dict["num_speculative_tokens"] = speculative_config.num_draft_tokens
+        if speculative_config.ngram_max_match_length:
+            sp_dict["prompt_lookup_max"] = speculative_config.ngram_max_match_length
+        if speculative_config.ngram_min_match_length:
+            sp_dict["prompt_lookup_min"] = speculative_config.ngram_min_match_length
+        if draft_model:
+            sp_dict["model"] = draft_model
+        return sp_dict
 
     def _get_speculative_arguments(self) -> List[str]:
         """
         Get speculative arguments for vLLM.
         """
-
-        speculative_config: SpeculativeConfig = self._model.speculative_config
-        if not speculative_config or not speculative_config.enabled:
+        sp_dict = self._speculative_config()
+        if sp_dict is None:
             return []
-
-        vllm_speculative_algorithm_mapping = {
-            SpeculativeAlgorithmEnum.EAGLE3: "eagle3",
-            SpeculativeAlgorithmEnum.MTP: "mtp",
-            SpeculativeAlgorithmEnum.NGRAM: "ngram",
-        }
-
-        method = vllm_speculative_algorithm_mapping.get(
-            speculative_config.algorithm, None
-        )
-        if method:
-            sp_dict = {
-                "method": method,
-            }
-            if speculative_config.num_draft_tokens:
-                sp_dict["num_speculative_tokens"] = speculative_config.num_draft_tokens
-            if speculative_config.ngram_max_match_length:
-                sp_dict["prompt_lookup_max"] = speculative_config.ngram_max_match_length
-            if speculative_config.ngram_min_match_length:
-                sp_dict["prompt_lookup_min"] = speculative_config.ngram_min_match_length
-            if speculative_config.draft_model and self._draft_model_path:
-                sp_dict["model"] = self._draft_model_path
-            return [
-                "--speculative-config",
-                json.dumps(sp_dict),
-            ]
-        return []
+        return [
+            "--speculative-config",
+            json.dumps(sp_dict),
+        ]
 
     def _get_total_vram_claim(self) -> int:
         """
@@ -1515,6 +1637,8 @@ class VLLMServer(InferenceServer):
         is_distributed: bool,
         entrypoint: Optional[List[str]] = None,
         deployment_metadata: Optional[ModelInstanceDeploymentMetadata] = None,
+        *,
+        env: Optional[Dict[str, str]] = None,
     ) -> Tuple[List[str], List[str]]:
         """
         Build vLLM command arguments for container execution.
@@ -1529,36 +1653,57 @@ class VLLMServer(InferenceServer):
             port, is_distributed, entrypoint, deployment_metadata
         )
 
-        arguments: List[str] = [self._model_path]
-        arguments = self.build_versioned_command_args(arguments)
-
-        arguments.extend(self._build_omni_arguments(ctx))
-        arguments.extend(self._build_max_model_len_arguments(ctx))
-        arguments.extend(
-            get_auto_parallelism_arguments(
-                self._model.backend_parameters,
-                self._model_instance,
-                ctx.is_distributed,
-                ctx.deployment_metadata,
-                self._model.backend_version,
-                self._model.image_name,
-                legacy_launch=get_model_instance_workloads(self._model_instance)
-                is None,
-            )
+        default_arguments: List[str] = [self._model_path]
+        arguments, uses_default_command = self.build_versioned_command_args(
+            default_arguments
         )
+
+        parallelism_parameters = self._model.backend_parameters
+        if (
+            getattr(getattr(self._model, "disaggregation", None), "topology", None)
+            == "epd"
+        ):
+            # Consider versioned commands and alternate option spellings before
+            # supplying GPUStack's defaults. The actual argv is left alone.
+            parallelism_parameters = normalize_vllm_parameters(
+                [*(entrypoint or []), *arguments, *(parallelism_parameters or [])]
+            )
+        arguments.extend(self._build_omni_arguments(ctx))
+        if not (
+            ctx.is_omni
+            and not ctx.is_distributed
+            and self._should_skip_auto_omni_tp(
+                [*arguments, *(parallelism_parameters or [])]
+            )
+        ):
+            arguments.extend(
+                get_auto_parallelism_arguments(
+                    parallelism_parameters,
+                    self._model_instance,
+                    ctx.is_distributed,
+                    ctx.deployment_metadata,
+                    legacy_launch=get_model_instance_workloads(self._model_instance)
+                    is None,
+                    executor_backend=ctx.executor_backend,
+                )
+            )
         arguments.extend(self._get_speculative_arguments())
         arguments.extend(
             get_access_log_arguments(
-                self._model.backend_parameters, self._model.backend_version
+                self._model.backend_parameters, get_engine_version(self._model)
             )
         )
         arguments.extend(
             get_cache_report_arguments(
-                self._model.backend_parameters, self._model.backend_version
+                self._model.backend_parameters, get_engine_version(self._model)
             )
         )
         arguments.extend(self._build_ray_distributed_arguments(ctx))
         arguments.extend(self._build_mp_multinode_arguments(ctx))
+        # Check and size the cache against the same tokens appended to the command.
+        user_backend_parameters = self._flatten_backend_param()
+        ctx.user_arguments = user_backend_parameters
+        ctx.generated_arguments = arguments
         cache_args = self._build_extended_kv_cache_arguments(ctx)
         arguments.extend(cache_args)
         arguments.extend(self._build_ascend_310p_arguments(ctx))
@@ -1571,7 +1716,16 @@ class VLLMServer(InferenceServer):
         )
 
         # Inject user-defined backend parameters
-        user_backend_parameters = self._flatten_backend_param()
+        if (
+            env is not None
+            and entrypoint == ["vllm", "serve"]
+            and uses_default_command
+            and not self._model.run_command
+            and not ctx.is_omni
+        ):
+            arguments.extend(
+                self._get_observability_arguments(user_backend_parameters, env)
+            )
         arguments.extend(user_backend_parameters)
 
         extend_args_no_exist(
@@ -1589,13 +1743,83 @@ class VLLMServer(InferenceServer):
             arguments,
             getattr(self._model_instance, "role", None),
             cache_first=descriptor_in(cache_args),
-            top_level_only=_top_level_only_keys(self._model),
+            top_level_only=_top_level_only_keys(
+                self._model, backend_family=self._backend_family
+            ),
         )
+        # Likewise one --speculative-config: the deployment's, with what the
+        # user's parameters add to or set otherwise in it. The user's own
+        # flags are then in it, no longer among the parameters told apart
+        # below.
+        composed = compose_speculative_config(arguments, self._speculative_config())
+        if composed is not arguments:
+            user_backend_parameters = without_speculative_config(
+                user_backend_parameters
+            )
+        arguments = composed
 
         injected = self._get_injected_backend_parameters(
             arguments, user_backend_parameters, entrypoint
         )
         return arguments, injected
+
+    def _get_observability_arguments(
+        self, user_args: List[str], env: Dict[str, str]
+    ) -> List[str]:
+        config = self._config
+        trace_endpoint = self._engine_trace_endpoint()
+        log_enabled = log_export_configured(config)
+        if not (log_enabled or trace_endpoint) or env.get("PYPI_PACKAGES_INSTALL"):
+            return []
+
+        options = {
+            argument.partition("=")[0]
+            for argument in normalize_vllm_parameters(user_args, tokenized=True)
+        }
+        if "--config" in options:
+            return []
+
+        engine_version = get_engine_version(self._model)
+        arguments: List[str] = []
+        # --enable-log-requests was introduced in vLLM 0.10.1.
+        if (
+            log_enabled
+            and version_in_range(engine_version or "", ">=0.10.1")
+            and not env.get("VLLM_LOGGING_CONFIG_PATH")
+            and options.isdisjoint(
+                (
+                    "--enable-log-requests",
+                    "--no-enable-log-requests",
+                    "--disable-log-requests",
+                    "--no-disable-log-requests",
+                    "--enable-log-outputs",
+                    "--max-log-len",
+                )
+            )
+        ):
+            # Keep prompt text and token IDs empty even at DEBUG.
+            arguments.extend(["--enable-log-requests", "--max-log-len", "0"])
+        # vLLM bundled OpenTelemetry dependencies in default builds starting in 0.17.0.
+        # Restrict auto-injection to managed runner images so custom images without
+        # OTel packages do not fail at startup.
+        if (
+            trace_endpoint
+            and getattr(self, "_resolved_runner_image", False)
+            and version_in_range(engine_version or "", ">=0.17.0")
+            and "--otlp-traces-endpoint" not in options
+            and allows_managed_engine_tracing(env)
+        ):
+            arguments.extend(["--otlp-traces-endpoint", trace_endpoint])
+            self._set_engine_trace_headers(env)
+            set_engine_trace_service_name(env, "vllm", self._model_instance.role)
+            set_engine_trace_instance(
+                env,
+                self._model_instance.id,
+                self._model_instance.name,
+                self._model_instance.model_id,
+                self._model_instance.role,
+            )
+        return arguments
 
     def _make_args_context(
         self,
@@ -1604,11 +1828,7 @@ class VLLMServer(InferenceServer):
         entrypoint: Optional[List[str]],
         deployment_metadata: Optional[ModelInstanceDeploymentMetadata],
     ) -> _VLLMArgsContext:
-        executor_backend = resolve_executor_backend(
-            self._model.backend_parameters,
-            self._model.backend_version,
-            self._model.image_name,
-        )
+        executor_backend = self._executor_backend()
         topology: Optional[MultinodeTopology] = None
         if (
             is_distributed
@@ -1622,18 +1842,20 @@ class VLLMServer(InferenceServer):
             topology = cal_multinode_topology(
                 self._model_instance,
                 deployment_metadata,
-                parse_user_parallelism(self._model.backend_parameters),
+                parse_user_parallelism(self._model.backend_parameters, last_wins=True),
             )
         return _VLLMArgsContext(
             port=port,
             is_distributed=is_distributed,
             executor_backend=executor_backend,
             topology=topology,
-            is_omni=is_omni_model(self._model),
-            is_audio=is_audio_model(self._model),
+            is_omni=is_omni_model(self._model, backend_family=self._backend_family),
             entrypoint=entrypoint,
             deployment_metadata=deployment_metadata,
         )
+
+    def _executor_backend(self) -> ExecutorBackend:
+        return model_executor_backend(self._model)
 
     def _build_omni_arguments(self, ctx: _VLLMArgsContext) -> List[str]:
         if not ctx.is_omni:
@@ -1642,22 +1864,59 @@ class VLLMServer(InferenceServer):
             return []
         return ["--omni"]
 
-    def _build_max_model_len_arguments(self, ctx: _VLLMArgsContext) -> List[str]:
-        if ctx.is_omni or ctx.is_audio:
-            return []
-        if (
-            find_parameter(self._model.backend_parameters, ["max-model-len"])
-            is not None
-        ):
-            return []
-        derived_max_model_len = self._derive_max_model_len()
-        if derived_max_model_len and derived_max_model_len > 8192:
-            return ["--max-model-len", "8192"]
-        return []
+    def _should_skip_auto_omni_tp(
+        self, declared_arguments: Optional[List[str]]
+    ) -> bool:
+        """Return True when auto ``--tensor-parallel-size`` injection must be skipped.
+
+        vLLM-Omni deployments with explicit stage device configs (multi-stage
+        pipelines or single-stage deploy configs that pin ``devices``, such as
+        ``vibevoice``) fail startup validation if GPUStack injects a flat
+        ``--tensor-parallel-size`` whose degree differs from the stage's
+        configured devices.
+        """
+        pretrained_cfg = None
+        model_index = None
+        model_path = getattr(self, "_model_path", None)
+        if model_path and os.path.isdir(model_path):
+            cfg_file = os.path.join(model_path, "config.json")
+            if os.path.isfile(cfg_file):
+                try:
+                    with open(cfg_file, "r", encoding="utf-8") as f:
+                        raw_cfg = json.load(f)
+                    if isinstance(raw_cfg, dict):
+                        pretrained_cfg = SimpleNamespace(**raw_cfg)
+                except Exception as e:
+                    logger.debug("Failed to read omni config %s: %s", cfg_file, e)
+            idx_file = os.path.join(model_path, "model_index.json")
+            if os.path.isfile(idx_file):
+                try:
+                    with open(idx_file, "r", encoding="utf-8") as f:
+                        raw_idx = json.load(f)
+                    if isinstance(raw_idx, dict):
+                        model_index = raw_idx
+                except Exception as e:
+                    logger.debug("Failed to read omni model index %s: %s", idx_file, e)
+
+        platform = "cuda"
+        try:
+            devices = self._get_selected_gpu_devices()
+            if devices:
+                platform = resolve_omni_platform(devices[0])
+        except Exception as e:
+            logger.debug("Failed to resolve omni platform from GPU devices: %s", e)
+
+        return should_skip_auto_omni_tp(
+            self._model,
+            declared_arguments or [],
+            pretrained_config=pretrained_cfg,
+            model_index=model_index,
+            platform=platform,
+        )
 
     def _build_ray_distributed_arguments(self, ctx: _VLLMArgsContext) -> List[str]:
         """
-        Ray sidecar path only: force --distributed-executor-backend ray and
+        Ray sidecar path only: default --distributed-executor-backend to ray and
         default DP backend to ray when user-specified DP > 1.
         """
         if (
@@ -1671,13 +1930,18 @@ class VLLMServer(InferenceServer):
         ):
             return []
 
-        arguments: List[str] = ["--distributed-executor-backend", "ray"]
-        dps = find_int_parameter(
-            self._model.backend_parameters, ["data-parallel-size", "dp"]
+        arguments: List[str] = []
+        if vllm_executor_parameter(self._model.backend_parameters) is None:
+            arguments.extend(["--distributed-executor-backend", "ray"])
+        parameters = normalize_vllm_parameters(self._model.backend_parameters)
+        dps = find_last_int_parameter(
+            parameters,
+            ["data-parallel-size", "dp"],
+            tokenized=True,
         )
         if dps and dps > 1:
-            dpb = find_parameter(
-                self._model.backend_parameters, ["data-parallel-backend", "dpb"]
+            dpb = find_last_parameter(
+                parameters, ["data-parallel-backend", "dpb"], tokenized=True
             )
             if dpb is None:
                 arguments.extend(["--data-parallel-backend", "ray"])
@@ -1724,12 +1988,7 @@ class VLLMServer(InferenceServer):
         topology = ctx.topology
         leader_ip = self._model_instance.worker_ip
         arguments: List[str] = []
-        if (
-            find_parameter(
-                self._model.backend_parameters, ["distributed-executor-backend"]
-            )
-            is None
-        ):
+        if vllm_executor_parameter(self._model.backend_parameters) is None:
             arguments.extend(["--distributed-executor-backend", "mp"])
 
         # serve_manager._assign_ports reserves ports[1] for the DP RPC
@@ -1802,104 +2061,214 @@ class VLLMServer(InferenceServer):
                 return list(cache_config.args or [])
             return []
 
-        # Local mode wires an in-process offload connector, and which one
-        # depends on the accelerator: LMCache has no CANN build in the runner
-        # images, so Ascend goes through the connector vllm-ascend ships.
         vendor, _, arch_family = self._get_device_info()
-        if vendor == manufacturer_to_backend(ManufacturerEnum.ASCEND):
-            return self._build_ascend_local_kv_cache_arguments(arch_family)
+        extra_arguments: List[str] = []
+        if ctx:
+            entrypoint = getattr(ctx, "entrypoint", None)
+            if entrypoint:
+                extra_arguments.extend(entrypoint)
+            generated_arguments = getattr(ctx, "generated_arguments", None)
+            if generated_arguments:
+                extra_arguments.extend(generated_arguments)
+        return self._build_local_kv_cache_arguments(
+            vendor,
+            arch_family,
+            extra_arguments=extra_arguments,
+            user_arguments=getattr(ctx, "user_arguments", None),
+        )
 
-        if vendor not in {
-            manufacturer_to_backend(ManufacturerEnum.NVIDIA),
-            manufacturer_to_backend(ManufacturerEnum.AMD),
-        }:
+    def _log_local_kv_cache_pd_advisory(
+        self, version: Optional[str], reason: str
+    ) -> None:
+        from packaging.version import InvalidVersion, Version
+
+        try:
+            parsed = Version(version)
+        except InvalidVersion:
+            parsed = None
+        if parsed and not (
+            parsed.local or parsed.is_prerelease or self._model.image_name
+        ):
             logger.warning(
-                "Local extended KV cache for vLLM is only supported on NVIDIA, AMD and Ascend devices. Skipping KV cache offload configuration."
+                "%s PD engine-version ranges are advisory; "
+                "attempting requested KV cache offload configuration.",
+                reason,
             )
-            return []
+        else:
+            logger.info(
+                "PD KV cache offload compatibility is unverified for the custom "
+                "image or non-release build. Built-in version check: %s "
+                "Attempting requested KV cache offload configuration.",
+                reason,
+            )
 
-        return [
-            "--kv-transfer-config",
-            '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_both"}',
-        ]
-
-    def _build_ascend_local_kv_cache_arguments(
-        self, arch_family: Optional[str]
+    def _build_local_kv_cache_arguments(
+        self,
+        vendor: Optional[str],
+        arch_family: Optional[str],
+        *,
+        extra_arguments: Optional[List[str]] = None,
+        user_arguments: Optional[List[str]] = None,
     ) -> List[str]:
-        """Wire vllm-ascend's NPU-native CPU offload connector.
-
-        ``SimpleCPUOffloadConnector`` resolves to the NPU worker that
-        vllm-ascend registers over the upstream CUDA one, so local mode on
-        Ascend offloads KV blocks to host memory the way it does elsewhere —
-        the same deployment fields, a different engine-native mechanism, as
-        on SGLang with its hierarchical cache.
-
-        The capacity goes in as a per-rank budget. Its sibling
-        ``cpu_bytes_to_use`` is deployment-wide and the connector divides that
-        by ``world_size``, which counts TP x PP x PCP and leaves data
-        parallelism out: under ``--data-parallel-size N`` every DP engine
-        would reserve a full share and the host would hold N times the cache
-        the scheduler reserved for it. Dividing the worker's own budget by the
-        cards it was given keeps the sizing independent of the engine's
-        parallelism, and equal to what ``get_computed_ram_claim`` set aside.
-        """
-        version = self._model.backend_version
-        reason = ascend_local_kv_cache_unsupported_reason(arch_family, version)
+        """Wire local CPU offload using the selected engine's cache layout."""
+        version = get_engine_version(self._model)
+        disaggregation = getattr(self._model, "disaggregation", None)
+        if user_arguments is None:
+            user_arguments = normalize_vllm_parameters(
+                getattr(self._model, "backend_parameters", None)
+            )
+        argv = normalize_vllm_parameters(
+            [*(extra_arguments or []), *user_arguments], tokenized=True
+        )
+        prefix_caching_disabled = is_vllm_prefix_caching_disabled(None, argv)
+        reason = vllm_local_kv_cache_unsupported_reason(
+            vendor,
+            arch_family,
+            version,
+            prefix_caching_disabled=prefix_caching_disabled,
+        )
         if reason:
-            if not getattr(
-                self._model, "disaggregation", None
-            ) or ascend_local_kv_cache_unsupported_reason(arch_family, None):
+            if not disaggregation or vllm_local_kv_cache_unsupported_reason(
+                vendor,
+                arch_family,
+                version,
+                prefix_caching_disabled=prefix_caching_disabled,
+                advisory_version_floor=True,
+            ):
                 logger.warning(f"{reason} Skipping KV cache offload configuration.")
                 return []
-            from packaging.version import InvalidVersion, Version
+            self._log_local_kv_cache_pd_advisory(version, reason)
 
-            try:
-                parsed = Version(version)
-            except InvalidVersion:
-                parsed = None
-            if parsed and not (
-                parsed.local or parsed.is_prerelease or self._model.image_name
-            ):
+        if not uses_vllm_native_cpu_offload(vendor, version):
+            return [
+                "--kv-transfer-config",
+                '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_both"}',
+            ]
+
+        ascend_offloading = uses_ascend_offloading_connector(vendor, version)
+        supports_pp = supports_vllm_pipeline_offload(vendor, version)
+        if ascend_offloading or not supports_pp:
+            pp, world_size, shared_budget = self._local_kv_cache_topology(argv)
+            if pp != 1 and not supports_pp:
                 logger.warning(
-                    "%s PD engine-version ranges are advisory; attempting requested KV cache offload configuration.",
-                    reason,
+                    "Skipping automatic KV cache offload because %s. "
+                    "CPU block counts may differ across pipeline stages. "
+                    "Set --pipeline-parallel-size=1 or configure --kv-transfer-config "
+                    "explicitly if the engine aligns them.",
+                    (
+                        "--config may enable pipeline parallelism"
+                        if pp is None
+                        else "pipeline parallelism is enabled"
+                    ),
                 )
-            else:
-                logger.info(
-                    "PD KV cache offload compatibility is unverified for the custom "
-                    "image or non-release build. Built-in version check: %s "
-                    "Attempting requested KV cache offload configuration.",
-                    reason,
-                )
+                return []
 
-        extra_config = {}
-        ram_bytes = self._resolve_local_kv_cache_bytes()
-        if ram_bytes:
-            ranks = len(self._get_selected_gpu_devices()) or 1
-            extra_config["cpu_bytes_to_use_per_rank"] = ram_bytes // ranks
+        if version is None and self._uses_backend_family():
+            logger.info(
+                "vLLM local KV cache engine version is unknown for backend %s; "
+                "attempting the requested connector configuration.",
+                self._model.backend,
+            )
+
+        if ascend_offloading:
+            connector = "OffloadingConnector"
+            capacity = self._ascend_offloading_capacity(world_size, shared_budget)
+            if capacity <= 0:
+                logger.warning(
+                    "OffloadingConnector requires a positive CPU cache budget. "
+                    "Set a local cache RAM size or ratio. Skipping KV cache offload."
+                )
+                return []
+            # Retain generated tokens for reuse in subsequent conversation turns.
+            extra_config = {"cpu_bytes_to_use": capacity, "offload_prompt_only": False}
+        else:
+            connector = "SimpleCPUOffloadConnector"
+            extra_config = {}
+            ram_bytes = self._resolve_local_kv_cache_bytes()
+            if ram_bytes:
+                ranks = self._resolve_local_kv_cache_ranks()
+                extra_config["cpu_bytes_to_use_per_rank"] = ram_bytes // ranks
 
         extended = self._model.extended_kv_cache
         if extended.chunk_size and extended.chunk_size > 0:
-            # The connector carries no chunking of its own: it stores whole KV
-            # blocks and reads its block sizes off the engine. Mapping the
-            # chunk size onto --block-size would retune the engine's paging
-            # rather than the cache, and vllm-ascend overrides it anyway
-            # whenever prefix caching is on — the mode this connector requires.
+            # Use the engine's block boundaries, including hybrid KV groups
+            # whose block sizes can differ within a single model.
             logger.warning(
-                "Cache chunk size does not apply to extended KV cache on Ascend. Ignoring it."
+                "Cache chunk size does not apply to local extended KV cache "
+                "with vLLM. Ignoring it."
             )
 
         return [
             "--kv-transfer-config",
             json.dumps(
                 {
-                    "kv_connector": "SimpleCPUOffloadConnector",
+                    "kv_connector": connector,
                     "kv_role": "kv_both",
                     "kv_connector_extra_config": extra_config,
                 },
                 separators=(",", ":"),
             ),
         ]
+
+    def _local_kv_cache_topology(
+        self, argv: List[str]
+    ) -> Tuple[Optional[int], int, bool]:
+        """Return final PP, ranks per engine and whether the budget spans workers."""
+        instance = self._model_instance
+        servers = getattr(instance, "distributed_servers", None)
+        if servers and get_model_instance_workloads(instance) is not None:
+            # Managed launchers replace command-line TP and PP with the allocation.
+            counts = [
+                (
+                    self._resolve_local_kv_cache_ranks()
+                    if member.worker_id == self._worker.id
+                    else len(member.gpu_indexes or [])
+                )
+                for member in [instance, *(servers.subordinate_workers or [])]
+            ]
+            topology = managed_lb_parallelism(self._model.backend_parameters, counts)
+            return (
+                topology.pp,
+                sum(counts) // topology.dp,
+                topology.nnodes_within_dp > 1,
+            )
+
+        parallel = parse_user_parallelism(argv, last_wins=True, tokenized=True)
+        # CLI options take precedence over YAML, which only the engine can read.
+        pp = parallel.pp
+        if pp is None and find_parameter(argv, ["config"], tokenized=True) is None:
+            pp = 1
+        world_size = (parallel.tp or 1) * (pp or 1) * (parallel.pcp or 1)
+        if not servers or not servers.subordinate_workers:
+            return pp, world_size, False
+        dp_backend = find_last_parameter(
+            argv, ["data-parallel-backend", "dpb"], tokenized=True
+        )
+        shared_budget = (
+            world_size > self._resolve_local_kv_cache_ranks()
+            or self._executor_backend() == "ray"
+            or dp_backend == "ray"
+        )
+        return pp, world_size, shared_budget
+
+    def _ascend_offloading_capacity(self, world_size: int, shared_budget: bool) -> int:
+        """Compute the total CPU tier budget for one vLLM engine."""
+        local_ranks = self._resolve_local_kv_cache_ranks()
+        per_rank = (self._resolve_local_kv_cache_bytes() or 0) // local_ranks
+        if not shared_budget:
+            return per_rank * world_size
+
+        instance = self._model_instance
+        servers = instance.distributed_servers
+        # One configuration must fit every worker that receives it, even
+        # when each Ray DP replica fits entirely on a single worker.
+        for member in [instance, *(servers.subordinate_workers or [])]:
+            claim = member.computed_resource_claim
+            vram = (claim.vram if claim else None) or {}
+            ranks = len(getattr(member, "gpu_indexes", None) or vram) or 1
+            budget = self._resolve_local_kv_cache_bytes(vram_bytes=sum(vram.values()))
+            per_rank = min(per_rank, (budget or 0) // ranks)
+        return per_rank * world_size
 
     def _build_ascend_310p_arguments(self, ctx: _VLLMArgsContext) -> List[str]:
         if not is_ascend_310p(self._get_selected_gpu_devices()):
@@ -2096,20 +2465,24 @@ def get_auto_parallelism_arguments(
     image_name: Optional[str] = None,
     *,
     legacy_launch: bool = False,
+    executor_backend: Optional[ExecutorBackend] = None,
 ) -> List[str]:
     if not legacy_launch and vllm_lb_mode(backend_parameters) == "multi_port_external":
         return []
     if (
         is_distributed
         and deployment_metadata is not None
-        and resolve_executor_backend(backend_parameters, backend_version, image_name)
+        and (
+            executor_backend
+            or resolve_executor_backend(backend_parameters, backend_version, image_name)
+        )
         == "mp"
     ):
         # MP multi-node: derive shape-specific defaults for tp/pp/dp/dpl
         # so the cluster works out-of-the-box; subordinate workers receive
         # the same backend_parameters, so any non-None field acts as a hard
         # cluster-wide constraint.
-        user = parse_user_parallelism(backend_parameters)
+        user = parse_user_parallelism(backend_parameters, last_wins=True)
         topology = cal_multinode_topology(model_instance, deployment_metadata, user)
         derived: List[str] = []
         if user.tp is None:
@@ -2126,7 +2499,7 @@ def get_auto_parallelism_arguments(
         return derived
 
     parallelism = find_parameter(
-        backend_parameters,
+        normalize_vllm_parameters(backend_parameters),
         [
             "tensor-parallel-size",
             "tp",
@@ -2135,6 +2508,7 @@ def get_auto_parallelism_arguments(
             "data-parallel-size",
             "dp",
         ],
+        tokenized=True,
     )
 
     if parallelism is not None:
@@ -2167,9 +2541,7 @@ def get_access_log_arguments(
     Get default vLLM access log filter arguments.
     --disable-access-log-for-endpoints was introduced in vLLM 0.16.0.
     """
-    if not backend_version:
-        return []
-    if compare_versions(backend_version, "0.16.0") < 0:
+    if not backend_version_in_range(backend_version, ">=0.16.0"):
         return []
 
     access_log_filter = find_parameter(
@@ -2195,9 +2567,7 @@ def get_cache_report_arguments(
     Prefix caching itself is the user's responsibility (`--enable-prefix-caching`):
     V1 has it on by default, V0 does not.
     """
-    if not backend_version:
-        return []
-    if compare_versions(backend_version, "0.9.0.1") < 0:
+    if not backend_version_in_range(backend_version, ">=0.9.0.1"):
         return []
     if find_bool_parameter(
         backend_parameters,

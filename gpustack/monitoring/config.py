@@ -127,7 +127,13 @@ class ChartMapping(_StrictModel):
     )
     metrics: Tuple[str, ...] = Field(min_length=1)
     apis: Tuple[
-        Literal['model_runtime', 'model_resource', 'worker_resource', 'gpu_resource'],
+        Literal[
+            'model_runtime',
+            'model_resource',
+            'worker_resource',
+            'gpu_resource',
+            'cluster_resource',
+        ],
         ...,
     ] = Field(min_length=1)
     derived_in_ui: Optional[str] = None
@@ -165,7 +171,11 @@ _PROFILE_VARIABLES = {
         'p50': {'buckets'},
         'p95': {'buckets'},
         'p99': {'buckets'},
-        'bucket_population': {'expression'},
+        'positive_count': {'expression'},
+        'observed_buckets': {'buckets', 'count'},
+        'idle_gaps': {'percentile', 'count'},
+        'trend_component': {'expression', 'part'},
+        'bucket_population': {'expression', 'count'},
         'canonical_bucket': {'expression'},
         'paired_buckets': {'finite', 'count', 'infinite'},
         'cdf': {

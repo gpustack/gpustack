@@ -112,6 +112,20 @@ def worker_daemonset(docs: List[dict]) -> dict:
     pytest.fail("the gpustack-worker DaemonSet was not rendered")
 
 
+def test_trace_endpoint_from_registration_reaches_worker():
+    endpoint = "tempo.monitoring.svc.cluster.local:4317"
+    values = build_chart_values(config(env={"GPUSTACK_TRACE_OTLP_ENDPOINT": endpoint}))
+    assert values["tracing"]["endpoint"] == endpoint
+    docs = render(values)
+    pod = worker_daemonset(docs)["spec"]["template"]["spec"]
+    worker = next(c for c in pod["containers"] if c["name"] == "gpustack-worker")
+    assert any(
+        item["name"] == "GPUSTACK_TRACE_OTLP_ENDPOINT" and item["value"] == endpoint
+        for item in worker["env"]
+    )
+    assert not any(doc["metadata"]["name"].endswith("-tempo") for doc in docs)
+
+
 class TestSplitImageReference:
     @pytest.mark.parametrize(
         "reference,expected",
@@ -210,6 +224,12 @@ class TestGpuVendors:
         )
         assert values["worker"]["gpuVendors"] == ["nvidia"]
 
+    def test_chart_unsupported_vendor_is_not_a_vendor(self):
+        values = build_chart_values(
+            config(runtimes=[ManufacturerEnum.NVIDIA, ManufacturerEnum.INTEL])
+        )
+        assert values["worker"]["gpuVendors"] == ["nvidia"]
+
     def test_selection_order_does_not_change_the_values(self):
         one = build_chart_values(
             config(runtimes=[ManufacturerEnum.NVIDIA, ManufacturerEnum.AMD])
@@ -290,6 +310,12 @@ class TestCPUWorker:
         with pytest.raises(ValueError, match="no worker at all"):
             build_chart_values(
                 config(runtimes=[ManufacturerEnum.UNKNOWN], cpu_worker_enabled=False)
+            )
+
+    def test_chart_unsupported_vendor_alone_is_refused_without_cpu_worker(self):
+        with pytest.raises(ValueError, match="no worker at all"):
+            build_chart_values(
+                config(runtimes=[ManufacturerEnum.INTEL], cpu_worker_enabled=False)
             )
 
     def test_an_overlay_can_supply_the_runtime_the_request_left_out(self):

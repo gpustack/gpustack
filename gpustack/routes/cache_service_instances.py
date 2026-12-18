@@ -24,11 +24,27 @@ from gpustack.schemas.cache_services import (
     CacheServiceStateEnum,
 )
 from gpustack.schemas.principals import PrincipalType
+from gpustack.server.bus import Event
 from gpustack.server.db import async_session
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.server.services import CacheServiceInstanceService
 
 router = APIRouter()
+
+
+_PUBLIC_HISTORY_FIELDS = frozenset(
+    name
+    for name, field in CacheServiceInstancePublic.model_fields.items()
+    if not field.exclude
+)
+
+
+async def _project_instance_history(event: Event) -> None:
+    event.changed_fields = {
+        name: value
+        for name, value in (event.changed_fields or {}).items()
+        if name in _PUBLIC_HISTORY_FIELDS
+    }
 
 
 def _system_instance_stream_filter(
@@ -134,6 +150,14 @@ async def get_cache_service_instances(
                 ctx,
                 fields=fields,
                 visibility_filter=filter_func,
+                # The instance's cluster and parent service are bound at
+                # creation, and the parent service keeps its owning principal.
+                send_delete_for_previously_delivered=True,
+                event_transform=(
+                    None
+                    if ctx.user is not None and ctx.user.kind == PrincipalType.SYSTEM
+                    else _project_instance_history
+                ),
             ),
             media_type="text/event-stream",
         )

@@ -19,11 +19,18 @@ import pytest
 from aiohttp import ClientSession, web
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
+from starlette.middleware import Middleware
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from gpustack import envs
 from gpustack.api.auth import worker_proxy_auth
 from gpustack.api.exceptions import register_handlers
+from gpustack.gateway.utils import router_header_key
+from gpustack.logging import _ApplicationLogFormatter
 from gpustack.routes.worker import proxy as worker_proxy
+from gpustack.utils.model_instance_workers import ModelInstanceEndpoint
 from gpustack.utils.stall import stall_error_sse
 
 # Small enough to keep the suite fast, large enough not to be flaky on a loaded
@@ -127,6 +134,86 @@ class TestStreamBody:
         assert chunks == [b"data: a\n\n", b"data: b\n\n", b"data: [DONE]\n\n"]
 
     @pytest.mark.asyncio
+    async def test_zero_idle_budget_waits_out_a_long_pause(self):
+        """An engine can stay silent while it generates a long tool-call
+        argument; 0 disables the budget and the pause must not end the stream."""
+        for disabled in (0, None):
+            chunks = await _collect(
+                worker_proxy._stream_body(
+                    ScriptedBody(
+                        [
+                            (SLOW_GENERATION, b"data: b\n\n"),
+                            (0, b"data: [DONE]\n\n"),
+                        ]
+                    ),
+                    b"data: a\n\n",
+                    disabled,
+                )
+            )
+            assert chunks == [
+                b"data: a\n\n",
+                b"data: b\n\n",
+                b"data: [DONE]\n\n",
+            ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("idle_timeout", "steps", "reported"),
+        [
+            # The gap outlasted the inter-chunk budget: a genuine stall, and the
+            # budget is the only thing that could have expired.
+            (
+                IDLE_TIMEOUT,
+                [(0.5, asyncio.TimeoutError())],
+                "stopped sending data for 0.2s",
+            ),
+            # The request-wide ceiling expired with most of the budget still
+            # unspent, so the stream must not be reported as an idle gap.
+            (
+                IDLE_TIMEOUT,
+                [(0, asyncio.TimeoutError())],
+                "exceeded the 1800s request timeout",
+            ),
+            # A disabled budget leaves the ceiling as the only bound.
+            (0, [(0, asyncio.TimeoutError())], "exceeded the 1800s request timeout"),
+        ],
+    )
+    async def test_timeout_log_names_the_budget_that_expired(
+        self, caplog, monkeypatch, idle_timeout, steps, reported
+    ):
+        """A timeout is attributed to the budget that actually ran out: both
+        bounds surface as a plain TimeoutError from the read, so reporting the
+        idle duration whenever one arrives describes a slow response as a stall."""
+        monkeypatch.setattr(envs, "PROXY_TIMEOUT", 1800)
+        caplog.clear()
+        chunks = await _collect(
+            worker_proxy._stream_body(ScriptedBody(steps), b"data: a\n\n", idle_timeout)
+        )
+        assert chunks == [b"data: a\n\n", stall_error_sse()]
+        (record,) = (
+            record for record in caplog.records if "mid-stream" in record.getMessage()
+        )
+        assert reported in record.getMessage()
+
+    @pytest.mark.asyncio
+    async def test_non_streaming_timeout_breaks_the_connection(
+        self, caplog, monkeypatch
+    ):
+        """A half-delivered JSON body cannot carry an error frame: appending one
+        leaves the client with corrupt JSON instead of a failed request."""
+        monkeypatch.setattr(envs, "PROXY_TIMEOUT", 1800)
+        caplog.clear()
+        stream = worker_proxy._stream_body(
+            ScriptedBody([(0, asyncio.TimeoutError())]), b'{"id":"x', None
+        )
+        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+            await _collect(stream)
+        (record,) = (
+            record for record in caplog.records if "mid-response" in record.getMessage()
+        )
+        assert "exceeded the 1800s request timeout" in record.getMessage()
+
+    @pytest.mark.asyncio
     async def test_non_streaming_body_is_not_bound_by_idle_budget(self):
         chunks = await _collect(
             worker_proxy._stream_body(
@@ -168,20 +255,133 @@ def _build_worker_app(port: int, instance_id: Optional[int] = None) -> FastAPI:
     app.dependency_overrides[worker_proxy_auth] = lambda: None
     app.state.worker_ip_getter = lambda: "127.0.0.1"
 
-    @app.middleware("http")
-    async def route_to_instance(request: Request, call_next):
-        # Stands in for set_port_from_model_name, which resolves the port from
+    class _RouteToInstanceMiddleware:
+        # Stands in for WorkerProxyRoutingMiddleware, which resolves the port from
         # the gateway's routing header and rewrites the path onto /proxy.
-        request.scope["path"] = f"/proxy{request.url.path}"
-        request.state.x_target_port = str(port)
-        request.state.model_instance_endpoint = getattr(
-            app.state, "routed_target", None
-        )
-        if instance_id is not None:
-            request.state.x_target_instance_id = instance_id
-        return await call_next(request)
+        def __init__(self, inner):
+            self._inner = inner
 
+        async def __call__(self, scope, receive, send):
+            if scope["type"] == "http":
+                scope["path"] = f"/proxy{scope['path']}"
+                state = scope.setdefault("state", {})
+                state["x_target_port"] = str(port)
+                state["model_instance_endpoint"] = getattr(
+                    app.state, "routed_target", None
+                )
+                if instance_id is not None:
+                    state["x_target_instance_id"] = instance_id
+            await self._inner(scope, receive, send)
+
+    app.add_middleware(_RouteToInstanceMiddleware)
     return app
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("trace_enabled", "steps", "expected_status", "error"),
+    [
+        (True, [(0, b"data: [DONE]\n\n")], 200, None),
+        (True, [(0, None)], 504, "504"),
+        (True, [(0, b"data: token\n\n"), (0, None)], 200, "timeout"),
+        (False, [(0, b"data: [DONE]\n\n")], 200, None),
+        (False, [(0, b"data: token\n\n"), (0, None)], 200, "timeout"),
+    ],
+)
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/chat/completions",
+        "/v1-openai/chat/completions",
+        "/v2/rerank",
+        "/v1/complete",
+        "/v1/messages/count_tokens",
+    ],
+)
+async def test_worker_trace_reaches_engine_and_covers_proxy_stream(
+    monkeypatch, caplog, trace_enabled, steps, expected_status, error, path
+):
+    req_id = "Tenant-a/0012"
+    trace_id = "a" * 32
+    incoming_span_id = "b" * 16
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    app = _build_worker_app(9900, instance_id=7)
+    app.dependency_overrides.pop(worker_proxy_auth)
+    app.state.token = "worker-token"
+    app.state.config = SimpleNamespace(token="registration-token")
+    app.state.routed_target = ModelInstanceEndpoint(
+        42, 7, 1, 9900, instance_name="llm-7"
+    )
+    if trace_enabled:
+        app.user_middleware.append(
+            Middleware(worker_proxy.WorkerProxyTracingMiddleware)
+        )
+    tracer = provider.get_tracer(__name__)
+    app.state.inference_tracer = tracer if trace_enabled else None
+    monkeypatch.setattr(envs, "PROXY_TTFT_TIMEOUT", 0.02)
+    monkeypatch.setattr(envs, "PROXY_STREAM_IDLE_TIMEOUT", 0.02)
+
+    def body(_chunk_size):
+        assert not exporter.get_finished_spans()
+        return ScriptedBody(steps)
+
+    upstream = SimpleNamespace(
+        status=200,
+        headers={"content-type": "text/event-stream"},
+        content=SimpleNamespace(iter_chunked=body),
+        close=Mock(),
+    )
+    session = SimpleNamespace(request=AsyncMock(return_value=upstream))
+    app.state.http_client = app.state.http_client_no_proxy = session
+    incoming_traceparent = f"00-{trace_id}-{incoming_span_id}-01"
+    with tracer.start_as_current_span("extension"):
+        async with AsyncClient(
+            transport=ASGITransport(app), base_url="http://worker"
+        ) as client:
+            response = await client.post(
+                f"{path}?private=secret",
+                headers={
+                    "Authorization": "Bearer worker-token",
+                    router_header_key: "routed",
+                    "traceparent": incoming_traceparent,
+                    "x-request-id": req_id,
+                },
+            )
+    provider.shutdown()
+    assert response.status_code == expected_status
+    upstream.close.assert_called()
+    headers = session.request.await_args.kwargs["headers"]
+    assert headers["x-request-id"] == req_id
+    if error == "timeout":
+        assert response.content.endswith(stall_error_sse())
+        (record,) = (
+            record for record in caplog.records if "mid-stream" in record.getMessage()
+        )
+        exported = json.loads(_ApplicationLogFormatter("worker").format(record))
+        assert exported["request_id"] == req_id
+        assert exported["model_instance_id"] == 7
+        assert ("trace_id" in exported) is trace_enabled
+    spans = [s for s in exporter.get_finished_spans() if s.name != "extension"]
+    if not trace_enabled:
+        assert spans == []
+        assert headers["traceparent"] == incoming_traceparent
+        return
+    (span,) = spans
+    assert span.parent.span_id == int(incoming_span_id, 16)
+    assert span.attributes["gpustack.request_id"] == req_id
+    assert span.attributes["gpustack.model_instance_id"] == 7
+    assert span.attributes["gpustack.model_instance_name"] == "llm-7"
+    assert span.attributes["gpustack.model_id"] == 42
+    assert span.attributes["http.route"] == path
+    assert span.attributes["http.response.status_code"] == expected_status
+    assert span.attributes.get("error.type") == error
+    assert "secret" not in str(dict(span.attributes))
+    assert headers["traceparent"].split("-")[1:3] == [
+        trace_id,
+        f"{span.context.span_id:016x}",
+    ]
 
 
 @asynccontextmanager
@@ -296,10 +496,7 @@ async def test_cancellation_while_awaiting_first_chunk_closes_response(
 
     async with _fake_inference_server(handler) as port:
         async with _worker_client(port) as (client, _):
-            # Starlette's BaseHTTPMiddleware (the test fixture's router) wraps
-            # the cancellation as RuntimeError; either way the close must have
-            # happened before the error left the handler.
-            with pytest.raises((asyncio.CancelledError, RuntimeError)):
+            with pytest.raises(asyncio.CancelledError):
                 await client.post("/v1/chat/completions", json={"stream": True})
             assert closed, (
                 "upstream response must be closed when cancelled before "
@@ -325,6 +522,31 @@ async def test_stall_mid_stream_ends_stream_with_error_event(tight_budgets):
     body = resp.content
     assert body.startswith(b"data: one\n\ndata: two\n\n")
     assert body.endswith(stall_error_sse())
+
+
+@pytest.mark.asyncio
+async def test_request_ceiling_is_not_reported_as_an_idle_gap(monkeypatch, caplog):
+    """The request-wide ceiling arrives as the same plain TimeoutError the
+    inter-chunk budget does, so an upstream that outlived the ceiling while well
+    inside its budget must be logged as a request timeout, not as a gap of the
+    full budget duration."""
+    monkeypatch.setattr(envs, "PROXY_TTFT_TIMEOUT", TTFT_TIMEOUT)
+    monkeypatch.setattr(envs, "PROXY_STREAM_IDLE_TIMEOUT", 10)
+    monkeypatch.setattr(envs, "PROXY_TIMEOUT", 0.4)
+
+    async def handler(request):
+        return await _sse_response(request, [b"data: one\n\n"], stall_after=True)
+
+    async with _fake_inference_server(handler) as port:
+        async with _worker_client(port) as (client, _):
+            resp = await client.post("/v1/chat/completions", json={"stream": True})
+
+    assert resp.status_code == 200
+    assert resp.content.endswith(stall_error_sse())
+    (record,) = (
+        record for record in caplog.records if "mid-stream" in record.getMessage()
+    )
+    assert "exceeded the 0.4s request timeout" in record.getMessage()
 
 
 @pytest.mark.asyncio
@@ -958,7 +1180,7 @@ async def test_rank_middleware_uses_selected_port(rank_instance):
 
     app = FastAPI()
     register_handlers(app)
-    app.middleware('http')(worker_proxy.set_port_from_model_name)
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     calls = []
 
     def get_port(instance_id, **kwargs):
@@ -1074,6 +1296,7 @@ async def test_tunnel_model_resolver_checks_identity_and_releases_session(
     worker = SimpleNamespace(
         id=1,
         ip='10.0.0.2',
+        state='ready',
         cluster_id=11,
         deleted_at=None,
         system_principal_id=9,
@@ -1708,7 +1931,7 @@ async def test_component_middleware_carries_validated_target_through_existing_au
     register_handlers(app)
     app.state.token = 'worker-token'
     app.state.config = SimpleNamespace(token='registration-token')
-    app.middleware('http')(worker_proxy.set_port_from_model_name)
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     getter = MagicMock(side_effect=manager.get_instance_endpoint_by_model_instance_id)
     app.state.get_instance_endpoint_by_model_instance_id = getter
     forwards = []
@@ -1805,7 +2028,7 @@ async def test_component_middleware_does_not_forward_unavailable_default_smg(
     instance.distributed_servers.workloads[1].component.ready = False
     app = FastAPI()
     register_handlers(app)
-    app.middleware('http')(worker_proxy.set_port_from_model_name)
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     app.state.get_instance_endpoint_by_model_instance_id = (
         manager.get_instance_endpoint_by_model_instance_id
     )
@@ -1969,7 +2192,7 @@ async def test_removed_engine_rank_route_does_not_forward_during_smg_recovery(
         app.state.get_instance_endpoint_by_model_instance_id = (
             manager.get_instance_endpoint_by_model_instance_id
         )
-        app.middleware('http')(worker_proxy.set_port_from_model_name)
+        app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
         async with ClientSession() as upstream:
             app.state.http_client = app.state.http_client_no_proxy = upstream
             async with AsyncClient(
@@ -2053,7 +2276,7 @@ async def test_rank_middleware_reports_unsynchronized_watch_as_503():
     from gpustack.api.exceptions import ServiceUnavailableException
 
     app = FastAPI()
-    app.middleware('http')(worker_proxy.set_port_from_model_name)
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     app.state.get_instance_endpoint_by_model_instance_id = MagicMock(
         side_effect=ServiceUnavailableException(message='Routing cache unavailable')
     )
@@ -2222,3 +2445,126 @@ def test_hybrid_getter_checks_watch_worker_and_local_fences(hybrid_instance, cha
         )
         is None
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('upstream_status', [200, 405, 503])
+async def test_video_delete_is_forwarded_once_with_original_method_and_result(
+    upstream_status,
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    payload = {'id': 'native-video', 'deleted': upstream_status == 200}
+    upstream = SimpleNamespace(
+        status=upstream_status,
+        headers={'content-type': 'application/json'},
+        content=SimpleNamespace(
+            iter_chunked=lambda _: ScriptedBody([(0, json.dumps(payload).encode())])
+        ),
+        close=MagicMock(),
+    )
+    transport = SimpleNamespace(request=AsyncMock(return_value=upstream))
+    app = _build_worker_app(40000)
+    app.state.http_client = app.state.http_client_no_proxy = transport
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url='http://worker'
+    ) as client:
+        result = await client.delete('/v1/videos/native-video?source=playground')
+    assert result.status_code == upstream_status
+    assert result.json() == payload
+    transport.request.assert_awaited_once()
+    forwarded = transport.request.await_args.kwargs
+    assert forwarded['method'] == 'DELETE'
+    assert (
+        forwarded['url']
+        == 'http://127.0.0.1:40000/v1/videos/native-video?source=playground'
+    )
+    upstream.close.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_video_delete_still_requires_worker_proxy_authentication():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from fastapi import HTTPException
+
+    async def deny():
+        raise HTTPException(status_code=403, detail='Worker proxy credentials required')
+
+    app = _build_worker_app(40000)
+    app.dependency_overrides[worker_proxy_auth] = deny
+    upstream = SimpleNamespace(request=AsyncMock())
+    app.state.http_client = app.state.http_client_no_proxy = upstream
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url='http://worker'
+    ) as client:
+        result = await client.delete('/v1/videos/native-video')
+    assert result.status_code == 403
+    upstream.request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_worker_proxy_routing_middleware_passthrough_without_header():
+    observed_send = None
+
+    async def inner(scope, receive, send):
+        nonlocal observed_send
+        observed_send = send
+
+    async def send(message):
+        pass
+
+    app = worker_proxy.WorkerProxyRoutingMiddleware(inner)
+    scope = {"type": "http", "method": "GET", "path": "/healthz", "headers": []}
+    await app(scope, AsyncMock(), send)
+
+    assert observed_send is send
+    assert scope["path"] == "/healthz"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header_value", "endpoint", "expected_status", "expected_port"),
+    [
+        (
+            "model-1-7.static",
+            ModelInstanceEndpoint(model_id=1, instance_id=7, worker_id=1, port=40007),
+            200,
+            "40007",
+        ),
+        ("model-1-99.static", None, 404, None),
+        ("not-a-valid-target", None, 404, None),
+    ],
+)
+async def test_worker_proxy_routing_middleware_resolves_target(
+    header_value, endpoint, expected_status, expected_port
+):
+    app = FastAPI()
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
+    app.state.get_instance_endpoint_by_model_instance_id = Mock(return_value=endpoint)
+
+    @app.post("/proxy/v1/chat/completions")
+    async def target(request: Request):
+        return {
+            "port": request.state.x_target_port,
+            "instance_id": request.state.x_target_instance_id,
+            "endpoint_port": request.state.model_instance_endpoint.port,
+        }
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://worker"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions", headers={router_header_key: header_value}
+        )
+
+    assert response.status_code == expected_status
+    if expected_status == 200:
+        assert response.json() == {
+            "port": expected_port,
+            "instance_id": 7,
+            "endpoint_port": 40007,
+        }
+    else:
+        assert response.json()["code"] == 404

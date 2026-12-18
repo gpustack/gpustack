@@ -17,16 +17,15 @@ on:
       - "**.gif"
 
 permissions:
-  contents: write # create GitHub releases via softprops/action-gh-release
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.11"
 
 jobs:
-  linux-build:
-    timeout-minutes: 20
+  lint:
+    timeout-minutes: 15
     runs-on: ubuntu-latest
-
-    strategy:
-      matrix:
-        python-version: ["3.11"]
     steps:
       - uses: actions/checkout@v4
         name: Checkout code
@@ -34,23 +33,100 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Cache dependencies
+      - name: Cache uv dependencies
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/uv
-          key: ${{ runner.os }}-uv-${{ matrix.python-version }}-${{ hashFiles('**/uv.lock') }}
+          key: ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-${{ hashFiles('**/uv.lock') }}
           restore-keys: |
-            ${{ runner.os }}-uv-${{ matrix.python-version }}-
+            ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-
 
-      - name: Run CI build
+      - name: Cache pre-commit environments
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pre-commit
+          key: ${{ runner.os }}-pre-commit-${{ env.PYTHON_VERSION }}-${{ hashFiles('.pre-commit-config.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pre-commit-${{ env.PYTHON_VERSION }}-
+
+      - name: Install Python dependencies
         run: |
-          make ci
+          command -v uv >/dev/null 2>&1 || pip install uv
+          uv sync --locked
+
+      - name: Run lint
+        run: |
+          make lint
+
+  test:
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        name: Checkout code
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Cache uv dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/uv
+          key: ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-${{ hashFiles('**/uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-
+
+      - name: Prepare test dependencies
+        run: |
+          DEPS_ONLY=true bash hack/install.sh
+
+      - name: Run unit tests (shard ${{ matrix.shard }}/4)
+        env:
+          TEST_SHARD_INDEX: ${{ matrix.shard }}
+          TEST_SHARD_TOTAL: 4
+        run: |
+          make test
+
+  build:
+    needs: [lint, test]
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create GitHub releases via softprops/action-gh-release
+    steps:
+      - uses: actions/checkout@v4
+        name: Checkout code
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Cache uv dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/uv
+          key: ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-${{ hashFiles('**/uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-
+
+      - name: Build package
+        run: |
+          make build
 
       - name: Upload wheel as artifact
-        if: matrix.python-version == '3.11'
         uses: actions/upload-artifact@v4
         with:
           name: gpustack-dist
@@ -59,7 +135,7 @@ jobs:
 
       - name: Release GitHub Assets
         uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/') && matrix.python-version == '3.11'
+        if: startsWith(github.ref, 'refs/tags/')
         with:
           # Draft for official releases to prepare and review release notes before publishing
           draft: ${{ !contains(github.ref, 'rc') }}
@@ -68,7 +144,7 @@ jobs:
           files: dist/*.whl
 
       - name: Publish to PyPI
-        if: startsWith(github.ref, 'refs/tags/') && matrix.python-version == '3.11'
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.CI_PYPI_API_TOKEN }}

@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import defaultdict
+from dataclasses import replace
 import logging
 import math
 import re
@@ -25,13 +26,19 @@ from gpustack.schemas.model_metrics import (
 from gpustack.schemas.models import Model, ModelInstance
 
 from gpustack.utils.model_instance_workers import (
+    is_motor_metrics_router,
     model_instance_metrics_source_inventory,
 )
 from .catalog import model_metric_definitions
 from .histogram_bounds import (
+    QUANTILES,
+    all_in_first_bucket,
     apply_lower_bounds,
     ceiling_scopes,
+    first_bucket_ceiling,
+    group_key,
     histogram_lower_bounds,
+    is_first_bucket_estimate,
     requires_bound_check,
     trend_ceilings,
 )
@@ -47,6 +54,7 @@ from .queries import (
     build_histogram_components,
     build_histogram_query,
     build_histogram_cdf_query,
+    build_histogram_trend_components,
     build_ratio_query,
     cohort_identity,
     deduplicate_instant,
@@ -91,6 +99,20 @@ def _finite(value) -> Optional[float]:
 def _instant(entry) -> Optional[float]:
     value = entry.get('value') or []
     return _finite(value[1]) if len(value) == 2 else None
+
+
+def _histogram_range_samples(rows):
+    samples = defaultdict(lambda: defaultdict(list))
+    for row in rows:
+        labels = (row.get('metric') or {}).copy()
+        part = labels.pop('histogram_component', None)
+        if part is None:
+            continue
+        for timestamp, value in row.get('values') or ():
+            at = _finite(timestamp)
+            if at is not None:
+                samples[at][part].append({'metric': labels, 'value': (at, value)})
+    return samples
 
 
 def _validate_result(entries, ranged):
@@ -156,7 +178,19 @@ _PD_FIXED_ROLES = {
     'router_health': 'router',
     'router_requests': 'router',
     'router_request_duration': 'router',
+    'router_endpoint_inflight': 'router',
+    'router_endpoint_load': 'router',
+    'kv_conductor_index_blocks': 'kv-conductor',
+    'encoder_requests': 'encoder',
+    'encoder_pending_requests': 'encoder',
+    'encoder_queue_wait': 'encoder',
+    'encoder_preprocess': 'encoder',
+    'encoder_forward': 'encoder',
+    'encoder_transfer': 'encoder',
+    'encoder_e2e': 'encoder',
+    'encoder_cache_hit_rate': 'encoder',
 }
+_MOTOR_ENDPOINT_METRICS = {'router_endpoint_inflight', 'router_endpoint_load'}
 _PD_TRANSFER_KEYS = {
     'pd_kv_transfer',
     'pd_kv_transfer_post',
@@ -184,7 +218,7 @@ _SGLANG_PD_KEYS = {
 
 
 def _transfer_selection(definition, model):
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     mode_name = model.disaggregation.mode
     mode = get_pd_mode(getattr(mode_name, 'value', mode_name))
@@ -227,11 +261,27 @@ def _transfer_selection(definition, model):
     return selected, None, None
 
 
-def _unsupported_pd_metric(definition, backend):
+def _unsupported_pd_metric(definition, backend, motor_present):
     key = definition.key
     if key in _SGLANG_PD_KEYS and backend != 'sglang':
         return True
-    if key == 'router_health' and backend != 'sglang':
+    if key == 'router_health' and backend != 'sglang' and not motor_present:
+        return True
+    if key == 'router_request_duration' and motor_present:
+        return True
+    if key in _MOTOR_ENDPOINT_METRICS and not motor_present:
+        return True
+    if (
+        key.startswith('encoder_')
+        and backend == 'vllm'
+        and key
+        not in (
+            'encoder_requests',
+            'encoder_pending_requests',
+            'encoder_queue_wait',
+            'encoder_e2e',
+        )
+    ):
         return True
     return backend == 'sglang' and key in (
         'prefill',
@@ -240,7 +290,9 @@ def _unsupported_pd_metric(definition, backend):
     )
 
 
-def _roles(definition, model, backend, role):
+def _roles(
+    definition, model, backend, role, live_roles=frozenset(), motor_present=False
+):
     if definition.measurement_scope == 'service_ingress':
         return (
             ((), None, None)
@@ -252,7 +304,12 @@ def _roles(definition, model, backend, role):
         return (), 'not_applicable', 'role_not_applicable'
     selected = {'prefill', 'decode'} if pd else _engine_roles(model)
     if pd and definition.key in _PD_FIXED_ROLES:
-        selected = {_PD_FIXED_ROLES[definition.key]}
+        fixed = _PD_FIXED_ROLES[definition.key]
+        if fixed in ('encoder', 'kv-conductor') and fixed not in (
+            _engine_roles(model) | live_roles
+        ):
+            return (), 'not_applicable', 'role_not_applicable'
+        selected = {fixed}
     if pd and definition.key == 'ttft' and backend == 'sglang':
         selected = {'decode'}
     if pd and definition.key in _PD_TRANSFER_KEYS:
@@ -263,7 +320,7 @@ def _roles(definition, model, backend, role):
         selected &= {role}
     if not selected:
         return (), 'not_applicable', 'role_not_applicable'
-    if _unsupported_pd_metric(definition, backend):
+    if _unsupported_pd_metric(definition, backend, motor_present):
         return (), 'unsupported', 'metric_not_provided'
     return tuple(sorted(selected)), None, None
 
@@ -276,8 +333,10 @@ def _statistics(definition):
     return ['current' if definition.kind == 'gauge' else 'rate']
 
 
-def _observation_roles(definition, model, backend, role, ingress_context):
-    result = _roles(definition, model, backend, role)
+def _observation_roles(
+    definition, model, backend, role, ingress_context, live_roles, motor_present
+):
+    result = _roles(definition, model, backend, role, live_roles, motor_present)
     if definition.measurement_scope != 'service_ingress':
         return result
     absent = {
@@ -305,6 +364,7 @@ class _Collection:
         allow_trend_lookback=False,
         query_interval=None,
         summary_only=False,
+        motor_upstream_ids=None,
     ):
         self.model = model
         self.instances = {instance.id: instance for instance in instances}
@@ -323,6 +383,7 @@ class _Collection:
         self.allow_trend_lookback = allow_trend_lookback
         self.query_interval = query_interval
         self.summary_only = summary_only
+        self.motor_upstream_ids = motor_upstream_ids or {}
         self.slots = asyncio.Semaphore(8)
         self.completed = set()
         self.reads = {}
@@ -701,7 +762,9 @@ class _Collection:
         incompatible = False
         if groups:
             metric.reason = None
-            incompatible = self.histogram_summaries(metric, groups)
+            incompatible = self.histogram_summaries(
+                metric, groups, exact_zero=definition.key == 'tpot'
+            )
             metric.status = (
                 'available'
                 if any(group['count'] > 0 for group in groups.values())
@@ -737,6 +800,7 @@ class _Collection:
             self.numeric_status(metric)
             if incompatible or reason in (
                 'histogram_quantile_out_of_range',
+                'histogram_first_bucket_unresolved',
                 'histogram_bounds_unavailable',
                 'query_failed',
             ):
@@ -787,58 +851,134 @@ class _Collection:
         for (stat, _), entries in zip(requests, ranges):
             metric.series.extend(self.series(entries, stat))
         await self.histogram_trend_bounds(
-            definition, metric, scope, sums, counts, buckets, trend_scopes
+            definition, metric, sums, counts, buckets, trend_scopes
         )
 
-    async def histogram_trend_bounds(
-        self, definition, metric, scope, sums, counts, buckets, candidates
+    def histogram_first_bucket_points(self, rows, *, exact_zero):
+        points = {}
+        for timestamp, parts in _histogram_range_samples(rows).items():
+            groups = self.histogram_groups(
+                parts['sum'],
+                parts['count'],
+                parts['buckets'],
+                by_instance=self.view == 'instances',
+                validate_buckets=True,
+            )
+            for key, group in groups.items():
+                sample = key, timestamp
+                if exact_zero and self.histogram_is_exact_zero(group):
+                    points[sample] = 0.0
+                elif self.histogram_group_statistics(group)[1]:
+                    profiles = group['profiles']
+                    points[sample] = (
+                        first_bucket_ceiling(profiles)
+                        if all_in_first_bucket(profiles, group['count'])
+                        else None
+                    )
+        return points
+
+    def apply_histogram_first_bucket_trends(
+        self, metric, percentiles, rows, *, exact_zero, failed
     ):
+        points = self.histogram_first_bucket_points(rows, exact_zero=exact_zero)
+        censored, incomplete = False, False
+        for line in percentiles:
+            key = group_key(line.dimensions, self.view)
+            quantile = QUANTILES[line.statistic]
+            for index, (timestamp, value) in enumerate(line.points):
+                sample = key, timestamp
+                bound = points.get(sample)
+                if bound == 0:
+                    line.points[index] = timestamp, 0.0
+                elif bound is not None and is_first_bucket_estimate(
+                    value, bound, quantile
+                ):
+                    line.points[index] = timestamp, None
+                    censored = True
+                elif value is not None and sample not in points:
+                    incomplete = True
+        if incomplete:
+            self.histogram_bounds_unavailable(metric, failed)
+        elif censored:
+            self.histogram_first_bucket_unresolved(metric)
+
+    @staticmethod
+    def histogram_bounds_unavailable(metric, failed):
+        if failed:
+            metric.reason = 'query_failed'
+        elif metric.reason not in ('query_failed', 'incompatible_histogram_buckets'):
+            metric.reason = 'histogram_bounds_unavailable'
+
+    @staticmethod
+    def histogram_first_bucket_unresolved(metric):
+        if metric.reason in (
+            None,
+            'no_samples',
+            'zero_observations',
+            'histogram_quantile_out_of_range',
+        ):
+            metric.reason = 'histogram_first_bucket_unresolved'
+
+    async def histogram_trend_bounds(
+        self, definition, metric, sums, counts, buckets, candidates
+    ):
+        percentiles = [line for line in metric.series if line.statistic in QUANTILES]
+        if not percentiles:
+            return
         groups = self.histogram_groups(
             sums, counts, buckets, by_instance=self.view == 'instances'
         )
         ceilings = trend_ceilings(groups)
-        if not requires_bound_check(metric.series, ceilings, self.view):
-            return
+        check_tail = requires_bound_check(percentiles, ceilings, self.view)
+        exact_zero = definition.key == 'tpot'
         rows, failed = [], False
         try:
             for candidate in candidates:
-                populations = ceiling_scopes(candidate, ceilings, buckets)
-                if not populations:
-                    continue
+                query = build_histogram_trend_components(
+                    definition.family,
+                    candidate,
+                    self.rate_window,
+                    include_sum=exact_zero,
+                    profile=definition.query_profile,
+                )
+                populations = (
+                    ceiling_scopes(candidate, ceilings, buckets) if check_tail else []
+                )
                 try:
-                    rows.extend(
-                        await self.read(
-                            build_histogram_cdf_query(
-                                definition.family,
-                                populations,
-                                self.rate_window,
-                                profile=definition.query_profile,
-                            ),
-                            ranged=True,
+                    if populations:
+                        query += ' or ' + build_histogram_cdf_query(
+                            definition.family,
+                            populations,
+                            self.rate_window,
+                            profile=definition.query_profile,
                         )
-                    )
+                    rows.extend(await self.read(query, ranged=True))
                 except _QUERY_ERRORS:
                     failed = True
         finally:
-            censored, incomplete = apply_lower_bounds(
-                metric.series, ceilings, rows, view=self.view
+            self.apply_histogram_first_bucket_trends(
+                metric,
+                percentiles,
+                rows,
+                exact_zero=exact_zero,
+                failed=failed,
             )
-            if incomplete:
-                if failed:
-                    metric.reason = 'query_failed'
-                elif metric.reason not in (
-                    'query_failed',
-                    'incompatible_histogram_buckets',
+            if check_tail:
+                censored, incomplete = apply_lower_bounds(
+                    percentiles, ceilings, rows, view=self.view
+                )
+                if incomplete:
+                    self.histogram_bounds_unavailable(metric, failed)
+                elif censored and metric.reason in (
+                    None,
+                    'no_samples',
+                    'zero_observations',
                 ):
-                    metric.reason = 'histogram_bounds_unavailable'
-            elif censored and metric.reason in (
-                None,
-                'no_samples',
-                'zero_observations',
-            ):
-                metric.reason = 'histogram_quantile_out_of_range'
+                    metric.reason = 'histogram_quantile_out_of_range'
 
-    def histogram_groups(self, sums, counts, buckets, *, by_instance=False):
+    def histogram_groups(
+        self, sums, counts, buckets, *, by_instance=False, validate_buckets=False
+    ):
         groups, cohort_roles = {}, {}
         for row in counts:
             labels, value = row.get('metric') or {}, _instant(row)
@@ -847,34 +987,68 @@ class _Collection:
             role, identity = labels.get('role', ''), cohort_identity(labels)
             key = (role, self.instance_id(labels)) if by_instance else role
             group = groups.setdefault(
-                key, {'count': 0.0, 'sum': 0.0, 'profiles': {}, 'sum_profiles': set()}
+                key, {'count': 0.0, 'sum': 0.0, 'profiles': {}, 'sum_profiles': {}}
             )
             group['count'] += value
-            cohort_roles[identity] = key
+            cohort_roles[identity] = key, value
             if value > 0:
                 group['profiles'][identity] = {}
         for row in sums:
             identity = cohort_identity(row.get('metric') or {})
             value = _instant(row)
             if identity in cohort_roles and value is not None:
-                groups[cohort_roles[identity]]['sum'] += value
-                groups[cohort_roles[identity]]['sum_profiles'].add(identity)
+                key, _ = cohort_roles[identity]
+                groups[key]['sum'] += value
+                groups[key]['sum_profiles'][identity] = value
+        self.histogram_bucket_profiles(
+            groups, cohort_roles, buckets, by_instance, validate_buckets
+        )
+        return groups
+
+    def histogram_bucket_profiles(
+        self, groups, cohort_roles, buckets, by_instance, validate_buckets
+    ):
         for row in buckets:
             labels, value = row.get('metric') or {}, _instant(row)
             identity = cohort_identity(labels, omit=('le',))
-            if identity not in cohort_roles or value is None:
+            if value is None:
                 continue
             try:
                 bound = float(labels['le'])
             except (KeyError, TypeError, ValueError):
                 continue
-            profile = groups[cohort_roles[identity]]['profiles'].get(identity)
-            if profile is not None:
-                if bound in profile:
-                    groups[cohort_roles[identity]]['ambiguous_bounds'] = True
-                else:
-                    profile[bound] = value
-        return groups
+            if identity not in cohort_roles:
+                role = labels.get('role', '')
+                key = (role, self.instance_id(labels)) if by_instance else role
+                if validate_buckets and value != 0 and key in groups:
+                    groups[key]['ambiguous_bounds'] = True
+                continue
+            key, count = cohort_roles[identity]
+            group = groups[key]
+            if validate_buckets and count == 0 and value != 0:
+                group['ambiguous_bounds'] = True
+            if count == 0:
+                continue
+            profile = group['profiles'][identity]
+            if bound in profile or (
+                validate_buckets
+                and bound == math.inf
+                and not math.isclose(value, count, rel_tol=1e-9)
+            ):
+                group['ambiguous_bounds'] = True
+            else:
+                profile[bound] = value
+
+    @staticmethod
+    def histogram_is_exact_zero(group):
+        return (
+            group['count'] > 0
+            and group['sum'] == 0
+            and not group.get('ambiguous_bounds')
+            and all(
+                group['sum_profiles'].get(source) == 0 for source in group['profiles']
+            )
+        )
 
     @staticmethod
     def histogram_group_statistics(group):
@@ -892,25 +1066,39 @@ class _Collection:
             }, False
         return stats, compatible
 
-    def histogram_summaries(self, metric, groups):
+    def histogram_summaries(self, metric, groups, *, exact_zero=False):
         metric.summaries.clear()
         incompatible = False
         for role, group in sorted(groups.items()):
             stats, compatible = self.histogram_group_statistics(group)
-            incompatible |= group['count'] > 0 and not compatible
+            all_zero = exact_zero and self.histogram_is_exact_zero(group)
+            incompatible |= group['count'] > 0 and not (compatible or all_zero)
+            first_bucket_only = (
+                compatible
+                and not all_zero
+                and all_in_first_bucket(group['profiles'], group['count'])
+            )
             bounds = (
                 histogram_lower_bounds(group['profiles'], count=group['count'])
-                if compatible
+                if compatible and not all_zero
                 else {}
             )
-            if bounds and metric.reason in (None, 'no_samples'):
+            if first_bucket_only:
+                self.histogram_first_bucket_unresolved(metric)
+            elif bounds and metric.reason in (None, 'no_samples'):
                 metric.reason = 'histogram_quantile_out_of_range'
             for stat in HISTOGRAM_STATISTICS:
+                value = stats[stat]
+                if stat != 'avg':
+                    if all_zero:
+                        value = 0.0
+                    elif first_bucket_only or stat in bounds:
+                        value = None
                 metric.summaries.append(
                     MetricSummary(
                         statistic=stat,
                         dimensions=MetricDimensions(role=role or None),
-                        value=None if stat in bounds else _finite(stats[stat]),
+                        value=_finite(value),
                         lower_bound=bounds.get(stat),
                         sample_count=group['count'],
                     )
@@ -1046,10 +1234,105 @@ class _Collection:
                     (t, v if v in (-1, 0, 1) else None) for t, v in line.points
                 ]
                 metric.series.append(line)
+        if self.motor_upstream_ids:
+            motor_rows, motor_unresolved = await self.motor_members(
+                'gpustack:motor_router_upstream_health', metric, scope, health=True
+            )
+            rows = [*rows, *motor_rows]
+            unresolved |= motor_unresolved
         self.numeric_status(metric)
         if unresolved:
             metric.reason = 'source_identity_unresolved'
         metric.coverage = self.coverage(rows, scope)
+
+    async def motor_members(self, family, metric, scope, *, health=False):
+        # Native instance IDs are assigned by a single Router launch.
+        routers = {key[0] for key in self.motor_upstream_ids}
+        selected = tuple(ident for ident in scope.instance_ids if ident in routers)
+        launches = tuple(
+            (
+                ident,
+                self.instances[ident].worker_id,
+                self.instances[ident].restart_count or 0,
+            )
+            for ident in selected
+            if self.instances[ident].worker_id
+        )
+        if not launches:
+            return [], True
+        scope = replace(
+            scope,
+            instance_ids=tuple(item[0] for item in launches),
+            launches=launches,
+        )
+        query = build_gauge_query(
+            family,
+            scope,
+            aggregate='max',
+            group_by=(
+                'role',
+                'model_instance_id',
+                'source_kind',
+                'instance_id',
+                'endpoint_id',
+                'native_role',
+            ),
+        )
+        if self.summary_only:
+            rows, ranges = await self.read(query), []
+        else:
+            rows, ranges = await asyncio.gather(
+                self.read(query), self.read(query, ranged=True)
+            )
+        matched, unresolved = [], False
+        for result in (*rows, *ranges):
+            labels = result.get('metric') or {}
+            router_id = self.instance_id(labels)
+            if router_id is None or labels.get('source_kind') != 'motor_router':
+                continue
+            key = (
+                router_id,
+                labels.get('instance_id'),
+                labels.get('endpoint_id'),
+                labels.get('native_role'),
+            )
+            upstream_id = self.motor_upstream_ids.get(key)
+            if upstream_id not in self.upstreams:
+                unresolved = True
+                continue
+            if 'value' in result:
+                value = _instant(result)
+                if value is None or value < 0 or (health and value not in (0, 1)):
+                    continue
+                dims = self.dimensions(labels, instances=True)
+                dims.upstream_instance_id = upstream_id
+                dims.endpoint_dp_rank = key[2]
+                metric.summaries.append(
+                    MetricSummary(statistic='current', dimensions=dims, value=value)
+                )
+                matched.append(result)
+            else:
+                for line in self.series([result], 'current'):
+                    line.dimensions.model_instance_id = router_id
+                    line.dimensions.model_instance_name = self.instances[router_id].name
+                    line.dimensions.upstream_instance_id = upstream_id
+                    line.dimensions.endpoint_dp_rank = key[2]
+                    line.name = self.upstreams[upstream_id].name
+                    line.points = [
+                        (
+                            t,
+                            (
+                                v
+                                if v is not None
+                                and v >= 0
+                                and (not health or v in (0, 1))
+                                else None
+                            ),
+                        )
+                        for t, v in line.points
+                    ]
+                    metric.series.append(line)
+        return matched, unresolved
 
     async def fill(self, definition, metric, scope):
         try:
@@ -1067,6 +1350,14 @@ class _Collection:
                     setattr(metric, field, getattr(observed, field))
             elif definition.key == 'router_health':
                 await self.health(definition, metric, scope)
+            elif definition.key in _MOTOR_ENDPOINT_METRICS:
+                rows, unresolved = await self.motor_members(
+                    definition.family, metric, scope
+                )
+                self.numeric_status(metric)
+                metric.coverage = self.coverage(rows, scope)
+                if unresolved:
+                    metric.reason = 'source_identity_unresolved'
             elif definition.kind == 'histogram':
                 await self.histogram(definition, metric, scope)
             else:
@@ -1135,6 +1426,7 @@ async def collect_model_metrics(
     section: str = 'all',
     client: Optional[aiohttp.ClientSession] = None,
     upstream_instances: Optional[List[ModelInstance]] = None,
+    motor_upstream_ids: Optional[dict] = None,
     interval: Optional[MonitoringInterval] = None,
     launches: tuple = (),
     source_identities: tuple = (),
@@ -1199,6 +1491,11 @@ async def collect_model_metrics(
         for definition in model_metric_definitions(backend)
         if section == 'all' or definition.section == section
     ]
+    visible = upstream_instances if upstream_instances is not None else instances
+    live_roles = {getattr(instance, 'role', None) for instance in visible}
+    motor_present = bool(motor_upstream_ids) or any(
+        is_motor_metrics_router(instance) for instance in visible
+    )
     fills, scheduled, fill_tasks = [], set(), []
     collection = None
     if owned and url:
@@ -1219,10 +1516,17 @@ async def collect_model_metrics(
             allow_trend_lookback,
             query_interval,
             summary_only,
+            motor_upstream_ids,
         )
         for definition in definitions:
             roles, status, reason = _observation_roles(
-                definition, model, backend, role, ingress_context
+                definition,
+                model,
+                backend,
+                role,
+                ingress_context,
+                live_roles,
+                motor_present,
             )
             gateway = definition.measurement_scope == 'service_ingress'
             metric = ModelMetric(

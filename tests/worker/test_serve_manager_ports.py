@@ -6,6 +6,7 @@ cleanly — the second engine crash-loops on bind and the instance sits in
 pool is pinned here.
 """
 
+from datetime import datetime, timezone
 import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -31,7 +32,7 @@ from gpustack.schemas.pd_modes import (
     PDPortScopeEnum,
     PDPortSpec,
 )
-from gpustack.server.pd_mode_catalog import get_pd_modes
+from gpustack.server.pd.mode_catalog import get_pd_modes
 from gpustack.utils import network
 from gpustack.utils.model_ports import PDPortScopeUnsupportedError
 from gpustack.utils.vllm_topology import (
@@ -1204,7 +1205,7 @@ def test_a_non_vllm_distributed_backend_takes_a_single_connecting_port():
     assert mi.ports[0] == mi.port
 
 
-def test_start_model_instance_persists_named_ports(tmp_path):
+def test_start_model_instance_persists_named_ports(tmp_path, monkeypatch):
     """The bands are allocated on the worker and read on the server (the
     router's peer config), so they persist the way `port`/`ports` do."""
     manager = _manager()
@@ -1212,6 +1213,7 @@ def test_start_model_instance_persists_named_ports(tmp_path):
     mi = _instance()
     model = _pd_model()
     manager._clientset.model_instances.get.return_value = mi
+    monkeypatch.setattr(network, 'is_port_available', lambda *a, **kw: True)
 
     with (
         patch.object(manager, "_get_model", return_value=model),
@@ -1225,6 +1227,108 @@ def test_start_model_instance_persists_named_ports(tmp_path):
     patch_dict = update.call_args.kwargs
     assert patch_dict["named_ports"] == mi.named_ports
     assert patch_dict["named_ports"]["kv_side_channel"].base in patch_dict["ports"]
+
+
+@pytest.mark.parametrize('spans_workers', [False, True])
+def test_independent_sglang_managed_start_publishes_component_ports(
+    monkeypatch, tmp_path, spans_workers
+):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import ModelInstanceStateEnum
+    from gpustack.worker.port_reservations import model_instance_ports
+
+    manager = _manager()
+    manager._serve_log_dir = str(tmp_path)
+    model = new_model(
+        1,
+        'sg',
+        huggingface_repo_id='org/sg',
+        backend='vendor-sglang',
+        backend_version='nightly',
+        backend_parameters=['--tp=2', '--attn-dp-size=2'],
+        owner_principal_id=41,
+    )
+    mi = _instance(role=None, cards=1 if spans_workers else 2)
+    mi.backend = model.backend
+    mi.state = ModelInstanceStateEnum.SCHEDULED
+    mi.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
+        workloads=[],
+        subordinate_workers=(
+            [
+                ModelInstanceSubordinateWorker(
+                    worker_id=2, worker_ip='127.0.0.2', gpu_indexes=[0]
+                )
+            ]
+            if spans_workers
+            else []
+        ),
+    )
+    definition, next_definition = (
+        InferenceBackend.model_validate(
+            dict(
+                backend_name=model.backend,
+                backend_family=BackendEnum.SGLANG,
+                version_configs={'nightly': {'image_name': image}},
+            )
+        )
+        for image in ('vendor/sglang:nightly', 'vendor/sglang:updated')
+    )
+    manager._clientset.models.get.return_value = model
+    lookup = manager._inference_backend_manager.get_backend_by_name
+    lookup.side_effect = [definition, next_definition]
+    coordinator = MagicMock()
+    coordinator.availability.return_value = [
+        SimpleNamespace(
+            worker_id=worker_id,
+            generation=uuid4(),
+            claim_version=None,
+            pending_cleanup=False,
+            port_range=PORT_RANGE,
+            unavailable_ports=[],
+        )
+        for worker_id in (1, 2)
+    ]
+
+    def reserve(instance_id, claim):
+        manager._port_reservations.model_claims[instance_id] = (
+            str(claim.token),
+            set(claim.ports),
+        )
+        return SimpleNamespace(accepted=True)
+
+    coordinator.reserve.side_effect = reserve
+    manager._distributed_port_client = coordinator
+    monkeypatch.setattr(network, 'is_port_available', lambda *args, **kw: True)
+    with (
+        patch.object(manager, '_report_model_instance') as report,
+        patch.object(manager, '_start_container_log_persistence'),
+        patch('gpustack.worker.serve_manager.multiprocessing.Pipe') as pipe,
+        patch('gpustack.worker.serve_manager.multiprocessing.Process') as process,
+    ):
+        pipe.return_value = MagicMock(), MagicMock()
+        manager._launch_model_instance(mi)
+
+    assert report.call_count == 2, report.call_args_list
+    published = report.call_args_list[0].kwargs
+    assert published['named_ports'] == mi.named_ports
+    assert published['ports'] == mi.ports
+    assert published['port'] == mi.named_ports['_sglang_engine_api'].base
+    assert mi.named_ports['_sglang_connecting'].count == 14
+    assert len(model_instance_ports(mi, 1)) == 17
+    args = process.call_args.kwargs['args']
+    assert args[1] == BackendEnum.SGLANG
+    assert args[6] is definition
+    assert args[6].get_image_name('nightly') == ('vendor/sglang:nightly', 'nightly')
+    assert args[7] is None
+    lookup.assert_called_once_with(model.backend, 41)
+    assert mi.backend == model.backend == 'vendor-sglang'
+    if spans_workers:
+        claim = coordinator.reserve.call_args.args[1]
+        assert model_instance_ports(mi, 1) == model_instance_ports(mi, 2)
+        assert set(claim.ports) == model_instance_ports(mi, 1)
+    else:
+        coordinator.reserve.assert_not_called()
 
 
 def test_external_cross_worker_reservation_includes_all_pending_bands(monkeypatch):
@@ -1431,6 +1535,23 @@ def test_sglang_component_ports_preserve_engine_and_connecting_layout(
             [40010, 40015],
             '40000-40020',
         ),
+        ('vendor-vllm', [], [1, 1], False, [40010, 40015], '40000-40020'),
+        (
+            'vendor-vllm',
+            ['--distributed_executor_backend=ray', '--data_parallel_size=2'],
+            [1, 1],
+            False,
+            [],
+            '40000-40002',
+        ),
+        (
+            'vendor-vllm',
+            ['--data-parallel-external-lb', '--dp=2', '--tp=2'],
+            [2, 2],
+            True,
+            [],
+            '40000-40012',
+        ),
         ('SGLang', ['--dp=4'], [4], True, [], '40000-40003'),
         ('SGLang', ['--attn-dp-size=4', '--tp-size=4'], [4], True, [], '40000-40016'),
         (
@@ -1461,6 +1582,7 @@ def test_admission_plan_matches_worker_allocation(
             backend_parameters=parameters,
         )
     )
+    launcher = BackendEnum.VLLM if backend == 'vendor-vllm' else BackendEnum(backend)
     role = 'prefill' if backend == 'vLLM' else None
     mi = _instance(role=role, cards=counts[0])
     mi.distributed_servers = DistributedServers(
@@ -1481,12 +1603,10 @@ def test_admission_plan_matches_worker_allocation(
         )
         for index in range(len(counts))
     ]
-    requests = member_port_requests(model, role, counts)
+    requests = member_port_requests(model, role, counts, backend_family=launcher)
     assert fits_port_layout(snapshots, requests)
 
-    _manager(port_range)._select_ports(
-        mi, model, BackendEnum(backend), set(busy), port_range
-    )
+    _manager(port_range)._select_ports(mi, model, launcher, set(busy), port_range)
 
     assert len(model_instance_ports(mi, 1)) == sum(count for count, _ in requests)
     if role == 'prefill' and len(counts) == 1:
@@ -1508,6 +1628,28 @@ def test_managed_sglang_exhaustion_does_not_publish_partial_allocation():
     with pytest.raises(network.PortRangeExhaustedError):
         manager._select_ports(mi, model, BackendEnum.SGLANG, set(), '40000-40002')
     assert mi.port is None and not mi.ports and not mi.named_ports
+
+
+@pytest.mark.parametrize('managed', [True, False])
+def test_pooled_accelerator_claim_allocates_ports_before_device_read_back(managed):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    parameters = ['--data-parallel-external-lb', '--dp=2'] if managed else []
+    model = _pd_model(
+        mode=PDModeEnum.VLLM_ASCEND_MOONCAKE,
+        backend=BackendEnum.VLLM,
+        backend_parameters=parameters,
+    )
+    mi = _instance()
+    mi.computed_resource_claim = ComputedResourceClaim(vram={0: 1024, 1: 1024})
+    if managed:
+        mi.distributed_servers = DistributedServers(workloads=[])
+
+    _manager()._select_ports(mi, model, BackendEnum.VLLM, set(), PORT_RANGE)
+
+    assert mi.named_ports['kv_port'].count == 2
+    if managed:
+        assert mi.named_ports['_vllm_external_api'].count == 2
 
 
 @pytest.mark.parametrize('registered', [True, False])
@@ -1873,8 +2015,9 @@ def test_sglang_rust_dpa_reserves_rank_slots_before_nccl(ranks, rust_env):
 
 
 @pytest.mark.parametrize('cross_worker', [False, True])
+@pytest.mark.parametrize('backend', [BackendEnum.VLLM, 'vendor-vllm'])
 def test_hybrid_ports_match_shared_api_and_cross_worker_budget(
-    monkeypatch, cross_worker
+    monkeypatch, cross_worker, backend
 ):
     from gpustack.worker.port_reservations import model_instance_ports
 
@@ -1893,7 +2036,7 @@ def test_hybrid_ports_match_shared_api_and_cross_worker_budget(
         1,
         'hybrid',
         huggingface_repo_id='org/moe',
-        backend=BackendEnum.VLLM,
+        backend=backend,
         backend_parameters=parameters,
     )
     monkeypatch.setattr(network, 'is_port_available', lambda *args, **kwargs: True)
@@ -1903,4 +2046,77 @@ def test_hybrid_ports_match_shared_api_and_cross_worker_budget(
     assert ('_vllm_mp_connecting' in mi.named_ports) == cross_worker
     assert ('_vllm_external_store' in mi.named_ports) == cross_worker
     assert len(model_instance_ports(mi, 1)) == (13 if cross_worker else 2)
-    assert manager._managed_launcher_available(mi, model)
+    assert manager._managed_launcher_available(
+        mi, model, backend_family=BackendEnum.VLLM
+    )
+
+
+def _terminating_k8s_workload(name: str, ports: list[int]):
+    return SimpleNamespace(
+        name=name,
+        labels={},
+        _k_pod=SimpleNamespace(
+            metadata=SimpleNamespace(
+                name=name,
+                deletion_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            ),
+            status=SimpleNamespace(phase="Pending"),
+            spec=SimpleNamespace(
+                host_network=True,
+                containers=[
+                    SimpleNamespace(
+                        ports=[
+                            SimpleNamespace(host_port=port, container_port=port)
+                            for port in ports
+                        ]
+                    )
+                ],
+                init_containers=[],
+            ),
+        ),
+    )
+
+
+def test_assign_ports_skips_host_ports_held_by_terminating_k8s_pods(monkeypatch):
+    manager = _manager(port_range="40000-40010")
+    model = new_model(1, "qwen", huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct")
+    mi = _instance(instance_id=2, role=None, cards=1)
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations.KubernetesDeployer.is_supported",
+        staticmethod(lambda: True),
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations._list_kubernetes_workloads",
+        lambda: [
+            _terminating_k8s_workload("old-pod-1", [40000, 40001]),
+            _terminating_k8s_workload("old-pod-2", [40002, 40003]),
+        ],
+    )
+
+    manager._assign_ports(mi, model, BackendEnum.VLLM)
+
+    assert mi.port == 40004
+    assert mi.ports == [40004]
+
+
+def test_assign_ports_waits_when_terminating_k8s_pod_exhausts_range(monkeypatch):
+    manager = _manager(port_range="40000-40000")
+    model = new_model(1, "qwen", huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct")
+    mi = _instance(instance_id=2, role=None, cards=1)
+    snapshots = iter([[_terminating_k8s_workload("old-pod-1", [40000])], []])
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations.KubernetesDeployer.is_supported",
+        staticmethod(lambda: True),
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations._list_kubernetes_workloads",
+        lambda: next(snapshots),
+    )
+    monkeypatch.setattr("gpustack.worker.serve_manager.time.sleep", lambda _: None)
+
+    manager._assign_ports(mi, model, BackendEnum.VLLM)
+
+    assert mi.port == 40000
+    manager._clientset.model_instances.get.assert_called_once_with(
+        id=2, use_cache=False
+    )

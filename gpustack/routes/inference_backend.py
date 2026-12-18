@@ -6,24 +6,30 @@ import yaml
 from fastapi import APIRouter, Body
 from gpustack_runner.runner import ServiceVersionedRunner
 from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
 from sqlmodel.ext.asyncio.session import AsyncSession
 from starlette.responses import StreamingResponse
 
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.exceptions import (
     AlreadyExistsException,
+    ForbiddenException,
     InternalServerErrorException,
     NotFoundException,
     BadRequestException,
 )
 from gpustack.api.tenant import (
     TenantContext,
+    assert_cluster_visible,
     assert_org_owned_writable,
     bypass_tenant_filter,
     cluster_scoped_system,
+    tenant_list_conditions,
     validate_owner_principal,
 )
 from gpustack.schemas import Worker
+from gpustack.schemas.workers import WorkerStateEnum
+from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.common import Pagination
 from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.inference_backend import (
@@ -37,10 +43,10 @@ from gpustack.schemas.inference_backend import (
     VersionConfigDict,
     built_in_backend_names_by_service,
     deployed_backend_versions,
-    get_built_in_backend,
     InferenceBackendPublic,
     VersionListItem,
     is_built_in_backend,
+    is_built_in_pd_router,
 )
 from gpustack.schemas.models import BackendEnum, Model, BackendSourceEnum
 from gpustack.schemas.runner_source import (
@@ -48,7 +54,7 @@ from gpustack.schemas.runner_source import (
     InferenceRunnerSource,
     RunnerOverrideEntry,
     RunnerOverrideEntriesPublic,
-    proposed_runner_versions,
+    runner_entries_from_sources,
     runner_versions,
     merged_service_runners,
     normalize_runner_json,
@@ -111,7 +117,10 @@ def filter_yaml_fields(yaml_data: Dict, filter_keys: List[str]) -> Dict:  # noqa
 
 
 async def check_backend_in_use(
-    session: SessionDep, backend_name: str, backend_version: Optional[str] = None
+    session: SessionDep,
+    backend_name: str,
+    backend_version: Optional[str] = None,
+    owner_principal_id: Optional[int] = None,
 ) -> Tuple[bool, List[str]]:
     """
     Check if a backend or specific backend version is being used by any models.
@@ -120,6 +129,8 @@ async def check_backend_in_use(
         session: Database session
         backend_name: The name of the backend to check
         backend_version: Optional specific version to check. If None, checks all versions.
+        owner_principal_id: Optional owner scope. If None, checks models across all
+            owners for a Platform backend. Otherwise, checks only this owner's models.
 
     Returns:
         A tuple containing:
@@ -127,15 +138,13 @@ async def check_backend_in_use(
         - List of model names that are using the backend/version
     """
     try:
-        # Query models that use the specified backend
+        fields = {"backend": backend_name}
         if backend_version:
-            # Check for specific backend and version combination
-            models = await Model.all_by_fields(
-                session, {"backend": backend_name, "backend_version": backend_version}
-            )
-        else:
-            # Check for any models using this backend (any version)
-            models = await Model.all_by_field(session, "backend", backend_name)
+            fields["backend_version"] = backend_version
+        if owner_principal_id is not None:
+            fields["owner_principal_id"] = owner_principal_id
+
+        models = await Model.all_by_fields(session, fields)
         models = [model for model in models if model.replicas > 0]
         model_names = [model.name for model in models]
         is_in_use = len(models) > 0
@@ -251,9 +260,11 @@ async def _reject_taking_away_a_runner_version_in_use(
             if service in names
         }
 
-    current = named(runner_versions(await RunnerOverrideEntry.all(session)))
+    overrides = await RunnerOverrideEntry.all(session)
+    proposed_entries = runner_entries_from_sources(proposed)
+    current = named(runner_versions(overrides))
     await _reject_versions_in_use(
-        session, current - named(proposed_runner_versions(proposed))
+        session, current - named(runner_versions(proposed_entries))
     )
 
 
@@ -361,6 +372,113 @@ def get_runner_deprecate(runners: List[ServiceVersionedRunner]) -> bool:
     return all(
         runner.backends[0].versions[0].variants[0].deprecated for runner in runners
     )
+
+
+def _collect_worker_gpu_types(workers: List[Worker]) -> Optional[Set[str]]:
+    """Collect normalized GPU framework types from workers with reported inventory.
+
+    Returns ``None`` when no workers exist or none have reported real GPU
+    inventory yet (e.g. ``status is None``, ``status.gpu_devices is None``
+    before GPU detection completes, or pending/placeholder workers created
+    with ``WorkerStatus.get_default_status()``), signalling that version filtering
+    should not hide configured versions. Returns an empty set when at least one
+    worker has reported real host hardware with an explicit empty GPU device list
+    (CPU-only cluster).
+    """
+    if not workers:
+        return None
+
+    has_reported_inventory = False
+    gpu_types: Set[str] = set()
+    for worker in workers:
+        status = worker.status
+        if status is None or status.gpu_devices is None:
+            continue
+        if status.gpu_devices:
+            for gpu in status.gpu_devices:
+                gpu_type = (gpu.type or "").strip().lower()
+                if gpu_type:
+                    has_reported_inventory = True
+                    gpu_types.add(gpu_type)
+            continue
+        state = getattr(worker, "state", None)
+        if isinstance(state, WorkerStateEnum) and state.is_provisioning:
+            continue
+        cpu = getattr(status, "cpu", None)
+        memory = getattr(status, "memory", None)
+        if (cpu is not None and (cpu.total or 0) > 0) or (
+            memory is not None and (memory.total or 0) > 0
+        ):
+            has_reported_inventory = True
+
+    if not has_reported_inventory:
+        return None
+    return gpu_types
+
+
+def _version_config_matches_worker_gpu_types(
+    version_config: VersionConfig,
+    worker_gpu_types: Optional[Set[str]],
+) -> bool:
+    """Return True if a version config is compatible with the workers' GPU types.
+
+    Mirrors ``BackendFrameworkFilter._has_supported_runners``:
+    - If ``worker_gpu_types`` is ``None`` (no worker inventory available), keep all versions.
+    - Versions declaring neither ``custom_framework`` nor ``built_in_frameworks``
+      are unrestricted and kept visible.
+    - ``"cpu"`` is compatible with any worker.
+    - Otherwise, at least one declared framework must match a GPU type present
+      in ``worker_gpu_types``.
+    """
+    if worker_gpu_types is None:
+        return True
+    custom_fw = (version_config.custom_framework or "").strip().lower()
+    built_in_fws = {
+        fw.strip().lower()
+        for fw in (version_config.built_in_frameworks or [])
+        if fw and fw.strip()
+    }
+    if not custom_fw and not built_in_fws:
+        return True
+    if custom_fw and (custom_fw == "cpu" or custom_fw in worker_gpu_types):
+        return True
+    if built_in_fws and (
+        "cpu" in built_in_fws or not built_in_fws.isdisjoint(worker_gpu_types)
+    ):
+        return True
+    return False
+
+
+def _resolve_default_version(
+    backend: InferenceBackend,
+    root_configs: Optional[Dict[str, VersionConfig]],
+    versions: List[VersionListItem],
+    worker_gpu_types: Optional[Set[str]],
+    runner_default_version: Optional[str] = None,
+) -> Optional[str]:
+    """Return the effective default version after GPU-type filtering.
+
+    If a configured ``default_version`` was filtered out as incompatible with
+    the cluster's GPU types, fall back only to a remaining compatible version
+    (preferring ``runner_default_version`` when it is still available).
+    """
+    available_versions = {item.version for item in versions}
+    fallback = (
+        runner_default_version
+        if runner_default_version and runner_default_version in available_versions
+        else (versions[0].version if versions else None)
+    )
+    if (
+        backend.default_version
+        and worker_gpu_types is not None
+        and root_configs
+        and backend.default_version in root_configs
+        and backend.default_version not in available_versions
+    ):
+        return fallback
+    if backend.is_built_in:
+        return backend.default_version or fallback
+    return backend.default_version
 
 
 def merge_list_runners(  # noqa: C901
@@ -484,12 +602,22 @@ async def list_backend_configs(  # noqa: C901
     """
     items = []
 
+    worker_fields = {"deleted_at": None}
+    worker_conditions = []
+    if cluster_id and cluster_id > 0:
+        cluster = await Cluster.one_by_id(session, cluster_id)
+        assert_cluster_visible(ctx, cluster, not_found_message="Cluster not found")
+        if cluster.deleted_at is not None:
+            raise NotFoundException(message="Cluster not found")
+        worker_fields["cluster_id"] = cluster_id
+    elif ctx is not None:
+        worker_conditions = tenant_list_conditions(ctx, Worker)
+
     # Process all backends from database (includes both built-in and custom backends)
     try:
-        if cluster_id and cluster_id > 0:
-            workers = await Worker.all_by_field(session, "cluster_id", cluster_id)
-        else:
-            workers = await Worker.all(session)
+        workers = await Worker.all_by_fields(
+            session, worker_fields, extra_conditions=worker_conditions
+        )
 
         overrides = await RunnerOverrideEntry.all(session)
 
@@ -523,31 +651,49 @@ async def list_backend_configs(  # noqa: C901
                 grouped[backend.backend_name] = merge_backend_definitions(
                     platform, owner
                 )
+        worker_gpu_types = _collect_worker_gpu_types(workers)
+
         for backend in grouped.values():
+            if (
+                not backend.is_built_in
+                and backend.backend_source == BackendSourceEnum.COMMUNITY
+                and not backend.enabled
+            ):
+                continue
             effective_version_configs = backend.version_configs
-            # Get versions from version_config
+            root_configs = (
+                effective_version_configs.root if effective_version_configs else None
+            )
+            # Get versions from version_config, filtered to frameworks compatible
+            # with the selected cluster's (or visible) workers' GPU types.
             versions: List[VersionListItem] = []
-            if effective_version_configs and effective_version_configs.root:
-                versions = [
-                    VersionListItem(
-                        version=version,
-                        env=backend.get_backend_env(version),
-                        run_command=version_config.run_command,
-                        source_name=version_config.source_name,
-                        source_type=version_config.source_type,
-                    )
-                    for version, version_config in effective_version_configs.root.items()
-                ]
+            rejected_versions: Set[str] = set()
+            if root_configs:
+                for version, version_config in root_configs.items():
+                    if _version_config_matches_worker_gpu_types(
+                        version_config, worker_gpu_types
+                    ):
+                        versions.append(
+                            VersionListItem(
+                                **version_config.model_dump(exclude={'env'}),
+                                version=version,
+                                env=backend.get_backend_env(version),
+                            )
+                        )
+                    else:
+                        rejected_versions.add(version)
 
             if backend.is_built_in:
                 # For built-in backends, add runner versions and use special show name
                 runner_versions, version_configs, default_version = merge_list_runners(
-                    backend.backend_name,
-                    workers,
-                    overrides,
+                    backend.backend_name, workers, overrides
                 )
-                # Merge runner versions with existing versions
+                # Merge runner versions with existing versions, excluding any
+                # version key whose configured override was rejected above
+                # (deployment prioritizes version_configs over built-in runners).
                 for version, config in version_configs.root.items():
+                    if version in rejected_versions:
+                        continue
                     # Check if this version has any built-in frameworks
                     if config.built_in_frameworks:
                         # Versions are only marked deprecated when no worker is compatible with them.
@@ -558,6 +704,7 @@ async def list_backend_configs(  # noqa: C901
                         version_env = backend.get_backend_env(version)
                         versions.append(
                             VersionListItem(
+                                **config.model_dump(exclude={'env'}),
                                 version=version,
                                 is_deprecated=is_deprecated,
                                 env=version_env,
@@ -567,9 +714,16 @@ async def list_backend_configs(  # noqa: C901
                 # Remove duplicates while preserving order
                 versions = deduplicate_versions(versions)
 
-                # Use the runner-derived default if the row didn't set one;
+                # Use the runner-derived default if the row didn't set one or if
+                # its configured default was filtered out for this cluster;
                 # local var so we don't mutate the ORM object.
-                effective_default_version = backend.default_version or default_version
+                effective_default_version = _resolve_default_version(
+                    backend,
+                    root_configs,
+                    versions,
+                    worker_gpu_types,
+                    runner_default_version=default_version,
+                )
 
                 backend_item = InferenceBackendListItem(
                     backend_name=backend.backend_name,
@@ -586,15 +740,17 @@ async def list_backend_configs(  # noqa: C901
                     common_parameters=backend.common_parameters,
                 )
             else:
-                if (
-                    backend.backend_source == BackendSourceEnum.COMMUNITY
-                    and not backend.enabled
-                ):
-                    continue
+                effective_default_version = _resolve_default_version(
+                    backend,
+                    root_configs,
+                    versions,
+                    worker_gpu_types,
+                )
                 # For custom backends, use backend_name as show_name
                 backend_item = InferenceBackendListItem(
                     backend_name=backend.backend_name,
-                    default_version=backend.default_version,
+                    backend_family=backend.backend_family,
+                    default_version=effective_default_version,
                     default_backend_param=backend.default_backend_param,
                     default_command_version=backend.resolve_target_version(),
                     default_run_command=backend.default_run_command,
@@ -733,7 +889,7 @@ def _migrate_community_built_in_versions(db_backend: InferenceBackendPublic) -> 
     versions_to_move = {
         version: config
         for version, config in db_backend.version_configs.root.items()
-        if config.built_in_frameworks
+        if config.built_in_frameworks is not None
     }
     if not versions_to_move:
         return
@@ -794,6 +950,7 @@ def _collapse_by_backend_name(
             **(org_row.version_configs.root if org_row.version_configs else {}),
         }
         target.version_configs = VersionConfigDict(root=merged_versions)
+        target.backend_family = org_row.backend_family or platform_row.backend_family
         target.enabled = bool(org_row.enabled) or bool(platform_row.enabled)
         target.icon = platform_row.icon
         by_name[backend.backend_name] = target
@@ -846,11 +1003,7 @@ async def merge_runner_versions_to_db(
     else:
         publics = _collapse_by_backend_name(db_result_sorted)
 
-    built_in_names = {
-        b.backend_name
-        for b in get_built_in_backend()
-        if b.backend_name != BackendEnum.CUSTOM.value
-    }
+    built_in_names = set(built_in_backend_names_by_service().values())
     overrides = await RunnerOverrideEntry.all(session)
     merged_backends: List[InferenceBackendPublic] = []
     for public in publics:
@@ -902,43 +1055,6 @@ def _generate_framework_index_map(  # noqa: C901
     return framework_map
 
 
-def _filter_community_backends(
-    backends: List[InferenceBackendPublic],
-    is_only_community: Optional[bool] = None,
-) -> List[InferenceBackendPublic]:
-    """
-    Filter backends to only include community backends without custom frameworks.
-
-    This function filters the backend list to only include backends with
-    backend_source=COMMUNITY, and removes any versions that have custom_framework set.
-
-    Args:
-        backends: List of inference backends to filter
-
-    Returns:
-        List of community backends with non-custom framework versions only
-    """
-    filter_backends = []
-
-    for backend in backends:
-        if is_only_community:
-            # using in community_backends catalog
-            if backend.backend_source != BackendSourceEnum.COMMUNITY:
-                continue
-            backend.version_configs.root = {}
-        else:
-            # using in common inference_backends view
-            if (
-                backend.backend_source == BackendSourceEnum.COMMUNITY
-                and not backend.enabled
-            ):
-                continue
-
-        filter_backends.append(backend)
-
-    return filter_backends
-
-
 @router.get("", response_model=InferenceBackendsPublic)
 async def get_inference_backends(  # noqa: C901
     ctx: TenantContextDep,
@@ -976,7 +1092,9 @@ async def get_inference_backends(  # noqa: C901
 
     async with async_session() as session:
         merged_backends = await merge_runner_versions_to_db(
-            session, with_deprecated=include_deprecated, ctx=ctx
+            session,
+            with_deprecated=include_deprecated,
+            ctx=ctx,
         )
 
         # Get worker GPU information for framework sorting
@@ -1178,7 +1296,9 @@ async def create_inference_backend(
     # Platform-scoped rows can't shadow a built-in name (case-insensitive)
     # — the seeding controller owns those. Org-scoped rows MAY use the same
     # name to extend / override a built-in for that Org.
-    if target_org_id is None and is_built_in_backend(backend_in.backend_name):
+    if is_built_in_pd_router(backend_in.backend_name) or (
+        target_org_id is None and is_built_in_backend(backend_in.backend_name)
+    ):
         raise BadRequestException(
             message=(
                 f"Backend name {backend_in.backend_name} duplicates with built-in backends (case-insensitive). Please use another name."
@@ -1204,12 +1324,12 @@ async def create_inference_backend(
     # Validate version names for custom backends before creating
     validate_custom_suffix(backend_in.backend_name, None)
 
-    for version in backend_in.version_configs.root.keys():
-        backend_in.version_configs.root[version].built_in_frameworks = None
+    _reject_manual_built_in_frameworks(backend_in.version_configs)
 
     try:
         backend = InferenceBackend(
             backend_name=backend_in.backend_name,
+            backend_family=backend_in.backend_family,
             version_configs=backend_in.version_configs,
             default_version=backend_in.default_version,
             default_backend_param=backend_in.default_backend_param,
@@ -1238,7 +1358,7 @@ async def _redirect_global_edit_to_org_row(
     ctx,
     backend: InferenceBackend,
     backend_in: InferenceBackendUpdate,
-) -> Optional[InferenceBackend]:
+) -> Tuple[Optional[InferenceBackend], bool]:
     """If the caller is in an Org context and the target is a Global
     row, route the write to that Org's row. Applies to admin acting-as
     too — when admin has switched to Default Org, "enable community
@@ -1246,16 +1366,20 @@ async def _redirect_global_edit_to_org_row(
 
     Returns:
     - the existing Org row if found (caller continues the update on it), OR
-    - the freshly created Org row (early return; caller should propagate).
-    Returns ``None`` when no redirect is needed (target already
+    - the freshly seeded Org row, flushed but not committed, with a second
+      return value of ``True``. The caller validates the payload against it
+      and commits it together with the update, so a rejected request leaves
+      no Org row behind.
+    Returns ``(None, False)`` when no redirect is needed (target already
     belongs to the caller's Org, or caller is in "All" mode).
     """
     if (
         cluster_scoped_system(ctx)
         or backend.owner_principal_id is not None
         or ctx.current_principal_id is None
+        or backend_in.backend_name != backend.backend_name
     ):
-        return None
+        return None, False
 
     org_row = await InferenceBackend.one_by_fields(
         session,
@@ -1265,28 +1389,31 @@ async def _redirect_global_edit_to_org_row(
         },
     )
     if org_row is not None:
-        return org_row
+        return org_row, False
 
-    # No Org row yet — seed one from the submitted payload. The Org row
+    # No Org row yet — seed one from the Platform row. The Org row
     # inherits is_built_in / backend_source from the Platform row it
     # extends: an Org-scoped vLLM is still vLLM (a BUILT_IN backend),
     # not a freshly invented custom backend. That keeps suffix-validation
     # and other built-in-aware code paths firing identically.
     #
-    # version_configs also inherits the Platform row's versions, with the
-    # payload layered on top. A bare "enable" carries no versions, so the
-    # catalog versions (community rows keep them here, tagged with
-    # built_in_frameworks) would otherwise be lost — leaving the Org row
-    # empty and its version blank in the uncollapsed "All" view, where the
-    # disabled Platform row is filtered out and can't fill the gap.
+    # version_configs is a deep copy of every Platform version, user-added
+    # ones included. The Platform row can carry '-custom' versions a platform
+    # admin added in "All" mode, and nothing re-inherits them once the Org
+    # row exists, so dropping them here would silently remove those versions
+    # for the Org. The payload is layered over this seed by the update that
+    # follows, keeping the collision rule in one place.
     seed_version_configs = VersionConfigDict(
         root={
-            **(backend.version_configs.root if backend.version_configs else {}),
-            **(backend_in.version_configs.root if backend_in.version_configs else {}),
+            version: config.model_copy(deep=True)
+            for version, config in (
+                backend.version_configs.root if backend.version_configs else {}
+            ).items()
         }
-    ).model_copy(deep=True)
+    )
     new_row = InferenceBackend(
         backend_name=backend_in.backend_name,
+        backend_family=backend_in.backend_family,
         version_configs=seed_version_configs,
         default_version=backend_in.default_version,
         default_backend_param=backend_in.default_backend_param,
@@ -1303,7 +1430,81 @@ async def _redirect_global_edit_to_org_row(
         icon=backend.icon,
         owner_principal_id=ctx.current_principal_id,
     )
-    return await InferenceBackend.create(session, new_row)
+    assert_org_owned_writable(ctx, new_row, resource_label="inference backend")
+    # Flush without committing. The caller validates the payload against this
+    # row and then commits it together with the update, so a request that
+    # fails validation rolls the seed back instead of leaving a half-created
+    # Org row behind.
+    return await _seed_org_row(session, new_row), True
+
+
+async def _seed_org_row(session, new_row: InferenceBackend) -> InferenceBackend:
+    """Insert the seeded Org row, resolving the concurrent-first-edit race.
+
+    The insert is flushed uncommitted, so two concurrent first edits from the
+    same Org both miss the lookup above and both insert. The loser blocks on
+    the ``(backend_name, owner_principal_id)`` unique index until the winner
+    commits, then fails here with ``IntegrityError``. Re-read the winner's row
+    and continue on it rather than surfacing a 500.
+
+    Not every ``IntegrityError`` is that race — a NOT NULL or FK violation on
+    the seed lands here too, and the winner lookup is what tells them apart.
+    The original error is kept and chained, so a real constraint bug is not
+    reported as a transient conflict.
+    """
+    lookup = {
+        "backend_name": new_row.backend_name,
+        "owner_principal_id": new_row.owner_principal_id,
+    }
+    last_error: Optional[Exception] = None
+    for _ in range(2):
+        try:
+            return await InferenceBackend.create(session, new_row, auto_commit=False)
+        except IntegrityError as e:
+            last_error = e
+            # The rollback expires every instance in the session, so the
+            # winner is re-read fresh instead of reusing expired state.
+            await session.rollback()
+            winner = await InferenceBackend.one_by_fields(session, lookup)
+            if winner is not None:
+                return winner
+            # The competing writer rolled back too. The seed object went back
+            # to transient with the rollback, so the retry re-inserts it.
+    logger.warning(
+        "Failed to seed inference backend '%s' for org %s",
+        new_row.backend_name,
+        new_row.owner_principal_id,
+        exc_info=last_error,
+    )
+    raise InternalServerErrorException(
+        message=(
+            f"Failed to create inference backend '{new_row.backend_name}' "
+            "for this org"
+        )
+    ) from last_error
+
+
+def _layer_payload_over_inherited(
+    inherited: InferenceBackend,
+    new_version_configs: Optional[VersionConfigDict],
+) -> VersionConfigDict:
+    """Assemble the versions for the first write on a freshly seeded Org row.
+
+    The seed copies the Platform row wholesale, so nothing pre-exists on the
+    Org row to remove: the payload adds or overrides versions, it does not
+    replace them. Dropping the inherited entries the payload does not echo
+    would undo the inheritance this row exists for, so every inherited entry
+    stands and the payload takes every key it names.
+    """
+    final = {
+        version: config.model_copy(deep=True)
+        for version, config in (
+            inherited.version_configs.root if inherited.version_configs else {}
+        ).items()
+    }
+    if new_version_configs and new_version_configs.root:
+        final.update(new_version_configs.root)
+    return VersionConfigDict(root=final)
 
 
 @router.put("/{id}", response_model=InferenceBackend)
@@ -1320,15 +1521,12 @@ async def update_inference_backend(  # noqa: C901
     if not backend:
         raise NotFoundException(message=f"Inference backend {id} not found")
 
-    redirected = await _redirect_global_edit_to_org_row(
+    redirected, fresh_seeded = await _redirect_global_edit_to_org_row(
         session, ctx, backend, backend_in
     )
     if redirected is not None:
         # Continue the update flow against the Org row instead of the
-        # Global row the caller targeted. For a freshly created Org row
-        # the downstream update is effectively a no-op rewrite of the
-        # same payload — which is fine and keeps the response shape
-        # consistent for both branches.
+        # Global row the caller targeted.
         backend = redirected
 
     assert_org_owned_writable(ctx, backend, resource_label="inference backend")
@@ -1345,30 +1543,24 @@ async def update_inference_backend(  # noqa: C901
             message=f"Built-in backend '{backend.backend_name}' cannot have default_version set. Default version is managed automatically.",
         )
 
-    if backend_in.version_configs is not None:
-        await _validate_version_removal(session, backend, backend_in.version_configs)
-
-    # Validate version names for custom backends before updating
-    if backend.backend_source == BackendSourceEnum.CUSTOM or (
-        backend.backend_source is None and not backend.is_built_in
-    ):
-        # A row a source downgraded to custom keeps the source's name, which
-        # carries no ``-custom`` suffix: requiring one would reject every write
-        # to the row until a source adopts it back. The name itself is checked
-        # on create, and cannot be changed above, so nothing is left unguarded.
-        if backend.source_name is None:
-            validate_custom_suffix(backend_in.backend_name, None)
-    else:
-        validate_custom_suffix(None, backend_in.version_configs)
-
-    for version in backend_in.version_configs.root.keys():
-        backend_in.version_configs.root[version].built_in_frameworks = None
+    versions = None
+    if "version_configs" in backend_in.model_fields_set:
+        versions = backend_in.version_configs
+    versions = await _prepare_backend_version_update(
+        session, backend, versions, check_removals=not fresh_seeded
+    )
+    if versions is not None and fresh_seeded:
+        # First write on the freshly seeded Org row: the seed copied the
+        # Platform versions wholesale, so nothing pre-exists here to remove.
+        # A replacement merge would drop the inherited entries the payload
+        # does not echo and undo the seed, so layer the payload over the
+        # inherited set instead.
+        versions = _layer_payload_over_inherited(backend, versions)
 
     try:
         # Use a dict for changes to prevent version_config serialization errors and None field overrides issues.
         update_data = {
             "backend_name": backend_in.backend_name,
-            "version_configs": backend_in.version_configs,
             "default_version": backend_in.default_version,
             "default_backend_param": backend_in.default_backend_param,
             "default_run_command": backend_in.default_run_command,
@@ -1376,21 +1568,20 @@ async def update_inference_backend(  # noqa: C901
             "health_check_path": backend_in.health_check_path,
             "description": backend_in.description,
             "default_env": backend_in.default_env,
-            "backend_source": backend_in.backend_source,
+            # The stored row owns its source: a BUILT_IN row must not be
+            # demoted to None/CUSTOM by the payload. A source that adopts a
+            # row writes the new value itself.
+            "backend_source": backend.backend_source,
             "parameter_format": backend_in.parameter_format,
             "common_parameters": backend_in.common_parameters,
         }
-        if backend_in.backend_source == BackendSourceEnum.COMMUNITY:
+        if "backend_family" in backend_in.model_fields_set:
+            update_data["backend_family"] = backend_in.backend_family
+        if versions is not None:
+            update_data["version_configs"] = versions
+        if backend.backend_source == BackendSourceEnum.COMMUNITY:
             if backend_in.enabled is not None:
                 update_data["enabled"] = backend_in.enabled
-            built_in_version = {
-                k: v
-                for k, v in backend.version_configs.root.items()
-                if v.built_in_frameworks
-            }
-            # merge built-in versions with custom versions for update
-            built_in_version.update(update_data['version_configs'].root)
-            update_data['version_configs'].root = built_in_version
 
         await backend.update(session, update_data)
     except Exception as e:
@@ -1423,7 +1614,11 @@ async def delete_inference_backend(session: SessionDep, ctx: TenantContextDep, i
         raise BadRequestException(message="Cannot delete built-in or community backend")
 
     # Check if the backend is being used by any models
-    is_in_use, model_names = await check_backend_in_use(session, backend.backend_name)
+    is_in_use, model_names = await check_backend_in_use(
+        session,
+        backend.backend_name,
+        owner_principal_id=backend.owner_principal_id,
+    )
     if is_in_use:
         raise BadRequestException(
             message=f"Cannot delete backend '{backend.backend_name}' because it is currently being used by the following models: {', '.join(model_names)}",
@@ -1446,7 +1641,8 @@ async def create_inference_backend_from_yaml(  # noqa: C901
 
     Expected YAML format:
     ```yaml
-    backend_name: "my-custom-backend"
+    backend_name: "my-backend-custom"
+    backend_family: "vLLM"
     version_configs:
       "v1.0.0":
         image_name: "my-backend:v1.0.0"
@@ -1483,7 +1679,9 @@ async def create_inference_backend_from_yaml(  # noqa: C901
         )
 
         # Platform rows can't shadow built-in names; Org rows may extend them.
-        if target_org_id is None and is_built_in_backend(req_yaml_data["backend_name"]):
+        if is_built_in_pd_router(req_yaml_data["backend_name"]) or (
+            target_org_id is None and is_built_in_backend(req_yaml_data["backend_name"])
+        ):
             raise BadRequestException(
                 message=(
                     f"Backend name {req_yaml_data['backend_name']} duplicates with built-in backends (case-insensitive). Please use another name."
@@ -1507,6 +1705,7 @@ async def create_inference_backend_from_yaml(  # noqa: C901
 
         allowed_keys = [
             "backend_name",
+            "backend_family",
             "version_configs",
             "default_version",
             "default_backend_param",
@@ -1522,26 +1721,24 @@ async def create_inference_backend_from_yaml(  # noqa: C901
         ]
         yaml_data = {k: req_yaml_data[k] for k in allowed_keys if k in req_yaml_data}
 
-        # Convert version_configs to VersionConfigDict if present
-        if 'version_configs' in yaml_data and yaml_data['version_configs']:
-            version_configs_dict = {}
-            for version, config in yaml_data['version_configs'].items():
-                if config.get('built_in_frameworks'):
-                    config['built_in_frameworks'] = None
-                version_configs_dict[version] = VersionConfig(**config)
-            yaml_data['version_configs'] = VersionConfigDict(root=version_configs_dict)
+        if 'version_configs' in yaml_data:
+            yaml_data['version_configs'] = _process_version_configs(
+                yaml_data['version_configs']
+            )
+            _reject_manual_built_in_frameworks(yaml_data['version_configs'])
 
         # Validate version names for custom backends
         validate_custom_suffix(yaml_data['backend_name'], None)
 
         # Validate YAML data using Pydantic model to ensure field types are correct
         try:
-            InferenceBackendCreate.model_validate(yaml_data)
+            backend = InferenceBackend.model_validate(
+                yaml_data, update={"owner_principal_id": target_org_id}
+            )
         except ValidationError as e:
             raise BadRequestException(message=f"Invalid YAML data: {e}")
 
         # Create the backend
-        backend = InferenceBackend(**yaml_data, owner_principal_id=target_org_id)
         backend = await InferenceBackend.create(session, backend)
 
         return backend
@@ -1587,7 +1784,7 @@ async def update_inference_backend_from_yaml(  # noqa: C901
         req_yaml_data = yaml.safe_load(yaml_content)
 
         # Validate required fields
-        if not req_yaml_data.get("backend_name"):
+        if not isinstance(req_yaml_data, dict) or not req_yaml_data.get("backend_name"):
             raise BadRequestException(message="backend_name is required in YAML")
 
         # Check if updating to a name that already exists (excluding current backend)
@@ -1598,6 +1795,7 @@ async def update_inference_backend_from_yaml(  # noqa: C901
 
         allowed_keys = [
             "backend_name",
+            "backend_family",
             "version_configs",
             "default_backend_param",
             "default_run_command",
@@ -1615,44 +1813,28 @@ async def update_inference_backend_from_yaml(  # noqa: C901
 
         yaml_data = {k: req_yaml_data[k] for k in allowed_keys if k in req_yaml_data}
 
-        # Process version_configs if present
-        yaml_data['version_configs'] = _process_version_configs(
-            yaml_data.get('version_configs')
+        versions = (
+            _process_version_configs(yaml_data['version_configs'])
+            if 'version_configs' in yaml_data
+            else None
         )
-
-        # Check if any versions are being removed and validate they're not in use
-        await _validate_version_removal(
-            session, backend, yaml_data.get('version_configs')
-        )
-
-        # Validate version names based on backend source
-        if backend.backend_source == BackendSourceEnum.CUSTOM or (
-            backend.backend_source is None and not backend.is_built_in
-        ):
-            # Same exemption as the JSON update route: a downgraded row's name
-            # comes from the source and carries no ``-custom`` suffix.
-            if backend.source_name is None:
-                validate_custom_suffix(yaml_data['backend_name'], None)
-        else:
-            validate_custom_suffix(None, yaml_data.get('version_configs'))
-
-        # Clear built_in_frameworks for all versions in yaml_data
-        _clear_built_in_frameworks(yaml_data.get('version_configs'))
-
-        # Merge built-in versions for COMMUNITY backends
-        if backend.backend_source == BackendSourceEnum.COMMUNITY:
-            yaml_data['version_configs'] = _merge_community_versions(
-                backend, yaml_data.get('version_configs')
-            )
+        versions = await _prepare_backend_version_update(session, backend, versions)
+        if versions is not None:
+            yaml_data['version_configs'] = versions
+        # Same ownership rule as the JSON route: the stored row keeps its
+        # source, so /from-yaml cannot demote a BUILT_IN row either.
+        if 'backend_source' in yaml_data:
+            yaml_data['backend_source'] = backend.backend_source
 
         # Validate YAML data using Pydantic model to ensure field types are correct
         try:
-            InferenceBackendUpdate.model_validate(yaml_data)
+            backend_in = InferenceBackendUpdate.model_validate(yaml_data)
         except ValidationError as e:
             raise BadRequestException(message=f"Invalid YAML data: {e}")
 
-        # Update the backend from YAML data (after normalization)
-        await backend.update(session, yaml_data)
+        await backend.update(
+            session, {key: getattr(backend_in, key) for key in yaml_data}
+        )
 
         return backend
 
@@ -1660,7 +1842,7 @@ async def update_inference_backend_from_yaml(  # noqa: C901
         raise BadRequestException(message=f"Invalid YAML format: {e}")
     except BadRequestException:
         raise  # Re-raise BadRequestException without wrapping
-    except InternalServerErrorException:
+    except (ForbiddenException, NotFoundException, InternalServerErrorException):
         raise  # Preserve the original fail-closed error and cause chain
     except Exception as e:
         raise InternalServerErrorException(
@@ -1671,19 +1853,109 @@ async def update_inference_backend_from_yaml(  # noqa: C901
 def _process_version_configs(
     version_configs_data: Optional[dict],
 ) -> VersionConfigDict:
-    """
-    Convert raw version_configs dict to VersionConfigDict.
+    return VersionConfigDict.model_validate(version_configs_data or {})
 
-    Returns None if version_configs_data is None or empty.
-    """
-    version_configs_dict = {}
-    for version, config in version_configs_data.items() if version_configs_data else []:
-        # Clear built_in_frameworks during initial processing
-        if config.get('built_in_frameworks'):
-            config['built_in_frameworks'] = None
-        version_configs_dict[version] = VersionConfig(**config)
 
-    return VersionConfigDict(root=version_configs_dict)
+def _reject_manual_built_in_frameworks(
+    versions: VersionConfigDict,
+    catalog_versions: Optional[Dict[str, VersionConfig]] = None,
+) -> None:
+    for version, config in versions.root.items():
+        if config.built_in_frameworks is not None and version not in (
+            catalog_versions or {}
+        ):
+            raise BadRequestException(
+                message=(
+                    f"version_configs.{version}.built_in_frameworks is managed by the catalog. "
+                    f"Use version_configs.{version}.custom_framework for a custom version."
+                )
+            )
+
+
+async def _built_in_catalog_versions(
+    session: AsyncSession,
+    backend_name: str,
+) -> Dict[str, VersionConfig]:
+    """The catalog versions a built-in engine row publishes.
+
+    The authoritative list for deciding whether a submitted
+    ``built_in_frameworks`` marker is genuine: the marker itself is
+    client-supplied and a row stores only the user's versions, so neither can
+    answer "is this a catalog version".
+    """
+    overrides = await RunnerOverrideEntry.all(session)
+    _, catalog, _ = get_runner_versions_and_configs(backend_name, overrides)
+    return catalog.root
+
+
+async def _prepare_backend_version_update(
+    session: AsyncSession,
+    backend: InferenceBackend,
+    versions: Optional[VersionConfigDict],
+    check_removals: bool = True,
+) -> Optional[VersionConfigDict]:
+    """Validate and normalize a submitted version set for ``backend``.
+
+    ``check_removals`` is off for the first write on a freshly seeded Org row:
+    that write layers the payload over the inherited versions, so it cannot
+    remove anything, and checking would reject a payload that merely omits an
+    inherited version a model already pins.
+    """
+    if versions is not None and check_removals:
+        await _validate_version_removal(session, backend, versions)
+
+    if backend.backend_source == BackendSourceEnum.CUSTOM or (
+        backend.backend_source is None and not backend.is_built_in
+    ):
+        if backend.source_name is None:
+            validate_custom_suffix(backend.backend_name, None)
+        if versions is not None:
+            _reject_manual_built_in_frameworks(versions)
+    if versions is None:
+        return None
+
+    if backend.backend_source == BackendSourceEnum.COMMUNITY:
+        catalog_versions = _community_framework_versions(backend)
+        custom_versions = VersionConfigDict(
+            root={
+                version: config
+                for version, config in versions.root.items()
+                if version not in catalog_versions
+            }
+        )
+        validate_custom_suffix(None, custom_versions)
+        return _merge_community_versions(backend, versions)
+
+    if backend.backend_source != BackendSourceEnum.CUSTOM and (
+        backend.backend_source is not None or backend.is_built_in
+    ):
+        # A catalog version is source-owned even when the payload carries no
+        # marker: ``_clear_built_in_frameworks`` strips the marker on the way
+        # in, so the stored row and the next GET come back without it. Read the
+        # catalog whenever a marker claims ownership or a name needs the suffix
+        # rule, and treat the catalog's own keys as exempt.
+        if any(
+            config.built_in_frameworks is not None
+            or not (isinstance(version, str) and version.endswith("-custom"))
+            for version, config in versions.root.items()
+        ):
+            catalog_versions = await _built_in_catalog_versions(
+                session, backend.backend_name
+            )
+            # The submitted marker is client-supplied: reject it unless the
+            # catalog really publishes that version, so it cannot be used to
+            # dodge the suffix rule below.
+            _reject_manual_built_in_frameworks(versions, catalog_versions)
+            custom_versions = VersionConfigDict(
+                root={
+                    version: config
+                    for version, config in versions.root.items()
+                    if version not in catalog_versions
+                }
+            )
+            validate_custom_suffix(None, custom_versions)
+        _clear_built_in_frameworks(versions)
+    return versions
 
 
 async def _validate_version_removal(
@@ -1700,7 +1972,7 @@ async def _validate_version_removal(
         current_versions = {
             v: config
             for v, config in backend.version_configs.root.items()
-            if not config.built_in_frameworks
+            if config.built_in_frameworks is None
         }
 
     # Get new versions (empty dict if none)
@@ -1714,7 +1986,10 @@ async def _validate_version_removal(
     # Check if removed versions are in use
     for version in removed_versions:
         is_in_use, model_names = await check_backend_in_use(
-            session, backend.backend_name, version
+            session,
+            backend.backend_name,
+            version,
+            owner_principal_id=backend.owner_principal_id,
         )
         if is_in_use:
             raise BadRequestException(
@@ -1733,32 +2008,35 @@ def _clear_built_in_frameworks(version_configs: Optional[VersionConfigDict]):
         version_config.built_in_frameworks = None
 
 
+def _community_framework_versions(
+    backend: InferenceBackend,
+) -> Dict[str, VersionConfig]:
+    return {
+        key: version
+        for key, version in (
+            backend.version_configs.root if backend.version_configs else {}
+        ).items()
+        if version.built_in_frameworks is not None
+    }
+
+
 def _merge_community_versions(
     backend: InferenceBackend,
-    new_version_configs: Optional[VersionConfigDict],
+    submitted: Optional[VersionConfigDict],
 ) -> VersionConfigDict:
-    """
-    Merge built-in versions with new versions for COMMUNITY backends.
-
-    Returns:
-        VersionConfigDict: Merged version configurations with built-in versions preserved
-    """
-    # Extract built-in versions from current backend
-    built_in_versions = {}
-    if backend.version_configs and backend.version_configs.root:
-        built_in_versions = {
-            k: v
-            for k, v in backend.version_configs.root.items()
-            if v.built_in_frameworks
-        }
-
-    if not new_version_configs or not new_version_configs.root:
-        return VersionConfigDict(root=built_in_versions)
-
-    # Merge: built-in versions + new versions (new versions take precedence)
-    built_in_versions.update(new_version_configs.root or {})
-    new_version_configs.root = built_in_versions
-    return new_version_configs
+    """Keep the catalog's framework identity and the submitted editable settings."""
+    versions = _community_framework_versions(backend)
+    if submitted is None:
+        return VersionConfigDict(root=versions)
+    _reject_manual_built_in_frameworks(submitted, versions)
+    for key, config in submitted.root.items():
+        catalog_version = versions.get(key)
+        if catalog_version is not None:
+            config = config.model_copy(
+                update={"built_in_frameworks": catalog_version.built_in_frameworks}
+            )
+        versions[key] = config
+    return VersionConfigDict(root=versions)
 
 
 def validate_custom_suffix(
@@ -1782,8 +2060,12 @@ def validate_custom_suffix(
     # Validate version names
     if version_configs and version_configs.root:
         for version, config in version_configs.root.items():
-            # Skip predefined versions (built_in_frameworks has value)
-            if config.built_in_frameworks:
+            # Skip predefined versions. ``is not None``, not truthiness: a
+            # catalog version that declares no framework normalizes to ``[]``,
+            # which is still source-owned (see
+            # ``_migrate_community_built_in_versions`` and the downgrade path
+            # in ``reconcile_backend``).
+            if config.built_in_frameworks is not None:
                 continue
 
             # User-defined versions must have -custom suffix

@@ -59,6 +59,27 @@ def _cache_instance(worker_id, ports=None, port=None):
 
 
 class TestMemberDemand:
+    @pytest.mark.parametrize(
+        'parameters, expected',
+        [
+            ([], 14),
+            (['--distributed-executor-backend=mp'], 14),
+            (['--distributed-executor-backend=ray', '--dp=2'], 3),
+            (['--data-parallel-external-lb', '--tp=1', '--dp=2'], 13),
+            (['--data-parallel-hybrid-lb', '--tp=1', '--dp=2'], 2),
+        ],
+    )
+    def test_independent_vllm_family_port_demand(self, parameters, expected):
+        model = _model(backend_parameters=parameters)
+        model.backend = 'vendor-vllm'
+        model.backend_version = 'nightly'
+        assert (
+            port_budget.member_port_demand(
+                model, None, 1, gpu_per_node=[1, 1], backend_family=BackendEnum.VLLM
+            )
+            == expected
+        )
+
     @pytest.mark.parametrize('mode', ['external', 'hybrid'])
     def test_disabled_native_lb_flags_keep_internal_port_budget(self, mode):
         parameters = ['-tp=2', '-dp=2']
@@ -242,6 +263,14 @@ class TestPortsTaken:
         instances = [_instance(1, ports=[40000, 40001]), _instance(2, ports=[40002])]
         assert port_budget.ports_taken_on(1, instances) == 2
 
+    def test_legacy_serving_and_subordinate_ports_are_taken(self):
+        member = _spanning(1, [2])
+        member.port = 40001
+        member.distributed_servers.subordinate_workers[0].ports = [40002]
+
+        assert port_budget.reserved_ports_on(1, [member]) == {40001}
+        assert port_budget.reserved_ports_on(2, [member]) == {40001, 40002}
+
     def test_a_spanning_member_counts_on_every_machine_it_holds(self):
         """A member is one row holding one set of ports, and each host it
         landed on fences that same set: the subordinate's own pass finds the
@@ -371,15 +400,25 @@ class TestPortsCommittedDuringOneSolve:
             SimpleNamespace(), model, [], [], resource_view=ResourceView([])
         )
         for role in (RoleNameEnum.PREFILL.value, RoleNameEnum.DECODE.value):
-            cap._projected[role] = SimpleNamespace(model=model)
+            cap._projected[role] = SimpleNamespace(
+                model=model, backend_family=model.backend
+            )
         return cap
 
-    def test_an_earlier_roles_members_are_charged_to_the_worker(self):
+    @pytest.mark.parametrize("device_plugin_allocated", [False, True])
+    def test_an_earlier_roles_members_are_charged_to_the_worker(
+        self, device_plugin_allocated
+    ):
         model = _model(MOONCAKE)
         cap = self._capacity(model)
         # What the counting pass offered for this (role, worker): a TP8 member.
         cap._offers[(RoleNameEnum.PREFILL.value, 1)] = [
-            SimpleNamespace(gpu_indexes=list(range(8)))
+            SimpleNamespace(
+                gpu_indexes=None if device_plugin_allocated else list(range(8)),
+                computed_resource_claim=SimpleNamespace(
+                    vram=dict.fromkeys(range(8), 1)
+                ),
+            )
         ]
 
         committed = cap._committed_port_demand(
@@ -398,7 +437,9 @@ class TestPortsCommittedDuringOneSolve:
         other's rate is how a budget stops being one."""
         model = _model(MOONCAKE)
         cap = self._capacity(model)
-        cap._projected[RoleNameEnum.ROUTER.value] = SimpleNamespace(model=model)
+        cap._projected[RoleNameEnum.ROUTER.value] = SimpleNamespace(
+            model=model, backend_family=model.backend
+        )
         cap._offers[(RoleNameEnum.PREFILL.value, 1)] = [
             SimpleNamespace(gpu_indexes=list(range(8)))
         ]
@@ -470,7 +511,7 @@ class TestPortsCommittedDuringOneSolve:
         model = _model(mode, ["--tp=2", "--distributed-executor-backend=mp"])
         model.distributed_inference_across_workers = True
         cap = self._capacity(model)
-        cap._config = SimpleNamespace(service_port_range="40000-40039")
+        cap._config = SimpleNamespace(service_port_range="40000-40047")
         workers = {
             worker_id: SimpleNamespace(
                 id=worker_id,
@@ -511,7 +552,7 @@ class TestPortsCommittedDuringOneSolve:
         assert cap._committed_ports == {1: demand, 2: demand, 3: demand}
         assert cap._within_port_budget(
             "decode", 1, SimpleNamespace(slots=2), 4, gpu_per_node=[4, 4]
-        ) == max(0, (40 - demand) // (18 if mode == "vllm-nixl" else 22))
+        ) == max(0, (48 - demand) // (18 if mode == "vllm-nixl" else 22))
 
 
 @pytest.mark.parametrize('counts', [[4], [2, 2]])
@@ -561,6 +602,55 @@ def _snapshot(worker_id=1, port_range='40000-40063', busy=()):
         generation=uuid4(),
         port_range=port_range,
         unavailable_ports=list(busy),
+    )
+
+
+@pytest.mark.parametrize(
+    "snapshot, expected",
+    [
+        (_snapshot(port_range="40000-40015", busy=[40003, 40007, 40011]), 1),
+        (_snapshot(port_range="40000-40019"), 4),
+    ],
+)
+def test_group_port_budget_uses_worker_range_and_contiguous_bands(snapshot, expected):
+    cap = TestPortsCommittedDuringOneSolve._capacity(_model(MOONCAKE))
+    cap._config = SimpleNamespace(service_port_range="40000-40003")
+    cap._port_snapshots = {1: snapshot}
+
+    assert (
+        cap._within_port_budget("prefill", 1, SimpleNamespace(slots=4), 4) == expected
+    )
+
+
+def test_group_spanning_placement_requires_a_common_port_range():
+    cap = TestPortsCommittedDuringOneSolve._capacity(_model(MOONCAKE))
+    cap._config = SimpleNamespace(service_port_range="40000-40063")
+    cap._port_snapshots = {1: _snapshot(), 2: _snapshot(2, "40100-40163")}
+
+    assert (
+        cap._within_port_budget(
+            "prefill", 1, SimpleNamespace(slots=1), 2, gpu_per_node=[2, 2], span=[1, 2]
+        )
+        == 0
+    )
+
+
+def test_group_port_recheck_does_not_reuse_a_fixed_port_across_roles(monkeypatch):
+    cap = TestPortsCommittedDuringOneSolve._capacity(_model(MOONCAKE))
+    cap._ports_observed = True
+    cap._port_snapshots = {1: _snapshot()}
+    monkeypatch.setattr(
+        port_budget,
+        "member_port_requests",
+        lambda *args, **_kw: [(1, 40000), (1, None)],
+    )
+    candidate = SimpleNamespace(
+        worker=SimpleNamespace(id=1), gpu_indexes=[0], subordinate_workers=[]
+    )
+
+    assert cap.check_port_layout([("prefill", candidate)]) is None
+    assert "decode" in cap.check_port_layout(
+        [("prefill", candidate), ("decode", candidate)]
     )
 
 
@@ -673,6 +763,30 @@ async def test_role_scoped_band_rejects_candidates_with_a_diagnostic(monkeypatch
     assert "scope 'role'" in messages[0]
     assert 'kv_port' in messages[0]
     snapshots.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pooled_accelerator_claim_counts_toward_port_admission(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from gpustack.policies.base import ModelInstanceScheduleCandidate
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    worker = SimpleNamespace(id=1)
+    model = _model(backend_parameters=['--data-parallel-external-lb', '--dp=2'])
+    candidate = ModelInstanceScheduleCandidate(
+        worker, None, ComputedResourceClaim(vram={0: 1024, 1: 1024})
+    )
+    snapshots = AsyncMock(return_value={1: _snapshot(1, '40000-40001')})
+    monkeypatch.setattr(port_budget, 'worker_port_snapshots', snapshots)
+
+    accepted, messages = await port_budget.filter_candidates(
+        None, model, None, [candidate], [worker], []
+    )
+
+    assert not accepted
+    assert messages and 'service ports' in messages[0]
+    snapshots.assert_awaited_once_with([worker], None)
 
 
 @pytest.mark.asyncio
@@ -865,6 +979,7 @@ async def test_spanning_hybrid_candidate_requires_common_contiguous_bands(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('backend', [BackendEnum.SGLANG, 'vendor-sglang'])
 @pytest.mark.parametrize(
     'parameters,demand',
     [
@@ -874,13 +989,13 @@ async def test_spanning_hybrid_candidate_requires_common_contiguous_bands(
     ],
 )
 async def test_sglang_admission_selects_worker_with_complete_component_ports(
-    monkeypatch, parameters, demand
+    monkeypatch, parameters, demand, backend
 ):
     from unittest.mock import AsyncMock
     from gpustack.policies.base import ModelInstanceScheduleCandidate
 
     model = _model(backend_parameters=parameters)
-    model.backend = BackendEnum.SGLANG
+    model.backend = backend
     workers = [SimpleNamespace(id=1), SimpleNamespace(id=2)]
     candidates = [
         ModelInstanceScheduleCandidate(w, list(range(4)), None) for w in workers
@@ -898,7 +1013,7 @@ async def test_sglang_admission_selects_worker_with_complete_component_ports(
     )
 
     accepted, messages = await port_budget.filter_candidates(
-        None, model, None, candidates, workers, []
+        None, model, None, candidates, workers, [], backend_family=BackendEnum.SGLANG
     )
 
     assert accepted == [candidates[1]]

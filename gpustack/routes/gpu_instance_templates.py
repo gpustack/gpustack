@@ -19,6 +19,7 @@ from gpustack.api.tenant import (
     assert_org_owned_writable,
 )
 from gpustack.gpu_instances import validate_k8s_object_name
+from gpustack.server.bus import is_id_only
 from gpustack.server.db import async_session
 
 from gpustack.schemas import (
@@ -81,6 +82,7 @@ async def get_gpu_instance_templates(
                 fields=fields,
                 fuzzy_fields=fuzzy_fields,
                 visibility_filter=filter_func,
+                send_delete_for_previously_delivered=True,
             ),
             media_type="text/event-stream",
         )
@@ -228,6 +230,8 @@ def ensure_writable(obj, ctx: TenantContext):
 def is_visible(obj, ctx: TenantContext) -> bool:
     if bypass_tenant_filter(ctx):
         return True
+    if is_id_only(obj):
+        return False
     if obj.owner_principal_id is None:
         return True
     return ctx.current_principal_id == obj.owner_principal_id
@@ -240,6 +244,8 @@ def is_manageable(obj, ctx: TenantContext) -> bool:
     """
     if bypass_tenant_filter(ctx):
         return True
+    if is_id_only(obj):
+        return False
     if obj.owner_principal_id is None:
         return False
     return ctx.current_principal_id == obj.owner_principal_id

@@ -10,7 +10,12 @@ from dataclasses import dataclass
 from ipaddress import ip_address
 from typing import List, Optional, Tuple
 
-from gpustack.schemas.models import CategoryEnum, Model, ModelInstance, PortBand
+from gpustack.schemas.models import (
+    Model,
+    ModelInstance,
+    PortBand,
+    is_image_or_video_model,
+)
 from gpustack.utils.command import (
     find_bool_parameter,
     find_last_int_parameter,
@@ -301,7 +306,9 @@ class SGLangPortLayout:
         # Non-DPA legacy instances publish the connecting port at the tail.
         connecting = band.base if band is not None else published[-1]
         host = instance.worker_ip if self.nnodes > 1 else '127.0.0.1'
-        arguments = ['--dist-init-addr', f'{host}:{connecting}']
+        from gpustack.utils.pd_router_command import router_peer_url_host
+
+        arguments = ['--dist-init-addr', f'{router_peer_url_host(host)}:{connecting}']
         if self.nccl_offset is not None:
             arguments.extend(['--nccl-port', str(connecting + self.nccl_offset)])
         if self.nnodes > 1:
@@ -348,13 +355,17 @@ def sglang_port_layout(
     role: Optional[str],
     gpu_per_node: List[int],
     *,
+    backend_family: Optional[str] = None,
     managed: bool = True,
     is_mla: Optional[bool] = None,
 ) -> SGLangPortLayout:
     """Describe native ports; PD connector ports are supplied by the catalog."""
-    engine = role in (None, 'prefill', 'decode') and CategoryEnum.IMAGE not in (
-        model.categories or []
-    )
+    engine = role in (
+        None,
+        'encoder',
+        'prefill',
+        'decode',
+    ) and not is_image_or_video_model(model)
     ranks, _, attention = (
         sglang_parallelism(model.backend_parameters) if engine else (1, 1, False)
     )
@@ -368,7 +379,10 @@ def sglang_port_layout(
         rust=str(env.get('SGLANG_RUST_SERVER', '')).lower()
         in ('1', 'true', 'yes', 'y'),
         managed=managed,
-        components=engine and managed and role is None and sglang_smg_mode(model),
+        components=engine
+        and managed
+        and role is None
+        and sglang_smg_mode(model, backend_family=backend_family),
         engine=engine,
         engine_version=model.backend_version,
         rendezvous_override=env.get('SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE'),
@@ -377,7 +391,11 @@ def sglang_port_layout(
 
 
 def sglang_port_layout_for_instance(
-    model: Model, instance: ModelInstance, *, is_mla: Optional[bool] = None
+    model: Model,
+    instance: ModelInstance,
+    *,
+    backend_family: Optional[str] = None,
+    is_mla: Optional[bool] = None,
 ) -> SGLangPortLayout:
     """Build the same contract from a persisted instance allocation."""
     servers = instance.distributed_servers
@@ -393,4 +411,5 @@ def sglang_port_layout_for_instance(
         allocation,
         managed=get_model_instance_workloads(instance) is not None,
         is_mla=is_mla,
+        backend_family=backend_family,
     )

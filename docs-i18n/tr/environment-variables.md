@@ -61,16 +61,21 @@ Bu ortam değişkenleri genellikle üçüncü taraf hizmet entegrasyonları içi
 | `GPUSTACK_DB_MAX_OVERFLOW` | Veritabanı bağlantı havuzu maksimum taşması. | `20`    | Sunucu |
 | `GPUSTACK_DB_POOL_TIMEOUT` | Saniye cinsinden veritabanı bağlantı havuzu zaman aşımı. | `30`    | Sunucu |
 | `GPUSTACK_DB_POOL_RECYCLE` | Saniye cinsinden veritabanı bağlantısı geri dönüşüm süresi. | `1800`  | Sunucu |
+| `GPUSTACK_DB_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_SECONDS` | Saniye cinsinden PostgreSQL `idle_in_transaction_session_timeout` değeri. Açık bir işlemle boşta bekleyen oturumları sonlandırarak sızan oturumların havuzu tüketmesini önler. Çalışan sorgular etkilenmez. `0` devre dışı bırakır. PostgreSQL dışındaki veritabanlarında yok sayılır. | `28800` | Sunucu |
+| `GPUSTACK_DATA_MIGRATION` | `true` olarak ayarlandığında, başlangıçta veri dizinindeki eski gömülü SQLite veritabanını taşır. Bkz. [Taşıma](migration.md). | `false` | Sunucu |
 
 ### Ağ Yapılandırması { #network-configuration }
 
 | Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------- | --------------- |
 | `GPUSTACK_PROXY_TIMEOUT_SECONDS`               | Saniye cinsinden temsili çıkarım isteğinde mutlak tavan. | `1800`  | Sunucu ve Çalışan |
+| `GPUSTACK_LOG_STREAM_TIMEOUT_SECONDS` | Çalışana gönderilen canlı günlük isteğinin saniye cinsinden toplam zaman aşımı. Model örnekleri, benchmark'lar ve KV Cache için geçerlidir. `0`, toplam süre sınırını kaldırır; çıktısı olmayan boşta kalmış akışlar yine de `GPUSTACK_PROXY_TIMEOUT_SECONDS` (varsayılan `1800`) sonunda zaman aşımına uğrar. | `GPUSTACK_PROXY_TIMEOUT_SECONDS` (varsayılan `1800`) | Sunucu |
 | `GPUSTACK_PROXY_TTFT_TIMEOUT_SECONDS`          | Bir akış yanıtının ilk parçası için saniyeler içinde beklemede geri durdurma. Sıralamayı ve önceden doldurmayı kapsar, böylece cömert kalır. | `300`   | Sunucu ve Çalışan |
-| `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | Bir akış yanıtı başladıktan sonra parçalar arasındaki saniye cinsinden maksimum boşluk. Gövdesi yalnızca sona ulaşan akışsız bir yanıta hiçbir zaman uygulanmaz. | `60`    | Sunucu ve Çalışan |
+| `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | Bir akış yanıtı başladıktan sonra parçalar arasındaki saniye cinsinden maksimum boşluk. Gövdesi yalnızca sona ulaşan akışsız bir yanıta hiçbir zaman uygulanmaz. Bazı arka uçlar uzun bir araç çağrısı argümanı üretilirken hiçbir veri göndermez; bu yüzden çok küçük olmamalıdır. `0` denetimi kapatır ve yalnızca `GPUSTACK_PROXY_TIMEOUT_SECONDS` geçerli kalır. | `300`  | Sunucu ve Çalışan |
 | `GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS` | Higress'in upstream bağlantı havuzundaki boşta kalma zaman aşımı, saniye cinsinden. İstek süresiyle ilgili değildir: boşta kalan bağlantıları kapatır, isteğin süresini sınırlamaz. | `3`     | Sunucu |
+| `GPUSTACK_TUNNEL_COALESCE_MS` | Çalışanın, bir tünel oturumunun yanıtında sonraki parçayı okumadan önce milisaniye cinsinden bekleme süresi; art arda gelen parçalar tek bir tünel mesajı olarak gönderilir. Akış yanıtına grup başına en fazla bu kadar gecikme ekler; sessizlikten sonraki ilk parça hiçbir zaman geciktirilmez. Yalnızca tünel proxy modundaki çalışanlar için geçerlidir. `0` devre dışı bırakır. | `5` | Çalışan |
 | `GPUSTACK_TCP_CONNECTOR_LIMIT`                 | HTTP istemcisi TCP bağlayıcı sınırı. | `1000`  | Sunucu ve Çalışan |
+| `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | Başlangıçta GPUStack'in yapılandırılmış port aralıklarını `/proc/sys/net/ipv4/ip_local_reserved_ports` dosyasına yazmayı atlar. Ana makine rezervasyonu zaten yönetiyorsa veya aralıkların ayrılması geçici port havuzunu tüketecekse kullanın. | `false` | İşçi |
 
 ### Sunucu Önbellek Yapılandırması { #server-cache-configuration }
 
@@ -82,7 +87,7 @@ Bu ortam değişkenleri genellikle üçüncü taraf hizmet entegrasyonları içi
 
 | Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | --------------- |
-| `GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES` | JWT jetonunun dakika cinsinden son kullanma süresi. | `120`   | Sunucu |
+| `GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES` | Her web arayüzü oturum belirtecinin ve çerezinin dakika cinsinden geçerlilik süresi (1 ile 525600 arası). Etkin oturumlar süre dolmadan yenilenebilir. | `120` | Sunucu |
 | `GPUSTACK_PROVIDER_TEST_EGRESS_ALLOWLIST` | Arayan tarafından sağlanan bir temel URL'yi (`/get-models`, `/test-model`, `/test-decision-model`) çevirerek sağlayıcı uç noktalarının ulaşabileceği CIDR'lerin, IP adreslerinin ve DNS adlarının izin verilenler listesi. Bir hedefe yalnızca ana bilgisayar adının adlardan birine eşit olması veya bu adlardan biriyle bitmesi (nokta sınırı) veya çözümlenen her adresin CIDR'lerden birinin içinde olması durumunda izin verilir; http(s) olmayan temel URL dahil olmak üzere diğer her şey reddedilir. Boş, kısıtlama olmadığı anlamına gelir. örneğin, `api.openai.com,10.0.1.0/24,vllm.internal.corp` | (boş) | Sunucu |
 
 ### Ağ Geçidi Yapılandırması { #gateway-configuration }
@@ -106,6 +111,27 @@ Bir ağ geçidi eklentisinin **inside** yapılandırmasıyla sonuçlanan ayarlar
 | `GPUSTACK_HIGRESS_EXT_AUTH_TIMEOUT_MS`                | Ağ geçidi kimlik doğrulama çağrısı zaman aşımı, milisaniye cinsinden. | `gateway_plugin.gpustack-ext-auth.config.authz.timeout`    | `30000`                              | Sunucu |
 | `GPUSTACK_GATEWAY_AI_STATISTICS_PLUGIN_CONTENT_TYPES` | Belirteç kullanımı için ölçülen virgülle ayrılmış içerik türleri. | `gateway_plugin.ai-statistics.config.enable_content_types` | `application/json,text/event-stream` | Sunucu |
 
+### Çıkarım Gözlemlenebilirliği Yapılandırması { #inference-observability-configuration }
+
+| Değişken | Açıklama | Varsayılan | Kapsam |
+| --- | --- | --- | --- |
+| `GPUSTACK_DISABLE_TRACING` | GPUStack tarafından yönetilen iz aktarımını ve yerleşik Tempo'yu devre dışı bırakır. | `false` | Sunucu & Worker |
+| `GPUSTACK_TRACE_OTLP_ENDPOINT` | İzleri aktarmak için harici OTLP/gRPC `host:port` adresi. Ayarlandığında varsayılan yerleşik Tempo alıcısının yerine kullanılır. | — | Sunucu & Worker |
+| `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | Yeni Worker kayıt komutlarında duyurulan harici OTLP/gRPC alıcısının `host:port` adresi. Yerleşik Tempo kullanımı da dahil olmak üzere, Sunucunun iz alım API'si etkin olduğunda GPUStack bu ayarı yok sayar. | — | Sunucu |
+| `GPUSTACK_TRACE_QUERY_URL` | Dağıtım ayrıntılarından izleri sorgulamak için Tempo'nun HTTP(S) temel URL'si. | — | Sunucu |
+| `GPUSTACK_LOG_OTLP_ENDPOINT` | `http://<collector-host>:4318/v1/logs` gibi tam OTLP/HTTP günlük alım URL'si. Ayarlandığında yapılandırılmış günlük aktarımı etkinleşir. | — | Sunucu & Worker |
+| `GPUSTACK_LOG_QUERY_URL` | `GET /v2/system/logs` ve `query_system_logs` Asistan/MCP aracı üzerinden aktarılan platform günlüklerini sorgulamak için Loki HTTP(S) temel URL'si. Bkz. [Sistem Sağlığı ve Aktarılan Günlük Sorguları](user-guide/observability.md#system-health-and-exported-log-queries). | — | Sunucu |
+| `GPUSTACK_LOG_QUERY_AUTHORIZATION` | HTTPS Loki günlük sorguları için `Authorization` başlık değeri. `GPUSTACK_LOG_QUERY_URL` değerinin `https://` kullanmasını gerektirir. | — | Sunucu |
+| `GPUSTACK_LOG_QUERY_CA_FILE` | HTTPS Loki günlük sorgularını doğrulamak için özel CA paketi yolu. `GPUSTACK_LOG_QUERY_URL` değerinin `https://` kullanmasını gerektirir. | — | Sunucu |
+| `GPUSTACK_LOG_REDACT_PATTERNS` | Aktarılan günlüklerde eşleşmeleri maskelemek için boş olmayan RE2 desenlerinden oluşan bir JSON dizisi. Bkz. [Aktarılan Günlükleri Maskeleme](user-guide/observability.md#redact-exported-logs). | `[]` | Sunucu & Worker |
+
+### İz Depolama Yapılandırması { #trace-storage-configuration }
+
+| Değişken | Açıklama | Varsayılan | Kapsam |
+| --- | --- | --- | --- |
+| `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` | Docker'daki yerleşik Tempo OTLP/gRPC alıcısının dinlediği IP adresi (varsayılan bağlantı noktası `4317`). Uzak Worker'lar için varsayılan loopback adresini koruyun. Worker'ın yerel iz proxy'si span'leri kimlik doğrulamalı Sunucu API'si üzerinden gönderir. Tempo istemci sertifikaları Sunucuda kalır. | `127.0.0.1` | Sunucu |
+| `GPUSTACK_BUILTIN_TEMPO_RETENTION` | Docker'daki yerleşik Tempo için blok saklama süresi. `72h` gibi pozitif bir Go süresi girin. Geçersiz değer bir uyarı kaydeder ve `168h` değerine döner. Bkz. [Çıkarım Günlükleri ve İzleri](user-guide/observability.md#inference-logs-and-traces). | `168h` | Sunucu |
+
 ### Kullanım Takibi Yapılandırması { #usage-tracking-configuration }
 
 | Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
@@ -127,6 +153,8 @@ Bir ağ geçidi eklentisinin **inside** yapılandırmasıyla sonuçlanan ayarlar
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_CRON`               | Kaynak olayları arşivleyicisinin yinelenen taraması için Cron ifadesi (UTC). Arşivleyici ayrıca bu programdan bağımsız olarak sunucu başlatıldığında bir kez çalışır. | `30 3 * * *` | Sunucu |
 | `GPUSTACK_USAGE_EVENTS_ARCHIVE_BATCH_SIZE`         | Kaynak olayları arşiv hareketleri için toplu satır sayısı. | `5000`       | Sunucu |
 | `GPUSTACK_USAGE_BREAKDOWN_MAX_NO_PAGINATION_ROWS`  | Maksimum paket sayfalandırılmamış (`page=-1`) bir döküm geri dönebilir; trend grafikleri ve ihracatlar tüm seriyi aynı anda getirir. Bunu aşan bir istek reddedilir (HTTP 400), sessizce kesilmez. Geniş gösterge panelleri için yükseltin, belleğin üst sınırına kadar indirin. | `50000`      | Sunucu |
+| `GPUSTACK_USAGE_EXPORT_MAX_ROWS` | Kullanım dışa aktarımında tek bir sayfanın en fazla satır sayısı; sayfalar ayrı ayrı sayılır. Aşıldığında dışa aktarım reddedilir; istek `split: auto` ayarlarsa satırlar birden fazla dosyaya bölünüp tek bir arşivde döndürülür ve toplam satır bu değeri aşabilir. Veritabanı yine de önce her sonucun tamamını hesaplar; artırırken dikkatli olun. | `100000` | Sunucu |
+| `GPUSTACK_USAGE_EXPORT_SOFT_ROWS` | En büyük sayfadaki satır sayısı bu değeri aştığında UI, kullanım dışa aktarımının uzun sürebileceği konusunda uyarır. Dışa aktarım yine de çalışır. | `10000` | Sunucu |
 
 !!! note "`GPUSTACK_TIMEZONE` kapsam ve DST"
 
@@ -187,6 +215,7 @@ Bu ağırlıklar ve pencereler, önceden doldurma-kod çözme ayrıştırılmı�
 |------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------|---------|----------------|
 | `GPUSTACK_WORKER_HEARTBEAT_INTERVAL`                             | Saniye cinsinden işçi kalp atışı aralığı. | `30`    | İşçi |
 | `GPUSTACK_WORKER_STATUS_SYNC_INTERVAL`                           | Saniye cinsinden çalışan durumu senkronizasyon aralığı. | `30`    | İşçi |
+| `GPUSTACK_KV_TRANSFER_IFNAME`                                    | Yerleşik vLLM NIXL ve SGLang NIXL dağıtımlarında KV aktarım arayüzünü belirleyen Worker başlangıç ayarı. Örnekler arasında Linux ağ arayüzü `ens5f0`, RDMA HCA portu `mlx5_2:1` ve virgülle ayrılmış cihaz listesi `ens5f0,ens6f0` bulunur. Bkz. [KV Aktarım Arayüzü](user-guide/pd-disaggregation.md#the-kv-transfer-interface). | (boş)   | İşçi |
 | `GPUSTACK_WORKER_UNREACHABLE_CHECK_MODE`                         | İşçiye ulaşılamıyor kontrol modu. Seçenekler: `auto`, `enabled`, `disabled`. `auto` işçi sayısı > 50 olduğunda kontrolü devre dışı bırakır. | `auto`  | Sunucu |
 | `GPUSTACK_WORKER_HEARTBEAT_GRACE_PERIOD`                         | Worker kalp atışı için saniye cinsinden tolerans süresi. | `150`   | Sunucu |
 | `GPUSTACK_MODEL_INSTANCE_RESCHEDULE_GRACE_PERIOD`                | Model örneğinin yeniden zamanlanması için saniye cinsinden tolerans süresi. | `300`   | Sunucu |
@@ -198,6 +227,7 @@ Bu ağırlıklar ve pencereler, önceden doldurma-kod çözme ayrıştırılmı�
 | `GPUSTACK_MODEL_INSTANCE_HEALTH_CHECK_INTERVAL`                  | Saniye cinsinden örnek durum kontrolü aralığını modelleyin. | `3`     | İşçi |
 | `GPUSTACK_DISABLE_OS_FILELOCK`                                   | İşletim sistemi dosya kilidini devre dışı bırakın. | `false` | İşçi |
 | `GPUSTACK_ENABLE_CUDA_MINOR_VERSION_COMPATIBILITY`               | Daha düşük CUDA alt sürümüne sahip cihazların daha yüksek alt sürüm kullanan imajları çalıştırmasına izin verir. Worker genelinde veya model başına ayarlanır; model ayarı önceliklidir. | `false` | İşçi ve Model |
+| `GPUSTACK_HOST_IPC` | Çıkarım konteynerlerinin ana makinenin IPC ad alanına katılıp katılmayacağı. Ayarlanmadığında yalnızca bir [önbellek hizmetine](user-guide/cache-service-management.md) bağlı dağıtımlar host IPC kullanır (CUDA-IPC sıfır kopya aktarımı bunu gerektirir). Worker genelinde veya model başına `true`/`false` ayarlayarak geçersiz kılın (model başına öncelikli); örneğin PodSecurity politikasının `hostIPC` pod'larını reddettiği Kubernetes kümelerinde `false`; bu durumda önbellek ana makine kopyalamasına geri döner. Host IPC altında Docker `shm_size` değerini yok sayar. Önbellek hizmetinin env'i aracılığıyla önbellek hizmeti konteynerlerine de uygulanır. | (boş) | İşçi ve Model |
 | `GPUSTACK_RESTART_IN_FLIGHT_LAPSE_SECONDS`                       | İlk yeniden başlatma hala yeniden oluşturulurken `POST /models/{id}/restart` HTTP 409 ile ikinci bir isteği ne kadar süreyle reddetmeye devam eder? Koruma olmadan, ikinci sökme işlemi, ilk oluşturulan değiştirmeleri siler. Koruma kendi kendine sona erer ve böylece `running`'e asla ulaşmayan bir konuşlandırma yine de yeniden başlatılabilir; görüntüyü çeken ve diskteki ağırlıkları okuyan soğuk başlatmadan daha uzun süre dayanacak şekilde boyutlandırın. | `900`   | Sunucu |
 | `GPUSTACK_SERVE_LOG_MAX_BYTES`                                   | Bir model sunum günlüğünün tek yeniden başlatma için bayt sınırı. Sınır aşıldığında günlüğün başlangıcı korunur, son bölümü döndürülür ve araya bir işaret yerleştirilir. `0` sınırı kaldırır. | `67108864` | İşçi |
 | `GPUSTACK_SERVE_LOG_HEAD_BYTES`                                  | Bu sınırın günlüğün başlangıcına ayrılan kısmı; bir kez yazılır ve bir daha üzerine yazılmaz. Toplam sınırın yarısını aşamaz; `0` yalnızca ilk satırı korur. | `8388608` | İşçi |
@@ -218,18 +248,18 @@ Bu ağırlıklar ve pencereler, önceden doldurma-kod çözme ayrıştırılmı�
 | <div style="width:180px">Değişken</div> | Açıklama | Varsayılan | Şunlar için geçerlidir: |
 |-----------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------|----------------|
 | `GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED`          | Otomatik sunum komutu komut dosyası yürütmesini devre dışı bırakın. `1` veya `true` olarak ayarlandığında, paket kurulumunu ve diğer kurulum görevlerini yürüten komut dosyası çalışmayacaktır. | `0`     | Modeli |
-| `PYPI_PACKAGES_INSTALL`                                   | Model hizmet ortamına kurulacak ek PyPI paketleri. Birden fazla paket boşluklarla ayrılmalıdır. Komut dosyası, varsa `uv pip install`'i, aksi takdirde `pip install`'yi kullanacaktır. | (boş) | Modeli |
+| `PYPI_PACKAGES_INSTALL`                                   | Model sunumu veya kıyaslama kapsayıcısı başlatılmadan önce kurulacak ek PyPI paketleri. Birden fazla paket boşluklarla ayrılmalıdır. Komut dosyası, varsa `uv pip install`, aksi takdirde `pip install` kullanır. Kıyaslamalar için kıyaslamanın `env` alanı üzerinden yapılandırılır (örneğin, `transformers` sürümünü yükseltmek veya tokenizer bağımlılıklarını kurmak için). | (boş) | Model ve Kıyaslama |
 | `GPUSTACK_MODEL_RAM_CLAIM`                                | Kapasite planlaması için zamanlayıcı tarafından kullanılan, model için kullanıcı tarafından beyan edilen RAM gereksinimi (Bayt cinsinden). | (boş) | Modeli |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | Kapasite planlama için zamanlayıcı tarafından kullanılan, model için kullanıcı tarafından beyan edilen VRAM gereksinimi (Bayt cinsinden). | (boş) | Modeli |
 | `GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES`                 | Qwen3 yeniden sıralama şablonlarını istek gövdesine uygulayın. https://huggingface.co/Qwen/Qwen3-Reranker-0.6B.'deki talimatlara bakın | (boş) | Modeli |
-| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | Dağıtım sırasında model değerlendirme veya doğrulama adımını atlar. | (boş) | Modeli |
+| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | Model meta verileri değerlendirilirken hata oluşsa da önizlemenin devam etmesi için dağıtımın en üst düzey `env` alanına `1` gibi boş olmayan bir değer girin. Katalogdaki model tanımı bu değeri varsayılan olarak belirleyebilir. Önizleme girdileri doğrular ve mümkün olduğunda kaynak gereksinimlerini hesaplar. PD için P/D eşleşme kontrolleri ve hızlandırıcı türü ön kontrolü de atlanır. Dağıtım planlanırken ve başlatılırken yapılan kontroller geçerliliğini korur. | (boş) | Modeli |
 | `GPUSTACK_MANUAL_DP` | GPUStack 2.3.1 sonrasında eklendi. Yeni vLLM MP sürümlerinde ayrı dağıtımlar üzerinden manuel DP yöntemini korumak için `1` olarak ayarlayın. | `0` | Modeli |
 | `GPUSTACK_SKIP_GPU_COUNT_CHECK`                           | Manuel olarak seçilen GPU sayısının paralellik dünya boyutuna (tp×pp×dp) eşit olması gerektiği doğrulamasını atlar. Yalnızca GPU'lar manuel olarak seçildiğinde etkili olur; otomatik planlama hiçbir zaman etkilenmez. Paralellik parametrelerinin kasıtlı olarak seçilen GPU sayısından farklı olduğu manuel tek düğümlü dağıtımlar için kullanın. | (boş) | Modeli |
 | `GPUSTACK_DISABLE_METRICS`                                | Model için metrik açığa çıkarmayı ve toplamayı devre dışı bırakır. | (boş) | Modeli |
 | `GPUSTACK_MODEL_HEALTH_CHECK_PATH`                        | Modelin sunduğu HTTP durum denetimi yolunu belirtir. | (boş) | Modeli |
 | `GPUSTACK_MODEL_RUNTIME_UID`                              | Container içerisinde çalışan işlemlerin kullanıcı izinlerini kontrol edin. | (boş) | Modeli |
 | `GPUSTACK_MODEL_RUNTIME_GID`                              | Container içerisinde çalışan işlemlerin grup izinlerini kontrol edin. | (boş) | Modeli |
-| `GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB`                     | GiB'deki kapsayıcı için paylaşılan bellek boyutu. | `10.0`  | Modeli |
+| `GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB`                     | Kapsayıcı için paylaşılan bellek (`/dev/shm`) boyutu (GiB). Varsayılan olarak worker'ın ayrılabilir RAM'inin %50'sidir (kapsayıcıda bellek sınırı varsa o sınırın %50'siyle sınırlandırılır; worker bellek bilgisi yoksa `10.0` GiB kullanılır). Host IPC etkinken (`GPUSTACK_HOST_IPC=true` veya bir önbellek hizmetine bağlıyken) yok sayılır. | `50% RAM` | Modeli |
 | `GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED`           | Bu model için çıkarım durumu denetimini etkinleştirin. Etkinleştirildiğinde, GPUStack modelin doğru yanıt verdiğini doğrulamak için periyodik olarak minimum çıkarım istekleri gönderir. | `false` | Modeli |
 | `GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_INTERVAL`          | Saniye cinsinden sağlık kontrolü aralığını çıkarım (minimum `60`). Bu aralıkta yakın zamandaki başarılı çıkarım trafiği gözlemlenirse etkin denetim atlanır. | `300`   | Modeli |
 | `GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_TIMEOUT`           | Her periyodik çıkarım durumu kontrolü isteği için saniye cinsinden zaman aşımı. SGLang PD motor rolleri için varsayılan değer 25, aksi takdirde 15'tir; açık bir değer önceliklidir. | `15/25` | Modeli |

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from gpustack.config.config import Config
 from gpustack.schemas.inference_backend import (
     InferenceBackend,
     ParameterFormatEnum,
@@ -20,8 +21,12 @@ from gpustack.schemas.inference_backend import (
 from gpustack.schemas.cache_services import CacheConfigSnapshot
 from gpustack.schemas.models import (
     BackendEnum,
+    CategoryEnum,
+    DisaggregationSpec,
     ExtendedKVCacheConfig,
     KVCacheModeEnum,
+    PDModeEnum,
+    RoleSpec,
     SpeculativeConfig,
 )
 from gpustack.utils.config import apply_registry_override_to_image
@@ -30,6 +35,7 @@ from gpustack.worker.backends.base import (
     InferenceServer,
     is_ascend,
     is_ascend_310p,
+    is_ascend_a5,
     read_lora_max_rank,
     _parse_image_cuda_version,
 )
@@ -62,6 +68,531 @@ from gpustack.schemas.models import (
     ModelInstanceSubordinateWorker,
 )
 from tests.utils.model import new_model, new_model_instance
+
+_TRACE_COLLECTOR = "collector.internal:4317"
+_LOCAL_TRACE_PROXY = "127.0.0.1:45123"
+_ENGINE_SETUP = {
+    "vllm": (VLLMServer, BackendEnum.VLLM, "0.32.0", PDModeEnum.VLLM_NIXL),
+    "sglang": (
+        SGLangServer,
+        BackendEnum.SGLANG,
+        "0.5.22",
+        PDModeEnum.SGLANG_MOONCAKE,
+    ),
+}
+_NATIVE_LOG_FLAGS = {
+    "vllm": ["--enable-log-requests", "--max-log-len", "0"],
+    "sglang": [
+        "--log-requests",
+        "--log-requests-level",
+        "0",
+        "--log-requests-format",
+        "json",
+    ],
+}
+
+
+def _capture_observable_engine_launch(
+    tmp_path,
+    engine,
+    *,
+    logs=True,
+    log_endpoint="http://collector.internal:4318/v1/logs",
+    traces=True,
+    role=None,
+    parameters=None,
+    model_env=None,
+    image_override=None,
+    version_override=None,
+    backend_version_image=None,
+    independent_backend=None,
+    run_command=None,
+    entrypoint=None,
+    device_info=None,
+    local_trace_proxy=False,
+    trace_tls=False,
+    disable_tracing=False,
+):
+    cls, backend, version, recipe = _ENGINE_SETUP[engine]
+    server = cls.__new__(cls)
+    server._backend_family = backend
+    server._config = Config(
+        data_dir=str(tmp_path),
+        log_otlp_endpoint=log_endpoint if logs else None,
+        trace_otlp_endpoint=_TRACE_COLLECTOR if traces else None,
+        trace_otlp_tls_dir=str(tmp_path / "tls") if trace_tls else None,
+        disable_tracing=disable_tracing,
+    )
+    if local_trace_proxy:
+        server._config._local_trace_proxy_endpoint = _LOCAL_TRACE_PROXY
+        server._clientset = types.SimpleNamespace(
+            headers={"Authorization": "Bearer worker-key"}
+        )
+    effective_version = version_override or version
+    version_configs = {}
+    if entrypoint or backend_version_image:
+        version_configs[effective_version] = VersionConfig(
+            image_name=backend_version_image,
+            entrypoint=shlex.join(entrypoint) if entrypoint else None,
+        )
+    server.inference_backend = (
+        InferenceBackend(
+            backend_name=independent_backend or backend,
+            backend_family=backend if independent_backend else None,
+            default_version=effective_version,
+            version_configs=VersionConfigDict(root=version_configs),
+        )
+        if run_command or entrypoint or backend_version_image
+        else None
+    )
+    server._model_path = "/models/llm"
+    server._worker = types.SimpleNamespace(id=1, ip="192.168.50.10")
+    instance = new_model_instance(1, "llm-1", 1, worker_id=1, gpu_indexes=[0])
+    instance.port = 40000
+    instance.ports = [40000]
+    server._model_instance = instance
+    server._model = new_model(
+        1,
+        "llm",
+        huggingface_repo_id="org/llm",
+        backend=independent_backend or backend,
+        backend_parameters=parameters or [],
+        backend_version=version_override or version,
+        image_name=image_override,
+        run_command=run_command,
+        env=model_env or {},
+    )
+    if role:
+        instance.role = role
+        instance.group_id = "group-1"
+        instance.named_ports = {
+            "kv_side_channel": PortBand(base=45000, count=1),
+            "bootstrap": PortBand(base=45001, count=1),
+        }
+        server._model.roles = [
+            RoleSpec(name=name) for name in ("prefill", "decode", "router")
+        ]
+        server._model.disaggregation = DisaggregationSpec(mode=recipe)
+        server._pd_template_variables = lambda: {"net_device": "eth0"}
+    server._get_serving_port = lambda: instance.port
+    server._get_device_info = lambda: device_info or ("cuda", "13.0", None)
+    server._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(
+            index=0,
+            vendor=("Huawei" if device_info and device_info[0] == "cann" else "NVIDIA"),
+            arch_family=device_info[2] if device_info else None,
+        )
+    ]
+    server._fetch_runner_overrides = lambda: []
+    server._fallback_registry = "docker.io"
+    server._get_serving_command_script = lambda _: None
+    server._update_model_backend_service_version = lambda _: None
+    server._get_configured_env = lambda **_: dict(model_env or {})
+    server._derive_max_model_len = lambda: None
+    server._get_model_architecture = lambda: []
+    server._get_speculative_arguments = lambda: []
+    server._get_hicache_arguments = lambda: []
+    launch, instance_update = {}, {}
+    server._update_model_instance = lambda _, **kwargs: instance_update.update(kwargs)
+    server._create_workload = lambda **kwargs: launch.update(kwargs)
+    from unittest.mock import patch
+
+    with patch(
+        "gpustack.worker.backends.base.platform.system_arch", return_value="linux/amd64"
+    ):
+        server._start()
+    return launch, instance_update.get("injected_backend_parameters") or []
+
+
+@pytest.mark.parametrize("engine", _ENGINE_SETUP)
+@pytest.mark.parametrize(
+    "logs,traces", [(False, False), (True, False), (False, True), (True, True)]
+)
+@pytest.mark.parametrize("disabled", [None, "0", "1", "true"])
+def test_engine_observability_switches(tmp_path, engine, logs, traces, disabled):
+    launch, injected = _capture_observable_engine_launch(
+        tmp_path,
+        engine,
+        logs=logs,
+        traces=traces,
+        model_env={"GPUSTACK_DISABLE_ENGINE_TRACING": disabled} if disabled else {},
+    )
+    traces = traces and disabled not in ("1", "true")
+    arguments = launch["command_args"]
+    assert (_NATIVE_LOG_FLAGS[engine][0] in arguments) is logs
+    assert ("--otlp-traces-endpoint" in arguments) is traces
+    if logs:
+        assert all(argument in arguments for argument in _NATIVE_LOG_FLAGS[engine])
+        assert any(_NATIVE_LOG_FLAGS[engine][0] in item for item in injected)
+    if traces:
+        assert (
+            arguments[arguments.index("--otlp-traces-endpoint") + 1] == _TRACE_COLLECTOR
+        )
+        assert any("--otlp-traces-endpoint" in item for item in injected)
+        assert launch["env"]["OTEL_RESOURCE_ATTRIBUTES"] == (
+            "gpustack.engine_instance_id=1,gpustack.engine_instance_name=llm-1"
+            ",gpustack.model_id=1,gpustack.engine_role=engine"
+        )
+    assert launch["env"].get("OTEL_SERVICE_NAME") == (engine if traces else None)
+    if engine == "sglang":
+        assert ("--enable-trace" in arguments) is traces
+        assert launch["env"].get("SGLANG_LOG_REQUEST_HEADERS") == (
+            "x-request-id" if logs else None
+        )
+        assert launch["env"].get("SGLANG_TRACE_LEVEL") == ("1" if traces else None)
+
+
+@pytest.mark.parametrize("engine", _ENGINE_SETUP)
+def test_independent_engine_version_key_does_not_enable_observability(tmp_path, engine):
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path,
+        engine,
+        independent_backend="vendor",
+        version_override="26.0.0",
+        backend_version_image="vendor/engine:26.0.0",
+    )
+    assert _NATIVE_LOG_FLAGS[engine][0] not in launch["command_args"]
+    assert "--otlp-traces-endpoint" not in launch["command_args"]
+
+
+@pytest.mark.parametrize("engine", _ENGINE_SETUP)
+def test_invalid_log_endpoint_skips_engine_logging_but_preserves_tracing(
+    tmp_path, engine
+):
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path, engine, log_endpoint="http://collector:4318"
+    )
+    assert _NATIVE_LOG_FLAGS[engine][0] not in launch["command_args"]
+    assert "SGLANG_LOG_REQUEST_HEADERS" not in launch["env"]
+    assert "--otlp-traces-endpoint" in launch["command_args"]
+
+
+@pytest.mark.parametrize("engine", _ENGINE_SETUP)
+@pytest.mark.parametrize(
+    "receiver,options,expected_endpoint",
+    [
+        ("builtin", {}, None),
+        ("builtin", {"local_trace_proxy": True}, _LOCAL_TRACE_PROXY),
+        ("tls", {}, None),
+        ("tls", {"local_trace_proxy": True}, _LOCAL_TRACE_PROXY),
+        ("plaintext", {}, _TRACE_COLLECTOR),
+        ("plaintext", {"local_trace_proxy": True}, _LOCAL_TRACE_PROXY),
+        ("tls", {"disable_tracing": True}, None),
+        ("tls", {"model_env": {"GPUSTACK_DISABLE_ENGINE_TRACING": "true"}}, None),
+    ],
+)
+def test_engine_tracing_requires_local_proxy_for_tls_collector(
+    tmp_path, monkeypatch, caplog, engine, receiver, options, expected_endpoint
+):
+    monkeypatch.delenv("GPUSTACK_RUN_DIR", raising=False)
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    if receiver == "builtin":
+        monkeypatch.setenv("GPUSTACK_RUN_DIR", str(tmp_path / "run"))
+    launch, injected = _capture_observable_engine_launch(
+        tmp_path,
+        engine,
+        traces=receiver != "builtin",
+        trace_tls=receiver == "tls",
+        **options,
+    )
+    arguments = launch["command_args"]
+    assert _NATIVE_LOG_FLAGS[engine][0] in arguments
+    if expected_endpoint is None:
+        assert "--otlp-traces-endpoint" not in arguments
+        assert "OTEL_SERVICE_NAME" not in launch["env"]
+        assert "--enable-trace" not in arguments
+    else:
+        assert (
+            arguments[arguments.index("--otlp-traces-endpoint") + 1]
+            == expected_endpoint
+        )
+    assert any("--otlp-traces-endpoint" in item for item in injected) is bool(
+        expected_endpoint
+    )
+    warnings = [m for m in caplog.messages if "Skipping automatic engine tracing" in m]
+    assert bool(warnings) is (expected_endpoint is None and not options)
+    if warnings:
+        assert "Restart the instance after the proxy recovers" in warnings[0]
+
+
+@pytest.mark.parametrize("engine", _ENGINE_SETUP)
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("logs", [False, True])
+def test_engine_observability_with_pd_recipe(tmp_path, engine, role, logs):
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path, engine, role=role, logs=logs
+    )
+    arguments = launch["command_args"]
+    assert arguments.count(_NATIVE_LOG_FLAGS[engine][0]) == int(logs)
+    assert arguments.count("--otlp-traces-endpoint") == 1
+    assert arguments[arguments.index("--otlp-traces-endpoint") + 1] == _TRACE_COLLECTOR
+    assert launch["env"]["OTEL_SERVICE_NAME"] == f"{engine}.{role}"
+    assert f"gpustack.engine_role={role}" in launch["env"]["OTEL_RESOURCE_ATTRIBUTES"]
+    if engine == "vllm":
+        value = arguments[arguments.index("--kv-transfer-config") + 1]
+        assert json.loads(value)["kv_role"] == (
+            "kv_producer" if role == "prefill" else "kv_consumer"
+        )
+    else:
+        assert arguments[arguments.index("--disaggregation-mode") + 1] == role
+        assert arguments.count("--enable-trace") == 1
+        assert launch["env"]["SGLANG_TRACE_LEVEL"] == "1"
+
+
+@pytest.mark.parametrize(
+    "engine,parameters,model_env,logs,traces",
+    [
+        ("vllm", ["--no_enable_log_requests"], {}, False, True),
+        ("vllm", ["--disable-log-requests"], {}, False, True),
+        ("vllm", ["--enable-log-outputs"], {}, False, True),
+        (
+            "vllm",
+            [],
+            {"VLLM_LOGGING_CONFIG_PATH": "/etc/vllm/logging.json"},
+            False,
+            True,
+        ),
+        ("vllm", ["--otlp_traces_endpoint=other:4317"], {}, True, False),
+        ("vllm", [], {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://other:4318"}, True, False),
+        ("vllm", [], {"OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf"}, True, False),
+        (
+            "vllm",
+            [],
+            {
+                "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+                "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "grpc",
+            },
+            True,
+            True,
+        ),
+        ("sglang", ["--log-requests-format=text"], {}, False, True),
+        ("sglang", [], {"SGLANG_LOG_REQUEST_HEADERS": "authorization"}, False, True),
+        ("sglang", [], {"SGLANG_TRACE_LEVEL": "3"}, True, True),
+        (
+            "sglang",
+            ["--enable-trace", "--otlp-traces-endpoint=other:4317"],
+            {},
+            True,
+            False,
+        ),
+        ("sglang", ["--enable-trace"], {}, True, False),
+        (
+            "sglang",
+            [],
+            {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://other:4318"},
+            True,
+            False,
+        ),
+        ("sglang", [], {"OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf"}, True, False),
+        (
+            "sglang",
+            [],
+            {"OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/protobuf"},
+            True,
+            False,
+        ),
+        (
+            "sglang",
+            [],
+            {
+                "OTEL_EXPORTER_OTLP_PROTOCOL": "http/protobuf",
+                "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "grpc",
+            },
+            True,
+            True,
+        ),
+        ("vllm", ["--config /etc/engine.yaml"], {}, False, False),
+        ("sglang", ["--config=/etc/engine.yaml"], {}, False, False),
+    ],
+)
+def test_engine_observability_respects_explicit_settings(
+    tmp_path, engine, parameters, model_env, logs, traces
+):
+    launch, injected = _capture_observable_engine_launch(
+        tmp_path, engine, parameters=parameters, model_env=model_env
+    )
+    assert any(_NATIVE_LOG_FLAGS[engine][0] in item for item in injected) is logs
+    assert any("--otlp-traces-endpoint" in item for item in injected) is traces
+    assert (_TRACE_COLLECTOR in launch["command_args"]) is traces
+    assert all(launch["env"].get(key) == value for key, value in model_env.items())
+
+
+@pytest.mark.parametrize("engine", _ENGINE_SETUP)
+def test_tls_collector_guard_preserves_explicit_engine_trace_settings(tmp_path, engine):
+    parameters = ["--otlp-traces-endpoint=custom:4317"]
+    if engine == "sglang":
+        parameters.append("--enable-trace")
+    model_env = {
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "https://custom:4317",
+        "OTEL_EXPORTER_OTLP_TRACES_INSECURE": "false",
+    }
+    launch, injected = _capture_observable_engine_launch(
+        tmp_path, engine, trace_tls=True, parameters=parameters, model_env=model_env
+    )
+    assert all(parameter in launch["command_args"] for parameter in parameters)
+    assert all(launch["env"].get(key) == value for key, value in model_env.items())
+    assert not any("--otlp-traces-endpoint" in item for item in injected)
+
+
+@pytest.mark.parametrize("engine", _ENGINE_SETUP)
+@pytest.mark.parametrize(
+    ("model_env", "expected"),
+    [
+        (
+            {
+                "OTEL_SERVICE_NAME": "custom-engine",
+                "OTEL_RESOURCE_ATTRIBUTES": "service.name=other-engine",
+            },
+            "custom-engine",
+        ),
+        (
+            {
+                "OTEL_RESOURCE_ATTRIBUTES": "team=inference, service.name=custom%20engine,gpustack.model_id=99"
+            },
+            "custom engine",
+        ),
+    ],
+)
+def test_engine_managed_tracing_preserves_configured_service_name(
+    tmp_path, engine, model_env, expected
+):
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path, engine, role="decode", logs=False, model_env=model_env
+    )
+    assert launch["env"].get("OTEL_SERVICE_NAME") == expected
+    attributes = set(launch["env"]["OTEL_RESOURCE_ATTRIBUTES"].split(","))
+    custom_attributes = set(model_env["OTEL_RESOURCE_ATTRIBUTES"].split(","))
+    assert (custom_attributes - {"gpustack.model_id=99"}) <= attributes
+    assert "gpustack.model_id=1" in attributes
+    assert "gpustack.model_id=99" not in attributes
+
+
+def test_sglang_managed_tracing_preserves_cli_service_name(tmp_path):
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path,
+        "sglang",
+        role="prefill",
+        logs=False,
+        parameters=["--otlp-service-name=custom-prefill"],
+    )
+    assert "--otlp-service-name=custom-prefill" in launch["command_args"]
+    assert "--enable-trace" in launch["command_args"]
+    assert "OTEL_SERVICE_NAME" not in launch["env"]
+
+
+@pytest.mark.parametrize(
+    "engine,overrides",
+    [
+        ("vllm", {"run_command": "custom-serve /models/llm"}),
+        ("sglang", {"entrypoint": ["custom-serve"]}),
+    ],
+)
+def test_engine_observability_preserves_custom_launches(tmp_path, engine, overrides):
+    launch, _ = _capture_observable_engine_launch(tmp_path, engine, **overrides)
+    assert _NATIVE_LOG_FLAGS[engine][0] not in launch["command_args"]
+    assert "--otlp-traces-endpoint" not in launch["command_args"]
+
+
+@pytest.mark.parametrize(
+    "engine,overrides,logs,traces",
+    [
+        # vLLM logging requires >= 0.10.1; tracing requires managed runner >= 0.17.0.
+        (
+            "vllm",
+            {"version_override": "0.9.1", "device_info": ("cann", "8.2", "910b")},
+            False,
+            False,
+        ),
+        (
+            "vllm",
+            {"version_override": "0.10.0", "device_info": ("cann", "8.2", "310p")},
+            False,
+            False,
+        ),
+        ("vllm", {"version_override": "0.10.2"}, True, False),
+        ("vllm", {"version_override": "0.16.0"}, True, False),
+        ("vllm", {"version_override": "0.17.1"}, True, True),
+        ("vllm", {"version_override": "0.31.0"}, True, True),
+        # SGLang logging requires >= 0.5.9; tracing requires managed runner >= 0.5.12.
+        ("sglang", {"version_override": "0.5.5.post3"}, False, False),
+        ("sglang", {"version_override": "0.5.6.post2"}, False, False),
+        ("sglang", {"version_override": "0.5.7"}, False, False),
+        ("sglang", {"version_override": "0.5.8.post1"}, False, False),
+        ("sglang", {"version_override": "0.5.9"}, True, False),
+        (
+            "sglang",
+            {
+                "version_override": "0.5.12.post1",
+                "device_info": ("cann", "8.5", "910b"),
+            },
+            True,
+            True,
+        ),
+        ("sglang", {"version_override": "0.5.21"}, True, True),
+        # Custom images keep version-compatible request logging when version is known,
+        # but never auto-inject OTel tracing because OTel packages are unverified.
+        (
+            "vllm",
+            {"image_override": "third-party/runner:cuda13.0-vllm0.32.0"},
+            True,
+            False,
+        ),
+        (
+            "sglang",
+            {"image_override": "third-party/runner:cuda13.0-sglang0.5.22"},
+            True,
+            False,
+        ),
+        (
+            "vllm",
+            {"backend_version_image": "custom-registry/vllm:0.32.0"},
+            True,
+            False,
+        ),
+        (
+            "sglang",
+            {"backend_version_image": "custom-registry/sglang:0.5.22"},
+            True,
+            False,
+        ),
+        (
+            "vllm",
+            {"image_override": "third-party/vllm:custom", "version_override": "custom"},
+            False,
+            False,
+        ),
+        (
+            "sglang",
+            {
+                "image_override": "third-party/sglang:custom",
+                "version_override": "0.5.9rc0",
+            },
+            False,
+            False,
+        ),
+    ],
+)
+def test_engine_observability_version_and_runner_gates(
+    tmp_path, engine, overrides, logs, traces
+):
+    launch, injected = _capture_observable_engine_launch(tmp_path, engine, **overrides)
+    arguments = launch["command_args"]
+    assert all(flag in arguments for flag in _NATIVE_LOG_FLAGS[engine]) is logs
+    assert ("--otlp-traces-endpoint" in arguments) is traces
+    assert (_TRACE_COLLECTOR in arguments) is traces
+    assert any("--otlp-traces-endpoint" in item for item in injected) is traces
+
+
+def test_engine_trace_endpoint_comes_from_worker_config(tmp_path, monkeypatch):
+    monkeypatch.setenv("GPUSTACK_TRACE_OTLP_ENDPOINT", " [2001:db8::1]:4317 ")
+    assert Config(data_dir=str(tmp_path)).trace_otlp_endpoint == "[2001:db8::1]:4317"
+    monkeypatch.setenv("GPUSTACK_TRACE_OTLP_ENDPOINT", " ")
+    assert Config(data_dir=str(tmp_path)).trace_otlp_endpoint is None
+    with pytest.raises(ValueError, match="OTLP/gRPC host:port"):
+        Config(
+            data_dir=str(tmp_path),
+            trace_otlp_endpoint="http://collector:4318/v1/traces",
+        )
 
 
 @pytest.mark.parametrize(
@@ -1181,7 +1712,11 @@ def test_flatten_backend_param_with_format_conversion(
     [
         (None, None, []),
         ([], "0.15.2", []),
+        ([], "0.16.0rc1", []),
+        ([], "0.16.0rc1-cu128-custom", []),
+        ([], "0.17.0-cu128-custom", ["--disable-access-log-for-endpoints", "/metrics"]),
         ([], "0.16.0", ["--disable-access-log-for-endpoints", "/metrics"]),
+        ([], "0.16.0-custom", ["--disable-access-log-for-endpoints", "/metrics"]),
         (
             ["--disable-access-log-for-endpoints=/health,/metrics"],
             "0.16.0",
@@ -1204,8 +1739,15 @@ def test_vllm_access_log_arguments(backend_parameters, backend_version, expected
     "backend_parameters, backend_version, expected",
     [
         (None, None, []),
+        ([], "nightly", []),
         ([], "0.5.8", []),
+        ([], "0.5.8.post1.dev1", []),
         ([], "0.5.8.post1", ["--uvicorn-access-log-exclude-prefixes", "/metrics"]),
+        (
+            [],
+            "0.5.8.post1-CUSTOM",
+            ["--uvicorn-access-log-exclude-prefixes", "/metrics"],
+        ),
         (
             ["--uvicorn-access-log-exclude-prefixes=/health"],
             "0.5.8.post1",
@@ -1233,6 +1775,8 @@ def test_sglang_access_log_arguments(backend_parameters, backend_version, expect
         ([], "0.9.0", []),
         # At/after the cutoff: injected.
         ([], "0.9.0.1", ["--enable-prompt-tokens-details"]),
+        ([], "0.9.0.1-custom", ["--enable-prompt-tokens-details"]),
+        ([], "0.16.0rc1-cu128-custom", ["--enable-prompt-tokens-details"]),
         ([], "0.10.0", ["--enable-prompt-tokens-details"]),
         # User explicitly opted in: do not duplicate.
         (["--enable-prompt-tokens-details"], "0.10.0", []),
@@ -1255,8 +1799,13 @@ def test_vllm_cache_report_arguments(backend_parameters, backend_version, expect
         (None, None, []),
         # Below the v0.3.4 cutoff: skipped.
         ([], "0.3.3", []),
+        ([], "0.3.4rc1", []),
+        ([], "0.3.4rc1-custom", []),
+        ([], "nightly", []),
         # At/after the cutoff: injected.
         ([], "0.3.4", ["--enable-cache-report"]),
+        ([], "0.3.4-custom", ["--enable-cache-report"]),
+        ([], "0.3.4-cu126-custom", ["--enable-cache-report"]),
         ([], "0.5.8.post1", ["--enable-cache-report"]),
         # User already passed it: do not duplicate.
         (["--enable-cache-report"], "0.5.8.post1", []),
@@ -1270,21 +1819,28 @@ def test_sglang_cache_report_arguments(backend_parameters, backend_version, expe
 
 
 @pytest.mark.parametrize(
-    "backend_version, expected_error, expected_message",
+    "backend_name, backend_version, expected_error, expected_message",
     [
-        (None, RuntimeError, "workload setup reached"),
-        ("0.5.4", ValueError, "do not support Diffusion models"),
-        ("0.5.4-custom", RuntimeError, "workload setup reached"),
-        ("0.5.6", RuntimeError, "workload setup reached"),
+        (BackendEnum.SGLANG, None, RuntimeError, "workload setup reached"),
+        (BackendEnum.SGLANG, "0.5.4", ValueError, "do not support Diffusion models"),
+        (BackendEnum.SGLANG, "0.5.4-custom", RuntimeError, "workload setup reached"),
+        (BackendEnum.SGLANG, "0.5.6", RuntimeError, "workload setup reached"),
+        ("vendor-sglang", "0.5.4", RuntimeError, "workload setup reached"),
     ],
 )
 def test_sglang_diffusion_checks_only_known_backend_versions(
-    backend_version, expected_error, expected_message
+    backend_name, backend_version, expected_error, expected_message
 ):
     backend = SGLangServer.__new__(SGLangServer)
     backend.is_diffusion = True
     backend._model = types.SimpleNamespace(
-        backend_version=backend_version, image_name=None
+        backend=backend_name, backend_version=backend_version, image_name=None
+    )
+    backend.inference_backend = InferenceBackend(
+        backend_name=backend_name,
+        backend_family=(
+            BackendEnum.SGLANG if backend_name != BackendEnum.SGLANG else None
+        ),
     )
 
     def reach_workload_setup(*args):
@@ -1319,11 +1875,14 @@ def test_sglang_diffusion_checks_only_known_backend_versions(
         "zero-bounds",
     ],
 )
+@pytest.mark.parametrize("backend_name", [BackendEnum.SGLANG, "vendor-sglang"])
 def test_sglang_ngram_match_length_arguments(
-    backend_version, supports_bounds, min_length, max_length, caplog
+    backend_version, supports_bounds, min_length, max_length, caplog, backend_name
 ):
+    supports_bounds = supports_bounds and backend_name == BackendEnum.SGLANG
     backend = SGLangServer.__new__(SGLangServer)
     backend._model = types.SimpleNamespace(
+        backend=backend_name,
         backend_version=backend_version,
         backend_parameters=[],
         speculative_config=SpeculativeConfig(
@@ -1359,10 +1918,98 @@ def test_sglang_ngram_match_length_arguments(
         assert f"ngram_max_match_length={max_length}" in message
         assert "--speculative-ngram-min-match-window-size" in message
         assert "--speculative-ngram-max-match-window-size" in message
-        assert f"backend version: {backend_version or 'unknown'}" in message
+        reported_version = (
+            backend_version if backend_name == BackendEnum.SGLANG else None
+        )
+        assert f"backend version: {reported_version or 'unknown'}" in message
         assert "SGLang's own n-gram defaults" in message
     else:
         assert not caplog.records
+
+
+@pytest.mark.parametrize(
+    "config, draft_path, expected",
+    [
+        pytest.param(
+            dict(algorithm="mtp", num_draft_tokens=3),
+            None,
+            {"method": "mtp", "num_speculative_tokens": 3},
+            id="known-algorithm",
+        ),
+        pytest.param(
+            dict(algorithm="dflash", draft_model="org/Draft", num_draft_tokens=7),
+            "/cache/org/Draft",
+            {
+                "method": "dflash",
+                "num_speculative_tokens": 7,
+                "model": "/cache/org/Draft",
+            },
+            id="vllm-own-method",
+        ),
+        pytest.param(
+            dict(draft_model="org/Draft.speculator", num_draft_tokens=5),
+            "/cache/org/Draft.speculator",
+            {"num_speculative_tokens": 5, "model": "/cache/org/Draft.speculator"},
+            id="method-from-draft-config",
+        ),
+        pytest.param(dict(num_draft_tokens=5), None, None, id="nothing-to-run"),
+    ],
+)
+def test_vllm_speculative_arguments(config, draft_path, expected):
+    backend = VLLMServer.__new__(VLLMServer)
+    backend._model = types.SimpleNamespace(
+        speculative_config=SpeculativeConfig(enabled=True, **config)
+    )
+    backend._draft_model_path = draft_path
+
+    arguments = backend._get_speculative_arguments()
+
+    if expected is None:
+        assert arguments == []
+    else:
+        assert arguments[0] == "--speculative-config"
+        assert json.loads(arguments[1]) == expected
+
+
+@pytest.mark.parametrize(
+    "algorithm, parameters, expected",
+    [
+        pytest.param(
+            "eagle3",
+            [],
+            ["--speculative-algorithm", "EAGLE3", "--speculative-num-steps", "5"],
+            id="known-takes-default-steps",
+        ),
+        pytest.param(
+            "eagle3",
+            ["--speculative-num-steps=3"],
+            ["--speculative-algorithm", "EAGLE3"],
+            id="steps-set-in-parameters",
+        ),
+        pytest.param(
+            "dflash",
+            [],
+            ["--speculative-algorithm", "DFLASH"],
+            id="sglang-own-takes-no-default-steps",
+        ),
+    ],
+)
+def test_sglang_speculative_algorithm_arguments(algorithm, parameters, expected):
+    backend = SGLangServer.__new__(SGLangServer)
+    backend._model = types.SimpleNamespace(
+        backend="SGLang",
+        backend_version="0.5.23",
+        backend_parameters=parameters,
+        speculative_config=SpeculativeConfig(enabled=True, algorithm=algorithm),
+    )
+    backend._pretrained_config = types.SimpleNamespace(architectures=[])
+    backend._draft_model_path = None
+
+    arguments = backend._get_speculative_arguments()
+
+    assert arguments[: len(expected)] == expected
+    if "--speculative-num-steps" not in expected:
+        assert "--speculative-num-steps" not in arguments
 
 
 CACHE_ENV_BACKENDS = [
@@ -1417,6 +2064,7 @@ def _vllm_backend_with_kv_cache(
 ):
     backend = VLLMServer.__new__(VLLMServer)
     backend._model = types.SimpleNamespace(
+        backend=BackendEnum.VLLM,
         extended_kv_cache=extended_kv_cache,
         backend_version=backend_version,
         image_name=None,
@@ -1440,13 +2088,14 @@ def _vllm_backend_claiming(worker_id, instance_worker_id, vram, subordinates=())
         worker_id=instance_worker_id,
         computed_resource_claim=types.SimpleNamespace(vram=vram),
         distributed_servers=types.SimpleNamespace(
+            workloads=None,
             subordinate_workers=[
                 types.SimpleNamespace(
                     worker_id=sub_worker_id,
                     computed_resource_claim=types.SimpleNamespace(vram=sub_vram),
                 )
                 for sub_worker_id, sub_vram in subordinates
-            ]
+            ],
         ),
     )
     return backend
@@ -1474,11 +2123,9 @@ def test_vllm_shared_kv_cache_injected_applies_snapshot_env_and_args():
     )
 
     env = {}
-    backend._set_lmcache_env(env)
+    backend._set_extended_kv_cache_env(env)
     # Snapshot env is applied verbatim; local CPU cache sizing does not fire.
     assert env == {"MOONCAKE_CONFIG_PATH": "/etc/mooncake.json"}
-    assert "LMCACHE_MAX_LOCAL_CPU_SIZE" not in env
-    assert "LMCACHE_CHUNK_SIZE" not in env
 
     # The snapshot is applied verbatim — provider-specific knowledge
     # (e.g. LMCache's --shutdown-timeout) lives in the catalog args.
@@ -1503,7 +2150,7 @@ def test_vllm_shared_kv_cache_not_injected_starts_without_cache(cache_config):
     )
 
     env = {}
-    backend._set_lmcache_env(env)
+    backend._set_extended_kv_cache_env(env)
     assert env == {}
 
     assert backend._build_extended_kv_cache_arguments(None) == []
@@ -1526,7 +2173,7 @@ def test_vllm_shared_kv_cache_has_no_worker_vendor_gate():
     backend._get_device_info = lambda: ("cann", None, None)
 
     env = {}
-    backend._set_lmcache_env(env)
+    backend._set_extended_kv_cache_env(env)
     assert env == {"PYTHONHASHSEED": "0"}
     assert backend._build_extended_kv_cache_arguments(None) == [
         "--kv-transfer-config",
@@ -1534,15 +2181,414 @@ def test_vllm_shared_kv_cache_has_no_worker_vendor_gate():
     ]
 
 
-def test_vllm_legacy_local_kv_cache_behavior_unchanged():
-    # A config without an explicit mode is local: LMCache env sizing and the
-    # LMCache connector args apply as before.
+@pytest.mark.parametrize(
+    "device_info, backend_version",
+    [
+        (("cuda", None, None), "0.33.0"),
+        (("cuda", None, None), "0.34.0"),
+        (("rocm", None, None), "0.33.0"),
+        (("rocm", None, None), "0.34.0"),
+        (("cann", None, "Ascend910B3"), "0.23.0"),
+        (("cann", None, "Ascend910B3"), "0.32.0"),
+        (("cann", None, "Ascend910B3"), "0.32.0-custom"),
+        (("cann", None, "Ascend910B3"), "V0.32.0-custom"),
+    ],
+)
+def test_vllm_local_kv_cache_wires_simple_cpu_offload_connector(
+    device_info, backend_version, caplog
+):
+    """SimpleCPUOffloadConnector takes a per-rank size and no extra env vars.
+    A worker budget of 4 GiB over two cards gives each rank 2 GiB."""
+    caplog.set_level(logging.WARNING)
     backend = _vllm_backend_with_kv_cache(
-        ExtendedKVCacheConfig(enabled=True, ram_size=4, chunk_size=256)
+        ExtendedKVCacheConfig(enabled=True, ram_size=4, chunk_size=256),
+        device_info=device_info,
+        backend_version=backend_version,
+        gpu_count=2,
     )
 
     env = {}
-    backend._set_lmcache_env(env)
+    backend._set_extended_kv_cache_env(env)
+    assert env == {}
+
+    assert backend._build_extended_kv_cache_arguments(None) == [
+        "--kv-transfer-config",
+        '{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both",'
+        '"kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":2147483648}}',
+    ]
+    assert "Cache chunk size does not apply" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "vendor, version, cards, generated, params, engine_gib",
+    [
+        ("cann", "0.34.0", 1, [], [], 8),
+        ("cann", "0.34.0-custom", 1, [], [], 8),
+        ("cann", "0.34.0-rc1", 1, [], [], 8),
+        ("cann", "0.34.0-rc1-custom", 1, [], [], 8),
+        ("cann", "nightly-custom", 1, [], [], 8),
+        ("cann", "vllm-ascend-0.34.0-custom", 1, [], [], 8),
+        ("ascend", "0.34.0rc1", 2, ["--tensor-parallel-size", "2"], [], 8),
+        ("cann", "0.34.0", 4, ["--tp", "4"], ["--tensor_parallel_size=2", "--dp 2"], 4),
+        ("cann", "0.35.0", 4, [], ["--tp=2", "--pcp=2"], 8),
+        ("cann", "0.34.0", 2, ["--tp", "4"], [], 16),
+    ],
+)
+def test_ascend_offloading_connector_uses_one_engine_budget(
+    vendor, version, cards, generated, params, engine_gib
+):
+    """Each DP engine gets the sum of its TP and PCP ranks' shares."""
+    backend = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_size=8),
+        device_info=(vendor, None, "Ascend910B3"),
+        backend_version=version,
+        gpu_count=cards,
+    )
+    backend._model.backend_parameters = params
+    ctx = types.SimpleNamespace(generated_arguments=generated)
+    env = {}
+    backend._set_extended_kv_cache_env(env)
+    assert env == {}
+    flag, config = backend._build_extended_kv_cache_arguments(ctx)
+    assert flag == "--kv-transfer-config"
+    assert json.loads(config) == {
+        "kv_connector": "OffloadingConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "cpu_bytes_to_use": engine_gib * 1024**3,
+            "offload_prompt_only": False,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "version,parameters,expected_connector",
+    [
+        ("0.34.0", ["--config config.yaml", "--tensor-parallel-size 1"], None),
+        ("0.34.0", ["--config=config.yaml", "--tp=3"], None),
+        (
+            "0.34.0",
+            ["--pipeline-parallel-size=1", "--config config.yaml", "--tp=3"],
+            "OffloadingConnector",
+        ),
+        (
+            "nightly-custom",
+            [
+                "--config config.yaml",
+                "--kv-transfer-config",
+                '{"kv_connector":"CustomConnector","kv_role":"kv_both"}',
+            ],
+            "CustomConnector",
+        ),
+        ("0.34.0", ["--pipeline-parallel-size {{gpu_count}}"], None),
+        ("V0.32.0-custom", ["--pipeline-parallel-size {{gpu_count}}"], None),
+        ("0.34.0", ["--tensor-parallel-size={{gpu_count}}"], "OffloadingConnector"),
+        ("0.34.0", ["--pp={{gpu_count}}", "--pp=1", "--tp=3"], "OffloadingConnector"),
+        ("0.35.0-custom", ["--pp={{gpu_count}}"], None),
+        (
+            "nightly-custom",
+            [
+                "--pp={{gpu_count}}",
+                "--kv-transfer-config",
+                '{"kv_connector":"CustomConnector","kv_role":"kv_both"}',
+            ],
+            "CustomConnector",
+        ),
+    ],
+)
+def test_ascend_cache_uses_rendered_command_arguments(
+    version, parameters, expected_connector
+):
+    backend = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_size=3),
+        device_info=("cann", None, "Ascend910B3"),
+        backend_version=version,
+    )
+    backend.inference_backend = None
+    backend._model_path = "/models/llm"
+    backend._model.name = "llm"
+    backend._model.backend_parameters = parameters
+    backend._model.categories = [CategoryEnum.LLM]
+    backend._model.speculative_config = None
+    backend._model_instance = types.SimpleNamespace(
+        model_name="llm",
+        distributed_servers=None,
+        gpu_indexes=[0, 1, 2],
+        ports=[4000],
+        computed_resource_claim=None,
+        mounted_loras=None,
+    )
+    backend._get_speculative_arguments = lambda: []
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(index=i, vendor="ascend", arch_family="Ascend910B3")
+        for i in range(3)
+    ]
+
+    args, _ = backend._build_command_args(port=4000, is_distributed=False)
+    assert parameters[0].replace("{{gpu_count}}", "3") in " ".join(args)
+    if expected_connector is None:
+        assert "--kv-transfer-config" not in args
+        return
+    assert args.count("--kv-transfer-config") == 1
+    config = json.loads(args[args.index("--kv-transfer-config") + 1])
+    assert config["kv_connector"] == expected_connector
+    if expected_connector == "OffloadingConnector":
+        assert config["kv_connector_extra_config"]["cpu_bytes_to_use"] == 3 * 1024**3
+
+
+@pytest.mark.parametrize(
+    "version,params,generated",
+    [
+        ("0.32.0", ["--pp=3"], []),
+        ("0.32.0", [], ["--config", "/models/serve.yaml"]),
+        ("0.34.0", ["--config=serve.yaml", "--pp=2"], []),
+        ("0.34.0", ["--pp=3"], []),
+        ("0.34.0-rc1-custom", [], ["--pipeline-parallel-size", "2"]),
+        (None, ["-pp", "2"], []),
+    ],
+)
+def test_ascend_offloading_skips_pipeline_parallelism(
+    version, params, generated, caplog
+):
+    """Per-stage CPU block counts can differ even with equal memory budgets."""
+    backend = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_size=3),
+        device_info=("cann", None, "Ascend910B3"),
+        backend_version=version,
+    )
+    backend._model.backend_parameters = params
+    ctx = types.SimpleNamespace(generated_arguments=generated)
+    assert backend._build_extended_kv_cache_arguments(ctx) == []
+    assert "Skipping automatic KV cache offload" in caplog.text
+    assert "pipeline parallelism" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "worker_id,executor,parallelism,engine_gib",
+    [
+        (1, "mp", ["--tp=2"], 64),
+        (2, "mp", ["--tp=2"], 64),
+        (1, "ray", ["--tp=1", "--dp=2"], 32),
+        (1, "mp", ["--tp=1", "--dp=2", "--data-parallel-backend=ray"], 32),
+        (1, "mp", ["--tp=1", "--dp=2"], 48),
+        (2, "mp", ["--tp=1", "--dp=2"], 32),
+    ],
+)
+def test_ascend_cross_node_cache_budget(worker_id, executor, parallelism, engine_gib):
+    """A shared engine or Ray config must fit the smallest worker's claim."""
+    gib = 1024**3
+    backend = _vllm_backend_claiming(
+        worker_id, 1, {0: 24 * gib}, subordinates=[(2, {0: 16 * gib})]
+    )
+    backend._model = types.SimpleNamespace(
+        backend=BackendEnum.VLLM,
+        backend_version="0.34.0",
+        backend_parameters=[f"--distributed-executor-backend={executor}", *parallelism],
+        extended_kv_cache=ExtendedKVCacheConfig(enabled=True, ram_ratio=2),
+    )
+    backend._model_instance.gpu_indexes = [0]
+    backend._model_instance.distributed_servers.subordinate_workers[0].gpu_indexes = [0]
+    backend._get_selected_gpu_devices = lambda: [types.SimpleNamespace(index=0)]
+
+    _, config = backend._build_local_kv_cache_arguments("cann", "Ascend910B3")
+    extra = json.loads(config)["kv_connector_extra_config"]
+    assert extra["cpu_bytes_to_use"] == engine_gib * gib
+
+
+@pytest.mark.parametrize("mode", ["external", "hybrid"])
+@pytest.mark.parametrize("worker_id,engine_gib", [(7, 8), (8, 16)])
+def test_ascend_offloading_uses_managed_launch_topology(mode, worker_id, engine_gib):
+    """An 8+4 allocation runs two TP4 replicas on the head and one on the follower."""
+    from gpustack.schemas.models import ModelInstanceSubordinateWorker
+
+    backend = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_size=16),
+        device_info=("cann", None, "Ascend910B3"),
+        backend_version="0.34.0",
+        gpu_count=8 if worker_id == 7 else 4,
+    )
+    backend._model.backend_parameters = [f"--data-parallel-{mode}-lb"]
+    backend._worker.id = worker_id
+    backend._model_instance.worker_id = 7
+    backend._model_instance.gpu_indexes = list(range(8))
+    backend._model_instance.distributed_servers = DistributedServers(
+        workloads=[],
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(worker_id=8, gpu_indexes=list(range(4)))
+        ],
+    )
+    ctx = types.SimpleNamespace(generated_arguments=["--tensor-parallel-size", "8"])
+    _, config = backend._build_extended_kv_cache_arguments(ctx)
+    extra = json.loads(config)["kv_connector_extra_config"]
+    assert extra["cpu_bytes_to_use"] == engine_gib * 1024**3
+
+
+@pytest.mark.parametrize("mode", ["external", "hybrid"])
+@pytest.mark.parametrize(
+    "provisional", [["--pipeline-parallel-size", "2"], ["--config", "config.yaml"]]
+)
+def test_ascend_offload_matches_final_managed_command(mode, provisional):
+    from gpustack.utils.command import find_parameter
+
+    backend, plan = _external_backend(vendor="Huawei")
+    backend._model.backend = BackendEnum.VLLM
+    backend._model.backend_version = "0.34.0"
+    backend._model.extended_kv_cache = ExtendedKVCacheConfig(enabled=True, ram_size=8)
+    backend._model.backend_parameters = [
+        f"--data-parallel-{mode}-lb",
+        "--data-parallel-size=2",
+    ]
+    backend._get_device_info = lambda: ("cann", None, "Ascend910B3")
+    backend._model_instance.gpu_indexes = [1, 3, 5, 7]
+    backend._model_instance.named_ports["_vllm_external_api"] = PortBand(
+        base=40000, count=1 if mode == "hybrid" else 2
+    )
+    command = ["vllm", "serve"]
+    args = ["/models/moe", *provisional]
+    ctx = types.SimpleNamespace(entrypoint=command, generated_arguments=args)
+    args.extend(backend._build_extended_kv_cache_arguments(ctx))
+    args.extend(backend._model.backend_parameters)
+    container = plan.containers[0]
+    if mode == "external":
+        backend._configure_external_workload(plan, command, args)
+        tasks = next(
+            f.content for f in container.files if f.path.endswith("tasks.json")
+        )
+        commands = [t["argv"] for t in json.loads(tasks)["tasks"]]
+    else:
+        backend._configure_hybrid_workload(plan, command, args)
+        commands = [container.execution.command + (container.execution.args or [])]
+
+    assert len(commands) == (2 if mode == "external" else 1)
+    for argv in commands:
+        assert find_parameter(argv, ["pipeline-parallel-size"], tokenized=True) == "1"
+        assert find_parameter(argv, ["tensor-parallel-size"], tokenized=True) == "2"
+        config = json.loads(argv[argv.index("--kv-transfer-config") + 1])
+        assert config["kv_connector"] == "OffloadingConnector"
+        assert config["kv_connector_extra_config"]["cpu_bytes_to_use"] == 4 * 1024**3
+
+
+def test_ascend_offloading_connector_requires_positive_capacity(caplog):
+    backend = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_ratio=None),
+        device_info=("cann", None, "Ascend910B3"),
+        backend_version="0.34.0",
+    )
+    assert backend._build_extended_kv_cache_arguments(None) == []
+    assert "OffloadingConnector requires a positive" in caplog.text
+
+
+def test_vllm_local_kv_cache_divides_ram_by_whole_card_count_when_gpu_indexes_none():
+    """Whole-card InstanceType placements leave gpu_indexes=None so
+    _get_selected_gpu_devices() is empty; per-rank sizing must divide by the
+    scheduled whole-card count rather than falling back to 1 rank."""
+    backend = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_size=4),
+        device_info=("cuda", None, None),
+        backend_version="0.34.0",
+        gpu_count=0,
+    )
+    backend._worker = types.SimpleNamespace(id=1, ip="10.0.0.7")
+    backend._model_instance = types.SimpleNamespace(
+        worker_id=1,
+        cache_config=None,
+        gpu_indexes=None,
+        distributed_servers=None,
+        computed_resource_claim=types.SimpleNamespace(
+            vram={0: 10**9, 1: 10**9, 2: 10**9, 3: 10**9}
+        ),
+    )
+
+    assert backend._build_extended_kv_cache_arguments(None) == [
+        "--kv-transfer-config",
+        '{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both",'
+        '"kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":1073741824}}',
+    ]
+
+
+def test_vllm_local_kv_cache_whole_card_subordinate_uses_own_claim():
+    """On a subordinate worker with gpu_indexes=None, per-rank sizing uses that
+    subordinate worker's own whole-card claim count."""
+    backend = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_size=4),
+        device_info=("cuda", None, None),
+        backend_version="0.34.0",
+        gpu_count=0,
+    )
+    backend._worker = types.SimpleNamespace(id=2, ip="10.0.0.8")
+    backend._model_instance = types.SimpleNamespace(
+        worker_id=1,
+        cache_config=None,
+        gpu_indexes=None,
+        computed_resource_claim=types.SimpleNamespace(
+            vram={0: 10**9, 1: 10**9, 2: 10**9, 3: 10**9}
+        ),
+        distributed_servers=types.SimpleNamespace(
+            subordinate_workers=[
+                types.SimpleNamespace(
+                    worker_id=2,
+                    computed_resource_claim=types.SimpleNamespace(
+                        vram={0: 10**9, 1: 10**9}
+                    ),
+                )
+            ]
+        ),
+    )
+
+    assert backend._build_extended_kv_cache_arguments(None) == [
+        "--kv-transfer-config",
+        '{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both",'
+        '"kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":2147483648}}',
+    ]
+
+
+def test_vllm_local_kv_cache_subordinate_without_claim_defaults_to_one_rank():
+    """On a subordinate worker with gpu_indexes=None and no populated VRAM
+    claim, per-rank sizing falls back to 1 rank instead of reading the head
+    worker's VRAM claim."""
+    backend = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_size=4),
+        device_info=("cuda", None, None),
+        backend_version="0.34.0",
+        gpu_count=0,
+    )
+    backend._worker = types.SimpleNamespace(id=2, ip="10.0.0.8")
+    backend._model_instance = types.SimpleNamespace(
+        worker_id=1,
+        cache_config=None,
+        gpu_indexes=None,
+        computed_resource_claim=types.SimpleNamespace(
+            vram={0: 10**9, 1: 10**9, 2: 10**9, 3: 10**9}
+        ),
+        distributed_servers=types.SimpleNamespace(
+            subordinate_workers=[
+                types.SimpleNamespace(
+                    worker_id=2,
+                    computed_resource_claim=None,
+                )
+            ]
+        ),
+    )
+
+    assert backend._build_extended_kv_cache_arguments(None) == [
+        "--kv-transfer-config",
+        '{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both",'
+        '"kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":4294967296}}',
+    ]
+
+
+@pytest.mark.parametrize("device_info", [("cuda", None, None), ("rocm", None, None)])
+def test_vllm_legacy_local_kv_cache_retains_lmcache_below_0_33(device_info):
+    """Existing CUDA/ROCm deployments pinned below vLLM 0.33.0 keep
+    LMCacheConnectorV1 and its LMCACHE_* sizing environment variables."""
+    backend = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_size=4, chunk_size=256),
+        device_info=device_info,
+        backend_version="0.32.0",
+    )
+
+    env = {}
+    backend._set_extended_kv_cache_env(env)
     assert env == {
         "LMCACHE_CHUNK_SIZE": "256",
         "LMCACHE_MAX_LOCAL_CPU_SIZE": "4",
@@ -1554,46 +2600,23 @@ def test_vllm_legacy_local_kv_cache_behavior_unchanged():
     ]
 
 
-def test_vllm_local_kv_cache_ram_ratio_sizes_from_vram_claim():
-    backend = _vllm_backend_with_kv_cache(
-        ExtendedKVCacheConfig(enabled=True, ram_ratio=1.5),
-        vram_claim=8 * 1024**3,
-    )
-
-    env = {}
-    backend._set_lmcache_env(env)
-    assert env == {"LMCACHE_MAX_LOCAL_CPU_SIZE": "12"}
-
-
-def test_vllm_ascend_local_kv_cache_wires_npu_offload_connector():
-    """Ascend has no LMCache build, so local mode carries its sizing in
-    vllm-ascend's own connector instead of the LMCache variables. The
-    configured size is the worker's, so 4 GiB over 2 cards is 2 GiB a rank."""
-    backend = _vllm_backend_with_kv_cache(
-        ExtendedKVCacheConfig(enabled=True, ram_size=4, chunk_size=256),
-        device_info=("cann", None, "Ascend910B3"),
-        backend_version="0.23.0",
-        gpu_count=2,
-    )
-
-    env = {}
-    backend._set_lmcache_env(env)
-    assert env == {}
-
-    assert backend._build_extended_kv_cache_arguments(None) == [
-        "--kv-transfer-config",
-        '{"kv_connector":"SimpleCPUOffloadConnector","kv_role":"kv_both",'
-        '"kv_connector_extra_config":{"cpu_bytes_to_use_per_rank":2147483648}}',
-    ]
-
-
-def test_vllm_ascend_local_kv_cache_ram_ratio_sizes_from_vram_claim():
+@pytest.mark.parametrize(
+    "device_info, backend_version",
+    [
+        (("cuda", None, None), "0.34.0"),
+        (("rocm", None, None), "0.34.0"),
+        (("cann", None, "Ascend910B3"), "0.23.0"),
+    ],
+)
+def test_vllm_local_kv_cache_ram_ratio_sizes_from_vram_claim(
+    device_info, backend_version
+):
     """The ratio scales this worker's claim, and the per-rank share carries
     it independently of the engine's parallelism."""
     backend = _vllm_backend_with_kv_cache(
         ExtendedKVCacheConfig(enabled=True, ram_ratio=2.0),
-        device_info=("cann", None, "Ascend910B3"),
-        backend_version="0.23.0",
+        device_info=device_info,
+        backend_version=backend_version,
         vram_claim=6 * 1024**3,
         gpu_count=4,
     )
@@ -1605,13 +2628,22 @@ def test_vllm_ascend_local_kv_cache_ram_ratio_sizes_from_vram_claim():
     ]
 
 
-def test_vllm_ascend_local_kv_cache_without_a_size_leaves_the_capacity_default():
-    """Neither size nor ratio: the connector still runs, on its own default,
-    the way LMCache does on the CUDA path."""
+@pytest.mark.parametrize(
+    "device_info, backend_version",
+    [
+        (("cuda", None, None), "0.34.0"),
+        (("rocm", None, None), "0.34.0"),
+        (("cann", None, "Ascend910B3"), "0.23.0"),
+    ],
+)
+def test_vllm_local_kv_cache_without_a_size_leaves_the_capacity_default(
+    device_info, backend_version
+):
+    """Neither size nor ratio: the connector still runs on its own default."""
     backend = _vllm_backend_with_kv_cache(
         ExtendedKVCacheConfig(enabled=True, ram_ratio=None, ram_size=None),
-        device_info=("cann", None, "Ascend910B3"),
-        backend_version="0.23.0",
+        device_info=device_info,
+        backend_version=backend_version,
     )
 
     assert backend._build_extended_kv_cache_arguments(None) == [
@@ -1643,15 +2675,71 @@ def test_vllm_total_vram_claim_tolerates_a_claim_without_vram():
 
 
 @pytest.mark.parametrize(
-    "device_info, backend_version",
+    "device_info, backend_version, backend_parameters, extra_arguments",
     [
         # 310P carries no KV offload component in the runner image.
-        (("cann", None, "Ascend310P3"), "0.23.0"),
-        # The NPU connector predates neither: it lands in vLLM Ascend 0.21.0.
-        (("cann", None, "Ascend910B3"), "0.20.0"),
+        (("cann", None, "Ascend310P3"), "0.23.0", None, None),
+        # Ascend requires vLLM Ascend >= 0.21.0.
+        (("cann", None, "Ascend910B3"), "0.20.0", None, None),
+        (("cann", None, "Ascend910B3"), "V0.20.0-custom", None, None),
+        # Pipeline parallelism on SimpleCPUOffloadConnector requires vLLM >= 0.33.0.
+        (
+            ("cann", None, "Ascend910B3"),
+            "0.32.0",
+            ["--pipeline-parallel-size", "2"],
+            None,
+        ),
+        (
+            ("cann", None, "Ascend910B3"),
+            "0.32.0",
+            None,
+            ["--pipeline-parallel-size", "2"],
+        ),
+        # Prefix caching disabled conflicts with SimpleCPUOffloadConnector.
+        (("cuda", None, None), "0.33.0", ["--no-enable-prefix-caching"], None),
+        (("rocm", None, None), "0.34.0", ["--no-enable-prefix-caching"], None),
+        # Prefix caching disabled in run_command / versioned startup args.
+        (("cuda", None, None), "0.34.0", None, ["--no-enable-prefix-caching"]),
+        (
+            ("cann", None, "Ascend910B3"),
+            "0.23.0",
+            ["--enable-prefix-caching=false"],
+            None,
+        ),
     ],
 )
-def test_vllm_ascend_local_kv_cache_unsupported_target_injects_nothing(
+def test_vllm_local_kv_cache_unsupported_target_injects_nothing(
+    device_info, backend_version, backend_parameters, extra_arguments
+):
+    backend = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_size=4),
+        device_info=device_info,
+        backend_version=backend_version,
+    )
+    backend._model.backend_parameters = backend_parameters
+
+    env = {}
+    backend._set_extended_kv_cache_env(env)
+    assert env == {}
+
+    ctx = (
+        types.SimpleNamespace(generated_arguments=extra_arguments)
+        if extra_arguments
+        else None
+    )
+    assert backend._build_extended_kv_cache_arguments(ctx) == []
+
+
+@pytest.mark.parametrize(
+    "device_info, backend_version",
+    [
+        (("cuda", None, None), "0.33.0"),
+        (("cuda", None, None), "0.34.0"),
+        (("rocm", None, None), "0.33.0"),
+        (("cann", None, "Ascend910B3"), "0.33.0"),
+    ],
+)
+def test_vllm_local_kv_cache_with_pipeline_parallel_injects_on_0_33_plus(
     device_info, backend_version
 ):
     backend = _vllm_backend_with_kv_cache(
@@ -1659,12 +2747,104 @@ def test_vllm_ascend_local_kv_cache_unsupported_target_injects_nothing(
         device_info=device_info,
         backend_version=backend_version,
     )
+    backend._model.backend_parameters = ["--pipeline-parallel-size", "2"]
 
-    env = {}
-    backend._set_lmcache_env(env)
-    assert env == {}
+    args = backend._build_extended_kv_cache_arguments(None)
+    assert args[0] == "--kv-transfer-config"
+    assert json.loads(args[1])["kv_connector"] == "SimpleCPUOffloadConnector"
 
-    assert backend._build_extended_kv_cache_arguments(None) == []
+
+def test_vllm_local_kv_cache_user_prefix_caching_flag_overrides_run_command():
+    """User backend_parameters come after run_command in final argv, so
+    --enable-prefix-caching overrides an earlier --no-enable-prefix-caching."""
+    backend = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_size=4),
+        device_info=("cuda", None, None),
+        backend_version="0.34.0",
+    )
+    backend._model.backend_parameters = ["--enable-prefix-caching"]
+    ctx = types.SimpleNamespace(
+        entrypoint=["vllm", "serve"],
+        generated_arguments=["/models/llm", "--no-enable-prefix-caching"],
+    )
+
+    args = backend._build_extended_kv_cache_arguments(ctx)
+    assert args[0] == "--kv-transfer-config"
+    assert json.loads(args[1])["kv_connector"] == "SimpleCPUOffloadConnector"
+
+
+@pytest.mark.parametrize(
+    "backend_parameters",
+    [
+        ["--tensor_parallel_size=2"],
+        ["--data_parallel_size=2"],
+    ],
+)
+def test_vllm_auto_parallelism_respects_underscore_aliases_on_ray(backend_parameters):
+    """Underscore parallelism aliases prevent Ray auto-parallelism from
+    injecting a duplicate TP/PP pair that disagrees with evaluator checks."""
+    from gpustack.worker.backends.vllm import get_auto_parallelism_arguments
+
+    instance = types.SimpleNamespace(
+        gpu_indexes=[0],
+        distributed_servers=types.SimpleNamespace(
+            subordinate_workers=[types.SimpleNamespace(gpu_indexes=[0])]
+        ),
+    )
+    assert (
+        get_auto_parallelism_arguments(
+            backend_parameters,
+            instance,
+            is_distributed=True,
+            executor_backend="ray",
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    "backend_name,version,connector",
+    [
+        ("community-vllm", "nightly", "OffloadingConnector"),
+        ("community-vllm", None, "OffloadingConnector"),
+        ("community-vllm", "0.20.0", "OffloadingConnector"),
+        ("community-vllm", "0.23.0-custom", "OffloadingConnector"),
+        ("community-vllm", "26.0.0", "OffloadingConnector"),
+        ("community-vllm", "0.23.0", "OffloadingConnector"),
+        (BackendEnum.VLLM, None, "OffloadingConnector"),
+        (BackendEnum.VLLM, "0.23.0", "SimpleCPUOffloadConnector"),
+    ],
+)
+@pytest.mark.parametrize("arch", ["Ascend910B3", "Ascend310P3"])
+def test_vllm_ascend_cache_uses_the_configured_image_and_engine_version(
+    backend_name, version, connector, caplog, arch
+):
+    """Independent backend version keys do not identify the engine release."""
+    caplog.set_level(logging.INFO)
+    server = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_size=4),
+        device_info=("cann", None, arch),
+        backend_version=version,
+    )
+    server._model.backend = backend_name
+    server._model.image_name = "community/ascend:custom"
+    server.inference_backend = (
+        InferenceBackend(backend_name=backend_name, backend_family=BackendEnum.VLLM)
+        if backend_name != BackendEnum.VLLM
+        else None
+    )
+
+    assert server._resolve_image() == ("community/ascend:custom", None)
+    assert server._resolved_image_dependencies is None
+    args = server._build_extended_kv_cache_arguments(None)
+    if arch != "Ascend310P3":
+        assert args[0] == "--kv-transfer-config"
+        assert json.loads(args[1])["kv_connector"] == connector
+        if backend_name == "community-vllm":
+            assert "engine version is unknown" in caplog.text
+    else:
+        assert not args
+        assert "310P" in caplog.text
 
 
 def test_vllm_local_kv_cache_on_other_vendor_injects_nothing():
@@ -1718,7 +2898,24 @@ def test_sglang_local_kv_cache_has_no_accelerator_gate():
     ]
 
 
-def test_vllm_command_args_include_late_system_flags_as_injected():
+@pytest.mark.parametrize(
+    "backend_name,family",
+    [(BackendEnum.VLLM, None), ("vendor-vllm", BackendEnum.VLLM), (None, None)],
+)
+@pytest.mark.parametrize(
+    "parameters,category,model_flags",
+    [
+        ([], CategoryEnum.LLM, []),
+        (["--omni"], CategoryEnum.LLM, []),
+        (["--omni=0"], CategoryEnum.LLM, []),
+        ([], CategoryEnum.IMAGE, ["--omni"]),
+        ([], CategoryEnum.TEXT_TO_SPEECH, ["--omni"]),
+        ([], CategoryEnum.SPEECH_TO_TEXT, []),
+    ],
+)
+def test_vllm_command_args_inject_omni_and_late_flags_without_implicit_max_model_len(
+    backend_name, family, parameters, category, model_flags
+):
     backend = VLLMServer.__new__(VLLMServer)
     backend.inference_backend = None
     backend._model_path = "/models/llm"
@@ -1731,17 +2928,17 @@ def test_vllm_command_args_include_late_system_flags_as_injected():
         computed_resource_claim=None,
         mounted_loras=None,
     )
-    backend._model = types.SimpleNamespace(
-        name="llm",
-        backend=BackendEnum.VLLM,
-        backend_parameters=[],
-        backend_version=None,
-        image_name=None,
-        categories=[],
-        extended_kv_cache=None,
-        speculative_config=None,
+    backend._model = new_model(
+        1,
+        "llm",
+        backend=backend_name,
+        backend_parameters=parameters,
+        categories=[category],
+        huggingface_repo_id="test/model",
     )
-    backend._derive_max_model_len = lambda: None
+    if family is not None:
+        backend._backend_family = family
+    backend._derive_max_model_len = lambda: 16_384
     backend._get_speculative_arguments = lambda: []
     backend._get_selected_gpu_devices = lambda: [
         types.SimpleNamespace(vendor="NVIDIA", arch_family=None)
@@ -1749,7 +2946,7 @@ def test_vllm_command_args_include_late_system_flags_as_injected():
 
     arguments, injected = backend._build_command_args(port=4000, is_distributed=False)
 
-    assert arguments[-6:] == [
+    late_flags = [
         "--host",
         "192.168.50.10",
         "--port",
@@ -1757,14 +2954,57 @@ def test_vllm_command_args_include_late_system_flags_as_injected():
         "--served-model-name",
         "llm",
     ]
-    assert injected == [
-        "--host",
-        "192.168.50.10",
-        "--port",
-        "4000",
-        "--served-model-name",
-        "llm",
+    assert arguments == ["/models/llm", *model_flags, *parameters, *late_flags]
+    assert injected == [*model_flags, *late_flags]
+
+
+def test_vllm_command_args_join_the_users_speculative_options_to_the_deployments():
+    backend = VLLMServer.__new__(VLLMServer)
+    backend.inference_backend = None
+    backend._model_path = "/models/llm"
+    backend._draft_model_path = "/models/draft"
+    backend._worker = types.SimpleNamespace(ip="192.168.50.10")
+    backend._model_instance = types.SimpleNamespace(
+        model_name="llm",
+        distributed_servers=None,
+        gpu_indexes=[],
+        ports=[4000],
+        computed_resource_claim=None,
+        mounted_loras=None,
+    )
+    backend._model = types.SimpleNamespace(
+        name="llm",
+        backend=BackendEnum.VLLM,
+        backend_parameters=[
+            "--max-num-seqs=64",
+            "--speculative-config.draft_sample_method=probabilistic",
+        ],
+        backend_version=None,
+        image_name=None,
+        categories=[],
+        extended_kv_cache=None,
+        speculative_config=SpeculativeConfig(
+            enabled=True, algorithm="dflash", draft_model="org/Draft"
+        ),
+    )
+    backend._derive_max_model_len = lambda: None
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(vendor="NVIDIA", arch_family=None)
     ]
+
+    arguments, injected = backend._build_command_args(port=4000, is_distributed=False)
+
+    flags = [a for a in arguments if a.startswith("--speculative-config")]
+    assert flags == ["--speculative-config"]
+    index = arguments.index("--speculative-config")
+    assert json.loads(arguments[index + 1]) == {
+        "method": "dflash",
+        "model": "/models/draft",
+        "draft_sample_method": "probabilistic",
+    }
+    # The user's other parameters are still told apart from GPUStack's.
+    assert "--max-num-seqs=64" not in injected
+    assert "--speculative-config" in injected
 
 
 def test_vllm_command_args_exclude_user_backend_parameters_from_injected():
@@ -1872,6 +3112,45 @@ def test_sglang_command_args_include_model_and_late_system_flags_as_injected(
     assert injected == expected
 
 
+def test_sglang_command_args_do_not_implicitly_inject_context_length():
+    backend = SGLangServer.__new__(SGLangServer)
+    backend.inference_backend = InferenceBackend(
+        backend_name=BackendEnum.SGLANG,
+        default_version="0.5.21",
+        version_configs={},
+    )
+    backend._model_path = "/models/llm"
+    backend._worker = types.SimpleNamespace(ip="192.168.50.10")
+    backend._model_instance = new_model_instance(1, "llm-instance", 1, gpu_indexes=[])
+    backend._model_instance.model_name = "llm-deployment"
+    backend._model_instance.port = 4000
+    backend._model_instance.ports = [4000]
+    backend._model = new_model(
+        1,
+        "llm-deployment",
+        huggingface_repo_id="org/llm",
+        backend=BackendEnum.SGLANG,
+        categories=[CategoryEnum.LLM],
+        env={"GPUSTACK_DISABLE_METRICS": "1"},
+    )
+    backend._derive_max_model_len = lambda: 131_072
+    backend._get_model_architecture = lambda: []
+    backend._get_speculative_arguments = lambda: []
+    backend._get_hicache_arguments = lambda: []
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(index=0, vendor="NVIDIA", arch_family=None)
+    ]
+
+    arguments, injected = backend._build_command_args(
+        port=4000,
+        is_distributed=False,
+        is_distributed_leader=False,
+    )
+
+    assert "--context-length" not in arguments
+    assert "--context-length" not in injected
+
+
 @pytest.mark.parametrize("alias", ["tp", "dp"])
 def test_sglang_short_alias_prevents_conflicting_auto_parallelism_arguments(alias):
     model_instance = types.SimpleNamespace(gpu_indexes=[0, 1])
@@ -1909,7 +3188,8 @@ def test_vox_box_command_args_return_injected_parameters():
     ]
 
 
-def test_custom_command_args_return_injected_parameters_after_entrypoint():
+@pytest.mark.parametrize("parameters", [["--temperature", "0.2"], ["--omni"]])
+def test_custom_command_args_return_injected_parameters_after_entrypoint(parameters):
     backend = CustomServer.__new__(CustomServer)
     backend._model_path = "/models/custom"
     backend._worker = types.SimpleNamespace(ip="192.168.50.10")
@@ -1917,7 +3197,8 @@ def test_custom_command_args_return_injected_parameters_after_entrypoint():
         ports=[4000], gpu_indexes=None, gpu_type=None, distributed_servers=None
     )
     backend._model = types.SimpleNamespace(
-        backend_parameters=["--temperature", "0.2"],
+        backend="vendor-custom",
+        backend_parameters=parameters,
         backend_version=None,
         env={},
         name="custom-model",
@@ -1931,7 +3212,7 @@ def test_custom_command_args_return_injected_parameters_after_entrypoint():
 
     arguments, injected = backend._build_command_args()
 
-    assert arguments[-2:] == ["--temperature", "0.2"]
+    assert arguments[-len(parameters) :] == parameters
     assert injected == ["--model-path", "/models/custom", "--port", "4000"]
 
 
@@ -2349,6 +3630,43 @@ def _make_versioned_runner(backend_version, docker_image):
 
 
 @pytest.mark.parametrize(
+    "backend,filename,expected_service",
+    [(None, None, "vllm"), ("", None, "vllm"), (None, "model.gguf", "custom")],
+)
+def test_resolve_image_uses_inferred_backend(
+    backend, filename, expected_service, monkeypatch
+):
+    import gpustack.worker.backends.base as base_module
+
+    image = "gpustack/runner:cuda13.0-vllm0.10.2"
+    runner = types.SimpleNamespace(versions=[_make_versioned_runner("13.0", image)])
+    services = []
+
+    def catalog(_overrides, *, service, **kwargs):
+        services.append(service)
+        return [runner] if service == "vllm" else []
+
+    monkeypatch.setattr(base_module, "merged_backend_runners", catalog)
+    server = _StubServer.__new__(_StubServer)
+    server._model = new_model(
+        1,
+        "test",
+        huggingface_repo_id="test/model",
+        huggingface_filename=filename,
+        backend=backend,
+    )
+    server.inference_backend = None
+    server._get_device_info = lambda: ("cuda", "13.0", None)
+    server._fetch_runner_overrides = lambda: []
+
+    result = server._resolve_image()
+
+    assert services == [expected_service]
+    assert result == ((image, "0.10.2") if expected_service == "vllm" else (None, None))
+    assert server._model.backend == backend
+
+
+@pytest.mark.parametrize(
     "runtime_version, expected_image",
     [
         # Host runtime matches a runner exactly: pick it.
@@ -2728,6 +4046,36 @@ def test_is_ascend_310p(name, devices, expected):
     "name, devices, expected",
     [
         ("no device selected", [], False),
+        ("single Ascend950PR", [_gpu("ascend", "Ascend950PR")], True),
+        (
+            "several A5",
+            [_gpu("ascend", "Ascend950PR"), _gpu("ascend", "Ascend950DT")],
+            True,
+        ),
+        ("Ascend but not A5", [_gpu("ascend", "Ascend910B4")], False),
+        ("Ascend 310P", [_gpu("ascend", "Ascend310P1")], False),
+        ("NVIDIA", [_gpu("nvidia")], False),
+        (
+            "A5 mixed with another Ascend generation",
+            [_gpu("ascend", "Ascend950PR"), _gpu("ascend", "Ascend910B4")],
+            False,
+        ),
+        (
+            "Ascend with missing arch_family",
+            [_gpu("ascend", None)],
+            False,
+        ),
+    ],
+)
+def test_is_ascend_a5(name, devices, expected):
+    actual = is_ascend_a5(devices)
+    assert actual == expected, f"case {name} expected {expected}, but got {actual}"
+
+
+@pytest.mark.parametrize(
+    "name, devices, expected",
+    [
+        ("no device selected", [], False),
         ("single Ascend", [_gpu("ascend", "Ascend910B4")], True),
         (
             "several Ascend",
@@ -2792,13 +4140,15 @@ def test_a_run_command_on_the_model_replaces_the_initial_arguments():
 
     # No custom command anywhere: the backend keeps its own arguments.
     server = _make_versioned_args_server()
-    assert server.build_versioned_command_args(default_args) == default_args
+    assert server.build_versioned_command_args(default_args) == (default_args, True)
 
     # A model command applies without a backend_version to hang it on.
     server = _make_versioned_args_server(
         run_command="--model {{model_path}} --port {{port}} --host {{worker_ip}} --gpus {{gpu_ids}}"
     )
-    assert server.build_versioned_command_args(default_args) == [
+    arguments, uses_default_command = server.build_versioned_command_args(default_args)
+    assert not uses_default_command
+    assert arguments == [
         "--model",
         "/models/qwen",
         "--port",
@@ -2815,19 +4165,54 @@ def test_a_run_command_on_the_model_replaces_the_initial_arguments():
         run_command="--from-model {{model_path}}",
         backend_version="0.11.0-custom",
     )
-    assert server.build_versioned_command_args(default_args) == [
+    arguments, uses_default_command = server.build_versioned_command_args(default_args)
+    assert not uses_default_command
+    assert arguments == [
         "--from-model",
         "/models/qwen",
     ]
 
     # Without a model command that version config still applies.
     server = _make_versioned_args_server(backend_version="0.11.0-custom")
-    assert server.build_versioned_command_args(default_args) == [
+    arguments, uses_default_command = server.build_versioned_command_args(default_args)
+    assert not uses_default_command
+    assert arguments == [
         "--from-version",
         "/models/qwen",
         "--port",
         "8000",
     ]
+
+
+@pytest.mark.parametrize("backend_version", [None, "0.11.0"])
+def test_default_command_source_is_explicit(backend_version):
+    server = _make_versioned_args_server(backend_version=backend_version)
+    defaults = ["--model", "/models/qwen"]
+    assert server.build_versioned_command_args(defaults) == (defaults, True)
+
+
+def test_custom_command_equal_to_default_arguments_keeps_its_source():
+    server = _make_versioned_args_server(run_command="--model {{model_path}}")
+    defaults = ["--model", "/models/qwen"]
+    assert server.build_versioned_command_args(defaults) == (defaults, False)
+
+
+@pytest.mark.parametrize("engine", ["vllm", "sglang"])
+def test_observability_does_not_depend_on_default_argument_identity(
+    tmp_path, monkeypatch, engine
+):
+    original = InferenceServer.build_versioned_command_args
+
+    def copy_arguments(self, *args, **kwargs):
+        arguments, uses_default_command = original(self, *args, **kwargs)
+        return list(arguments), uses_default_command
+
+    monkeypatch.setattr(InferenceServer, "build_versioned_command_args", copy_arguments)
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path, engine, logs=True, traces=True
+    )
+    assert "--otlp-traces-endpoint" in launch["command_args"]
+    assert _NATIVE_LOG_FLAGS[engine][0] in launch["command_args"]
 
 
 # --- the two writers of --kv-transfer-config meet in the built command ------ #
@@ -2888,16 +4273,32 @@ def _composed(arguments):
     return [c["kv_connector"] for c in value["kv_connector_extra_config"]["connectors"]]
 
 
-def test_a_prefill_command_asks_the_pd_connector_before_cache():
+@pytest.mark.parametrize("backend_name", [BackendEnum.VLLM, "community-vllm"])
+def test_a_prefill_command_asks_the_pd_connector_before_cache(
+    monkeypatch, backend_name
+):
+    from gpustack.server.pd import mode_catalog as pd_mode_catalog
+
+    catalog_lookup = pd_mode_catalog.get_composed_cache
+    selected_families = []
+
+    def get_composed_cache(family):
+        selected_families.append(family)
+        return catalog_lookup(family)
+
+    monkeypatch.setattr(pd_mode_catalog, "get_composed_cache", get_composed_cache)
     backend = _vllm_backend_for_composition(
         "prefill",
         ["--kv-transfer-config", _CACHE_JSON],
         ["--kv-transfer-config", _PD_JSON],
     )
+    backend._model.backend = backend_name
+    backend._backend_family = BackendEnum.VLLM
 
     arguments, _ = backend._build_command_args(port=4000, is_distributed=False)
 
     assert _composed(arguments) == ["NixlConnector", "LMCacheMPConnector"]
+    assert selected_families == [BackendEnum.VLLM]
 
 
 def test_a_decode_command_asks_its_own_connector_first():
@@ -3181,14 +4582,26 @@ def test_cache_package_metadata_cannot_guard_engine_start(
         assert script is None
 
 
-@pytest.mark.parametrize("version", ["0.25.3", "0.26.0", "0.25.3-custom", None])
-def test_local_nixl_explicit_engine_versions_can_start(version):
+@pytest.mark.parametrize(
+    "version, expected_connector",
+    [
+        ("0.20.2", "LMCacheConnectorV1"),
+        ("0.25.3", "LMCacheConnectorV1"),
+        ("0.32.0", "LMCacheConnectorV1"),
+        ("0.33.0", "SimpleCPUOffloadConnector"),
+        ("0.34.0", "SimpleCPUOffloadConnector"),
+        ("0.25.3-custom", "LMCacheConnectorV1"),
+        (None, "SimpleCPUOffloadConnector"),
+    ],
+)
+def test_local_nixl_explicit_engine_versions_can_start(version, expected_connector):
     from gpustack.schemas.models import DisaggregationSpec
 
     backend = _vllm_backend_with_kv_cache(ExtendedKVCacheConfig(enabled=True))
     backend._model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
     backend._model.backend_version = version
-    assert backend._build_extended_kv_cache_arguments(None)
+    args = backend._build_extended_kv_cache_arguments(None)
+    assert args and expected_connector in args[1]
 
 
 @pytest.mark.parametrize("version", ["0.20.2", "0.23.0", "0.20.2-custom"])
@@ -3198,7 +4611,22 @@ def test_local_ascend_pd_keeps_requested_cache_outside_engine_range(version):
     backend = _vllm_backend_with_kv_cache(ExtendedKVCacheConfig(enabled=True))
     backend._model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
     backend._model.backend_version = version
-    args = backend._build_ascend_local_kv_cache_arguments("Ascend910B3")
+    args = backend._build_local_kv_cache_arguments("cann", "Ascend910B3")
+    assert "SimpleCPUOffloadConnector" in args[1]
+
+
+def test_local_ascend_pd_skips_unsafe_automatic_pipeline_offload():
+    """PD advisory mode must not bypass the vLLM < 0.33.0 PP safety limit."""
+    from gpustack.schemas.models import DisaggregationSpec
+
+    backend = _vllm_backend_with_kv_cache(ExtendedKVCacheConfig(enabled=True))
+    backend._model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
+    backend._model.backend_version = "0.32.0"
+    backend._model.backend_parameters = ["--pipeline-parallel-size", "2"]
+    assert backend._build_local_kv_cache_arguments("cann", "Ascend910B3") == []
+
+    backend._model.backend_version = "0.33.0"
+    args = backend._build_local_kv_cache_arguments("cann", "Ascend910B3")
     assert "SimpleCPUOffloadConnector" in args[1]
 
 
@@ -3223,7 +4651,7 @@ def test_ascend_pd_old_builtin_cache_version_is_advisory(
     backend._model.backend_version = version
     backend._model.image_name = image
     caplog.set_level(logging.INFO)
-    assert backend._build_ascend_local_kv_cache_arguments("Ascend910B3")
+    assert backend._build_local_kv_cache_arguments("cann", "Ascend910B3")
     assert ("PD engine-version ranges are advisory" in caplog.text) is warning
     assert (
         "PD KV cache offload compatibility is unverified" in caplog.text
@@ -3238,22 +4666,22 @@ def test_ascend_pd_unsupported_device_still_disables_cache(caplog):
     backend = _vllm_backend_with_kv_cache(ExtendedKVCacheConfig(enabled=True))
     backend._model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
     backend._model.backend_version = "0.20.2"
-    assert backend._build_ascend_local_kv_cache_arguments("Ascend310P3") == []
+    assert backend._build_local_kv_cache_arguments("cann", "Ascend310P3") == []
     assert "310P" in caplog.text
 
 
 @pytest.mark.parametrize(
-    "command,inherited",
+    "command,includes_encoder",
     [
         (None, False),
         ("router {% for p in prefill %}--peer {{p.url}} {% endfor %}", False),
         ("router --peers {{prefill_urls | join(',')}}", False),
-        ("router {% for p in prefill %}--peer {{p.url}} {% endfor %}", True),
-        ("router --peers {{prefill_urls | join(',')}}", True),
+        ("router --encoders {{encoder_urls | join(',')}}", True),
     ],
 )
+@pytest.mark.parametrize('catalog_mode', ['vllm-mooncake', 'sglang-nixl'])
 def test_managed_router_records_the_same_peers_it_renders(
-    monkeypatch, command, inherited
+    monkeypatch, command, includes_encoder, catalog_mode
 ):
     from unittest.mock import MagicMock
     from gpustack.schemas.models import (
@@ -3271,15 +4699,12 @@ def test_managed_router_records_the_same_peers_it_renders(
         name="m",
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="org/repo",
-        disaggregation=DisaggregationSpec(
-            mode="custom" if inherited else "vllm-mooncake"
-        ),
+        disaggregation=DisaggregationSpec(mode=catalog_mode),
         run_command="engine --model /model",
         roles=[
             RoleSpec(
                 name="router",
-                backend="router-custom" if inherited else None,
-                run_command=None if inherited else command,
+                run_command=command,
             )
         ],
     )
@@ -3299,13 +4724,10 @@ def test_managed_router_records_the_same_peers_it_renders(
         last_restart_time=None,
     )
     draining = types.SimpleNamespace(**{**vars(peer), "id": 2, "draining_since": "now"})
+    encoder = types.SimpleNamespace(
+        **{**vars(peer), 'id': 4, 'role': 'encoder', 'port': 8004, 'named_ports': {}}
+    )
     server = _StubServer.__new__(_StubServer)
-    if inherited:
-        from gpustack.schemas.inference_backend import InferenceBackend
-
-        server.inference_backend = InferenceBackend(
-            backend_name='router-custom', default_run_command=command
-        )
     server._model_instance = ModelInstance(
         name="router",
         model_id=1,
@@ -3316,7 +4738,11 @@ def test_managed_router_records_the_same_peers_it_renders(
         id=3,
     )
     server._clientset = MagicMock()
-    server._clientset.model_instances.list.return_value.items = [peer, draining]
+    server._clientset.model_instances.list.return_value.items = [
+        peer,
+        draining,
+        encoder,
+    ]
     server._clientset.workers.get.return_value = types.SimpleNamespace(ip="10.0.0.1")
     server._template_variables = MagicMock(return_value={})
     server._pd_template_variables = MagicMock(return_value={})
@@ -3327,11 +4753,14 @@ def test_managed_router_records_the_same_peers_it_renders(
     monkeypatch.setattr(renderer, "apply_managed_router", apply)
     server._apply_managed_router(model)
     assert apply.call_args.kwargs["peers"] == {
-        "prefill": [renderer.PeerAddress("10.0.0.1", 8000, {"bootstrap": 9000})]
+        "prefill": [renderer.PeerAddress("10.0.0.1", 8000, {"bootstrap": 9000})],
+        'encoder': [renderer.PeerAddress('10.0.0.1', 8004, {})],
     }
     assert "intra_node_data_parallel_size" not in apply.call_args.kwargs["variables"]
+    startup_peers = [peer, encoder] if includes_encoder else [peer]
     server._update_model_instance.assert_called_once_with(
-        3, router_peer_snapshot=router_peer_snapshot([peer], "g", {7: "10.0.0.1"})
+        3,
+        router_peer_snapshot=router_peer_snapshot(startup_peers, "g", {7: "10.0.0.1"}),
     )
 
 
@@ -3369,7 +4798,7 @@ def test_external_cross_worker_rank_commands_and_device_slices(worker_index, ven
     for rank, task in enumerate(config['tasks']):
         argv = task['argv'][6:]
 
-        def value(key):
+        def value(key, argv=argv):
             return argv[argv.index(key) + 1]
 
         assert value('--nnodes') == '4'
@@ -3917,22 +5346,42 @@ def _managed_pd_backend_case(mode, env=None, *, hybrid=False):
 
 @pytest.mark.parametrize('hybrid', [False, True])
 @pytest.mark.parametrize(
-    'mode,key,value',
+    'mode,key,configured,rendered,expect_warning',
     [
-        ('vllm-nixl', 'VLLM_NIXL_SIDE_CHANNEL_PORT', '49999'),
-        ('vllm-nixl', 'VLLM_NIXL_SIDE_CHANNEL_HOST', '10.99.0.1'),
-        ('vllm-ascend-mooncake', 'HCCL_IF_IP', '10.99.0.1'),
+        ('vllm-nixl', 'VLLM_NIXL_SIDE_CHANNEL_PORT', '49999', '49999', True),
+        ('vllm-nixl', 'VLLM_NIXL_SIDE_CHANNEL_HOST', '10.99.0.1', '10.99.0.1', True),
+        ('vllm-ascend-mooncake', 'HCCL_IF_IP', '10.99.0.1', '10.99.0.1', True),
+        (
+            'vllm-nixl',
+            'VLLM_NIXL_SIDE_CHANNEL_PORT',
+            '{{ports.kv_side_channel}}',
+            '40100',
+            False,
+        ),
+        ('vllm-ascend-mooncake', 'HCCL_IF_IP', '{{worker_ip}}', '10.0.0.7', False),
     ],
 )
-def test_managed_pd_rejects_reserved_endpoint_env_conflicts(mode, key, value, hybrid):
-    backend, plan = _managed_pd_backend_case(mode, {key: value}, hybrid=hybrid)
+def test_managed_pd_uses_explicit_endpoint_env_values(
+    mode, key, configured, rendered, expect_warning, hybrid, caplog
+):
+    backend, plan = _managed_pd_backend_case(mode, {key: configured}, hybrid=hybrid)
     configure = (
         backend._configure_hybrid_workload
         if hybrid
         else backend._configure_external_workload
     )
-    with pytest.raises(ValueError, match='reserved connector'):
-        configure(plan, ['vllm', 'serve'], ['/models/moe'])
+    configure(plan, ['vllm', 'serve'], ['/models/moe'])
+    assert (key in caplog.text) == expect_warning
+    if hybrid:
+        assert {env.name: env.value for env in plan.containers[0].envs}[key] == rendered
+        return
+    tasks = json.loads(
+        next(
+            f.content for f in plan.containers[0].files if f.path.endswith('tasks.json')
+        )
+    )['tasks']
+    assert tasks
+    assert all(task['env'][key] == rendered for task in tasks)
 
 
 @pytest.mark.parametrize('port', [None, 40200, 49999])
@@ -4012,11 +5461,14 @@ def test_sglang_smg_mode_uses_effective_parallelism(parameters, expected):
         ),
     ],
 )
-def test_sglang_smg_policy_is_native_and_nonmutating(parameters, expected, policy):
+@pytest.mark.parametrize('router_version', [None, '0.3.2', '0.3.2+v0.1.0.ppu2.2.0'])
+def test_sglang_smg_policy_is_native_and_nonmutating(
+    parameters, expected, policy, router_version
+):
     from gpustack.worker.backends.sglang import split_sglang_smg_parameters
 
     original = list(parameters)
-    assert split_sglang_smg_parameters(parameters, {'sglang-router': '0.3.2'}) == (
+    assert split_sglang_smg_parameters(parameters, router_version) == (
         expected,
         policy,
     )
@@ -4043,28 +5495,64 @@ def test_sglang_policy_preserves_opaque_values(value, tokenized):
     ]
     original = list(parameters)
     kwargs = {'tokenized': True} if tokenized else {}
-    assert split_sglang_smg_parameters(
-        parameters, {'sglang-router': '0.3.2'}, **kwargs
-    ) == (['--dp=4', native], 'manual')
+    assert split_sglang_smg_parameters(parameters, '0.3.2', **kwargs) == (
+        ['--dp=4', native],
+        'manual',
+    )
     assert parameters == original
 
 
 @pytest.mark.parametrize(
-    'parameters,dependencies',
+    'parameters,router_version',
     [
-        (['--policy'], {'sglang-router': '0.3.2'}),
-        (['--policy='], {'sglang-router': '0.3.2'}),
-        (['--policy', '--dp=4'], {'sglang-router': '0.3.2'}),
-        (['--policy=consistent_hashing'], {'sglang-router': '0.3.2'}),
-        ([], None),
-        ([], {'sglang-router': '0.5.0'}),
+        (['--policy'], '0.3.2'),
+        (['--policy='], '0.3.2'),
+        (['--policy', '--dp=4'], '0.3.2'),
+        (['--policy=consistent_hashing'], '0.3.2'),
+        (['--policy=consistent_hashing'], None),
+        ([], '0.5.0'),
+        ([], '0.3.2rc1'),
+        ([], '0.3.2.post1'),
+        ([], 'unknown'),
+        ([], ''),
     ],
 )
-def test_sglang_smg_policy_rejects_unknown_capabilities(parameters, dependencies):
+def test_sglang_smg_policy_rejects_invalid_policy_or_router_version(
+    parameters, router_version
+):
     from gpustack.worker.backends.sglang import split_sglang_smg_parameters
 
     with pytest.raises(ValueError):
-        split_sglang_smg_parameters(parameters, dependencies)
+        split_sglang_smg_parameters(parameters, router_version)
+
+
+@pytest.mark.parametrize(
+    'dependencies,expected,error',
+    [
+        (None, None, None),
+        ({'sglang-router': '0.3.2'}, '0.3.2', None),
+        ({'sglang-router': '0.3.2+v0.1.0.ppu2.2.0'}, '0.3.2', None),
+        ({}, None, 'does not include sglang-router'),
+        (
+            {'sglang': '1.0.0', 'torch': '2.14.1+cu130'},
+            None,
+            'does not include sglang-router',
+        ),
+        ({'sglang-router': None}, None, 'does not include sglang-router'),
+        ({'sglang-router': '0.5.0'}, None, "declares '0.5.0'"),
+        ({'sglang-router': '0.3.2rc1'}, None, "declares '0.3.2rc1'"),
+    ],
+)
+def test_resolve_sglang_smg_router_version_handles_probed_and_unprobed_metadata(
+    dependencies, expected, error
+):
+    from gpustack.worker.backends.sglang import resolve_sglang_smg_router_version
+
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            resolve_sglang_smg_router_version(dependencies)
+    else:
+        assert resolve_sglang_smg_router_version(dependencies) == expected
 
 
 def test_resolved_image_capabilities_follow_selected_runner_and_reset(monkeypatch):
@@ -4137,7 +5625,7 @@ def _managed_sglang_backend(worker_id=1):
             )
         ]
     backend._worker = types.SimpleNamespace(id=worker_id, ip=f'10.0.0.{worker_id}')
-    backend._smg_image_dependencies = {'sglang-router': '0.3.2'}
+    backend._smg_router_version = '0.3.2'
     backend._get_configured_resources = lambda: {'nvidia.com/gpu': '0'}
     backend._get_configured_mounts = lambda: []
     backend._get_configured_ports = lambda: []
@@ -4151,12 +5639,16 @@ def _managed_sglang_backend(worker_id=1):
 
 
 @pytest.mark.parametrize('worker_id,count', [(1, 2), (2, 1)])
+@pytest.mark.parametrize('independent', [False, True])
 def test_managed_sglang_prepares_engine_and_primary_cpu_smg(
-    monkeypatch, worker_id, count
+    monkeypatch, worker_id, count, independent
 ):
     from gpustack.schemas.models import ROUTER_DEFAULT_CPU, ROUTER_DEFAULT_MEMORY
 
     backend = _managed_sglang_backend(worker_id)
+    if independent:
+        backend._model.backend = 'vendor-sglang'
+        backend._backend_family = BackendEnum.SGLANG
     monkeypatch.setattr(
         'gpustack.worker.backends.sglang.create_workload',
         lambda *args: pytest.fail('preparer created runtime'),
@@ -4211,17 +5703,19 @@ def test_managed_sglang_prepares_engine_and_primary_cpu_smg(
     assert pickle.loads(pickle.dumps((manifests, plans)))[0] == manifests
 
 
-@pytest.mark.parametrize('dependencies', [None, {}, {'sglang-router': 'unknown'}])
-def test_managed_sglang_preparation_rejects_unknown_image_capability(
-    monkeypatch, dependencies
+@pytest.mark.parametrize('router_version', ['unknown', '0.5.0'])
+def test_managed_sglang_preparation_rejects_unsupported_router_version(
+    monkeypatch, router_version
 ):
     backend = _managed_sglang_backend()
-    backend._smg_image_dependencies = dependencies
+    backend._model.backend = 'vendor-sglang'
+    backend._backend_family = BackendEnum.SGLANG
+    backend._smg_router_version = router_version
     monkeypatch.setattr(
         'gpustack.worker.backends.sglang.create_workload',
         lambda *args: pytest.fail('preparer created runtime'),
     )
-    with pytest.raises(ValueError, match='trusted'):
+    with pytest.raises(ValueError, match='SGLang SMG requires sglang-router 0.3.2'):
         backend._create_workload(
             backend._model_instance.get_deployment_metadata(1),
             ['sglang', 'serve'],
@@ -4231,6 +5725,118 @@ def test_managed_sglang_preparation_rejects_unknown_image_capability(
             'unknown-image',
         )
     backend._workload_plan_callback.assert_not_called()
+
+
+def test_managed_sglang_starts_dpa_with_custom_image_without_metadata(
+    config, monkeypatch
+):
+    backend = _managed_sglang_backend()
+    backend._model.image_name = 'vendor/sglang:ppu'
+    backend._model.backend_parameters = ['--enable-dp-attention', '--dp-size=8']
+    backend._model_spec = backend._model
+    backend._model_path = '/models/sg'
+    backend._config = config
+    backend._fallback_registry = None
+    backend.inference_backend = None
+    mi = backend._model_instance
+    mi.named_ports.update(
+        _sglang_connecting=PortBand(base=40001, count=14),
+        _sglang_smg_api=PortBand(base=40015),
+        _sglang_smg_metrics=PortBand(base=40016),
+    )
+    mi.ports = list(range(40000, 40017))
+    backend._get_configured_env = lambda **kwargs: {}
+    backend._get_serving_command_script = lambda env: None
+    backend._derive_max_model_len = lambda: None
+    backend._get_model_architecture = lambda: []
+    backend._get_selected_gpu_devices = lambda: []
+    backend._update_model_instance = lambda *args, **kwargs: None
+    monkeypatch.setattr(
+        'gpustack.worker.backends.sglang.create_workload',
+        lambda *args: pytest.fail('preparer created runtime'),
+    )
+
+    backend._start()
+
+    (engine, _), (engine_plan, router_plan) = (
+        backend._workload_plan_callback.call_args.args
+    )
+    assert engine.component.dp_size == 8
+    assert engine.component.image == 'vendor/sglang:ppu'
+    assert engine.component.router_version is None
+    argv = engine_plan.containers[0].execution.command
+    assert '--enable-dp-attention' in argv
+    assert '--dp-size=8' in argv
+    assert router_plan.containers[0].image == engine.component.image
+    assert '--dp-aware' in router_plan.containers[0].execution.args
+
+
+@pytest.mark.parametrize(
+    'image,dependencies,expected_router_version,error',
+    [
+        (
+            'gpustack/runner:hggc13.0-sglang0.5.23',
+            {
+                'sglang': '0.5.23+v0.1.0.ppu2.2.1',
+                'sglang-router': '0.3.2+v0.1.0.ppu2.2.0',
+            },
+            '0.3.2',
+            None,
+        ),
+        (
+            'gpustack/runner:cuda13.0-sglang1.0.0',
+            {'sglang': '1.0.0', 'torch': '2.14.1+cu130'},
+            None,
+            'does not include sglang-router',
+        ),
+    ],
+)
+def test_managed_sglang_start_validates_probed_runner_router_metadata(
+    config, monkeypatch, image, dependencies, expected_router_version, error
+):
+    backend = _managed_sglang_backend()
+    backend._model.image_name = None
+    backend._model.backend_parameters = ['--enable-dp-attention', '--dp-size=8']
+    backend._model_spec = backend._model
+    backend._model_path = '/models/sg'
+    backend._config = config
+    backend._fallback_registry = None
+    backend.inference_backend = None
+    mi = backend._model_instance
+    mi.named_ports.update(
+        _sglang_connecting=PortBand(base=40001, count=14),
+        _sglang_smg_api=PortBand(base=40015),
+        _sglang_smg_metrics=PortBand(base=40016),
+    )
+    mi.ports = list(range(40000, 40017))
+    backend._get_configured_env = lambda **kwargs: {}
+    backend._get_serving_command_script = lambda env: None
+    backend._derive_max_model_len = lambda: None
+    backend._get_model_architecture = lambda: []
+    backend._get_selected_gpu_devices = lambda: []
+    backend._update_model_instance = lambda *args, **kwargs: None
+
+    def _resolve_image(*_args, **_kwargs):
+        backend._resolved_image_dependencies = dict(dependencies)
+        return image, None
+
+    backend._resolve_image = _resolve_image
+    monkeypatch.setattr(
+        'gpustack.worker.backends.sglang.create_workload',
+        lambda *args: pytest.fail('preparer created runtime'),
+    )
+
+    if error is not None:
+        with pytest.raises(ValueError, match=error):
+            backend._start()
+        backend._workload_plan_callback.assert_not_called()
+        return
+
+    backend._start()
+    (engine, _), (_, router_plan) = backend._workload_plan_callback.call_args.args
+    assert engine.component.image == image
+    assert engine.component.router_version == expected_router_version
+    assert router_plan.containers[0].image == image
 
 
 @pytest.mark.parametrize(
@@ -4374,6 +5980,50 @@ def _sglang_command_contract_backend(
     )
     backend._get_injected_backend_parameters = lambda *args: []
     return backend
+
+
+@pytest.mark.parametrize('worker_id', [1, 2])
+@pytest.mark.parametrize('managed', [False, True])
+def test_independent_sglang_multinode_argv_uses_published_rendezvous(
+    worker_id, managed
+):
+    from gpustack.utils.command import find_last_parameter
+
+    backend = _sglang_command_contract_backend(None)
+    model, mi = backend._model, backend._model_instance
+    model.backend = mi.backend = 'vendor-sglang'
+    backend._backend_family = BackendEnum.SGLANG
+    model.disaggregation = None
+    model.backend_version = 'nightly'
+    mi.role = None
+    mi.gpu_indexes = [0]
+    mi.distributed_servers = DistributedServers(
+        workloads=[] if managed else None,
+        subordinate_workers=mi.distributed_servers.subordinate_workers,
+    )
+    if managed:
+        model.backend_parameters += ['--attn-dp-size=2', '--policy=manual']
+    else:
+        mi.ports = [40000, 40001]
+        mi.named_ports = {'_sglang_connecting': PortBand(base=40001)}
+    backend.inference_backend = None
+    backend._worker = types.SimpleNamespace(id=worker_id, ip=f'10.0.0.{worker_id}')
+    argv, _ = backend._build_command_args(mi.port, True, worker_id == 1)
+
+    assert find_last_parameter(argv, ['tp'], tokenized=True) == '2'
+    assert find_last_parameter(argv, ['nnodes'], tokenized=True) == '2'
+    assert find_last_parameter(argv, ['node-rank'], tokenized=True) == str(
+        worker_id - 1
+    )
+    assert (
+        find_last_parameter(argv, ['dist-init-addr'], tokenized=True)
+        == '10.0.0.1:40001'
+    )
+    assert find_last_parameter(argv, ['host'], tokenized=True) == backend._worker.ip
+    assert find_last_parameter(argv, ['nccl-port'], tokenized=True) == (
+        '40008' if managed else None
+    )
+    assert find_last_parameter(argv, ['policy'], tokenized=True) is None
 
 
 @pytest.mark.parametrize('version_template', [False, True])
@@ -4660,6 +6310,7 @@ def test_accelerator_free_plan_conversion_skips_model_instance_type(monkeypatch)
 
     backend = _StubServer.__new__(_StubServer)
     backend._model_instance = new_model_instance(1, 'engine', 1)
+    backend._worker = types.SimpleNamespace(id=1)
     backend._model = types.SimpleNamespace(
         gpu_type_selector=types.SimpleNamespace(type='gpu-instance-type')
     )
@@ -4674,6 +6325,27 @@ def test_accelerator_free_plan_conversion_skips_model_instance_type(monkeypatch)
         is None
     )
     assert backend._transform_workload_plan(engine).instance_type == 'gpu-instance-type'
+
+
+@pytest.mark.parametrize(
+    'repository', ['vllm/vllm-router', 'docker.io/vllm/vllm-router']
+)
+def test_bound_image_uses_registry_override_without_replacing_its_digest(repository):
+    server = _StubServer.__new__(_StubServer)
+    server._model_instance = types.SimpleNamespace(pd_revision_id=1)
+    server._config = types.SimpleNamespace(
+        system_default_container_registry='mirror.example.org', container_namespace=None
+    )
+    server._fallback_registry = None
+    digest = 'sha256:' + 'a' * 64
+    server._resolve_image = lambda _backend: (f'{repository}@{digest}', None)
+
+    resolved_repository = (
+        repository
+        if repository.startswith('docker.io/')
+        else f'mirror.example.org/{repository}'
+    )
+    assert server._get_configured_image() == f'{resolved_repository}@{digest}'
 
 
 def test_smg_recovery_plan_is_pure_cpu_and_preserves_resolved_image():
@@ -4816,7 +6488,7 @@ def test_sglang_pd_command_rejects_user_redirecting_reserved_internal_ports(conf
     backend._model_instance.distributed_servers.workloads = None
     backend._model_instance.named_ports['_sglang_connecting'].count = 14
     backend._model_path = '/model'
-    backend.build_versioned_command_args = lambda args: args
+    backend.build_versioned_command_args = lambda args: (args, True)
     backend._derive_max_model_len = lambda: None
     backend._get_model_architecture = lambda: None
     backend._get_selected_gpu_devices = lambda: []
@@ -5208,7 +6880,7 @@ def test_shared_cache_env_resolves_runtime_variables_without_mutating_snapshot(
             env = backend._get_configured_env(is_distributed=False)
         else:
             env = {}
-            backend._set_lmcache_env(env)
+            backend._set_extended_kv_cache_env(env)
         if injected:
             assert env["CACHE_CLIENT_ADDRESS"] == f"{ip}:50051"
             assert env["CACHE_CLIENT_NAME"] == f"worker-{ip}"
@@ -5322,12 +6994,31 @@ def test_multi_port_nixl_pd_inherits_connector_and_reports_global_rank_apis(
     ]
 
 
-def test_external_mooncake_rank_tasks_have_distinct_bootstrap_ports():
-    backend, plan = _managed_pd_backend_case('vllm-mooncake')
-    backend._model_instance.named_ports['bootstrap'] = PortBand(base=40300, count=2)
-    backend._configure_external_workload(
-        plan, ['vllm', 'serve'], ['/models/moe', *backend._model.backend_parameters]
+@pytest.mark.parametrize(
+    'configured,router_command',
+    [
+        ('{{ports.bootstrap}}', None),
+        ('49999', None),
+        ('4{{dp_rank}}999', 'external-router'),
+    ],
+)
+def test_external_mooncake_launch_keeps_managed_router_bootstrap_in_sync(
+    configured, router_command, caplog
+):
+    from gpustack.schemas.models import RoleSpec
+
+    key = 'VLLM_MOONCAKE_BOOTSTRAP_PORT'
+    backend, plan = _managed_pd_backend_case('vllm-mooncake', env={key: configured})
+    backend._model_spec.roles.append(
+        RoleSpec(name='router', run_command=router_command)
     )
+    backend._model_instance.named_ports['bootstrap'] = PortBand(base=40300, count=2)
+    argv = ['/models/moe', *backend._model.backend_parameters]
+    if configured == '49999' and router_command is None:
+        with pytest.raises(ValueError, match=key):
+            backend._configure_external_workload(plan, ['vllm', 'serve'], argv)
+        return
+    backend._configure_external_workload(plan, ['vllm', 'serve'], argv)
     tasks = json.loads(
         next(
             file.content
@@ -5335,10 +7026,9 @@ def test_external_mooncake_rank_tasks_have_distinct_bootstrap_ports():
             if file.path.endswith('tasks.json')
         )
     )['tasks']
-    assert [task['env']['VLLM_MOONCAKE_BOOTSTRAP_PORT'] for task in tasks] == [
-        '40300',
-        '40301',
-    ]
+    expected = ['40999', '41999'] if router_command else ['40300', '40301']
+    assert [task['env'][key] for task in tasks] == expected
+    assert (key in caplog.text) == bool(router_command)
 
 
 @pytest.mark.parametrize('alias', ['--attn-dp-size', '--attention-data-parallel-size'])
@@ -5523,3 +7213,416 @@ def test_managed_command_preserves_tokenized_option_values(option, value, equal)
         'serve',
         *arguments,
     ]
+
+
+@pytest.mark.parametrize(
+    "version", ["nightly", "0.23.0", "0.23.0-custom", "0.17.0-cu128-custom", "26.0.0"]
+)
+@pytest.mark.parametrize("explicit", [False, True])
+def test_community_vllm_uses_its_image_and_command_with_managed_arguments(
+    config, version, explicit
+):
+    from unittest.mock import patch
+
+    from gpustack.schemas.models import BackendSourceEnum
+
+    server = VLLMServer.__new__(VLLMServer)
+    server._model = types.SimpleNamespace(
+        name="llm",
+        backend="vendor-vllm",
+        backend_version=version,
+        backend_parameters=["--dtype=float16"],
+        image_name=None,
+        run_command=None,
+        env={"MODE": "model"},
+        extended_kv_cache=None,
+        speculative_config=None,
+        categories=[],
+    )
+    server._worker = types.SimpleNamespace(ip="192.168.50.10")
+    server._config = config
+    server._model_path = "/models/llm"
+    server._model_instance = types.SimpleNamespace(
+        model_name="llm",
+        gpu_indexes=[],
+        port=4000,
+        ports=[4000],
+        distributed_servers=None,
+        computed_resource_claim=None,
+        mounted_loras=None,
+    )
+    server.inference_backend = InferenceBackend.model_validate(
+        dict(
+            backend_name="vendor-vllm",
+            backend_family=BackendEnum.VLLM,
+            backend_source=BackendSourceEnum.COMMUNITY,
+            default_env={"MODE": "backend", "ENV_ARG": "from-backend"},
+            version_configs={
+                version: {
+                    "built_in_frameworks": ["cuda"],
+                    "image_name": "vendor/vllm:nightly",
+                    "run_command": "serve {{model_path}} --config {{ENV_ARG}}",
+                    "entrypoint": "vendor-wrapper",
+                    "env": {"MODE": "version", "ENDPOINT": "{{worker_ip}}"},
+                }
+            },
+        )
+    )
+    server._backend_family = BackendEnum.VLLM
+    server._derive_max_model_len = lambda: None
+    server._get_speculative_arguments = lambda: []
+    server._get_selected_gpu_devices = lambda: []
+
+    assert server._resolve_image() == ("vendor/vllm:nightly", version)
+    env = server._get_configured_env(is_distributed=False)
+    assert env["MODE"] == "model"
+    assert env["ENV_ARG"] == "from-backend"
+    assert env["ENDPOINT"] == "192.168.50.10"
+    with patch.object(
+        InferenceBackend,
+        'get_image_name',
+        autospec=True,
+        return_value=('vendor/vllm:nightly', version),
+    ) as lookup:
+        assert (
+            server._make_args_context(4000, False, None, None).executor_backend == "mp"
+        )
+    lookup.assert_not_called()
+    entrypoint = server.inference_backend.get_container_entrypoint(version)
+    if explicit:
+        server._model.backend_parameters.extend(
+            [
+                "--enable-prompt-tokens-details",
+                "--disable-access-log-for-endpoints=/metrics",
+            ]
+        )
+    arguments, _ = server._build_command_args(4000, False, entrypoint=entrypoint)
+    assert entrypoint == ["vendor-wrapper"]
+    assert arguments[:4] == ["serve", "/models/llm", "--config", "from-backend"]
+    assert arguments[-6:] == [
+        "--host",
+        "192.168.50.10",
+        "--port",
+        "4000",
+        "--served-model-name",
+        "llm",
+    ]
+    assert ("--enable-prompt-tokens-details" in arguments) is explicit
+    assert (
+        any(arg.startswith("--disable-access-log-for-endpoints") for arg in arguments)
+        is explicit
+    )
+    assert server._model.backend == "vendor-vllm"
+    assert server._model.backend_version == version
+    server._model.backend_parameters.append("--distributed-executor-backend=ray")
+    assert server._make_args_context(4000, False, None, None).executor_backend == "ray"
+
+
+@pytest.mark.parametrize(
+    "version", ["nightly", "0.3.4rc1", "0.5.22", "0.5.22-custom", "26.0.0"]
+)
+@pytest.mark.parametrize("managed", [False, True])
+def test_community_sglang_start_preserves_version_image_and_command(
+    version, managed, config, monkeypatch
+):
+    from unittest.mock import Mock
+
+    from gpustack.schemas.models import BackendSourceEnum
+
+    server = SGLangServer.__new__(SGLangServer)
+    server._model = new_model(
+        1,
+        "llm",
+        backend="vendor-sglang",
+        backend_version=version,
+        huggingface_repo_id="org/llm",
+        env={"MODE": "model", "SGLANG_CACHE_DIR": "/cache/sglang"},
+        backend_parameters=["--dtype=float16"],
+    )
+    server._model_spec = server._model
+    server._model_path = "/models/llm"
+    server._worker = types.SimpleNamespace(ip="192.168.50.10")
+    server._config = config
+    server._fallback_registry = None
+    server._model_instance = new_model_instance(1, "llm", 1, gpu_indexes=[])
+    server._model_instance.model_name = "llm"
+    server._model_instance.port = 4000
+    server.inference_backend = InferenceBackend.model_validate(
+        {
+            "backend_name": "vendor-sglang",
+            "backend_family": BackendEnum.SGLANG,
+            "backend_source": BackendSourceEnum.COMMUNITY,
+            "default_env": {"MODE": "backend", "CONFIG": "vendor config"},
+            "version_configs": {
+                version: {
+                    "image_name": f"vendor/sglang:{version}",
+                    "built_in_frameworks": ["cuda"],
+                    "run_command": '--model-path "{{model_path}}" --config "{{CONFIG}}"',
+                    "entrypoint": "vendor-wrapper serve",
+                    "env": {"MODE": "version", "ENDPOINT": "{{worker_ip}}"},
+                }
+            },
+        }
+    )
+    server._get_deployment_metadata = lambda: types.SimpleNamespace(
+        distributed=False, distributed_leader=True
+    )
+    server._get_serving_command_script = lambda env: None
+    server._derive_max_model_len = lambda: None
+    server._get_model_architecture = lambda: []
+    server._get_selected_gpu_devices = lambda: []
+    server._create_workload = Mock()
+    server._update_model_instance = Mock()
+    monkeypatch.setattr(server, "_should_disable_cuda_compat", lambda: False)
+
+    server._backend_family = BackendEnum.SGLANG
+    if managed:
+        server._model.backend_parameters.append("--dp=2")
+        server._model_instance.distributed_servers = DistributedServers(workloads=[])
+        server._model_instance.ports = [4000, 4001, 4002, 4003]
+        server._model_instance.named_ports = {
+            '_sglang_engine_api': PortBand(base=4000),
+            '_sglang_connecting': PortBand(base=4001),
+            '_sglang_smg_api': PortBand(base=4002),
+            '_sglang_smg_metrics': PortBand(base=4003),
+        }
+
+    server._start()
+
+    workload = server._create_workload.call_args.kwargs
+    assert workload["image"] == f"vendor/sglang:{version}"
+    assert workload["command"] == ["vendor-wrapper", "serve"]
+    args = workload["command_args"]
+    assert args[:4] == ["--model-path", "/models/llm", "--config", "vendor config"]
+    assert args[args.index("--dtype=float16") :] == [
+        *server._model.backend_parameters,
+        "--host",
+        "192.168.50.10",
+        "--port",
+        "4000",
+        "--served-model-name",
+        "llm",
+    ]
+    assert "--uvicorn-access-log-exclude-prefixes" not in args
+    assert "--enable-cache-report" not in args
+    assert workload["env"]["MODE"] == "model"
+    assert workload["env"]["ENDPOINT"] == "192.168.50.10"
+    assert server._resolved_image_dependencies is None
+    version_update, argv_update = server._update_model_instance.call_args_list
+    assert version_update.kwargs == {"backend_version": version}
+    assert argv_update.kwargs["injected_backend_parameters"]
+    assert server._model.backend == "vendor-sglang"
+    assert server._model.backend_version == version
+
+
+def _configured_video_storage_env(
+    monkeypatch,
+    tmp_path,
+    *,
+    model_env=None,
+    worker_env=None,
+    backend="vLLM",
+    categories=("video",),
+    mirrored=False,
+):
+    monkeypatch.setattr(
+        "gpustack.worker.backends.base.runtime_envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT",
+        mirrored,
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.backends.base.filter_env_vars",
+        lambda _env: dict(worker_env or {}),
+    )
+    server = _StubServer.__new__(_StubServer)
+    server._model = types.SimpleNamespace(
+        categories=list(categories),
+        backend=backend,
+        env=model_env,
+    )
+    server._model_instance = types.SimpleNamespace(id=4)
+    server._config = types.SimpleNamespace(data_dir=str(tmp_path))
+    server._should_disable_cuda_compat = lambda: False
+    return server._get_configured_env()
+
+
+@pytest.mark.parametrize("backend", ["vLLM", "SGLang"])
+def test_video_uses_native_storage_defaults(monkeypatch, tmp_path, backend):
+    env = _configured_video_storage_env(monkeypatch, tmp_path, backend=backend)
+    assert "VLLM_OMNI_SERVER_STORAGE__PATH" not in env
+    assert "VLLM_OMNI_SERVER_STORAGE__FILE_TTL" not in env
+    assert not (tmp_path / "outputs").exists()
+
+
+def test_video_respects_explicit_native_storage_config(monkeypatch, tmp_path):
+    storage = {
+        "VLLM_OMNI_SERVER_STORAGE__PATH": "/custom/videos",
+        "VLLM_OMNI_SERVER_STORAGE__FILE_TTL": "60",
+    }
+    env = _configured_video_storage_env(monkeypatch, tmp_path, model_env=storage)
+    assert {key: env[key] for key in storage} == storage
+
+
+@pytest.mark.parametrize("executor_backend", ["mp", "ray"])
+@pytest.mark.parametrize("vendor", ["ascend", "nvidia"])
+def test_vllm_set_distributed_env_keeps_vllm_vars_and_delegates_common_env(
+    executor_backend, vendor
+):
+    assert VLLMServer._set_ascend_env is InferenceServer._set_ascend_env
+
+    server = VLLMServer.__new__(VLLMServer)
+    server._model = types.SimpleNamespace(
+        backend_parameters=["--distributed-executor-backend", executor_backend],
+        backend_version=None,
+        image_name=None,
+    )
+    server._model_instance = types.SimpleNamespace(
+        ports=[40000, 40001, 40002, 40042, 40063],
+        gpu_indexes=[0],
+        gpu_type=None,
+        distributed_servers=None,
+        worker_id=1,
+    )
+    device = types.SimpleNamespace(
+        index=0,
+        vendor=vendor,
+        type="cann" if vendor == "ascend" else "cuda",
+        arch_family="Ascend910B4" if vendor == "ascend" else "Hopper",
+    )
+    server._worker = types.SimpleNamespace(
+        id=1,
+        ip="10.0.0.1",
+        ifname="eth0",
+        status=types.SimpleNamespace(gpu_devices=[device]),
+    )
+    server._resolve_multinode_shape = lambda _meta: "dp_only"
+
+    env = {}
+    server._set_distributed_env(env, types.SimpleNamespace())
+
+    assert env["VLLM_HOST_IP"] == "10.0.0.1"
+    if executor_backend == "mp":
+        assert env["VLLM_DP_MASTER_PORT"] == "40063"
+        assert env["VLLM_PORT"] == "40042"
+    else:
+        assert env["VLLM_PORT"] == "40063"
+        assert env["RAY_LOG_TO_STDERR"] == "0"
+        assert env["RAY_BACKEND_LOG_LEVEL"] == "warning"
+
+    if vendor == "ascend":
+        assert env["HCCL_IF_IP"] == "10.0.0.1"
+        assert env["HCCL_SOCKET_IFNAME"] == "=eth0"
+        assert env["GLOO_SOCKET_IFNAME"] == "eth0"
+        assert env["TP_SOCKET_IFNAME"] == "eth0"
+    else:
+        assert env["NCCL_SOCKET_IFNAME"] == "=eth0"
+        assert env["GLOO_SOCKET_IFNAME"] == "eth0"
+
+
+@pytest.mark.parametrize("is_distributed", [False, True])
+def test_sglang_inherits_shared_ascend_and_distributed_env(monkeypatch, is_distributed):
+    assert SGLangServer._set_distributed_env is InferenceServer._set_distributed_env
+    assert SGLangServer._set_ascend_env is InferenceServer._set_ascend_env
+
+    monkeypatch.setattr(
+        "gpustack.worker.backends.base.filter_env_vars", lambda _env: {}
+    )
+    server = SGLangServer.__new__(SGLangServer)
+    server._config = None
+    server._model = types.SimpleNamespace(
+        env=None,
+        disaggregation=None,
+        extended_kv_cache=None,
+    )
+    server._model_spec = None
+    server._model_path = None
+    server._model_instance = types.SimpleNamespace(
+        gpu_indexes=[0],
+        gpu_type=None,
+        distributed_servers=None,
+        worker_id=1,
+        role=None,
+    )
+    ascend_device = types.SimpleNamespace(
+        index=0,
+        vendor="ascend",
+        type="cann",
+        arch_family="Ascend910B4",
+    )
+    server._worker = types.SimpleNamespace(
+        id=1,
+        ip="10.0.0.1",
+        ifname="eth0",
+        status=types.SimpleNamespace(gpu_devices=[ascend_device]),
+    )
+    server._should_disable_cuda_compat = lambda: False
+    server._pd_injection_resolved = False
+    server._pd_injection_cache = None
+
+    env = server._get_configured_env(is_distributed=is_distributed)
+
+    assert env["TASK_QUEUE_ENABLE"] == "1"
+    assert env["HCCL_CONNECT_TIMEOUT"] == "7200"
+    assert env["HCCL_EXEC_TIMEOUT"] == "0"
+    assert env["HCCL_OP_EXPANSION_MODE"] == "AIV"
+    if is_distributed:
+        assert env["HCCL_IF_IP"] == "10.0.0.1"
+        assert env["HCCL_SOCKET_IFNAME"] == "=eth0"
+        assert env["GLOO_SOCKET_IFNAME"] == "eth0"
+        assert env["TP_SOCKET_IFNAME"] == "eth0"
+    else:
+        assert "HCCL_IF_IP" not in env
+        assert "HCCL_SOCKET_IFNAME" not in env
+        assert "GLOO_SOCKET_IFNAME" not in env
+        assert "TP_SOCKET_IFNAME" not in env
+
+
+@pytest.mark.parametrize("arch_family", ["Ascend950PR", "Ascend950DT"])
+def test_set_ascend_env_skips_aiv_expansion_on_ascend_a5(arch_family):
+    server = _StubServer.__new__(_StubServer)
+    server._get_selected_gpu_devices = lambda: [_gpu("ascend", arch_family)]
+
+    env: dict[str, str] = {}
+    server._set_ascend_env(env)
+    assert env["HCCL_EXEC_TIMEOUT"] == "0"
+    assert "HCCL_OP_EXPANSION_MODE" not in env
+
+    explicit_env = {"HCCL_OP_EXPANSION_MODE": "AIV"}
+    server._set_ascend_env(explicit_env)
+    assert explicit_env["HCCL_OP_EXPANSION_MODE"] == "AIV"
+
+
+@pytest.mark.parametrize("engine", _ENGINE_SETUP)
+@pytest.mark.parametrize("insecure", [None, "false"])
+def test_managed_engine_uses_instance_capability_at_local_receiver(
+    tmp_path, engine, insecure
+):
+    from gpustack.observability.trace_proxy import trace_token
+
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path,
+        engine,
+        logs=False,
+        traces=True,
+        local_trace_proxy=True,
+        model_env={"OTEL_EXPORTER_OTLP_TRACES_INSECURE": insecure} if insecure else {},
+    )
+    args = launch["command_args"]
+    assert args[args.index("--otlp-traces-endpoint") + 1] == "127.0.0.1:45123"
+    assert launch["env"]["OTEL_EXPORTER_OTLP_TRACES_INSECURE"] == "true"
+    assert launch["env"]["OTEL_EXPORTER_OTLP_TRACES_HEADERS"] == (
+        "x-gpustack-trace-token="
+        + trace_token({"Authorization": "Bearer worker-key"}, 1, 1)
+    )
+
+
+@pytest.mark.parametrize("engine", _ENGINE_SETUP)
+@pytest.mark.parametrize("local_proxy", [False, True])
+def test_external_engine_trace_settings_keep_tls_choice(tmp_path, engine, local_proxy):
+    env = {"OTEL_EXPORTER_OTLP_TRACES_INSECURE": "false"}
+    if local_proxy:
+        env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] = "https://collector:4317"
+    launch, _ = _capture_observable_engine_launch(
+        tmp_path, engine, model_env=env, local_trace_proxy=local_proxy
+    )
+    assert all(launch["env"][key] == value for key, value in env.items())
+    assert "OTEL_EXPORTER_OTLP_TRACES_HEADERS" not in launch["env"]

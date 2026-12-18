@@ -1,11 +1,27 @@
 import asyncio
+import aiohttp
+import hashlib
+import json
 import logging
 import math
 import traceback
+import weakref
 from datetime import datetime, timezone
-from typing import Annotated, Any, Dict, List, NamedTuple, Optional, Set, Tuple, Union
+from typing import (
+    Annotated,
+    Any,
+    Dict,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
+from uuid import uuid4
 from fastapi import APIRouter, Depends, Query, Request, Response
-from pydantic import BaseModel
+from pydantic import AfterValidator, BaseModel
 from fastapi.responses import RedirectResponse, StreamingResponse
 from gpustack_runtime.detector import ManufacturerEnum
 from sqlalchemy.orm import selectinload
@@ -14,6 +30,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
 from gpustack.api.streaming import tenant_streaming
+from gpustack.api.management_audit import ManagementAudit
 from gpustack.api.exceptions import (
     AlreadyExistsException,
     HTTPException,
@@ -21,10 +38,12 @@ from gpustack.api.exceptions import (
     InternalServerErrorException,
     BadRequestException,
     ForbiddenException,
+    InvalidException,
     NotFoundException,
 )
 from gpustack.schemas.common import Pagination
 from gpustack.schemas.model_metrics import (
+    KVConductorStatus,
     MetricRole,
     MetricSection,
     MetricView,
@@ -37,11 +56,16 @@ from gpustack.monitoring.models import (
     parse_instance_ids as _monitoring_instance_ids,
 )
 from gpustack.monitoring.hardware import collect_model_resource_metrics
+from gpustack.monitoring.motor import collect_kv_conductor_status, motor_upstream_ids
 from gpustack.monitoring.time_range import (
     collect_monitoring_capabilities,
     monitoring_interval,
 )
-from gpustack.schemas.inference_backend import is_custom_backend
+from gpustack.schemas.inference_backend import (
+    is_built_in_backend,
+    canonical_builtin_backend_name,
+    is_custom_backend,
+)
 from gpustack.schemas.models import (
     CategoryEnum,
     ModelInstance,
@@ -49,9 +73,13 @@ from gpustack.schemas.models import (
     ModelInstancesPublic,
     BackendEnum,
     get_backend,
+    get_backend_family,
+    get_engine_version,
     ModelListParams,
+    RoleNameEnum,
+    SourceEnum,
     shared_cache_service_ids_by_role,
-    role_backend_field,
+    require_backend_family,
 )
 from gpustack.schemas.cache_services import (
     CacheService,
@@ -88,12 +116,15 @@ from gpustack.api.tenant import (
     tenant_list_conditions,
 )
 from gpustack.server.db import async_session
+from gpustack.server.bus import Event
 from gpustack.server.deps import (
     ListParamsDep,
     SessionDep,
     TenantContextDep,
 )
 from gpustack.schemas.models import (
+    DECISION_IMAGE_INPUT_META_KEY,
+    DisaggregationSpec,
     ExtendedKVCacheConfig,
     LoraListEntry,
     apply_decision_image_input_meta,
@@ -102,9 +133,32 @@ from gpustack.schemas.models import (
     ModelSpecBase,
     ModelUpdate,
     ModelPublic,
+    PDRevisionState,
     ModelRestartResult,
     ModelsPublic,
     ScalingSchedule,
+    assert_five_field_crons,
+)
+from gpustack.routes.plugins.decision_service.providers import (
+    assert_model_routes_accept_contract,
+)
+from gpustack.utils.model_meta import (
+    has_heterogeneous_serving_backends,
+    merge_observed_model_meta,
+    strip_backend_context_meta,
+)
+from gpustack.schemas.model_revisions import ModelRevision
+from gpustack.schemas.pd_mode_resolution import PDDeploymentPlan
+from gpustack.server.pd.plan_commit import (
+    PDModelProbe,
+    confirm_pd_plan,
+    pd_commit_context,
+    prepare_pd_plan_probe,
+)
+from gpustack.server.pd.mode_resolver import (
+    load_pd_deployment_resolution,
+    prepare_pd_preview_token,
+    resolution_can_commit,
 )
 from gpustack.schemas.model_routes import (
     AccessPolicyEnum,
@@ -125,8 +179,14 @@ from gpustack.server.controllers import model_members_stale, model_spec_digest
 from gpustack.server.model_revisions import (
     append_revision,
     deployment_spec,
+    execution_spec,
     ensure_baseline,
+    latest_revision,
+    list_pd_revision_status,
     lock_model,
+    model_revision_by_id,
+    pd_revision_status,
+    public_pd_plan,
     record_update,
 )
 from gpustack.server.scaling_scheduler import compute_desired_replicas
@@ -144,6 +204,7 @@ from gpustack.utils.command import find_parameter
 from gpustack.utils.export_limits import attachment_headers, sanitize_filename
 from gpustack.utils.convert import safe_int
 from gpustack.utils.gpu import parse_gpu_id
+from gpustack.utils.inference_backend import load_model_backend_families
 from gpustack.routes.model_common import (
     ModelStateFilterEnum,
     build_category_conditions,
@@ -157,8 +218,15 @@ from gpustack.utils.grafana import (
     model_monitoring_dashboard_params,
     resolve_grafana_base_url,
 )
-from gpustack.utils.lora_model_source import lora_route_name_for
+from gpustack.utils.lora_model_source import (
+    lora_entry_to_model_source,
+    lora_route_name_for,
+    lora_source_matches_base_model,
+    normalized_lora_list,
+)
+from gpustack.server.pd.router_membership import router_worker_ips
 from gpustack.utils.model_instance_workers import (
+    is_motor_metrics_router,
     get_model_instance_workloads,
     requires_model_instance_stop_barrier,
 )
@@ -197,6 +265,7 @@ async def get_models(
     categories: Optional[List[str]] = Query(None, description="Filter by categories."),
     cluster_id: int = None,
     backend: Optional[str] = Query(None, description="Filter by backend."),
+    include_pd_status: bool = False,
 ):
     fuzzy_fields = {}
     if search:
@@ -217,6 +286,7 @@ async def get_models(
                 fields=fields,
                 fuzzy_fields=fuzzy_fields,
                 filter_func=_make_model_watch_filter(categories, state),
+                event_transform=_add_watch_fingerprint,
             ),
             media_type="text/event-stream",
         )
@@ -245,7 +315,7 @@ async def get_models(
                     new_order_by.append(("local_path", direction))
             order_by = new_order_by
 
-        return await Model.paginated_by_query(
+        result = await Model.paginated_by_query(
             session=session,
             fuzzy_fields=fuzzy_fields,
             extra_conditions=extra_conditions,
@@ -254,6 +324,16 @@ async def get_models(
             fields=fields,
             order_by=order_by,
         )
+        if not include_pd_status:
+            return result
+        _, statuses = await list_pd_revision_status(session, result.items)
+        rows = []
+        for model in result.items:
+            row = ModelPublic.model_validate(model)
+            if model.pd_revision_state is not None:
+                row.pd_revision_status = statuses.get(model.id)
+            rows.append(row)
+        return ModelsPublic(items=rows, pagination=result.pagination)
 
 
 @router.get("/adapters", response_model=Dict[str, Any])
@@ -281,6 +361,41 @@ async def get_model_adapters(
     return await list_adapters_for_base(session, base, ctx=ctx, q=q, limit=limit)
 
 
+def _configuration_fingerprint(model: ModelPublic) -> str:
+    """Bind the deployment target and desired replicas, excluding runtime status."""
+    spec = deployment_spec(model)
+    spec.update(name=model.name, cluster_id=model.cluster_id)
+    return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+
+
+def _with_fingerprint(public: ModelPublic) -> ModelPublic:
+    public.configuration_fingerprint = _configuration_fingerprint(public)
+    return public
+
+
+# Compute on the validated write response, without hashing every row of a list.
+ModelWriteResponse = Annotated[ModelPublic, AfterValidator(_with_fingerprint)]
+
+
+async def _add_watch_fingerprint(event: Event) -> None:
+    if isinstance(event.data, ModelPublic):
+        _with_fingerprint(event.data)
+
+
+def _check_configuration(request: Optional[Request], model: Model) -> None:
+    """Check the caller's precondition on the authorized, locked row."""
+    if request is None:
+        return
+    expected = request.headers.get("x-gpustack-expected-configuration-fingerprint")
+    if expected is not None and expected != _configuration_fingerprint(
+        ModelPublic.model_validate(model)
+    ):
+        raise ConflictException(
+            message="Model changed after the proposal. Request a new proposal.",
+            details={"code": "model_configuration_changed"},
+        )
+
+
 @router.get("/{id}", response_model=ModelPublic)
 async def get_model(
     session: SessionDep,
@@ -289,13 +404,21 @@ async def get_model(
 ):
     model = await Model.one_by_id(session, id, options=[selectinload(Model.instances)])
     assert_resource_visible(ctx, model, not_found_message="Model not found")
-    public = ModelPublic.model_validate(model)
+    public = _with_fingerprint(ModelPublic.model_validate(model))
     # Recovery reads this before starting a member. Controller-maintained
     # status can lag a saved edit or a deployment stop/start cycle.
     public.stale = await model_members_stale(
         session, model, [i for i in model.instances if i.deleted_at is None]
     )
     public.has_stale_lora_instances = is_lora_list_stale(model)
+    public.pd_revision_status = await pd_revision_status(session, model)
+    binding = model.pd_revision_state
+    if binding is not None and binding.running_revision_id:
+        active = await model_revision_by_id(
+            session, model.id, binding.running_revision_id
+        )
+        if active is not None:
+            public.pd_running_plan = public_pd_plan(active.plan)
     return public
 
 
@@ -527,6 +650,11 @@ async def get_model_metrics(
     model, instances, upstreams, seconds = await _monitoring_population(
         session, ctx, id, instance_ids, role, window, start, end
     )
+    routers = [instance for instance in instances if is_motor_metrics_router(instance)]
+    motor_peers = {}
+    if routers and section != 'llm':
+        ips = await router_worker_ips(session, model.cluster_id)
+        motor_peers = await motor_upstream_ids(session, model, routers, upstreams, ips)
     return await collect_model_metrics(
         model,
         instances,
@@ -536,12 +664,34 @@ async def get_model_metrics(
         statistics=tuple(dict.fromkeys(statistic.split(','))),
         section=section,
         upstream_instances=upstreams,
+        **({'motor_upstream_ids': motor_peers} if motor_peers else {}),
         client=getattr(request.app.state, 'http_client_no_proxy', None),
         ingress_context=(
             'filtered' if instance_ids is not None or role != 'all' else 'deployment'
         ),
         **({'start': start, 'end': end} if start is not None else {}),
     )
+
+
+@router.get("/{id}/kv-conductor-status", response_model=KVConductorStatus)
+async def get_model_kv_conductor_status(
+    request: Request, session: SessionDep, ctx: TenantContextDep, id: int
+) -> KVConductorStatus:
+    """Read the latest authorized managed Conductor and publisher observations."""
+    model, instances, _, _ = await _monitoring_population(
+        session, ctx, id, None, 'all', '1h'
+    )
+    if not any(instance.role == 'kv-conductor' for instance in instances):
+        return KVConductorStatus(model_id=model.id)
+    ips = await router_worker_ips(session, model.cluster_id)
+    routers = [instance for instance in instances if is_motor_metrics_router(instance)]
+    peers = await motor_upstream_ids(session, model, routers, instances, ips)
+    args = model, instances, ips, peers
+    client = getattr(request.app.state, 'http_client_no_proxy', None)
+    if client is not None:
+        return await collect_kv_conductor_status(*args, client=client)
+    async with aiohttp.ClientSession() as client:
+        return await collect_kv_conductor_status(*args, client=client)
 
 
 @router.get("/{id}/resource-metrics", response_model=ModelResourceMetrics)
@@ -668,8 +818,8 @@ def _max_intended_replicas(
     placed, which a schedule breaks: ``replicas`` is then just the count for
     right now, and the scheduler raises it later. Scaling to zero outside
     business hours is a headline use case, so a submitted 0 must still get its
-    ``gpu_selector`` checked. Checks *inside* validation keep reading the
-    submitted ``replicas`` — that is the caller's intent.
+    ``gpu_selector`` checked. The validation view uses the submitted
+    ``replicas`` when present and the stored count for sparse edits.
     """
     schedule = getattr(model_in, "scaling_schedule", None)
     if not schedule or not schedule.enabled:
@@ -700,7 +850,13 @@ def _is_schedule_pause_only_update(
         exclude={"paused"}
     ):
         return False
-    fields = model_in.model_fields_set - {"replicas", "scaling_schedule"}
+    return _unchanged_model_settings(model_in, stored, {"replicas", "scaling_schedule"})
+
+
+def _unchanged_model_settings(
+    model_in: ModelSpecBase, stored: Model, ignored_fields: Set[str]
+) -> bool:
+    fields = model_in.model_fields_set - ignored_fields
     if (
         not is_custom_backend(model_in.backend)
         and model_in.image_name
@@ -710,33 +866,87 @@ def _is_schedule_pause_only_update(
         # An unchanged image selects the runtime; clearing its unused catalog
         # version does not change the deployment's placement configuration.
         fields.discard("backend_version")
-    return all(getattr(model_in, field) == getattr(stored, field) for field in fields)
+    # A null request-only field such as pd_plan_commit matches its absence in storage.
+    return all(
+        getattr(model_in, field) == getattr(stored, field, None) for field in fields
+    )
 
 
-def _validate_sglang_smg_policy(model_in, stored=None) -> None:
+def _is_manual_stop_only_update(
+    model_in: ModelSpecBase, stored: Optional[Model], effective: ModelSpecBase
+) -> bool:
+    """Allow stopping an unchanged deployment with legacy LoRA settings."""
+    return (
+        isinstance(model_in, ModelUpdate)
+        and stored is not None
+        and "replicas" in model_in.model_fields_set
+        and model_in.replicas == 0
+        and not (effective.scaling_schedule and effective.scaling_schedule.enabled)
+        and _unchanged_model_settings(model_in, stored, {"replicas"})
+    )
+
+
+def _validate_gpu_selector_conflicts(effective: ModelSpecBase) -> None:
+    model_type = getattr(effective, "gpu_type_selector", None)
+    model_gpu = getattr(effective, "gpu_selector", None)
+    if model_type is not None and model_gpu is not None:
+        if model_gpu.gpu_ids:
+            raise BadRequestException(
+                message="gpu_type_selector cannot be combined with gpu_selector: "
+                "manual GPU selection and InstanceType-based sliced GPU selection "
+                "are mutually exclusive."
+            )
+        if model_gpu.label_selector:
+            raise BadRequestException(
+                message="gpu_type_selector cannot be combined with gpu_selector.label_selector."
+            )
+    for role in getattr(effective, "roles", None) or []:
+        effective_role_type = (
+            role.gpu_type_selector if role.gpu_type_selector is not None else model_type
+        )
+        effective_role_gpu = (
+            role.gpu_selector if role.gpu_selector is not None else model_gpu
+        )
+        if effective_role_type is not None and effective_role_gpu is not None:
+            if effective_role_gpu.gpu_ids:
+                raise BadRequestException(
+                    message=f"Role '{role.name}': gpu_type_selector cannot be combined "
+                    "with gpu_selector.gpu_ids."
+                )
+            if effective_role_gpu.label_selector:
+                raise BadRequestException(
+                    message=f"Role '{role.name}': gpu_type_selector cannot be combined "
+                    "with gpu_selector.label_selector."
+                )
+
+
+def _validate_sglang_smg_policy(
+    model: ModelSpecBase, *, backend_family: Optional[str] = None
+) -> None:
     from gpustack.utils.model_instance_workers import (
         validate_sglang_smg_policy,
         validate_sglang_dpa_version,
     )
-    from gpustack.validation.pd.common import effective_model_spec
 
     try:
-        effective = effective_model_spec(model_in, stored)
-        validate_sglang_dpa_version(effective)
-        validate_sglang_smg_policy(effective)
+        validate_sglang_dpa_version(model, backend_family=backend_family)
+        validate_sglang_smg_policy(model, backend_family=backend_family)
     except ValueError as exc:
         raise BadRequestException(message=str(exc)) from exc
 
 
-def _validate_manual_dp_config(model_in, stored=None) -> bool:
+def _validate_manual_dp_config(
+    model_in, stored=None, *, backend_family: Optional[str] = None
+) -> bool:
     from gpustack.utils.vllm_topology import manual_dp_enabled
     from gpustack.validation.pd.common import effective_model_spec
 
     effective = effective_model_spec(model_in, stored)
+    family = require_backend_family(get_backend(effective), backend_family)
     enabled = manual_dp_enabled(effective.env)
     role_enabled = any(manual_dp_enabled(role.env) for role in effective.roles or [])
     if (enabled or role_enabled) and (
-        get_backend(effective) != BackendEnum.VLLM
+        family != BackendEnum.VLLM
         or effective.roles
         or effective.disaggregation is not None
     ):
@@ -753,43 +963,84 @@ async def validate_model_in(
     cluster_id: Optional[int] = None,
     stored: Optional[Model] = None,
     owner_principal_id: Optional[int] = None,
-):
+    backend_families: Optional[Mapping[str, str]] = None,
+    plan_verified: bool = False,
+    for_evaluation: bool = False,
+) -> Mapping[str, str]:
     from gpustack.validation.pd.common import effective_model_spec
 
     # `stored` is the row being updated, so a sparse PUT is judged against the
     # merged state rather than against the handful of fields it happened to
     # send. Absent on create, where there is nothing to merge.
     effective = effective_model_spec(model_in, stored)
-    manual_dp = _validate_manual_dp_config(effective)
+    if backend_families is None:
+        owner = stored.owner_principal_id if stored is not None else owner_principal_id
+        backend_families = await load_model_backend_families(
+            session, effective, owner, cached=False
+        )
+    family = get_backend_family(effective, backend_families)
+    _default_distributed_inference(model_in, effective, family, stored)
+    generic_custom = is_custom_backend(effective.backend) and family not in (
+        BackendEnum.VLLM,
+        BackendEnum.SGLANG,
+    )
+    manual_dp = _validate_manual_dp_config(effective, backend_family=family)
+    # API responses use short LoRA names; compare their stored form when
+    # deciding whether a request only stops an unchanged deployment.
+    if not generic_custom:
+        validate_and_normalize_lora_list(model_in)
+
+    pause_only = _is_schedule_pause_only_update(model_in, stored)
+    stopping_existing = (
+        stored is not None
+        and isinstance(getattr(effective, "disaggregation", None), DisaggregationSpec)
+        and (pause_only or _max_intended_replicas(effective) == 0)
+    )
     await validate_pd_config(
         session,
         model_in,
         cluster_id=cluster_id,
         stored=stored,
         owner_principal_id=owner_principal_id,
+        backend_families=backend_families,
+        plan_verified=plan_verified,
+        for_evaluation=for_evaluation,
+        skip_runtime_availability=stopping_existing,
     )
 
-    # API responses use short LoRA names; compare their stored form when
-    # deciding whether a request only pauses an unchanged deployment.
-    if not is_custom_backend(model_in.backend):
-        validate_and_normalize_lora_list(model_in)
-
-    pause_only = _is_schedule_pause_only_update(model_in, stored)
-    if not pause_only and getattr(model_in, "gpu_type_selector", None) is not None:
-        await validate_gpu_type_selector(session, model_in, cluster_id=cluster_id)
+    if not pause_only:
+        if canonical_builtin_backend_name(family) in (
+            BackendEnum.VLLM,
+            BackendEnum.SGLANG,
+            BackendEnum.ASCEND_MINDIE,
+        ) and not _is_manual_stop_only_update(model_in, stored, effective):
+            _validate_lora_sources(effective)
+        _validate_gpu_selector_conflicts(effective)
+        if effective.gpu_type_selector is not None:
+            await validate_gpu_type_selector(session, effective, cluster_id=cluster_id)
 
     if (
         not pause_only
-        and model_in.gpu_selector is not None
-        and _max_intended_replicas(model_in) > 0
+        and effective.gpu_selector is not None
+        and _max_intended_replicas(effective) > 0
     ):
-        await validate_gpu_ids(session, model_in, cluster_id=cluster_id)
+        await validate_gpu_ids(
+            session,
+            effective,
+            cluster_id=cluster_id,
+            stored=stored,
+            model_backend=(
+                family
+                if family in (BackendEnum.VLLM, BackendEnum.SGLANG)
+                else effective.backend
+            ),
+        )
 
-    if is_custom_backend(model_in.backend):
+    if generic_custom:
         logger.info("Skip model validation for custom backend")
-        return
+        return backend_families
 
-    if get_backend(effective) == BackendEnum.VLLM and not manual_dp:
+    if family == BackendEnum.VLLM and not manual_dp:
         from gpustack.utils.vllm_topology import validate_managed_lb_parameters
 
         try:
@@ -797,11 +1048,15 @@ async def validate_model_in(
         except ValueError as exc:
             raise BadRequestException(message=str(exc)) from exc
 
-    _validate_sglang_smg_policy(model_in, stored)
+    _validate_sglang_smg_policy(effective, backend_family=family)
 
     # A custom image carries its own version and is not described by the runner
     # catalog, so there is nothing for backend_version to select.
-    if model_in.image_name and model_in.backend_version:
+    if (
+        not is_custom_backend(effective.backend)
+        and model_in.image_name
+        and model_in.backend_version
+    ):
         raise BadRequestException(
             message=(
                 "Cannot set both a custom image and a backend version. "
@@ -809,6 +1064,11 @@ async def validate_model_in(
             )
         )
 
+    _validate_platform_backend_parameters(effective)
+    return backend_families
+
+
+def _validate_platform_backend_parameters(model_in: ModelSpecBase) -> None:
     if model_in.backend_parameters:
         param_gpu_layers = find_parameter(
             model_in.backend_parameters, ["ngl", "gpu-layers", "n-gpu-layers"]
@@ -827,10 +1087,13 @@ async def validate_model_in(
             if (
                 int_param_gpu_layers == 0
                 and model_in.gpu_selector is not None
-                and len(model_in.gpu_selector.gpu_ids) > 0
+                and (
+                    model_in.gpu_selector.gpu_ids
+                    or model_in.gpu_selector.label_selector
+                )
             ):
                 raise BadRequestException(
-                    message="Cannot set --gpu-layers to 0 and manually select GPUs at the same time. Setting --gpu-layers to 0 means running on CPU only."
+                    message="Cannot set --gpu-layers to 0 and select GPUs at the same time. Setting --gpu-layers to 0 means running on CPU only."
                 )
 
         unsupported_params = [
@@ -861,6 +1124,51 @@ async def validate_model_in(
         for param_names, error_message in unsupported_params:
             if find_parameter(model_in.backend_parameters, param_names):
                 raise BadRequestException(message=error_message)
+
+
+def _default_distributed_inference(
+    model_in: ModelSpecBase,
+    effective: ModelSpecBase,
+    family: str,
+    stored: Optional[Model] = None,
+) -> None:
+    field = "distributed_inference_across_workers"
+    if field in model_in.model_fields_set:
+        if model_in.distributed_inference_across_workers is not None:
+            return
+    elif stored is not None and (
+        "backend" not in model_in.model_fields_set
+        or model_in.backend is None
+        or model_in.backend == stored.backend
+    ):
+        return
+    value = family in (BackendEnum.VLLM, BackendEnum.ASCEND_MINDIE, BackendEnum.SGLANG)
+    if stored is None:
+        object.__setattr__(model_in, "distributed_inference_across_workers", value)
+    else:
+        model_in.distributed_inference_across_workers = value
+        effective.distributed_inference_across_workers = value
+
+
+def _validate_lora_sources(model: ModelSpecBase) -> None:
+    """Require valid adapter sources distinct from the base model."""
+    for entry in normalized_lora_list(model):
+        try:
+            adapter = lora_entry_to_model_source(entry)
+        except ValueError as exc:
+            raise BadRequestException(message=str(exc)) from exc
+        if lora_source_matches_base_model(adapter, model):
+            distinct_field = (
+                "local path"
+                if adapter.source == model.source == SourceEnum.LOCAL_PATH
+                else "source"
+            )
+            raise BadRequestException(
+                message=(
+                    f"LoRA adapter '{entry.lora_name}' must use a different {distinct_field} "
+                    "from the base model."
+                )
+            )
 
 
 def validate_and_normalize_lora_list(
@@ -938,6 +1246,12 @@ async def validate_gpu_type_selector(
         raise BadRequestException(
             message="gpu_type_selector cannot be combined with gpu_selector: "
             "manual GPU selection and InstanceType-based sliced GPU selection "
+            "are mutually exclusive."
+        )
+    if gpu_selector is not None and gpu_selector.label_selector:
+        raise BadRequestException(
+            message="gpu_type_selector cannot be combined with gpu_selector.label_selector: "
+            "GPU label selection and InstanceType-based GPU selection "
             "are mutually exclusive."
         )
 
@@ -1070,17 +1384,37 @@ async def validate_gpu_ids(  # noqa: C901
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
     *,
     cluster_id: Optional[int] = None,
+    stored: Optional[Model] = None,
+    model_backend: Optional[str] = None,
 ):
     effective_cluster_id = (
         cluster_id if cluster_id is not None else getattr(model_in, "cluster_id", None)
     )
 
-    # A selector can legitimately carry `gpus_per_replica` and no `gpu_ids`:
-    # that's what it looks like when the card is picked by the operator's
-    # device plugin rather than by index, which is also the shape of a
-    # per-role selector. Everything below reads `gpu_ids` as a sequence, so
-    # normalise it once here instead of guarding at each use.
     gpu_ids = model_in.gpu_selector.gpu_ids or []
+
+    if (
+        not gpu_ids
+        and not model_in.gpu_selector.label_selector
+        and model_in.gpu_selector.gpus_per_replica is not None
+        and getattr(model_in, "gpu_type_selector", None) is None
+    ):
+        unchanged_stored = (
+            stored is not None
+            and stored.gpu_selector is not None
+            and not stored.gpu_selector.gpu_ids
+            and not stored.gpu_selector.label_selector
+            and stored.gpu_selector.gpus_per_replica
+            == model_in.gpu_selector.gpus_per_replica
+        )
+        if not unchanged_stored:
+            raise BadRequestException(
+                message=(
+                    "gpu_selector.gpus_per_replica requires gpu_selector.gpu_ids "
+                    "or gpu_selector.label_selector. "
+                    "Omit gpu_selector for automatic scheduling."
+                )
+            )
 
     if gpu_ids and model_in.gpu_selector.gpus_per_replica:
         if len(gpu_ids) < model_in.gpu_selector.gpus_per_replica:
@@ -1088,7 +1422,7 @@ async def validate_gpu_ids(  # noqa: C901
                 message="The number of selected GPUs must be greater than or equal to gpus_per_replica."
             )
 
-    model_backend = model_in.backend
+    model_backend = model_backend or model_in.backend
 
     if model_backend == BackendEnum.VOX_BOX and (
         len(gpu_ids) > 1
@@ -1228,7 +1562,7 @@ class _CacheDeclaration(NamedTuple):
 
     role: Optional[str]
     ext: "ExtendedKVCacheConfig"
-    backend: Optional[str]
+    backend_family: str
     backend_version: Optional[str]
 
     @property
@@ -1239,7 +1573,10 @@ class _CacheDeclaration(NamedTuple):
 
 
 def _cache_declarations(
-    model_in, *, include_model_defaults: bool = False
+    model_in,
+    *,
+    backend_families: Mapping[str, str],
+    include_model_defaults: bool = False,
 ) -> List[_CacheDeclaration]:
     """Every distinct cache configuration `model_in` would deploy.
 
@@ -1258,18 +1595,24 @@ def _cache_declarations(
     normalizing submitted fields, not when validating runtime references.
     """
     model_ext = getattr(model_in, "extended_kv_cache", None)
-    model_backend = getattr(model_in, "backend", None)
-    model_version = getattr(model_in, "backend_version", None)
+    model_version = get_engine_version(model_in)
     roles = getattr(model_in, "roles", None) or []
 
     declarations = [
         (
-            _CacheDeclaration(None, model_ext, model_backend, model_version)
+            _CacheDeclaration(
+                None,
+                model_ext,
+                get_backend_family(model_in, backend_families),
+                model_version,
+            )
             if model_ext and (not roles or include_model_defaults)
             else None
         )
     ]
     for role in roles:
+        if role.name == RoleNameEnum.KV_CONDUCTOR:
+            continue
         if role.name == "router" and role.extended_kv_cache is None:
             # Routers forward requests and do not inherit engine KV caches.
             continue
@@ -1282,8 +1625,8 @@ def _cache_declarations(
             _CacheDeclaration(
                 role.name,
                 ext,
-                role.backend or model_backend,
-                role_backend_field(role, "backend_version", model_version),
+                get_backend_family(model_in, backend_families, role),
+                get_engine_version(model_in, role),
             )
         )
 
@@ -1295,7 +1638,7 @@ def _cache_declarations(
         key = (
             declaration.role if getattr(model_in, "disaggregation", None) else None,
             declaration.ext.model_dump_json(),
-            declaration.backend,
+            declaration.backend_family,
             declaration.backend_version,
         )
         if key in seen:
@@ -1366,6 +1709,8 @@ async def validate_shared_kv_cache(
     owner_principal_id: int,
     effective_cluster_id: Optional[int],
     stored: Optional[Model] = None,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
 ) -> None:
     """Validate the effective extended-KV-cache configuration of each role.
 
@@ -1396,7 +1741,11 @@ async def validate_shared_kv_cache(
     from gpustack.validation.pd.common import effective_model_spec
 
     effective = effective_model_spec(model_in, stored)
-    declarations = _cache_declarations(effective)
+    if backend_families is None:
+        backend_families = await load_model_backend_families(
+            session, effective, owner_principal_id, cached=False
+        )
+    declarations = _cache_declarations(effective, backend_families=backend_families)
     _reject_a_split_cache_pool(declarations)
     for declaration in declarations:
         await _validate_one_cache_declaration(
@@ -1407,7 +1756,9 @@ async def validate_shared_kv_cache(
             getattr(effective, "disaggregation", None),
         )
     _drop_local_only_cache_knobs(
-        _cache_declarations(model_in, include_model_defaults=True)
+        _cache_declarations(
+            model_in, include_model_defaults=True, backend_families=backend_families
+        )
     )
 
 
@@ -1418,7 +1769,7 @@ def _drop_local_only_cache_knobs(declarations: List[_CacheDeclaration]) -> None:
     into host memory, and only a "local" cache has one. In "shared" mode the
     cache is a separate service with its own memory, which both worker
     backends say outright by returning before they apply either knob —
-    `vllm.py`'s `_set_lmcache_env` never sets `LMCACHE_MAX_LOCAL_CPU_SIZE`,
+    `vllm.py` never passes `cpu_bytes_to_use_per_rank` in shared mode,
     `sglang.py` never passes `--hicache-ratio`.
 
     Left on the row they are not merely inert. The scheduler books host RAM
@@ -1505,7 +1856,7 @@ async def _validate_one_cache_declaration(
     )
 
     provider = await get_cache_provider(session, cache_service.provider_name)
-    backend = declaration.backend or BackendEnum.VLLM.value
+    backend = declaration.backend_family
     if provider is None or provider.integration_for(backend) is None:
         raise BadRequestException(
             message=(
@@ -1614,13 +1965,23 @@ async def preview_spanning_roles(
     Safe to ask mid-typing because it is arithmetic and not a solve: see
     `roles_that_must_span`.
     """
-    # Visibility, not ownership: nothing is created here, and the answer is
-    # about the cluster's machines rather than about anything the caller owns.
-    if model_in.cluster_id is not None:
-        assert_cluster_visible(
-            ctx, await Cluster.one_by_id(session, model_in.cluster_id)
-        )
-    spanning, widest = await roles_that_must_span(session, model_in)
+    if model_in.cluster_id is None:
+        return SpanningPreview(roles=[], widest_worker_gpus=0)
+
+    target_org_id, cluster = await _resolve_target_org(
+        ctx, session, model_in.cluster_id
+    )
+    # A shared cluster can supply capacity information while the
+    # deployment's backend definitions still come from its target Org.
+    assert_cluster_visible(
+        ctx, cluster or await Cluster.one_by_id(session, model_in.cluster_id)
+    )
+    backend_families = await load_model_backend_families(
+        session, model_in, target_org_id, cached=False
+    )
+    spanning, widest = await roles_that_must_span(
+        session, model_in, backend_families=backend_families
+    )
     return SpanningPreview(
         roles=[SpanningRole(name=name, gpus=width) for name, width in spanning],
         widest_worker_gpus=widest,
@@ -1693,8 +2054,34 @@ async def _assert_model_name_available(
     await _assert_route_name_available(session, model_in, target_org_id)
 
 
+async def _assert_model_update_name_available(
+    session: AsyncSession, model: Model, model_in: ModelUpdate
+) -> None:
+    """Reject a rename onto a name another model in the same Org holds.
+
+    Answers with the conflict create gives for a taken model name, before the
+    per-Org unique constraint would reject the write at flush.
+    """
+    if "name" not in model_in.model_fields_set or model_in.name == model.name:
+        return
+    existing = await Model.one_by_fields(
+        session,
+        {"name": model_in.name, "owner_principal_id": model.owner_principal_id},
+    )
+    if existing and existing.id != model.id:
+        raise AlreadyExistsException(
+            message=f"Model with name '{model_in.name}' already exists."
+        )
+
+
 async def _validate_model_spec(
-    session: AsyncSession, model_in: ModelCreate, target_org_id: int
+    session: AsyncSession,
+    model_in: ModelCreate,
+    target_org_id: int,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
+    plan_verified: bool = False,
+    for_evaluation: bool = False,
 ) -> None:
     """Validate the spec itself, independent of whether it is new or replaces
     an existing row.
@@ -1705,12 +2092,25 @@ async def _validate_model_spec(
     model_in.scaling_schedule = _preserve_scaling_schedule_pause(
         model_in.scaling_schedule, allow_override=True
     )
-    await validate_model_in(session, model_in, owner_principal_id=target_org_id)
+    validation = {"plan_verified": True} if plan_verified else {}
+    if for_evaluation:
+        validation["for_evaluation"] = True
+    backend_families = await validate_model_in(
+        session,
+        model_in,
+        owner_principal_id=target_org_id,
+        backend_families=backend_families,
+        **validation,
+    )
     # Server-side assignment, after validation: validation must see the replica
     # count the caller submitted, not the schedule-driven one.
     apply_scaling_schedule_baseline(model_in)
     await validate_shared_kv_cache(
-        session, model_in, target_org_id, model_in.cluster_id
+        session,
+        model_in,
+        target_org_id,
+        model_in.cluster_id,
+        backend_families=backend_families,
     )
 
 
@@ -1720,6 +2120,9 @@ async def _check_model_create(
     model_in: ModelCreate,
     target_org_id: int,
     cluster: Optional[Cluster],
+    *,
+    plan: Optional[PDDeploymentPlan] = None,
+    for_evaluation: bool = False,
 ) -> None:
     """Run every pre-insert check for a new model without writing anything.
 
@@ -1733,7 +2136,10 @@ async def _check_model_create(
         ctx, session, model_in.cluster_id, target_org_id, cluster=cluster
     )
     await _assert_model_name_available(session, model_in, target_org_id)
-    await _validate_model_spec(session, model_in, target_org_id)
+    validation = {"plan_verified": True} if plan is not None else {}
+    if for_evaluation:
+        validation["for_evaluation"] = True
+    await _validate_model_spec(session, model_in, target_org_id, **validation)
 
 
 async def _persist_model_create(
@@ -1741,6 +2147,8 @@ async def _persist_model_create(
     model_in: ModelCreate,
     target_org_id: int,
     created_by: Optional[int] = None,
+    *,
+    plan: Optional[PDDeploymentPlan] = None,
 ) -> Model:
     """Insert the model and, when ``enable_model_route`` is set, its
     route, target, Org grant and LoRA child routes. Never commits, so a
@@ -1776,7 +2184,20 @@ async def _persist_model_create(
     # publishes the decision-API image-parameter contract, and the Model
     # controller's categories/meta sync carries it onto the route.
     apply_decision_image_input_meta(model)
-    await append_revision(session, model, 1, created_by)
+    if plan is None:
+        await append_revision(session, model, 1, created_by)
+    else:
+        revision = await append_revision(
+            session, model, 1, created_by, plan=plan.model_dump(mode="json")
+        )
+        state = (
+            PDRevisionState(target_revision_id=revision.id, execution_id=uuid4().hex)
+            if model.replicas > 0
+            else PDRevisionState()
+        )
+        await ModelService(session).update(
+            model, {"pd_revision_state": state}, auto_commit=False
+        )
     if not model_in.enable_model_route:
         return model
     await _create_model_route(session, model, grant_owning_org=org_scoped_default)
@@ -1877,47 +2298,85 @@ async def _create_model_route(
 
 @router.post(
     "",
-    response_model=ModelPublic,
+    response_model=ModelWriteResponse,
 )
 async def create_model(
-    session: SessionDep, ctx: TenantContextDep, model_in: ModelCreate
+    session: SessionDep,
+    ctx: TenantContextDep,
+    model_in: ModelCreate,
+    request: Request = None,
 ):
-    if model_in.cluster_id is None:
-        # The column is NOT NULL, so an omitted cluster_id would only surface
-        # after the insert fails, as a bare 500. The requirement lives on this
-        # route rather than the schema because import entries share
-        # ModelCreate and resolve their cluster by name during import
-        # planning, which can legitimately parse without one.
-        raise BadRequestException(message="cluster_id is required to create a model")
-    target_org_id, cluster = await _resolve_target_org(
-        ctx, session, model_in.cluster_id
-    )
-    await _check_model_create(session, ctx, model_in, target_org_id, cluster)
-
-    try:
-        model = await _persist_model_create(
-            session,
-            model_in,
-            target_org_id,
-            getattr(getattr(ctx, "user", None), "id", None),
+    with ManagementAudit(ctx, "model.create", request) as audit:
+        if model_in.cluster_id is None:
+            # The column is NOT NULL, so an omitted cluster_id would only surface
+            # after the insert fails, as a bare 500. The requirement lives on this
+            # route rather than the schema because import entries share
+            # ModelCreate and resolve their cluster by name during import
+            # planning, which can legitimately parse without one.
+            raise BadRequestException(
+                message="cluster_id is required to create a model"
+            )
+        target_org_id, cluster = await _resolve_target_org(
+            ctx, session, model_in.cluster_id
         )
-        await session.commit()
-        if model_in.enable_model_route:
-            await revoke_model_access_cache(session=session)
-    except BadRequestException:
-        await session.rollback()
-        raise
-    except Exception as e:
-        await session.rollback()
-        # Exception messages can contain SQL parameters, including configuration.
-        logger.error(
-            "Failed to create model: %s\n%s",
-            type(e).__name__,
-            "".join(traceback.format_tb(e.__traceback__)),
+        audit.bind_tenant(target_org_id)
+        plan = None
+        if model_in.pd_plan_commit is not None:
+            if (
+                getattr(getattr(ctx, "user", None), "kind", None)
+                == PrincipalType.SYSTEM
+            ):
+                raise ForbiddenException(message="Workers cannot commit a PD preview")
+            await assert_cluster_belongs_to_org(
+                ctx, session, model_in.cluster_id, target_org_id, cluster=cluster
+            )
+            pd_probe = await prepare_pd_plan_probe(
+                session,
+                model_in,
+                owner_principal_id=target_org_id,
+                cluster_id=model_in.cluster_id,
+            )
+            plan = await confirm_pd_plan(
+                session,
+                model_in,
+                await pd_commit_context(session, None),
+                owner_principal_id=target_org_id,
+                cluster_id=model_in.cluster_id,
+                probe=pd_probe,
+            )
+        plan_options = {"plan": plan} if plan is not None else {}
+        await _check_model_create(
+            session, ctx, model_in, target_org_id, cluster, **plan_options
         )
-        raise InternalServerErrorException(message="Failed to create model") from None
 
-    return model
+        try:
+            model = await _persist_model_create(
+                session,
+                model_in,
+                target_org_id,
+                getattr(getattr(ctx, "user", None), "id", None),
+                **plan_options,
+            )
+            await session.commit()
+            audit.record("committed", resource=model)
+            if model_in.enable_model_route:
+                await revoke_model_access_cache(session=session)
+        except BadRequestException:
+            await session.rollback()
+            raise
+        except Exception as e:
+            await session.rollback()
+            # Exception messages can contain SQL parameters, including configuration.
+            logger.error(
+                "Failed to create model: %s\n%s",
+                type(e).__name__,
+                "".join(traceback.format_tb(e.__traceback__)),
+            )
+            raise InternalServerErrorException(
+                message="Failed to create model"
+            ) from None
+
+        return model
 
 
 async def _models_to_export(
@@ -2032,6 +2491,7 @@ class _ImportItem(NamedTuple):
     """None when the entry did not parse."""
     existing: Optional[Model]
     """The row this entry would replace, if there is one."""
+    pd_draft: Optional[ModelCreate] = None
 
 
 def _apply_replica_override(model_in: ModelCreate, replicas: int) -> None:
@@ -2139,6 +2599,25 @@ async def _overwrite_blockers(
             f"deployments; detach them before {detach_before}"
         )
     return blockers
+
+
+def _pd_cluster_move_blocker(
+    existing: Model, model_in: ModelCreate, planned: bool
+) -> Optional[str]:
+    """Why a versioned PD deployment cannot move clusters with this entry.
+
+    Its saved plan was resolved against the Workers of its current cluster, so
+    a move needs a plan confirmed for the new one, as an edit does. An entry
+    that turns PD off carries no plan to confirm.
+    """
+    if (
+        planned
+        or model_in.cluster_id == existing.cluster_id
+        or existing.pd_revision_state is None
+        or model_in.disaggregation is None
+    ):
+        return None
+    return "Preview the PD deployment before changing its cluster."
 
 
 def _dropped_lora_routes(
@@ -2264,6 +2743,56 @@ def _entry_cluster_id(
     )
 
 
+async def _prepare_import_pd_plan(
+    session: AsyncSession,
+    request: DeploymentImportRequest,
+    entry: DeploymentPlanEntry,
+    deployment: ModelCreate,
+    stored: Optional[Model],
+    owner_id: int,
+) -> Optional[ModelCreate]:
+    if (
+        entry.errors
+        or not deployment.disaggregation
+        or entry.action == DeploymentActionEnum.UNCHANGED
+    ):
+        return None
+    if request.versioned_pd and request.dry_run:
+        resolve_options = {"stored": stored} if stored is not None else {}
+        resolution = await load_pd_deployment_resolution(
+            session,
+            deployment,
+            owner_principal_id=owner_id,
+            cluster_id=deployment.cluster_id,
+            **resolve_options,
+        )
+        entry.pd_preview = resolution
+        resolution.can_commit = resolution_can_commit(resolution)
+        if resolution.can_commit:
+            resolution.commit_context = await pd_commit_context(session, stored)
+            resolution.preview_token = prepare_pd_preview_token(
+                deployment,
+                resolution.plan,
+                owner_principal_id=owner_id,
+                cluster_id=deployment.cluster_id,
+                model_id=stored.id if stored else None,
+                context=resolution.commit_context,
+                resolution=resolution,
+            )
+        if resolution.plan is not None:
+            for role in resolution.plan.roles.values():
+                role.env = {}
+        if not resolution.can_commit:
+            entry.errors.extend(reason.message for reason in resolution.reasons)
+        return None
+    commit = request.pd_plan_commits.get(deployment.name)
+    if commit is None:
+        if request.versioned_pd:
+            entry.errors.append("Confirm the PD plan before importing this deployment.")
+        return None
+    return deployment.model_copy(deep=True, update={"pd_plan_commit": commit})
+
+
 async def _plan_import(
     session: AsyncSession,
     loaded: List[LoadedEntry],
@@ -2330,6 +2859,12 @@ async def _plan_import(
             _apply_replica_override(
                 model_in, import_in.replica_overrides[model_in.name]
             )
+        backend_families = await load_model_backend_families(
+            session, model_in, target_org_id, cached=False
+        )
+        _default_distributed_inference(
+            model_in, model_in, get_backend_family(model_in, backend_families)
+        )
         # Snapshot before the checks below normalize LoRA names and the
         # replica count in place: the diff is against what the user wrote.
         desired = entry_document_form(
@@ -2371,11 +2906,32 @@ async def _plan_import(
                     )
                 )
 
+        pd_draft = await _prepare_import_pd_plan(
+            session, import_in, plan, model_in, existing, target_org_id
+        )
+        if plan.action is DeploymentActionEnum.UPDATE:
+            blocker = _pd_cluster_move_blocker(
+                existing,
+                model_in,
+                pd_draft is not None or plan.pd_preview is not None,
+            )
+            if blocker is not None:
+                plan.errors.append(blocker)
+        preview_resolved = plan.pd_preview is not None and plan.pd_preview.can_commit
+        validation = (
+            {"plan_verified": True} if preview_resolved or pd_draft is not None else {}
+        )
         try:
-            await _validate_model_spec(session, model_in, target_org_id)
+            await _validate_model_spec(
+                session,
+                model_in,
+                target_org_id,
+                backend_families=backend_families,
+                **validation,
+            )
         except (BadRequestException, NotFoundException) as e:
             plan.errors.append(e.message)
-        items.append(_ImportItem(plan, model_in, existing))
+        items.append(_ImportItem(plan, model_in, existing, pd_draft))
     return items
 
 
@@ -2457,7 +3013,7 @@ async def import_models(
     try:
         models = await _persist_deployments(session, items, target_org_id, ctx)
         await session.commit()
-    except BadRequestException:
+    except (BadRequestException, ConflictException):
         await session.rollback()
         raise
     except Exception as e:
@@ -2495,6 +3051,8 @@ async def _persist_model_update(
     existing: Model,
     model_in: ModelCreate,
     created_by: Optional[int] = None,
+    *,
+    plan: Optional[PDDeploymentPlan] = None,
 ) -> Model:
     """Replace ``existing`` with the entry and settle its routes. Never
     commits.
@@ -2523,7 +3081,13 @@ async def _persist_model_update(
     # import replaces the deployment's whole desired state, so the
     # contract is republished (or cleared) against the imported row too.
     apply_decision_image_input_meta(existing)
-    await record_update(session, existing, before, latest, created_by)
+    await assert_model_routes_accept_contract(session, existing)
+    options = _updated_plan_options(existing, before, latest, plan, None)
+    saved = await record_update(
+        session, existing, before, latest, created_by, **options
+    )
+    # An overwrite only reaches a stopped deployment with no instances left.
+    await _settle_pd_revision_state(session, existing, saved, stopped=True)
 
     own = await _own_model_routes(session, existing)
     primary = next((route for route in own if route.name == existing.name), None)
@@ -2569,14 +3133,34 @@ async def _persist_deployments(
     it is relabelled here with the entry it belongs to, like every other error
     the import reports.
     """
+    pd_probes: Dict[int, PDModelProbe] = {}
+    for idx, item in enumerate(items):
+        if (
+            item.plan.action is not DeploymentActionEnum.UNCHANGED
+            and item.pd_draft is not None
+        ):
+            pd_probes[idx] = await prepare_pd_plan_probe(
+                session,
+                item.pd_draft,
+                owner_principal_id=target_org_id,
+                cluster_id=item.pd_draft.cluster_id,
+            )
+    existing_ids = {
+        idx: item.existing.id for idx, item in enumerate(items) if item.existing
+    }
+    if hasattr(session, "rollback"):
+        # End any implicit read transaction opened by _plan_import or pre-lock
+        # probes so MySQL REPEATABLE READ begins a fresh MVCC snapshot at
+        # lock_model.
+        await session.rollback()
     locked = {}
-    for model_id in sorted({item.existing.id for item in items if item.existing}):
+    for model_id in sorted(set(existing_ids.values())):
         locked[model_id] = await lock_model(session, ctx, model_id)
     created_by = getattr(getattr(ctx, "user", None), "id", None)
     models = []
-    for item in items:
-        if item.existing:
-            item = item._replace(existing=locked[item.existing.id])
+    for idx, item in enumerate(items):
+        if idx in existing_ids:
+            item = item._replace(existing=locked[existing_ids[idx]])
         label = entry_label(item.plan.index, item.plan.name)
         if item.plan.action is DeploymentActionEnum.UNCHANGED:
             # The document already describes this row. Nothing to write, and
@@ -2584,6 +3168,18 @@ async def _persist_deployments(
             models.append(item.existing)
             continue
         try:
+            plan_options = {}
+            if item.pd_draft is not None:
+                probe_options = {"probe": pd_probes[idx]} if idx in pd_probes else {}
+                plan_options["plan"] = await confirm_pd_plan(
+                    session,
+                    item.pd_draft,
+                    await pd_commit_context(session, item.existing, for_update=True),
+                    owner_principal_id=target_org_id,
+                    cluster_id=item.pd_draft.cluster_id,
+                    model_id=item.existing.id if item.existing else None,
+                    **probe_options,
+                )
             if item.plan.action is DeploymentActionEnum.UPDATE:
                 # Re-checked inside the transaction: the plan was built before
                 # it opened, and the gate it enforces -- nothing running -- is
@@ -2596,50 +3192,190 @@ async def _persist_deployments(
                     own_routes,
                     target_org_id,
                 )
+                blocker = _pd_cluster_move_blocker(
+                    item.existing, item.entry, "plan" in plan_options
+                )
+                if blocker is not None:
+                    blockers.append(blocker)
                 if blockers:
                     raise BadRequestException(message=blockers[0])
                 models.append(
                     await _persist_model_update(
-                        session, item.existing, item.entry, created_by
+                        session, item.existing, item.entry, created_by, **plan_options
                     )
                 )
             else:
                 models.append(
                     await _persist_model_create(
-                        session, item.entry, target_org_id, created_by
+                        session, item.entry, target_org_id, created_by, **plan_options
                     )
                 )
         except BadRequestException as e:
             raise BadRequestException(message=f"{label}: {e.message}")
+        except InvalidException as e:
+            # The import entry point only lets BadRequestException through
+            # as a client error; a contract refusal raised by the update
+            # (a decision backend a route cannot serve) is one.
+            raise BadRequestException(message=f"{label}: {e.message}")
     return models
+
+
+async def _prepare_model_update_pd_probe(
+    session: AsyncSession,
+    ctx: TenantContext,
+    model_id: int,
+    model_in: ModelUpdate,
+) -> Optional[PDModelProbe]:
+    if model_in.pd_plan_commit is None:
+        return None
+    user = getattr(ctx, "user", None)
+    if getattr(user, "kind", None) == PrincipalType.SYSTEM:
+        return None
+    statement = (
+        select(Model)
+        .where(Model.id == model_id)
+        .execution_options(populate_existing=True)
+    )
+    existing = (await session.exec(statement)).one_or_none()
+    assert_resource_visible(ctx, existing, not_found_message="Model not found")
+    cluster_id = (
+        model_in.cluster_id
+        if "cluster_id" in model_in.model_fields_set
+        else existing.cluster_id
+    )
+    await assert_cluster_belongs_to_org(
+        ctx, session, cluster_id, existing.owner_principal_id
+    )
+    if existing.replicas > 0 and cluster_id != existing.cluster_id:
+        return None
+    from gpustack.validation.pd.common import effective_model_spec
+
+    return await prepare_pd_plan_probe(
+        session,
+        effective_model_spec(model_in, existing),
+        owner_principal_id=existing.owner_principal_id,
+        cluster_id=cluster_id,
+    )
 
 
 @router.put(
     "/{id}",
-    response_model=ModelPublic,
+    response_model=ModelWriteResponse,
 )
 async def update_model(
-    session: SessionDep, ctx: TenantContextDep, id: int, model_in: ModelUpdate
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    model_in: ModelUpdate,
+    request: Request = None,
 ):
-    model = await lock_model(session, ctx, id)
-    return await save_model_update(session, ctx, model, model_in)
+    with ManagementAudit(ctx, "model.update", request, id) as audit:
+        pd_probe = await _prepare_model_update_pd_probe(session, ctx, id, model_in)
+        if (
+            model_in.pd_plan_commit is not None
+            and getattr(getattr(ctx, "user", None), "kind", None)
+            != PrincipalType.SYSTEM
+            and hasattr(session, "rollback")
+        ):
+            # End any implicit read transaction opened by the pre-lock probe so
+            # MySQL REPEATABLE READ begins a fresh MVCC snapshot at lock_model.
+            await session.rollback()
+        model = await lock_model(session, ctx, id)
+        audit.bind_owner(model)
+        _check_configuration(request, model)
+        expected = (
+            request.headers.get("x-gpustack-expected-updated-at") if request else None
+        )
+        if expected is not None and (
+            not model.updated_at
+            or expected.replace("Z", "+00:00") != model.updated_at.isoformat()
+        ):
+            raise ConflictException(
+                message="Model changed after the proposal. Request a new proposal."
+            )
+        options = {"pd_probe": pd_probe} if pd_probe is not None else {}
+        return await save_model_update(
+            session, ctx, model, model_in, audit=audit, **options
+        )
 
 
 async def save_model_update(
-    session: AsyncSession, ctx: TenantContext, model: Model, model_in: ModelUpdate
+    session: AsyncSession,
+    ctx: TenantContext,
+    model: Model,
+    model_in: ModelUpdate,
+    *,
+    audit: Optional[ManagementAudit] = None,
+    rollback_revision: Optional[ModelRevision] = None,
+    restart: bool = False,
+    pd_probe: Optional[PDModelProbe] = None,
 ) -> Model:
     """Apply a validated edit and its history atomically; the parent is locked."""
     try:
         user = getattr(ctx, "user", None)
         is_system = getattr(user, "kind", None) == PrincipalType.SYSTEM
+        if is_system and model_in.pd_plan_commit is not None:
+            raise ForbiddenException(message="Workers cannot commit a PD preview")
+        if is_system and model.pd_revision_state is not None:
+            # Stopped and legacy deployments have no execution either, and a
+            # Worker's whole-object snapshot must not rewrite their spec.
+            result = await _save_pd_worker_metadata(session, user, model, model_in)
+            if audit is not None:
+                audit.record("committed", resource=result)
+            return result
+        confirm_options = {"pd_probe": pd_probe} if pd_probe is not None else {}
+        plan = await _confirm_pd_model_update(
+            session, ctx, model, model_in, **confirm_options
+        )
         latest = None if is_system else await ensure_baseline(session, model)
         before = deployment_spec(model) if latest is not None else None
-        await _apply_model_update(session, ctx, model, model_in)
+        stopped = model.replicas == 0
+        disables_pd = _disables_pd(model, model_in)
+        planned = not disables_pd and bool(
+            plan is not None
+            or (latest is not None and latest.plan is not None)
+            or (rollback_revision is not None and rollback_revision.plan is not None)
+        )
+        runtime_options = {"plan_verified": True} if planned else {}
+        await _apply_model_update(session, ctx, model, model_in, **runtime_options)
+        saved = None
         if latest is not None:
-            await record_update(
-                session, model, before, latest, getattr(user, "id", None)
+            options = _updated_plan_options(
+                model, before, latest, plan, rollback_revision
             )
-        await session.commit()
+            saved = await record_update(
+                session, model, before, latest, getattr(user, "id", None), **options
+            )
+            enabling_pd = (
+                before["disaggregation"] is None
+                and saved is not None
+                and saved.plan is not None
+            )
+            await _settle_pd_revision_state(
+                session, model, saved, stopped=stopped, enabling_pd=enabling_pd
+            )
+            if (
+                (stopped or enabling_pd)
+                and model.replicas > 0
+                and saved.plan is not None
+                and model.pd_revision_state is not None
+                and await _live_instances(session, model)
+            ):
+                # The previous execution (or plain instances when enabling PD)
+                # is still running or stopping. Retire it behind the same stop
+                # barrier a restart uses, so the new execution only forms once
+                # every old member is gone.
+                restart = True
+        if restart and saved is not None and model.replicas > 0:
+            if saved.plan is None and model.pd_revision_state is not None:
+                raise ConflictException(
+                    message="The saved PD execution plan is unavailable"
+                )
+            await _restart_after_save(session, model, saved)
+        else:
+            await session.commit()
+        if audit is not None:
+            audit.record("committed", resource=model)
     except HTTPException:
         await session.rollback()
         raise
@@ -2654,6 +3390,266 @@ async def save_model_update(
         raise InternalServerErrorException(message="Failed to update model") from None
     await revoke_model_access_cache(session=session)
     return model
+
+
+_PD_WORKER_METADATA_LOCKS: "weakref.WeakValueDictionary[int, asyncio.Lock]" = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _pd_worker_metadata_lock(model_id: int) -> asyncio.Lock:
+    lock = _PD_WORKER_METADATA_LOCKS.get(model_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _PD_WORKER_METADATA_LOCKS[model_id] = lock
+    return lock
+
+
+def _is_sqlite_session(session: AsyncSession) -> bool:
+    bind = getattr(session, "bind", None)
+    dialect = getattr(bind, "dialect", None)
+    return getattr(dialect, "name", None) == "sqlite"
+
+
+async def _save_pd_worker_metadata(
+    session: AsyncSession, user, model: Model, update: ModelUpdate
+) -> Model:
+    """Record observations without letting a Worker alter the desired plan."""
+    worker = getattr(user, "worker", None)
+    state = model.pd_revision_state
+    if worker is None or worker.cluster_id != model.cluster_id:
+        raise ForbiddenException(
+            message="A bound Worker must report its PD model metadata."
+        )
+    members = await ModelInstance.all_by_fields(
+        session,
+        fields={"model_id": model.id, "worker_id": worker.id, "deleted_at": None},
+    )
+    if state.execution_id:
+        revisions = {state.target_revision_id, state.running_revision_id} - {None}
+        reporting = any(member.pd_revision_id in revisions for member in members)
+    else:
+        # Without an execution only an unbound legacy generation can serve.
+        reporting = any(member.pd_revision_id is None for member in members)
+    if not reporting:
+        raise ForbiddenException(
+            message="The Worker has no member of this PD execution."
+        )
+    if "meta" in update.model_fields_set:
+        model_id = model.id
+        async with _pd_worker_metadata_lock(model_id):
+            if _is_sqlite_session(session):
+                # SQLite ignores SELECT ... FOR UPDATE, so serialize concurrent
+                # worker reporters in-process and re-read the latest committed meta.
+                await session.rollback()
+                fresh = (
+                    await session.exec(
+                        select(Model)
+                        .where(Model.id == model_id)
+                        .execution_options(populate_existing=True)
+                    )
+                ).one_or_none()
+                if fresh is None:
+                    raise NotFoundException(message="Model not found")
+                model = fresh
+            current_meta = model.meta or {}
+            observations = dict(update.meta or {})
+            observations.pop(DECISION_IMAGE_INPUT_META_KEY, None)
+            metadata = merge_observed_model_meta(
+                current_meta,
+                observations,
+                replace_context_keys=not has_heterogeneous_serving_backends(model),
+            )
+            if metadata != current_meta:
+                await ModelService(session).update(
+                    model, {"meta": metadata}, auto_commit=False
+                )
+            await session.commit()
+            return model
+    await session.commit()
+    return model
+
+
+def _disables_pd(model: Model, model_in: ModelUpdate) -> bool:
+    """Whether the write turns a PD deployment back into a plain one."""
+    from gpustack.validation.pd.common import model_field
+
+    return (
+        model.disaggregation is not None or model.pd_revision_state is not None
+    ) and model_field(model_in, model, "disaggregation") is None
+
+
+async def _live_instances(session: AsyncSession, model: Model) -> List[ModelInstance]:
+    return list(
+        await ModelInstance.all_by_fields(
+            session, fields={"model_id": model.id, "deleted_at": None}
+        )
+    )
+
+
+async def _settle_pd_revision_state(
+    session: AsyncSession,
+    model: Model,
+    saved: ModelRevision,
+    *,
+    stopped: bool,
+    enabling_pd: bool = False,
+) -> None:
+    """Bind the deployment's PD revision state to a saved write. Never commits.
+
+    A plain deployment has no PD execution, so turning PD off drops the state
+    and with it the generation fence; the controller retires the old members
+    as it does for any deployment whose roles changed. Starting a stopped
+    deployment (or enabling PD on a running plain deployment) targets the saved
+    plan in a new execution.
+    """
+    current = model.pd_revision_state
+    if model.disaggregation is None:
+        state = None
+    elif saved.plan is None:
+        return
+    else:
+        state = current or PDRevisionState()
+        if (stopped or (enabling_pd and current is None)) and model.replicas > 0:
+            state = state.model_copy(
+                update={"target_revision_id": saved.id, "execution_id": uuid4().hex}
+            )
+    if state != current:
+        await ModelService(session).update(
+            model, {"pd_revision_state": state}, auto_commit=False
+        )
+
+
+async def _restart_after_save(
+    session: AsyncSession, model: Model, saved: ModelRevision
+) -> None:
+    """Restart onto a saved revision in the transaction that saved it.
+
+    A PD revision starts a new execution of its plan. A plain deployment only
+    retires its instances, as ``POST /restart`` does, and has nothing to
+    restart when none are left.
+    """
+    instances = [
+        instance
+        for instance in await ModelInstance.all_by_field(
+            session, "model_id", model.id, for_update=True, refresh=True
+        )
+        if instance.deleted_at is None
+    ]
+    if saved.plan is None and not instances:
+        await session.commit()
+        return
+    if _restart_in_flight(model, instances):
+        raise ConflictException(message="A deployment restart is already in progress.")
+    fields: Dict[str, Any] = {"restarting_since": datetime.now(timezone.utc)}
+    if saved.plan is not None:
+        fields["pd_revision_state"] = (
+            model.pd_revision_state or PDRevisionState()
+        ).model_copy(
+            update={"target_revision_id": saved.id, "execution_id": uuid4().hex}
+        )
+    service = ModelService(session)
+    if any(requires_model_instance_stop_barrier(instance) for instance in instances):
+        await service.stop_instances(model, instances, fields)
+        return
+    # Commit the new execution and retire the old ordinary instances together.
+    await service.update(model, fields, auto_commit=not instances)
+    if instances:
+        await ModelInstanceService(session).batch_delete(instances)
+
+
+async def _confirm_pd_model_update(
+    session: AsyncSession,
+    ctx: TenantContext,
+    model: Model,
+    model_in: ModelUpdate,
+    *,
+    pd_probe: Optional[PDModelProbe] = None,
+) -> Optional[PDDeploymentPlan]:
+    if model_in.pd_plan_commit is None:
+        if (
+            "cluster_id" in model_in.model_fields_set
+            and model_in.cluster_id != model.cluster_id
+            and (
+                model.disaggregation is not None or model.pd_revision_state is not None
+            )
+        ):
+            if model.replicas > 0:
+                raise ConflictException(
+                    message="Stop the PD deployment before changing its cluster."
+                )
+            if model.pd_revision_state is not None and not _disables_pd(
+                model, model_in
+            ):
+                raise ConflictException(
+                    message="Preview the PD deployment before changing its cluster."
+                )
+        return None
+    from gpustack.validation.pd.common import effective_model_spec
+
+    cluster_id = (
+        model_in.cluster_id
+        if "cluster_id" in model_in.model_fields_set
+        else model.cluster_id
+    )
+    await assert_cluster_belongs_to_org(
+        ctx, session, cluster_id, model.owner_principal_id
+    )
+    if model.replicas > 0 and cluster_id != model.cluster_id:
+        raise ConflictException(
+            message="Stop the PD deployment before changing its cluster."
+        )
+    effective = effective_model_spec(model_in, model)
+    if effective.distributed_inference_across_workers is None:
+        from gpustack.utils.inference_backend import resolve_backend_family_name
+
+        backend = get_backend(effective)
+        family = (
+            backend
+            if is_built_in_backend(backend)
+            else await resolve_backend_family_name(
+                session, backend, model.owner_principal_id, cached=False
+            )
+        )
+        _default_distributed_inference(model_in, effective, family, model)
+    confirm_options = {"probe": pd_probe} if pd_probe is not None else {}
+    return await confirm_pd_plan(
+        session,
+        effective,
+        await pd_commit_context(session, model, for_update=True),
+        owner_principal_id=model.owner_principal_id,
+        cluster_id=cluster_id,
+        model_id=model.id,
+        stored=model,
+        **confirm_options,
+    )
+
+
+def _updated_plan_options(
+    model: Model,
+    before: Dict[str, Any],
+    latest: ModelRevision,
+    plan: Optional[PDDeploymentPlan],
+    rollback_revision: Optional[ModelRevision],
+) -> Dict[str, Any]:
+    if rollback_revision is not None:
+        return {
+            "plan": rollback_revision.plan,
+            "force_revision": rollback_revision.plan is not None
+            and rollback_revision.id != latest.id,
+        }
+    if plan is not None:
+        return {"plan": plan.model_dump(mode="json")}
+    if latest.plan is None:
+        return {}
+    if model.disaggregation is None:
+        # Turning PD off saves a plain revision, which no plan applies to.
+        return {"plan": None}
+    if execution_spec(before) != execution_spec(deployment_spec(model)):
+        raise ConflictException(
+            message="Preview and confirm the changed PD deployment settings before saving."
+        )
+    return {"plan": latest.plan}
 
 
 def _validate_categories_update(model_in: ModelUpdate, stored: Model) -> None:
@@ -2673,10 +3669,30 @@ def _validate_categories_update(model_in: ModelUpdate, stored: Model) -> None:
             raise BadRequestException(message=f"Invalid category: {category}")
 
 
+def _validate_scaling_schedule_update(model_in: ModelUpdate, stored: Model) -> None:
+    """The update-side half of the five-field cron rule: a rule cron the stored
+    schedule already holds passes, so whole-object PUTs that echo the stored
+    schedule keep working, while a new cron is held to it like create.
+    """
+    if "scaling_schedule" not in model_in.model_fields_set:
+        return
+    try:
+        assert_five_field_crons(model_in.scaling_schedule, stored.scaling_schedule)
+    except ValueError as e:
+        raise BadRequestException(message=str(e))
+
+
 async def _apply_model_update(
-    session: AsyncSession, ctx: TenantContext, model: Model, model_in: ModelUpdate
+    session: AsyncSession,
+    ctx: TenantContext,
+    model: Model,
+    model_in: ModelUpdate,
+    *,
+    plan_verified: bool = False,
 ) -> Model:
     """Validate and apply configuration, including derived routes, without committing."""
+    await _assert_model_update_name_available(session, model, model_in)
+
     # Block re-pointing a model at another Org's (e.g. the Default org's
     # shared) or a non-visible cluster: its cluster must stay owned by the
     # model's Org.
@@ -2684,15 +3700,19 @@ async def _apply_model_update(
         ctx, session, model_in.cluster_id, model.owner_principal_id
     )
     _validate_categories_update(model_in, model)
+    _validate_scaling_schedule_update(model_in, model)
 
     # Runtime settings belong to their backend. Validate a backend switch
     # against its replacement settings, while preserving fields explicitly
     # supplied in the request.
     fields_set = model_in.model_fields_set
+    if "backend" in fields_set and model_in.backend != model.backend:
+        model_in.backend = canonical_builtin_backend_name(model_in.backend)
     backend_switched = (
         "backend" in fields_set
         and model_in.backend is not None
-        and model_in.backend != model.backend
+        and canonical_builtin_backend_name(model_in.backend)
+        != canonical_builtin_backend_name(model.backend)
     )
     if "backend" not in fields_set:
         object.__setattr__(model_in, "backend", model.backend)
@@ -2718,6 +3738,7 @@ async def _apply_model_update(
     # fields being changed. object.__setattr__ keeps backfilled values out of
     # the persisted patch.
     for field in (
+        "replicas",
         "gpu_type_selector",
         "gpu_selector",
         "cluster_id",
@@ -2733,24 +3754,38 @@ async def _apply_model_update(
     _merge_scaling_schedule_update(
         model_in, model, allow_pause_override=user_kind != PrincipalType.SYSTEM
     )
-    await validate_model_in(session, model_in, stored=model)
+    validation = {"plan_verified": True} if plan_verified else {}
+    backend_families = await validate_model_in(
+        session, model_in, stored=model, **validation
+    )
     # Server-side assignment, after validation: validation must see the replica
     # count the caller submitted, not the schedule-driven one.
-    apply_scaling_schedule_baseline(model_in)
+    if "scaling_schedule" in fields_set:
+        apply_scaling_schedule_baseline(model_in)
     await validate_shared_kv_cache(
         session,
         model_in,
         model.owner_principal_id,
         model_in.cluster_id or model.cluster_id,
         stored=model,
+        backend_families=backend_families,
     )
 
+    model_in.model_fields_set.discard("pd_plan_commit")
     await ModelService(session).update(model, model_in, auto_commit=False)
+    if backend_switched and model.meta:
+        cleaned_meta = strip_backend_context_meta(model.meta)
+        if cleaned_meta != model.meta:
+            model.meta = cleaned_meta
     # Same contract as the create path: an update is the one write that can
     # change the deployment's category or serving backend after creation,
     # and existing rows created before the contract existed heal here too
     # (any whole-object PUT republishes it).
     apply_decision_image_input_meta(model)
+    # A backend move can turn a route that also targets a typesafe provider
+    # into the mixed one target validation forbids; checked here, the one
+    # write that can change the declaration after creation.
+    await assert_model_routes_accept_contract(session, model)
     base_route = await ModelRoute.one_by_fields(
         session, {"name": model.name, "owner_principal_id": model.owner_principal_id}
     )
@@ -2771,7 +3806,11 @@ async def _apply_model_update(
     responses={202: {"model": ModelRestartResult}},
 )
 async def restart_model(
-    session: SessionDep, ctx: TenantContextDep, id: int, response: Response = None
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    response: Response = None,
+    request: Request = None,
 ):
     """Restart all instances on the current deployment configuration.
 
@@ -2784,53 +3823,133 @@ async def restart_model(
     deleted_instances list and a message explaining the pending stop barrier.
     Repeated requests cannot retire replacements while old managed rows still
     carry stop requests. There is no role-specific restart parameter."""
-    model = await Model.one_by_id(session, id, for_update=True)
-    assert_resource_visible(ctx, model, not_found_message="Model not found")
-    if model.deleted_at is not None:
-        raise ConflictException(
-            message="The model is being deleted; wait for its workloads to stop."
+    with ManagementAudit(ctx, "model.restart", request, id) as audit:
+        model = await Model.one_by_id(session, id, for_update=True)
+        assert_resource_visible(ctx, model, not_found_message="Model not found")
+        audit.bind_owner(model)
+        if model.deleted_at is not None:
+            raise ConflictException(
+                message="The model is being deleted; wait for its workloads to stop."
+            )
+
+        _check_configuration(request, model)
+        target = await model_spec_digest(session, model)
+        instances = await ModelInstance.all_by_fields(
+            session, fields={"model_id": model.id, "deleted_at": None}
         )
 
-    target = await model_spec_digest(session, model)
-    instances = await ModelInstance.all_by_fields(
-        session, fields={"model_id": model.id, "deleted_at": None}
-    )
+        revision_state = model.pd_revision_state
+        if not instances and (revision_state is None or model.replicas == 0):
+            audit.record("no_op", resource=model)
+            return ModelRestartResult(
+                spec_digest=target,
+                restarted=False,
+                completed=True,
+                phase="completed",
+                observe_url=f"/v2/models/{id}",
+                message="No instances to restart; the model has none running.",
+            )
 
-    if not instances:
-        return ModelRestartResult(
-            spec_digest=target,
-            restarted=False,
-            completed=True,
-            phase="completed",
-            observe_url=f"/v2/models/{id}",
-            message="No instances to restart; the model has none running.",
-        )
+        if _restart_in_flight(model, instances):
+            # Tearing down again here would delete the replacements the previous
+            # restart just created, and cost the group a second full startup.
+            raise ConflictException(
+                message="A restart is already in progress for this model: its "
+                "members are still being rebuilt. Retry once it is running again."
+            )
 
-    if _restart_in_flight(model, instances):
-        # Tearing down again here would delete the replacements the previous
-        # restart just created, and cost the group a second full startup.
-        raise ConflictException(
-            message="A restart is already in progress for this model: its "
-            "members are still being rebuilt. Retry once it is running again."
-        )
+        failed = [
+            instance.name
+            for instance in instances
+            if instance.state == ModelInstanceStateEnum.ERROR
+        ]
+        restart_fields = await _restart_fields(session, model)
 
-    failed = [
-        instance.name
-        for instance in instances
-        if instance.state == ModelInstanceStateEnum.ERROR
-    ]
+        if not instances:
+            await ModelService(session).update(model, restart_fields)
+            audit.record("accepted", resource=model)
+            return _accepted_pd_restart(
+                response, id, target, "Restart accepted for the saved PD revision."
+            )
 
-    if any(requires_model_instance_stop_barrier(instance) for instance in instances):
+        if any(
+            requires_model_instance_stop_barrier(instance) for instance in instances
+        ):
+            try:
+                await ModelService(session).stop_instances(
+                    model, instances, restart_fields
+                )
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise InternalServerErrorException(
+                    message=f"Failed to restart model: {exc}"
+                )
+            audit.record("accepted", resource=model)
+            return _accepted_pd_restart(
+                response,
+                id,
+                target,
+                "Restart accepted; waiting for all old workloads to stop before rebuilding.",
+            )
+
+        # No short-circuit on a converged group. Returning `restarted: false`
+        # when the members already carry the target digest reads as "converge to
+        # the current spec, and a converged group has nothing to converge".
+        #
+        # That would make the button mean two different things depending on the
+        # row. Only a group's members are stamped with a `spec_digest` — a
+        # role-less deployment's instances carry None, `{None} != {target}` is
+        # always true, and so a plain model would always rebuild while a PD group
+        # on its current spec answered with a sentence and did nothing. Same menu
+        # entry, same wording, opposite behaviour — and the half that does nothing
+        # would be the half whose members are hardest to cycle by hand.
+        #
+        # Between making both idempotent and making both act, act wins: "restart"
+        # is the word on the menu, and the state an operator reaches for it in —
+        # a wedged process that is RUNNING as far as the control plane knows — is
+        # exactly the one a digest comparison cannot see. `deleted_instances` in
+        # the result still reports what was actually torn down, so a caller that
+        # cares can tell.
+        #
+        # No thrash risk: this endpoint is only ever reached by an explicit
+        # request. Automatic recovery of a crashed member is the worker's, and it
+        # has its own crash-loop brake.
+
+        # Marked before the teardown, not after: if the process dies between the
+        # two, a guard left on is recoverable (it lapses) while a guard never set
+        # leaves the replacements exposed to the next click.
+        restart_state = restart_fields.get("pd_revision_state")
+        await ModelService(session).update(model, restart_fields)
+        restart_started = model.restarting_since
+
         try:
-            await ModelService(session).stop_instances(
-                model, instances, {"restarting_since": datetime.now(timezone.utc)}
-            )
-        except HTTPException:
-            raise
-        except Exception as exc:
-            raise InternalServerErrorException(
-                message=f"Failed to restart model: {exc}"
-            )
+            deleted = await ModelInstanceService(session).batch_delete(list(instances))
+        except Exception as e:
+            # Nothing was torn down, so there are no replacements to protect and no
+            # reason to make the operator wait out the lapse. Released explicitly
+            # rather than left to expire: the failure they now have to retry is the
+            # worst moment to answer the retry with a 409.
+            # Rollback expires model attributes and releases the original row lock.
+            # A later request may own a different guard by the time we read it again.
+            current = await Model.one_by_id(session, id, for_update=True, refresh=True)
+            if current is not None and current.restarting_since == restart_started:
+                restore_fields: Dict[str, Any] = {"restarting_since": None}
+                if (
+                    restart_state is not None
+                    and current.pd_revision_state == restart_state
+                ):
+                    restore_fields["pd_revision_state"] = revision_state
+                await ModelService(session).update(current, restore_fields)
+            if isinstance(e, HTTPException):
+                raise
+            raise InternalServerErrorException(message=f"Failed to restart model: {e}")
+
+        # Rebuilding is left to replica convergence rather than done here: it is
+        # the one place that knows a group forms its GPU roles atomically and holds
+        # the router back until they run, and duplicating that here would be a
+        # second implementation of the rule that matters most.
+        audit.record("accepted", resource=model)
         if response is not None:
             response.status_code = 202
         return ModelRestartResult(
@@ -2839,72 +3958,43 @@ async def restart_model(
             observe_url=f"/v2/models/{id}",
             spec_digest=target,
             restarted=True,
-            deleted_instances=[],
-            message="Restart accepted; waiting for all old workloads to stop before rebuilding.",
+            deleted_instances=deleted,
+            message=_restart_message(failed),
         )
 
-    # No short-circuit on a converged group. Returning `restarted: false`
-    # when the members already carry the target digest reads as "converge to
-    # the current spec, and a converged group has nothing to converge".
-    #
-    # That would make the button mean two different things depending on the
-    # row. Only a group's members are stamped with a `spec_digest` — a
-    # role-less deployment's instances carry None, `{None} != {target}` is
-    # always true, and so a plain model would always rebuild while a PD group
-    # on its current spec answered with a sentence and did nothing. Same menu
-    # entry, same wording, opposite behaviour — and the half that does nothing
-    # would be the half whose members are hardest to cycle by hand.
-    #
-    # Between making both idempotent and making both act, act wins: "restart"
-    # is the word on the menu, and the state an operator reaches for it in —
-    # a wedged process that is RUNNING as far as the control plane knows — is
-    # exactly the one a digest comparison cannot see. `deleted_instances` in
-    # the result still reports what was actually torn down, so a caller that
-    # cares can tell.
-    #
-    # No thrash risk: this endpoint is only ever reached by an explicit
-    # request. Automatic recovery of a crashed member is the worker's, and it
-    # has its own crash-loop brake.
 
-    # Marked before the teardown, not after: if the process dies between the
-    # two, a guard left on is recoverable (it lapses) while a guard never set
-    # leaves the replacements exposed to the next click.
-    await ModelService(session).update(
-        model, {"restarting_since": datetime.now(timezone.utc)}
-    )
-    restart_started = model.restarting_since
-
-    try:
-        deleted = await ModelInstanceService(session).batch_delete(list(instances))
-    except Exception as e:
-        # Nothing was torn down, so there are no replacements to protect and no
-        # reason to make the operator wait out the lapse. Released explicitly
-        # rather than left to expire: the failure they now have to retry is the
-        # worst moment to answer the retry with a 409.
-        # Rollback expires model attributes and releases the original row lock.
-        # A later request may own a different guard by the time we read it again.
-        current = await Model.one_by_id(session, id, for_update=True, refresh=True)
-        if current is not None and current.restarting_since == restart_started:
-            await ModelService(session).update(current, {"restarting_since": None})
-        if isinstance(e, HTTPException):
-            raise
-        raise InternalServerErrorException(message=f"Failed to restart model: {e}")
-
-    # Rebuilding is left to replica convergence rather than done here: it is
-    # the one place that knows a group forms its GPU roles atomically and holds
-    # the router back until they run, and duplicating that here would be a
-    # second implementation of the rule that matters most.
+def _accepted_pd_restart(
+    response: Optional[Response], model_id: int, target: str, message: str
+) -> ModelRestartResult:
     if response is not None:
         response.status_code = 202
     return ModelRestartResult(
         completed=False,
         phase="restarting",
-        observe_url=f"/v2/models/{id}",
+        observe_url=f"/v2/models/{model_id}",
         spec_digest=target,
         restarted=True,
-        deleted_instances=deleted,
-        message=_restart_message(failed),
+        message=message,
     )
+
+
+async def _restart_fields(session: AsyncSession, model: Model) -> Dict[str, Any]:
+    fields = {"restarting_since": datetime.now(timezone.utc)}
+    revision_state = model.pd_revision_state
+    if revision_state is None:
+        return fields
+
+    # An explicit restart applies the latest saved revision, so a fix saved
+    # after a failed apply replaces the failed target.
+    revision = await latest_revision(session, model.id)
+    if revision is None:
+        raise ConflictException(message="The saved PD revision is unavailable")
+    if revision.plan is None:
+        raise ConflictException(message="The saved PD execution plan is unavailable")
+    fields["pd_revision_state"] = revision_state.model_copy(
+        update={"target_revision_id": revision.id, "execution_id": uuid4().hex}
+    )
+    return fields
 
 
 def _restart_in_flight(
@@ -2924,6 +4014,11 @@ def _restart_in_flight(
         for instance in instances or []
     ):
         return True
+    return restart_guard_active(since)
+
+
+def restart_guard_active(since: datetime) -> bool:
+    """Check the bounded startup guard. Draining workloads also block the write."""
     if since.tzinfo is None:
         since = since.replace(tzinfo=timezone.utc)
     age = (datetime.now(timezone.utc) - since).total_seconds()
@@ -2950,24 +4045,32 @@ def _restart_message(failed: List[str]) -> str:
     responses={202: {"description": "Cleanup is pending"}},
 )
 async def delete_model(
-    session: SessionDep, ctx: TenantContextDep, id: int, response: Response = None
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    response: Response = None,
+    request: Request = None,
 ) -> None:
-    model = await Model.one_by_id(
-        session,
-        id,
-        for_update=True,
-        options=[
-            selectinload(Model.instances),
-            selectinload(Model.model_route_targets),
-        ],
-    )
-    assert_resource_visible(ctx, model, not_found_message="Model not found")
+    with ManagementAudit(ctx, "model.delete", request, id) as audit:
+        model = await Model.one_by_id(
+            session,
+            id,
+            for_update=True,
+            options=[
+                selectinload(Model.instances),
+                selectinload(Model.model_route_targets),
+            ],
+        )
+        assert_resource_visible(ctx, model, not_found_message="Model not found")
+        audit.bind_owner(model)
 
-    try:
-        completed = await ModelService(session).delete(model)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise InternalServerErrorException(message=f"Failed to delete model: {e}")
-    if response is not None and not completed:
-        response.status_code = 202
+        _check_configuration(request, model)
+        try:
+            completed = await ModelService(session).delete(model)
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise InternalServerErrorException(message=f"Failed to delete model: {e}")
+        audit.record("committed" if completed else "accepted")
+        if response is not None and not completed:
+            response.status_code = 202

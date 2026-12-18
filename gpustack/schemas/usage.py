@@ -4,6 +4,7 @@ from typing import List, Optional
 from pydantic import (
     BaseModel,
     Field,
+    ValidationInfo,
     computed_field,
     field_validator,
     model_validator,
@@ -11,6 +12,7 @@ from pydantic import (
 
 from gpustack.api.exceptions import InvalidException
 from gpustack.schemas.common import Pagination
+from gpustack.schemas.model_usage import OperationEnum
 
 USAGE_METRIC_INPUT_TOKENS = "input_tokens"
 USAGE_METRIC_OUTPUT_TOKENS = "output_tokens"
@@ -21,6 +23,12 @@ USAGE_METRIC_MODELS_CALLED = "models_called"
 USAGE_METRIC_API_KEYS_USED = "api_keys_used"
 USAGE_METRIC_AVG_TOKENS_PER_REQUEST = "avg_tokens_per_request"
 USAGE_METRIC_LAST_ACTIVE = "last_active"
+# Media generation units. Image generation is billed per image (and per
+# resolution), so these are the quantities a media view reads instead of
+# tokens; ``image_pixels`` lets a consumer derive megapixels or resolution
+# tiers without the server baking one tiering scheme in.
+USAGE_METRIC_IMAGE_COUNT = "image_count"
+USAGE_METRIC_IMAGE_PIXELS = "image_pixels"
 USAGE_METRIC_DATE = "date"
 
 USAGE_GROUP_BY_DATE = "date"
@@ -78,6 +86,8 @@ USAGE_SORTABLE_FIELDS = {
     USAGE_METRIC_API_KEYS_USED,
     USAGE_METRIC_LAST_ACTIVE,
     USAGE_METRIC_DATE,
+    USAGE_METRIC_IMAGE_COUNT,
+    USAGE_METRIC_IMAGE_PIXELS,
 }
 
 
@@ -111,12 +121,38 @@ class UsageIdentityCurrent(BaseModel):
 
 
 class UsageIdentity(BaseModel):
-    value: UsageIdentityValue
+    value: UsageIdentityValue = Field(default_factory=UsageIdentityValue)
     current: Optional[UsageIdentityCurrent] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_identity(cls, data):
+        if isinstance(data, dict):
+            current_keys = set(UsageIdentityCurrent.model_fields.keys())
+            value_keys = set(UsageIdentityValue.model_fields.keys())
+            data = dict(data)
+            if "current" not in data and any(k in data for k in current_keys):
+                data["current"] = {k: data[k] for k in current_keys if k in data}
+            if "value" not in data or data["value"] is None:
+                data["value"] = {k: data[k] for k in value_keys if k in data}
+        return data
 
 
 class UsageFilterItem(BaseModel):
     identity: UsageIdentity
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_filter_item(cls, data):
+        if isinstance(data, dict) and "identity" not in data:
+            recognized_keys = (
+                {"current", "value"}
+                | set(UsageIdentityCurrent.model_fields.keys())
+                | set(UsageIdentityValue.model_fields.keys())
+            )
+            if any(k in recognized_keys for k in data):
+                return {"identity": data}
+        return data
 
 
 class UsageFilterOption(UsageFilterItem):
@@ -139,6 +175,10 @@ class UsageMetaResponse(BaseModel):
     granularities: List[UsageOption]
     group_bys: List[UsageOption]
     filters: UsageFilters
+    # Inference operations ``filters.operations`` accepts. Static (not
+    # derived from data) so a media view can be offered before any media
+    # usage exists.
+    operations: List[UsageOption] = Field(default_factory=list)
 
 
 class UsageFilterRequest(BaseModel):
@@ -150,6 +190,18 @@ class UsageFilterRequest(BaseModel):
     # platform-admin-only; enforced in the route handler.
     organizations: List[UsageFilterItem] = Field(default_factory=list)
     user_groups: List[UsageFilterItem] = Field(default_factory=list)
+    # Restrict to these inference operations (``OperationEnum`` values,
+    # e.g. ``image_generation`` for a media view). Empty means every
+    # operation, including pre-upgrade rows that carry no operation.
+    operations: List[OperationEnum] = Field(default_factory=list)
+
+
+def usage_date_range_error(
+    start_date: Optional[Date], end_date: Optional[Date]
+) -> Optional[str]:
+    if start_date is not None and end_date is not None and end_date < start_date:
+        return "end_date must be on or after start_date"
+    return None
 
 
 class UsageBaseRequest(BaseModel):
@@ -165,10 +217,9 @@ class UsageBaseRequest(BaseModel):
 
     @field_validator("end_date")
     @classmethod
-    def validate_date_range(cls, value: Date, info) -> Date:
-        start_date = info.data.get("start_date")
-        if start_date and value < start_date:
-            raise ValueError("end_date must be on or after start_date")
+    def validate_date_range(cls, value: Date, info: ValidationInfo) -> Date:
+        if error := usage_date_range_error(info.data.get("start_date"), value):
+            raise ValueError(error)
         return value
 
     @field_validator("scope")
@@ -273,6 +324,8 @@ class UsageSummary(BaseModel):
     total_tokens: int = 0
     api_requests: int = 0
     models_called: int = 0
+    image_count: int = 0
+    image_pixels: int = 0
 
 
 class UsageBreakdownDimension(BaseModel):
@@ -299,6 +352,8 @@ class UsageBreakdownItem(BaseModel):
     total_tokens: int = 0
     api_requests: int = 0
     avg_tokens_per_request: float = 0
+    image_count: int = 0
+    image_pixels: int = 0
     models_called: Optional[int] = None
     api_keys_used: Optional[int] = None
     last_active: Optional[Date] = None

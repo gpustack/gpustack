@@ -1,21 +1,35 @@
+import asyncio
 from functools import partial
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
+from datetime import timedelta
 import logging
 from pathlib import Path
+import ssl
+from typing import Optional
 import aiohttp
 from fastapi import FastAPI
 from fastapi_cdn_host import patch_docs
+from starlette.routing import Route
 
 from fastapi.middleware.cors import CORSMiddleware
 from gpustack.api import exceptions, middlewares
 from gpustack.api.auth import BearerTokenAuthenticator
 from gpustack.config.config import Config
 from gpustack import envs
+from gpustack.logging import log_export_configured
+from gpustack.observability.tracing import inference_tracing
+from gpustack.observability.request_traces import TempoQueryClient
 from gpustack.routes import ui
-from gpustack.routes.routes import api_router
+from gpustack.routes.routes import api_router, inference_router
+from gpustack.schemas.config import GatewayModeEnum
+from gpustack.server.assistant_mcp import AssistantMCP
+from gpustack.server.worker_tunnel import start_worker_tunnel_release_watcher
+from gpustack.server.db import async_session
+from gpustack.schemas.workers import Worker
 from gpustack.utils.forwarded import ForwardedHostPortMiddleware
 from gpustack.security import JWTManager
 from gpustack.gateway.utils import worker_websocket_connect_callback
+from gpustack.websocket_proxy.message import RegisteredClientInfo
 from gpustack.websocket_proxy.message_server import MessageServerHandler
 
 
@@ -30,7 +44,23 @@ from gpustack.extension import (
 logger = logging.getLogger(__name__)
 
 
+def _tempo_http_client(directory: Optional[str] = None) -> aiohttp.ClientSession:
+    context: ssl.SSLContext | bool = True
+    if directory:
+        path = Path(directory)
+        context = ssl.create_default_context(cafile=str(path / "ca.crt"))
+        context.load_cert_chain(path / "client.crt", path / "client.key")
+    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=context))
+
+
 def create_app(cfg: Config) -> FastAPI:
+    native_inference = cfg.gateway_mode == GatewayModeEnum.disabled
+    log_access = log_export_configured(cfg)
+    inference_access_enabled = native_inference and bool(
+        cfg.effective_trace_otlp_endpoint or log_access
+    )
+    assistant_mcp = AssistantMCP(cfg)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.server_config = cfg
@@ -42,9 +72,57 @@ def create_app(cfg: Config) -> FastAPI:
             connector=connector, trust_env=True
         )
         app.state.http_client_no_proxy = aiohttp.ClientSession(connector=connector)
-        yield
-        await app.state.http_client.close()
-        await app.state.http_client_no_proxy.close()
+        tempo_client = None
+        ingest_client = None
+        try:
+            if cfg.get_trace_query_url():
+                try:
+                    tempo_client = TempoQueryClient(
+                        _tempo_http_client(
+                            cfg.trace_query_tls_dir
+                            or (
+                                cfg.get_trace_tls_dir()
+                                if cfg.use_builtin_tempo() and not cfg.trace_query_url
+                                else None
+                            )
+                        )
+                    )
+                except OSError:
+                    logger.exception("Unable to load Tempo query client credentials")
+                app.state.tempo_query_client = tempo_client
+            if cfg.get_trace_ingest_url():
+                # Managed ingest must have valid credentials before serving requests.
+                ingest_client = _tempo_http_client(cfg.get_trace_tls_dir())
+                app.state.tempo_ingest_client = ingest_client
+            tunnel_release = start_worker_tunnel_release_watcher(
+                app.state.message_server_handler
+            )
+            try:
+                async with (
+                    assistant_mcp.run(),
+                    inference_tracing(
+                        cfg.effective_trace_otlp_endpoint if native_inference else None,
+                        "server",
+                        tls_dir=cfg.get_trace_tls_dir(),
+                    ) as tracer,
+                ):
+                    app.state.inference_tracer = tracer
+                    yield
+            finally:
+                # Joined, not just cancelled: unsubscribing from the event
+                # bus happens in the watcher's own cleanup, and a subscriber
+                # left behind would keep receiving releases for a stopped app.
+                tunnel_release.cancel()
+                with suppress(asyncio.CancelledError):
+                    await tunnel_release
+        finally:
+            app.state.inference_tracer = None
+            if ingest_client is not None:
+                await ingest_client.close()
+            if tempo_client is not None:
+                await tempo_client.close()
+            await app.state.http_client.close()
+            await app.state.http_client_no_proxy.close()
 
     app = FastAPI(
         title="GPUStack",
@@ -55,6 +133,7 @@ def create_app(cfg: Config) -> FastAPI:
         redoc_url=None if (cfg and cfg.disable_openapi_docs) else "/redoc",
         openapi_url=None if (cfg and cfg.disable_openapi_docs) else "/openapi.json",
     )
+    app.router.routes.append(Route("/mcp", endpoint=assistant_mcp))
     # Before patch_docs: it auto-mounts its own plain StaticFiles at /static
     # unless that path is already taken, and whichever mount lands first wins
     # every request under it. Registering ours first means the docs assets
@@ -76,12 +155,30 @@ def create_app(cfg: Config) -> FastAPI:
             allow_credentials=cfg.allow_credentials,
             allow_methods=cfg.allow_methods,
             allow_headers=cfg.allow_headers,
+            expose_headers=(
+                [middlewares.GPUSTACK_REQUEST_ID_HEADER]
+                if inference_access_enabled
+                else []
+            ),
+        )
+    if inference_access_enabled:
+        app.add_middleware(
+            middlewares.InferenceAccessMiddleware,
+            paths={
+                route.path
+                for route in inference_router.routes
+                if "POST" in route.methods
+            },
+            log_access=log_access,
         )
     app.include_router(api_router)
     _load_extension_plugins(app, cfg)
     exceptions.register_handlers(app)
 
-    app.state.jwt_manager = JWTManager(cfg.jwt_secret_key)
+    app.state.jwt_manager = JWTManager(
+        cfg.jwt_secret_key,
+        expires_delta=timedelta(minutes=cfg.jwt_token_expire_minutes),
+    )
     app.state.websocket_authenticator = BearerTokenAuthenticator()
 
     # The product deployment has no federation peers: nothing ever
@@ -99,9 +196,29 @@ def create_app(cfg: Config) -> FastAPI:
             proxy_address=cfg.get_proxy_url(),
         ),
         callback_on_disconnect=worker_websocket_connect_callback,
+        registration_guard=worker_is_registered,
     )
 
     return app
+
+
+async def worker_is_registered(client: Optional[RegisteredClientInfo]) -> bool:
+    """Whether the worker behind a tunnel connection still exists.
+
+    The guard for ``MessageServerHandler``. A deleted worker's process may
+    keep running and reconnect its tunnel; with its row gone (or soft
+    deleted) the registration is refused, so it cannot take back the address
+    a replacement worker needs.
+    """
+    if client is None:
+        return False
+    async with async_session() as session:
+        # worker_uuid is not unique: a soft-deleted row can share it with the
+        # worker that registered again. Any live row is enough.
+        workers = await Worker.all_by_field(
+            session=session, field="worker_uuid", value=str(client.client_id)
+        )
+    return any(worker.deleted_at is None for worker in workers)
 
 
 def _load_extension_plugins(app: FastAPI, cfg: Config):

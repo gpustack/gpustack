@@ -16,14 +16,22 @@ import os
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from gpustack_runtime.deployer import WorkloadStatusStateEnum
+
 from gpustack.schemas.models import (
     DistributedServers,
+    DPRankPlacement,
+    ModelInstanceComponent,
     ModelInstanceStateEnum,
+    ModelInstanceSubordinateWorker,
+    ModelInstanceWorkload,
+    ModelInstanceWorkloadStateEnum,
     PortBand,
+    SourceEnum,
 )
 from gpustack.worker.serve_manager import ServeManager
 from tests.utils.model import new_model_instance
@@ -182,6 +190,25 @@ def test_the_newest_container_log_is_read(tmp_path):
     assert "rdma_create_event_channel" not in text
 
 
+def test_container_exit_diagnoses_memory_from_current_segmented_archive(tmp_path):
+    from gpustack.worker.log_sources import container_log_path
+
+    manager = _manager(tmp_path)
+    mi = _instance()
+    mi.restart_count = 1
+    older = container_log_path(tmp_path / "serve", mi.name, mi.id, 0)
+    older.parent.mkdir(parents=True)
+    older.write_text("ERROR NIXL_ERR_BACKEND: unreachable\n")
+    current = container_log_path(tmp_path / "serve", mi.name, mi.id, 1)
+    current.parent.mkdir(parents=True)
+    current.write_text("ValueError: No available memory for the cache blocks\n")
+
+    message = manager._append_log_diagnosis(mi, "Error (exit code 1)")
+
+    assert "nothing was left for the KV cache" in message
+    assert "NIXL_ERR_BACKEND" not in message
+
+
 def test_a_large_log_is_tailed(tmp_path):
     """An engine's startup log carries a full config dump; the signatures being
     looked for are startup-time and near the end of what matters."""
@@ -241,3 +268,362 @@ def test_managed_generation_is_never_restarted_by_a_worker(tmp_path, worker_id, 
     manager._stop_model_instance.assert_not_called()
     manager._start_model_instance.assert_not_called()
     assert mi.restart_count == 0
+
+
+def test_append_log_diagnosis_surfaces_enospc_guidance(tmp_path):
+    manager = _manager(tmp_path)
+    mi = _instance()
+    _write_log(
+        tmp_path,
+        "shm-alloc: FAILED after 31 GiB: [Errno 28] No space left on device\n",
+    )
+
+    message = manager._append_log_diagnosis(mi, "Error (exit code 1)")
+
+    assert "ENOSPC" in message
+    assert "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB" in message
+    assert "Log: shm-alloc: FAILED after 31 GiB" in message
+
+
+def test_append_log_diagnosis_surfaces_sigbus_without_log_file(tmp_path):
+    manager = _manager(tmp_path)
+    mi = _instance()
+
+    message = manager._append_log_diagnosis(mi, "Error (exit code 135)")
+
+    assert "SIGBUS" in message
+    assert "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB" in message
+    assert "Log:" not in message
+
+
+def test_crash_loop_surfaces_sigbus_without_log_file(tmp_path):
+    manager = _manager(tmp_path)
+    mi = _instance()
+
+    for count in range(4):
+        workload = SimpleNamespace(
+            exits=[SimpleNamespace(restart_count=count, exit_code=135)]
+        )
+        manager._mark_crash_loop(mi, workload, True)
+
+    _, kwargs = manager._update_model_instance.call_args
+    assert kwargs["state"] == ModelInstanceStateEnum.ERROR
+    assert "SIGBUS" in kwargs["state_message"]
+    assert "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB" in kwargs["state_message"]
+    assert "Log:" not in kwargs["state_message"]
+
+
+def test_managed_workload_diagnostic_surfaces_enospc_without_raw_log(tmp_path):
+    from gpustack.worker.log_sources import container_log_path
+
+    manager = _manager(tmp_path)
+    mi = _instance()
+    mi.distributed_servers = DistributedServers(
+        workloads=[
+            ModelInstanceWorkload(
+                name="mi-dp0",
+                worker_id=1,
+                state=ModelInstanceWorkloadStateEnum.FAILED,
+                dp_rank_placements=[
+                    DPRankPlacement(
+                        dp_rank=0, node_rank=0, gpu_indexes=[0], api_port=40000
+                    )
+                ],
+            )
+        ]
+    )
+    log_path = container_log_path(tmp_path / "serve", mi.name, mi.id, 0)
+    log_path.parent.mkdir(parents=True)
+    log_path.write_text(
+        "shm-alloc: FAILED after 64 GiB: [Errno 28] No space left on device\n"
+    )
+    manager._managed_runtime_workloads = MagicMock(return_value={})
+
+    diagnostic = manager._managed_workload_diagnostic(
+        mi, mi.distributed_servers.workloads
+    )
+
+    assert diagnostic["state"] == ModelInstanceStateEnum.ERROR
+    assert "ENOSPC" in diagnostic["state_message"]
+    assert "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB" in diagnostic["state_message"]
+    assert "shm-alloc: FAILED" not in diagnostic["state_message"]
+
+
+def test_managed_workload_diagnostic_surfaces_sigbus_from_runtime_exit_code(tmp_path):
+    manager = _manager(tmp_path)
+    mi = _instance()
+    mi.distributed_servers = DistributedServers(
+        workloads=[
+            ModelInstanceWorkload(
+                name="mi-dp0",
+                worker_id=1,
+                state=ModelInstanceWorkloadStateEnum.FAILED,
+                dp_rank_placements=[
+                    DPRankPlacement(
+                        dp_rank=0, node_rank=0, gpu_indexes=[0], api_port=40000
+                    )
+                ],
+            )
+        ]
+    )
+    manager._managed_runtime_workloads = MagicMock(
+        return_value={
+            "mi-dp0": [
+                SimpleNamespace(exits=[SimpleNamespace(exit_code=135, restart_count=0)])
+            ]
+        }
+    )
+
+    diagnostic = manager._managed_workload_diagnostic(
+        mi, mi.distributed_servers.workloads
+    )
+
+    assert diagnostic["state"] == ModelInstanceStateEnum.ERROR
+    assert "SIGBUS" in diagnostic["state_message"]
+    assert "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB" in diagnostic["state_message"]
+
+
+@pytest.mark.parametrize(
+    "warning_line",
+    [
+        "W0828 11:00:00.000000 1234 transport.cpp:42] No RDMA devices found\n",
+        "WARNING: CUDA out of memory. Retrying with smaller batch size\n",
+        "WARNING: cache write failed: [Errno 28] No space left on device\n",
+    ],
+)
+def test_managed_workload_diagnostic_surfaces_sigbus_past_startup_warning(
+    tmp_path, warning_line
+):
+    from gpustack.worker.log_sources import container_log_path
+
+    manager = _manager(tmp_path)
+    mi = _instance()
+    mi.distributed_servers = DistributedServers(
+        workloads=[
+            ModelInstanceWorkload(
+                name="mi-dp0",
+                worker_id=1,
+                state=ModelInstanceWorkloadStateEnum.FAILED,
+                dp_rank_placements=[
+                    DPRankPlacement(
+                        dp_rank=0, node_rank=0, gpu_indexes=[0], api_port=40000
+                    )
+                ],
+            )
+        ]
+    )
+    log_path = container_log_path(tmp_path / "serve", mi.name, mi.id, 0)
+    log_path.parent.mkdir(parents=True)
+    log_path.write_text(warning_line)
+    manager._managed_runtime_workloads = MagicMock(
+        return_value={
+            "mi-dp0": [
+                SimpleNamespace(exits=[SimpleNamespace(exit_code=135, restart_count=0)])
+            ]
+        }
+    )
+
+    diagnostic = manager._managed_workload_diagnostic(
+        mi, mi.distributed_servers.workloads
+    )
+
+    assert diagnostic["state"] == ModelInstanceStateEnum.ERROR
+    assert "SIGBUS" in diagnostic["state_message"]
+
+
+def test_image_pull_block_ignores_stale_sigbus_exit_code_and_logs(tmp_path):
+    from gpustack.worker.log_sources import container_log_path
+
+    manager = _manager(tmp_path)
+    mi = _instance()
+    _write_log(tmp_path, "Fatal Python error: Bus error\n")
+    pull_message = "ImagePullBackOff: Back-off pulling image (exit code 135)"
+
+    assert manager._append_log_diagnosis(mi, pull_message) == pull_message
+
+    mi.distributed_servers = DistributedServers(
+        workloads=[
+            ModelInstanceWorkload(
+                name="mi-dp0",
+                worker_id=1,
+                state=ModelInstanceWorkloadStateEnum.FAILED,
+                dp_rank_placements=[
+                    DPRankPlacement(
+                        dp_rank=0, node_rank=0, gpu_indexes=[0], api_port=40000
+                    )
+                ],
+            )
+        ]
+    )
+    log_path = container_log_path(tmp_path / "serve", mi.name, mi.id, 0)
+    log_path.parent.mkdir(parents=True)
+    log_path.write_text("Fatal Python error: Bus error\n")
+    manager._managed_runtime_workloads = MagicMock(
+        return_value={
+            "mi-dp0": [
+                SimpleNamespace(
+                    state_message="ImagePullBackOff: Back-off pulling image",
+                    exits=[SimpleNamespace(exit_code=135, restart_count=0)],
+                )
+            ]
+        }
+    )
+
+    assert (
+        manager._managed_workload_diagnostic(mi, mi.distributed_servers.workloads) == {}
+    )
+
+
+def test_sync_registered_workloads_reuses_runtime_snapshot_for_sigbus(tmp_path):
+    manager = _manager(tmp_path)
+    mi = _instance()
+    mi.distributed_servers = DistributedServers(
+        workloads=[
+            ModelInstanceWorkload(
+                name="mi-dp0",
+                worker_id=1,
+                state=ModelInstanceWorkloadStateEnum.RUNNING,
+                dp_rank_placements=[
+                    DPRankPlacement(
+                        dp_rank=0, node_rank=0, gpu_indexes=[0], api_port=40000
+                    )
+                ],
+            )
+        ]
+    )
+    manager._managed_runtime_workloads = MagicMock(
+        side_effect=[
+            {
+                "mi-dp0": [
+                    SimpleNamespace(
+                        state=WorkloadStatusStateEnum.FAILED,
+                        state_message="",
+                        exits=[SimpleNamespace(exit_code=135, restart_count=0)],
+                    )
+                ]
+            },
+            {},
+        ]
+    )
+    manager._report_managed_workloads = MagicMock(return_value=mi)
+    manager._hold_managed_instance = MagicMock()
+    manager._schedule_managed_stop = MagicMock()
+
+    manager._sync_registered_workloads(mi, mi)
+
+    manager._managed_runtime_workloads.assert_called_once_with(mi)
+    _, kwargs = manager._report_managed_workloads.call_args
+    assert kwargs["state"] == ModelInstanceStateEnum.ERROR
+    assert "SIGBUS" in kwargs["state_message"]
+
+
+def test_subordinate_group_recovery_appends_log_diagnosis(tmp_path):
+    manager = _manager(tmp_path, worker_id=2)
+    mi = new_model_instance(
+        1, "mi", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    mi.group_id = "grp-1"
+    mi.distributed_servers = DistributedServers(
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                pid=1234,
+                state=ModelInstanceStateEnum.STARTING,
+            )
+        ]
+    )
+    _write_log(
+        tmp_path,
+        "OSError: [Errno 28] No space left on device\n",
+    )
+    workload = SimpleNamespace(
+        state=WorkloadStatusStateEnum.FAILED,
+        state_message="",
+        exits=[SimpleNamespace(name="default", reason="Error", exit_code=1)],
+    )
+    manager._uses_group_recovery = MagicMock(return_value=True)
+    manager._is_provisioning = MagicMock(return_value=False)
+    manager._report_model_instance = MagicMock()
+
+    with patch("gpustack.worker.serve_manager.get_workload", return_value=workload):
+        manager._start_or_restart_subordinate(mi)
+
+    manager._report_model_instance.assert_called_once()
+    _, kwargs = manager._report_model_instance.call_args
+    subordinate = kwargs["distributed_servers.subordinate_workers.0"]
+    assert subordinate.state == ModelInstanceStateEnum.ERROR
+    assert "ENOSPC" in subordinate.state_message
+    assert "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB" in subordinate.state_message
+
+
+@pytest.mark.parametrize(
+    "failed_kind,expect_diagnostic",
+    [
+        ("sglang_engine", True),
+        ("sglang_smg", False),
+    ],
+)
+def test_sglang_components_diagnose_only_failed_engine(
+    tmp_path, failed_kind, expect_diagnostic
+):
+    manager = _manager(tmp_path)
+    mi = _instance()
+    mi.source = SourceEnum.HUGGING_FACE
+    mi.huggingface_repo_id = "org/model"
+    engine = ModelInstanceWorkload(
+        name="mi-engine",
+        worker_id=1,
+        state=ModelInstanceWorkloadStateEnum.RUNNING,
+        component=ModelInstanceComponent(
+            kind="sglang_engine", api_port=40000, dp_size=1
+        ),
+    )
+    smg = ModelInstanceWorkload(
+        name="mi-smg",
+        worker_id=1,
+        state=ModelInstanceWorkloadStateEnum.RUNNING,
+        component=ModelInstanceComponent(
+            kind="sglang_smg", api_port=40001, metrics_port=40002
+        ),
+    )
+    mi.distributed_servers = DistributedServers(workloads=[engine, smg])
+    manager._clientset.model_instances.get.return_value = mi
+    failed_report = [
+        item.model_copy(
+            update=(
+                {"state": ModelInstanceWorkloadStateEnum.FAILED}
+                if item.component.kind == failed_kind
+                else {}
+            )
+        )
+        for item in (engine, smg)
+    ]
+    manager._observe_managed_workloads = MagicMock(return_value=failed_report)
+    manager._managed_runtime_workloads = MagicMock(
+        return_value={
+            "mi-engine": [
+                SimpleNamespace(exits=[SimpleNamespace(exit_code=135, restart_count=0)])
+            ],
+            "mi-smg": [
+                SimpleNamespace(exits=[SimpleNamespace(exit_code=135, restart_count=0)])
+            ],
+        }
+    )
+    manager._report_managed_workloads = MagicMock(return_value=mi)
+    manager._hold_managed_instance = MagicMock()
+    manager._schedule_managed_stop = MagicMock()
+    manager._schedule_managed_task = MagicMock()
+    manager._sync_managed_rank_health = MagicMock()
+
+    manager._sync_sglang_components(mi, mi)
+
+    _, kwargs = manager._report_managed_workloads.call_args
+    if expect_diagnostic:
+        assert kwargs["state"] == ModelInstanceStateEnum.ERROR
+        assert "SIGBUS" in kwargs["state_message"]
+        manager._schedule_managed_stop.assert_called_once_with(mi)
+    else:
+        assert "state" not in kwargs
+        assert "state_message" not in kwargs
+        manager._schedule_managed_stop.assert_not_called()
+        manager._schedule_managed_task.assert_called_once()

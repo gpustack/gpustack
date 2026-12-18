@@ -20,7 +20,9 @@ from gpustack.routes.models import (
     _persist_model_create,
     _persist_model_update,
 )
+from gpustack.schemas.model_revisions import ModelRevision
 from gpustack.schemas.models import Model, ModelCreate, ModelUpdate, SourceEnum
+from gpustack.server.model_revisions import deployment_spec
 
 
 def _decision_model(meta=None):
@@ -74,6 +76,8 @@ async def test_update_publishes_and_heals_the_contract(monkeypatch):
     model = _decision_model()
     session = MagicMock()
     monkeypatch.setattr(models_module, "assert_cluster_belongs_to_org", AsyncMock())
+    contract = AsyncMock()
+    monkeypatch.setattr(models_module, "assert_model_routes_accept_contract", contract)
     monkeypatch.setattr(
         models_module, "_merge_scaling_schedule_update", lambda *a, **k: None
     )
@@ -101,6 +105,9 @@ async def test_update_publishes_and_heals_the_contract(monkeypatch):
         )
 
     assert model.meta["decision_image_input"] == "images"
+    # Checked against the routes that target it, after the contract
+    # settled and before the write commits.
+    contract.assert_awaited_once_with(session, model)
 
 
 @pytest.mark.asyncio
@@ -110,10 +117,18 @@ async def test_import_overwrite_publishes_the_contract(monkeypatch):
     # publish the contract like the create and PUT paths do.
     model = _decision_model()
     monkeypatch.setattr(
-        models_module, "ensure_baseline", AsyncMock(return_value=object())
+        models_module,
+        "ensure_baseline",
+        AsyncMock(
+            return_value=ModelRevision(
+                id=1, model_id=model.id, revision=1, spec=deployment_spec(model)
+            )
+        ),
     )
     monkeypatch.setattr(models_module, "record_update", AsyncMock())
     monkeypatch.setattr(models_module, "_own_model_routes", AsyncMock([]))
+    contract = AsyncMock()
+    monkeypatch.setattr(models_module, "assert_model_routes_accept_contract", contract)
     update = MagicMock()
     update.update = AsyncMock()
     with patch.object(models_module, "ModelService", return_value=update):
@@ -133,6 +148,7 @@ async def test_import_overwrite_publishes_the_contract(monkeypatch):
         )
 
     assert imported.meta["decision_image_input"] == "images"
+    contract.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -170,3 +186,36 @@ async def test_update_clears_a_stale_contract(monkeypatch):
         )
 
     assert "decision_image_input" not in model.meta
+
+
+@pytest.mark.asyncio
+async def test_import_reports_a_contract_refusal_as_a_client_error(monkeypatch):
+    """The import entry point only passes BadRequestException through as a
+    client error; the contract guard raises InvalidException, so the
+    per-entry wrapper translates it (with the entry label) instead of letting
+    it surface as a generic 500."""
+    from types import SimpleNamespace
+
+    from gpustack.api.exceptions import BadRequestException, InvalidException
+    from gpustack.schemas.deployment_document import DeploymentActionEnum
+
+    async def refusing(session, existing, entry, created_by):
+        raise InvalidException(message="a route also targets a typesafe provider")
+
+    model = _decision_model()
+    monkeypatch.setattr(models_module, "_own_model_routes", AsyncMock([]))
+    monkeypatch.setattr(models_module, "lock_model", AsyncMock(return_value=model))
+    monkeypatch.setattr(
+        models_module, "_overwrite_blockers", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(models_module, "_persist_model_update", refusing)
+    item = models_module._ImportItem(
+        plan=SimpleNamespace(index=2, name="jev", action=DeploymentActionEnum.UPDATE),
+        entry=MagicMock(),
+        existing=model,
+    )
+
+    with pytest.raises(BadRequestException) as exc_info:
+        await models_module._persist_deployments(AsyncMock(), [item], 1, MagicMock())
+    assert exc_info.value.message.endswith("a route also targets a typesafe provider")
+    assert "jev" in exc_info.value.message

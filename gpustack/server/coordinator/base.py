@@ -10,7 +10,11 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from enum import Enum
+import json
 import logging
+
+from fastapi.encoders import jsonable_encoder
+from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +61,11 @@ class Event:
     the shape. Use :func:`event_field` to read a field and
     :func:`resolve_event_id` to get the id.
 
+    ``changed_fields`` maps each detected change to its old and new values.
+    ``changes_unknown`` is receiver-local metadata. It is true when a remote
+    update arrived without a cached row to compare, or when a coalesced
+    update includes such an event or suppresses known fields alongside a bare update.
+
     ``id`` is the reliable identifier for a row-backed event: it is derived
     from ``data`` when the event is constructed locally and carried
     explicitly over the wire, so it survives both paths. It is ``None`` for
@@ -74,6 +83,7 @@ class Event:
     data: Any
     changed_fields: Dict[str, Tuple[Any, Any]] = field(default_factory=dict)
     id: Optional[Any] = None
+    changes_unknown: bool = field(default=False, compare=False)
 
     def __post_init__(self):
         if isinstance(self.type, int):
@@ -99,7 +109,7 @@ class Event:
 
         # For SQLModel objects
         if hasattr(self.data, "id"):
-            return getattr(self.data, "id")
+            return self.data.id
 
         # For plain dict
         if isinstance(self.data, dict):
@@ -119,7 +129,7 @@ class Event:
         if self.data is not None:
             if hasattr(self.data, "id"):
                 # SQLModel object - only get ID
-                data = {"id": getattr(self.data, 'id')}
+                data = {"id": self.data.id}
             elif isinstance(self.data, dict):
                 data = {"id": self.data.get("id")} if "id" in self.data else self.data
             else:
@@ -142,6 +152,68 @@ class Event:
             # changed_fields is not transmitted, subscribers detect changes locally
             id=data.get("id"),
         )
+
+
+def encode_watch_event(event: Event) -> str:
+    """Serialize one public watch frame without receiver-local metadata."""
+    data = event.data
+    if isinstance(data, BaseModel):
+        try:
+            data_json = data.model_dump_json(by_alias=True)
+        except (TypeError, ValueError):
+            data_json = json.dumps(jsonable_encoder(data), separators=(",", ":"))
+        changed_json = (
+            json.dumps(jsonable_encoder(event.changed_fields), separators=(",", ":"))
+            if event.changed_fields
+            else "{}"
+        )
+        try:
+            id_json = json.dumps(event.id, separators=(",", ":"))
+        except TypeError:
+            id_json = json.dumps(jsonable_encoder(event.id), separators=(",", ":"))
+        return (
+            f'{{"type":{event.type.value},"data":{data_json},'
+            f'"changed_fields":{changed_json},"id":{id_json}}}\n\n'
+        )
+    if isinstance(data, dict) and not event.changed_fields:
+        try:
+            data_json = json.dumps(data, separators=(",", ":"))
+            id_json = json.dumps(event.id, separators=(",", ":"))
+            return (
+                f'{{"type":{event.type.value},"data":{data_json},'
+                f'"changed_fields":{{}},"id":{id_json}}}\n\n'
+            )
+        except TypeError:
+            pass
+    payload = jsonable_encoder(event, exclude={"changes_unknown"})
+    return json.dumps(payload, separators=(",", ":")) + "\n\n"
+
+
+def changed_scalar(value: Any) -> Any:
+    """Normalize a ``changed_fields`` scalar side to its plain value.
+
+    The two producers of change events store different shapes for a
+    scalar column: the local ``find_history`` path records
+    ``(hist.deleted, hist.added)`` — sequences that are empty on the
+    None side of a None↔value transition — while the cross-instance
+    ``detect_changes`` path records a flat ``(old, new)``. Both
+    collapse to the scalar (None included).
+    """
+    if isinstance(value, (tuple, list)):
+        return value[0] if value else None
+    return value
+
+
+def is_id_only(data: Any) -> bool:
+    """Whether a payload contains only the row identifier."""
+    return isinstance(data, dict) and data.keys() == {"id"}
+
+
+def event_changed(event: Event, *fields: str) -> bool:
+    """Whether a watched field changed or the receiver lacks a complete diff."""
+    return event.changes_unknown or any(
+        k in (event.changed_fields or {}) for k in fields
+    )
 
 
 def event_field(data: Any, name: str, default: Any = None) -> Any:

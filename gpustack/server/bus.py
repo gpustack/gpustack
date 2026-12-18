@@ -1,7 +1,10 @@
 import asyncio
 import logging
+from dataclasses import replace
 from enum import Enum
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+
+from sqlalchemy import inspect
 
 from gpustack.envs import EVENT_BUS_SUBSCRIBER_QUEUE_SIZE
 
@@ -9,13 +12,17 @@ from gpustack.envs import EVENT_BUS_SUBSCRIBER_QUEUE_SIZE
 from gpustack.server.coordinator.base import (
     Event,
     EventType,
+    changed_scalar,
+    event_changed,
     event_field,
+    is_id_only,
     resolve_event_id,
 )
-from gpustack.server.coordinator.cache import get_change_detector
+from gpustack.server.coordinator.cache import ListDelta, get_change_detector
 from gpustack.server.coordinator.models import get_model_for_topic
 
 logger = logging.getLogger(__name__)
+_MISSING = object()
 
 
 class EventCountKind(Enum):
@@ -50,7 +57,10 @@ __all__ = [
     # coordinator.base because this is the module consumers -- in-tree and
     # plugins alike -- already import Event/EventType from, and handling
     # both shapes is not optional for any of them. See Event's docstring.
+    'changed_scalar',
+    'event_changed',
     'event_field',
+    'is_id_only',
     'resolve_event_id',
 ]
 
@@ -61,15 +71,93 @@ def event_decoder(obj):
     return obj
 
 
+def _list_delta(history: Tuple[Any, Any], relationship: bool) -> ListDelta:
+    if isinstance(history, ListDelta) or relationship:
+        return ListDelta(*history)
+
+    # SQLAlchemy wraps the snapshots of a list-valued column in scalar history.
+    def snapshot(side):
+        if isinstance(side, (tuple, list)) and side and isinstance(side[0], list):
+            return side[0]
+        return []
+
+    old, new = history
+    return ListDelta.between(snapshot(old), snapshot(new)) or ListDelta([], [])
+
+
+def _row_key(row: Any) -> Tuple[str, Any]:
+    """Distinguish pending relationship members until a database ID is available."""
+    row_id = event_field(row, "id")
+    return ("id", row_id) if row_id is not None else ("object", id(row))
+
+
+def _merge_list_deltas(first: ListDelta, second: ListDelta) -> ListDelta:
+    removed = {_row_key(row): row for row in first.removed}
+    added = {_row_key(row): row for row in first.added}
+    for row in second.removed:
+        key = _row_key(row)
+        if added.pop(key, None) is None:
+            removed[key] = row
+    for row in second.added:
+        key = _row_key(row)
+        if removed.pop(key, None) is None:
+            added[key] = row
+    return ListDelta(list(removed.values()), list(added.values()))
+
+
+def _merge_updates(previous: Event, latest: Event) -> Event:
+    """Retain differences since this subscriber last consumed the row."""
+    unknown = previous.changes_unknown or latest.changes_unknown
+    if not previous.changed_fields or not latest.changed_fields:
+        # Consumers interpret a bare diff differently. Preserve the latest
+        # diff and signal any known history discarded from the earlier update.
+        return replace(latest, changes_unknown=unknown or bool(previous.changed_fields))
+    merged = dict(previous.changed_fields)
+    mapper = inspect(type(latest.data), raiseerr=False)
+    relationships = mapper.relationships if mapper is not None else {}
+    for name, change in latest.changed_fields.items():
+        if name not in merged:
+            merged[name] = change
+            continue
+        first = merged[name]
+        relationship = relationships.get(name)
+        if relationship is not None and not relationship.uselist:
+            # To-one notifications can carry a pair of model summaries.
+            merged[name] = (first[0], change[1])
+        elif (
+            relationship is not None
+            or isinstance(first, ListDelta)
+            or isinstance(change, ListDelta)
+        ):
+            merged[name] = _merge_list_deltas(
+                _list_delta(first, relationship is not None),
+                _list_delta(change, relationship is not None),
+            )
+        else:
+            before = changed_scalar(first[0])
+            after = changed_scalar(change[1])
+            merged[name] = (
+                [] if before is None else [before],
+                [] if after is None else [after],
+            )
+    # The detector advances for every update, even while this subscriber's
+    # earlier update is queued. Later diffs cannot recover an unknown baseline.
+    return replace(
+        latest,
+        changed_fields=merged,
+        changes_unknown=unknown,
+    )
+
+
 class Subscriber:
     """A bus subscriber owning its own bounded queue.
 
     UPDATED events for the same id are coalesced via ``latest_by_key``.
     Invariant: ``id ∈ latest_by_key`` iff there is (or will be) a queue
-    token whose ``receive()`` will pop it. When the queue is full the
-    producer awaits ``put`` rather than dropping. Publish paths spawn
-    enqueue in their own tasks (see ``EventBus._route_event``), so
-    backpressure stalls only the per-event task, not the caller.
+    token whose ``receive()`` will pop it. Publish paths enqueue synchronously
+    when the queue has room and no backpressured puts are pending, and spawn a
+    per-event task when full (see ``EventBus._route_event``), so backpressure
+    stalls only the per-event task, not the caller.
     """
 
     def __init__(
@@ -78,12 +166,16 @@ class Subscriber:
         source: Optional[str] = None,
         event_types: Optional[Iterable[EventType]] = None,
         queue_size: Optional[int] = None,
+        event_filter: Optional[Callable[[Event], bool]] = None,
+        route_key: Optional[Tuple[str, Any]] = None,
     ):
         self.topic = topic
         self.source = source
         self.event_types: Optional[Set[EventType]] = (
             set(event_types) if event_types else None
         )
+        self.event_filter = event_filter
+        self.route_key = route_key
         self.queue: asyncio.Queue = asyncio.Queue(
             maxsize=(
                 queue_size
@@ -92,7 +184,7 @@ class Subscriber:
             )
         )
         self.latest_by_key: Dict[Any, Event] = {}
-        self.lock = asyncio.Lock()
+        self._pending_puts: int = 0
         # Read by ``BusMetricsCollector`` and reflected as Prometheus counters.
         self.event_counts: Dict[Tuple[EventCountKind, str], int] = {}
         # Set by ``EventBus.unsubscribe``. Pending ``enqueue`` tasks still
@@ -111,66 +203,87 @@ class Subscriber:
         """Pre-enqueue filter. Drops events the subscriber has opted out of."""
         if self.event_types is not None and event.type not in self.event_types:
             return False
-        return True
+        return self.event_filter is None or self.event_filter(event)
 
-    async def enqueue(self, event: Event):
+    def try_enqueue_nowait(self, event: Event) -> Optional[Any]:
+        """Synchronously enqueue when the queue has room; otherwise return a
+        backpressure coroutine to be awaited or spawned by the caller.
+
+        In single-threaded asyncio, the synchronous check-and-insert runs
+        atomically without suspending, avoiding per-subscriber Task allocation
+        and Lock overhead on the common non-full fast path.
+        """
         if self._closed:
-            # The subscriber has been unsubscribed; drop without taking the
-            # lock or touching latest_by_key so we don't strand entries that
-            # nobody will ever pop.
-            return
+            return None
 
         self._bump(EventCountKind.RECEIVED, event.type)
 
         if not self.should_enqueue(event):
             self._bump(EventCountKind.FILTERED, event.type)
-            return
+            return None
 
         if event.type == EventType.UPDATED and event.id is not None:
-            async with self.lock:
-                if event.id in self.latest_by_key:
-                    self.latest_by_key[event.id] = event
-                    self._bump(EventCountKind.COALESCED, event.type)
-                    return
-                self.latest_by_key[event.id] = event
-            # Release the lock before awaiting put: a full queue would
-            # otherwise serialize unrelated ids behind it.
-            try:
-                await self._put_with_backpressure(event)
-            except BaseException:
-                # If the put was cancelled or errored before a token reached
-                # the queue, neither this event nor any later UPDATED that
-                # piggybacked on the same dict entry will ever be popped.
-                # Roll back so the next UPDATED for this id can re-enter
-                # the queue — otherwise we'd reproduce the #4794 stranded-id
-                # bug, just triggered by cancellation instead of QueueFull.
-                async with self.lock:
-                    self.latest_by_key.pop(event.id, None)
-                raise
-            return
+            previous = self.latest_by_key.get(event.id)
+            if previous is not None:
+                self.latest_by_key[event.id] = _merge_updates(previous, event)
+                self._bump(EventCountKind.COALESCED, event.type)
+                return None
+            self.latest_by_key[event.id] = event
+            if not self.queue.full() and self._pending_puts == 0:
+                self.queue.put_nowait(event)
+                self._bump(EventCountKind.ENQUEUED, event.type)
+                return None
+            self._pending_puts += 1
+            return self._put_updated_with_backpressure(event)
 
-        await self._put_with_backpressure(event)
+        if not self.queue.full() and self._pending_puts == 0:
+            self.queue.put_nowait(event)
+            self._bump(EventCountKind.ENQUEUED, event.type)
+            return None
+        self._pending_puts += 1
+        return self._put_with_backpressure(event)
+
+    async def _put_updated_with_backpressure(self, event: Event):
+        try:
+            await self._put_with_backpressure(event)
+        except BaseException:
+            # If the put was cancelled or errored before a token reached
+            # the queue, neither this event nor any later UPDATED that
+            # piggybacked on the same dict entry will ever be popped.
+            # Roll back so the next UPDATED for this id can re-enter
+            # the queue.
+            self.latest_by_key.pop(event.id, None)
+            raise
+
+    async def enqueue(self, event: Event):
+        coro = self.try_enqueue_nowait(event)
+        if coro is not None:
+            await coro
 
     async def _put_with_backpressure(self, event: Event):
-        if self.queue.full():
-            logger.warning(
-                "Subscriber queue full, applying backpressure: "
-                "source=%s topic=%s event_type=%s id=%s queue_size=%s",
-                self.source,
-                self.topic,
-                event.type.name,
-                event.id,
-                self.queue.qsize(),
-            )
-            self._bump(EventCountKind.BACKPRESSURED, event.type)
-        await self.queue.put(event)
-        self._bump(EventCountKind.ENQUEUED, event.type)
+        try:
+            if self._closed:
+                return
+            if self.queue.full():
+                logger.warning(
+                    "Subscriber queue full, applying backpressure: "
+                    "source=%s topic=%s event_type=%s id=%s queue_size=%s",
+                    self.source,
+                    self.topic,
+                    event.type.name,
+                    event.id,
+                    self.queue.qsize(),
+                )
+                self._bump(EventCountKind.BACKPRESSURED, event.type)
+            await self.queue.put(event)
+            self._bump(EventCountKind.ENQUEUED, event.type)
+        finally:
+            self._pending_puts = max(0, self._pending_puts - 1)
 
     async def receive(self) -> Any:
         event = await self.queue.get()
         if event.type == EventType.UPDATED and event.id is not None:
-            async with self.lock:
-                return self.latest_by_key.pop(event.id, event)
+            return self.latest_by_key.pop(event.id, event)
 
         return event
 
@@ -193,6 +306,7 @@ class Subscriber:
         if self._closed:
             return
         self._closed = True
+        self.latest_by_key.clear()
         # (1) Drop everything already in the queue.
         while True:
             try:
@@ -218,6 +332,14 @@ class EventBus:
         otherwise operates in local-only mode.
         """
         self.subscribers: Dict[str, List[Subscriber]] = {}
+        # Routing indexes for O(1) dispatch to subscribers scoped by a single
+        # exact-match field (e.g. cluster_id, worker_id, owner_principal_id).
+        # ``self.subscribers`` still holds every live subscriber so metrics and
+        # fallback broadcasts (such as ID-only tombstones) see the complete set.
+        self._wildcard_subscribers: Dict[str, List[Subscriber]] = {}
+        self._indexed_subscribers: Dict[str, Dict[str, Dict[Any, List[Subscriber]]]] = (
+            {}
+        )
         self._coordinator = None
         self._listen_task: Optional[asyncio.Task] = None
         self._subscribed_channels: set = set()
@@ -273,15 +395,26 @@ class EventBus:
         topic: str,
         source: Optional[str] = None,
         event_types: Optional[Iterable[EventType]] = None,
+        event_filter: Optional[Callable[[Event], bool]] = None,
+        route_key: Optional[Tuple[str, Any]] = None,
     ) -> Subscriber:
         """Subscribe to a topic.
 
         ``source`` is a free-form label used in queue-full log lines so
         operators can identify which consumer is backpressuring. ``event_types``
         is an optional whitelist applied before enqueue — events not matching
-        are dropped without occupying a queue slot.
+        are dropped without occupying a queue slot. ``event_filter`` further
+        narrows matching live events using their payload. ``route_key`` is an
+        optional ``(field_name, expected_value)`` tuple that indexes this
+        subscriber for O(1) topic dispatch instead of linear fan-out.
         """
-        subscriber = Subscriber(topic=topic, source=source, event_types=event_types)
+        subscriber = Subscriber(
+            topic=topic,
+            source=source,
+            event_types=event_types,
+            event_filter=event_filter,
+            route_key=route_key,
+        )
         if topic not in self.subscribers:
             self.subscribers[topic] = []
             # Subscribe to coordinator if available
@@ -289,6 +422,13 @@ class EventBus:
                 self._spawn(self._subscribe_to_coordinator(topic))
 
         self.subscribers[topic].append(subscriber)
+        if route_key is not None:
+            field_name, field_value = route_key
+            by_field = self._indexed_subscribers.setdefault(topic, {})
+            by_value = by_field.setdefault(field_name, {})
+            by_value.setdefault(field_value, []).append(subscriber)
+        else:
+            self._wildcard_subscribers.setdefault(topic, []).append(subscriber)
         return subscriber
 
     async def _subscribe_to_coordinator(self, topic: str):
@@ -379,13 +519,7 @@ class EventBus:
         from gpustack.server.db import async_session
 
         # Check if this is a cross-instance event (only has ID)
-        is_id_only = (
-            event.data is not None
-            and isinstance(event.data, dict)
-            and set(event.data.keys()) == {"id"}
-        )
-
-        if not is_id_only:
+        if not is_id_only(event.data):
             # Local event or cache event, route directly
             logger.trace(
                 f"Routing non-ID-only event for topic {topic}: data type={type(event.data).__name__}, keys={list(event.data.keys()) if isinstance(event.data, dict) else 'N/A'}, id={event.id}"
@@ -478,6 +612,7 @@ class EventBus:
                     data=obj,
                     changed_fields=changed_fields,
                     id=event.id,
+                    changes_unknown=event.type == EventType.UPDATED and old_obj is None,
                 )
                 logger.trace(
                     f"Enriched event for topic {topic}: id={event.id}, "
@@ -494,19 +629,89 @@ class EventBus:
             # Skip the event rather than sending incomplete data
             return
 
+    def _deliver_to(self, subscribers: Iterable[Subscriber], event: Event) -> None:
+        for subscriber in subscribers:
+            coro = subscriber.try_enqueue_nowait(event)
+            if coro is not None:
+                self._spawn(coro)
+
     def _route_event(self, event: Event, topic: str):
         """Route event to subscribers of the specific topic.
 
-        Per-subscriber enqueue runs in its own task so a slow consumer
-        cannot head-of-line block its peers under blocking backpressure.
-        Trade-off: this fan-out is unbounded — for very hot topics with no
-        coalescing protection (CREATED/DELETED), bursts can spawn many
-        pending enqueue tasks on slow consumers. UPDATED is naturally
-        bounded by ``latest_by_key`` coalescing.
+        Enqueues synchronously when a subscriber's queue has room and only
+        spawns a task on backpressure so a slow consumer cannot head-of-line
+        block its peers without paying per-subscriber Task overhead on the
+        common path. Indexed subscribers receive O(1) lookup by their
+        ``route_key``; tombstones without payload attributes fall back to full
+        topic broadcast so deletions are never dropped.
         """
-        if topic in self.subscribers:
-            for subscriber in self.subscribers[topic]:
-                self._spawn(subscriber.enqueue(event))
+        all_subs = self.subscribers.get(topic)
+        if not all_subs:
+            return
+        indexed = self._indexed_subscribers.get(topic)
+        if not indexed or event.data is None or is_id_only(event.data):
+            self._deliver_to(all_subs, event)
+            return
+
+        wildcards = self._wildcard_subscribers.get(topic)
+        if wildcards:
+            self._deliver_to(wildcards, event)
+
+        for field_name, by_value in indexed.items():
+            if isinstance(event.data, dict):
+                val = event.data.get(field_name, _MISSING)
+            else:
+                val = getattr(event.data, field_name, _MISSING)
+            if val is _MISSING:
+                # Partial payload missing the indexed field: broadcast to every
+                # subscriber indexed on this field so they can filter locally.
+                for bucket in by_value.values():
+                    self._deliver_to(bucket, event)
+                continue
+            try:
+                matched = by_value.get(val)
+            except TypeError:
+                matched = None
+                logger.warning(
+                    "Unhashable route key value for topic=%s field=%s; "
+                    "skipping indexed dispatch",
+                    topic,
+                    field_name,
+                )
+            if matched:
+                self._deliver_to(matched, event)
+
+    def _remove_from_routing_index(self, topic: str, subscriber: Subscriber) -> None:
+        if subscriber.route_key is None:
+            wildcards = self._wildcard_subscribers.get(topic)
+            if wildcards is not None:
+                try:
+                    wildcards.remove(subscriber)
+                except ValueError:
+                    pass
+                if not wildcards:
+                    self._wildcard_subscribers.pop(topic, None)
+            return
+
+        field_name, field_value = subscriber.route_key
+        by_field = self._indexed_subscribers.get(topic)
+        if by_field is None:
+            return
+        by_value = by_field.get(field_name)
+        if by_value is None:
+            return
+        bucket = by_value.get(field_value)
+        if bucket is not None:
+            try:
+                bucket.remove(subscriber)
+            except ValueError:
+                pass
+            if not bucket:
+                by_value.pop(field_value, None)
+        if not by_value:
+            by_field.pop(field_name, None)
+        if not by_field:
+            self._indexed_subscribers.pop(topic, None)
 
     def unsubscribe(self, topic: str, subscriber: Subscriber):
         """Unsubscribe from a topic.
@@ -526,6 +731,8 @@ class EventBus:
                 pass
             if not self.subscribers[topic]:
                 del self.subscribers[topic]
+        if removed:
+            self._remove_from_routing_index(topic, subscriber)
         # Fold this subscriber's counts into the bus-level accumulator so
         # bus_events_total keeps the departed subscriber's contribution
         # instead of dropping it. Only on the first (successful) removal, so
@@ -545,9 +752,9 @@ class EventBus:
 
         With a coordinator, distribution flows through it so every instance
         sees the event on the same path. On failure or in standalone mode,
-        fall back to ``_route_event`` for local fan-out — each subscriber's
-        enqueue runs in its own task, so backpressure on one consumer does
-        not head-of-line block its peers.
+        fall back to ``_route_event`` for local fan-out — non-full subscribers
+        enqueue synchronously, and full queues spawn a per-event task so
+        backpressure on one consumer does not head-of-line block its peers.
         """
         if self._coordinator:
             try:

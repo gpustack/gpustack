@@ -98,11 +98,38 @@ def test_merge_keeps_range_observations_but_not_summary_from_old_window():
     assert result.metrics['ttft'].summaries == []
 
 
+def test_clean_recapture_clears_warning_after_replacing_saved_percentiles():
+    previous, current = histogram(), histogram()
+    previous.metrics['ttft'].reason = 'histogram_bounds_unavailable'
+    previous.metrics['ttft'].series[0].points[0] = (1000, 2.5)
+    current.metrics['ttft'].series[0].points[0] = (1000, 3)
+
+    metric = worker._merge_scope(current, previous, 1000, 1015).metrics['ttft']
+
+    assert metric.reason is None
+    assert metric.series[0].points[0] == (1000, 3)
+
+
 @pytest.mark.asyncio
-async def test_run_tail_uses_frozen_grid_and_native_summary(monkeypatch):
+@pytest.mark.parametrize(
+    'saved_reason, saved_value',
+    [
+        (None, None),
+        ('histogram_first_bucket_unresolved', None),
+        ('histogram_bounds_unavailable', 2.5),
+        ('query_failed', 2.5),
+    ],
+)
+async def test_run_tail_uses_frozen_grid_and_native_summary(
+    monkeypatch, saved_reason, saved_value
+):
     job = worker.BenchmarkMonitoringArchiver(SimpleNamespace())
     key = 'run/runtime/all/aggregate'
     previous = histogram()
+    previous.metrics['ttft'].reason = saved_reason
+    if saved_reason:
+        previous.metrics['ttft'].series[0].lower_bounds = None
+        previous.metrics['ttft'].series[0].points[1] = (1005, saved_value)
     tail = histogram(start=1015, end=1025)
     tail.metrics['ttft'].series[0].points = [(1015, 42), (1020, 44)]
     tail.metrics['ttft'].series[0].lower_bounds = None
@@ -128,9 +155,10 @@ async def test_run_tail_uses_frozen_grid_and_native_summary(monkeypatch):
     value = scopes[key]
     assert not errors
     assert value.metrics['ttft'].summaries[0].value == 79
+    assert value.metrics['ttft'].reason == saved_reason
     assert value.metrics['ttft'].series[0].points == [
         (1000, 0),
-        (1005, None),
+        (1005, saved_value),
         (1010, 30),
         (1015, 42),
         (1020, 44),
@@ -270,3 +298,84 @@ def test_restricted_metric_does_not_restore_old_values():
     output = worker._merge_scope(response, previous, 1000, 1015).metrics['ttft']
     assert output.status == 'restricted'
     assert not output.series and not output.summaries
+
+
+def test_max_scopes_accommodates_max_benchmark_result_points():
+    from gpustack.routes.benchmarks import (
+        MAX_BENCHMARK_RESULT_POINTS as ROUTE_MAX_POINTS,
+    )
+    from gpustack.schemas.benchmark import MAX_BENCHMARK_RESULT_POINTS
+
+    assert ROUTE_MAX_POINTS == MAX_BENCHMARK_RESULT_POINTS
+    assert worker._MAX_SCOPES >= 9 * (1 + MAX_BENCHMARK_RESULT_POINTS)
+    # Check that 227 stages (and up to 500) fit cleanly within _MAX_SCOPES
+    assert 9 * (1 + 227) <= worker._MAX_SCOPES
+    assert 9 * (1 + 500) <= worker._MAX_SCOPES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'reason', ('archive_scope_budget_exceeded', 'archive_payload_too_large')
+)
+async def test_archive_scope_budget_exceeded_fails_without_infinite_retry(
+    monkeypatch, reason
+):
+    job = worker.BenchmarkMonitoringArchiver(SimpleNamespace())
+    lease = SimpleNamespace(
+        benchmark_id=1,
+        run_id='run-1',
+        worker_id='w-1',
+        fencing_token=1,
+        write_seq=0,
+        snapshot_seq=0,
+        repair_requested=False,
+        finalize_requested_at=1000,
+    )
+
+    async def mock_capture_failure(_lease):
+        raise worker.BenchmarkPayloadError(reason)
+
+    fail_mock = AsyncMock(return_value=True)
+    monkeypatch.setattr(job.store, 'claim', AsyncMock(return_value=lease))
+    monkeypatch.setattr(job, '_capture', mock_capture_failure)
+    monkeypatch.setattr(job.store, 'fail', fail_mock)
+
+    await job._execute(1)
+
+    fail_mock.assert_awaited_once()
+    assert fail_mock.await_args.args[1] == reason
+    assert fail_mock.await_args.kwargs.get('retry_seconds') is None
+
+
+@pytest.mark.asyncio
+async def test_archive_scope_budget_exceeded_rejects_repair(monkeypatch):
+    store = worker.BenchmarkPayloadStore()
+    record = SimpleNamespace(
+        benchmark_id=1,
+        run_id='run-1',
+        sealed=True,
+        last_error='archive_scope_budget_exceeded',
+        repair_requested=False,
+    )
+
+    async def mock_locked_payload(session, benchmark_id):
+        return record
+
+    async def mock_database_now(session):
+        return 1000.0
+
+    monkeypatch.setattr(
+        'gpustack.monitoring.benchmark_payload.locked_payload', mock_locked_payload
+    )
+    monkeypatch.setattr(
+        'gpustack.monitoring.benchmark_payload.database_now', mock_database_now
+    )
+    monkeypatch.setattr(
+        'gpustack.monitoring.benchmark_payload._available', lambda rec, now: True
+    )
+
+    session = SimpleNamespace()
+    eligible = await store.request_repair(session, 1, 'run-1')
+    assert eligible is False
+    record.repair_requested = True
+    assert await store.request_repair(session, 1, 'run-1') is False

@@ -68,7 +68,7 @@ def _route(fallback_codes=None):
     return ModelRoute(id=1, name="r", targets=0, ready_targets=0), target
 
 
-async def _run(monkeypatch, targets, ctx):
+async def _run(monkeypatch, targets, ctx, lb_enabled=False):
     ingress_calls = []
     filter_calls = []
 
@@ -79,8 +79,14 @@ async def _run(monkeypatch, targets, ctx):
         filter_calls.append(kwargs)
 
     import gpustack.routes.plugins.fallback.plugin as plugin_mod
+    import gpustack.routes.plugins.lb.reconciler as lb_rec
 
-    monkeypatch.setattr(plugin_mod, "_fallback_target_names", _has_targets(targets))
+    monkeypatch.setattr(plugin_mod, "_fallback_targets", _has_targets(targets))
+
+    async def fake_lb_enabled(cfg, session, model_route):
+        return lb_enabled
+
+    monkeypatch.setattr(lb_rec, "route_lb_enabled", fake_lb_enabled)
     with (
         patch(
             "gpustack.gateway.utils.ensure_model_ingress",
@@ -98,7 +104,7 @@ async def _run(monkeypatch, targets, ctx):
 def _has_targets(targets):
     async def inner(ctx):
         return [
-            t.name
+            t
             for t in targets
             if t.fallback_status_codes and len(t.fallback_status_codes) > 0
         ]
@@ -215,6 +221,62 @@ class TestFallbackIngressAndFilter:
         assert fallback_ingress["extra_annotations"]
         (filter_call,) = filter_calls
         assert filter_call["ingress_name"] == "ai-route-route-1.internal"
+        assert filter_call["fallback_status_codes"] == ["5xx"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fallback_codes", "expected_codes"),
+        [
+            (["4xx"], ["4xx"]),
+            (["5xx"], ["5xx"]),
+            (["5xx", "4xx"], ["4xx", "5xx"]),
+        ],
+    )
+    async def test_fallback_target_forwards_configured_status_codes(
+        self, monkeypatch, fallback_codes, expected_codes
+    ):
+        route, target = _route(fallback_codes=fallback_codes)
+        ctx = _Ctx(route, fallback_destinations=[(1, "m1", _Registry("s.static"))])
+        _, filter_calls = await _run(monkeypatch, [target], ctx)
+
+        (filter_call,) = filter_calls
+        assert filter_call["fallback_status_codes"] == expected_codes
+
+    @pytest.mark.asyncio
+    async def test_lb_enabled_reclaims_ingress_and_legacy_filter(self, monkeypatch):
+        # With LB active the redirected request re-enters the route and the
+        # LB plugin re-selects; the fallback ingress is torn down, and so
+        # is this plugin's redirect filter under the bare route name -- the
+        # redirect policy rides the LB reconciler's per-route filter, and a
+        # second filter patching the same route would be ambiguous.
+        from gpustack.server.bus import EventType
+
+        route, target = _route(fallback_codes=["5xx"])
+        ctx = _Ctx(route)
+        ingress_calls, filter_calls = await _run(
+            monkeypatch, [target], ctx, lb_enabled=True
+        )
+
+        (ingress,) = ingress_calls
+        assert ingress["event_type"] == EventType.DELETED
+        assert ingress["ingress_name"] == "ai-route-route-1.fallback.internal"
+        (filter_call,) = filter_calls
+        assert filter_call["event_type"] == EventType.DELETED
+        assert filter_call["ingress_name"] == "ai-route-route-1.internal"
+
+    @pytest.mark.asyncio
+    async def test_lb_enabled_strips_mapper_rules(self, monkeypatch):
+        # In LB mode the fallback targets ride the LB rule with their own
+        # modelMappers entries and the fallback ingress is reclaimed, so the
+        # mapper's fallback rules -- which dual-attach that ingress -- must
+        # not be declared; an earlier pass's declaration is stripped.
+        route, target = _route(fallback_codes=["5xx"])
+        ctx = _Ctx(route, fallback_destinations=[(1, "m1", _Registry("svc-a.static"))])
+        await _run(monkeypatch, [target], ctx, lb_enabled=True)
+
+        kwargs = _declarations(ctx)
+        assert kwargs["owner"] == "mapper"
+        assert kwargs["rules"] == []
 
     @pytest.mark.asyncio
     async def test_no_fallback_target_tears_down(self, monkeypatch):

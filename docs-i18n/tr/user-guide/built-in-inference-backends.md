@@ -40,7 +40,7 @@ Varsayılan olarak GPUStack, modelin meta verilerine dayalı olarak model örne�
 Parametreleri ihtiyaçlarınıza uyacak şekilde özelleştirebilirsiniz. Aşağıdaki vLLM parametreleri faydalı olabilir:
 
 - `--gpu-memory-utilization` (varsayılan: 0.9): Model örneği için kullanılacak GPU belleğinin oranı.
-- `--max-model-len`: Model bağlam uzunluğu. Geniş bağlamlı modeller için GPUStack, özellikle kaynakların kısıtlı olduğu ortamlarda model dağıtımını basitleştirmek amacıyla bu parametreyi otomatik olarak `8192` olarak ayarlar. Bu parametreyi ihtiyaçlarınıza uyacak şekilde özelleştirebilirsiniz.
+- `--max-model-len`: Model bağlam uzunluğu. UI'daki dağıtım değerlendirmesi sırasında GPUStack, model mimarisine ve kullanılabilir GPU belleğine göre `131072`'ye kadar kaynak farkındalıklı bir varsayılan değer otomatik olarak önerir (modelin yerel sınırı `<= 131072` ise ve bellek yeterliyse yerel sınırı kullanır; aksi halde `131072`, `65536`, `32768`, `16384` ve `8192` standart kademelerinden aşağı doğru seçer) ve inceleyip özelleştirebilmeniz için bu parametreyi önceden doldurur. CLI/API üzerinden `--max-model-len` belirtilmeden dağıtıldığında vLLM, modelin yerel maksimum bağlam uzunluğunu kullanır.
 - `--tensor-parallel-size`: Tensör paralel kopyalarının sayısı. Varsayılan olarak GPUStack, bu parametreyi mevcut GPU kaynaklarına ve modelin bellek gereksinimi tahminine göre ayarlar. Bu parametreyi ihtiyaçlarınıza uyacak şekilde özelleştirebilirsiniz.
 
 Daha fazla ayrıntı için lütfen [vLLM CLI Referansı](https://docs.vllm.ai/en/stable/cli/serve/)'e bakın.
@@ -60,7 +60,7 @@ Desteklenen modeller için lütfen vLLM [belgelerine](https://docs.vllm.ai/en/st
 - **Video Görevleri**: Video oluşturma ve düzenleme (ör. `Wan2.2`)
 - **Ses Görevleri**: Konuşma sentezi, ses klonlama ve daha fazlası (ör. `Qwen3-TTS`)
 
-GPUStack, çok modlu modellerin dağıtımı ve yönetimi için kusursuz bir deneyim sunmak üzere vLLM-Omni ile entegre olur. Bir model vLLM arka ucu aracılığıyla dağıtıldığında GPUStack, meta verilerine dayalı olarak modelin omni-modal olup olmadığını otomatik olarak algılar ve vLLM-Omni için gerekli parametreleri ayarlar.
+GPUStack, çok modlu modellerin dağıtımı ve yönetimi için kusursuz bir deneyim sunmak üzere vLLM-Omni ile entegre olur. Bir model vLLM arka ucu aracılığıyla dağıtıldığında GPUStack, meta verilerine dayalı olarak modelin omni-modal olup olmadığını otomatik olarak algılar ve vLLM-Omni için gerekli parametreleri ayarlar. `video` kategorisindeki dağıtımlara otomatik olarak `--omni` eklenir; seçilen runner imajı uyumlu bir vLLM-Omni kurulumu içermelidir.
 
 #### Çalışanlar Arasında Dağıtılmış Çıkarım (Deneysel) { #distributed-inference-across-workers-experimental }
 
@@ -112,7 +112,7 @@ Varsayılan olarak GPUStack, model meta verilerine dayalı olarak model örneği
 Gerektiğinde GPUStack, geniş bağlamlı modeller için çeşitli parametreleri de otomatik olarak ayarlar. Ortak SGLang parametreleri şunları içerir:
 
 - `--mem-fraction-static` (varsayılan: `0.9`): GPU başına ayrılabilir VRAM oranı. Zamanlayıcı bu değeri kaynak eşleştirme ve aday seçimi için kullanır. Modelin `backend_parameters`'sini kullanarak bunu geçersiz kılabilirsiniz.
-- `--context-length`: Model bağlam uzunluğu. Geniş bağlamlı modeller için, otomatik olarak tahmin edilen bağlam uzunluğu aygıt kapasitesini aşarsa GPUStack, kaynakların kısıtlı olduğu ortamlarda dağıtımı basitleştirmek için bu parametreyi `8192` olarak ayarlar. Bu parametreyi gerektiği gibi özelleştirebilirsiniz.
+- `--context-length`: Model bağlam uzunluğu. UI'daki dağıtım değerlendirmesi sırasında GPUStack, model mimarisine ve kullanılabilir GPU belleğine göre `131072`'ye kadar kaynak farkındalıklı bir varsayılan değer otomatik olarak önerir (modelin yerel sınırı `<= 131072` ise ve bellek yeterliyse yerel sınırı kullanır; aksi halde `131072`, `65536`, `32768`, `16384` ve `8192` standart kademelerinden aşağı doğru seçer) ve inceleyip özelleştirebilmeniz için bu parametreyi önceden doldurur. CLI/API üzerinden `--context-length` belirtilmeden dağıtıldığında SGLang, modelin yerel maksimum bağlam uzunluğunu kullanır.
 - `--tp-size`: Tensör paralel boyutu. Açıkça sağlanmadığında, GPUStack bu parametreyi seçilen GPU'lara göre çıkarır ve ayarlar.
 - `--pp-size`: Boru hattı paralel boyutu. Çok düğümlü dağıtımlarda GPUStack, modele ve küme yapılandırmasına göre `--tp-size` ve `--pp-size` kombinasyonunu belirler.
 - Çok düğümlü bağımsız değişkenler: `--nnodes`, `--node-rank`, `--dist-init-addr`. Dağıtılmış çıkarım etkinleştirildiğinde GPUStack, çok düğümlü iletişimi başlatmak için bu bağımsız değişkenleri enjekte eder.
@@ -123,7 +123,7 @@ Daha fazla ayrıntı için lütfen [SGLang belgelerine](https://docs.sglang.ai/i
 
 Desteklenen modeller için lütfen SGLang [belgelerine](https://docs.sglang.ai/supported_models/generative_models.html) bakın.
 
-SGLang ayrıca görüntü modellerini de destekler. Doğruladıklarımız arasında şunlar yer alıyor: Qwen-Image, Flux 1 Dev. Daha fazla bilgi için lütfen [SGLang Difüzyon belgelerine](https://lmsys.org/blog/2025-11-07-sglang-diffusion/) bakın.
+SGLang Diffusion ayrıca görüntü ve video üretimini destekler. Doğrulanmış görüntü modelleri arasında Qwen-Image ve Flux 1 Dev bulunur. Video üretim dağıtımları `video` kategorisini kullanır; video anlama modelleri `llm` kategorisinde kalır. Asenkron görev akışı için [Video üretimi](../integrations/inference-apis.md#video-generation) bölümüne bakın. Referans görseli ve video desteği seçilen modele ve motor sürümüne bağlıdır.
 
 ### Desteklenen Özellikler { #supported-features_1 }
 

@@ -3,11 +3,15 @@ import logging
 import aiohttp
 from typing import Callable, Optional
 
+from sqlalchemy.orm import defer
+
 from gpustack.schemas.workers import Worker, WorkerStateEnum
+from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.server.db import async_session
 from gpustack.server.services import WorkerService
 from gpustack.server.worker_request import is_worker_reachable
 from gpustack import envs
+from gpustack.utils.network import is_heartbeat_offline
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +57,9 @@ class WorkerSyncer:
         Sync workers' states by checking their reachability and readiness.
         """
         async with async_session() as session:
-            all_workers = await Worker.all(session)
+            # Defer heavy JSON status; rows are detached after exit and this
+            # pass only inspects state/heartbeat/reachability/token fields.
+            all_workers = await Worker.all(session, options=[defer(Worker.status)])
 
         if not all_workers:
             return
@@ -62,7 +68,8 @@ class WorkerSyncer:
 
         original_unreachable = {worker.id: worker.unreachable for worker in all_workers}
 
-        if self._should_check_unreachable(len(all_workers)):
+        check_unreachable = self._should_check_unreachable(len(all_workers))
+        if check_unreachable:
             tasks = [
                 self._set_worker_unreachable(worker)
                 for worker in all_workers
@@ -70,6 +77,11 @@ class WorkerSyncer:
             ]
             await asyncio.gather(*tasks)
 
+        maintenance_changed_ids = {
+            worker.id
+            for worker in all_workers
+            if _set_maintenance_proxy_heartbeat(worker, check_unreachable)
+        }
         state_changed_workers = self.filter_state_change_workers(all_workers)
         # Maintenance can hold state constant while endpoint reachability changes.
         changed_ids = {worker.id for worker in state_changed_workers}
@@ -77,7 +89,10 @@ class WorkerSyncer:
             worker
             for worker in all_workers
             if worker.id not in changed_ids
-            and worker.unreachable != original_unreachable[worker.id]
+            and (
+                worker.unreachable != original_unreachable[worker.id]
+                or worker.id in maintenance_changed_ids
+            )
         )
 
         should_update_workers = []
@@ -90,6 +105,9 @@ class WorkerSyncer:
         for worker in state_changed_workers:
             if worker and worker.state in state_to_worker_name:
                 should_update_workers.append(worker)
+
+        if not should_update_workers:
+            return
 
         async with async_session() as session:
             current = await Worker.all_by_ids(
@@ -108,12 +126,22 @@ class WorkerSyncer:
                 ):
                     continue
                 prior = (worker.unreachable, worker.state, worker.state_message)
-                worker.unreachable = observed[worker.id].unreachable
+                if check_unreachable:
+                    worker.unreachable = observed[worker.id].unreachable
+                heartbeat_changed = _set_maintenance_proxy_heartbeat(
+                    worker, check_unreachable
+                )
                 worker.compute_state()
-                if (worker.unreachable, worker.state, worker.state_message) != prior:
+                if (
+                    heartbeat_changed
+                    or (worker.unreachable, worker.state, worker.state_message) != prior
+                ):
                     changed.append(worker)
                     state_to_worker_name[worker.state].append(worker.name)
-            await WorkerService(session).batch_update(changed)
+            # Fleet-wide state flips (e.g. restart or partition heal) can update
+            # hundreds of workers in one tick; skip per-worker coordinator
+            # broadcasts and rely on WorkerService.get_by_id's 15s TTL in HA.
+            await WorkerService(session).batch_update(changed, sync_coordinator=False)
 
         for state, worker_names in state_to_worker_name.items():
             if worker_names:
@@ -194,3 +222,22 @@ def _probe_identity(worker: Worker) -> tuple:
         worker.proxy_address,
         worker.token,
     )
+
+
+def _set_maintenance_proxy_heartbeat(worker: Worker, check_unreachable: bool) -> bool:
+    maintenance = worker.maintenance
+    if maintenance is None:
+        return False
+    heartbeat_lost = (
+        not check_unreachable
+        and maintenance.enabled
+        and worker.proxy_mode == ModelInstanceProxyModeEnum.WORKER
+        and is_heartbeat_offline(worker, envs.WORKER_HEARTBEAT_GRACE_PERIOD)[0]
+    )
+    value = True if heartbeat_lost else None
+    if maintenance.worker_proxy_heartbeat_lost == value:
+        return False
+    worker.maintenance = maintenance.model_copy(
+        update={"worker_proxy_heartbeat_lost": value}
+    )
+    return True

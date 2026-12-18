@@ -65,7 +65,7 @@ async def _redirect(benchmark, model, cfg=None):
         patch.object(
             route, "resolve_grafana_base_url", lambda *_: "http://grafana:3000"
         ),
-        patch("gpustack.server.pd_mode_catalog.get_pd_mode", lambda _: None),
+        patch("gpustack.server.pd.mode_catalog.get_pd_mode", lambda _: None),
     ):
         response = await route.get_benchmark_dashboard(
             session=None, ctx=None, id=1, request=None
@@ -160,7 +160,7 @@ async def test_external_grafana_benchmark_retains_request_root_and_time_window(p
             AsyncMock(return_value=SimpleNamespace(name='cluster')),
         ),
         patch.object(route, 'get_global_config', lambda: cfg),
-        patch('gpustack.server.pd_mode_catalog.get_pd_mode', lambda _: None),
+        patch('gpustack.server.pd.mode_catalog.get_pd_mode', lambda _: None),
     ):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url='https://api.example'
