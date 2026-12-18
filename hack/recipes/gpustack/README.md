@@ -69,6 +69,12 @@ the range for each vendor and accelerator variant. Use `--flag=value` for flags
 with values. Leave host, port, model paths, hub selection and credentials to the
 deployment. Review any requirement to run remote model code separately.
 
+For vLLM-Omni, use `backend: vLLM` and include `--omni`. Check that the
+Runner for the target device ships the required `vllm-omni` dependency.
+Use the pipeline's bundled default when it matches the requested deploy
+config. For multi-stage models, check device assignments before adding
+parallelism flags. Several stages can share a single device.
+
 Run `make build-recipes` to rebuild from the packaged snapshot offline. Run
 `make sync-recipes` to refresh upstream as well. Both replace the generated
 profiles, so deleting a file withdraws its configurations. An upstream

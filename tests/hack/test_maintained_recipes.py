@@ -60,6 +60,29 @@ def test_maintained_strategy(backend, flags, count, strategy, label, short):
     assert fields.get("strategy_short") == short
 
 
+def check_omni_runner(variant, version):
+    from gpustack_runner import list_runners
+    from gpustack_runtime.detector import ManufacturerEnum, manufacturer_to_backend
+
+    hardware = variant.hardware
+    runners = list_runners(
+        service="vllm",
+        backend=manufacturer_to_backend(ManufacturerEnum(hardware.vendor)),
+        with_deprecated=False,
+    )
+    matches = [
+        r
+        for r in runners
+        if r.service_version == version
+        and (
+            not hardware.vendor_variant or r.backend_variant == hardware.vendor_variant
+        )
+    ]
+    assert matches and all(
+        "vllm-omni" in (r.dependencies or {}) for r in matches
+    ), variant.name
+
+
 def test_packaged_profiles_rebuild_and_render_on_both_hubs():
     loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
     packaged = yaml.load(importer.DEFAULT_OUTPUT.read_bytes(), Loader=loader)
@@ -120,6 +143,10 @@ def test_packaged_profiles_rebuild_and_render_on_both_hubs():
                 rendered = service.render_variant(recipe, variant, {}, version)
                 assert rendered.model_source == variant.model_source()
                 assert rendered.backend_parameters == variant.backend_parameters
+                if "--omni" in variant.backend_parameters:
+                    assert variant.backend == "vLLM"
+                    assert rendered.backend_parameters.count("--omni") == 1
+                    check_omni_runner(variant, version)
                 assert variant.verification == importer.PROVIDED
         assert actual == expected
 

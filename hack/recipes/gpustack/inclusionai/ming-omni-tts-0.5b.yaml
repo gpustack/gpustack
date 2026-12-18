@@ -1,0 +1,9 @@
+- backend: vLLM
+  backend_version: '>=0.30.0'
+  hardware:
+  - ascend_910b
+  - ascend_910c
+  gpu_count: 1
+  backend_parameters:
+  - --omni
+  - '--stage-overrides={"0":{"enforce_eager":true},"1":{"enforce_eager":true}}'

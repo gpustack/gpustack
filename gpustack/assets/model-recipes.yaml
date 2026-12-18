@@ -40205,6 +40205,46 @@ recipes:
       variant: default
     verification: upstream-provided
     quantization_key: none
+  - name: gpustack:vllm:inclusionAI/Ming-omni-tts-0.5B:ascend_910b
+    repo_id: inclusionAI/Ming-omni-tts-0.5B
+    quantization_key: none
+    backend: vLLM
+    backend_version: '>=0.30.0'
+    backend_parameters:
+    - --omni
+    - --stage-overrides={"0":{"enforce_eager":true},"1":{"enforce_eager":true}}
+    hardware:
+      id: ascend_910b
+      label: Ascend 910B
+      vendor: ascend
+      gpu_count: 1
+      vendor_variant: 910b
+      memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
+    verification: upstream-provided
+    origin:
+      source: gpustack-recipes
+  - name: gpustack:vllm:inclusionAI/Ming-omni-tts-0.5B:ascend_910c
+    repo_id: inclusionAI/Ming-omni-tts-0.5B
+    quantization_key: none
+    backend: vLLM
+    backend_version: '>=0.30.0'
+    backend_parameters:
+    - --omni
+    - --stage-overrides={"0":{"enforce_eager":true},"1":{"enforce_eager":true}}
+    hardware:
+      id: ascend_910c
+      label: Ascend 910C
+      vendor: ascend
+      gpu_count: 1
+      vendor_variant: a3
+      memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
+    verification: upstream-provided
+    origin:
+      source: gpustack-recipes
 - name: IndexTeam/IndexTTS-2.5
   title: IndexTTS-2.5
   provider: IndexTeam
@@ -74944,6 +74984,66 @@ recipes:
       variant: voicedesign-1.7b
     verification: upstream-provided
     quantization_key: none
+  - name: gpustack:vllm:Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice:ascend_910c
+    repo_id: Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice
+    quantization_key: none
+    backend: vLLM
+    backend_version: '>=0.30.0'
+    quantization: bf16
+    backend_parameters:
+    - --omni
+    hardware:
+      id: ascend_910c
+      label: Ascend 910C
+      vendor: ascend
+      gpu_count: 1
+      vendor_variant: a3
+      memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
+    verification: upstream-provided
+    origin:
+      source: gpustack-recipes
+  - name: gpustack:vllm:Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice:ascend_910b
+    repo_id: Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
+    quantization_key: none
+    backend: vLLM
+    backend_version: '>=0.30.0'
+    quantization: bf16
+    backend_parameters:
+    - --omni
+    hardware:
+      id: ascend_910b
+      label: Ascend 910B
+      vendor: ascend
+      gpu_count: 1
+      vendor_variant: 910b
+      memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
+    verification: upstream-provided
+    origin:
+      source: gpustack-recipes
+  - name: gpustack:vllm:Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice:ascend_910c
+    repo_id: Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
+    quantization_key: none
+    backend: vLLM
+    backend_version: '>=0.30.0'
+    quantization: bf16
+    backend_parameters:
+    - --omni
+    hardware:
+      id: ascend_910c
+      label: Ascend 910C
+      vendor: ascend
+      gpu_count: 1
+      vendor_variant: a3
+      memory_gb: 64
+    strategy: single_gpu
+    strategy_label: Single GPU
+    verification: upstream-provided
+    origin:
+      source: gpustack-recipes
 - name: Qwen/Qwen3-VL-235B-A22B-Instruct
   title: Qwen3-VL-235B-A22B-Instruct
   provider: Qwen
