@@ -563,8 +563,9 @@ async def parse_json_body(request: Request):
         body_json = await request.json()
         model_name = body_json.get("model")
         stream = body_json.get("stream", False)
-        if isinstance(stream, str):
-            # The relay and the engine must agree on whether to send SSE.
+        if stream is None or isinstance(stream, str):
+            # OpenAI clients can send null for non-streaming requests, but
+            # some engines require a boolean. Keep the SSE decision in sync.
             stream = body_json["stream"] = to_bool(stream)
         return body_json, model_name, stream
     except Exception as e:
