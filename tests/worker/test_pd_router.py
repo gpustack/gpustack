@@ -1537,3 +1537,62 @@ def test_static_router_reports_a_malformed_local_dp_value(parameters):
 
     with pytest.raises(ValueError, match='requires an integer value'):
         _static_hybrid_router_parameters(parameters, 2)
+
+
+def test_apply_managed_router_preserves_spaces_and_quotes_in_model_name():
+    """Shell-quoting `run_command` keeps deployment names with spaces or
+    apostrophes as a single `--model-id` argument after `shlex.split`."""
+    import shlex
+    from unittest.mock import patch
+
+    from gpustack.schemas.models import (
+        BackendEnum,
+        DisaggregationSpec,
+        Model,
+        PDModeEnum,
+        RoleSpec,
+        SourceEnum,
+        role_effective_model,
+    )
+    from gpustack.worker.pd_router import apply_managed_router
+
+    model = Model(
+        id=1,
+        name="John's Llama 8B",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="meta-llama/Llama-3.1-8B",
+        owner_principal_id=1,
+        backend=BackendEnum.SGLANG.value,
+        backend_version="1.0.0",
+        disaggregation=DisaggregationSpec(mode=PDModeEnum.SGLANG_MOONCAKE),
+        roles=[
+            RoleSpec(name="prefill", replicas=1),
+            RoleSpec(name="decode", replicas=1),
+            RoleSpec(name="router", replicas=1),
+        ],
+    )
+    peers = {
+        "prefill": [PeerAddress("10.0.0.1", 40101, {"bootstrap": 40300})],
+        "decode": [PeerAddress("10.0.0.2", 40102)],
+    }
+    variables = {
+        **VARIABLES,
+        "model_name": model.name,
+        "runner_image": "gpustack/runner:cuda13.0-sglang1.0.0",
+    }
+
+    with patch(
+        "gpustack.worker.sglang_pd_router.validate_sglang_peer_readiness",
+        return_value=None,
+    ):
+        projected = apply_managed_router(
+            role_effective_model(model, "router"),
+            "router",
+            peers=peers,
+            variables=variables,
+            backend_version="1.0.0",
+        )
+
+    argv = shlex.split(projected.run_command)
+    idx = argv.index("--model-id")
+    assert argv[idx + 1] == "John's Llama 8B"

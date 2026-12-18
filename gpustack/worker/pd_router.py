@@ -576,11 +576,10 @@ def apply_managed_router(
     if not (role and role.image_name):
         projected.image_name = plan.image
     if not (role and role.run_command):
-        # Joined rather than kept as a list because `run_command` is the field
-        # the custom backend reads, and it is a string there. The renderer
-        # produced already-separated tokens, so nothing here has to guess at
-        # quoting.
-        projected.run_command = " ".join(plan.command)
+        # Joined with shell quoting because `run_command` is a string that the
+        # custom backend splits back into argv with `shlex.split`, so values
+        # like deployment names containing spaces or quotes must stay intact.
+        projected.run_command = shlex.join(plan.command)
     # Two different things arrive in this field and only one of them belongs
     # to the router.
     #

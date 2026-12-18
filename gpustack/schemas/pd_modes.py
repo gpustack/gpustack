@@ -861,6 +861,23 @@ def _normalize_router_version(version_str: str) -> str:
     return value
 
 
+def _service_version_from_runner_image(image: str) -> Optional[str]:
+    """Extract the engine service version from a GPUStack runner image tag."""
+    from gpustack_runner import DockerImage, parse_image
+
+    try:
+        parsed = DockerImage.from_string(str(image))
+        if parsed is None:
+            parts = parse_image(str(image))
+            if parts and len(parts) >= 4 and parts[2] == "runner" and parts[3]:
+                parsed = DockerImage.from_string(f"gpustack/runner:{parts[3]}")
+    except Exception:
+        return None
+    if parsed is not None and parsed.service_version:
+        return str(parsed.service_version)
+    return None
+
+
 def pd_model_backend_version(
     model: Any,
     backend_version: Optional[str] = None,
@@ -870,7 +887,9 @@ def pd_model_backend_version(
     Explicit runner images take priority over declared versions, matching
     image resolution precedence. Within each tier, a router-role override
     takes precedence over the model-level value, followed by prefill/decode
-    role overrides.
+    role overrides. When a router or model image is explicitly set to a
+    non-runner (opaque) image, lower-priority images are skipped and declared
+    versions are used instead.
     """
     if backend_version:
         return str(backend_version)
@@ -881,30 +900,26 @@ def pd_model_backend_version(
         getattr(role, "name", None): role for role in roles if role is not None
     }
     router_role = role_by_name.get("router")
-    images = [
-        getattr(router_role, "image_name", None) if router_role is not None else None,
-        getattr(model, "image_name", None),
-        *(
-            getattr(role_by_name[name], "image_name", None)
-            for name in ("prefill", "decode")
-            if name in role_by_name
-        ),
-    ]
-    non_empty_images = [img for img in images if img]
-    if non_empty_images:
-        from gpustack_runner import DockerImage, parse_image
-
-        for image in non_empty_images:
-            try:
-                parsed = DockerImage.from_string(str(image))
-                if parsed is None:
-                    parts = parse_image(str(image))
-                    if parts and len(parts) >= 4 and parts[2] == "runner" and parts[3]:
-                        parsed = DockerImage.from_string(f"gpustack/runner:{parts[3]}")
-            except Exception:
-                continue
-            if parsed is not None and parsed.service_version:
-                return str(parsed.service_version)
+    router_image = (
+        getattr(router_role, "image_name", None) if router_role is not None else None
+    )
+    model_image = getattr(model, "image_name", None)
+    if router_image:
+        version = _service_version_from_runner_image(router_image)
+        if version:
+            return version
+    elif model_image:
+        version = _service_version_from_runner_image(model_image)
+        if version:
+            return version
+    else:
+        for name in ("prefill", "decode"):
+            role = role_by_name.get(name)
+            role_image = getattr(role, "image_name", None) if role is not None else None
+            if role_image:
+                version = _service_version_from_runner_image(role_image)
+                if version:
+                    return version
     candidates = [
         (
             getattr(router_role, "backend_version", None)
