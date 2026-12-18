@@ -79,6 +79,39 @@ _ISOLATED_CATALOG_ROUTER_BACKENDS = frozenset(
 )
 
 
+def is_isolated_router_executable(executable, router) -> bool:
+    """Return True when a resolved Router executable runs in an isolated catalog container."""
+    if executable is None or router is None:
+        return False
+    image_source = (
+        executable.get("image_source")
+        if isinstance(executable, dict)
+        else getattr(executable, "image_source", None)
+    )
+    backend = (
+        executable.get("backend")
+        if isinstance(executable, dict)
+        else getattr(executable, "backend", None)
+    )
+    adapter = (
+        router.get("adapter")
+        if isinstance(router, dict)
+        else getattr(router, "adapter", None)
+    )
+    protocol = (
+        router.get("protocol")
+        if isinstance(router, dict)
+        else getattr(router, "protocol", None)
+    )
+    protocol_val = protocol.value if hasattr(protocol, "value") else protocol
+    return bool(
+        image_source == "role_catalog"
+        and backend in _ISOLATED_CATALOG_ROUTER_BACKENDS
+        and adapter != "motor_v1"
+        and protocol_val != PDRouterProtocolEnum.USER_PROVIDED.value
+    )
+
+
 def is_isolated_catalog_router(model, role_name: Optional[str]) -> bool:
     """Match non-Motor standalone CPU Routers selected by the frozen role catalog."""
     if role_name != 'router':
@@ -86,14 +119,7 @@ def is_isolated_catalog_router(model, role_name: Optional[str]) -> bool:
     executable = getattr(model, '_frozen_pd_router', None)
     mode = getattr(model, '_frozen_pd_mode', None)
     router = mode.router if mode else None
-    return bool(
-        executable
-        and router
-        and getattr(executable, 'image_source', None) == 'role_catalog'
-        and getattr(executable, 'backend', None) in _ISOLATED_CATALOG_ROUTER_BACKENDS
-        and getattr(router, 'adapter', None) != 'motor_v1'
-        and getattr(router, 'protocol', None) != PDRouterProtocolEnum.USER_PROVIDED
-    )
+    return is_isolated_router_executable(executable, router)
 
 
 def _router_launch_reads_model_path(model, role_name: str) -> bool:

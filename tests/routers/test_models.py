@@ -1186,6 +1186,7 @@ def test_entry_fields_are_pinned():
         "run_command",
         "native_anthropic_api",
         "env",
+        "volume_mounts",
         "restart_on_error",
         "distributable",
         "extended_kv_cache",

@@ -110,7 +110,10 @@ def project_pd_execution_model(
 ) -> ModelPublic:
     """Combine live resource identity with the deployment's saved launch settings."""
     plan = config.plan
-    projected = ModelPublic.model_validate({**model.model_dump(), **config.spec})
+    # Historical revision snapshots created before volume_mounts existed omit
+    # the field; default it to None so frozen executions do not inherit live mounts.
+    spec = {"volume_mounts": None, **config.spec}
+    projected = ModelPublic.model_validate({**model.model_dump(), **spec})
     if (
         projected.disaggregation is None
         or projected.disaggregation.mode.value != plan.mode

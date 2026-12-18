@@ -50,6 +50,7 @@ REVISION_FIELDS = (
     "native_anthropic_api",
     "generic_proxy",
     "env",
+    "volume_mounts",
     "restart_on_error",
     "extended_kv_cache",
     "speculative_config",
@@ -76,7 +77,14 @@ def deployment_spec(model: ModelBase) -> Dict[str, Any]:
 def _normalize_spec(
     data: Dict[str, Any], model_name: str, inherited: bool = False
 ) -> None:
-    for field in ("worker_selector", "env", "backend_parameters", "lora_list", "roles"):
+    for field in (
+        "worker_selector",
+        "env",
+        "volume_mounts",
+        "backend_parameters",
+        "lora_list",
+        "roles",
+    ):
         if not inherited and field in data and not data[field]:
             data[field] = None
     gpu_selector = data.get("gpu_selector")

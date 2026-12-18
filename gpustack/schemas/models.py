@@ -622,6 +622,54 @@ ROUTER_DEFAULT_CPU = 2.0
 ROUTER_DEFAULT_MEMORY = 2 * 1024**3
 
 
+class VolumeMountTypeEnum(str, Enum):
+    HOST_PATH = "host_path"
+    PVC = "pvc"
+
+
+class VolumeMount(BaseModel):
+    """A deployment-level volume mount attached to inference containers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: VolumeMountTypeEnum = PydanticField(
+        default=VolumeMountTypeEnum.HOST_PATH,
+        description="Volume source type: 'host_path' or 'pvc' (Kubernetes only).",
+    )
+    mount_path: str = PydanticField(
+        description="Absolute target path inside the inference container.",
+    )
+    read_only: bool = PydanticField(
+        default=False,
+        description="Mount the volume read-only inside the container.",
+    )
+    host_path: Optional[str] = PydanticField(
+        default=None,
+        description="Absolute host directory path (required when type is 'host_path').",
+    )
+    claim_name: Optional[str] = PydanticField(
+        default=None,
+        description=(
+            "Existing Kubernetes PersistentVolumeClaim name in the workload "
+            "namespace (required when type is 'pvc')."
+        ),
+    )
+    sub_path: Optional[str] = PydanticField(
+        default=None,
+        description=(
+            "Optional relative sub-path within the PersistentVolumeClaim "
+            "(only valid when type is 'pvc')."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_and_normalize(self):
+        from gpustack.validation.volume_mounts import validate_volume_mount_entry
+
+        validate_volume_mount_entry(self)
+        return self
+
+
 class RoleDefaultSuppressions(BaseModel):
     backend_parameters: List[str] = Field(default_factory=list)
     env: List[str] = Field(default_factory=list)
@@ -676,6 +724,7 @@ class RoleSpec(BaseModel):
 
     backend_parameters: Optional[List[str]] = None
     env: Optional[Dict[str, str]] = None
+    volume_mounts: Optional[List[VolumeMount]] = None
     default_suppressions: Optional[RoleDefaultSuppressions] = None
     env_mode: Optional[Literal["merge", "replace"]] = Field(
         default=None,
@@ -1191,6 +1240,13 @@ class ModelSpecBase(SQLModel, ModelSource):
     )
 
     env: Optional[Dict[str, str]] = Field(sa_type=JSON, default=None)
+    volume_mounts: Optional[List[VolumeMount]] = Field(
+        default=None,
+        sa_column=Column(
+            pydantic_column_type(List[VolumeMount], exclude_none=True),
+            nullable=True,
+        ),
+    )
     restart_on_error: Optional[bool] = True
     distributable: Optional[bool] = Field(
         default=False,

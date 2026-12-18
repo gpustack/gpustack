@@ -966,6 +966,7 @@ async def validate_model_in(
     backend_families: Optional[Mapping[str, str]] = None,
     plan_verified: bool = False,
     for_evaluation: bool = False,
+    pd_plan: Optional[object] = None,
 ) -> Mapping[str, str]:
     from gpustack.validation.pd.common import effective_model_spec
 
@@ -989,6 +990,32 @@ async def validate_model_in(
     # deciding whether a request only stops an unchanged deployment.
     if not generic_custom:
         validate_and_normalize_lora_list(model_in)
+
+    from gpustack.validation.volume_mounts import (
+        has_configured_volume_mounts,
+        validate_deployment_volume_mounts,
+    )
+
+    if has_configured_volume_mounts(effective, pd_plan=pd_plan):
+        target_cluster_id = (
+            cluster_id
+            if cluster_id is not None
+            else getattr(effective, "cluster_id", None)
+        )
+        target_cluster = (
+            await Cluster.one_by_id(session, target_cluster_id)
+            if session is not None and target_cluster_id is not None
+            else None
+        )
+        try:
+            validate_deployment_volume_mounts(
+                effective,
+                cluster=target_cluster,
+                require_cluster=session is not None,
+                pd_plan=pd_plan,
+            )
+        except ValueError as exc:
+            raise BadRequestException(message=str(exc)) from exc
 
     pause_only = _is_schedule_pause_only_update(model_in, stored)
     stopping_existing = (
@@ -2082,6 +2109,7 @@ async def _validate_model_spec(
     backend_families: Optional[Mapping[str, str]] = None,
     plan_verified: bool = False,
     for_evaluation: bool = False,
+    pd_plan: Optional[object] = None,
 ) -> None:
     """Validate the spec itself, independent of whether it is new or replaces
     an existing row.
@@ -2095,6 +2123,8 @@ async def _validate_model_spec(
     validation = {"plan_verified": True} if plan_verified else {}
     if for_evaluation:
         validation["for_evaluation"] = True
+    if pd_plan is not None:
+        validation["pd_plan"] = pd_plan
     backend_families = await validate_model_in(
         session,
         model_in,
@@ -2136,7 +2166,7 @@ async def _check_model_create(
         ctx, session, model_in.cluster_id, target_org_id, cluster=cluster
     )
     await _assert_model_name_available(session, model_in, target_org_id)
-    validation = {"plan_verified": True} if plan is not None else {}
+    validation = {"plan_verified": True, "pd_plan": plan} if plan is not None else {}
     if for_evaluation:
         validation["for_evaluation"] = True
     await _validate_model_spec(session, model_in, target_org_id, **validation)
@@ -2918,9 +2948,11 @@ async def _plan_import(
             if blocker is not None:
                 plan.errors.append(blocker)
         preview_resolved = plan.pd_preview is not None and plan.pd_preview.can_commit
-        validation = (
+        validation: Dict[str, Any] = (
             {"plan_verified": True} if preview_resolved or pd_draft is not None else {}
         )
+        if plan.pd_preview is not None and plan.pd_preview.plan is not None:
+            validation["pd_plan"] = plan.pd_preview.plan
         try:
             await _validate_model_spec(
                 session,
@@ -3171,7 +3203,7 @@ async def _persist_deployments(
             plan_options = {}
             if item.pd_draft is not None:
                 probe_options = {"probe": pd_probes[idx]} if idx in pd_probes else {}
-                plan_options["plan"] = await confirm_pd_plan(
+                confirmed_plan = await confirm_pd_plan(
                     session,
                     item.pd_draft,
                     await pd_commit_context(session, item.existing, for_update=True),
@@ -3180,6 +3212,10 @@ async def _persist_deployments(
                     model_id=item.existing.id if item.existing else None,
                     **probe_options,
                 )
+                await _revalidate_imported_volume_mounts(
+                    session, item.entry, confirmed_plan
+                )
+                plan_options["plan"] = confirmed_plan
             if item.plan.action is DeploymentActionEnum.UPDATE:
                 # Re-checked inside the transaction: the plan was built before
                 # it opened, and the gate it enforces -- nothing running -- is
@@ -3316,10 +3352,13 @@ async def save_model_update(
         is_system = getattr(user, "kind", None) == PrincipalType.SYSTEM
         if is_system and model_in.pd_plan_commit is not None:
             raise ForbiddenException(message="Workers cannot commit a PD preview")
-        if is_system and model.pd_revision_state is not None:
-            # Stopped and legacy deployments have no execution either, and a
-            # Worker's whole-object snapshot must not rewrite their spec.
-            result = await _save_pd_worker_metadata(session, user, model, model_in)
+        if is_system:
+            if model.pd_revision_state is not None:
+                # Stopped and legacy deployments have no execution either, and a
+                # Worker's whole-object snapshot must not rewrite their spec.
+                result = await _save_pd_worker_metadata(session, user, model, model_in)
+            else:
+                result = await _save_worker_metadata(session, user, model, model_in)
             if audit is not None:
                 audit.record("committed", resource=result)
             return result
@@ -3331,12 +3370,24 @@ async def save_model_update(
         before = deployment_spec(model) if latest is not None else None
         stopped = model.replicas == 0
         disables_pd = _disables_pd(model, model_in)
-        planned = not disables_pd and bool(
-            plan is not None
-            or (latest is not None and latest.plan is not None)
-            or (rollback_revision is not None and rollback_revision.plan is not None)
+        effective_plan = (
+            None
+            if disables_pd
+            else (
+                plan
+                if plan is not None
+                else (
+                    rollback_revision.plan
+                    if rollback_revision is not None
+                    and rollback_revision.plan is not None
+                    else (latest.plan if latest is not None else None)
+                )
+            )
         )
-        runtime_options = {"plan_verified": True} if planned else {}
+        planned = effective_plan is not None
+        runtime_options = (
+            {"plan_verified": True, "pd_plan": effective_plan} if planned else {}
+        )
         await _apply_model_update(session, ctx, model, model_in, **runtime_options)
         saved = None
         if latest is not None:
@@ -3409,6 +3460,126 @@ def _is_sqlite_session(session: AsyncSession) -> bool:
     bind = getattr(session, "bind", None)
     dialect = getattr(bind, "dialect", None)
     return getattr(dialect, "name", None) == "sqlite"
+
+
+async def _revalidate_imported_volume_mounts(
+    session: AsyncSession,
+    entry: ModelCreate,
+    pd_plan: PDDeploymentPlan,
+) -> None:
+    """Revalidate deployment volume mounts against the confirmed PD plan."""
+    from gpustack.validation.volume_mounts import (
+        has_configured_volume_mounts,
+        validate_deployment_volume_mounts,
+    )
+
+    if not has_configured_volume_mounts(entry, pd_plan=pd_plan):
+        return
+    target_cluster = (
+        await Cluster.one_by_id(session, entry.cluster_id)
+        if entry.cluster_id is not None
+        else None
+    )
+    try:
+        validate_deployment_volume_mounts(
+            entry,
+            cluster=target_cluster,
+            require_cluster=True,
+            pd_plan=pd_plan,
+        )
+    except ValueError as exc:
+        raise BadRequestException(message=str(exc)) from exc
+
+
+def _worker_update_matches_backend(model: Model, update: ModelUpdate) -> bool:
+    """Return False when a worker snapshot explicitly carries a different backend."""
+    if "backend" not in update.model_fields_set:
+        return True
+    return canonical_builtin_backend_name(
+        get_backend(update)
+    ) == canonical_builtin_backend_name(get_backend(model))
+
+
+def _can_backfill_worker_backend_version(model: Model, update: ModelUpdate) -> bool:
+    """Allow a worker to backfill an unset backend_version only when the
+    deployment still targets the same backend and has no explicit image_name.
+    """
+    fields_set = update.model_fields_set
+    if (
+        "backend_version" not in fields_set
+        or not update.backend_version
+        or model.backend_version
+        or model.image_name
+    ):
+        return False
+    return _worker_update_matches_backend(model, update)
+
+
+async def _save_worker_metadata(
+    session: AsyncSession, user, model: Model, update: ModelUpdate
+) -> Model:
+    """Persist only worker-reported runtime metadata on non-PD models.
+
+    Workers submit whole-object snapshots when reporting ``meta`` or backfilling
+    an unset ``backend_version``. Restricting SYSTEM updates to those fields
+    prevents stale snapshots from overwriting administrator-controlled config
+    such as ``volume_mounts``, ``env``, or ``scaling_schedule``.
+    """
+    worker = getattr(user, "worker", None)
+    if worker is None or worker.cluster_id != model.cluster_id:
+        raise ForbiddenException(
+            message="A bound Worker in the model's cluster must report metadata."
+        )
+
+    if not _worker_update_matches_backend(model, update):
+        await session.commit()
+        return model
+
+    fields_set = update.model_fields_set
+    wants_meta = "meta" in fields_set
+    wants_version = _can_backfill_worker_backend_version(model, update)
+    if not wants_meta and not wants_version:
+        await session.commit()
+        return model
+
+    model_id = model.id
+    async with _pd_worker_metadata_lock(model_id):
+        if _is_sqlite_session(session):
+            await session.rollback()
+            fresh = (
+                await session.exec(
+                    select(Model)
+                    .where(Model.id == model_id)
+                    .execution_options(populate_existing=True)
+                )
+            ).one_or_none()
+            if fresh is None:
+                raise NotFoundException(message="Model not found")
+            model = fresh
+
+        if not _worker_update_matches_backend(model, update):
+            await session.commit()
+            return model
+
+        updates: Dict[str, Any] = {}
+        if wants_meta:
+            current_meta = model.meta or {}
+            observations = dict(update.meta or {})
+            observations.pop(DECISION_IMAGE_INPUT_META_KEY, None)
+            metadata = merge_observed_model_meta(
+                current_meta,
+                observations,
+                replace_context_keys=not has_heterogeneous_serving_backends(model),
+            )
+            if metadata != current_meta:
+                updates["meta"] = metadata
+        if _can_backfill_worker_backend_version(model, update):
+            updates["backend_version"] = update.backend_version
+
+        if updates:
+            await ModelService(session).update(model, updates, auto_commit=False)
+        await session.commit()
+        return model
 
 
 async def _save_pd_worker_metadata(
@@ -3689,6 +3860,7 @@ async def _apply_model_update(
     model_in: ModelUpdate,
     *,
     plan_verified: bool = False,
+    pd_plan: Optional[object] = None,
 ) -> Model:
     """Validate and apply configuration, including derived routes, without committing."""
     await _assert_model_update_name_available(session, model, model_in)
@@ -3755,6 +3927,8 @@ async def _apply_model_update(
         model_in, model, allow_pause_override=user_kind != PrincipalType.SYSTEM
     )
     validation = {"plan_verified": True} if plan_verified else {}
+    if pd_plan is not None:
+        validation["pd_plan"] = pd_plan
     backend_families = await validate_model_in(
         session, model_in, stored=model, **validation
     )
