@@ -309,7 +309,7 @@ GPUStack は、モデルの推論性能を最適化するために、次の設�
 | vLLM    | CUDA, ROCm, CANN |
 | SGLang  | CUDA, ROCm, CANN |
 
-CANN で vLLM のローカル拡張 KV キャッシュを使用するには vLLM Ascend v0.21.0 以降が必要で（Atlas 300I Duo / 310P を除く）、CANN でパイプライン並列を使用する場合は vLLM Ascend v0.33.0 以降が必要です。
+CANN で vLLM のローカル拡張 KV キャッシュを使用するには、vLLM Ascend v0.21.0 以降が必要です。Atlas 300I Duo / 310P はサポートされません。パイプライン並列処理を有効にすると、バージョンによってはローカル拡張 KV キャッシュが自動的に有効にならない場合があります。
 
 vLLM のネイティブ CPU オフロード（CUDA/ROCm 上の vLLM v0.33.0 以降、および CANN 上の vLLM Ascend）を使用する場合は、プレフィックスキャッシュを有効にしたままにしてください（`--no-enable-prefix-caching` を指定しないでください）。
 

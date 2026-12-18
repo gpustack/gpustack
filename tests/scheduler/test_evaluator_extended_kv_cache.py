@@ -101,33 +101,28 @@ def test_ascend_backend_version_below_floor_is_reported():
 
 
 @pytest.mark.parametrize(
-    "gpu, backend_version, supported",
+    "gpu, backend_version",
     [
-        # Pipeline parallelism on SimpleCPUOffloadConnector requires vLLM >= 0.33.0.
-        (("ascend", "Ascend910B3"), "0.32.0", False),
-        (("ascend", "Ascend910B3"), "0.33.0", True),
-        (("nvidia", None), "0.33.0", True),
-        (("nvidia", None), "0.34.0", True),
-        (("amd", None), "0.33.0", True),
-        # Earlier CUDA/ROCm releases (< 0.33.0) use legacy LMCacheConnectorV1.
-        (("nvidia", None), "0.32.0", True),
-        (("amd", None), "0.32.0", True),
+        (("ascend", "Ascend910B3"), "V0.32.0-custom"),
+        (("ascend", "Ascend910B3"), "0.33.0"),
+        (("ascend", "Ascend910B3"), "0.34.0"),
+        (("ascend", "Ascend910B3"), "0.34.0-rc1-custom"),
+        (("ascend", "Ascend910B3"), "0.35.0-custom"),
+        (("ascend", "Ascend910B3"), "nightly-custom"),
+        (("ascend", "Ascend910B3"), None),
+        (("nvidia", None), "0.33.0"),
+        (("nvidia", None), "0.34.0"),
+        (("amd", None), "0.33.0"),
+        (("nvidia", None), "0.32.0"),
+        (("amd", None), "0.32.0"),
     ],
 )
 @pytest.mark.parametrize("pp_args", [["--pipeline-parallel-size", "2"], ["-pp", "2"]])
-def test_pipeline_parallel_requires_vllm_0_33_for_simple_cpu_offload(
-    gpu, backend_version, supported, pp_args
-):
-    message = evaluate_local_extended_kv_cache(
-        _model(_local(), backend_version, backend_parameters=pp_args), [_worker(gpu)]
-    )
-
-    if supported:
-        assert message is None
-    else:
-        assert message is not None
-        assert "vLLM Ascend 0.33.0" in message
-        assert backend_version in message
+def test_pipeline_parallel_does_not_block_deployment(gpu, backend_version, pp_args):
+    model = _model(_local(), backend_version, backend_parameters=pp_args)
+    if backend_version is None:
+        model.image_name = "custom/ascend:latest"
+    assert evaluate_local_extended_kv_cache(model, [_worker(gpu)]) is None
 
 
 @pytest.mark.parametrize(
@@ -169,14 +164,14 @@ def test_prefix_caching_disabled_conflict_is_reported(
         (("ascend", "Ascend910B3", "9.0"), None, "0.21.0"),
         # Auto on CANN 9.3 resolves to vLLM 0.34.0, which meets the floor.
         (("ascend", "Ascend910B3", "9.3"), None, None),
+        (("ascend", "Ascend910B3", "9.3"), ["--pp=3"], None),
         # Auto on CUDA 12.9 resolves to vLLM 0.32.0 (legacy LMCacheConnectorV1).
         (("nvidia", None, "12.9"), None, None),
         (("nvidia", None, "12.9"), ["--pipeline-parallel-size", "2"], None),
         # Auto on CUDA 13.0 resolves to vLLM 0.34.0: OK with PP, blocks disabled prefix caching.
         (("nvidia", None, "13.0"), ["--pipeline-parallel-size", "2"], None),
         (("nvidia", None, "13.0"), ["--no-enable-prefix-caching"], "prefix caching"),
-        # Auto on CANN 9.2 resolves to vLLM 0.32.0: blocked with PP.
-        (("ascend", "Ascend910B3", "9.2"), ["--pipeline-parallel-size", "2"], "0.33.0"),
+        (("ascend", "Ascend910B3", "9.2"), ["--pipeline-parallel-size", "2"], None),
     ],
 )
 def test_auto_selected_runner_version_enforces_the_same_floor(
@@ -320,33 +315,14 @@ def test_pd_advisory_engine_range_keeps_accelerator_incompatibility():
     assert "0.21.0" not in message
 
 
-def test_pd_mode_enforces_pipeline_parallel_safety_floor():
-    """Known unsafe PP block-count bounds (< 0.33.0) stay enforced even in PD
-    mode while the general Ascend 0.21.0 floor remains advisory."""
+@pytest.mark.parametrize("version", ["0.32.0", "0.33.0", "0.34.0", "nightly-custom"])
+def test_ascend_pd_allows_pipeline_parallelism(version):
     from gpustack.schemas.models import DisaggregationSpec
 
-    model = _model(
-        _local(),
-        "0.32.0",
-        backend_parameters=["--pipeline-parallel-size", "2"],
-    )
+    model = _model(_local(), version, backend_parameters=["--pp=3"])
     model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
-    message = evaluate_local_extended_kv_cache(
-        model, [_worker(("ascend", "Ascend910B3"))]
-    )
-    assert message is not None
-    assert "0.33.0" in message
-
-    model_safe = _model(
-        _local(),
-        "0.33.0",
-        backend_parameters=["--pipeline-parallel-size", "2"],
-    )
-    model_safe.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
     assert (
-        evaluate_local_extended_kv_cache(
-            model_safe, [_worker(("ascend", "Ascend910B3"))]
-        )
+        evaluate_local_extended_kv_cache(model, [_worker(("ascend", "Ascend910B3"))])
         is None
     )
 

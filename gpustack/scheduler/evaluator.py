@@ -125,11 +125,6 @@ from gpustack.utils.gpu import (
 )
 from gpustack.scheduler.offer_slot import _stand_in_for
 from gpustack.utils.command import flatten_to_argv
-from gpustack.utils.vllm_topology import (
-    model_executor_backend,
-    parse_user_parallelism,
-    vllm_lb_mode,
-)
 from gpustack.utils.context_length import (
     MIN_CONTEXT_LENGTH,
     estimate_available_kv_bytes_per_gpu,
@@ -157,12 +152,10 @@ from gpustack.validation.pd.pairing import one_sided_mtp_role
 from gpustack.utils.vllm_kv_cache import (
     VLLM_SIMPLE_CPU_OFFLOAD_MIN_VERSION,
     candidate_gpu_targets,
-    combine_vllm_argv,
-    has_vllm_pipeline_parallel,
     is_vllm_local_kv_cache_vendor_supported,
     is_vllm_prefix_caching_disabled,
     resolve_vllm_target_version,
-    uses_vllm_simple_cpu_offload_connector,
+    uses_vllm_native_cpu_offload,
     vllm_local_kv_cache_unsupported_reason,
     worker_platform_arch,
 )
@@ -1017,65 +1010,6 @@ def _placed_workers_for_candidate(
     return placed
 
 
-def _candidate_has_pipeline_parallel(
-    effective: ModelSpecBase,
-    candidate: ModelInstanceScheduleCandidate,
-    placed_workers: List[Worker],
-    runner_overrides: Optional[List] = None,
-    *,
-    extra_arguments: Optional[List[str]] = None,
-) -> bool:
-    """Whether the placed candidate uses pipeline parallelism (explicit or auto)."""
-    backend_parameters = getattr(effective, "backend_parameters", None)
-    if has_vllm_pipeline_parallel(backend_parameters, extra_arguments):
-        return True
-    if not candidate.subordinate_workers:
-        return False
-
-    # Mirror vllm._build_command_args: EPD folds entrypoint/run_command into
-    # parallelism detection; other deployments inspect backend_parameters only.
-    is_epd = (
-        getattr(getattr(effective, "disaggregation", None), "topology", None) == "epd"
-    )
-    if is_epd and extra_arguments:
-        parallelism_args = combine_vllm_argv(backend_parameters, extra_arguments)
-        tokenized = True
-    else:
-        parallelism_args = backend_parameters
-        tokenized = False
-
-    if vllm_lb_mode(parallelism_args, tokenized=tokenized) == "multi_port_external":
-        return False
-
-    resolved_version = get_engine_version(effective)
-    if (
-        not resolved_version
-        and placed_workers
-        and placed_workers[0].status
-        and placed_workers[0].status.gpu_devices
-    ):
-        resolved_version = _resolve_target_vllm_version(
-            effective,
-            placed_workers[0],
-            placed_workers[0].status.gpu_devices[0],
-            runner_overrides,
-        )
-
-    executor_model = (
-        effective.model_copy(update={"backend_version": resolved_version})
-        if resolved_version and not get_engine_version(effective)
-        else effective
-    )
-    if model_executor_backend(executor_model) == "mp":
-        # Multinode MP topology preserves user.pp (default 1); explicit pp > 1
-        # is already caught above.
-        return False
-
-    # Ray multi-node fallback derives pp >= nnodes (> 1) when user omits tp/pp/dp.
-    user = parse_user_parallelism(parallelism_args, last_wins=True, tokenized=tokenized)
-    return user.tp is None and user.pp is None and user.dp is None
-
-
 async def _resolve_placed_launch_extra_args(
     session: Optional[AsyncSession],
     effective: ModelSpecBase,
@@ -1185,19 +1119,11 @@ async def _check_placed_vllm_local_kv_cache(
         extra_arguments = await _resolve_placed_launch_extra_args(
             session, effective, role_name, placed_candidate
         )
-        pipeline_parallel = _candidate_has_pipeline_parallel(
-            effective,
-            placed_candidate,
-            placed_workers,
-            runner_overrides,
-            extra_arguments=extra_arguments,
-        )
         for placed_worker in placed_workers:
             message = evaluate_local_extended_kv_cache(
                 effective,
                 [placed_worker],
                 runner_overrides=runner_overrides,
-                pipeline_parallel=pipeline_parallel,
                 extra_arguments=extra_arguments,
             )
             if message:
@@ -2001,7 +1927,6 @@ def evaluate_local_extended_kv_cache(
     workers: List[Worker],
     *,
     runner_overrides: Optional[List] = None,
-    pipeline_parallel: Optional[bool] = None,
     extra_arguments: Optional[List[str]] = None,
 ) -> Optional[str]:
     """Why no GPU the deployment could land on runs vLLM's local extended
@@ -2015,15 +1940,10 @@ def evaluate_local_extended_kv_cache(
     extended_kv_cache = model.extended_kv_cache
     if not (extended_kv_cache and extended_kv_cache.is_local()):
         return None
-    # PD general engine-version floors are advisory; accelerator limits,
-    # prefix-caching conflicts, and known unsafe PP version bounds are still
-    # enforced before deployment.
+    # Only the worker sees the final parallelism. It can skip unsafe
+    # automatic offload without rejecting a viable deployment.
     disaggregation = getattr(model, "disaggregation", None)
     backend_parameters = getattr(model, "backend_parameters", None)
-    if pipeline_parallel is None:
-        pipeline_parallel = has_vllm_pipeline_parallel(
-            backend_parameters, extra_arguments
-        )
     prefix_caching_disabled = is_vllm_prefix_caching_disabled(
         backend_parameters, extra_arguments
     )
@@ -2036,7 +1956,6 @@ def evaluate_local_extended_kv_cache(
             gpu.vendor,
             gpu.arch_family,
             resolved_version,
-            pipeline_parallel=pipeline_parallel,
             prefix_caching_disabled=prefix_caching_disabled,
             advisory_version_floor=bool(disaggregation),
         )
@@ -2083,8 +2002,8 @@ async def evaluate_hybrid_model_kv_cache(
     """Report hybrid-attention compatibility risks for extended cache and PD.
 
     Hybrid models (recurrent Mamba / linear-attention layers beside full
-    attention) require HMA-capable connectors: vLLM's local
-    ``SimpleCPUOffloadConnector`` supports HMA natively, while legacy
+    attention) require HMA-capable connectors. Both native vLLM CPU
+    offload connectors support HMA, while legacy
     ``LMCacheConnectorV1`` (used on CUDA/ROCm vLLM < 0.33.0) does not, and a
     shared LMCache service needs to be configured for the model's block size.
 
@@ -2170,7 +2089,7 @@ def hybrid_verdict_possible(
     Answered from the spec and the already-resolved service, ahead of
     reading the model's config: that read is a local cache hit on the happy
     path but a hub round-trip on a cold or evicted one, and a deployment
-    the checks below can only stay silent about — a local SimpleCPUOffloadConnector,
+    the checks below can only stay silent about — a native CPU offload connector,
     an SGLang backend, a service from another provider — should not pay for it on
     every evaluation that misses the cache.
     """
@@ -2189,7 +2108,7 @@ def hybrid_verdict_possible(
             )
             return any(
                 is_vllm_local_kv_cache_vendor_supported(gpu.vendor)
-                and not uses_vllm_simple_cpu_offload_connector(
+                and not uses_vllm_native_cpu_offload(
                     gpu.vendor,
                     resolve_version(worker, gpu),
                 )
@@ -2198,9 +2117,7 @@ def hybrid_verdict_possible(
         version = get_engine_version(model)
         return bool(
             version
-            and not uses_vllm_simple_cpu_offload_connector(
-                ManufacturerEnum.NVIDIA.value, version
-            )
+            and not uses_vllm_native_cpu_offload(ManufacturerEnum.NVIDIA.value, version)
         )
 
     # None means the spec names no service, or names one its Org cannot see
@@ -2220,9 +2137,8 @@ def evaluate_local_hybrid_kv_cache(
 ) -> Optional[str]:
     """Why a hybrid-attention model cannot run vLLM's legacy LMCacheConnectorV1.
 
-    ``None`` when at least one candidate GPU runs ``SimpleCPUOffloadConnector``
-    (Ascend, or CUDA/ROCm on vLLM >= 0.33.0), which supports vLLM's hybrid
-    memory allocator natively.
+    ``None`` when at least one candidate GPU uses a native CPU offload
+    connector with hybrid memory allocator support.
     """
     targets = _candidate_gpu_targets(model, workers)
     if not targets:
@@ -2230,7 +2146,7 @@ def evaluate_local_hybrid_kv_cache(
 
     resolve_version = _make_target_vllm_version_resolver(model, runner_overrides)
     if any(
-        uses_vllm_simple_cpu_offload_connector(
+        uses_vllm_native_cpu_offload(
             gpu.vendor,
             resolve_version(worker, gpu),
         )
