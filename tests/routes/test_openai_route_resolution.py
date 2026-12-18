@@ -189,7 +189,7 @@ async def test_proxy_preserves_api_path_and_selects_rank_owner(
     'component,status',
     [('sglang_smg', 200), ('sglang_smg', 422), ('vllm_hybrid', 200), (None, 200)],
 )
-@pytest.mark.parametrize("stream", [False, "false"])
+@pytest.mark.parametrize("stream", [False, "false", None])
 async def test_server_proxy_sends_component_specific_payload(
     monkeypatch, component, status, stream
 ):
@@ -290,6 +290,7 @@ async def test_server_proxy_sends_component_specific_payload(
         ("False", False),
         ("0", False),
         ("true", True),
+        (None, False),
         (False, False),
         (True, True),
     ],
