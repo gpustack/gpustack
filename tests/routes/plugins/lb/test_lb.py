@@ -639,7 +639,7 @@ class TestSyncModelRouteLb:
         candidates=None,
         targets=None,
         fresh=None,
-        filter_exists=False,
+        filter_state="absent",
     ) -> None:
         import asyncio
 
@@ -727,15 +727,40 @@ class TestSyncModelRouteLb:
             )
 
         class _Api:
-            def __init__(self, exists):
-                self.exists = exists
+            def __init__(self, state):
+                self.state = state
 
             async def get_envoyfilter(self, namespace, name):
-                if self.exists:
-                    return {}
-                from kubernetes_asyncio.client import ApiException
+                if self.state == "absent":
+                    from kubernetes_asyncio.client import ApiException
 
-                raise ApiException(status=404, reason="gone")
+                    raise ApiException(status=404, reason="gone")
+                if self.state == "plain":
+                    # cluster_header patch only: no custom_response yet.
+                    return {
+                        "spec": {
+                            "configPatches": [
+                                {"patch": {"value": {"route": {"cluster_header": "x"}}}}
+                            ]
+                        }
+                    }
+                # "redirect": the custom_response patch is on the cluster.
+                return {
+                    "spec": {
+                        "configPatches": [
+                            {"patch": {"value": {"route": {"cluster_header": "x"}}}},
+                            {
+                                "patch": {
+                                    "value": {
+                                        "typed_per_filter_config": {
+                                            "envoy.filters.http.custom_response": {}
+                                        }
+                                    }
+                                }
+                            },
+                        ]
+                    }
+                }
 
         monkeypatch.setattr(rec.ModelRoute, "one_by_id", classmethod(fake_one_by_id))
         monkeypatch.setattr(
@@ -760,7 +785,7 @@ class TestSyncModelRouteLb:
                 cfg=_Cfg(),
                 session=None,
                 collector=collector,
-                istio_networking_api=_Api(filter_exists),
+                istio_networking_api=_Api(filter_state),
                 model_route=route,
                 ingress_name="ai-route-route-1.internal",
                 event_is_delete=delete,
@@ -865,22 +890,42 @@ class TestSyncModelRouteLb:
         assert filters == [(True, 5, True, ["503"])]
 
     def test_existing_route_stages_the_redirect_before_the_pool(self, monkeypatch):
-        # A route that already runs on cluster_header gains its redirect
-        # policy BEFORE the expanded candidate pool is published: a scale-up
-        # that flushed the pool first would dispatch to not-yet-created
-        # clusters with no re-entry to take -- the visible 503 the default
-        # exists to absorb, in the one window the default itself creates.
+        # The one early-staging transition: a route already on
+        # cluster_header WITHOUT a redirect gains the patch BEFORE the
+        # expanded pool is published. Flushing first would dispatch into
+        # not-yet-created clusters with no re-entry to take -- the visible
+        # 503 the default exists to absorb, in the window the default
+        # itself opens on a route's first scale-up.
         four = [{"cluster": f"c{i}", "targetId": "1"} for i in range(1, 5)]
-        self._run(monkeypatch, rendered=True, candidates=four, filter_exists=True)
+        self._run(monkeypatch, rendered=True, candidates=four, filter_state="plain")
         assert self.write_order == ["filter", "flush"]
 
-    def test_initial_switch_keeps_the_rule_first_order(self, monkeypatch):
-        # No filter yet: the cluster_header switch must not precede the
-        # candidates, so the rule flushes first and the redirect (which is
-        # harmless without a pool) lands after.
-        two = [{"cluster": "c", "targetId": "1"}, {"cluster": "d", "targetId": "1"}]
-        self._run(monkeypatch, rendered=True, candidates=two, filter_exists=False)
-        assert self.write_order == ["flush", "filter"]
+    def test_rule_first_order_for_every_other_transition(self, monkeypatch):
+        # Initial switch (no filter): candidates must precede the
+        # cluster_header. Scale-down (redirect present, none wanted): the
+        # pool contracts BEFORE the re-entry coverage is withdrawn, so
+        # dispatches into the retiring cluster keep it until gone. Fallback
+        # added (redirect present, stays): the tier's candidates publish
+        # before the trigger widens from "503" to the classes -- classes
+        # without the tier would mask a deterministic 400 as no_candidate.
+        one = [{"cluster": "c", "targetId": "1"}]
+        two = one + [{"cluster": "d", "targetId": "1"}]
+        with_fallback = two + [{"cluster": "f", "targetId": "3", "fallback": True}]
+        cases = [
+            (dict(candidates=two, filter_state="absent"), True),
+            (
+                dict(
+                    candidates=one,
+                    meta={"lb": {"max_reselections": 0}},
+                    filter_state="redirect",
+                ),
+                True,
+            ),
+            (dict(candidates=with_fallback, filter_state="redirect"), True),
+        ]
+        for kwargs, _ in cases:
+            self._run(monkeypatch, rendered=True, **kwargs)
+            assert self.write_order == ["flush", "filter"], kwargs
 
     def test_provider_pool_keeps_the_drain_default_off(self, monkeypatch):
         # A provider candidate answers with real application 503s (a
