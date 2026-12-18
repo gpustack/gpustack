@@ -313,3 +313,34 @@ def test_gpu_type_filter_preserves_host_ram(
     assert allocated.ram == expected_ram
     assert allocated.vram == ({0: expected_vram} if gpu_type != "rocm" else {})
     assert view.allocatable(_worker(), gpu_type).ram == 90 - expected_ram
+
+
+@pytest.mark.asyncio
+async def test_diffusion_weight_sizing_error_is_propagated_and_not_cached(monkeypatch):
+    from unittest.mock import MagicMock
+    from gpustack.policies import utils as policy_utils
+    from gpustack.schemas.models import CategoryEnum
+
+    model = Model(
+        name="flux",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/flux",
+        categories=[CategoryEnum.IMAGE],
+    )
+    diff_loader = MagicMock(side_effect=ValueError("No model_index.json"))
+    fallback_loader = MagicMock(return_value=1234)
+    monkeypatch.setattr(policy_utils, "get_diffusion_model_weight_size", diff_loader)
+    monkeypatch.setattr(policy_utils, "get_model_weight_size", fallback_loader)
+
+    weight_cache = {}
+    with policy_utils.reuse_model_weight_sizes(weight_cache):
+        with pytest.raises(ValueError, match="No model_index.json"):
+            await policy_utils._get_remote_model_weight_size(
+                model, token=None, timeout_in_seconds=5, is_diffusion=True
+            )
+        assert weight_cache == {}
+        assert await policy_utils.estimate_diffusion_model_vram(model) == 0
+
+    fallback_loader.assert_not_called()
+    assert diff_loader.call_count == 2
+    assert weight_cache == {}

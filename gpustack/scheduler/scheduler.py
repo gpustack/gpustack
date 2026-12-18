@@ -1,13 +1,15 @@
 import asyncio
+import copy
 from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
 import queue
-from typing import Dict, List, Sequence, Tuple, Optional, Union
+from typing import Dict, List, Mapping, Sequence, Set, Tuple, Optional, Union
 from weakref import WeakValueDictionary
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
+from sqlalchemy import Text, cast, or_
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.orm import selectinload
@@ -54,7 +56,10 @@ from gpustack.policies.candidate_selectors.instance_type_whole_card_selector imp
 from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector import (
     CustomBackendResourceFitSelector,
 )
-from gpustack.policies.utils import ListMessageBuilder, should_skip_gpu_count_check
+from gpustack.policies.utils import (
+    ListMessageBuilder,
+    should_skip_gpu_count_check,
+)
 from gpustack.policies.worker_filters.backend_framework_filter import (
     BackendFrameworkFilter,
 )
@@ -107,6 +112,7 @@ from gpustack.utils.model_instance_workers import (
 from gpustack.server.bus import Event, EventType
 from gpustack.server.db import async_session
 from gpustack.scheduler.group_schedule import (
+    end_read_transaction,
     is_group_forming,
     schedule_group,
 )
@@ -218,12 +224,17 @@ class Scheduler:
         try:
             async with async_session() as session:
                 instances = await ModelInstance.all(session)
-                tasks = []
-                for instance in instances:
-                    if self._should_schedule(instance):
-                        task = asyncio.create_task(self._evaluate(instance))
-                        tasks.append(task)
+                pending = [
+                    instance
+                    for instance in instances
+                    if self._should_schedule(instance)
+                ]
 
+            if pending:
+                tasks = [
+                    asyncio.create_task(self._evaluate(instance))
+                    for instance in pending
+                ]
                 await asyncio.gather(*tasks)
         except Exception as e:
             logger.error(f"Failed to enqueue pending model instances: {e}")
@@ -258,9 +269,11 @@ class Scheduler:
         instance_id = instance.id
         is_router = getattr(instance, 'role', None) == RoleNameEnum.ROUTER.value
         recovering_router = _is_unassigned_recovering_router(instance)
-        bound_router_retry = (
-            is_router and instance.state == ModelInstanceStateEnum.SCHEDULED
+        bound_retry = (
+            instance.worker_id is not None
+            and instance.state == ModelInstanceStateEnum.SCHEDULED
         )
+        bound_router_retry = is_router and bound_retry
         evaluation_identity = None
         async with async_session() as session:
             try:
@@ -277,17 +290,23 @@ class Scheduler:
                 if instance is None or not self._should_schedule(instance):
                     return
                 recovering_router = _is_unassigned_recovering_router(instance)
-                bound_router_retry = (
-                    is_router and instance.state == ModelInstanceStateEnum.SCHEDULED
+                bound_retry = (
+                    instance.worker_id is not None
+                    and instance.state == ModelInstanceStateEnum.SCHEDULED
                 )
+                bound_router_retry = is_router and bound_retry
 
                 model = await Model.one_by_id(session, instance.model_id)
                 if model is None:
                     raise Exception("Model not found.")
 
-                if bound_router_retry:
-                    # Preserve the binding and its retryable state until placement decides.
-                    await session.commit()
+                if bound_retry:
+                    # Keep the binding and its retryable SCHEDULED state until
+                    # placement commits or explicitly clears it.
+                    if is_router:
+                        await session.commit()
+                    else:
+                        await end_read_transaction(session)
                 elif instance.state != ModelInstanceStateEnum.ANALYZING:
                     instance.state = ModelInstanceStateEnum.ANALYZING
                     rejection = router_cpu_rejection(instance)
@@ -304,7 +323,7 @@ class Scheduler:
                     # The retry is already claimed. Release its row lock before
                     # querying Workers or parsing remote model metadata.
                     await session.commit()
-                if is_router:
+                if is_router or bound_retry:
                     evaluation_identity = _scheduling_identity(instance)
 
                 # Get available workers for potential remote parsing
@@ -312,6 +331,7 @@ class Scheduler:
                 sorted_workers = await prioritize_workers_with_model_files(
                     session, model, workers
                 )
+                await end_read_transaction(session)
 
                 should_update_model = False
                 try:
@@ -348,7 +368,8 @@ class Scheduler:
                 if should_update_model:
                     await ModelService(session).update(model)
 
-                await self._queue.put(instance)
+                if await _claim_forming_group_siblings(session, model, instance):
+                    await self._queue.put(instance)
             except Exception as e:
                 if (
                     recovering_router or bound_router_retry
@@ -446,10 +467,9 @@ class Scheduler:
                 )
             )
             or (
-                # Reschedule while it stays in anayzing state for too long,
-                # maybe the server is restarted.
-                instance.worker_id is None
-                and instance.state == ModelInstanceStateEnum.ANALYZING
+                # Reschedule while it stays in analyzing state for too long,
+                # maybe the server restarted or a bound evaluation did not commit.
+                instance.state == ModelInstanceStateEnum.ANALYZING
                 and update_delta > timedelta(minutes=3)
             )
             or (
@@ -491,10 +511,12 @@ class Scheduler:
         unchanged.
 
         The queue hands over one instance at a time, so the first member of an
-        unplaced group solves for all of them and writes every row. The
-        siblings arrive later, find themselves already scheduled, and take the
-        `False` branch — where `find_candidate` sees a placed instance and the
-        existing logic leaves it alone.
+        unplaced group solves for all of them and writes every row. Once that
+        batch commit binds every member, any sibling already queued earlier is
+        dropped as stale by `_schedule_one`; any unplaced sibling dequeued
+        before the commit is serialized by the queue and fenced by
+        `_lock_scheduling_admission`, and a later scale-out finds an
+        already-placed member and falls through to the per-instance path.
         """
         group_instances = [
             i
@@ -527,19 +549,29 @@ class Scheduler:
             )
             messages = admission_messages + messages
         model_name, group_id = model.name, model_instance.group_id
+        reasons: List[str] = []
         if by_instance is None:
-            locked = await _lock_scheduling_instances(session, group_instances)
+            locked = await _lock_scheduling_instances(
+                session, group_instances, reasons=reasons
+            )
         else:
             admission = await _lock_scheduling_admission(
-                session, model, group_instances, by_instance, instances=model_instances
+                session,
+                model,
+                group_instances,
+                by_instance,
+                instances=model_instances,
+                reasons=reasons,
             )
             locked = list(admission.values()) if admission is not None else None
         if locked is None:
-            logger.debug(
+            reason_text = "; ".join(reasons) if reasons else "unspecified"
+            logger.info(
                 "Group placement was fenced by a concurrent lifecycle or Worker change "
-                "for model %s, group %s",
+                "for model %s, group %s (%s)",
                 model_name,
                 group_id,
+                reason_text,
             )
             return True
         group_instances = locked
@@ -620,18 +652,22 @@ class Scheduler:
                     f"Model instance(ID: {instance.id}) was deleted before scheduling due"
                 )
                 return
-            if getattr(
-                instance, 'role', None
-            ) == RoleNameEnum.ROUTER.value and _scheduling_identity(
-                model_instance
-            ) != _scheduling_identity(
-                instance
+            if _is_stale_queued_instance(instance, model_instance) or (
+                getattr(model_instance, "worker_id", None) is not None
+                and getattr(model_instance, "state", None)
+                == ModelInstanceStateEnum.SCHEDULED
+                and not self._should_schedule(model_instance)
             ):
+                logger.debug(
+                    "Model instance %s changed since enqueueing; skipping stale queue item",
+                    model_instance.name,
+                )
                 return
 
             model_instances = await ModelInstance.all(
                 session, options=[selectinload(ModelInstance.model)]
             )
+            await end_read_transaction(session)
 
             # The group gate, and it is the whole safety argument. Only a
             # model with `roles` whose generation has no placed GPU member
@@ -815,6 +851,18 @@ def _candidate_worker_ids(candidates):
     }
 
 
+_SCHEDULING_IDENTITY_FIELDS = (
+    "restart_count",
+    "worker_id",
+    "model_id",
+    "group_id",
+    "spec_digest",
+    "managed_workloads",
+    "member_worker_ids",
+    "state",
+)
+
+
 def _scheduling_identity(row):
     return (
         row.restart_count or 0,
@@ -826,6 +874,142 @@ def _scheduling_identity(row):
         tuple(sorted(member_worker_ids(row))),
         row.state,
     )
+
+
+def _describe_identity_diff(label: str, snapshot: tuple, current: tuple) -> str:
+    diffs = [
+        f"{field}={before!r}->{after!r}"
+        for field, before, after in zip(_SCHEDULING_IDENTITY_FIELDS, snapshot, current)
+        if before != after
+    ]
+    detail = ", ".join(diffs) if diffs else "identity mismatch"
+    return f"instance {label} changed: {detail}"
+
+
+def _check_locked_instance_state(
+    snapshot: tuple, current_row: Optional[ModelInstance], label: str
+) -> Optional[str]:
+    if current_row is None:
+        return f"instance {label} is missing"
+    if current_row.deleted_at is not None:
+        return f"instance {label} was deleted"
+    if current_row.draining_since is not None:
+        return f"instance {label} is draining"
+    if model_instance_legacy_stop(current_row) is not None:
+        return f"instance {label} has active stop barrier"
+    if get_model_instance_workloads(current_row):
+        return f"instance {label} has registered managed workloads"
+    current_identity = _scheduling_identity(current_row)
+    if not _scheduling_identity_compatible(snapshot, current_identity):
+        return _describe_identity_diff(label, snapshot, current_identity)
+    return None
+
+
+def _scheduling_identity_compatible(snapshot, current) -> bool:
+    """Allow an unplaced row's PENDING -> ANALYZING transition during placement."""
+    if current == snapshot:
+        return True
+    return (
+        current[:-1] == snapshot[:-1]
+        and snapshot[1] is None
+        and snapshot[-1] == ModelInstanceStateEnum.PENDING
+        and current[-1] == ModelInstanceStateEnum.ANALYZING
+    )
+
+
+def _is_stale_queued_instance(queued, current) -> bool:
+    """Return True when the persisted row moved on after `queued` was enqueued."""
+    if not hasattr(queued, "state"):
+        return False
+    if getattr(queued, "role", None) == RoleNameEnum.ROUTER.value:
+        return _scheduling_identity(current) != _scheduling_identity(queued)
+    if (
+        getattr(queued, "worker_id", None) is not None
+        and queued.state == ModelInstanceStateEnum.SCHEDULED
+        and (
+            getattr(queued, "updated_at", None) != getattr(current, "updated_at", None)
+            or tuple(getattr(queued, "gpu_indexes", None) or ())
+            != tuple(getattr(current, "gpu_indexes", None) or ())
+        )
+    ):
+        return True
+    return not _scheduling_identity_compatible(
+        _scheduling_identity(queued), _scheduling_identity(current)
+    )
+
+
+def _needs_group_claim(row: ModelInstance) -> bool:
+    if row.state == ModelInstanceStateEnum.PENDING:
+        return True
+    if row.state != ModelInstanceStateEnum.ANALYZING:
+        return False
+    if row.updated_at is None:
+        return False
+    return datetime.now(timezone.utc) - row.updated_at.replace(
+        tzinfo=timezone.utc
+    ) > timedelta(minutes=3)
+
+
+async def _claim_forming_group_siblings(
+    session: AsyncSession, model: Model, instance: ModelInstance
+) -> bool:
+    """Claim unplaced forming-group GPU siblings as ANALYZING before enqueueing one."""
+    group_id = getattr(instance, "group_id", None)
+    if (
+        not model.roles
+        or group_id is None
+        or instance.worker_id is not None
+        or instance.state != ModelInstanceStateEnum.ANALYZING
+        or role_takes_no_accelerator(model, getattr(instance, "role", None))
+    ):
+        return True
+
+    cohort = await ModelInstance.all_by_field(
+        session, "model_id", model.id, for_update=True, refresh=True
+    )
+    group_rows = [
+        row
+        for row in cohort
+        if getattr(row, "group_id", None) == group_id
+        and getattr(row, "deleted_at", None) is None
+        and not role_takes_no_accelerator(model, getattr(row, "role", None))
+    ]
+    current_self = next((row for row in group_rows if row.id == instance.id), None)
+    if (
+        current_self is None
+        or current_self.worker_id is not None
+        or current_self.state != ModelInstanceStateEnum.ANALYZING
+        or getattr(current_self, "draining_since", None) is not None
+        or model_instance_legacy_stop(current_self) is not None
+        or get_model_instance_workloads(current_self)
+    ):
+        await session.commit()
+        return False
+    if not is_group_forming(model, group_rows):
+        await session.commit()
+        return True
+
+    siblings = [
+        row
+        for row in group_rows
+        if row.id != instance.id
+        and row.worker_id is None
+        and _needs_group_claim(row)
+        and getattr(row, "draining_since", None) is None
+        and model_instance_legacy_stop(row) is None
+        and not get_model_instance_workloads(row)
+    ]
+    if not siblings:
+        await session.commit()
+        return True
+
+    now = datetime.now(timezone.utc)
+    for sibling in siblings:
+        sibling.state = ModelInstanceStateEnum.ANALYZING
+        sibling.state_message = "Evaluating resource requirements"
+        sibling.updated_at = now
+    await ModelInstanceService(session).batch_update(siblings)
+    return True
 
 
 def _worker_admitted(worker, model, requires_managed, *, require_ready=True):
@@ -851,25 +1035,205 @@ def _incompatible_cohort_message(model, workers, instances, required):
     return None
 
 
-async def _lock_scheduling_rows(session, model, cpu_worker_ids):
-    if not cpu_worker_ids:
+def _describe_worker_admission_failure(
+    worker_ids: Set[int],
+    indexed: Mapping[int, Worker],
+    model: Model,
+    required: bool,
+    candidate_ids: Set[int],
+) -> Optional[str]:
+    missing = sorted(wid for wid in worker_ids if wid not in indexed)
+    if missing:
+        return f"missing workers: {missing}"
+    failures = []
+    for wid in sorted(indexed):
+        w = indexed[wid]
+        if _worker_admitted(w, model, required, require_ready=wid in candidate_ids):
+            continue
+        parts = []
+        if w.deleted_at is not None:
+            parts.append("deleted")
+        if wid in candidate_ids and w.state != WorkerStateEnum.READY:
+            parts.append(f"state={w.state}")
+        if w.cluster_id != model.cluster_id:
+            parts.append(f"cluster_id={w.cluster_id}")
+        if required and not worker_supports_model_instance_workloads(w):
+            parts.append("managed workloads unsupported")
+        detail = ", ".join(parts) if parts else "not admitted"
+        name = getattr(w, "name", None) or str(wid)
+        failures.append(f"worker {name}({wid}) [{detail}]")
+    if failures:
+        return "worker admission failed: " + "; ".join(failures)
+    return None
+
+
+def _worker_has_vram_capacity_info(worker) -> bool:
+    status = getattr(worker, "status", None)
+    memory = getattr(status, "memory", None)
+    reserved = getattr(worker, "system_reserved", None)
+    gpu_devices = getattr(status, "gpu_devices", None)
+    return bool(
+        gpu_devices
+        and memory is not None
+        and getattr(memory, "total", None) is not None
+        and getattr(memory, "is_unified_memory", None) is not None
+        and reserved is not None
+        and getattr(reserved, "vram", None) is not None
+        and getattr(reserved, "ram", None) is not None
+    )
+
+
+def _collect_requested_vram(
+    candidates: Mapping[int, ModelInstanceScheduleCandidate],
+) -> Dict[int, Dict[Optional[str], Dict[int, int]]]:
+    requested: Dict[int, Dict[Optional[str], Dict[int, int]]] = {}
+    for candidate in candidates.values():
+        if getattr(candidate, "overcommit", False):
+            continue
+        if getattr(candidate, "gpu_indexes", None):
+            claim = getattr(candidate, "computed_resource_claim", None)
+            vram = getattr(claim, "vram", None)
+            if vram:
+                by_type = requested.setdefault(candidate.worker.id, {})
+                by_gpu = by_type.setdefault(getattr(candidate, "gpu_type", None), {})
+                for gpu_idx, amount in vram.items():
+                    if amount:
+                        by_gpu[gpu_idx] = by_gpu.get(gpu_idx, 0) + amount
+        for sw in getattr(candidate, "subordinate_workers", None) or []:
+            if not getattr(sw, "gpu_indexes", None):
+                continue
+            claim = getattr(sw, "computed_resource_claim", None)
+            vram = getattr(claim, "vram", None)
+            if vram:
+                gpu_type = getattr(sw, "gpu_type", None) or getattr(
+                    candidate, "gpu_type", None
+                )
+                by_type = requested.setdefault(sw.worker_id, {})
+                by_gpu = by_type.setdefault(gpu_type, {})
+                for gpu_idx, amount in vram.items():
+                    if amount:
+                        by_gpu[gpu_idx] = by_gpu.get(gpu_idx, 0) + amount
+    return requested
+
+
+def _vram_reservations_fit(
+    workers: Mapping[int, Worker],
+    requested_vram: Dict[int, Dict[Optional[str], Dict[int, int]]],
+    current: Sequence[ModelInstance],
+    replaced: Mapping[int, object],
+    *,
+    reasons: Optional[List[str]] = None,
+) -> bool:
+    active = [
+        row
+        for row in current
+        if getattr(row, "id", None) not in replaced
+        and getattr(row, "deleted_at", None) is None
+    ]
+
+    view = ResourceView(active)
+    for worker_id in sorted(requested_vram):
+        worker = workers.get(worker_id)
+        if not _worker_has_vram_capacity_info(worker):
+            continue
+        for gpu_type, gpu_claims in requested_vram[worker_id].items():
+            allocatable = view.allocatable(worker, gpu_type)
+            for gpu_idx in sorted(gpu_claims):
+                needed = gpu_claims[gpu_idx]
+                available = allocatable.vram.get(gpu_idx)
+                if available is None or needed > available:
+                    if reasons is not None:
+                        reasons.append(
+                            f"worker {getattr(worker, 'name', worker_id)} "
+                            f"gpu {gpu_idx} VRAM insufficient "
+                            f"(requested={needed}, available={available})"
+                        )
+                    return False
+    return True
+
+
+def _describe_post_lock_failure(
+    *,
+    model: Model,
+    required: bool,
+    current: Sequence[ModelInstance],
+    worker_ids: Set[int],
+    indexed: Mapping[int, Worker],
+    candidate_ids: Set[int],
+    identities: Mapping[int, tuple],
+    rows: Mapping[int, ModelInstance],
+    labels: Mapping[int, str],
+    candidates: Mapping[int, ModelInstanceScheduleCandidate],
+) -> Optional[str]:
+    if required and not _cohort_worker_ids(current).issubset(worker_ids):
+        return f"model {model.id} cohort workers changed concurrently"
+    if msg := _describe_worker_admission_failure(
+        worker_ids, indexed, model, required, candidate_ids
+    ):
+        return msg
+    for identity, snapshot in identities.items():
+        if msg := _check_locked_instance_state(
+            snapshot, rows.get(identity), labels[identity]
+        ):
+            return msg
+    if not set(candidates).issubset(identities):
+        return "candidate keys do not match locked instances"
+    return None
+
+
+def _subordinate_vram_owner_clause(cluster_id, vram_worker_ids):
+    """Match rows whose subordinate_workers JSON lists any locked VRAM Worker."""
+    subordinate_json = cast(ModelInstance.distributed_servers, Text)
+    worker_matches = [
+        pattern
+        for wid in sorted(vram_worker_ids)
+        for pattern in (
+            subordinate_json.like(f'%"worker_id":{wid},%'),
+            subordinate_json.like(f'%"worker_id":{wid}}}%'),
+            subordinate_json.like(f'%"worker_id": {wid},%'),
+            subordinate_json.like(f'%"worker_id": {wid}}}%'),
+        )
+    ]
+    return (
+        (ModelInstance.cluster_id == cluster_id)
+        & ModelInstance.deleted_at.is_(None)
+        & ModelInstance.distributed_servers.is_not(None)
+        & (
+            subordinate_json.like('%"subordinate_workers":[{%')
+            | subordinate_json.like('%"subordinate_workers": [{%')
+        )
+        & or_(*worker_matches)
+    )
+
+
+async def _lock_scheduling_rows(session, model, cpu_worker_ids, vram_worker_ids=None):
+    if not cpu_worker_ids and not vram_worker_ids:
         return await ModelInstance.all_by_field(
             session, 'model_id', model.id, for_update=True, refresh=True
         )
 
     # A locking read sees placements committed while we waited for the Worker
     # lock, even under repeatable read. Take the instance locks in one order.
+    clauses = [ModelInstance.model_id == model.id]
+    if cpu_worker_ids:
+        clauses.append(
+            (ModelInstance.role == RoleNameEnum.ROUTER.value)
+            & (ModelInstance.cluster_id == model.cluster_id)
+            & ModelInstance.worker_id.in_(sorted(cpu_worker_ids))
+            & ModelInstance.deleted_at.is_(None)
+        )
+    if vram_worker_ids:
+        clauses.append(
+            (ModelInstance.cluster_id == model.cluster_id)
+            & ModelInstance.worker_id.in_(sorted(vram_worker_ids))
+            & ModelInstance.deleted_at.is_(None)
+        )
+        clauses.append(
+            _subordinate_vram_owner_clause(model.cluster_id, vram_worker_ids)
+        )
     statement = (
         select(ModelInstance)
-        .where(
-            (ModelInstance.model_id == model.id)
-            | (
-                (ModelInstance.role == RoleNameEnum.ROUTER.value)
-                & (ModelInstance.cluster_id == model.cluster_id)
-                & ModelInstance.worker_id.in_(cpu_worker_ids)
-                & ModelInstance.deleted_at.is_(None)
-            )
-        )
+        .where(or_(*clauses))
         .order_by(ModelInstance.id)
         .with_for_update()
         .execution_options(populate_existing=True, autoflush=False)
@@ -888,10 +1252,16 @@ def _cpu_reservations_fit(workers, requested, current, replaced):
     return True
 
 
+def _reject_admission(reasons: Optional[List[str]], reason: str) -> None:
+    if reasons is not None:
+        reasons.append(reason)
+
+
 async def _lock_scheduling_admission(
-    session, model, expected, candidates, instances=None
+    session, model, expected, candidates, instances=None, *, reasons=None
 ):
     """Lock Workers before current-reading the complete instance cohort."""
+    labels = {row.id: getattr(row, "name", None) or str(row.id) for row in expected}
     identities = {row.id: _scheduling_identity(row) for row in expected}
     discovery = (
         await ModelInstance.all_by_field(session, 'model_id', model.id, refresh=True)
@@ -910,10 +1280,10 @@ async def _lock_scheduling_admission(
         session, worker_ids, for_update=True, refresh=True
     )
     indexed = {worker.id: worker for worker in workers}
-    if set(indexed) != worker_ids or any(
-        not _worker_admitted(w, model, required, require_ready=w.id in candidate_ids)
-        for w in workers
+    if reason := _describe_worker_admission_failure(
+        worker_ids, indexed, model, required, candidate_ids
     ):
+        _reject_admission(reasons, reason)
         await session.rollback()
         return None
     requested_cpu = {}
@@ -921,34 +1291,48 @@ async def _lock_scheduling_admission(
         if cpu := getattr(candidate.computed_resource_claim, 'cpu_millicores', None):
             wid = candidate.worker.id
             requested_cpu[wid] = requested_cpu.get(wid, 0) + cpu
-    locked = await _lock_scheduling_rows(session, model, set(requested_cpu))
+    requested_vram = _collect_requested_vram(candidates)
+    vram_worker_ids = {
+        wid
+        for wid in requested_vram
+        if _worker_has_vram_capacity_info(indexed.get(wid))
+    }
+    locked = await _lock_scheduling_rows(
+        session, model, set(requested_cpu), vram_worker_ids
+    )
     current = _model_cohort(locked, model.id)
     if requested_cpu and not _cpu_reservations_fit(
         indexed, requested_cpu, locked, candidates
+    ):
+        _reject_admission(
+            reasons, f"CPU reservation failed on workers {sorted(requested_cpu)}"
+        )
+        await session.rollback()
+        return None
+    if vram_worker_ids and not _vram_reservations_fit(
+        indexed,
+        requested_vram,
+        locked,
+        candidates,
+        reasons=reasons,
     ):
         await session.rollback()
         return None
     required = model_requires_managed_worker_binding(current, model.id)
     rows = {row.id: row for row in current}
-    if (
-        (required and not _cohort_worker_ids(current).issubset(worker_ids))
-        or any(
-            not _worker_admitted(
-                w, model, required, require_ready=w.id in candidate_ids
-            )
-            for w in workers
-        )
-        or any(
-            identity not in rows
-            or rows[identity].deleted_at is not None
-            or rows[identity].draining_since is not None
-            or model_instance_legacy_stop(rows[identity]) is not None
-            or get_model_instance_workloads(rows[identity])
-            or _scheduling_identity(rows[identity]) != snapshot
-            for identity, snapshot in identities.items()
-        )
-        or not set(candidates).issubset(identities)
+    if reason := _describe_post_lock_failure(
+        model=model,
+        required=required,
+        current=current,
+        worker_ids=worker_ids,
+        indexed=indexed,
+        candidate_ids=candidate_ids,
+        identities=identities,
+        rows=rows,
+        labels=labels,
+        candidates=candidates,
     ):
+        _reject_admission(reasons, reason)
         await session.rollback()
         return None
     for candidate in candidates.values():
@@ -960,22 +1344,19 @@ async def _lock_scheduling_admission(
     return {identity: rows[identity] for identity in identities}
 
 
-async def _lock_scheduling_instances(session, expected):
+async def _lock_scheduling_instances(session, expected, *, reasons=None):
     """Fence every candidate against stop intent and ownership before any write."""
+    labels = {row.id: getattr(row, "name", None) or str(row.id) for row in expected}
     identities = {row.id: _scheduling_identity(row) for row in expected}
     locked = []
     for identity in sorted(identities):
         current = await ModelInstance.one_by_id(
             session, identity, for_update=True, refresh=True
         )
-        if (
-            current is None
-            or current.deleted_at is not None
-            or current.draining_since is not None
-            or model_instance_legacy_stop(current) is not None
-            or get_model_instance_workloads(current)
-            or _scheduling_identity(current) != identities[identity]
+        if reason := _check_locked_instance_state(
+            identities[identity], current, labels[identity]
         ):
+            _reject_admission(reasons, reason)
             await session.rollback()
             return None
         locked.append(current)
@@ -1379,6 +1760,301 @@ def _prefer_cpu_retry_candidates(
     return [c for c in candidates if c.worker.id not in tried] or candidates
 
 
+_GPU_MEMORY_BAND_TOLERANCE = 0.9
+
+
+def _worker_gpu_memory_totals(
+    worker: Optional[Worker], gpu_type: Optional[str] = None
+) -> Dict[int, int]:
+    """Map GPU index to positive total VRAM in bytes for a Worker."""
+    devices = (getattr(worker, "status", None) and worker.status.gpu_devices) or []
+    return {
+        gpu.index: gpu.memory.total
+        for gpu in devices
+        if getattr(gpu, "index", None) is not None
+        and getattr(gpu, "memory", None)
+        and getattr(gpu.memory, "total", None)
+        and (not gpu_type or getattr(gpu, "type", None) == gpu_type)
+    }
+
+
+def _worker_all_gpu_memory_totals(worker: Optional[Worker]) -> List[int]:
+    """Return positive per-GPU VRAM totals reported by a Worker."""
+    devices = (getattr(worker, "status", None) and worker.status.gpu_devices) or []
+    return [
+        gpu.memory.total
+        for gpu in devices
+        if getattr(gpu, "memory", None) and getattr(gpu.memory, "total", None)
+    ]
+
+
+def _assigned_gpu_memory_sizes(
+    worker: Optional[Worker],
+    gpu_indexes: Optional[Sequence[int]],
+    gpu_type: Optional[str] = None,
+) -> List[int]:
+    """Resolve total VRAM of the GPUs bound to or selected for a placement."""
+    if worker is None:
+        return []
+    totals = _worker_gpu_memory_totals(worker, gpu_type=gpu_type)
+    if gpu_indexes:
+        selected = [totals[idx] for idx in gpu_indexes if idx in totals]
+        if selected:
+            return selected
+    devices = (getattr(worker, "status", None) and worker.status.gpu_devices) or []
+    candidate_sizes = [
+        gpu.memory.total
+        for gpu in devices
+        if getattr(gpu, "memory", None)
+        and getattr(gpu.memory, "total", None)
+        and (not gpu_type or getattr(gpu, "type", None) == gpu_type)
+    ]
+    if len(_band_gpu_memory_sizes(candidate_sizes)) == 1:
+        return candidate_sizes
+    return []
+
+
+def _band_gpu_memory_sizes(
+    sizes: Sequence[int], tolerance: float = _GPU_MEMORY_BAND_TOLERANCE
+) -> List[Tuple[int, int]]:
+    """Group positive GPU VRAM totals into (min, max) tolerance bands."""
+    ordered = sorted(size for size in sizes if size > 0)
+    if not ordered:
+        return []
+    bands: List[Tuple[int, int]] = []
+    band_min = band_max = ordered[0]
+    for size in ordered[1:]:
+        if band_min < size * tolerance:
+            bands.append((band_min, band_max))
+            band_min = band_max = size
+        else:
+            band_max = size
+    bands.append((band_min, band_max))
+    return bands
+
+
+def _sizes_match_gpu_memory_bands(
+    sizes: Sequence[int],
+    bands: Sequence[Tuple[int, int]],
+    tolerance: float = _GPU_MEMORY_BAND_TOLERANCE,
+) -> bool:
+    """Return True when all positive sizes fit within at least one placed band."""
+    positive = [size for size in sizes if size > 0]
+    if not positive:
+        return False
+    cmin, cmax = min(positive), max(positive)
+    return any(min(bmin, cmin) >= max(bmax, cmax) * tolerance for bmin, bmax in bands)
+
+
+def _pd_role_placed_gpu_memory_bands(
+    model: Union[Model, ModelSpec],
+    role: Optional[str],
+    group_id: Optional[str],
+    cpu_only: bool,
+    all_workers: Sequence[Worker],
+    model_instances: Sequence[ModelInstance],
+) -> List[Tuple[int, int]]:
+    """Compute GPU memory size bands from already-placed PD siblings of the role."""
+    if (
+        not getattr(model, "roles", None)
+        or group_id is None
+        or role is None
+        or cpu_only
+    ):
+        return []
+    model_id = getattr(model, "id", None)
+    workers_by_id = {w.id: w for w in all_workers if getattr(w, "id", None) is not None}
+    sizes: List[int] = []
+    for mi in model_instances:
+        if (
+            getattr(mi, "group_id", None) != group_id
+            or getattr(mi, "role", None) != role
+            or getattr(mi, "worker_id", None) is None
+            or (model_id is not None and getattr(mi, "model_id", None) != model_id)
+        ):
+            continue
+        sizes.extend(
+            _assigned_gpu_memory_sizes(
+                workers_by_id.get(mi.worker_id),
+                getattr(mi, "gpu_indexes", None),
+                getattr(mi, "gpu_type", None),
+            )
+        )
+        subs = (
+            mi.distributed_servers.subordinate_workers
+            if getattr(mi, "distributed_servers", None)
+            else None
+        )
+        for sw in subs or []:
+            sizes.extend(
+                _assigned_gpu_memory_sizes(
+                    workers_by_id.get(sw.worker_id),
+                    getattr(sw, "gpu_indexes", None),
+                    getattr(sw, "gpu_type", None) or getattr(mi, "gpu_type", None),
+                )
+            )
+    return _band_gpu_memory_sizes(sizes)
+
+
+def _filter_pd_role_gpu_memory_homogeneity(
+    model: Union[Model, ModelSpec],
+    role: Optional[str],
+    group_id: Optional[str],
+    cpu_only: bool,
+    workers: List[Worker],
+    all_workers: Sequence[Worker],
+    model_instances: Sequence[ModelInstance],
+) -> Tuple[List[Worker], List[Tuple[int, int]], List[str]]:
+    """Keep single-instance PD role scaling in the placed siblings' GPU memory band."""
+    placed_bands = _pd_role_placed_gpu_memory_bands(
+        model, role, group_id, cpu_only, all_workers, model_instances
+    )
+    if not placed_bands or not workers:
+        return workers, [], []
+    kept = [
+        worker
+        for worker in workers
+        if any(
+            _sizes_match_gpu_memory_bands((total,), placed_bands)
+            for total in _worker_all_gpu_memory_totals(worker)
+        )
+    ]
+    if len(kept) < len(workers):
+        return (
+            kept,
+            placed_bands,
+            [
+                f"Matched {len(kept)} of {len(workers)} workers by GPU memory size "
+                f"for PD role '{role}'."
+            ],
+        )
+    return kept, placed_bands, []
+
+
+def _copy_worker_with_gpu_devices(worker: Worker, devices: List) -> Worker:
+    status = worker.status
+    new_status = (
+        status.model_copy(update={"gpu_devices": devices})
+        if hasattr(status, "model_copy")
+        else copy.copy(status)
+    )
+    if not hasattr(status, "model_copy"):
+        new_status.gpu_devices = devices
+    if hasattr(worker, "model_copy"):
+        return worker.model_copy(update={"status": new_status})
+    copied = copy.copy(worker)
+    copied.status = new_status
+    return copied
+
+
+def _narrow_workers_for_gpu_memory_bands(
+    workers: List[Worker],
+    placed_bands: Sequence[Tuple[int, int]],
+) -> List[Worker]:
+    """Restrict mixed-card Workers' visible GPUs to devices in the placed band."""
+    if not placed_bands:
+        return workers
+    narrowed: List[Worker] = []
+    for worker in workers:
+        devices = (getattr(worker, "status", None) and worker.status.gpu_devices) or []
+        if not devices:
+            narrowed.append(worker)
+            continue
+        matched = [
+            gpu
+            for gpu in devices
+            if getattr(gpu, "memory", None)
+            and getattr(gpu.memory, "total", None)
+            and _sizes_match_gpu_memory_bands((gpu.memory.total,), placed_bands)
+        ]
+        if len(matched) == len(devices):
+            narrowed.append(worker)
+        elif matched:
+            narrowed.append(_copy_worker_with_gpu_devices(worker, matched))
+    return narrowed
+
+
+def _candidate_gpu_memory_sizes(
+    candidate: ModelInstanceScheduleCandidate,
+    workers_by_id: Mapping[int, Worker],
+    narrowed_workers_by_id: Optional[Mapping[int, Worker]] = None,
+) -> List[int]:
+    eligible_by_worker = (
+        getattr(candidate, "eligible_gpu_indexes_by_worker", None) or {}
+    )
+    selected_worker = getattr(candidate, "worker", None)
+    worker_id = getattr(selected_worker, "id", None)
+    primary_indexes = getattr(candidate, "gpu_indexes", None) or eligible_by_worker.get(
+        worker_id
+    )
+    primary_worker = (
+        workers_by_id.get(worker_id, selected_worker)
+        if primary_indexes
+        else (narrowed_workers_by_id or {}).get(worker_id, selected_worker)
+    )
+    sizes = _assigned_gpu_memory_sizes(
+        primary_worker,
+        primary_indexes,
+        getattr(candidate, "gpu_type", None),
+    )
+    for sw in getattr(candidate, "subordinate_workers", None) or []:
+        sub_indexes = getattr(sw, "gpu_indexes", None) or eligible_by_worker.get(
+            sw.worker_id
+        )
+        sub_worker = (
+            workers_by_id.get(sw.worker_id)
+            if sub_indexes
+            else (narrowed_workers_by_id or {}).get(
+                sw.worker_id, workers_by_id.get(sw.worker_id)
+            )
+        )
+        sizes.extend(
+            _assigned_gpu_memory_sizes(
+                sub_worker,
+                sub_indexes,
+                getattr(sw, "gpu_type", None) or getattr(candidate, "gpu_type", None),
+            )
+        )
+    return sizes
+
+
+def _filter_candidates_by_gpu_memory_bands(
+    candidates: List[ModelInstanceScheduleCandidate],
+    placed_bands: Sequence[Tuple[int, int]],
+    all_workers: Sequence[Worker],
+    role: Optional[str],
+    *,
+    narrowed_workers: Optional[Sequence[Worker]] = None,
+) -> Tuple[List[ModelInstanceScheduleCandidate], List[str]]:
+    """Restore full Worker objects on candidates and enforce placed VRAM bands."""
+    if not candidates:
+        return candidates, []
+    workers_by_id = {w.id: w for w in all_workers if getattr(w, "id", None) is not None}
+    narrowed_by_id = {
+        w.id: w for w in (narrowed_workers or ()) if getattr(w, "id", None) is not None
+    }
+    kept: List[ModelInstanceScheduleCandidate] = []
+    for candidate in candidates:
+        worker = getattr(candidate, "worker", None)
+        sizes = (
+            _candidate_gpu_memory_sizes(candidate, workers_by_id, narrowed_by_id)
+            if placed_bands
+            else []
+        )
+        if worker is not None and getattr(worker, "id", None) in workers_by_id:
+            candidate.worker = workers_by_id[worker.id]
+        if not placed_bands:
+            kept.append(candidate)
+            continue
+        if _sizes_match_gpu_memory_bands(sizes, placed_bands):
+            kept.append(candidate)
+    if not kept:
+        return [], [
+            f"No candidate GPUs matched the GPU memory size band for PD role '{role}'."
+        ]
+    return kept, []
+
+
 async def find_candidate(
     session: AsyncSession,
     config: Config,
@@ -1390,6 +2066,8 @@ async def find_candidate(
     group_id: Optional[str] = None,
     resource_view: Optional[ResourceView] = None,
     managed_sglang: bool = False,
+    *,
+    release_read_tx: bool = True,
 ) -> Tuple[Optional[ModelInstanceScheduleCandidate], List[str]]:
     """
     Find a schedule candidate for the model instance.
@@ -1451,7 +2129,14 @@ async def find_candidate(
     # Read here too, and for the third time for the same reason: both of these
     # are properties of the MODEL and its ROLES, and the projection below
     # flattens the roles away.
+    all_workers = workers
     topology = await _group_topology(session, model, group_id, workers)
+    await end_read_transaction(session, enabled=release_read_tx)
+    workers, placed_gpu_memory_bands, gpu_memory_messages = (
+        _filter_pd_role_gpu_memory_homogeneity(
+            model, role, group_id, cpu_only, workers, all_workers, model_instances
+        )
+    )
     anchors = [
         spec.name
         for spec in (model.roles or [])
@@ -1496,6 +2181,7 @@ async def find_candidate(
 
     worker_filter_chain = WorkerFilterChain(filters)
     workers, filter_messages = await worker_filter_chain.filter(workers)
+    filter_messages = gpu_memory_messages + filter_messages
     messages = (
         [str(ListMessageBuilder(filter_messages)) + "\n"] if filter_messages else []
     )
@@ -1522,7 +2208,18 @@ async def find_candidate(
         return None, [f"Failed to initialize {model.backend} candidates selector: {e}"]
 
     # Select candidates.
-    candidates = await candidates_selector.select_candidates(workers)
+    narrowed_workers = _narrow_workers_for_gpu_memory_bands(
+        workers, placed_gpu_memory_bands
+    )
+    candidates = await candidates_selector.select_candidates(narrowed_workers)
+    candidates, candidate_band_messages = _filter_candidates_by_gpu_memory_bands(
+        candidates,
+        placed_gpu_memory_bands,
+        all_workers,
+        role,
+        narrowed_workers=narrowed_workers,
+    )
+    messages.extend(candidate_band_messages)
     if (
         managed_sglang
         and candidates
@@ -1593,6 +2290,7 @@ async def find_candidate(
     )
     if group_scorer is not None:
         candidate_scorers.append(group_scorer)
+    await end_read_transaction(session, enabled=release_read_tx)
     candidates = await CandidateScoreChain(candidate_scorers).score(candidates)
 
     # Pick the highest score candidate.

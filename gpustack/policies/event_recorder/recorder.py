@@ -1,8 +1,32 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from enum import Enum
 from logging import Logger
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional
 from gpustack.schemas.models import Model
+
+_QUIET_SELECTOR_INFO: ContextVar[bool] = ContextVar(
+    "_QUIET_SELECTOR_INFO", default=False
+)
+
+
+@contextmanager
+def quiet_selector_info_logs() -> Iterator[None]:
+    """Downgrade per-probe selector info logs while counting group capacity."""
+    token = _QUIET_SELECTOR_INFO.set(True)
+    try:
+        yield
+    finally:
+        _QUIET_SELECTOR_INFO.reset(token)
+
+
+def log_selector_info(selector_logger: Logger, msg: str, *args) -> None:
+    """Emit selector info at debug while probing a group placement."""
+    if _QUIET_SELECTOR_INFO.get():
+        selector_logger.debug(msg, *args)
+    else:
+        selector_logger.info(msg, *args)
 
 
 class EventLevelEnum(str, Enum):
@@ -45,10 +69,28 @@ class EventCollector:
         self._event_keys[key] = True
 
         if self._event_logger:
-            msg = f"Action: {action}, {message}, {kwargs}, model: {self._model.readable_source}"
             if event_level == EventLevelEnum.ERROR:
-                self._event_logger.error(msg)
+                self._event_logger.error(
+                    "Action: %s, %s, %s, model: %s",
+                    action,
+                    message,
+                    kwargs,
+                    self._model.readable_source,
+                )
             elif event_level == EventLevelEnum.WARNING:
-                self._event_logger.warning(msg)
+                self._event_logger.warning(
+                    "Action: %s, %s, %s, model: %s",
+                    action,
+                    message,
+                    kwargs,
+                    self._model.readable_source,
+                )
             else:
-                self._event_logger.info(msg)
+                log_selector_info(
+                    self._event_logger,
+                    "Action: %s, %s, %s, model: %s",
+                    action,
+                    message,
+                    kwargs,
+                    self._model.readable_source,
+                )
