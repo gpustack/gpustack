@@ -1381,3 +1381,85 @@ async def test_pd_role_scale_out_enforces_band_on_selected_candidate_gpus(
         assert candidate is not None
         assert candidate.worker is w_mixed
         assert [g.index for g in candidate.worker.status.gpu_devices] == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_pd_role_scale_out_disambiguates_overlapping_gpu_indexes_by_gpu_type(
+    harness,
+):
+    from gpustack.schemas.workers import GPUDeviceStatus, MemoryInfo, WorkerStatus
+
+    def _vendor_gpu(index, gpu_type, size_gib):
+        return GPUDeviceStatus(
+            index=index,
+            name="GPU",
+            type=gpu_type,
+            vendor="NVIDIA" if gpu_type == "cuda" else "AMD",
+            memory=MemoryInfo(total=size_gib * 1024**3),
+        )
+
+    def _vendor_worker(worker_id, *gpus):
+        w = _worker()
+        w.id = worker_id
+        w.name = f"worker-{worker_id}"
+        w.status = WorkerStatus(gpu_devices=list(gpus))
+        return w
+
+    w_mixed_vendor = _vendor_worker(
+        1, _vendor_gpu(0, "cuda", 48), _vendor_gpu(0, "rocm", 80)
+    )
+    w_cuda_48 = _vendor_worker(2, _vendor_gpu(0, "cuda", 48))
+    w_rocm_80 = _vendor_worker(3, _vendor_gpu(0, "rocm", 80))
+    fleet = [w_mixed_vendor, w_cuda_48, w_rocm_80]
+
+    pd_model = _pd_model()
+    placed = new_model_instance(
+        10, "pd-prefill-0", pd_model.id, worker_id=w_mixed_vendor.id, gpu_indexes=[0]
+    )
+    placed.gpu_type = "cuda"
+    placed.role = "prefill"
+    placed.group_id = "g1"
+    scaling = new_model_instance(11, "pd-prefill-1", pd_model.id)
+    scaling.role = "prefill"
+    scaling.group_id = "g1"
+
+    harness.selectors["VLLMResourceFitSelector"].seen.clear()
+    _, messages = await scheduler.find_candidate(
+        None,
+        SimpleNamespace(cache_dir=None),
+        pd_model,
+        fleet,
+        [placed, scaling],
+        role="prefill",
+        exclude_instance_id=scaling.id,
+        group_id="g1",
+    )
+
+    seen_workers = harness.selectors["VLLMResourceFitSelector"].seen[-1].workers
+    assert [w.id for w in seen_workers] == [1, 2]
+    narrowed_w1 = seen_workers[0]
+    assert [(g.type, g.index) for g in narrowed_w1.status.gpu_devices] == [("cuda", 0)]
+    assert any("GPU memory size" in msg for msg in messages)
+
+    placed_bands = scheduler._pd_role_placed_gpu_memory_bands(
+        pd_model, "prefill", "g1", False, fleet, [placed, scaling]
+    )
+    assert placed_bands == [(48 * 1024**3, 48 * 1024**3)]
+
+    rocm_candidate = SimpleNamespace(
+        worker=w_mixed_vendor,
+        gpu_type="rocm",
+        gpu_indexes=[0],
+        subordinate_workers=None,
+    )
+    cuda_candidate = SimpleNamespace(
+        worker=w_mixed_vendor,
+        gpu_type="cuda",
+        gpu_indexes=[0],
+        subordinate_workers=None,
+    )
+    kept, post_msgs = scheduler._filter_candidates_by_gpu_memory_bands(
+        [rocm_candidate, cuda_candidate], placed_bands, fleet, "prefill"
+    )
+    assert kept == [cuda_candidate]
+    assert post_msgs == []

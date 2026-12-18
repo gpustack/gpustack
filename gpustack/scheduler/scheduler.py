@@ -2116,7 +2116,9 @@ def placement_worker_filters(
 _GPU_MEMORY_BAND_TOLERANCE = 0.9
 
 
-def _worker_gpu_memory_totals(worker: Optional[Worker]) -> Dict[int, int]:
+def _worker_gpu_memory_totals(
+    worker: Optional[Worker], gpu_type: Optional[str] = None
+) -> Dict[int, int]:
     """Map GPU index to positive total VRAM in bytes for a Worker."""
     devices = (getattr(worker, "status", None) and worker.status.gpu_devices) or []
     return {
@@ -2125,6 +2127,7 @@ def _worker_gpu_memory_totals(worker: Optional[Worker]) -> Dict[int, int]:
         if getattr(gpu, "index", None) is not None
         and getattr(gpu, "memory", None)
         and getattr(gpu.memory, "total", None)
+        and (not gpu_type or getattr(gpu, "type", None) == gpu_type)
     }
 
 
@@ -2146,12 +2149,12 @@ def _assigned_gpu_memory_sizes(
     """Resolve total VRAM of the GPUs bound to or selected for a placement."""
     if worker is None:
         return []
-    totals = _worker_gpu_memory_totals(worker)
+    totals = _worker_gpu_memory_totals(worker, gpu_type=gpu_type)
     if gpu_indexes:
         selected = [totals[idx] for idx in gpu_indexes if idx in totals]
         if selected:
             return selected
-    if gpu_type is not None:
+    if gpu_type:
         devices = (getattr(worker, "status", None) and worker.status.gpu_devices) or []
         typed = [
             gpu.memory.total
