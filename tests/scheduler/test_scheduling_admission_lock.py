@@ -18,6 +18,7 @@ from gpustack.schemas.models import (
     PDModeEnum,
     PDRevisionState,
     RoleSpec,
+    SourceEnum,
 )
 from gpustack.schemas.pd_mode_resolution import PD_EXECUTION_SCHEMA_VERSION
 from gpustack.schemas.workers import (
@@ -571,3 +572,164 @@ async def test_evaluate_and_schedule_group_end_read_tx_before_io(monkeypatch):
             [inst],
         )
     assert events == ["ready_worker_ids", "commit", "port_snapshots", "solve_group"]
+
+
+@pytest.mark.asyncio
+async def test_lock_scheduling_rows_matches_subordinate_vram_owners_in_sqlite():
+    from sqlalchemy.dialects import sqlite
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlmodel import SQLModel
+    from sqlmodel.ext.asyncio.session import AsyncSession
+    from gpustack.schemas.models import (
+        DistributedServers,
+        ModelInstanceSubordinateWorker,
+    )
+
+    model = new_model(1, "pd", replicas=1, cluster_id=1, huggingface_repo_id="org/m")
+    target = new_model_instance(7, "prefill", 1, state=ModelInstanceStateEnum.ANALYZING)
+    target.cluster_id = 1
+    target.source = SourceEnum.HUGGING_FACE
+    target.huggingface_repo_id = "org/m"
+    sub_owner = new_model_instance(
+        99,
+        "other-sub",
+        2,
+        worker_id=1,
+        state=ModelInstanceStateEnum.RUNNING,
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 50 * 1024**3}),
+    )
+    sub_owner.cluster_id = 1
+    sub_owner.source = SourceEnum.HUGGING_FACE
+    sub_owner.huggingface_repo_id = "org/other"
+    sub_owner.distributed_servers = DistributedServers(
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=3,
+                gpu_indexes=[0],
+                computed_resource_claim=ComputedResourceClaim(vram={0: 150 * 1024**3}),
+            )
+        ]
+    )
+    unrelated = new_model_instance(
+        100,
+        "other-unrelated",
+        3,
+        worker_id=1,
+        state=ModelInstanceStateEnum.RUNNING,
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 50 * 1024**3}),
+    )
+    unrelated.cluster_id = 1
+    unrelated.source = SourceEnum.HUGGING_FACE
+    unrelated.huggingface_repo_id = "org/unrelated"
+    unrelated.distributed_servers = DistributedServers(
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=39,
+                gpu_indexes=[0],
+                computed_resource_claim=ComputedResourceClaim(vram={0: 150 * 1024**3}),
+            )
+        ]
+    )
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+
+    captured_sql = []
+    async with AsyncSession(engine, expire_on_commit=False) as db_session:
+        db_session.add_all([target, sub_owner, unrelated])
+        await db_session.commit()
+
+        real_exec = db_session.exec
+
+        async def spying_exec(statement):
+            for dialect in (mysql.dialect(), postgresql.dialect(), sqlite.dialect()):
+                sql = str(
+                    statement.compile(
+                        dialect=dialect, compile_kwargs={"literal_binds": True}
+                    )
+                )
+                if dialect.name in ("mysql", "postgresql"):
+                    assert "FOR UPDATE" in sql
+                assert "subordinate_workers" in sql
+                captured_sql.append((dialect.name, sql))
+            return await real_exec(statement)
+
+        db_session.exec = spying_exec
+        rows = await scheduler._lock_scheduling_rows(db_session, model, set(), {3})
+
+    await engine.dispose()
+    assert {r.id for r in rows} == {7, 99}
+    assert {name for name, _ in captured_sql} == {"mysql", "postgresql", "sqlite"}
+
+
+@pytest.mark.asyncio
+async def test_vram_admission_locks_and_rejects_subordinate_owner_without_extra_snapshot(
+    monkeypatch,
+):
+    from gpustack.schemas.models import (
+        DistributedServers,
+        ModelInstanceSubordinateWorker,
+    )
+
+    worker = _vram_worker(worker_id=3, vram_gib=288)
+    model = new_model(1, "pd", replicas=1, cluster_id=1, huggingface_repo_id="org/m")
+    target = new_model_instance(7, "prefill", 1, state=ModelInstanceStateEnum.ANALYZING)
+    target.cluster_id = 1
+    competing_sub = new_model_instance(
+        99,
+        "other",
+        2,
+        worker_id=1,
+        state=ModelInstanceStateEnum.SCHEDULED,
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 100 * 1024**3}),
+    )
+    competing_sub.cluster_id = 1
+    competing_sub.distributed_servers = DistributedServers(
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=3,
+                gpu_type="cuda",
+                gpu_indexes=[0],
+                computed_resource_claim=ComputedResourceClaim(vram={0: 150 * 1024**3}),
+            )
+        ]
+    )
+    candidate = SimpleNamespace(
+        worker=worker,
+        gpu_type="cuda",
+        gpu_indexes=[0],
+        overcommit=False,
+        computed_resource_claim=ComputedResourceClaim(vram={0: 200 * 1024**3}),
+        subordinate_workers=[],
+    )
+
+    session = SimpleNamespace(
+        rollback=AsyncMock(),
+        exec=AsyncMock(
+            return_value=SimpleNamespace(all=lambda: [target, competing_sub])
+        ),
+    )
+    monkeypatch.setattr(
+        scheduler.Worker, "all_by_ids", AsyncMock(return_value=[worker])
+    )
+    monkeypatch.setattr(ModelInstance, "all_by_field", AsyncMock(return_value=[target]))
+
+    reasons = []
+    # instances=None exercises the single-instance admission path without a pre-solve snapshot.
+    assert (
+        await scheduler._lock_scheduling_admission(
+            session,
+            model,
+            [target],
+            {target.id: candidate},
+            instances=None,
+            reasons=reasons,
+        )
+        is None
+    )
+    session.rollback.assert_awaited_once()
+    assert any("VRAM insufficient" in r for r in reasons)

@@ -1236,6 +1236,15 @@ class GroupCapacity:
         entry = self._worker_offer_cache.get(cache_key)
         if entry is not None:
             cached_limit, cached_offer = entry
+            if cached_offer.unavailable is not None and cached_offer.slots == 0:
+                return OfferSlot(
+                    worker_id=cached_offer.worker_id,
+                    slots=0,
+                    placements=[],
+                    unavailable=cached_offer.unavailable,
+                    notes=list(cached_offer.notes),
+                    claim=cached_offer.claim,
+                )
             if cached_offer.slots >= limit:
                 return OfferSlot(
                     worker_id=cached_offer.worker_id,
@@ -1249,7 +1258,7 @@ class GroupCapacity:
                 return cached_offer
 
         offer = await self._count_offer_slots(projected, [worker], instances, limit)
-        if offer.unavailable is None:
+        if offer.unavailable is None or offer.slots == 0:
             self._worker_offer_cache[cache_key] = (limit, offer)
         return offer
 

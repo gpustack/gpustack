@@ -1358,3 +1358,51 @@ async def test_g_the_tree_is_built_over_one_cluster_not_the_whole_fleet(config):
         "The group needs 4 placements and the cluster has room for 2."
     )
     assert "could not be measured" not in messages[0]
+
+
+@pytest.mark.asyncio
+async def test_group_capacity_caches_unavailable_zero_slot_worker(config):
+    """A persistently unavailable worker (slots=0) is probed once across retries."""
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.scheduler.group_capacity import GroupCapacity
+    from gpustack.scheduler.offer_slot import OfferSlot
+
+    worker = _fleet("H100x8", 1)[0]
+    model = _pd_model(1, 1)
+    cap = GroupCapacity(
+        config,
+        model,
+        [worker],
+        [],
+        resource_view=ResourceView([]),
+    )
+    await cap._eligible_for("prefill")
+    projected = cap._projected["prefill"]
+
+    calls = 0
+
+    async def fake_count(*_a, **_kw):
+        nonlocal calls
+        calls += 1
+        return OfferSlot(
+            worker_id=worker.id,
+            slots=0,
+            placements=[],
+            unavailable="probe error",
+            notes=["probe failed"],
+        )
+
+    cap._count_offer_slots = fake_count
+
+    first = await cap._worker_offer(
+        "prefill", projected, worker, [], limit=2, worker_placed_key=()
+    )
+    second = await cap._worker_offer(
+        "prefill", projected, worker, [], limit=1, worker_placed_key=()
+    )
+
+    assert calls == 1
+    assert first.unavailable == "probe error"
+    assert second.unavailable == "probe error"
+    assert first is not second
+    assert second.notes == ["probe failed"]

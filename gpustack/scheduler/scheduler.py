@@ -8,7 +8,7 @@ from typing import Dict, List, Sequence, Set, Tuple, Optional, Union, Mapping
 from weakref import WeakValueDictionary
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlalchemy import or_
+from sqlalchemy import Text, cast, or_
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.orm import selectinload
@@ -553,10 +553,12 @@ class Scheduler:
         unchanged.
 
         The queue hands over one instance at a time, so the first member of an
-        unplaced group solves for all of them and writes every row. Any sibling
-        already queued before that batch commit is dropped as stale by
-        `_schedule_one`, and a later scale-out finds an already-placed member and
-        falls through to the per-instance path.
+        unplaced group solves for all of them and writes every row. Once that
+        batch commit binds every member, any sibling already queued earlier is
+        dropped as stale by `_schedule_one`; any unplaced sibling dequeued
+        before the commit is serialized by the queue and fenced by
+        `_lock_scheduling_admission`, and a later scale-out finds an
+        already-placed member and falls through to the per-instance path.
         """
         group_instances = [
             i
@@ -1280,40 +1282,14 @@ def _vram_reservations_fit(
     current: Sequence[ModelInstance],
     replaced: Mapping[int, object],
     *,
-    extra_instances: Optional[Sequence[ModelInstance]] = None,
     reasons: Optional[List[str]] = None,
 ) -> bool:
-    seen_ids = set()
-    active: List[ModelInstance] = []
-    for row in current:
-        row_id = getattr(row, "id", None)
-        if row_id is not None:
-            seen_ids.add(row_id)
-        if row_id in replaced or getattr(row, "deleted_at", None) is not None:
-            continue
-        active.append(row)
-    if extra_instances:
-        for row in extra_instances:
-            row_id = getattr(row, "id", None)
-            if (
-                row_id in seen_ids
-                or row_id in replaced
-                or getattr(row, "deleted_at", None) is not None
-            ):
-                continue
-            subordinates = (
-                getattr(
-                    getattr(row, "distributed_servers", None),
-                    "subordinate_workers",
-                    None,
-                )
-                or []
-            )
-            if any(
-                getattr(sw, "worker_id", None) in requested_vram for sw in subordinates
-            ):
-                seen_ids.add(row_id)
-                active.append(row)
+    active = [
+        row
+        for row in current
+        if getattr(row, "id", None) not in replaced
+        and getattr(row, "deleted_at", None) is None
+    ]
 
     view = ResourceView(active)
     for worker_id in sorted(requested_vram):
@@ -1377,6 +1353,32 @@ def _describe_post_lock_failure(
     return None
 
 
+def _subordinate_vram_owner_clause(cluster_id, vram_worker_ids):
+    """Match rows whose subordinate_workers JSON lists any locked VRAM Worker."""
+    subordinate_json = cast(ModelInstance.distributed_servers, Text)
+    worker_matches = [
+        pattern
+        for wid in sorted(vram_worker_ids)
+        for pattern in (
+            subordinate_json.like(f'%"worker_id":{wid},%'),
+            subordinate_json.like(f'%"worker_id":{wid}}}%'),
+            subordinate_json.like(f'%"worker_id": {wid},%'),
+            subordinate_json.like(f'%"worker_id": {wid}}}%'),
+        )
+    ]
+    return (
+        (ModelInstance.cluster_id == cluster_id)
+        & ModelInstance.deleted_at.is_(None)
+        & ModelInstance.worker_id.is_not(None)
+        & ModelInstance.distributed_servers.is_not(None)
+        & (
+            subordinate_json.like('%"subordinate_workers":[{%')
+            | subordinate_json.like('%"subordinate_workers": [{%')
+        )
+        & or_(*worker_matches)
+    )
+
+
 async def _lock_scheduling_rows(session, model, cpu_worker_ids, vram_worker_ids=None):
     if not cpu_worker_ids and not vram_worker_ids:
         return await ModelInstance.all_by_field(
@@ -1398,6 +1400,9 @@ async def _lock_scheduling_rows(session, model, cpu_worker_ids, vram_worker_ids=
             (ModelInstance.cluster_id == model.cluster_id)
             & ModelInstance.worker_id.in_(sorted(vram_worker_ids))
             & ModelInstance.deleted_at.is_(None)
+        )
+        clauses.append(
+            _subordinate_vram_owner_clause(model.cluster_id, vram_worker_ids)
         )
     statement = (
         select(ModelInstance)
@@ -1472,15 +1477,11 @@ async def _lock_scheduling_admission(
             wid = candidate.worker.id
             requested_cpu[wid] = requested_cpu.get(wid, 0) + cpu
     requested_vram = _collect_requested_vram(candidates)
-    vram_worker_ids = (
-        {
-            wid
-            for wid in requested_vram
-            if _worker_has_vram_capacity_info(indexed.get(wid))
-        }
-        if callable(getattr(session, "exec", None))
-        else set()
-    )
+    vram_worker_ids = {
+        wid
+        for wid in requested_vram
+        if _worker_has_vram_capacity_info(indexed.get(wid))
+    }
     locked = await _lock_scheduling_rows(
         session, model, set(requested_cpu), vram_worker_ids
     )
@@ -1498,7 +1499,6 @@ async def _lock_scheduling_admission(
         requested_vram,
         locked,
         candidates,
-        extra_instances=instances,
         reasons=reasons,
     ):
         await session.rollback()
