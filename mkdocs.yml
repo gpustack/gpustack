@@ -259,6 +259,7 @@ nav:
       - API Reference: api-reference.md
       - CLI Reference:
           - Start: cli-reference/start.md
+          - Environment Info: cli-reference/info.md
           - Download Tools: cli-reference/download-tools.md
           - Reload Config: cli-reference/reload-config.md
           - List Images: cli-reference/list-images.md
