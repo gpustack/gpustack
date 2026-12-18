@@ -1203,7 +1203,7 @@ class ModelSpecBase(SQLModel, ModelSource):
         schema_extra={"json_schema_extra": {"deprecated": True}},
     )
 
-    # Extended KV Cache configuration. Maps to vLLM's SimpleCPUOffloadConnector in local
+    # Extended KV Cache configuration. Maps to vLLM's CPU offload connector in local
     # mode (or a cache service in shared mode), and to SGLang's native HiCache
     # (LMCache in shared mode).
     extended_kv_cache: Optional[ExtendedKVCacheConfig] = Field(

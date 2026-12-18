@@ -227,14 +227,14 @@ async def test_unreadable_config_reports_nothing(monkeypatch):
         ("amd", "0.33.0"),
         ("amd", "0.34.0"),
         ("ascend", "0.23.0"),
+        ("ascend", "0.34.0"),
         ("ascend", None),
     ],
 )
-async def test_local_mode_on_simple_cpu_offload_reports_nothing(
+async def test_local_mode_on_native_cpu_offload_reports_nothing(
     monkeypatch, vendor, backend_version
 ):
-    """vLLM local extended KV cache uses SimpleCPUOffloadConnector on Ascend
-    and on CUDA/ROCm >= 0.33.0, which supports vLLM's hybrid memory allocator."""
+    """Both native vLLM connectors support the hybrid memory allocator."""
     _patch_config_unreachable(monkeypatch)
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
@@ -833,48 +833,17 @@ async def test_placed_check_narrows_mixed_device_subordinate_by_gpu_type_and_ind
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "backend_parameters, backend_version, blocked",
+    "backend_parameters, backend_version",
     [
-        # Dual-node Ascend 910B (1 card each): 0.32.0 defaults to Ray -> auto PP=2.
-        (None, "0.32.0", True),
-        # Explicit Ray executor with no explicit tp/pp/dp -> auto PP=2.
-        (["--distributed-executor-backend", "ray"], "0.32.0", True),
-        # Explicit MP on 2x1 cards with no parallelism flags derives DP=2, PP=1.
-        (["--distributed-executor-backend", "mp"], "0.32.0", False),
-        # Underscore alias and last-wins executor precedence match worker behavior.
-        (["--distributed_executor_backend=mp"], "0.32.0", False),
-        (
-            [
-                "--distributed-executor-backend",
-                "ray",
-                "--distributed-executor-backend",
-                "mp",
-            ],
-            "0.32.0",
-            False,
-        ),
-        (
-            [
-                "--distributed-executor-backend",
-                "mp",
-                "--distributed-executor-backend",
-                "ray",
-            ],
-            "0.32.0",
-            True,
-        ),
-        # Explicit TP=2 (hyphen or underscore) skips auto PP -> PP=1.
-        (["--tensor-parallel-size", "2"], "0.32.0", False),
-        (["--tensor_parallel_size=2"], "0.32.0", False),
-        # Version >= 0.33.0 allows auto PP=2.
-        (None, "0.33.0", False),
+        (None, "0.32.0"),
+        (["--distributed-executor-backend", "ray"], "0.34.0"),
+        (["--data-parallel-external-lb"], "0.34.0"),
     ],
 )
-async def test_placed_check_enforces_auto_derived_multinode_pp(
-    backend_parameters, backend_version, blocked
+async def test_placed_cache_check_allows_multinode_parallelism(
+    backend_parameters, backend_version
 ):
-    """Multi-node placements that auto-derive PP > 1 without explicit --pp
-    must enforce the vLLM >= 0.33.0 PP safety floor in post-placement checks."""
+    """Ray can derive PP at launch without invalidating the placement."""
     from gpustack.policies.base import (
         ComputedResourceClaim,
         ModelInstanceScheduleCandidate,
@@ -926,11 +895,7 @@ async def test_placed_check_enforces_auto_derived_multinode_pp(
         candidates_by_role=None,
         backend_families={},
     )
-    if blocked:
-        assert message is not None
-        assert "0.33.0" in message
-    else:
-        assert message is None
+    assert message is None
 
 
 @pytest.mark.asyncio
@@ -957,7 +922,7 @@ async def test_placed_check_enforces_auto_derived_multinode_pp(
             ["--enable-prefix-caching"],
             None,
         ),
-        # Explicit PP=2 in run_command on Ascend 0.32.0 (2 cards, TP=1) -> blocked.
+        # PP in the command or user parameters does not block placement.
         (
             "ascend",
             "cann",
@@ -965,16 +930,15 @@ async def test_placed_check_enforces_auto_derived_multinode_pp(
             "0.32.0",
             "vllm serve {{model_path}} --pipeline-parallel-size=2",
             ["--tensor-parallel-size", "1"],
-            "0.33.0",
+            None,
         ),
-        # User backend_parameters overriding run_command PP=2 to PP=1 wins.
         (
             "ascend",
             "cann",
             "Ascend910B3",
-            "0.32.0",
-            "vllm serve {{model_path}} --pipeline-parallel-size=2",
-            ["--tensor-parallel-size", "2", "--pipeline-parallel-size", "1"],
+            "0.34.0",
+            None,
+            ["--pipeline-parallel-size {{gpu_count}}"],
             None,
         ),
     ],
@@ -1030,6 +994,7 @@ async def test_placed_check_inspects_run_command_with_user_last_wins(
         candidates_by_role=None,
         backend_families={},
     )
+    assert model.backend_parameters == backend_parameters
     if expected is None:
         assert message is None
     else:
@@ -1060,73 +1025,3 @@ def test_narrow_worker_gpus_prefers_strict_intersection_then_index_fallback():
 
     fallback = evaluator._narrow_worker_gpus(worker, [2], "cuda")
     assert [(g.type, g.index) for g in fallback.status.gpu_devices] == [("rocm", 2)]
-
-
-def test_candidate_has_pipeline_parallel_respects_epd_extra_arguments():
-    """EPD deployments fold entrypoint/run_command args into parallelism
-    detection, matching vllm._build_command_args."""
-    from gpustack.policies.base import (
-        ComputedResourceClaim,
-        ModelInstanceScheduleCandidate,
-    )
-    from gpustack.schemas.models import (
-        DisaggregationSpec,
-        ModelInstanceSubordinateWorker,
-    )
-    from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStatus
-
-    def _ascend_worker(wid: int) -> Worker:
-        return Worker(
-            id=wid,
-            name=f"worker-{wid}",
-            labels={"os": "linux", "arch": "arm64"},
-            status=WorkerStatus(
-                gpu_devices=[
-                    GPUDeviceStatus(
-                        vendor="ascend",
-                        type="cann",
-                        index=0,
-                        name="Ascend910B3",
-                        arch_family="Ascend910B3",
-                    )
-                ]
-            ),
-        )
-
-    w1, w2 = _ascend_worker(1), _ascend_worker(2)
-    candidate = ModelInstanceScheduleCandidate(
-        worker=w1,
-        gpu_type="cann",
-        gpu_indexes=[0],
-        computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
-        subordinate_workers=[
-            ModelInstanceSubordinateWorker(
-                worker_id=2,
-                gpu_type="cann",
-                gpu_indexes=[0],
-                computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
-            )
-        ],
-    )
-    epd_model = _model(_local(), backend_version="0.32.0")
-    epd_model.backend_parameters = ["--distributed-executor-backend", "ray"]
-    epd_model.disaggregation = DisaggregationSpec(mode="vllm-nixl", topology="epd")
-
-    assert (
-        evaluator._candidate_has_pipeline_parallel(
-            epd_model,
-            candidate,
-            [w1, w2],
-            extra_arguments=["--tensor-parallel-size", "2"],
-        )
-        is False
-    )
-    assert (
-        evaluator._candidate_has_pipeline_parallel(
-            epd_model,
-            candidate,
-            [w1, w2],
-            extra_arguments=None,
-        )
-        is True
-    )
