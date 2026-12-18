@@ -25,6 +25,7 @@ from pydantic import BaseModel
 from gpustack.api.exceptions import ConflictException
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
+from sqlalchemy import func, literal_column
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -5386,6 +5387,71 @@ async def calculate_model_destinations(
     )
 
 
+def _raw_gpu_device_count(raw_status: Any) -> int:
+    """Count gpu_devices entries from a raw JSON status column without
+    hydrating ``WorkerStatus``."""
+    if raw_status is None:
+        return 0
+    if isinstance(raw_status, (str, bytes, bytearray)):
+        try:
+            raw_status = json.loads(raw_status)
+        except (TypeError, ValueError) as e:
+            logger.warning("Failed to parse raw worker status JSON: %s", e)
+            return 0
+    if isinstance(raw_status, dict):
+        devices = raw_status.get("gpu_devices")
+        return len(devices) if isinstance(devices, list) else 0
+    devices = getattr(raw_status, "gpu_devices", None)
+    return len(devices) if devices else 0
+
+
+async def _load_worker_pool_counts(
+    session: AsyncSession, worker_pool_id: int
+) -> Tuple[int, int]:
+    """Compute (workers, ready_workers) for a worker pool without hydrating Worker rows."""
+    res = await session.exec(
+        select(Worker.state).where(Worker.worker_pool_id == worker_pool_id)
+    )
+    states = res.all() if res is not None else []
+    if not isinstance(states, list):
+        return 0, 0
+    total = len(states)
+    ready = sum(
+        1 for st in states if getattr(st, "value", st) == WorkerStateEnum.READY.value
+    )
+    return total, ready
+
+
+async def _load_cluster_summary_counts(
+    session: AsyncSession, cluster_id: int
+) -> Tuple[int, int, int, int]:
+    """Compute (workers, ready_workers, gpus, models) for a cluster using
+    lightweight column projections instead of eager-loading full Worker/Model ORM rows.
+    """
+    worker_res = await session.exec(
+        select(Worker.state, literal_column("workers.status")).where(
+            Worker.cluster_id == cluster_id
+        )
+    )
+    rows = worker_res.all() if worker_res is not None else []
+    if not isinstance(rows, list):
+        rows = []
+    total_workers = len(rows)
+    ready_workers = 0
+    total_gpus = 0
+    for st, raw_status in rows:
+        if getattr(st, "value", st) == WorkerStateEnum.READY.value:
+            ready_workers += 1
+        total_gpus += _raw_gpu_device_count(raw_status)
+
+    model_res = await session.exec(
+        select(func.count(Model.id)).where(Model.cluster_id == cluster_id)
+    )
+    raw_models = model_res.one() if model_res is not None else 0
+    total_models = raw_models if isinstance(raw_models, int) else 0
+    return total_workers, ready_workers, total_gpus, total_models
+
+
 class WorkerController:
     def __init__(self, cfg: Config):
         self._provisioning = WorkerProvisioningController(cfg)
@@ -5794,10 +5860,16 @@ class WorkerController:
                 worker_pool = await WorkerPool.one_by_id(
                     session,
                     worker.worker_pool_id,
-                    options=[selectinload(WorkerPool.pool_workers)],
                 )
                 if worker_pool is not None:
-                    copied_pool = WorkerPool(**worker_pool.model_dump())
+                    pool_workers, pool_ready = await _load_worker_pool_counts(
+                        session, worker.worker_pool_id
+                    )
+                    copied_pool = WorkerPool(
+                        **worker_pool.model_dump(exclude={"workers", "ready_workers"}),
+                        workers=pool_workers,
+                        ready_workers=pool_ready,
+                    )
                     await event_bus.publish(
                         copied_pool.__class__.__name__.lower(),
                         Event(
@@ -5809,13 +5881,23 @@ class WorkerController:
                 cluster = await Cluster.one_by_id(
                     session,
                     worker.cluster_id,
-                    options=[
-                        selectinload(Cluster.cluster_workers),
-                        selectinload(Cluster.cluster_models),
-                    ],
                 )
                 if cluster is not None:
-                    copied_cluster = Cluster(**cluster.model_dump())
+                    (
+                        cluster_workers,
+                        cluster_ready,
+                        cluster_gpus,
+                        cluster_models,
+                    ) = await _load_cluster_summary_counts(session, worker.cluster_id)
+                    copied_cluster = Cluster(
+                        **cluster.model_dump(
+                            exclude={"workers", "ready_workers", "gpus", "models"}
+                        ),
+                        workers=cluster_workers,
+                        ready_workers=cluster_ready,
+                        gpus=cluster_gpus,
+                        models=cluster_models,
+                    )
                     await event_bus.publish(
                         copied_cluster.__class__.__name__.lower(),
                         Event(
@@ -7290,16 +7372,27 @@ class ClusterController:
         cluster: Cluster = event.data
         if not cluster:
             return
+        if cluster.provider in (
+            ClusterProvider.Kubernetes,
+            ClusterProvider.Docker,
+        ):
+            return
         async with async_session() as session:
-            cluster: Cluster = await Cluster.one_by_id(
-                session, cluster.id, options=[selectinload(Cluster.cluster_workers)]
-            )
-            if not cluster or cluster.provider in [
+            cluster: Cluster = await Cluster.one_by_id(session, cluster.id)
+            if not cluster or cluster.provider in (
                 ClusterProvider.Kubernetes,
                 ClusterProvider.Docker,
-            ]:
+            ):
                 return
-            if cluster.workers == 0 and cluster.state != ClusterStateEnum.PENDING:
+            result = await session.exec(
+                select(func.count(Worker.id)).where(Worker.cluster_id == cluster.id)
+            )
+            worker_count = result.one()
+            if (
+                isinstance(worker_count, int)
+                and worker_count == 0
+                and cluster.state != ClusterStateEnum.PENDING
+            ):
                 cluster.state = ClusterStateEnum.PENDING
                 cluster.state_message = (
                     "No workers have been provisioned for this cluster yet."

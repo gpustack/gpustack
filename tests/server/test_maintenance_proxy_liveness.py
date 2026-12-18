@@ -55,7 +55,9 @@ def proxy_liveness(monkeypatch):
         Worker,
         'all',
         AsyncMock(
-            side_effect=lambda session: [row.model_copy(deep=True) for row in rows]
+            side_effect=lambda session, **kwargs: [
+                row.model_copy(deep=True) for row in rows
+            ]
         ),
     )
     monkeypatch.setattr(
@@ -68,7 +70,7 @@ def proxy_liveness(monkeypatch):
         ),
     )
 
-    async def save(changed):
+    async def save(changed, **_kwargs):
         if changed:
             writes.append([row.model_dump() for row in changed])
 

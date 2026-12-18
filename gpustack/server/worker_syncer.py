@@ -3,6 +3,8 @@ import logging
 import aiohttp
 from typing import Callable, Optional
 
+from sqlalchemy.orm import defer
+
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.server.db import async_session
@@ -55,7 +57,9 @@ class WorkerSyncer:
         Sync workers' states by checking their reachability and readiness.
         """
         async with async_session() as session:
-            all_workers = await Worker.all(session)
+            # Defer heavy JSON status; rows are detached after exit and this
+            # pass only inspects state/heartbeat/reachability/token fields.
+            all_workers = await Worker.all(session, options=[defer(Worker.status)])
 
         if not all_workers:
             return
@@ -101,6 +105,9 @@ class WorkerSyncer:
         for worker in state_changed_workers:
             if worker and worker.state in state_to_worker_name:
                 should_update_workers.append(worker)
+
+        if not should_update_workers:
+            return
 
         async with async_session() as session:
             current = await Worker.all_by_ids(
