@@ -1,0 +1,9 @@
+- backend: vLLM
+  backend_version: '>=0.23.0'
+  quantization: bf16
+  hardware:
+  - 810e
+  - m890
+  gpu_count: 1
+  backend_parameters:
+  - --tensor-parallel-size=1

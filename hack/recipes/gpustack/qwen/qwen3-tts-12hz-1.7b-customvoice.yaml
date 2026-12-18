@@ -1,0 +1,9 @@
+- backend: vLLM
+  backend_version: '>=0.30.0'
+  quantization: bf16
+  hardware:
+  - ascend_910b
+  - ascend_910c
+  gpu_count: 1
+  backend_parameters:
+  - --omni

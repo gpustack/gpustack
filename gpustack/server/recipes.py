@@ -78,6 +78,7 @@ from gpustack.server.recipe_titles import title_variants
 from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStateEnum
 from gpustack.utils.model_catalog import filter_specs_by_gpu
 from gpustack.utils.recipes import (
+    MAINTAINED_RECIPE_SOURCE,
     MODELSLIM,
     MODELSLIM_DESCRIPTION,
     declares_quantization,
@@ -214,14 +215,27 @@ class RecipeIndex:
             key=lambda r: (r.model_created_at or r.first_synced_at or date.min, r.name),
             reverse=True,
         ):
-            rid = recipe_id(recipe.name)
-            if index._id_taken(rid, recipe.name):
-                continue
-            index._add_recipe(rid, recipe)
-            index.upstream_only.append(rid)
+            index._add_standalone_recipe(recipe)
         for recipe in index.recipes.values():
             recipe._catalog_on_modelscope = modelscope
         return index
+
+    def _add_standalone_recipe(self, recipe: Recipe) -> None:
+        # Catalog-only profiles carry no model card. Standalone profiles have
+        # their own hub page even when the active catalog omits that checkpoint.
+        if (
+            not recipe.home
+            and recipe.variants
+            and all(
+                v.origin.source == MAINTAINED_RECIPE_SOURCE for v in recipe.variants
+            )
+        ):
+            return
+        rid = recipe_id(recipe.name)
+        if self._id_taken(rid, recipe.name):
+            return
+        self._add_recipe(rid, recipe)
+        self.upstream_only.append(rid)
 
     def _add_catalog_recipe(self, rid: str, recipe: Recipe, all_specs: bool) -> None:
         if not recipe.variants:

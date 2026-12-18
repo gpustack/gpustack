@@ -1,0 +1,25 @@
+- backend: vLLM
+  backend_version: '>=0.23.0'
+  quantization: bf16
+  hardware:
+  - 810e
+  - m890
+  gpu_count: 1
+  backend_parameters:
+  - --tensor-parallel-size=1
+  - --trust-remote-code
+  - --logits-processors=vllm.model_executor.models.deepseek_ocr:NGramPerReqLogitsProcessor
+  - --mm-processor-cache-gb=0
+- backend: vLLM
+  backend_version: '>=0.27.1'
+  quantization: bf16
+  hardware:
+  - ascend_910b
+  - ascend_910c
+  gpu_count: 1
+  backend_parameters:
+  - --tensor-parallel-size=1
+  - --trust-remote-code
+  - --logits-processors=vllm.model_executor.models.deepseek_ocr:NGramPerReqLogitsProcessor
+  - --mm-processor-cache-gb=0
+  - --dtype=bfloat16

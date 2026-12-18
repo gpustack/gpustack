@@ -1,0 +1,10 @@
+- backend: SGLang
+  backend_version: '>=0.5.23'
+  quantization: fp8
+  hardware:
+  - 810e
+  - m890
+  gpu_count: 1
+  backend_parameters:
+  - --tp-size=1
+  - --disable-piecewise-cuda-graph
