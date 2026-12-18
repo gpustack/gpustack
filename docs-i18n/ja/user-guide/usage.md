@@ -118,6 +118,10 @@ GPU と CPU のインスタンス稼働時間です。KPI は、**GPU 時間**�
 
 フィルターは、**日付範囲**、**リソースの種類**（GPU Instance / Storage）、**イベントの種類**、**リソース名**のあいまい検索です。
 
+`GET /v2/usage/resource-events` は `page=1` から始まり、既定値は `perPage=50` です。
+`page` が 1 未満の場合、または `perPage` が 1～10,000 の範囲外の場合、API は HTTP 422 を返します。
+これまで一度に 10,000 件を超えるイベントを要求していたクライアントでは、`perPage=10000` に設定し、`pagination.totalPage` に達するまで `page` を 1 ずつ増やしてください。
+
 ## タイムゾーン { #timezone }
 
 Usage ページのすべての日付と時刻（トレンドの集計期間、**最終利用**、リソースイベントの時刻）は、設定可能な単一の**集計タイムゾーン**で表示されます。これにより、すべてのタブが同じ暦の境界にそろいます。Server の環境変数 `GPUSTACK_TIMEZONE` で制御します（従来の `GPUSTACK_USAGE_ROLLUP_TIMEZONE` も非推奨の別名として機能します）。既定値は Server の OS のローカルタイムゾーンです。夏時間の注意を含む詳細は、[環境変数](../environment-variables.md#usage-tracking-configuration)を参照してください。

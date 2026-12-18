@@ -21,6 +21,7 @@ from datetime import date, datetime, timedelta
 from functools import partial
 from math import ceil
 from typing import (
+    Annotated,
     Any,
     AsyncIterator,
     Dict,
@@ -33,7 +34,7 @@ from typing import (
     Union,
 )
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 from sqlalchemy import Select, and_, case, desc, func, literal_column, or_, tuple_
 from sqlmodel import select
@@ -2484,8 +2485,8 @@ async def resource_events(  # noqa: C901
     creator_ids: Optional[str] = None,
     organization_ids: Optional[str] = None,
     user_group_ids: Optional[str] = None,
-    page: int = 1,
-    perPage: int = 50,
+    page: Annotated[int, Query(ge=1)] = 1,
+    perPage: Annotated[int, Query(ge=1, le=10000)] = 50,
 ):
     effective_scope = _resolve_effective_scope(user, ctx, scope)
     org_id = ctx.current_principal_id if ctx is not None else None
@@ -2546,13 +2547,17 @@ async def resource_events(  # noqa: C901
     count_stmt = select(func.count()).select_from(stmt.subquery())
     total = (await session.exec(count_stmt)).first() or 0
 
-    rows = (
-        await session.exec(
-            stmt.order_by(desc(ResourceEvent.occurred_at))
-            .offset((page - 1) * perPage)
-            .limit(perPage)
-        )
-    ).all()
+    # An out-of-range page is empty even if its offset exceeds the SQL integer range.
+    offset = (page - 1) * perPage
+    rows = []
+    if offset < total:
+        rows = (
+            await session.exec(
+                stmt.order_by(desc(ResourceEvent.occurred_at))
+                .offset(offset)
+                .limit(perPage)
+            )
+        ).all()
 
     aware_tz = resolve_rollup_tz()  # resolved once, not per row
     return {
