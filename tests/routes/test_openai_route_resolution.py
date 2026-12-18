@@ -131,6 +131,8 @@ async def test_proxy_preserves_api_path_and_selects_rank_owner(
             id=2 if managed else 1,
             ip='10.0.0.2',
             deleted_at='deleted' if deleted else None,
+            proxy_mode=None,
+            proxy_address=None,
         )
     )
     monkeypatch.setattr(openai_route.WorkerService, 'get_by_id', get_worker)
