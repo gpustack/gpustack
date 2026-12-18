@@ -1543,7 +1543,6 @@ def test_apply_managed_router_preserves_spaces_and_quotes_in_model_name():
     """Shell-quoting `run_command` keeps deployment names with spaces or
     apostrophes as a single `--model-id` argument after `shlex.split`."""
     import shlex
-    from unittest.mock import patch
 
     from gpustack.schemas.models import (
         BackendEnum,
@@ -1581,17 +1580,13 @@ def test_apply_managed_router_preserves_spaces_and_quotes_in_model_name():
         "runner_image": "gpustack/runner:cuda13.0-sglang1.0.0",
     }
 
-    with patch(
-        "gpustack.worker.sglang_pd_router.validate_sglang_peer_readiness",
-        return_value=None,
-    ):
-        projected = apply_managed_router(
-            role_effective_model(model, "router"),
-            "router",
-            peers=peers,
-            variables=variables,
-            backend_version="1.0.0",
-        )
+    projected = apply_managed_router(
+        role_effective_model(model, "router"),
+        "router",
+        peers=peers,
+        variables=variables,
+        backend_version="1.0.0",
+    )
 
     argv = shlex.split(projected.run_command)
     idx = argv.index("--model-id")

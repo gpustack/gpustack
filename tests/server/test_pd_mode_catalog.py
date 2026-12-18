@@ -1398,13 +1398,31 @@ def test_sglang_router_variant_selection_handles_versions_and_runner_images():
     ]
     assert mode.router_for_model(modern_by_image).entrypoint == ["sgl-router"]
 
-    # Custom version suffixes normalize before range matching.
+    # Custom version suffixes (including patched labels) normalize before
+    # range matching.
     assert mode.router_for_version("0.5.23-custom").entrypoint == [
         "python3",
         "-m",
         "sglang_router.launch_router",
     ]
+    assert mode.router_for_version("0.5.23-patched-custom").entrypoint == [
+        "python3",
+        "-m",
+        "sglang_router.launch_router",
+    ]
     assert mode.router_for_version("1.0.0-custom").entrypoint == ["sgl-router"]
+
+    # Digest-pinned runner references still parse their service version.
+    digest_pinned = SimpleNamespace(
+        backend_version=None,
+        image_name="gpustack/runner:cuda13.0-sglang0.5.23@sha256:0123456789abcdef",
+        roles=[],
+    )
+    assert mode.router_for_model(digest_pinned).entrypoint == [
+        "python3",
+        "-m",
+        "sglang_router.launch_router",
+    ]
 
     # Explicit runner image takes priority over declared backend_version.
     explicit_image_over_version = SimpleNamespace(
@@ -1462,6 +1480,39 @@ def test_sglang_router_variant_selection_handles_versions_and_runner_images():
         "sglang_router.launch_router",
     ]
 
+    # Router and model declared versions take precedence over prefill/decode
+    # image overrides when neither router nor model specifies an image.
+    model_version_over_engine_image = SimpleNamespace(
+        backend_version="1.0.0",
+        image_name=None,
+        roles=[
+            SimpleNamespace(
+                name="prefill",
+                backend_version=None,
+                image_name="gpustack/runner:cuda13.0-sglang0.5.23",
+            ),
+            SimpleNamespace(name="router", backend_version=None, image_name=None),
+        ],
+    )
+    router_version_over_engine_image = SimpleNamespace(
+        backend_version=None,
+        image_name=None,
+        roles=[
+            SimpleNamespace(
+                name="prefill",
+                backend_version=None,
+                image_name="gpustack/runner:cuda13.0-sglang0.5.23",
+            ),
+            SimpleNamespace(name="router", backend_version="1.0.0", image_name=None),
+        ],
+    )
+    assert mode.router_for_model(model_version_over_engine_image).entrypoint == [
+        "sgl-router"
+    ]
+    assert mode.router_for_model(router_version_over_engine_image).entrypoint == [
+        "sgl-router"
+    ]
+
 
 def test_sglang_router_variants_drift_fails_the_load():
     document = _document(
@@ -1517,3 +1568,77 @@ def test_dynamic_membership_requires_a_launched_api():
 
     with pytest.raises(ValidationError, match="membership API"):
         PDRouter(protocol="user_provided", membership_update="dynamic")
+
+
+@pytest.mark.parametrize(
+    "bad_range",
+    ["", "   ", "not-a-version", ">=0.5.0,<bad", "<1.0.0,"],
+)
+def test_router_variant_rejects_invalid_backend_versions(bad_range):
+    from pydantic import ValidationError
+
+    from gpustack.schemas.pd_modes import PDRouterVariant
+
+    with pytest.raises(ValidationError, match="invalid backend_versions range"):
+        PDRouterVariant(
+            backend_versions=bad_range,
+            router=PDRouter(protocol="user_provided"),
+        )
+
+
+def test_router_template_port_validation_is_scoped_per_variant():
+    """A router cannot reference a port band declared only on another variant."""
+    document = _document(
+        [
+            {
+                "name": PDModeEnum.SGLANG_MOONCAKE.value,
+                "backends": [BackendEnum.SGLANG.value],
+                "router": {
+                    "protocol": "same_dispatch",
+                    "entrypoint": ["sgl-router"],
+                    "connection_args": [
+                        "--host",
+                        "{{worker_ip}}",
+                        "--prometheus-port",
+                        "{{ports.prometheus}}",
+                    ],
+                    "peers": {"style": "sglang_worker_urls"},
+                    "health_path": "/readyz",
+                },
+                "router_variants": [
+                    {
+                        "backend_versions": "<1.0.0",
+                        "router": {
+                            "protocol": "same_dispatch",
+                            "entrypoint": [
+                                "python3",
+                                "-m",
+                                "sglang_router.launch_router",
+                            ],
+                            "ports": [
+                                {
+                                    "name": "prometheus",
+                                    "count": 1,
+                                    "inject_to": "args",
+                                }
+                            ],
+                            "connection_args": [
+                                "--host",
+                                "{{worker_ip}}",
+                                "--prometheus-port",
+                                "{{ports.prometheus}}",
+                            ],
+                            "peers": {"style": "repeated_flag"},
+                            "health_path": "/health",
+                        },
+                    }
+                ],
+            }
+        ]
+    )
+
+    with pytest.raises(
+        PDModeCatalogError,
+        match="references a port band nothing in this mode allocates",
+    ):
+        parse_pd_mode_catalog(document)

@@ -2,7 +2,7 @@ import re
 from enum import Enum
 from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple, Union
 
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, field_validator, model_validator
 
 from gpustack.schemas.gpu_filters import GPUFilters
 
@@ -852,23 +852,64 @@ class PDRouterVariant(BaseModel):
     backend_versions: str
     router: PDRouter
 
+    @field_validator("backend_versions")
+    @classmethod
+    def check_backend_versions(cls, value: str) -> str:
+        from packaging import version as pkg_version
+
+        conditions = [cond.strip() for cond in value.split(",")]
+        if not value.strip() or any(not cond for cond in conditions):
+            raise ValueError(f"invalid backend_versions range {value!r}")
+        for cond in conditions:
+            for prefix in (">=", "<=", ">", "<"):
+                if cond.startswith(prefix):
+                    cond = cond[len(prefix) :].strip()
+                    break
+            try:
+                pkg_version.parse(cond)
+            except Exception as exc:
+                raise ValueError(
+                    f"invalid backend_versions range {value!r}: {exc}"
+                ) from exc
+        return value
+
+
+_LEADING_VERSION_RE = re.compile(r"^v?(\d+(?:\.\d+)+)")
+
 
 def _normalize_router_version(version_str: str) -> str:
-    """Strip the GPUStack ``-custom`` suffix before PEP 440 range matching."""
+    """Normalize a backend version key before PEP 440 range matching.
+
+    Strips a trailing ``-custom`` suffix and, when the remainder is still not
+    PEP 440 (e.g. ``0.5.23-patched-custom``), extracts a leading numeric
+    release prefix. Arbitrary non-version custom ``InferenceBackend`` keys
+    (e.g. ``legacy-custom``) cannot be resolved without database/backend-config
+    lookup and fall back to the mode's default router variant.
+    """
+    from packaging import version as pkg_version
+
     value = str(version_str).strip()
     if value.lower().endswith("-custom"):
-        return value[:-7]
-    return value
+        value = value[:-7]
+    try:
+        pkg_version.parse(value)
+        return value
+    except Exception:
+        match = _LEADING_VERSION_RE.match(value)
+        if match:
+            return match.group(1)
+        return value
 
 
 def _service_version_from_runner_image(image: str) -> Optional[str]:
     """Extract the engine service version from a GPUStack runner image tag."""
     from gpustack_runner import DockerImage, parse_image
 
+    image_ref = str(image).split("@", 1)[0]
     try:
-        parsed = DockerImage.from_string(str(image))
+        parsed = DockerImage.from_string(image_ref)
         if parsed is None:
-            parts = parse_image(str(image))
+            parts = parse_image(image_ref)
             if parts and len(parts) >= 4 and parts[2] == "runner" and parts[3]:
                 parsed = DockerImage.from_string(f"gpustack/runner:{parts[3]}")
     except Exception:
@@ -878,18 +919,41 @@ def _service_version_from_runner_image(image: str) -> Optional[str]:
     return None
 
 
+def _engine_roles_version(
+    role_by_name: Dict[Any, Any],
+    *,
+    inspect_images: bool,
+) -> Optional[str]:
+    if inspect_images:
+        for name in ("prefill", "decode"):
+            role = role_by_name.get(name)
+            role_image = getattr(role, "image_name", None) if role is not None else None
+            if role_image:
+                version = _service_version_from_runner_image(role_image)
+                if version:
+                    return version
+    for name in ("prefill", "decode"):
+        role = role_by_name.get(name)
+        role_ver = getattr(role, "backend_version", None) if role is not None else None
+        if role_ver:
+            return str(role_ver)
+    return None
+
+
 def pd_model_backend_version(
     model: Any,
     backend_version: Optional[str] = None,
 ) -> Optional[str]:
     """Resolve the engine version used to select a PD mode's router variant.
 
-    Explicit runner images take priority over declared versions, matching
-    image resolution precedence. Within each tier, a router-role override
-    takes precedence over the model-level value, followed by prefill/decode
-    role overrides. When a router or model image is explicitly set to a
-    non-runner (opaque) image, lower-priority images are skipped and declared
-    versions are used instead.
+    Precedence mirrors router image and version inheritance:
+    1. Explicit ``router.image_name`` (or ``model.image_name`` when the router
+       role does not override the image), parsed from runner image tags. If
+       explicitly set to a non-runner (opaque) image, lower-priority images are
+       skipped in favor of declared versions.
+    2. Declared ``router.backend_version``, then ``model.backend_version``.
+    3. Fallback to ``prefill``/``decode`` role ``image_name`` (only when neither
+       router nor model specifies an image) and ``backend_version``.
     """
     if backend_version:
         return str(backend_version)
@@ -912,31 +976,14 @@ def pd_model_backend_version(
         version = _service_version_from_runner_image(model_image)
         if version:
             return version
-    else:
-        for name in ("prefill", "decode"):
-            role = role_by_name.get(name)
-            role_image = getattr(role, "image_name", None) if role is not None else None
-            if role_image:
-                version = _service_version_from_runner_image(role_image)
-                if version:
-                    return version
-    candidates = [
-        (
-            getattr(router_role, "backend_version", None)
-            if router_role is not None
-            else None
-        ),
-        getattr(model, "backend_version", None),
-        *(
-            getattr(role_by_name[name], "backend_version", None)
-            for name in ("prefill", "decode")
-            if name in role_by_name
-        ),
-    ]
-    for candidate in candidates:
-        if candidate:
-            return str(candidate)
-    return None
+    for obj in (router_role, model):
+        ver = getattr(obj, "backend_version", None) if obj is not None else None
+        if ver:
+            return str(ver)
+    return _engine_roles_version(
+        role_by_name,
+        inspect_images=not router_image and not model_image,
+    )
 
 
 class PDTensorParallelPairingEnum(str, Enum):
@@ -1200,10 +1247,15 @@ class PDMode(BaseModel):
         {{roles.<role>...}} names a role the mode declares.
         """
         declared_roles = set(self.roles)
-        allocated = {
-            port.name for holder in self._holders_only() for port in holder.ports
-        }
-        for scope, holder in self._holders():
+        role_ports = {port.name for role in self.roles.values() for port in role.ports}
+        scoped_holders = [
+            (f"role '{name}'", role, role_ports) for name, role in self.roles.items()
+        ]
+        for scope, router in self.all_routers():
+            scoped_holders.append(
+                (scope, router, role_ports | {port.name for port in router.ports})
+            )
+        for scope, holder, allocated in scoped_holders:
             for occurrence in iter_placeholders(holder):
                 if not _PLACEHOLDER.match(occurrence):
                     raise ValueError(
@@ -1270,9 +1322,7 @@ class PDMode(BaseModel):
         its ``bootstrap_port``, and every request routed to that member would
         hang with nothing anywhere saying why.
         """
-        allocated = {
-            port.name for holder in self._holders_only() for port in holder.ports
-        }
+        allocated = {port.name for role in self.roles.values() for port in role.ports}
         for scope, router in self.all_routers():
             if not router.membership_api.body:
                 continue
@@ -1287,15 +1337,6 @@ class PDMode(BaseModel):
                             "references a port band nothing in this mode allocates"
                         )
         return self
-
-    def _holders(self):
-        for name, role in self.roles.items():
-            yield f"role '{name}'", role
-        for scope, router in self.all_routers():
-            yield scope, router
-
-    def _holders_only(self):
-        return [holder for _, holder in self._holders()]
 
 
 class PDModeCatalog(BaseModel):
