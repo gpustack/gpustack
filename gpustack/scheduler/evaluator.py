@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 from contextvars import ContextVar
 import hashlib
 import json
@@ -54,6 +55,10 @@ from gpustack import envs
 from gpustack.routes.models import validate_model_in
 from gpustack.policies.utils import _CACHED_ESTIMATE_VRAM
 from gpustack.scheduler import port_budget, scheduler
+from gpustack.scheduler.group_schedule import (
+    end_read_transaction,
+    hold_read_transaction,
+)
 from gpustack.scheduler.calculator import (
     _CACHED_PRETRAINED_CONFIG,
     get_pretrained_config_with_workers,
@@ -311,8 +316,11 @@ async def evaluate_models(
             retiring_by_worker=retiring_by_worker,
         )
 
-    tasks = [evaluate(model) for model in model_specs]
-    results = await asyncio.gather(*tasks)
+    await end_read_transaction(session)
+    scope = hold_read_transaction() if len(model_specs) > 1 else nullcontext()
+    with scope:
+        tasks = [evaluate(model) for model in model_specs]
+        results = await asyncio.gather(*tasks)
     return results
 
 

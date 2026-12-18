@@ -24,6 +24,8 @@ scheduled and are skipped.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import logging
 from typing import Dict, List, Optional, Sequence, Tuple, Mapping
 
@@ -119,11 +121,26 @@ def gather_request(model: Model) -> GatherRequest:
     return GatherRequest()
 
 
+_SUPPRESS_READ_TX_RELEASE: ContextVar[bool] = ContextVar(
+    "gpustack_suppress_read_tx_release", default=False
+)
+
+
+@contextmanager
+def hold_read_transaction():
+    """Prevent nested helpers from committing a caller-owned shared session."""
+    token = _SUPPRESS_READ_TX_RELEASE.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_READ_TX_RELEASE.reset(token)
+
+
 async def end_read_transaction(
     session: Optional[AsyncSession], *, enabled: bool = True
 ) -> None:
     """End an active read-only transaction before slow I/O or placement search."""
-    if not enabled:
+    if not enabled or _SUPPRESS_READ_TX_RELEASE.get():
         return
     in_tx = getattr(session, "in_transaction", None)
     if callable(in_tx) and in_tx() is True:

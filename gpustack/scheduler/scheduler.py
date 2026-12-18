@@ -780,7 +780,6 @@ class Scheduler:
                         is not None,
                         group_id=getattr(model_instance, "group_id", None),
                         families_by_owner=families_by_owner,
-                        release_read_tx=True,
                     )
                 except Exception as e:
                     if group_path:
@@ -2179,7 +2178,7 @@ async def find_candidate(
     backend_families: Optional[Mapping[str, str]] = None,
     families_by_owner: Optional[ScopedBackendFamilies] = None,
     retiring_by_worker: Optional[Mapping[int, Set[int]]] = None,
-    release_read_tx: bool = False,
+    release_read_tx: bool = True,
 ) -> Tuple[Optional[ModelInstanceScheduleCandidate], List[str]]:
     """
     Find a schedule candidate for the model instance.

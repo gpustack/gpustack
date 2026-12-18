@@ -736,10 +736,19 @@ async def test_vram_admission_locks_and_rejects_subordinate_owner_without_extra_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("release_read_tx", [False, True])
-async def test_find_candidate_releases_read_tx_only_when_requested(
-    monkeypatch, release_read_tx
+@pytest.mark.parametrize(
+    "release_read_tx,hold_tx,expected_released,expected_commits",
+    [
+        (None, False, True, 2),
+        (True, False, True, 2),
+        (False, False, False, 0),
+        (True, True, False, 0),
+    ],
+)
+async def test_find_candidate_releases_read_tx_by_default_and_honors_suppression(
+    monkeypatch, release_read_tx, hold_tx, expected_released, expected_commits
 ):
+    from contextlib import nullcontext
     from gpustack.policies.resource_view import ResourceView
 
     class TrackingSession:
@@ -796,19 +805,93 @@ async def test_find_candidate_releases_read_tx_only_when_requested(
         AsyncMock(return_value=None),
     )
 
-    await scheduler.find_candidate(
-        session,
-        SimpleNamespace(cache_dir=None),
-        model,
-        [worker],
-        [],
-        resource_view=ResourceView([]),
-        backend_families={},
-        release_read_tx=release_read_tx,
-    )
+    kwargs = {}
+    if release_read_tx is not None:
+        kwargs["release_read_tx"] = release_read_tx
+    scope = group_schedule.hold_read_transaction() if hold_tx else nullcontext()
+    with scope:
+        await scheduler.find_candidate(
+            session,
+            SimpleNamespace(cache_dir=None),
+            model,
+            [worker],
+            [],
+            resource_view=ResourceView([]),
+            backend_families={},
+            **kwargs,
+        )
 
     assert tx_events == [
-        ("filter", not release_read_tx),
-        ("score", not release_read_tx),
+        ("filter", not expected_released),
+        ("score", not expected_released),
     ]
-    assert session.commits == (2 if release_read_tx else 0)
+    assert session.commits == expected_commits
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spec_count", [1, 2])
+async def test_evaluate_models_holds_shared_session_tx_only_for_concurrent_batch(
+    monkeypatch, spec_count
+):
+    from gpustack.scheduler import evaluator
+    from gpustack.schemas.model_evaluations import ModelSpec
+
+    class TrackingSession:
+        def __init__(self):
+            self._in_tx = True
+            self.commits = 0
+
+        def in_transaction(self):
+            return self._in_tx
+
+        async def commit(self):
+            self.commits += 1
+            self._in_tx = False
+
+    session = TrackingSession()
+    specs = [
+        ModelSpec(
+            name=f"m-{i}",
+            source="huggingface",
+            huggingface_repo_id=f"org/m-{i}",
+        )
+        for i in range(spec_count)
+    ]
+
+    monkeypatch.setattr(evaluator.Worker, "all_by_fields", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        evaluator.ModelInstance, "all_by_fields", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        evaluator.scheduler,
+        "resolve_scheduling_backend_families",
+        AsyncMock(return_value={}),
+    )
+    monkeypatch.setattr(
+        evaluator.scheduler,
+        "prioritize_workers_with_model_files",
+        AsyncMock(return_value=[]),
+    )
+
+    nested_commits = []
+
+    async def fake_eval(*_a, **_kw):
+        assert session.commits == 1
+        nested_session = SimpleNamespace(
+            in_transaction=lambda: True,
+            commit=AsyncMock(),
+        )
+        await group_schedule.end_read_transaction(nested_session)
+        nested_commits.append(nested_session.commit.await_count)
+        return "ok"
+
+    monkeypatch.setattr(evaluator, "evaluate_model_with_cache", fake_eval)
+
+    results = await evaluator.evaluate_models(
+        config=SimpleNamespace(cache_dir=None),
+        session=session,
+        model_specs=specs,
+    )
+
+    assert results == ["ok"] * spec_count
+    assert nested_commits == ([1] if spec_count == 1 else [0, 0])
