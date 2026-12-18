@@ -48,6 +48,10 @@ GPUStack はモデルルートの管理機能を提供します。モデルル�
 
 - `Session Keys (Ordered, First Match Wins)` — 順序付きのキーソースの連鎖です。最初に値が得られたものを使用します。各エントリーは、リクエストの `Header`（`session-id` など）または `Body Key`（`prompt_cache_key` など）です。セッションアフィニティを有効にする場合は、セッションキーを 1 つ以上指定する必要があります。
 
+デフォルトでは、ゲートウェイがリクエストボディのキーを確認するのは、パスが `/responses` または `/messages` で終わる場合だけです。`/v1/chat/completions` では、`prompt_cache_key` だけでは同じセッションのリクエストを同じターゲットに送れません。キーチェーンに `session-id` を `Header` として追加し、同じセッションのすべてのリクエストで同じ `session-id` の値を送信してください。
+
+クライアントが `prompt_cache_key` しか送信できない場合は、ルート API のリクエスト内の `plugins["session-affinity"]` で `enableOnPathSuffix` を `["/responses", "/messages", "/v1/chat/completions"]` に設定します。これでデフォルトのサフィックスを維持したまま、チャット補完のパスを追加できます。ゲートウェイはボディのキーを確認する際に、リクエストボディのコピーをバッファに保持します。
+
 #### 処理中リクエスト最小 { #least-inflight-request }
 
 ターゲットを処理中リクエスト数で評価し、その数が最も少ないターゲットへのルーティングを優先します。
