@@ -2952,13 +2952,7 @@ class ServeManager(ContainerLogPersister):
         )
         if merged_meta != model.meta:
             # Versioned PD deployments merge observations on the server.
-            self._update_model_meta(
-                model_instance,
-                model,
-                meta,
-                merged_meta,
-                replace_context_keys=replace_context_keys,
-            )
+            self._update_model_meta(model_instance, model, meta, merged_meta)
 
     def _refresh_running_instance_meta(
         self,
@@ -2998,8 +2992,6 @@ class ServeManager(ContainerLogPersister):
         model: Model,
         meta: dict,
         merged_meta: dict,
-        *,
-        replace_context_keys: bool = True,
     ) -> None:
         if model_instance.pd_revision_id is not None:
             self._update_model(model.id, meta=meta)
@@ -3009,21 +3001,24 @@ class ServeManager(ContainerLogPersister):
             return
         # Watch-cached ModelPublic entries omit pd_revision_status; read an
         # uncached snapshot so legacy unbound PD instances detect server-side
-        # revision state and reuse that read for the update.
+        # revision state and reuse that read for the update. Use the unprojected
+        # m_public to check backend heterogeneity because ``model`` is
+        # role-projected and overwrites ``model.backend`` with this role's own.
         try:
             m_public = self._clientset.models.get(id=model.id, use_cache=False)
         except NotFoundException:
             logger.warning(f"Model with ID {model.id} not found when trying to update.")
             return
-        meta_to_send = (
-            meta
-            if m_public.pd_revision_status is not None
-            else merge_observed_model_meta(
+        if m_public.pd_revision_status is not None:
+            meta_to_send = meta
+        else:
+            meta_to_send = merge_observed_model_meta(
                 m_public.meta,
                 meta,
-                replace_context_keys=replace_context_keys,
+                replace_context_keys=not has_heterogeneous_serving_backends(m_public),
             )
-        )
+            if meta_to_send == (m_public.meta or {}):
+                return
         self._update_model(model.id, model_public=m_public, meta=meta_to_send)
 
     @staticmethod

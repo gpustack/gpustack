@@ -6,8 +6,11 @@ from gpustack_runtime.deployer import WorkloadStatusStateEnum
 
 from gpustack.schemas.models import (
     BackendEnum,
+    DisaggregationSpec,
     ModelInstanceStateEnum,
     ModelPublic,
+    PDModeEnum,
+    RoleSpec,
 )
 from gpustack.worker.serve_manager import (
     _META_REFRESH_RETRY_INTERVAL_SECONDS,
@@ -327,4 +330,55 @@ def test_initial_running_transition_does_not_block_on_meta_timeout_and_retries()
     clientset.models.update.assert_called_once()
     assert clientset.models.update.call_args.kwargs["model_update"].meta == {
         "max_model_len": 131072
+    }
+
+
+def test_unversioned_heterogeneous_pd_decode_override_preserves_prefill_context_key():
+    """When a decode role overrides ``backend`` (MindIE under a vLLM parent
+    with an inherited vLLM prefill role), heterogeneity is checked on the
+    unprojected ``m_public`` so decode observations merge additively without
+    deleting prefill's ``max_model_len``."""
+    manager, clientset = _build_serve_manager(worker_id=1)
+    unprojected_raw = new_model(
+        1,
+        "pd-mixed",
+        huggingface_repo_id="org/qwen",
+        backend=BackendEnum.VLLM.value,
+        disaggregation=DisaggregationSpec(mode=PDModeEnum.CUSTOM),
+        roles=[
+            RoleSpec(name="prefill"),
+            RoleSpec(name="decode", backend=BackendEnum.ASCEND_MINDIE.value),
+        ],
+        meta={"max_model_len": 32768},
+    )
+    unprojected_public = _model_public(unprojected_raw)
+    mi = new_model_instance(
+        1, "pd-mixed-decode-1", 1, worker_id=1, state=ModelInstanceStateEnum.RUNNING
+    )
+    mi.role = "decode"
+    mi.worker_ip = "10.0.0.1"
+    mi.port = 8000
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[mi])
+    clientset.models.get.return_value = unprojected_public
+
+    with (
+        patch(
+            "gpustack.worker.serve_manager.get_workload",
+            return_value=SimpleNamespace(state=WorkloadStatusStateEnum.RUNNING),
+        ),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_ensure_container_log_persistence"),
+        patch.object(manager, "_get_health_check_path", return_value="/health"),
+        patch(
+            "gpustack.worker.serve_manager.get_meta_from_running_instance",
+            return_value={"max_total_tokens": 8192, "max_input_length": 4096},
+        ),
+    ):
+        manager.sync_model_instances_state()
+
+    clientset.models.update.assert_called_once()
+    assert clientset.models.update.call_args.kwargs["model_update"].meta == {
+        "max_model_len": 32768,
+        "max_total_tokens": 8192,
+        "max_input_length": 4096,
     }
