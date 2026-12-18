@@ -674,6 +674,13 @@ class RoleSpec(BaseModel):
     source for the same number is a way to disagree with it silently.
     """
 
+    @field_validator("backend_version", "image_name", mode="before")
+    @classmethod
+    def _empty_override_to_none(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
 
 class PDModeEnum(str, Enum):
     """A disaggregation recipe: engine plus KV connector.
@@ -1641,7 +1648,11 @@ def role_effective_model(model, role_name: Optional[str]):
             if field == "env"
             else getattr(role, field, None)
         )
-        if value is None:
+        if value is None or (
+            field in ("backend_version", "image_name")
+            and isinstance(value, str)
+            and not value.strip()
+        ):
             continue
         # Copy, so that mutating a projected list in place — the worker
         # substitutes `{data_dir}` into `backend_parameters` that way — cannot

@@ -919,6 +919,13 @@ def _service_version_from_runner_image(image: str) -> Optional[str]:
     return None
 
 
+def _non_empty_str(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
 def _engine_roles_version(
     role_by_name: Dict[Any, Any],
     *,
@@ -927,16 +934,24 @@ def _engine_roles_version(
     if inspect_images:
         for name in ("prefill", "decode"):
             role = role_by_name.get(name)
-            role_image = getattr(role, "image_name", None) if role is not None else None
+            role_image = (
+                _non_empty_str(getattr(role, "image_name", None))
+                if role is not None
+                else None
+            )
             if role_image:
                 version = _service_version_from_runner_image(role_image)
                 if version:
                     return version
     for name in ("prefill", "decode"):
         role = role_by_name.get(name)
-        role_ver = getattr(role, "backend_version", None) if role is not None else None
+        role_ver = (
+            _non_empty_str(getattr(role, "backend_version", None))
+            if role is not None
+            else None
+        )
         if role_ver:
-            return str(role_ver)
+            return role_ver
     return None
 
 
@@ -955,8 +970,9 @@ def pd_model_backend_version(
     3. Fallback to ``prefill``/``decode`` role ``image_name`` (only when neither
        router nor model specifies an image) and ``backend_version``.
     """
-    if backend_version:
-        return str(backend_version)
+    explicit = _non_empty_str(backend_version)
+    if explicit:
+        return explicit
     if model is None:
         return None
     roles = getattr(model, "roles", None) or []
@@ -965,9 +981,11 @@ def pd_model_backend_version(
     }
     router_role = role_by_name.get("router")
     router_image = (
-        getattr(router_role, "image_name", None) if router_role is not None else None
+        _non_empty_str(getattr(router_role, "image_name", None))
+        if router_role is not None
+        else None
     )
-    model_image = getattr(model, "image_name", None)
+    model_image = _non_empty_str(getattr(model, "image_name", None))
     if router_image:
         version = _service_version_from_runner_image(router_image)
         if version:
@@ -977,9 +995,13 @@ def pd_model_backend_version(
         if version:
             return version
     for obj in (router_role, model):
-        ver = getattr(obj, "backend_version", None) if obj is not None else None
+        ver = (
+            _non_empty_str(getattr(obj, "backend_version", None))
+            if obj is not None
+            else None
+        )
         if ver:
-            return str(ver)
+            return ver
     return _engine_roles_version(
         role_by_name,
         inspect_images=not router_image and not model_image,

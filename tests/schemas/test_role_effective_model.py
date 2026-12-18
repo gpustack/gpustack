@@ -133,6 +133,27 @@ def test_a_role_declaring_nothing_inherits_everything():
     assert router.image_name == "model/image"
 
 
+def test_blank_role_version_and_image_inherit_model_values():
+    model = _model(
+        backend_version="0.5.23",
+        image_name="gpustack/runner:cuda13.0-sglang0.5.23",
+        roles=[
+            RoleSpec(name="prefill", replicas=1),
+            RoleSpec(name="router", replicas=1, backend_version="", image_name="  "),
+        ],
+    )
+    router_role = find_role(model, "router")
+    assert router_role.backend_version is None
+    assert router_role.image_name is None
+
+    # Mutated blank overrides are also ignored during projection.
+    router_role.backend_version = ""
+    router_role.image_name = ""
+    projected = role_effective_model(model, "router")
+    assert projected.backend_version == "0.5.23"
+    assert projected.image_name == "gpustack/runner:cuda13.0-sglang0.5.23"
+
+
 @pytest.mark.parametrize(
     "mode,role_env,expected",
     [

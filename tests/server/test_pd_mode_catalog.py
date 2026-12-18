@@ -1513,6 +1513,43 @@ def test_sglang_router_variant_selection_handles_versions_and_runner_images():
         "sgl-router"
     ]
 
+    # Blank router overrides inherit model-level version consistently on both
+    # the stored model and the role_effective_model() projection.
+    from gpustack.schemas.models import (
+        DisaggregationSpec,
+        Model,
+        RoleSpec,
+        SourceEnum,
+        role_effective_model,
+    )
+
+    stored_model = Model(
+        id=1,
+        name="sglang-legacy",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="Qwen/Qwen3-0.6B",
+        owner_principal_id=1,
+        backend=BackendEnum.SGLANG.value,
+        backend_version="0.5.23",
+        disaggregation=DisaggregationSpec(mode=PDModeEnum.SGLANG_MOONCAKE),
+        roles=[
+            RoleSpec(name="prefill", replicas=1),
+            RoleSpec(name="decode", replicas=1),
+            RoleSpec(name="router", replicas=1, backend_version=""),
+        ],
+    )
+    projected_router = role_effective_model(stored_model, "router")
+    assert mode.router_for_model(stored_model).entrypoint == [
+        "python3",
+        "-m",
+        "sglang_router.launch_router",
+    ]
+    assert mode.router_for_model(projected_router).entrypoint == [
+        "python3",
+        "-m",
+        "sglang_router.launch_router",
+    ]
+
 
 def test_sglang_router_variants_drift_fails_the_load():
     document = _document(
