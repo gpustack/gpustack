@@ -1,10 +1,14 @@
 from pathlib import Path
 import shutil
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import httpx
+import httpx2
 import pytest
+import requests
 
 from gpustack.scheduler import evaluator
 from gpustack.policies import utils as policy_utils
@@ -406,6 +410,109 @@ async def test_cache_reservations_are_scoped_to_evaluation_workers(
     rows.reset_mock()
     assert await cache_instances_in(object(), cluster_id, worker_ids=[]) == []
     rows.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError(),
+        httpx.ReadTimeout("response timed out"),
+        httpx2.ConnectError("connection lost"),
+        requests.ConnectionError("connection lost"),
+        requests.HTTPError("unavailable", response=SimpleNamespace(status_code=503)),
+    ],
+)
+async def test_unavailable_hub_retries_then_caches_compatibility(
+    monkeypatch, config, error
+):
+    model = ModelSpec(source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/model")
+    mock_evaluation_inventory(monkeypatch, [])
+    monkeypatch.setattr(evaluator, "set_default_spec", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        evaluator, "evaluate_model_input", AsyncMock(return_value=(True, []))
+    )
+    monkeypatch.setattr(evaluator, "is_repo_cached", lambda *_: False)
+    monkeypatch.setattr(evaluator, "run_in_thread", AsyncMock())
+    # Config readers wrap transport errors with model-specific context.
+    failed = error
+    if not isinstance(error, TimeoutError):
+        failed = RuntimeError("Failed to read model metadata")
+        failed.__cause__ = error
+    fetch = AsyncMock(side_effect=[failed, True])
+    monkeypatch.setattr(evaluator.scheduler, "evaluate_pretrained_config", fetch)
+    monkeypatch.setattr(
+        evaluator, "evaluate_environment", AsyncMock(return_value=(False, ["No GPU"]))
+    )
+
+    async def check():
+        return await evaluator.evaluate_model_with_cache(
+            config, None, model, [], [], families_by_owner={}
+        )
+
+    unavailable = await check()
+    assert unavailable.error and not unavailable.compatible
+    assert unavailable.error_message
+    assert not evaluator.evaluate_cache
+    verdict = await check()
+    assert not verdict.error and verdict.compatibility_messages == ["No GPU"]
+    assert await check() is verdict
+    assert fetch.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stderr, retry",
+    [
+        (
+            b'failed to parse GGUF file: open http file: stat: do head request: '
+            b'do request: Head "https://huggingface.co/org/model/resolve/main/q2.gguf": '
+            b'lookup huggingface.co on 192.0.2.1:53: dial udp 192.0.2.1:53: i/o timeout',
+            True,
+        ),
+        (b"failed to parse GGUF file: invalid magic number", False),
+        (b"failed to parse GGUF file: open http file: status 404", False),
+    ],
+)
+async def test_gguf_parser_retries_transport_failure_only(
+    monkeypatch, config, caplog, stderr, retry
+):
+    model = ModelSpec(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/model-GGUF",
+        huggingface_filename="q2.gguf",
+    )
+    mock_evaluation_inventory(monkeypatch, [])
+    monkeypatch.setattr(evaluator, "set_default_spec", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        evaluator, "evaluate_model_input", AsyncMock(return_value=(True, []))
+    )
+    monkeypatch.setattr(evaluator, "is_repo_cached", lambda *_: True)
+    # The calculator wraps the parser's stderr and chains its nonzero exit.
+    failure = Exception(stderr.decode())
+    failure.__cause__ = subprocess.CalledProcessError(1, ["gguf-parser"], stderr=stderr)
+    parse = AsyncMock(side_effect=[failure, True])
+    monkeypatch.setattr(evaluator.scheduler, "evaluate_gguf_model", parse)
+    monkeypatch.setattr(
+        evaluator, "evaluate_environment", AsyncMock(return_value=(False, ["No GPU"]))
+    )
+
+    async def check():
+        return await evaluator.evaluate_model_with_cache(
+            config, None, model, [], [], families_by_owner={}
+        )
+
+    first = await check()
+    if retry:
+        assert first.error and not evaluator.evaluate_cache
+        assert "GGUF" in first.error_message
+        assert "192.0.2.1" not in first.error_message + caplog.text
+        assert (await check()).compatibility_messages == ["No GPU"]
+        assert parse.await_count == 2
+    else:
+        assert not first.error and first.compatibility_messages == [stderr.decode()]
+        assert await check() is first
+        parse.assert_awaited_once()
 
 
 @pytest.mark.asyncio
