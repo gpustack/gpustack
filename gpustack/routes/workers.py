@@ -91,6 +91,7 @@ from gpustack.security import (
     API_KEY_PREFIX,
 )
 from gpustack.server.services import ClusterService, WorkerService
+from gpustack.server.worker_tunnel import publish_worker_tunnel_release
 from gpustack.cloud_providers.common import key_bytes_to_openssh_pem
 from gpustack.utils.grafana import resolve_grafana_base_url
 from gpustack.utils.labels import LabelFilter
@@ -1126,7 +1127,9 @@ async def update_worker(
 
 
 @router.delete("/{id}")
-async def delete_worker(ctx: TenantContextDep, session: SessionDep, id: int):
+async def delete_worker(
+    request: Request, ctx: TenantContextDep, session: SessionDep, id: int
+):
     # ``Worker.system_principal`` is a ``cascade="delete"`` relationship
     # declared ``lazy="noload"``; ``_handle_cascade_delete`` reads it off the
     # instance, so it must be eager loaded or the worker's bootstrap SYSTEM
@@ -1139,6 +1142,7 @@ async def delete_worker(ctx: TenantContextDep, session: SessionDep, id: int):
         worker = None
     assert_resource_visible(ctx, worker, not_found_message="worker not found")
     assert_org_owned_writable(ctx, worker, resource_label="worker")
+    worker_uuid = worker.worker_uuid
     try:
         soft = worker.external_id is not None
         await WorkerService(session).delete(worker, soft=soft)
@@ -1146,6 +1150,34 @@ async def delete_worker(ctx: TenantContextDep, session: SessionDep, id: int):
         raise
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to delete worker: {e}")
+
+    # The deleted worker's tunnel keeps its CIDR claims reserved until its
+    # socket reports a disconnect, which a half-open tunnel may never do.
+    # Free them now, or a re-registered worker on the same address is rejected
+    # as a foreign claim until the server restarts.
+    handler = getattr(request.app.state, "message_server_handler", None)
+    if handler is not None:
+        if not worker_uuid:
+            logger.warning(
+                f"Skipping tunnel claim release for deleted worker {id}: "
+                "worker has no worker_uuid"
+            )
+        else:
+            # Tell every replica first: the tunnel may be held by another
+            # one, which only learns of the delete through the bus.
+            try:
+                await publish_worker_tunnel_release(worker_uuid)
+            except Exception as e:
+                logger.error(
+                    f"Failed to announce tunnel release for worker "
+                    f"{worker_uuid}: {e}"
+                )
+            try:
+                await handler.force_release(uuid.UUID(worker_uuid))
+            except Exception as e:
+                logger.error(
+                    f"Failed to release tunnel claims for worker {worker_uuid}: {e}"
+                )
 
 
 async def create_worker_status(user: CurrentUserDep, input: WorkerStatusStored):
