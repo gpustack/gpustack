@@ -3967,8 +3967,8 @@ class ServeManager(ContainerLogPersister):
         event or the periodic state sync recovers the instance.
         """
         try:
-            # Legacy handlers return None. Managed handlers can explicitly
-            # defer replay when they cannot adopt the new launch yet.
+            # Legacy handlers normally return None on success. An explicit
+            # False defers replay when an assignment cannot be adopted.
             return self._dispatch_model_instance_event(event) is not False
         except Exception:
             logger.exception(
@@ -4011,7 +4011,7 @@ class ServeManager(ContainerLogPersister):
         if is_main_worker:
             if mi.role == RoleNameEnum.ROUTER.value:
                 if not self._track_router_assignment(mi):
-                    return
+                    return False
             else:
                 with self._model_instance_start_lock:
                     self._model_instance_by_instance_id[mi.id] = mi

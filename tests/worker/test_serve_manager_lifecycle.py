@@ -3331,6 +3331,47 @@ def test_reap_cannot_delete_router_reassigned_during_reconciliation(manager):
     assert serve._model_instance_by_instance_id[old.id] is replacement
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("generation", [1, 3], ids=["stale", "unconfirmed"])
+async def test_rejected_router_replay_waits_for_current_assignment(manager, generation):
+    serve, clientset = manager
+    current = _instance()
+    current.role = "router"
+    current.worker_id = serve._worker_id
+    current.distributed_servers = None
+    current.restart_count = 2
+    rejected = current.model_copy(
+        update={
+            "name": f"router-{generation}",
+            "restart_count": generation,
+            "port": 41000,
+            "ports": [41000],
+        }
+    )
+    serve._model_instance_by_instance_id[current.id] = current
+    instances = clientset.model_instances
+    instances.get.return_value = current
+    instances.awatch = AsyncMock(side_effect=asyncio.CancelledError)
+    await serve.watch_model_instances_event()
+    callback = instances.awatch.await_args.kwargs["callback"]
+
+    serve._replay.expect([current.id], timeout=5)
+    instances.get_cached.return_value = rejected
+    await callback(Event(type=EventType.CREATED, data=rejected))
+    if generation > current.restart_count:
+        instances.get.assert_called_once_with(id=current.id, use_cache=False)
+    assert serve._model_instance_by_instance_id[current.id] is current
+    assert serve._replay.pending(current.id)
+
+    instances.get_cached.return_value = current
+    await callback(Event(type=EventType.UPDATED, data=current))
+    assert not serve._replay.pending(current.id)
+    endpoint = serve.get_instance_endpoint_by_model_instance_id(
+        current.id, model_id=current.model_id
+    )
+    assert endpoint.port == current.port
+
+
 @pytest.mark.parametrize('event_type', [EventType.CREATED, EventType.UPDATED])
 def test_router_returning_to_same_worker_stops_retired_workload(manager, event_type):
     serve, clientset = manager
