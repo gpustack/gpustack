@@ -218,7 +218,59 @@ def test_get_4xx_5xx_fallback_value_both_classes_sorted_and_deduped():
     assert classes == ["4xx", "5xx"]
 
 
-@pytest.mark.parametrize("bad_codes", [[], ["429"], ["5xx", "invalid"]])
+def test_get_4xx_5xx_fallback_value_single_exact_code():
+    # An exact code re-enters on that code alone, as a plain
+    # single_predicate: the LB drain triggers on the one connectivity
+    # code (NC/UF/UH synthesise under 503) without pulling deterministic
+    # application errors into a class. The local-reply discriminator is
+    # deliberately NOT used here -- it needs Envoy 1.38 and the bundled
+    # gateway ships 1.36, and an unknown typed_config NACKs the whole
+    # route patch; the drain default is scoped by pool composition instead
+    # (see sync_model_route_lb).
+    value = get_4xx_5xx_fallback_value(
+        "ai-route-route-41.internal",
+        fallback_status_codes=["503"],
+    )
+    matcher = value["typed_per_filter_config"]["envoy.filters.http.custom_response"][
+        "value"
+    ]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+    status_pred, _not_lb = matcher["predicate"]["and_matcher"]["predicate"]
+    assert "or_matcher" not in status_pred
+    assert status_pred["single_predicate"]["value_match"] == {"exact": "503"}
+    assert status_pred["single_predicate"]["input"]["typed_config"]["@type"].endswith(
+        "HttpResponseStatusCodeMatchInput"
+    )
+
+
+def test_get_4xx_5xx_fallback_value_class_and_exact_mixed():
+    value = get_4xx_5xx_fallback_value(
+        "ai-route-route-41.internal",
+        fallback_status_codes=["5xx", "404"],
+    )
+    matcher = value["typed_per_filter_config"]["envoy.filters.http.custom_response"][
+        "value"
+    ]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+    status_or, _not_lb = matcher["predicate"]["and_matcher"]["predicate"]
+    # sorted: "404" before "5xx"; each keeps its own input kind
+    by_type = [
+        p["single_predicate"]["input"]["typed_config"]["@type"].rsplit(".", 1)[1]
+        for p in status_or["or_matcher"]["predicate"]
+    ]
+    assert by_type == [
+        "HttpResponseStatusCodeMatchInput",
+        "HttpResponseStatusCodeClassMatchInput",
+    ]
+    exacts = [
+        p["single_predicate"]["value_match"]["exact"]
+        for p in status_or["or_matcher"]["predicate"]
+    ]
+    assert exacts == ["404", "5xx"]
+
+
+@pytest.mark.parametrize(
+    "bad_codes",
+    [[], ["999"], ["600"], ["4x"], ["5xx", "invalid"], ["5033"], ["0xx"]],
+)
 def test_get_4xx_5xx_fallback_value_rejects_empty_or_invalid_codes(bad_codes):
     with pytest.raises(ValueError):
         get_4xx_5xx_fallback_value(

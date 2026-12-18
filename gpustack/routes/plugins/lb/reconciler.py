@@ -21,8 +21,9 @@ it the same way, and Istio route-name matching has no prefix
 semantics, so an exact string is the whole story.
 """
 
+import json
 import logging
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from kubernetes_asyncio.client import ApiException
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -345,14 +346,25 @@ def lb_route_envoy_filter(
     route_name: str,
     max_internal_redirects: Optional[int] = None,
     reselect: bool = True,
+    reentry_status_codes: Optional[List[str]] = None,
+    pool_has_provider: bool = False,
 ) -> EnvoyFilter:
     """The one EnvoyFilter an LB route carries, on its route:
 
     - ``cluster_header``: the request header the wasm plugin names the
       chosen cluster in, displacing Envoy's own weighted_clusters choice;
     - the re-selection ``custom_response``, only with ``reselect``: a
-      4xx/5xx (minus the plugin's own rejections) re-enters the route so
-      the plugin picks another candidate. ``max_internal_redirects`` is
+      response matching ``reentry_status_codes`` (a status class or an
+      exact code; None keeps the builder's 4xx/5xx classes) minus the
+      plugin's own rejections re-enters the route so the plugin picks
+      another candidate. A route without a fallback tier triggers on "503"
+      alone: the code every connectivity failure is synthesised under
+      (NC/UF/UH), while a class predicate would also re-enter
+      deterministic application errors and let the drain chain answer them
+      with the plugin's no_candidate 503. Upstream replies share the code
+      and the pool composition keeps them out of the default's way (see
+      ``sync_model_route_lb``); an Envoy version with the local-reply
+      matcher input can tighten that further. ``max_internal_redirects`` is
       only the safety valve here: the plugin ends an exhausted request
       itself (its budgets ride the matchRule), and the valve just has to
       stay above the longest chain the plugin may legally walk. None keeps
@@ -360,6 +372,11 @@ def lb_route_envoy_filter(
       must stay off: a re-entry with nowhere to go ends in the plugin's
       no_candidate 503, and the upstream's own 4xx/5xx would never reach
       the client (see ``sync_model_route_lb``).
+
+    ``pool_has_provider`` records the rendered rule's main-tier
+    composition on the CR (see ``LB_POOL_ANNOTATION``): the staging
+    probe reads it back on the next event to know what pool this
+    filter's redirect went live over.
 
     One CR instead of two: both patches address the same route by exact
     name, and the gateway cannot match a set of routes any other way, so a
@@ -397,6 +414,7 @@ def lb_route_envoy_filter(
                         extra_req_headers=None,
                         include_response_headers=False,
                         max_internal_redirects=max_internal_redirects,
+                        fallback_status_codes=reentry_status_codes,
                     ),
                 },
             }
@@ -406,6 +424,11 @@ def lb_route_envoy_filter(
             "name": name,
             "namespace": namespace,
             "labels": {**managed_labels},
+            "annotations": {
+                LB_POOL_ANNOTATION: (
+                    LB_POOL_PROVIDER if pool_has_provider else LB_POOL_INSTANCES
+                )
+            },
         },
         spec={"configPatches": config_patches},
     )
@@ -418,6 +441,8 @@ async def _ensure_envoy_filter(
     present: bool,
     max_internal_redirects: Optional[int] = None,
     reselect: bool = True,
+    reentry_status_codes: Optional[List[str]] = None,
+    pool_has_provider: bool = False,
 ) -> None:
     name = envoy_filter_name(ingress_name)
     if not present:
@@ -437,6 +462,8 @@ async def _ensure_envoy_filter(
         route_name=ingress_name,
         max_internal_redirects=max_internal_redirects,
         reselect=reselect,
+        reentry_status_codes=reentry_status_codes,
+        pool_has_provider=pool_has_provider,
     )
     try:
         await istio_networking_api.create_envoyfilter(namespace=namespace, body=body)
@@ -447,12 +474,235 @@ async def _ensure_envoy_filter(
         existing = EnvoyFilter.model_validate(
             await istio_networking_api.get_envoyfilter(namespace=namespace, name=name)
         )
-        if existing.spec != body.spec:
+        # Both parts matter: the spec is what the gateway runs, the pool
+        # annotation is the staging probe's memory of what was published
+        # with it. An unchanged spec with a moved pool (a provider joined
+        # or left while the redirect stayed) must still reconcile the
+        # annotation, or the next transition stages against a stale
+        # composition reading.
+        body_annotation = (
+            (body.metadata or {}).get("annotations", {}).get(LB_POOL_ANNOTATION)
+        )
+        live_annotation = (
+            (existing.metadata or {}).get("annotations", {}).get(LB_POOL_ANNOTATION)
+        )
+        if existing.spec != body.spec or live_annotation != body_annotation:
             existing.spec = body.spec
+            if existing.metadata is None:
+                existing.metadata = {}
+            existing.metadata["annotations"] = {
+                **(existing.metadata.get("annotations") or {}),
+                LB_POOL_ANNOTATION: body_annotation,
+            }
             await istio_networking_api.edit_envoyfilter(
                 name=name, namespace=namespace, body=existing
             )
             logger.info("Updated LB EnvoyFilter %s in namespace %s.", name, namespace)
+
+
+# The staging decision reads the live filter's TRIGGER WIDTH and the pool
+# the last event published under it, so the probe's contract is named, not
+# bare strings. Trigger values (LIVE_*): the exact connectivity code is
+# narrower than the 4xx/5xx classes -- a narrow trigger can never mask an
+# application error, so it may install before the pool; the wide one may
+# only follow the candidates that answer it. The values are substrings of
+# the predicates the builder emits.
+LIVE_ABSENT = "absent"  # no LB EnvoyFilter, or an unanswerable probe
+LIVE_PLAIN = "plain"  # cluster_header only, no redirect policy
+LIVE_503 = "redirect503"  # redirect, exact-code trigger (narrow)
+LIVE_CLASS = "redirectclass"  # redirect, 4xx/5xx class trigger (wide)
+
+# New-state trigger values for the staging matrix: what THIS event's
+# rendered rule + gate + codes ask the filter to be.
+NEW_NONE = "none"
+NEW_503 = "503"
+NEW_CLASS = "class"
+
+# Annotation recording the main-tier composition of the last PUBLISHED
+# rule alongside the filter that serves it. The filter body describes its
+# own redirect, but whether the rule the pool runs on contains provider
+# candidates is only knowable at render time — and a live narrow trigger
+# over a published provider pool is the one plain -> 503 staging that
+# must not run ahead (a provider load-shed would be answered
+# no_candidate, losing Retry-After). Absent on filters predating it:
+# read as instances-only, the one-event window of a legacy route being
+# the cost of not freezing scale-up staging at upgrade time.
+LB_POOL_ANNOTATION = "gpustack.ai/lb-pool"
+LB_POOL_PROVIDER = "provider"
+LB_POOL_INSTANCES = "instances"
+
+
+class _LiveFilter(NamedTuple):
+    trigger: str  # LIVE_*
+    valve: int  # published max_internal_redirects, 0 without a redirect
+    provider: bool  # published main tier contained a provider candidate
+
+
+def _find_key(obj: Any, key: str) -> Optional[int]:
+    """The first int under `key` in a nested dict/list body."""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == key and isinstance(v, int):
+                return v
+            found = _find_key(v, key)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for item in obj:
+            found = _find_key(item, key)
+            if found is not None:
+                return found
+    return None
+
+
+def _probe_live_filter(obj: Any) -> _LiveFilter:
+    """The redirect shape and published-pool composition a fetched LB
+    EnvoyFilter carries."""
+    annotations = ((obj or {}).get("metadata") or {}).get("annotations") or {}
+    provider = annotations.get(LB_POOL_ANNOTATION) == LB_POOL_PROVIDER
+    seen_custom_response = False
+    saw_class = False
+    saw_exact = False
+    valve = 0
+    for patch in ((obj or {}).get("spec") or {}).get("configPatches") or []:
+        value = ((patch or {}).get("patch") or {}).get("value") or {}
+        if "typed_per_filter_config" not in value:
+            continue
+        seen_custom_response = True
+        try:
+            rendered = json.dumps(value)
+        except (TypeError, ValueError):
+            # An unclassifiable live redirect is read as the WIDE trigger:
+            # the staging branches it unlocks replace the live matcher
+            # before publishing a new rule under it, so the wide reading
+            # can only pull an unknown trigger down early -- losing
+            # re-entry for a window -- never leave a possibly-wide one
+            # live over a pool that would mask application errors.
+            saw_class = True
+        else:
+            saw_class = saw_class or "HttpResponseStatusCodeClassMatchInput" in rendered
+            saw_exact = saw_exact or "HttpResponseStatusCodeMatchInput" in rendered
+            found = _find_key(value, "max_internal_redirects")
+            if found is not None:
+                valve = max(valve, found)
+    if not seen_custom_response:
+        return _LiveFilter(LIVE_PLAIN, 0, provider)
+    # The class matcher wins when both inputs appear (the wider reading).
+    trigger = LIVE_CLASS if saw_class else (LIVE_503 if saw_exact else LIVE_CLASS)
+    return _LiveFilter(trigger, valve, provider)
+
+
+async def _lb_filter_probe(
+    namespace: str, ingress_name: str, istio_networking_api: Any
+) -> _LiveFilter:
+    """Where the route's LB EnvoyFilter stands: see ``_LiveFilter`` and
+    the LIVE_* constants.
+
+    ABSENT is returned only for a confirmed 404 (or an API that cannot
+    answer at all, which the production client never is): a timeout, a
+    503, any read failure PROPAGATES. A guessed order is unsafe in both
+    directions here -- reading a live wide matcher as absent would flush
+    a tier-less rule under it (application errors drain into
+    no_candidate), and the failed write of that same pass would leave
+    the mismatch until some later event. The reconcile framework already
+    has the right reaction to a raise: dispatch_route_reconcile aborts
+    the pass, neither resource is written, and the retry starts from a
+    fresh probe."""
+    getter = getattr(istio_networking_api, "get_envoyfilter", None)
+    if getter is None:
+        return _LiveFilter(LIVE_ABSENT, 0, False)
+    try:
+        obj = await getter(namespace=namespace, name=envoy_filter_name(ingress_name))
+    except ApiException as e:
+        if e.status != 404:
+            raise
+        return _LiveFilter(LIVE_ABSENT, 0, False)
+    if obj is None:
+        return _LiveFilter(LIVE_ABSENT, 0, False)
+    return _probe_live_filter(obj)
+
+
+def _new_trigger(
+    rule: Optional[Dict[str, Any]], reselect: bool, codes: Optional[List[str]]
+) -> str:
+    """What this event asks the redirect to be: no coverage, the narrow
+    exact-code trigger, or the wide class trigger."""
+    if rule is None or not reselect:
+        return NEW_NONE
+    return NEW_503 if codes == ["503"] else NEW_CLASS
+
+
+# Staging outcomes: write nothing early, write THIS event's filter first,
+# or (only for a class install over a live 503 matcher with a growing
+# ceiling) prewrite the valve under the live narrow predicate and install
+# the target only after the flush.
+STAGE_NONE = "none"
+STAGE_TARGET = "target"
+STAGE_CEILING = "ceiling"
+
+
+def _staging_decision(
+    live: _LiveFilter,
+    new_trigger: str,
+    new_valve: int,
+    new_has_provider: bool,
+) -> str:
+    """How to order the filter write against the matchRule flush.
+
+    The invariant every branch serves: a staged write may only RELAX
+    what the published rule lives under (wider re-entry, a higher
+    ceiling, a more conservative pool annotation) and must never TIGHTEN
+    coverage or WIDEN the predicate over a rule that cannot answer it.
+
+    - NEW_CLASS (wide predicate): never installed early over a narrower
+      live state -- without the tier's candidates published, a
+      deterministic 400 drains into no_candidate. Two relaxations still
+      go first: the predicate is ALREADY class and the ceiling grows (the
+      live matcher must accommodate the new budgets before they take
+      effect, or chains truncate into visible 503s); and the predicate
+      is 503 with a growing ceiling (prewrite the ceiling under the
+      NARROW code -- inert against the old rule -- then widen only after
+      the pool that answers classes is published).
+    - NEW_503 (narrow): installable ahead of the rule, it can never mask
+      an application error -- except over a published provider pool,
+      whose zero budget would drain a provider's genuine load-shed into
+      no_candidate. A live class matcher is withdrawn to it first (the
+      mirrored masking).
+    - NEW_NONE (coverage withdrawn or never wanted): a live class goes
+      down first (it masks whatever fresh rule outlives it); a live 503
+      stays until the pool contracted around it -- UNLESS the new rule
+      is provider-bearing, where the trigger's removal AND the provider
+      annotation are both conservative: publishing a provider rule under
+      a live 503 masks its load-sheds, and recording the provider ahead
+      means a failed flush can only over-announce (suppressing staging),
+      never under-report it (authorizing an unsafe one).
+    - LIVE_ABSENT (confirmed 404, the initial switch) never stages: a
+      candidate-less cluster_header is permanent, a transient window is
+      not. An unanswerable probe never reaches here -- it propagates and
+      aborts the pass unrepaired.
+    """
+    if live.trigger == LIVE_ABSENT:
+        return STAGE_NONE
+    if new_trigger == NEW_CLASS:
+        growing = new_valve > live.valve
+        if growing and live.trigger == LIVE_CLASS:
+            return STAGE_TARGET
+        if growing and live.trigger == LIVE_503:
+            return STAGE_CEILING
+        return STAGE_NONE
+    if new_trigger == NEW_503:
+        if live.trigger == LIVE_CLASS:
+            return STAGE_TARGET
+        if live.trigger == LIVE_503:
+            return STAGE_TARGET if new_valve > live.valve else STAGE_NONE
+        return STAGE_NONE if live.provider else STAGE_TARGET
+    # NEW_NONE: coverage is withdrawn or never wanted.
+    if live.trigger == LIVE_CLASS:
+        return STAGE_TARGET
+    # Live 503 or plain: provider-bearing new rules stage (the trigger
+    # comes down / the annotation goes up conservatively); instance
+    # scale-downs keep the live re-entry until the pool has contracted.
+    return STAGE_TARGET if new_has_provider else STAGE_NONE
 
 
 async def sync_model_route_lb(
@@ -485,6 +735,9 @@ async def sync_model_route_lb(
     rule_config: Optional[Dict[str, Any]] = None
     policy_config: Optional[LBPolicyConfig] = None
     candidates: List[Dict[str, Any]] = []
+    main_clusters = 0
+    has_fallback = False
+    has_provider = False
     if not event_is_delete and lb_module_available(cfg):
         # fresh read: the event's model_route may predate the latest
         # meta write, and the policy rides route.meta now
@@ -517,6 +770,47 @@ async def sync_model_route_lb(
                     "candidates": candidates,
                     "modelMappers": model_mappers,
                 }
+                # The re-selection unit is the dispatch, and the plugin never
+                # re-dispatches a CLUSTER it already tried, so the pool that
+                # bounds a failure chain is the main tier's distinct cluster
+                # count — not its target count: one model target already
+                # stands for one cluster per instance, which is exactly the
+                # shape that scales up under load.
+                main_clusters = len(
+                    {c["cluster"] for c in candidates if not c.get("fallback")}
+                )
+                has_fallback = any(c.get("fallback") for c in candidates)
+                # Provider candidates are external endpoints that answer with
+                # real application 5xx: a load-shed's 503 carries a backoff
+                # hint, and replaying it at every pool member burns each peer
+                # on an upstream that is shedding by design. The matcher
+                # cannot single out Envoy's own connectivity replies either
+                # -- that discriminator needs Envoy 1.38, the bundled
+                # gateway ships 1.36 -- so the drain default stays with the
+                # managed instances, whose own 503 means "unavailable, try a
+                # peer". A pool that includes a provider keeps today's
+                # behaviour: budgets off until set explicitly.
+                has_provider = any(
+                    c.get("kind") == "provider"
+                    for c in candidates
+                    if not c.get("fallback")
+                )
+                # A route without a fallback tier defaults to draining the
+                # main pool when a dispatch fails: the transient failures of
+                # scale-up (the window where the plugin's config lists a
+                # cluster Envoy has not created yet, an endpoint dying
+                # mid-rollout) re-enter the route and a healthy peer answers
+                # them, instead of the client seeing Envoy's 503. A route
+                # WITH a fallback tier keeps the budget off — configuring
+                # the tier says the first failure belongs there, not another
+                # main dispatch. The chain is finite without a ceiling (one
+                # pass per cluster); the cap only keeps the rendered number
+                # inside the field's own bounds.
+                default_max_reselections = (
+                    0
+                    if has_fallback or has_provider
+                    else min(max(main_clusters - 1, 0), 100)
+                )
                 if policy_config is not None:
                     # the per-route policy knobs ride the same rule — a
                     # matchRule config overrides the CR defaultConfig,
@@ -537,15 +831,20 @@ async def sync_model_route_lb(
                                 group.name,
                             )
                     rule_config.update(
-                        policy_config.to_gateway_rule(keep_groups=used_groups)
+                        policy_config.to_gateway_rule(
+                            keep_groups=used_groups,
+                            default_max_reselections=default_max_reselections,
+                        )
                     )
                 else:
-                    # No policy section: the budgets are their defaults, but
-                    # rendered anyway so every LB rule states them -- a route
-                    # with ``meta["lb"] = {}`` writes 0 / 0, and the plugin's
-                    # compiled-in default is not what a route without a
-                    # section should rest on.
-                    rule_config.update(maxReselections=0, fallbackMaxReselections=0)
+                    # No policy section: the budgets take their effective
+                    # values, but rendered explicitly so every LB rule
+                    # states them -- the plugin's compiled-in default is not
+                    # what any route should rest on.
+                    rule_config.update(
+                        maxReselections=default_max_reselections,
+                        fallbackMaxReselections=0,
+                    )
 
     collector.set_rules(
         cr_name=CONTEXT_CR_NAME,
@@ -575,46 +874,95 @@ async def sync_model_route_lb(
     # alternative flush site in ``reconcile_route`` (the bare-context
     # fallback) is after the EnvoyFilter write, which reopens the very
     # window this ordering closes.
-    if rule_config is not None:
-        await collector.flush(cfg, extensions_api, only_cr=CONTEXT_CR_NAME)
+    #
+    # Once the route is live, the ordering follows what the LIVE filter
+    # and PUBLISHED pool can wrongly answer while the two resources
+    # disagree -- see ``_staging_decision`` for the full matrix (a staged
+    # write may only relax what the published rule lives under: narrow
+    # installs and ceiling growth run ahead, wide installs follow their
+    # pool, live wide triggers are withdrawn first, and a provider join
+    # records its annotation conservatively before the rule lands).
     # The redirect policy goes only where there is a re-selection to make.
     # A re-entry with nowhere to move the request ends in the plugin's
     # no_candidate 503, so on a route with neither a fallback tier nor a
     # main-tier budget the upstream's own 4xx/5xx -- a 400 for an
     # over-long prompt, a provider's 401, a 429 -- must pass through
-    # untouched. A budget counts only with a second main-tier target to
-    # move to: the plugin never dispatches the same target twice.
-    budgets = policy_config if policy_config is not None else LBPolicyConfig()
+    # untouched. A budget counts only with a second main-tier CLUSTER to
+    # move to: the plugin never dispatches the same cluster twice, and one
+    # target's instances are distinct clusters. The gate and the valve read
+    # the budgets as they were rendered -- the effective numbers the plugin
+    # runs with, whatever their source.
+    effective_max = (rule_config or {}).get("maxReselections", 0)
+    effective_fallback = (rule_config or {}).get("fallbackMaxReselections", 0)
     reselect = rule_config is not None and (
-        any(candidate.get("fallback") for candidate in candidates)
-        or (
-            budgets.max_reselections > 0
-            and len(
-                {
-                    candidate.get("targetId")
-                    for candidate in candidates
-                    if not candidate.get("fallback")
-                }
-            )
-            > 1
-        )
+        has_fallback or (effective_max > 0 and main_clusters > 1)
     )
-    await _ensure_envoy_filter(
+    # Without a fallback tier the re-entry trigger is the exact
+    # connectivity code: the 503 that NC/UF/UH are synthesised under,
+    # while every other application answer -- a 400 for an over-long
+    # prompt, an engine's 500 -- reaches the client after the first
+    # attempt, undrained and unmasked. An upstream 503 shares the code;
+    # the drain default is kept off provider pools precisely because
+    # their 503s are load-sheds (see the has_provider note). With a
+    # fallback tier the classes stay: entering the tier is the response
+    # to those failures too. No rule at all (a stripped route) has no
+    # redirect to trigger either.
+    reentry_codes = ["503"] if rule_config is not None and not has_fallback else None
+    new_valve = 2 + effective_max + effective_fallback if reselect else 0
+    new_trigger = _new_trigger(rule_config, reselect, reentry_codes)
+    live = (
+        await _lb_filter_probe(
+            cfg.gateway_namespace, ingress_name, istio_networking_api
+        )
+        if rule_config is not None
+        else _LiveFilter(LIVE_ABSENT, 0, False)
+    )
+    # The delete path (no rule at all) keeps its own fixed order: the
+    # filter goes first, restoring the static weighted_clusters
+    # destination before the collector strips the rule (the strip flush
+    # happens outside this function, so "staged first" and "written
+    # before the skipped flush" coincide here).
+    staging = (
+        _staging_decision(live, new_trigger, new_valve, has_provider)
+        if rule_config is not None
+        else STAGE_NONE
+    )
+    filter_kwargs = dict(
         namespace=cfg.gateway_namespace,
         ingress_name=ingress_name,
         istio_networking_api=istio_networking_api,
         present=rule_config is not None,
         reselect=reselect,
+        reentry_status_codes=reentry_codes,
+        pool_has_provider=has_provider,
         # The safety valve, counted in redirects: one per re-selection the
         # plugin may make in either tier, the hop into the fallback tier
         # (entering it is not a re-selection), and the re-entry on which
         # it answers an exhausted request itself. The initial pass needs
         # none, so with both budgets at 0 the chain is main, fallback,
-        # terminal -- two redirects. Sized from the effective budgets, the
-        # defaults when the route carries no policy section.
-        max_internal_redirects=(
-            2 + budgets.max_reselections + budgets.fallback_max_reselections
-            if reselect
-            else None
-        ),
+        # terminal -- two redirects. Sized from the effective budgets.
+        max_internal_redirects=new_valve if reselect else None,
     )
+    if staging in (STAGE_TARGET, STAGE_CEILING):
+        # Both prewrites run ahead of the flush, and a staged ceiling
+        # must never drop below the live one: the still-published budgets
+        # may walk longer chains, and a smaller valve would truncate them
+        # into visible 503s mid-window (the oversized valve is inert once
+        # the rule lands -- the budgets, not the valve, bound the chain,
+        # and the next un-staged write shrinks it back). CEILING carries
+        # the live NARROW predicate instead of the class target: the
+        # growing budgets need the higher ceiling before the new rule
+        # takes effect, but the widening must trail the tier candidates
+        # the flush publishes. Failing a prewrite leaves the old pair
+        # untouched; failing the post-flush write leaves only inert
+        # slack.
+        prewrite = dict(filter_kwargs)
+        if reselect:
+            prewrite["max_internal_redirects"] = max(new_valve, live.valve)
+        if staging == STAGE_CEILING:
+            prewrite["reentry_status_codes"] = ["503"]
+        await _ensure_envoy_filter(**prewrite)
+    if rule_config is not None:
+        await collector.flush(cfg, extensions_api, only_cr=CONTEXT_CR_NAME)
+    if staging != STAGE_TARGET:
+        await _ensure_envoy_filter(**filter_kwargs)
