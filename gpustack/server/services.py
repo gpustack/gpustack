@@ -68,8 +68,12 @@ from gpustack.utils.network import is_offline
 from gpustack.utils.name import router_recovery_workload_name
 from gpustack.server.cache import (
     delete_cache_by_key,
+    invalidate_cache_by_key_sync,
     locked_cached,
 )
+from gpustack.mixins.active_record import register_post_commit_hook
+from gpustack.server.bus import Event
+from gpustack.server.db import async_session
 from gpustack.server.cache_services import resolve_instance_cache_config_safe
 from gpustack.server.cache_service_resources import cache_ram_by_worker
 from gpustack.server.worker_allocated_cache import (
@@ -562,16 +566,33 @@ class APIKeyService:
 
 
 class ClusterService:
-    def __init__(self, session: AsyncSession):
+    def __init__(self, session: Optional[AsyncSession] = None):
         self.session = session
 
-    @locked_cached()
+    @locked_cached(ttl=60)
     async def get_by_id(self, cluster_id: int) -> Optional[Cluster]:
-        result = await Cluster.one_by_id(self.session, cluster_id)
-        if result is None:
-            return None
-        self.session.expunge(result)
-        return result
+        if self.session is not None:
+            result = await Cluster.one_by_id(self.session, cluster_id)
+            if result is None:
+                return None
+            self.session.expunge(result)
+            return result
+        async with async_session() as session:
+            result = await Cluster.one_by_id(session, cluster_id)
+            if result is None:
+                return None
+            session.expunge(result)
+            return result
+
+
+def _invalidate_cluster_cache_on_commit(event: Event) -> None:
+    if event.id is not None:
+        invalidate_cache_by_key_sync(
+            ClusterService.get_by_id, event.id, sync_coordinator=True
+        )
+
+
+register_post_commit_hook("cluster", _invalidate_cluster_cache_on_commit)
 
 
 class PrincipalService:
@@ -598,7 +619,9 @@ class PrincipalService:
 
 
 class WorkerService:
-    def __init__(self, session: AsyncSession):
+    def __init__(self, session: Optional[AsyncSession] = None):
+        """Initialize with a session; ``session=None`` is only supported for
+        lazy-session cached reads via ``get_by_id``."""
         self.session = session
 
     async def get_workers_for_update(
@@ -629,13 +652,23 @@ class WorkerService:
         result = await self.session.exec(statement)
         return list(result.all())
 
-    @locked_cached()
+    # Short TTL bounds cross-instance staleness for high-frequency status and
+    # heartbeat writes that skip coordinator broadcast, while single-node hit
+    # rates remain unchanged because status flushes invalidate every 5s.
+    @locked_cached(ttl=15)
     async def get_by_id(self, worker_id: int) -> Optional[Worker]:
-        result = await Worker.one_by_id(self.session, worker_id)
-        if result is None:
-            return None
-        self.session.expunge(result)
-        return result
+        if self.session is not None:
+            result = await Worker.one_by_id(self.session, worker_id)
+            if result is None:
+                return None
+            self.session.expunge(result)
+            return result
+        async with async_session() as session:
+            result = await Worker.one_by_id(session, worker_id)
+            if result is None:
+                return None
+            session.expunge(result)
+            return result
 
     @locked_cached()
     async def get_by_cluster_id_name(
@@ -674,8 +707,7 @@ class WorkerService:
             ),
         )
         result = await worker.update(self.session, source, **kwargs)
-        # Worker cache is high-frequency, non-security-critical, skip coordinator sync
-        await delete_cache_by_key(self.get_by_id, worker.id, sync_coordinator=False)
+        await delete_cache_by_key(self.get_by_id, worker.id, sync_coordinator=True)
         await delete_cache_by_key(self.get_by_name, worker.name, sync_coordinator=False)
         for cluster_id, name in {old_key, (worker.cluster_id, worker.name)}:
             await delete_cache_by_key(
@@ -687,6 +719,8 @@ class WorkerService:
         self,
         workers: List[Worker],
         source: Union[dict, SQLModel, None] = None,
+        *,
+        sync_coordinator: bool = True,
         **kwargs,
     ) -> int:
         if not workers:
@@ -712,8 +746,9 @@ class WorkerService:
         updated = await Worker.batch_update(self.session, workers)
 
         for w, old_key in zip(workers, old_keys):
-            # Worker cache is high-frequency, non-security-critical, skip coordinator sync
-            await delete_cache_by_key(self.get_by_id, w.id, sync_coordinator=False)
+            await delete_cache_by_key(
+                self.get_by_id, w.id, sync_coordinator=sync_coordinator
+            )
             await delete_cache_by_key(self.get_by_name, w.name, sync_coordinator=False)
 
             for cluster_id, name in {old_key, (w.cluster_id, w.name)}:
@@ -771,8 +806,7 @@ class WorkerService:
         if kwargs.get("soft"):
             worker.state = WorkerStateEnum.DELETING
         result = await worker.delete(self.session, **kwargs)
-        # Worker cache is high-frequency, non-security-critical, skip coordinator sync
-        await delete_cache_by_key(self.get_by_id, worker_id, sync_coordinator=False)
+        await delete_cache_by_key(self.get_by_id, worker_id, sync_coordinator=True)
         await delete_cache_by_key(self.get_by_name, worker_name, sync_coordinator=False)
         await delete_cache_by_key(
             self.get_by_cluster_id_name,
@@ -781,6 +815,16 @@ class WorkerService:
             sync_coordinator=False,
         )
         return result
+
+
+def _invalidate_worker_cache_on_commit(event: Event) -> None:
+    if event.id is not None:
+        invalidate_cache_by_key_sync(
+            WorkerService.get_by_id, event.id, sync_coordinator=False
+        )
+
+
+register_post_commit_hook("worker", _invalidate_worker_cache_on_commit)
 
 
 async def collect_route_cache_names(
@@ -2279,11 +2323,7 @@ class ModelInstanceService:
         ]
         bindings = {}
         for worker_id in sorted(
-            {
-                worker_id
-                for instance in to_guard
-                for worker_id in member_worker_ids(instance)
-            }
+            {wid for instance in to_guard for wid in member_worker_ids(instance)}
         ):
             worker = await Worker.one_by_id(self.session, worker_id, refresh=True)
             bindings[worker_id] = getattr(worker, "system_principal_id", None)

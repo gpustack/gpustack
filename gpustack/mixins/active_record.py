@@ -212,6 +212,22 @@ def find_history(session: Session, flush_context, instances):
                     event.event.changed_fields[attr.key] = (hist.deleted, hist.added)
 
 
+_POST_COMMIT_HOOKS: dict[str, List[Callable[[Event], None]]] = {}
+
+
+def register_post_commit_hook(topic: str, hook: Callable[[Event], None]) -> None:
+    """Register a synchronous callback invoked after outer transaction commit
+    for events published on ``topic``.
+
+    Fires only for ORM writes that record commit events (``create``, ``update``,
+    ``batch_update``, ``delete``); raw SQL statements (e.g. ``flush_heartbeats``)
+    bypass these hooks.
+    """
+    hooks = _POST_COMMIT_HOOKS.setdefault(topic, [])
+    if hook not in hooks:
+        hooks.append(hook)
+
+
 # commit hook to send events after a database commit
 @sa_event.listens_for(Session, "after_commit")
 def send_post_commit_events(session: Session):
@@ -226,6 +242,13 @@ def send_post_commit_events(session: Session):
             # attributes expired by a SAVEPOINT rollback. No SQL is issued.
             event.snapshot()
             bus_event = event.event
+            for hook in _POST_COMMIT_HOOKS.get(event.name, ()):
+                try:
+                    hook(bus_event)
+                except Exception as hook_err:
+                    logger.exception(
+                        f"Post-commit hook failed for {event.name}: {hook_err}"
+                    )
             logger.trace(
                 f"Sending event {event.name} of type {bus_event.type}, id {bus_event.id}"
             )
