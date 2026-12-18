@@ -814,7 +814,9 @@ class WorkerService:
                     message="Stop all assigned managed model tasks before deleting or rebinding this worker."
                 )
 
-    async def delete(self, worker: Worker, **kwargs):
+    async def delete(
+        self, worker: Worker, *, model_file_conditions: Optional[List] = None, **kwargs
+    ):
         # Admission and rank reports lock Worker before Instance. Preserve that
         # order while keeping its credentials until physical stopping is proven.
         worker = await Worker.one_by_id(
@@ -830,6 +832,23 @@ class WorkerService:
             self.session, "cluster_id", worker.cluster_id, for_update=True, refresh=True
         )
         self.assert_model_cohort_stopped(worker, instances)
+        # User-initiated deletion supplies a scope, including [] for a platform
+        # admin. A controller finalizing an accepted cloud deletion omits it.
+        if model_file_conditions is not None:
+            statement = (
+                select(ModelFile.id)
+                .where(
+                    ModelFile.worker_id == worker.id,
+                    ModelFile.deleted_at.is_(None),
+                    *model_file_conditions,
+                )
+                .limit(1)
+                .with_for_update()
+            )
+            if (await self.session.exec(statement)).first() is not None:
+                raise ConflictException(
+                    message="Remove this worker's model files before deleting the worker."
+                )
         worker_id = worker.id
         worker_name = worker.name
         worker_cluster_id = worker.cluster_id

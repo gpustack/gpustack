@@ -11,7 +11,7 @@ holds the tunnel releases it as well.
 """
 
 import uuid
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 
@@ -67,7 +67,7 @@ async def test_delete_worker_releases_its_tunnel_claims(monkeypatch):
         request=_request(handler), ctx=MagicMock(), session=_session(), id=1
     )
 
-    delete.assert_awaited_once_with(worker, soft=False)
+    delete.assert_awaited_once_with(worker, soft=False, model_file_conditions=ANY)
     handler.force_release.assert_awaited_once_with(uuid.UUID(worker_uuid))
 
 

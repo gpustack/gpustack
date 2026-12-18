@@ -215,6 +215,42 @@ def test_worker_delete_checks_tenant_before_stop_barrier(batch, monkeypatch):
     monkeypatch.setattr(WorkerService, "delete", delete)
     assert batch.client.delete("/v2/workers/1").status_code == 404
     delete.assert_not_awaited()
+    batch.session.exec.assert_not_awaited()
+
+
+@pytest.mark.parametrize("external_id", [None, "cloud-instance"])
+@pytest.mark.parametrize("dialect", [postgresql.dialect(), mysql.dialect()])
+def test_worker_delete_requires_removing_model_files(
+    batch, monkeypatch, external_id, dialect
+):
+    from gpustack.schemas.models import ModelInstance
+    from gpustack.schemas.workers import WorkerStateEnum
+
+    worker = batch.rows[0]
+    worker.external_id = external_id
+    worker.state = WorkerStateEnum.READY
+    monkeypatch.setattr(Worker, "one_by_id", AsyncMock(return_value=worker))
+    monkeypatch.setattr(ModelInstance, "all_by_field", AsyncMock(return_value=[]))
+    deleted = AsyncMock()
+    monkeypatch.setattr(Worker, "delete", deleted)
+    monkeypatch.setattr("gpustack.server.services.delete_cache_by_key", AsyncMock())
+    batch.session.exec.return_value.first.return_value = 101
+
+    response = batch.client.delete("/v2/workers/1")
+
+    assert response.status_code == 409
+    assert "model files" in response.json()["message"]
+    assert worker.state == WorkerStateEnum.READY
+    deleted.assert_not_awaited()
+    statement = batch.session.exec.await_args.args[0]
+    sql = str(
+        statement.compile(dialect=dialect, compile_kwargs={"literal_binds": True})
+    )
+    assert "model_files.worker_id = 1" in sql
+    assert "model_files.deleted_at IS NULL" in sql
+    assert "model_files.owner_principal_id = 10" in sql
+    assert "LIMIT 1" in sql
+    assert "FOR UPDATE" in sql
 
 
 def test_cloud_worker_delete_locks_before_changing_state(batch, monkeypatch):
@@ -232,6 +268,7 @@ def test_cloud_worker_delete_locks_before_changing_state(batch, monkeypatch):
     )
     batch.session.no_autoflush = MagicMock()
     batch.session.get.return_value = worker
+    batch.session.exec.return_value.first.return_value = None
     read_worker = Worker.one_by_id
 
     async def lookup(session, id, **kwargs):

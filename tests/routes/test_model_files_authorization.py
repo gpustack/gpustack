@@ -188,6 +188,9 @@ async def test_create_uses_authorized_cluster_scope(persistence, context, owner)
     assert result.owner_principal_id == owner
     assert result.local_dir == "/models/custom"
     assert result.source_index == payload.model_source_index
+    persistence.get_worker.assert_awaited_once_with(
+        None, 20, for_update=True, refresh=True
+    )
     persistence.create.assert_awaited_once()
 
 

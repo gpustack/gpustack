@@ -45,6 +45,7 @@ from gpustack.server.worker_status_buffer import (
     worker_status_flush_buffer,
     worker_status_flush_buffer_lock,
 )
+from gpustack.schemas.model_files import ModelFile
 from gpustack.schemas.models import ModelInstance
 from gpustack.utils.model_instance_workers import (
     get_model_instance_worker_match,
@@ -1161,7 +1162,11 @@ async def delete_worker(
     worker_uuid = worker.worker_uuid
     try:
         soft = worker.external_id is not None
-        await WorkerService(session).delete(worker, soft=soft)
+        await WorkerService(session).delete(
+            worker,
+            soft=soft,
+            model_file_conditions=tenant_list_conditions(ctx, ModelFile),
+        )
     except ConflictException:
         raise
     except Exception as e:

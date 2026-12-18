@@ -52,7 +52,8 @@ async def _authorize_model_file_worker(
         raise InvalidException(message="A target worker is required")
 
     not_found = f"Worker {worker_id} not found"
-    worker = await Worker.one_by_id(session, worker_id)
+    # Serialize file creation with deletion of its target worker.
+    worker = await Worker.one_by_id(session, worker_id, for_update=True, refresh=True)
     if worker is None or worker.deleted_at is not None or worker.cluster_id is None:
         raise NotFoundException(message=not_found)
 
