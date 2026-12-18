@@ -3181,6 +3181,12 @@ class ServeManager(ContainerLogPersister):
                 if set(claim.vram.keys()) == set(allocated_indexes):
                     return None
                 values = [claim.vram[k] for k in sorted(claim.vram)]
+                if len(set(values)) > 1:
+                    logger.warning(
+                        f"Uneven per-card VRAM claims {claim.vram} re-keyed onto "
+                        f"allocated indexes {allocated_indexes} by sorted order for "
+                        f"instance {model_instance.name}"
+                    )
                 new_vram = dict(zip(allocated_indexes, values))
             else:
                 total = sum(claim.vram.values())
@@ -3204,7 +3210,9 @@ class ServeManager(ContainerLogPersister):
                 if new_claim is not None:
                     patch_dict["computed_resource_claim"] = new_claim
                 if patch_dict:
-                    self._report_model_instance(model_instance, **patch_dict)
+                    self._report_model_instance(
+                        model_instance, fence_assignment=True, **patch_dict
+                    )
                 return
 
             sw = target
@@ -3223,6 +3231,7 @@ class ServeManager(ContainerLogPersister):
                 if self._uses_group_recovery(model_instance):
                     self._report_model_instance(
                         model_instance,
+                        fence_assignment=True,
                         gpu_addresses=sw.gpu_addresses,
                         gpu_indexes=sw.gpu_indexes,
                         computed_resource_claim=sw.computed_resource_claim,
@@ -3230,6 +3239,7 @@ class ServeManager(ContainerLogPersister):
                     return
                 self._report_model_instance(
                     model_instance,
+                    fence_assignment=True,
                     **{f'distributed_servers.subordinate_workers.{sw_pos}': sw},
                 )
 

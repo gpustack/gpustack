@@ -2,7 +2,7 @@ import asyncio
 import json
 import sys
 from contextlib import aclosing, suppress
-from typing import AsyncIterator, Dict, List, Optional, Tuple
+from typing import AsyncIterator, Dict, List, Optional, Sequence, Tuple
 import aiohttp
 from fastapi import APIRouter, Request, Response, HTTPException
 from pydantic import ValidationError
@@ -2197,6 +2197,10 @@ def _is_valid_gpu_type_selector_rekey(stored, incoming) -> bool:
 
 
 def _is_collapsed_multi_card_rekey(stored, incoming) -> bool:
+    incoming_indexes = getattr(incoming, "gpu_indexes", None) or []
+    incoming_addresses = getattr(incoming, "gpu_addresses", None) or []
+    if len(incoming_indexes) != 1 or len(incoming_addresses) <= 1:
+        return False
     if incoming.gpu_type != stored.gpu_type or not _has_valid_rekey_devices(incoming):
         return False
     stored_claim = stored.computed_resource_claim
@@ -2212,15 +2216,15 @@ def _is_collapsed_multi_card_rekey(stored, incoming) -> bool:
     expected_cards = max(len(stored_vram), len(stored_addresses))
     return (
         expected_cards > 1
-        and len(incoming.gpu_addresses) == expected_cards
-        and len(incoming.gpu_indexes) == 1
-        and incoming_claim.vram == {incoming.gpu_indexes[0]: sum(stored_vram.values())}
+        and len(incoming_addresses) == expected_cards
+        and incoming_claim.vram == {incoming_indexes[0]: sum(stored_vram.values())}
     )
 
 
-def _normalize_collapsed_rekey_target(stored, incoming, gpu_devices) -> bool:
+def _resolve_rekey_device_indexes(
+    gpu_devices, addresses: Sequence[str], gpu_type: Optional[str]
+) -> Optional[List[int]]:
     devices = gpu_devices or []
-    target_gpu_type = getattr(stored, "gpu_type", None)
     index_by_uuid = {
         d.uuid: d.index
         for d in devices
@@ -2228,30 +2232,53 @@ def _normalize_collapsed_rekey_target(stored, incoming, gpu_devices) -> bool:
         and getattr(d, "index", None) is not None
         and not isinstance(d.index, bool)
         and d.index >= 0
-        and (
-            not target_gpu_type
-            or not getattr(d, "type", None)
-            or d.type == target_gpu_type
-        )
+        and (not gpu_type or not getattr(d, "type", None) or d.type == gpu_type)
     }
-    addresses = getattr(incoming, "gpu_addresses", None) or []
     resolved = [index_by_uuid[uuid] for uuid in addresses if uuid in index_by_uuid]
+    if len(resolved) != len(addresses) or len(set(resolved)) != len(addresses):
+        return None
+    return resolved
+
+
+async def _load_rekey_resolved_indexes(
+    session,
+    reporting_worker,
+    current_worker,
+    addresses: Sequence[str],
+    gpu_type: Optional[str],
+) -> Optional[List[int]]:
+    devices = getattr(
+        getattr(current_worker or reporting_worker, "status", None), "gpu_devices", None
+    )
+    resolved = _resolve_rekey_device_indexes(devices, addresses, gpu_type)
+    if resolved is not None or current_worker is not None:
+        return resolved
+    db_worker = await Worker.one_by_id(session, reporting_worker.id, refresh=True)
+    return _resolve_rekey_device_indexes(
+        getattr(getattr(db_worker, "status", None), "gpu_devices", None),
+        addresses,
+        gpu_type,
+    )
+
+
+def _normalize_collapsed_rekey_target(
+    stored, incoming, resolved_indexes: List[int]
+) -> bool:
     expected_cards = max(
         len(stored.computed_resource_claim.vram),
         len(getattr(stored, "gpu_addresses", None) or []),
     )
     if (
-        len(resolved) != expected_cards
-        or len(set(resolved)) != expected_cards
-        or incoming.gpu_indexes[0] not in resolved
+        len(resolved_indexes) != expected_cards
+        or incoming.gpu_indexes[0] not in resolved_indexes
     ):
         return False
     expected_values = _expected_per_card_vram_values(
         stored.computed_resource_claim.vram, expected_cards
     )
-    incoming.gpu_indexes = resolved
+    incoming.gpu_indexes = resolved_indexes
     incoming.computed_resource_claim = incoming.computed_resource_claim.model_copy(
-        update={"vram": dict(zip(resolved, expected_values))}
+        update={"vram": dict(zip(resolved_indexes, expected_values))}
     )
     return True
 
@@ -2321,12 +2348,14 @@ async def _resolve_allow_dynamic_vgpu_rekey(
     stored_target, incoming_target = _reporting_worker_rekey_pair(
         model_instance, model_instance_in, reporting_worker.id
     )
-    if stored_target is None or not _gpu_binding_fields_changed(
+    if stored_target is None:
+        return model, False
+    collapsed = _is_collapsed_multi_card_rekey(stored_target, incoming_target)
+    if not collapsed and not _gpu_binding_fields_changed(
         stored_target, incoming_target
     ):
         return model, False
-    direct = _is_valid_gpu_type_selector_rekey(stored_target, incoming_target)
-    collapsed = not direct and _is_collapsed_multi_card_rekey(
+    direct = not collapsed and _is_valid_gpu_type_selector_rekey(
         stored_target, incoming_target
     )
     if not direct and not collapsed:
@@ -2336,22 +2365,20 @@ async def _resolve_allow_dynamic_vgpu_rekey(
     )
     if not has_selector:
         return model, False
-    if not collapsed:
-        return model, True
-    devices = getattr(
-        getattr(current_worker or reporting_worker, "status", None), "gpu_devices", None
+    resolved = await _load_rekey_resolved_indexes(
+        session,
+        reporting_worker,
+        current_worker,
+        incoming_target.gpu_addresses,
+        stored_target.gpu_type,
     )
-    if _normalize_collapsed_rekey_target(stored_target, incoming_target, devices):
-        return model, True
-    if current_worker is None:
-        db_worker = await Worker.one_by_id(session, reporting_worker.id, refresh=True)
-        if _normalize_collapsed_rekey_target(
-            stored_target,
-            incoming_target,
-            getattr(getattr(db_worker, "status", None), "gpu_devices", None),
-        ):
-            return model, True
-    return model, False
+    if resolved is None:
+        return model, False
+    if collapsed:
+        return model, _normalize_collapsed_rekey_target(
+            stored_target, incoming_target, resolved
+        )
+    return model, set(incoming_target.gpu_indexes) == set(resolved)
 
 
 def _preserve_subordinate_bindings(

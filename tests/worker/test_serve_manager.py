@@ -3864,6 +3864,85 @@ def test_sync_vgpu_allocation_multi_card_per_card_heal_and_defer(case):
         assert kwargs["computed_resource_claim"].vram == {3: per_card, 4: per_card}
 
 
+@pytest.mark.parametrize("is_main_worker", [True, False])
+def test_sync_vgpu_allocation_fences_stale_restart_round_while_starting(
+    is_main_worker,
+):
+    per_card = 80 * 1024**3
+    worker_id = 1 if is_main_worker else 2
+    manager, clientset = _build_vgpu_manager(worker_id=worker_id, device_index=5)
+    clientset.workers.get.return_value = SimpleNamespace(
+        status=SimpleNamespace(
+            gpu_devices=[
+                SimpleNamespace(uuid="GPU-uuid-5", index=5, type="cuda"),
+                SimpleNamespace(uuid="GPU-uuid-6", index=6, type="cuda"),
+            ]
+        )
+    )
+
+    two_card_annotation = (
+        '{"run-0": {"devices": {"groups": [{"id": "h100", "manufacturer": "nvidia",'
+        ' "accelerators": ['
+        '{"id": "GPU-uuid-5", "index": 5, "mode": 0, "allocated": 800000},'
+        '{"id": "GPU-uuid-6", "index": 6, "mode": 0, "allocated": 800000}'
+        ']}]}}}'
+    )
+    workload = SimpleNamespace(
+        state="Running",
+        annotations={_ALLOCATED_ACCELERATORS_ANNOTATION: two_card_annotation},
+    )
+
+    observed = new_model_instance(
+        7,
+        "vgpu-fenced",
+        1,
+        worker_id=1,
+        state=ModelInstanceStateEnum.STARTING,
+        gpu_indexes=None,
+        computed_resource_claim=ComputedResourceClaim(vram={0: per_card, 1: per_card}),
+    )
+    observed.gpu_type = "cuda"
+    observed.restart_count = 1
+    if not is_main_worker:
+        observed.distributed_servers = DistributedServers(
+            subordinate_workers=[
+                ModelInstanceSubordinateWorker(
+                    worker_id=2,
+                    worker_name="worker-2",
+                    worker_ip="10.0.0.2",
+                    state=ModelInstanceStateEnum.STARTING,
+                    gpu_type="cuda",
+                    gpu_indexes=None,
+                    computed_resource_claim=ComputedResourceClaim(
+                        vram={0: per_card, 1: per_card}
+                    ),
+                )
+            ]
+        )
+
+    newer_round = observed.model_copy(
+        deep=True,
+        update={
+            "restart_count": 2,
+            "gpu_addresses": ["GPU-uuid-3", "GPU-uuid-4"],
+            "gpu_indexes": [3, 4],
+            "computed_resource_claim": ComputedResourceClaim(
+                vram={3: per_card, 4: per_card}
+            ),
+        },
+    )
+    clientset.model_instances.get.return_value = newer_round
+
+    with pytest.raises(
+        RuntimeError, match="Instance assignment changed during readiness check"
+    ):
+        manager._sync_vgpu_allocation(observed, workload, is_main_worker=is_main_worker)
+
+    clientset.model_instances.get.assert_called_with(id=7, use_cache=False)
+    clientset.model_instances.update.assert_not_called()
+    assert manager._refresh_after_readiness_conflict.is_set()
+
+
 # --- inference health probe: which member of a group answers for it -------- #
 
 
