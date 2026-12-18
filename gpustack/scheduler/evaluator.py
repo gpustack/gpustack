@@ -1,5 +1,4 @@
 import asyncio
-from contextlib import nullcontext
 from contextvars import ContextVar
 import hashlib
 import json
@@ -316,12 +315,13 @@ async def evaluate_models(
             retiring_by_worker=retiring_by_worker,
         )
 
-    await end_read_transaction(session)
-    scope = hold_read_transaction() if len(model_specs) > 1 else nullcontext()
-    with scope:
+    if len(model_specs) <= 1:
+        await end_read_transaction(session)
         tasks = [evaluate(model) for model in model_specs]
-        results = await asyncio.gather(*tasks)
-    return results
+        return await asyncio.gather(*tasks)
+    with hold_read_transaction():
+        tasks = [evaluate(model) for model in model_specs]
+        return await asyncio.gather(*tasks)
 
 
 def _has_router(model: ModelSpec) -> bool:

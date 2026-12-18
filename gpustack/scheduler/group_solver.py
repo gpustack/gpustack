@@ -583,9 +583,9 @@ def _candidate_domains(
     ]
     if viable:
         return viable
-    if domains and not is_enforced_ceiling:
-        # Outside an enforced MustGather ceiling, examining the single roomiest
-        # domain is enough to capture the layer's shortfall before widening.
+    if domains and not is_enforced_ceiling and not has_spanning:
+        # Outside an enforced MustGather ceiling (and without spanning across
+        # hosts), checking the single roomiest domain captures the shortfall.
         return [
             max(
                 domains,

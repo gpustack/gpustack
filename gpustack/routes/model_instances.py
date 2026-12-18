@@ -2044,37 +2044,6 @@ def _preserve_router_identity(
         raise BadRequestException(message="Router recovery workload names are reserved")
 
 
-def _is_valid_single_vgpu_rekey(
-    stored_gpu_type: Optional[str],
-    stored_gpu_indexes: Optional[List[int]],
-    stored_claim,
-    incoming_gpu_type: Optional[str],
-    incoming_gpu_indexes: Optional[List[int]],
-    incoming_gpu_addresses: Optional[List[str]],
-    incoming_claim,
-) -> bool:
-    if incoming_gpu_type != stored_gpu_type:
-        return False
-    if stored_gpu_indexes is not None and len(stored_gpu_indexes) > 1:
-        return False
-    if (
-        not incoming_gpu_indexes
-        or len(incoming_gpu_indexes) != 1
-        or incoming_gpu_indexes[0] < 0
-    ):
-        return False
-    if not incoming_gpu_addresses or len(incoming_gpu_addresses) != 1:
-        return False
-    if stored_claim is None or not stored_claim.vram:
-        return incoming_claim == stored_claim
-    if incoming_claim is None:
-        return False
-    expected_claim = stored_claim.model_copy(
-        update={"vram": {incoming_gpu_indexes[0]: sum(stored_claim.vram.values())}}
-    )
-    return incoming_claim == expected_claim
-
-
 def _validate_worker_snapshot_assignment(
     instance: ModelInstance,
     update: ModelInstanceUpdate,
@@ -2113,47 +2082,33 @@ def _preserve_worker_identity_fields(
         setattr(update, field, getattr(instance, field))
 
 
-def _has_worker_rekey_change(
-    stored_gpu_type: Optional[str],
-    stored_gpu_indexes: Optional[List[int]],
-    stored_gpu_addresses: Optional[List[str]],
-    stored_claim,
-    incoming_gpu_type: Optional[str],
-    incoming_gpu_indexes: Optional[List[int]],
-    incoming_gpu_addresses: Optional[List[str]],
-    incoming_claim,
-) -> bool:
-    if (
-        incoming_gpu_indexes == stored_gpu_indexes
-        and incoming_gpu_addresses == stored_gpu_addresses
-        and incoming_claim == stored_claim
-    ):
-        return False
-    return _is_valid_single_vgpu_rekey(
-        stored_gpu_type,
-        stored_gpu_indexes,
-        stored_claim,
-        incoming_gpu_type,
-        incoming_gpu_indexes,
-        incoming_gpu_addresses,
-        incoming_claim,
+_GPU_BINDING_FIELDS = (
+    "gpu_type",
+    "gpu_indexes",
+    "gpu_addresses",
+    "computed_resource_claim",
+)
+
+
+def _gpu_binding_fields_changed(stored, incoming) -> bool:
+    return any(
+        getattr(incoming, field) != getattr(stored, field)
+        for field in _GPU_BINDING_FIELDS
     )
 
 
-def _has_single_vgpu_rekey_attempt(
+def _restore_gpu_binding_fields(stored, target) -> None:
+    for field in _GPU_BINDING_FIELDS:
+        setattr(target, field, getattr(stored, field))
+
+
+def _has_gpu_binding_change(
     instance: ModelInstance,
     update: ModelInstanceUpdate,
     reporting_worker_id: int,
 ) -> bool:
-    if reporting_worker_id == instance.worker_id and _has_worker_rekey_change(
-        instance.gpu_type,
-        instance.gpu_indexes,
-        instance.gpu_addresses,
-        instance.computed_resource_claim,
-        update.gpu_type,
-        update.gpu_indexes,
-        update.gpu_addresses,
-        update.computed_resource_claim,
+    if reporting_worker_id == instance.worker_id and _gpu_binding_fields_changed(
+        instance, update
     ):
         return True
     stored_subs = (
@@ -2171,17 +2126,7 @@ def _has_single_vgpu_rekey_attempt(
     if [sw.worker_id for sw in incoming_subs] != [sw.worker_id for sw in stored_subs]:
         return False
     return any(
-        sw.worker_id == reporting_worker_id
-        and _has_worker_rekey_change(
-            sw.gpu_type,
-            sw.gpu_indexes,
-            sw.gpu_addresses,
-            sw.computed_resource_claim,
-            in_sw.gpu_type,
-            in_sw.gpu_indexes,
-            in_sw.gpu_addresses,
-            in_sw.computed_resource_claim,
-        )
+        sw.worker_id == reporting_worker_id and _gpu_binding_fields_changed(sw, in_sw)
         for sw, in_sw in zip(stored_subs, incoming_subs)
     )
 
@@ -2193,7 +2138,9 @@ async def _resolve_allow_dynamic_vgpu_rekey(
     reporting_worker,
     model: Optional[Model],
 ) -> Tuple[Optional[Model], bool]:
-    if not _has_single_vgpu_rekey_attempt(
+    # Only models/roles with gpu_type_selector receive device-plugin GPU
+    # assignments after scheduling and legitimately write back their own GPU fields.
+    if not _has_gpu_binding_change(
         model_instance, model_instance_in, reporting_worker.id
     ):
         return model, False
@@ -2239,25 +2186,9 @@ def _preserve_subordinate_bindings(
         for field in ("worker_id", "worker_name", "worker_ip", "worker_ifname"):
             setattr(incoming_sw, field, getattr(stored_sw, field))
         if not (
-            allow_dynamic_vgpu_rekey
-            and reporting_worker_id == stored_sw.worker_id
-            and _is_valid_single_vgpu_rekey(
-                stored_sw.gpu_type,
-                stored_sw.gpu_indexes,
-                stored_sw.computed_resource_claim,
-                incoming_sw.gpu_type,
-                incoming_sw.gpu_indexes,
-                incoming_sw.gpu_addresses,
-                incoming_sw.computed_resource_claim,
-            )
+            allow_dynamic_vgpu_rekey and reporting_worker_id == stored_sw.worker_id
         ):
-            for field in (
-                "gpu_type",
-                "gpu_indexes",
-                "gpu_addresses",
-                "computed_resource_claim",
-            ):
-                setattr(incoming_sw, field, getattr(stored_sw, field))
+            _restore_gpu_binding_fields(stored_sw, incoming_sw)
 
 
 def _preserve_worker_binding_fields(
@@ -2271,26 +2202,8 @@ def _preserve_worker_binding_fields(
     if reporting_worker_id is None:
         return
     _preserve_worker_identity_fields(instance, update, reporting_worker_id)
-    if not (
-        allow_dynamic_vgpu_rekey
-        and reporting_worker_id == instance.worker_id
-        and _is_valid_single_vgpu_rekey(
-            instance.gpu_type,
-            instance.gpu_indexes,
-            instance.computed_resource_claim,
-            update.gpu_type,
-            update.gpu_indexes,
-            update.gpu_addresses,
-            update.computed_resource_claim,
-        )
-    ):
-        for field in (
-            "gpu_type",
-            "gpu_indexes",
-            "gpu_addresses",
-            "computed_resource_claim",
-        ):
-            setattr(update, field, getattr(instance, field))
+    if not (allow_dynamic_vgpu_rekey and reporting_worker_id == instance.worker_id):
+        _restore_gpu_binding_fields(instance, update)
 
     _preserve_subordinate_bindings(
         instance,

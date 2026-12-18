@@ -1303,3 +1303,57 @@ async def test_incomplete_sizing_domain_is_not_pruned_under_must_gather():
     assert got.domain == "rack-a"
     assert sorted(got.assignments["prefill"]) == [1, 1, 2]
     assert got.assignments["decode"] == [1]
+
+
+@pytest.mark.asyncio
+async def test_spanning_disables_single_domain_fallback_so_all_racks_are_checked():
+    """When global sizing found only spanning hosts, do not skip other racks via fallback."""
+    root, layers = tree(
+        [
+            worker(1, "w1", "rack-a"),
+            worker(2, "w2", "rack-a"),
+            worker(3, "w3", "rack-b"),
+            worker(4, "w4", "rack-b"),
+            worker(5, "w5"),
+            worker(6, "w6"),
+        ]
+    )
+    rack_layer_name = layers[0]
+    examined_racks = []
+
+    class Capacity:
+        async def sizing(self, _role, worker_ids):
+            # Global sizing gives room only to the unclassified spanning worker 5,
+            # leaving both classified racks sized at zero.
+            return {w: (1 if w == 5 else 0) for w in worker_ids}
+
+        async def __call__(self, role, worker_ids, placed):
+            if set(worker_ids) == {3, 4}:
+                if not placed:
+                    examined_racks.append("rack-b")
+                return {3: 0, 4: 0}
+            if set(worker_ids) == {1, 2}:
+                if not placed:
+                    examined_racks.append("rack-a")
+                used = sum(1 for entry in placed if entry.worker_id in (1, 2))
+                return (
+                    {1: max(0, 1 - used), 2: 0} if role == "prefill" else {1: 0, 2: 1}
+                )
+            if len(worker_ids) == 1:
+                wid = worker_ids[0]
+                if wid != 5:
+                    return {wid: 0}
+                used = sum(1 for entry in placed if entry.worker_id == 5)
+                return {5: max(0, 1 - used)}
+            return {w: 1 for w in worker_ids}
+
+        def spans_for(self, _role, worker_id):
+            return [5, 6] if worker_id == 5 else [worker_id]
+
+    got = await solve_group_placement(root, pd(prefill=1, decode=1), Capacity(), layers)
+
+    assert examined_racks == ["rack-a"]
+    assert isinstance(got, GroupPlacement)
+    assert got.layer == rack_layer_name
+    assert got.domain == "rack-a"
+    assert got.assignments == {"prefill": [1], "decode": [2]}

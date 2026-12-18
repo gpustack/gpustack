@@ -876,7 +876,7 @@ async def test_evaluate_models_holds_shared_session_tx_only_for_concurrent_batch
     nested_commits = []
 
     async def fake_eval(*_a, **_kw):
-        assert session.commits == 1
+        assert session.commits == (1 if spec_count == 1 else 0)
         nested_session = SimpleNamespace(
             in_transaction=lambda: True,
             commit=AsyncMock(),
@@ -894,4 +894,5 @@ async def test_evaluate_models_holds_shared_session_tx_only_for_concurrent_batch
     )
 
     assert results == ["ok"] * spec_count
+    assert session.commits == (1 if spec_count == 1 else 0)
     assert nested_commits == ([1] if spec_count == 1 else [0, 0])
