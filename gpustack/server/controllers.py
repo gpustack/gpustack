@@ -3561,6 +3561,8 @@ async def get_or_create_lora_model_files_for_instance(
     instance: ModelInstance,
     model: Model,
     primary_files: Sequence[ModelFile],
+    *,
+    workers: Mapping[int, Worker],
 ) -> List[ModelFile]:
     """Ensure ModelFile rows exist for model.lora_list on the instance's workers (same session as caller)."""
     entries = normalized_lora_list(model)
@@ -3568,7 +3570,6 @@ async def get_or_create_lora_model_files_for_instance(
         return []
     worker_ids = _get_worker_ids_for_file_download(instance)
     base_desc = model_base_descriptor(model)
-    worker_scopes = await _get_worker_tenant_scopes(session, worker_ids)
     out: List[ModelFile] = []
     seen_ids: Set[int] = set()
 
@@ -3607,9 +3608,7 @@ async def get_or_create_lora_model_files_for_instance(
                     file.base_model = base_desc
                     await file.update(session, auto_commit=False)
             else:
-                cluster_id, owner_principal_id = worker_scopes.get(
-                    worker_id, (None, None)
-                )
+                worker = workers[worker_id]
                 nf = ModelFile(
                     source=lora_src.source,
                     huggingface_repo_id=lora_src.huggingface_repo_id,
@@ -3622,8 +3621,8 @@ async def get_or_create_lora_model_files_for_instance(
                     state=ModelFileStateEnum.DOWNLOADING,
                     worker_id=worker_id,
                     source_index=lora_src.model_source_index,
-                    cluster_id=cluster_id,
-                    owner_principal_id=owner_principal_id,
+                    cluster_id=worker.cluster_id,
+                    owner_principal_id=worker.owner_principal_id,
                 )
                 file = await ModelFile.create(session, nf, auto_commit=False) or nf
             if file.id is not None and file.id not in seen_ids:
@@ -3642,13 +3641,14 @@ async def ensure_instance_model_file(session: AsyncSession, instance: ModelInsta
 
     worker_id = instance.worker_id
     restart_count = instance.restart_count or 0
-    worker = None
-    if instance.role == "router" and instance.pd_revision_id is not None:
-        # Match scheduling's Worker-before-instance lock order. Two new Router
-        # instances on this Worker can reuse one scoped file without racing.
-        worker = await Worker.one_by_id(
-            session, worker_id, for_update=True, refresh=True
-        )
+    # Match scheduling and deletion: lock all download targets in primary-key
+    # order before the instance. Derive file ownership from these same rows.
+    worker_ids = set(_get_worker_ids_for_file_download(instance))
+    locked = await Worker.all_by_ids(session, worker_ids, for_update=True, refresh=True)
+    workers = {w.id: w for w in locked if w.deleted_at is None}
+    if workers.keys() != worker_ids:
+        return
+
     instance = await ModelInstance.one_by_id(
         session,
         instance.id,
@@ -3663,6 +3663,7 @@ async def ensure_instance_model_file(session: AsyncSession, instance: ModelInsta
         instance is None
         or instance.deleted_at is not None
         or instance.worker_id != worker_id
+        or set(_get_worker_ids_for_file_download(instance)) != worker_ids
         or (instance.restart_count or 0) != restart_count
         or instance.state != ModelInstanceStateEnum.INITIALIZING
     ):
@@ -3674,7 +3675,9 @@ async def ensure_instance_model_file(session: AsyncSession, instance: ModelInsta
         return
 
     model = await Model.one_by_id(session, instance.model_id)
-    tokenizer_only = await _prepare_router_model_files(session, instance, model, worker)
+    tokenizer_only = await _prepare_router_model_files(
+        session, instance, model, workers[worker_id]
+    )
     if tokenizer_only is None:
         return
 
@@ -3687,10 +3690,12 @@ async def ensure_instance_model_file(session: AsyncSession, instance: ModelInsta
     retry_model_files = []
     if tokenizer_only:
         model_files = await get_or_create_model_files_for_instance(
-            session, instance, tokenizer_only=True
+            session, instance, workers=workers, tokenizer_only=True
         )
     else:
-        model_files = await get_or_create_model_files_for_instance(session, instance)
+        model_files = await get_or_create_model_files_for_instance(
+            session, instance, workers=workers
+        )
         for file in model_files:
             # A local base file marked as its own adapter has no valid LoRA role.
             if _is_self_marked_local_base(file, instance):
@@ -3700,12 +3705,12 @@ async def ensure_instance_model_file(session: AsyncSession, instance: ModelInsta
     draft_model_files = []
     if not tokenizer_only and instance.draft_model_source:
         draft_model_files = await get_or_create_model_files_for_instance(
-            session, instance, is_draft_model=True
+            session, instance, workers=workers, is_draft_model=True
         )
     lora_model_files: List[ModelFile] = []
     if not tokenizer_only and model:
         lora_model_files = await get_or_create_lora_model_files_for_instance(
-            session, instance, model, model_files
+            session, instance, model, model_files, workers=workers
         )
 
     for model_file in model_files + draft_model_files + lora_model_files:
@@ -3814,6 +3819,7 @@ async def get_or_create_model_files_for_instance(
     instance: ModelInstance,
     is_draft_model: bool = False,
     *,
+    workers: Mapping[int, Worker],
     tokenizer_only: bool = False,
 ) -> List[ModelFile]:
     """
@@ -3844,10 +3850,9 @@ async def get_or_create_model_files_for_instance(
     model_source = instance
     if is_draft_model:
         model_source = instance.draft_model_source
-    worker_scopes = await _get_worker_tenant_scopes(session, missing_worker_ids)
     # Create model files for the missing worker IDs.
     for worker_id in missing_worker_ids:
-        cluster_id, owner_principal_id = worker_scopes.get(worker_id, (None, None))
+        worker = workers[worker_id]
         model_file = ModelFile(
             source=model_source.source,
             huggingface_repo_id=model_source.huggingface_repo_id,
@@ -3862,8 +3867,8 @@ async def get_or_create_model_files_for_instance(
                 if tokenizer_only
                 else model_source.model_source_index
             ),
-            cluster_id=cluster_id,
-            owner_principal_id=owner_principal_id,
+            cluster_id=worker.cluster_id,
+            owner_principal_id=worker.owner_principal_id,
         )
         await ModelFile.create(session, model_file, auto_commit=False)
         logger.info(
@@ -7781,7 +7786,7 @@ def _download_completed(instance: Optional[ModelInstance]) -> bool:
 
 def _get_worker_ids_for_file_download(
     instance: ModelInstance,
-) -> List[str]:
+) -> List[int]:
     """
     Get the all worker IDs of the model instance that are
     responsible for downloading the model files,
@@ -7801,30 +7806,6 @@ def _get_worker_ids_for_file_download(
         ]
 
     return worker_ids
-
-
-async def _get_worker_tenant_scopes(
-    session: AsyncSession, worker_ids: Iterable[int]
-) -> Dict[int, Tuple[Optional[int], Optional[int]]]:
-    """Resolve ``(cluster_id, owner_principal_id)`` for each worker so newly
-    created ModelFiles inherit the same tenant scope as their host worker —
-    matching the route-side derivation in ``routes/model_files.create_model_file``.
-    Without this, ModelFiles created by the controller come back with NULL
-    tenant columns and are invisible to org principals."""
-    scopes: Dict[int, Tuple[Optional[int], Optional[int]]] = {}
-    unique_worker_ids = {wid for wid in worker_ids if wid is not None}
-    if not unique_worker_ids:
-        return scopes
-    workers = await Worker.all_by_fields(
-        session,
-        extra_conditions=[Worker.id.in_(unique_worker_ids)],
-    )
-    for worker in workers:
-        scopes[worker.id] = (
-            worker.cluster_id,
-            getattr(worker, "owner_principal_id", None),
-        )
-    return scopes
 
 
 async def new_workers_from_pool(
