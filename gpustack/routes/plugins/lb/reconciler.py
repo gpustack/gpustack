@@ -474,8 +474,26 @@ async def _ensure_envoy_filter(
         existing = EnvoyFilter.model_validate(
             await istio_networking_api.get_envoyfilter(namespace=namespace, name=name)
         )
-        if existing.spec != body.spec:
+        # Both parts matter: the spec is what the gateway runs, the pool
+        # annotation is the staging probe's memory of what was published
+        # with it. An unchanged spec with a moved pool (a provider joined
+        # or left while the redirect stayed) must still reconcile the
+        # annotation, or the next transition stages against a stale
+        # composition reading.
+        body_annotation = (
+            (body.metadata or {}).get("annotations", {}).get(LB_POOL_ANNOTATION)
+        )
+        live_annotation = (
+            (existing.metadata or {}).get("annotations", {}).get(LB_POOL_ANNOTATION)
+        )
+        if existing.spec != body.spec or live_annotation != body_annotation:
             existing.spec = body.spec
+            if existing.metadata is None:
+                existing.metadata = {}
+            existing.metadata["annotations"] = {
+                **(existing.metadata.get("annotations") or {}),
+                LB_POOL_ANNOTATION: body_annotation,
+            }
             await istio_networking_api.edit_envoyfilter(
                 name=name, namespace=namespace, body=existing
             )

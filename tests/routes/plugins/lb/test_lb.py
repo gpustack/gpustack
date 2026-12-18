@@ -1400,6 +1400,111 @@ class TestEnvoyFilter:
         }
 
 
+class TestFilterUpdate:
+    def test_annotation_only_change_is_reconciled(self):
+        # The pool moved (a provider joined or left) while the redirect
+        # stayed identical: comparing only the spec would skip the write
+        # and leave the staging probe reading a stale composition forever
+        # -- the exact misreading that makes a later transition stage a
+        # 503 matcher over a still-published provider pool.
+        import asyncio
+
+        from kubernetes_asyncio.client import ApiException
+
+        from gpustack.routes.plugins.lb.reconciler import _ensure_envoy_filter
+
+        desired = lb_route_envoy_filter(
+            "n",
+            "ns",
+            "r.internal",
+            max_internal_redirects=3,
+            reselect=True,
+            reentry_status_codes=["503"],
+            pool_has_provider=True,
+        )
+        stale = lb_route_envoy_filter(
+            "n",
+            "ns",
+            "r.internal",
+            max_internal_redirects=3,
+            reselect=True,
+            reentry_status_codes=["503"],
+            pool_has_provider=False,
+        )
+        assert desired.spec == stale.spec  # only the annotation moved
+        edited = {}
+
+        class _Api:
+            async def create_envoyfilter(self, namespace, body):
+                raise ApiException(status=409, reason="exists")
+
+            async def get_envoyfilter(self, namespace, name):
+                return stale.model_dump(by_alias=True, exclude_none=True)
+
+            async def edit_envoyfilter(self, name, namespace, body):
+                edited["body"] = body
+
+        asyncio.run(
+            _ensure_envoy_filter(
+                namespace="ns",
+                ingress_name="r.internal",
+                istio_networking_api=_Api(),
+                present=True,
+                reselect=True,
+                max_internal_redirects=3,
+                reentry_status_codes=["503"],
+                pool_has_provider=True,
+            )
+        )
+        assert (
+            edited["body"].metadata["annotations"]["gpustack.ai/lb-pool"] == "provider"
+        )
+
+    def test_identical_filter_is_not_edited(self):
+        # Nothing moved (spec and annotation both current): the update
+        # stays a no-op, so steady-state reconciles write nothing.
+        import asyncio
+
+        from kubernetes_asyncio.client import ApiException
+
+        from gpustack.routes.plugins.lb.reconciler import _ensure_envoy_filter
+
+        body = lb_route_envoy_filter(
+            "n",
+            "ns",
+            "r.internal",
+            max_internal_redirects=3,
+            reselect=True,
+            reentry_status_codes=["503"],
+            pool_has_provider=True,
+        )
+        calls = []
+
+        class _Api:
+            async def create_envoyfilter(self, namespace, body):
+                raise ApiException(status=409, reason="exists")
+
+            async def get_envoyfilter(self, namespace, name):
+                return body.model_dump(by_alias=True, exclude_none=True)
+
+            async def edit_envoyfilter(self, name, namespace, body):
+                calls.append(body)
+
+        asyncio.run(
+            _ensure_envoy_filter(
+                namespace="ns",
+                ingress_name="r.internal",
+                istio_networking_api=_Api(),
+                present=True,
+                reselect=True,
+                max_internal_redirects=3,
+                reentry_status_codes=["503"],
+                pool_has_provider=True,
+            )
+        )
+        assert calls == []
+
+
 class TestStageFilterFirstMatrix:
     """The ordering matrix as a pure function: the live filter's trigger,
     published valve and published pool composition against the new state's
