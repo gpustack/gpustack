@@ -81,7 +81,9 @@ async def flush_worker_status():
                     setattr(worker, key, value)
                 worker.compute_state()
 
-            await WorkerService(session).batch_update(workers)
+            # Status flushes run every 5s across the fleet; skip cross-replica
+            # broadcast and rely on WorkerService.get_by_id's 15s TTL in HA.
+            await WorkerService(session).batch_update(workers, sync_coordinator=False)
     except Exception as e:
         logger.error(f"Error flushing worker status to DB: {e}")
 
