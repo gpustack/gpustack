@@ -52,6 +52,15 @@ Bu ortam değişkenleri genellikle üçüncü taraf hizmet entegrasyonları içi
 | --- | --- | --- | --- |
 | `GPUSTACK_DEBUG_ENABLE_TRACEMALLOC` | Başlangıçta Python bellek ayırma izlemeyi etkinleştirir. `--debug` seçeneğinden bağımsızdır; izleme CPU ve bellek yükünü artırır. Değişiklikten sonra GPUStack yeniden başlatılmalıdır. | `false` | Server ve Worker |
 
+### Yerleşik Prometheus { #built-in-prometheus }
+
+| Değişken | Açıklama | Varsayılan | Uygulandığı yer |
+| --- | --- | --- | --- |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_TIME` | Metriklerin en uzun saklama süresi, örneğin `90d` (`--storage.tsdb.retention.time`). | (boş) | Sunucu |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_SIZE` | Metrikler için depolama sınırı, örneğin `80GB` (`--storage.tsdb.retention.size`). | (boş) | Sunucu |
+
+Bu değişkenleri sunucu konteynerinde ayarlayıp konteyneri yeniden başlatın. Boş değerler için ilgili bayrak iletilmez. Her iki sınır da ayarlandığında Prometheus ilk ulaşılan sınırı uygular. Ön yazma günlüğü ve geçici dosyalar için diskte yer bırakın.
+
 ### Veritabanı Yapılandırması { #database-configuration }
 
 | Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
