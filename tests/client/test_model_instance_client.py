@@ -205,3 +205,36 @@ def test_configuration_checked_get_bypasses_watch_cache(instance, status):
     send.assert_called_once_with(
         '/model-instances/7', params={'check_configuration': True}
     )
+
+
+@pytest.mark.asyncio
+async def test_watch_reports_only_unenriched_deletes_to_delete_miss_hook(instance):
+    import json
+
+    from gpustack.server.bus import EventType
+
+    transport = MagicMock()
+    client = ModelInstanceClient(transport)
+    events, misses = [], []
+
+    async def lines():
+        yield json.dumps(
+            {'type': EventType.CREATED.value, 'data': instance.model_dump(mode='json')}
+        )
+        for instance_id in (instance.id, instance.id + 1):
+            yield json.dumps(
+                {'type': EventType.DELETED.value, 'data': {'id': instance_id}}
+            )
+
+    stream = transport.get_async_httpx_client.return_value.stream.return_value
+    stream.__aenter__.return_value.status_code = 200
+    stream.__aenter__.return_value.aiter_lines = lines
+    await client.awatch(
+        callback=events.append,
+        on_delete_miss=misses.append,
+        stop_condition=lambda event: event.id == instance.id + 1,
+    )
+
+    assert [event.type for event in events] == [EventType.CREATED, EventType.DELETED]
+    assert events[-1].data.id == instance.id
+    assert misses == [instance.id + 1]

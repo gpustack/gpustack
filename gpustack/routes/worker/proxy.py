@@ -491,12 +491,15 @@ def localhost_fallback() -> str:
     return "127.0.0.1"
 
 
-def _resolve_model_instance_endpoint(app: Any, raw_target: str):
+async def _resolve_model_instance_endpoint(app: Any, raw_target: str):
     try:
         target = parse_model_instance_target(raw_target)
     except ValueError as exc:
         raise NotFoundException(message="Invalid model destination") from exc
     model_instance_id = target.instance_id
+    manager = getattr(app.state, "serve_manager", None)
+    if manager is not None:
+        await manager.wait_for_model_instance_replay(model_instance_id)
     endpoint = app.state.get_instance_endpoint_by_model_instance_id(
         model_instance_id,
         model_id=target.model_id,
@@ -528,7 +531,7 @@ class WorkerProxyRoutingMiddleware:
             await self.app(scope, receive, send)
             return
         try:
-            endpoint, model_instance_id = _resolve_model_instance_endpoint(
+            endpoint, model_instance_id = await _resolve_model_instance_endpoint(
                 scope["app"], model_name
             )
             state = scope.setdefault("state", {})

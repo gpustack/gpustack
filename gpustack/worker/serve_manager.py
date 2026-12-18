@@ -35,7 +35,11 @@ from gpustack_runtime.deployer import (
 from gpustack_runtime.deployer.__utils__ import compare_versions
 
 from gpustack import envs
-from gpustack.api.exceptions import HTTPException, NotFoundException
+from gpustack.api.exceptions import (
+    HTTPException,
+    NotFoundException,
+    ServiceUnavailableException,
+)
 from gpustack.config.config import Config
 from gpustack.config import registration
 from gpustack.logging import (
@@ -94,6 +98,7 @@ from gpustack.utils.model_meta import (
     has_heterogeneous_serving_backends,
     merge_observed_model_meta,
 )
+from gpustack.worker.model_instance_replay import ModelInstanceReplay
 from gpustack.client import ClientSet
 from gpustack.client.distributed_port_client import DistributedPortClient
 from gpustack.schemas.port_reservations import ModelPortClaim
@@ -146,6 +151,7 @@ from gpustack.utils.model_instance_workers import (
     worker_workload_report,
     ModelInstanceTarget,
     ModelInstanceEndpoint,
+    model_instance_endpoints,
     resolve_model_instance_endpoint,
     router_cpu_rejection_message,
 )
@@ -160,6 +166,10 @@ from gpustack.utils.inference_backend import backend_family_from_definition
 logger = logging.getLogger(__name__)
 
 _MANAGED_LOG_FLUSH_TIMEOUT = 5.0
+_MODEL_INSTANCE_WATCH_RETRY = 5
+# Match the generated watch client's connect timeout, then allow snapshot delivery.
+_MODEL_INSTANCE_WATCH_CONNECT = 10
+_MODEL_INSTANCE_REPLAY_GRACE = 1
 
 # Last-resort message for a workload that stopped serving without saying why.
 _WORKLOAD_FAILED_MESSAGE = "Inference server exited or unhealthy."
@@ -608,6 +618,7 @@ class ServeManager(ContainerLogPersister):
         self._pending_model_instance_errors: Dict[int, dict] = {}
         self._model_cache_by_instance = {}
         self._model_instance_by_instance_id = {}
+        self._replay = ModelInstanceReplay()
         self._starting_model_instances: Set[int] = set()
         self._model_instance_start_lock = threading.Lock()
         self._model_lifecycle_locks = WeakValueDictionary()
@@ -1536,22 +1547,23 @@ class ServeManager(ContainerLogPersister):
         return True
 
     @partial(_model_lifecycle, blocking=False)
-    def _sync_managed_model_instance(self, mi: ModelInstance) -> None:
+    def _sync_managed_model_instance(self, mi: ModelInstance) -> Optional[bool]:
+        """Return whether the assignment was adopted, or None for a busy lock."""
         tracked = self._model_instance_by_instance_id.get(mi.id)
         if tracked and self._resume_managed_stop(tracked):
-            return
+            return False
         try:
             current = ModelInstance.model_validate(
                 self._clientset.model_instances.get(id=mi.id, use_cache=False)
             )
         except NotFoundException:
             self._schedule_managed_stop(tracked or mi, delete_logs=True)
-            return
+            return False
         except Exception as exc:
             logger.warning("Cannot reconcile managed model instance %s: %s", mi.id, exc)
-            return
+            return False
         if not self._adopt_managed_model_instance(current, tracked):
-            return
+            return False
         local = get_model_instance_workloads(current, self._worker_id)
         if not local:
             if (
@@ -1569,11 +1581,12 @@ class ServeManager(ContainerLogPersister):
                     )
                 else:
                     self._prepare_managed_model_instance(current)
-            return
+            return True
         if mi.id in self._starting_model_instances:
-            return
+            return True
         self._ensure_managed_log_persistence(current)
         self._sync_registered_workloads(current, tracked)
+        return True
 
     def _ensure_managed_log_persistence(self, mi: ModelInstance) -> None:
         """Reconcile accepted Engine logs without turning logging into launch failure."""
@@ -2315,6 +2328,46 @@ class ServeManager(ContainerLogPersister):
                 logger.error(f"Error watching models: {e}")
                 await asyncio.sleep(5)
 
+    async def wait_for_model_instance_replay(self, instance_id: int) -> None:
+        """Wait for a previously local route before looking up its current port."""
+        await self._replay.wait(instance_id)
+
+    def _replay_ready(
+        self, instance_id: int, handled: bool, *, from_sync: bool = False
+    ) -> bool:
+        """Check the reconciled launch against the live watch on its event loop."""
+        try:
+            live = self._clientset.model_instances.get_cached(instance_id)
+        except ServiceUnavailableException:
+            return False
+        if live is None:
+            return False
+        managed = get_model_instance_workloads(live) is not None
+        if not managed or not self._is_local_model_instance(live):
+            # Only watch dispatch handles legacy instances and reassignment.
+            return handled and not from_sync
+        generation = live.restart_count or 0
+        key = (instance_id, generation)
+        with self._model_instance_start_lock:
+            # Stopping the watched generation is terminal. Stopping an older
+            # generation must not release requests waiting for its replacement.
+            if key in self._managed_stopping or self._managed_stop_requested(live):
+                return True
+            local = self._model_instance_by_instance_id.get(instance_id)
+        # The list row can come from an uncached fetch. Reconciliation adopts
+        # the result of a separate GET and may report fresh workload state.
+        return (
+            handled
+            and local is not None
+            and get_model_instance_workloads(local) is not None
+            and local.model_id == live.model_id
+            and local.cluster_id == live.cluster_id
+            and (local.restart_count or 0) == generation
+            and self._is_local_model_instance(local)
+            and set(model_instance_endpoints(local))
+            == set(model_instance_endpoints(live))
+        )
+
     async def watch_model_instances_event(self):
         """
         Loop to watch model instances' event and handle.
@@ -2323,16 +2376,33 @@ class ServeManager(ContainerLogPersister):
 
         logger.debug("Watching model instances event.")
 
+        async def handle_event(event: Event) -> None:
+            handled = await self._handle_model_instance_event_async(event)
+            if not self._replay.pending(event.id):
+                return
+            if event.type == EventType.DELETED or self._replay_ready(event.id, handled):
+                self._replay.release(event.id)
+
         while True:
+            instances = self._clientset.model_instances
             try:
-                await self._clientset.model_instances.awatch(
-                    callback=self._handle_model_instance_event_async
+                await instances.awatch(
+                    callback=handle_event, on_delete_miss=self._replay.release
                 )
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.error(f"Error watching model instances: {e}")
-                await asyncio.sleep(5)
+                # Keep only IDs, never ports from the disconnected watch.
+                with self._model_instance_start_lock:
+                    instance_ids = tuple(self._model_instance_by_instance_id)
+                self._replay.expect(
+                    instance_ids if instances.cache_enabled else (),
+                    timeout=_MODEL_INSTANCE_WATCH_RETRY
+                    + _MODEL_INSTANCE_WATCH_CONNECT
+                    + _MODEL_INSTANCE_REPLAY_GRACE,
+                )
+                await asyncio.sleep(_MODEL_INSTANCE_WATCH_RETRY)
 
     async def watch_model_instances(self):
         """
@@ -2375,6 +2445,7 @@ class ServeManager(ContainerLogPersister):
                 self._log_export.prune()
             except OSError as exc:
                 logger.warning("Cannot expire retained log archives: %s", exc)
+        replay_epoch = self._replay.epoch
         self._retry_managed_stops()
 
         # Snapshot local state BEFORE the list call. Reversing this order
@@ -2527,7 +2598,18 @@ class ServeManager(ContainerLogPersister):
                 if get_model_instance_workloads(model_instance) is not None:
                     # A stop intent can outlive its local snapshot. Reconcile from
                     # Server authority so that cleanup can recover that ownership.
-                    self._sync_managed_model_instance(model_instance)
+                    adopted = self._sync_managed_model_instance(model_instance)
+                    if replay_epoch is not None and adopted is not None:
+                        self._replay.complete_from_sync(
+                            replay_epoch,
+                            model_instance.id,
+                            partial(
+                                self._replay_ready,
+                                model_instance.id,
+                                adopted,
+                                from_sync=True,
+                            ),
+                        )
                     continue
                 # Skip if the provision process has not exited yet.
                 if self._is_provisioning(model_instance):
@@ -3876,7 +3958,7 @@ class ServeManager(ContainerLogPersister):
             self._inference_health_check_failures[observed.id] = failures
             return failures
 
-    def _handle_model_instance_event(self, event: Event):
+    def _handle_model_instance_event(self, event: Event) -> bool:
         """Handle a model instance event without ever crashing the watch stream.
 
         The awatch callback runs inline in the watch loop, so any exception
@@ -3885,17 +3967,20 @@ class ServeManager(ContainerLogPersister):
         event or the periodic state sync recovers the instance.
         """
         try:
-            self._dispatch_model_instance_event(event)
+            # Legacy handlers return None. Managed handlers can explicitly
+            # defer replay when they cannot adopt the new launch yet.
+            return self._dispatch_model_instance_event(event) is not False
         except Exception:
             logger.exception(
                 f"Failed to handle {event.type} event for model instance "
                 f"{getattr(event, 'id', None)}"
             )
+            return False
 
-    async def _handle_model_instance_event_async(self, event: Event) -> None:
+    async def _handle_model_instance_event_async(self, event: Event) -> bool:
         # Port coordination may call back into this worker's HTTP API. Keep
         # its event loop available while synchronous launch work waits on RPC.
-        await asyncio.to_thread(self._handle_model_instance_event, event)
+        return await asyncio.to_thread(self._handle_model_instance_event, event)
 
     def _dispatch_model_instance_event(self, event: Event):  # noqa: C901
         """
@@ -3914,8 +3999,8 @@ class ServeManager(ContainerLogPersister):
                 )
             return
         if get_model_instance_workloads(mi) is not None:
-            self._sync_managed_model_instance(mi)
-            return
+            adopted = self._sync_managed_model_instance(mi)
+            return bool(adopted) or not self._is_local_model_instance(mi)
 
         logger.trace(
             f"Received event: {str(event.type)}, id: {mi.id}, name: {mi.name}, state: {str(mi.state)}"
