@@ -760,12 +760,14 @@ class BackendSeed:
     """What a backend version seeds an engine with. The run command, where the
     deployment has none of its own, seeds any engine; the default parameters
     are the PD plan's to resolve into a role's own words, the defaults first,
-    and no plain deployment's command line sees them. The gateway reads what
-    the launcher applies, so the two cannot disagree about a scheduling
-    policy."""
+    and no plain deployment's command line sees them. The entrypoint is the
+    container override the worker prepends to the arguments, scheduling words
+    and all. The gateway reads what the launcher applies, so the two cannot
+    disagree about a scheduling policy."""
 
     run_command: Optional[str] = None
     parameters: List[str] = field(default_factory=list)
+    entrypoint: List[str] = field(default_factory=list)
 
 
 # The first engine versions that take the priority scheduling flags. The

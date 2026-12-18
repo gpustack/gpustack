@@ -61,7 +61,6 @@ from gpustack.schemas.models import (
 )
 from gpustack.utils.command import (
     flatten_to_argv,
-    is_parameter_key,
     safe_split,
     sglang_low_priority_values_first,
     BackendSeed,
@@ -382,6 +381,16 @@ def _scheduling_engines(
             )
         else:
             parameters = flatten_to_argv(spec.backend_parameters)
+        # The container entrypoint the worker prepends to the arguments
+        # (``_get_configured_entrypoint``): a scheduling flag written there,
+        # or on the plan's frozen role entrypoint, reaches the engine before
+        # the run command and is read in that order.
+        entrypoints = getattr(model, "_frozen_pd_entrypoints", None) or {}
+        if role is not None and role.name in entrypoints:
+            entry = entrypoints.get(role.name) or []
+        else:
+            entry = list(seed.entrypoint) if seed else []
+        argv = [*entry, *(safe_split(command) if command else [])] or None
         engines.append(
             _Engine(
                 where=role.name if role is not None else "",
@@ -389,7 +398,7 @@ def _scheduling_engines(
                 spec=spec,
                 parameters=parameters,
                 version=get_engine_version(model, role),
-                argv=safe_split(command) if command else None,
+                argv=argv,
             )
         )
     return engines
@@ -422,15 +431,40 @@ def _priority_family(engines: List[_Engine]) -> Optional[str]:
     return None
 
 
+# The template variables a deployment can reference that always render to a
+# structural scalar -- a path, an integer, an address -- and so can never stand
+# for a scheduling flag however they are written out. Every other placeholder
+# (an environment value like ``{{extra_flags}}``, an option name, an unset
+# name) can expand to arbitrary text, so it is treated as flag-capable.
+_SCALAR_TEMPLATE_VARIABLES = frozenset(
+    {"model_path", "port", "worker_ip", "gpu_count", "gpu_ids"}
+)
+
+
+def _placeholder_is_flag_capable(word: str) -> bool:
+    """Whether a token holds a placeholder that could render to a flag.
+
+    A token whose every placeholder is a known scalar variable -- an address,
+    a path, a count -- cannot introduce a scheduling flag; anything else might,
+    because the engine's boolean flags take no value, so a placeholder written
+    after one is really a bare token that can stand for flags of its own.
+    """
+    for name in re.findall(r"{{\s*([^{}]+?)\s*}}", word or ""):
+        if name.split(".", 1)[0] not in _SCALAR_TEMPLATE_VARIABLES:
+            return True
+    return False
+
+
 def _argv_templated(argv: Optional[List[str]]) -> bool:
     """Whether the words could change the scheduling policy once rendered.
 
     The worker renders the run command and the backend parameters alike
-    before the engine sees them. A placeholder is read as unknown only
-    where it could stand for a policy: the value of a scheduling flag, or
-    a bare token that may expand to flags of its own. ``--host
-    {{worker_ip}}`` is an address and names nothing about scheduling, so
-    it is not held against the deployment.
+    before the engine sees them. A placeholder is held against the deployment
+    wherever it can name a policy: as an option name, as a scheduling flag's
+    value, or as any flag-capable token -- including one that follows a
+    boolean flag (``--enable-prefix-caching {{flags}}``), which takes no value
+    so the placeholder is really bare. A scalar variable's placeholder
+    (``--host {{worker_ip}}``) names nothing about scheduling and is not held.
     """
     flags = (
         set(VLLM_SCHEDULING_POLICY_FLAGS)
@@ -438,23 +472,10 @@ def _argv_templated(argv: Optional[List[str]]) -> bool:
         | set(SGLANG_LOW_PRIORITY_VALUES_FIRST_FLAGS)
     )
     words = argv or []
-    # A bare placeholder may expand to flags of its own, and the pair reader
-    # below sees only the dashed ones; a placeholder that is the value of a
-    # flag is read below, by the flag it belongs to.
-    values = set()
-    for word in words:
-        # An option NAME written through a placeholder -- ``--{{flag}}`` --
-        # can render to any flag, a scheduling one among them, so which
-        # policy it sets is not knowable here even though the pair reader
-        # sees a key that is not a scheduling flag.
-        if is_parameter_key(word) and "{{" in word:
-            return True
     for key, value in _iter_param_pairs(words, tokenized=True):
-        if key in flags and value and "{{" in value:
+        if key in flags and value and _placeholder_is_flag_capable(value):
             return True
-        if value is not None:
-            values.add(value)
-    return any(word.startswith("{{") and word not in values for word in words)
+    return any(_placeholder_is_flag_capable(word) for word in words)
 
 
 def _unknown_policy(engine: _Engine) -> bool:
@@ -474,10 +495,10 @@ def _policy_overridable(engine: _Engine) -> bool:
     The engine resolves the last mention of its flag, and the worker assembles
     the run command first and the deployment's own parameters after it, so the
     last concrete scheduling flag in that combined stream is the policy read. A
-    placeholder that could stand for a scheduling flag -- a bare token, a
-    templated option name, or a scheduling flag's templated value -- overrides
-    only where it comes after that flag; earlier, the concrete flag wins, and
-    ``vllm serve {{model_path}} --scheduling-policy priority`` is as set.
+    flag-capable placeholder that comes after it -- a bare token, an option
+    name, or the operand of a boolean flag that took none -- can render to a
+    later flag that wins; one before the concrete flag cannot. A scalar
+    variable's placeholder is never such a threat.
     """
     flags = (
         set(VLLM_SCHEDULING_POLICY_FLAGS)
@@ -496,24 +517,7 @@ def _policy_overridable(engine: _Engine) -> bool:
         # last scheduling value was readable, so this is the ``None``
         # branch's concern elsewhere.
         return False
-    # Walk what follows the last concrete scheduling flag: a templated option
-    # name, or a bare placeholder, can render to a flag that overrides it. A
-    # value of a real (non-scheduling) flag is that flag's, not a policy --
-    # ``--host {{worker_ip}}`` after the policy is read as an address.
-    expecting_value = False
-    for word in stream[last + 1 :]:
-        if expecting_value:
-            expecting_value = False
-            continue
-        if is_parameter_key(word):
-            if "{{" in word:
-                return True
-            if "=" not in word:
-                expecting_value = True
-            continue
-        if word.startswith("{{"):
-            return True
-    return False
+    return any(_placeholder_is_flag_capable(word) for word in stream[last + 1 :])
 
 
 def _engine_where(where: str) -> str:

@@ -219,20 +219,34 @@ async def load_model_backend_seeds(
         definition = await load_backend_definition(session, name, owner, cached=cached)
         if definition is None:
             continue
-        try:
-            command = definition.get_run_command(version) or None
-        except Exception:  # noqa: BLE001
-            # A version the definition carries no command for -- a runner-
-            # selected one, or one a catalog refresh removed. The worker
-            # starts such an engine on the backend's default command, so
-            # the seed carries the same fallback; the default parameters
-            # ride along whatever happens to the command, since the PD
-            # plan resolves them into the role's engine.
+        configs = definition.version_configs.root
+        if version and version not in configs:
+            # A version the definition carries no configuration for -- a
+            # runner-selected one, or one a catalog refresh removed after the
+            # deployment was set. ``build_versioned_command_args`` resolves
+            # such a plain engine strictly: it reads ``root.get(version)``,
+            # finds nothing, and falls to the backend's default command (or
+            # the image entrypoint), never to another version's command.
+            # ``get_run_command`` would instead return the latest version's,
+            # which could name a scheduling policy the running engine never
+            # got -- so the seed matches the strict resolution here.
             command = definition.default_run_command or None
+        else:
+            try:
+                command = definition.get_run_command(version) or None
+            except Exception:  # noqa: BLE001 -- no default version to resolve
+                command = definition.default_run_command or None
         defaults = definition.default_backend_param or []
-        if command or defaults:
+        # The container entrypoint the worker prepends to the arguments: the
+        # same call ``_get_configured_entrypoint`` makes, so a scheduling flag
+        # written there -- the version's or the backend default -- is read
+        # here too rather than missed.
+        entrypoint = definition.get_container_entrypoint(version) or []
+        if command or defaults or entrypoint:
             seeds[(name, version)] = BackendSeed(
-                run_command=command, parameters=list(defaults)
+                run_command=command,
+                parameters=list(defaults),
+                entrypoint=list(entrypoint),
             )
     return seeds
 

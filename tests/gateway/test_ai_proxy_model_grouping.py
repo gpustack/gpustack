@@ -1397,6 +1397,45 @@ def test_an_independent_backends_version_key_is_not_read_as_an_engine_release():
     assert request_priority_target(model, families) == "vllm"
 
 
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        # A boolean scheduling flag takes no value, so a placeholder written
+        # after one is really a bare token that can expand to a later,
+        # overriding flag: an explicit ``priority`` before it is not the last
+        # word.
+        ["--scheduling-policy", "priority", "--enable-prefix-caching", "{{flags}}"],
+        ["--scheduling-policy", "priority", "--trust-remote-code", "{{flags}}"],
+        # Without an explicit policy, the same placeholder leaves the policy
+        # unknown rather than assuming GPUStack's injection stands.
+        ["--trust-remote-code", "{{policy_flags}}"],
+    ],
+)
+def test_a_boolean_flag_does_not_swallow_a_following_placeholder(parameters):
+    """Engine boolean flags consume no value, so the placeholder after one is
+    bare and can render to a scheduling flag that argparse wins with. AUTO
+    carries no priority in, whether a concrete policy precedes it or not."""
+    model = _managed("vLLM", backend_parameters=parameters)
+    assert request_priority_target(model) is None
+
+
+def test_a_scalar_placeholder_after_a_boolean_flag_stays_safe():
+    """The counter-case: a placeholder that only ever renders to a scalar --
+    an address -- cannot introduce a flag even after a boolean option, so it
+    must not suppress the read policy."""
+    model = _managed(
+        "vLLM",
+        backend_parameters=[
+            "--scheduling-policy",
+            "priority",
+            "--enable-prefix-caching",
+            "--host",
+            "{{worker_ip}}",
+        ],
+    )
+    assert request_priority_target(model) == "vllm"
+
+
 def test_a_placeholder_in_a_single_string_parameter_is_unknown():
     """``backend_parameters`` is a token stream, and a single pasted element
     carries more than one token -- as the worker's ``_flatten_backend_param``
@@ -1498,6 +1537,28 @@ def test_a_pd_deployment_reads_the_seeds_of_each_of_its_engines():
         ],
     )
     assert request_priority_target(own, None, seeds) == "vllm"
+
+
+def test_an_entrypoint_scheduling_flag_is_read_before_the_command():
+    """The worker prepends the container entrypoint to the arguments
+    (``_get_configured_entrypoint``), so a scheduling flag written there sets
+    the engine's reading even when the run command and parameters say nothing.
+    Missing it would read the default direction and reverse the callers."""
+    inverted = [
+        "python",
+        "-m",
+        "sglang.launch_server",
+        "--enable-priority-scheduling",
+        "--schedule-low-priority-values-first",
+    ]
+    seeds = {("SGLang", "0.11.0"): BackendSeed(entrypoint=list(inverted))}
+    model = _managed("SGLang", backend_parameters=[])
+
+    # The entrypoint inverts the direction: the low-value-first target.
+    assert request_priority_target(model, None, seeds) == "vllm"
+
+    # Without it, nothing inverts and the default target stands.
+    assert request_priority_target(model, None, {}) == "sglang"
 
 
 def test_a_pd_role_suppressing_the_versions_direction_flag_reaches_higher_first():

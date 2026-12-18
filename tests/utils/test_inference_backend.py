@@ -258,3 +258,48 @@ async def test_a_version_with_no_command_still_seeds_its_defaults(
         run_command="vllm serve {{model_path}}",
         parameters=["--scheduling-policy", "fcfs"],
     )
+
+
+@pytest.mark.asyncio
+async def test_a_removed_version_falls_back_to_the_default_not_the_latest(
+    monkeypatch,
+):
+    """An independent backend's pinned version was removed from the catalog.
+    ``get_run_command`` resolves the *latest* version's command, but the worker
+    builds a plain engine from ``root.get(version)`` -- absent -- and launches
+    on the backend's default command. The seed matches the worker: a latest
+    ``priority`` must not be read as the policy the running engine got."""
+    from gpustack.schemas.models import Model
+    from gpustack.utils import inference_backend as module
+
+    vllm = InferenceBackend(
+        backend_name="vLLM",
+        version_configs=VersionConfigDict(
+            root={"0.11.0": {"run_command": "vllm serve --scheduling-policy priority"}}
+        ),
+        default_run_command="vllm serve --scheduling-policy fcfs",
+    )
+
+    async def definition(session, name, owner, *, cached):
+        return vllm
+
+    monkeypatch.setattr(module, "load_backend_definition", definition)
+    present = Model(
+        name="m1",
+        source="local_path",
+        local_path="/model",
+        backend="vLLM",
+        backend_version="0.11.0",
+    )
+    removed = present.model_copy(update={"backend_version": "0.999"})
+
+    seeds = await module.load_model_backend_seeds(AsyncMock(), removed)
+    assert seeds[("vLLM", "0.999")].run_command == (
+        "vllm serve --scheduling-policy fcfs"
+    )
+
+    # A version the definition carries is read from its own configuration.
+    present_seeds = await module.load_model_backend_seeds(AsyncMock(), present)
+    assert present_seeds[("vLLM", "0.11.0")].run_command == (
+        "vllm serve --scheduling-policy priority"
+    )
