@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import secrets
+import shlex
 from pathlib import Path
 import httpx
 import logging
@@ -1412,7 +1413,11 @@ def _get_initial_password_command(config: Config) -> Optional[str]:
         )
         return f"kubectl exec {pod_name} -n {namespace} -- cat {initial_password_file}"
     elif Path("/.dockerenv").exists():
-        return f"docker exec <container_name_or_id> cat {initial_password_file}"
+        # Use the Compose service's container name. Docker does not expose
+        # the name to the container and its hostname can be an internal ID.
+        return shlex.join(
+            ["docker", "exec", "gpustack-server", "cat", str(initial_password_file)]
+        )
     return f"cat {initial_password_file}"
 
 
