@@ -345,14 +345,21 @@ def lb_route_envoy_filter(
     route_name: str,
     max_internal_redirects: Optional[int] = None,
     reselect: bool = True,
+    reentry_status_codes: Optional[List[str]] = None,
 ) -> EnvoyFilter:
     """The one EnvoyFilter an LB route carries, on its route:
 
     - ``cluster_header``: the request header the wasm plugin names the
       chosen cluster in, displacing Envoy's own weighted_clusters choice;
     - the re-selection ``custom_response``, only with ``reselect``: a
-      4xx/5xx (minus the plugin's own rejections) re-enters the route so
-      the plugin picks another candidate. ``max_internal_redirects`` is
+      response matching ``reentry_status_codes`` (a status class or an
+      exact code; None keeps the builder's 4xx/5xx classes) minus the
+      plugin's own rejections re-enters the route so the plugin picks
+      another candidate. A route without a fallback tier triggers on "503"
+      alone: that is what Envoy synthesises for every connectivity
+      failure (NC/UF/UH), while a class predicate would also re-enter
+      deterministic application errors and let the drain chain answer them
+      with the plugin's no_candidate 503. ``max_internal_redirects`` is
       only the safety valve here: the plugin ends an exhausted request
       itself (its budgets ride the matchRule), and the valve just has to
       stay above the longest chain the plugin may legally walk. None keeps
@@ -397,6 +404,7 @@ def lb_route_envoy_filter(
                         extra_req_headers=None,
                         include_response_headers=False,
                         max_internal_redirects=max_internal_redirects,
+                        fallback_status_codes=reentry_status_codes,
                     ),
                 },
             }
@@ -418,6 +426,7 @@ async def _ensure_envoy_filter(
     present: bool,
     max_internal_redirects: Optional[int] = None,
     reselect: bool = True,
+    reentry_status_codes: Optional[List[str]] = None,
 ) -> None:
     name = envoy_filter_name(ingress_name)
     if not present:
@@ -437,6 +446,7 @@ async def _ensure_envoy_filter(
         route_name=ingress_name,
         max_internal_redirects=max_internal_redirects,
         reselect=reselect,
+        reentry_status_codes=reentry_status_codes,
     )
     try:
         await istio_networking_api.create_envoyfilter(namespace=namespace, body=body)
@@ -485,6 +495,8 @@ async def sync_model_route_lb(
     rule_config: Optional[Dict[str, Any]] = None
     policy_config: Optional[LBPolicyConfig] = None
     candidates: List[Dict[str, Any]] = []
+    main_clusters = 0
+    has_fallback = False
     if not event_is_delete and lb_module_available(cfg):
         # fresh read: the event's model_route may predate the latest
         # meta write, and the policy rides route.meta now
@@ -517,6 +529,30 @@ async def sync_model_route_lb(
                     "candidates": candidates,
                     "modelMappers": model_mappers,
                 }
+                # The re-selection unit is the dispatch, and the plugin never
+                # re-dispatches a CLUSTER it already tried, so the pool that
+                # bounds a failure chain is the main tier's distinct cluster
+                # count — not its target count: one model target already
+                # stands for one cluster per instance, which is exactly the
+                # shape that scales up under load.
+                main_clusters = len(
+                    {c["cluster"] for c in candidates if not c.get("fallback")}
+                )
+                has_fallback = any(c.get("fallback") for c in candidates)
+                # A route without a fallback tier defaults to draining the
+                # main pool when a dispatch fails: the transient failures of
+                # scale-up (the window where the plugin's config lists a
+                # cluster Envoy has not created yet, an endpoint dying
+                # mid-rollout) re-enter the route and a healthy peer answers
+                # them, instead of the client seeing Envoy's 503. A route
+                # WITH a fallback tier keeps the budget off — configuring
+                # the tier says the first failure belongs there, not another
+                # main dispatch. The chain is finite without a ceiling (one
+                # pass per cluster); the cap only keeps the rendered number
+                # inside the field's own bounds.
+                default_max_reselections = (
+                    0 if has_fallback else min(max(main_clusters - 1, 0), 100)
+                )
                 if policy_config is not None:
                     # the per-route policy knobs ride the same rule — a
                     # matchRule config overrides the CR defaultConfig,
@@ -537,15 +573,20 @@ async def sync_model_route_lb(
                                 group.name,
                             )
                     rule_config.update(
-                        policy_config.to_gateway_rule(keep_groups=used_groups)
+                        policy_config.to_gateway_rule(
+                            keep_groups=used_groups,
+                            default_max_reselections=default_max_reselections,
+                        )
                     )
                 else:
-                    # No policy section: the budgets are their defaults, but
-                    # rendered anyway so every LB rule states them -- a route
-                    # with ``meta["lb"] = {}`` writes 0 / 0, and the plugin's
-                    # compiled-in default is not what a route without a
-                    # section should rest on.
-                    rule_config.update(maxReselections=0, fallbackMaxReselections=0)
+                    # No policy section: the budgets take their effective
+                    # values, but rendered explicitly so every LB rule
+                    # states them -- the plugin's compiled-in default is not
+                    # what any route should rest on.
+                    rule_config.update(
+                        maxReselections=default_max_reselections,
+                        fallbackMaxReselections=0,
+                    )
 
     collector.set_rules(
         cr_name=CONTEXT_CR_NAME,
@@ -582,22 +623,15 @@ async def sync_model_route_lb(
     # no_candidate 503, so on a route with neither a fallback tier nor a
     # main-tier budget the upstream's own 4xx/5xx -- a 400 for an
     # over-long prompt, a provider's 401, a 429 -- must pass through
-    # untouched. A budget counts only with a second main-tier target to
-    # move to: the plugin never dispatches the same target twice.
-    budgets = policy_config if policy_config is not None else LBPolicyConfig()
+    # untouched. A budget counts only with a second main-tier CLUSTER to
+    # move to: the plugin never dispatches the same cluster twice, and one
+    # target's instances are distinct clusters. The gate and the valve read
+    # the budgets as they were rendered -- the effective numbers the plugin
+    # runs with, whatever their source.
+    effective_max = (rule_config or {}).get("maxReselections", 0)
+    effective_fallback = (rule_config or {}).get("fallbackMaxReselections", 0)
     reselect = rule_config is not None and (
-        any(candidate.get("fallback") for candidate in candidates)
-        or (
-            budgets.max_reselections > 0
-            and len(
-                {
-                    candidate.get("targetId")
-                    for candidate in candidates
-                    if not candidate.get("fallback")
-                }
-            )
-            > 1
-        )
+        has_fallback or (effective_max > 0 and main_clusters > 1)
     )
     await _ensure_envoy_filter(
         namespace=cfg.gateway_namespace,
@@ -605,16 +639,24 @@ async def sync_model_route_lb(
         istio_networking_api=istio_networking_api,
         present=rule_config is not None,
         reselect=reselect,
+        # Without a fallback tier the re-entry trigger is the one
+        # connectivity code: a retryable failure is what Envoy synthesises
+        # as a 503 (NC/UF/UH), while every application error -- a 400 for
+        # an over-long prompt, an engine's 500 -- must reach the client
+        # after the first attempt, undrained and unmasked. With a fallback
+        # tier the classes stay: entering the tier is the response to
+        # those failures too. No rule at all (a stripped route) has no
+        # redirect to trigger either.
+        reentry_status_codes=(
+            ["503"] if rule_config is not None and not has_fallback else None
+        ),
         # The safety valve, counted in redirects: one per re-selection the
         # plugin may make in either tier, the hop into the fallback tier
         # (entering it is not a re-selection), and the re-entry on which
         # it answers an exhausted request itself. The initial pass needs
         # none, so with both budgets at 0 the chain is main, fallback,
-        # terminal -- two redirects. Sized from the effective budgets, the
-        # defaults when the route carries no policy section.
+        # terminal -- two redirects. Sized from the effective budgets.
         max_internal_redirects=(
-            2 + budgets.max_reselections + budgets.fallback_max_reselections
-            if reselect
-            else None
+            2 + effective_max + effective_fallback if reselect else None
         ),
     )

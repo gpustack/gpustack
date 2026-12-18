@@ -183,13 +183,23 @@ class TestBuildCandidate:
         assert getattr(config, key) == 0
         assert config.to_gateway_rule()[self.KEYS[key]] == 0
 
-    def test_reselection_defaults_to_off_and_is_always_rendered(self):
-        # Both tiers default to no re-selection, and the default is written
-        # out explicitly: a route that never set the knobs must not depend
-        # on the plugin's compiled-in value.
-        rule = LBPolicyConfig.model_validate({}).to_gateway_rule()
-        assert rule["maxReselections"] == 0
+    def test_reselection_unset_takes_the_callers_default(self):
+        # Unset is not 0: the reconciler passes the adaptive default it
+        # computed from the route's candidates, and the rendered rule says
+        # exactly that -- a route's numbers must be readable off its rule,
+        # never left to the plugin's compiled-in value. A plain call has no
+        # route to compute from and states 0; explicit 0 outranks any
+        # default; the fallback tier has no adaptive default at all.
+        rule = LBPolicyConfig.model_validate({}).to_gateway_rule(
+            default_max_reselections=3
+        )
+        assert rule["maxReselections"] == 3
         assert rule["fallbackMaxReselections"] == 0
+        assert (
+            LBPolicyConfig.model_validate({}).to_gateway_rule()["maxReselections"] == 0
+        )
+        off = LBPolicyConfig.model_validate({"max_reselections": 0})
+        assert off.to_gateway_rule(default_max_reselections=3)["maxReselections"] == 0
 
     def test_reselection_reaches_the_wasm_rule(self):
         config = LBPolicyConfig.model_validate(
@@ -703,8 +713,16 @@ class TestSyncModelRouteLb:
             present,
             max_internal_redirects=None,
             reselect=True,
+            reentry_status_codes=None,
         ):
-            envoy_filter_present.append((present, max_internal_redirects, reselect))
+            envoy_filter_present.append(
+                (
+                    present,
+                    max_internal_redirects,
+                    reselect,
+                    reentry_status_codes,
+                )
+            )
 
         monkeypatch.setattr(rec.ModelRoute, "one_by_id", classmethod(fake_one_by_id))
         monkeypatch.setattr(
@@ -747,9 +765,10 @@ class TestSyncModelRouteLb:
         assert updates[0].ingresses == ["ai-route-route-1.internal"]
         assert updates[0].rules[0].config["candidates"] == [{"cluster": "c"}]
         assert updates[0].create_base is None  # missing CR is not recreated
-        # No policy section and one target: nothing to re-select, so no
-        # redirect policy -- and the budgets are still stated.
-        assert filters == [(True, None, False)]
+        # No policy section and one cluster: the adaptive default is 0
+        # (nothing to move to), so no redirect policy -- and the budgets
+        # are still stated.
+        assert filters == [(True, None, False, ["503"])]
         config = updates[0].rules[0].config
         assert config["maxReselections"] == 0
         assert config["fallbackMaxReselections"] == 0
@@ -758,8 +777,8 @@ class TestSyncModelRouteLb:
         # With a policy on the route the valve is 2 + both budgets (the
         # fallback-entry hop and the terminal pass, plus one per
         # re-selection), and the budgets themselves ride the rendered rule
-        # for the wasm plugin. Two main-tier targets: the budget has a
-        # target to move to.
+        # for the wasm plugin. Two main-tier clusters: the budget has a
+        # cluster to move to.
         collector, filters = self._run(
             monkeypatch,
             rendered=True,
@@ -773,29 +792,102 @@ class TestSyncModelRouteLb:
         config = updates[0].rules[0].config
         assert config["maxReselections"] == 2
         assert config["fallbackMaxReselections"] == 4
-        assert filters == [(True, 8, True)]
+        assert filters == [(True, 8, True, ["503"])]
 
     def test_redirect_policy_only_where_there_is_reselection(self, monkeypatch):
         # A re-entry with nowhere to move the request ends in the plugin's
         # no_candidate 503, so the redirect policy must stay off there:
         # the upstream's own 4xx/5xx (an over-long prompt's 400, a
         # provider's 401, a 429) has to reach the client. It goes on for a
-        # route with a fallback-tier candidate, or with a main-tier budget
-        # and a second target to move to; the valve follows the budgets.
+        # route with a fallback-tier candidate, or with an effective
+        # main-tier budget and a second main CLUSTER to move to -- the
+        # plugin dispatches per cluster, so one target's instances are a
+        # re-selection pool among themselves. Without a fallback tier the
+        # trigger is the connectivity code 503; with one the builder's
+        # 4xx/5xx classes stand, since entering the tier is those failures'
+        # answer. The valve follows the effective budgets.
         one = [{"cluster": "c", "targetId": "1"}]
         two = one + [{"cluster": "d", "targetId": "2"}]
+        same_target = one + [{"cluster": "e", "targetId": "1"}]
         with_fallback = one + [{"cluster": "f", "targetId": "3", "fallback": True}]
         budget = {"lb": {"max_reselections": 1}}
         cases = [
-            (dict(rendered=True), (True, None, False)),
-            (dict(rendered=True, meta={"lb": {}}), (True, None, False)),
-            (dict(rendered=True, meta=budget, candidates=one), (True, None, False)),
-            (dict(rendered=True, meta=budget, candidates=two), (True, 3, True)),
-            (dict(rendered=True, candidates=with_fallback), (True, 2, True)),
+            (dict(rendered=True), (True, None, False, ["503"])),
+            (dict(rendered=True, meta={"lb": {}}), (True, None, False, ["503"])),
+            (
+                dict(rendered=True, meta=budget, candidates=one),
+                (True, None, False, ["503"]),
+            ),
+            (
+                dict(rendered=True, meta=budget, candidates=two),
+                (True, 3, True, ["503"]),
+            ),
+            (dict(rendered=True, candidates=with_fallback), (True, 2, True, None)),
         ]
         for kwargs, expected in cases:
             _, filters = self._run(monkeypatch, **kwargs)
             assert filters == [expected], kwargs
+
+        # The same-target pair re-selects too: the gate is a second
+        # CLUSTER, not a second target -- one model route target with two
+        # instance clusters is a drainable pool.
+        _, filters = self._run(monkeypatch, rendered=True, candidates=same_target)
+        assert filters == [(True, 3, True, ["503"])]
+
+    def test_multi_cluster_route_defaults_to_reselection(self, monkeypatch):
+        # The scale-up race: a route whose instances are clusters of ONE
+        # model target, no policy section. The adaptive budget drains the
+        # main pool (clusters - 1) so a connectivity failure re-enters and
+        # a healthy peer answers, and the redirect rides the 503 trigger
+        # alone -- a deterministic 400/500 must still reach the client.
+        four = [{"cluster": f"c{i}", "targetId": "1"} for i in range(1, 5)]
+        collector, filters = self._run(monkeypatch, rendered=True, candidates=four)
+        config = self._updates(collector)[0].rules[0].config
+        assert config["maxReselections"] == 3
+        assert config["fallbackMaxReselections"] == 0
+        # valve: 2 + 3 + 0
+        assert filters == [(True, 5, True, ["503"])]
+
+    def test_fallback_tier_route_keeps_failover_default(self, monkeypatch):
+        # Configuring a fallback tier says the first failure belongs there:
+        # the adaptive budget stays off, the class trigger stands, and an
+        # explicit budget still overrides.
+        one = [{"cluster": "c", "targetId": "1"}]
+        with_fallback = (
+            one
+            + [{"cluster": "d", "targetId": "1"}]
+            + [{"cluster": "f", "targetId": "3", "fallback": True}]
+        )
+        collector, filters = self._run(
+            monkeypatch, rendered=True, candidates=with_fallback
+        )
+        config = self._updates(collector)[0].rules[0].config
+        assert config["maxReselections"] == 0
+        assert filters == [(True, 2, True, None)]
+
+        collector, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            meta={"lb": {"max_reselections": 2}},
+            candidates=with_fallback,
+        )
+        config = self._updates(collector)[0].rules[0].config
+        assert config["maxReselections"] == 2
+        assert filters == [(True, 4, True, None)]
+
+    def test_explicit_zero_reselection_overrides_the_default(self, monkeypatch):
+        # 0 is a decision, not an absence: a four-cluster route that sets
+        # it explicitly runs with no redirect policy at all.
+        four = [{"cluster": f"c{i}", "targetId": "1"} for i in range(1, 5)]
+        collector, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            meta={"lb": {"max_reselections": 0}},
+            candidates=four,
+        )
+        config = self._updates(collector)[0].rules[0].config
+        assert config["maxReselections"] == 0
+        assert filters == [(True, None, False, ["503"])]
 
     def test_policy_knobs_ride_the_rendered_rule(self, monkeypatch):
         # health/reject/maxBodyBytes reach the gateway through the same
@@ -893,12 +985,12 @@ class TestSyncModelRouteLb:
     def test_unusable_route_declares_strip(self, monkeypatch):
         collector, filters = self._run(monkeypatch, rendered=False)
         assert self._updates(collector)[0].rules == []
-        assert filters == [(False, None, False)]
+        assert filters == [(False, None, False, None)]
 
     def test_delete_event_declares_strip(self, monkeypatch):
         collector, filters = self._run(monkeypatch, rendered=True, delete=True)
         assert self._updates(collector)[0].rules == []
-        assert filters == [(False, None, False)]
+        assert filters == [(False, None, False, None)]
 
     def test_route_gone_since_the_event_declares_strip(self, monkeypatch):
         # The event object outlives its row when a delete fires after the
@@ -908,7 +1000,7 @@ class TestSyncModelRouteLb:
         for fresh in ("missing", "deleted"):
             collector, filters = self._run(monkeypatch, rendered=True, fresh=fresh)
             assert self._updates(collector)[0].rules == [], fresh
-            assert filters == [(False, None, False)], fresh
+            assert filters == [(False, None, False, None)], fresh
 
     def test_disabled_policy_declares_strip(self, monkeypatch):
         collector, _ = self._run(
@@ -976,6 +1068,44 @@ class TestEnvoyFilter:
             }
         ]
         assert action["only_redirect_upstream_code"] is False
+
+    def test_reentry_codes_shape_the_status_predicate(self):
+        # The LB re-entry trigger for a route without a fallback tier is
+        # the exact connectivity code: an exact match rides
+        # HttpResponseStatusCodeMatchInput (value as string), a class keeps
+        # the class input, and either way the plugin's own rejections are
+        # excluded by header so a rejection is never re-entered.
+        def _predicate(codes):
+            body = lb_route_envoy_filter(
+                "n", "ns", "r.internal", reentry_status_codes=codes
+            )
+            _, redirect_patch = body.spec.configPatches
+            matcher = redirect_patch.patch.value["typed_per_filter_config"][
+                "envoy.filters.http.custom_response"
+            ]["value"]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+            return matcher["predicate"]["and_matcher"]["predicate"]
+
+        status, rejection_exclusion = _predicate(["503"])
+        assert status["single_predicate"]["input"]["typed_config"]["@type"].endswith(
+            "HttpResponseStatusCodeMatchInput"
+        )
+        assert status["single_predicate"]["value_match"] == {"exact": "503"}
+        assert "not_matcher" in rejection_exclusion
+
+        status, _ = _predicate(None)
+        assert status["or_matcher"]["predicate"][0]["single_predicate"]["input"][
+            "typed_config"
+        ]["@type"].endswith("HttpResponseStatusCodeClassMatchInput")
+        assert status["or_matcher"]["predicate"][0]["single_predicate"][
+            "value_match"
+        ] == {"exact": "4xx"}
+
+        status, _ = _predicate(["400", "503"])
+        exacts = [
+            p["single_predicate"]["value_match"]["exact"]
+            for p in status["or_matcher"]["predicate"]
+        ]
+        assert exacts == ["400", "503"]
 
     def test_budget_reaches_the_redirect_policy(self):
         from gpustack.routes.plugins.lb.reconciler import _ensure_envoy_filter
