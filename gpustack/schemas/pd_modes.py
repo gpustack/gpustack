@@ -853,47 +853,74 @@ class PDRouterVariant(BaseModel):
     router: PDRouter
 
 
+def _normalize_router_version(version_str: str) -> str:
+    """Strip the GPUStack ``-custom`` suffix before PEP 440 range matching."""
+    value = str(version_str).strip()
+    if value.lower().endswith("-custom"):
+        return value[:-7]
+    return value
+
+
 def pd_model_backend_version(
     model: Any,
     backend_version: Optional[str] = None,
 ) -> Optional[str]:
-    """Resolve the engine version used to select a PD mode's router variant."""
+    """Resolve the engine version used to select a PD mode's router variant.
+
+    Explicit runner images take priority over declared versions, matching
+    image resolution precedence. Within each tier, a router-role override
+    takes precedence over the model-level value, followed by prefill/decode
+    role overrides.
+    """
     if backend_version:
         return str(backend_version)
     if model is None:
         return None
-    direct = getattr(model, "backend_version", None)
-    if direct:
-        return str(direct)
     roles = getattr(model, "roles", None) or []
     role_by_name = {
         getattr(role, "name", None): role for role in roles if role is not None
     }
-    for name in ("router", "prefill", "decode"):
-        role = role_by_name.get(name)
-        role_ver = getattr(role, "backend_version", None) if role is not None else None
-        if role_ver:
-            return str(role_ver)
-    images = [getattr(model, "image_name", None)]
-    for name in ("router", "prefill", "decode"):
-        role = role_by_name.get(name)
-        if role is not None:
-            images.append(getattr(role, "image_name", None))
-    for image in images:
-        if not image:
-            continue
-        try:
-            from gpustack_runner import DockerImage, parse_image
+    router_role = role_by_name.get("router")
+    images = [
+        getattr(router_role, "image_name", None) if router_role is not None else None,
+        getattr(model, "image_name", None),
+        *(
+            getattr(role_by_name[name], "image_name", None)
+            for name in ("prefill", "decode")
+            if name in role_by_name
+        ),
+    ]
+    non_empty_images = [img for img in images if img]
+    if non_empty_images:
+        from gpustack_runner import DockerImage, parse_image
 
-            parsed = DockerImage.from_string(str(image))
-            if parsed is None:
-                parts = parse_image(str(image))
-                if parts and parts[2] == "runner" and parts[3]:
-                    parsed = DockerImage.from_string(f"gpustack/runner:{parts[3]}")
-        except Exception:
-            continue
-        if parsed is not None and parsed.service_version:
-            return str(parsed.service_version)
+        for image in non_empty_images:
+            try:
+                parsed = DockerImage.from_string(str(image))
+                if parsed is None:
+                    parts = parse_image(str(image))
+                    if parts and len(parts) >= 4 and parts[2] == "runner" and parts[3]:
+                        parsed = DockerImage.from_string(f"gpustack/runner:{parts[3]}")
+            except Exception:
+                continue
+            if parsed is not None and parsed.service_version:
+                return str(parsed.service_version)
+    candidates = [
+        (
+            getattr(router_role, "backend_version", None)
+            if router_role is not None
+            else None
+        ),
+        getattr(model, "backend_version", None),
+        *(
+            getattr(role_by_name[name], "backend_version", None)
+            for name in ("prefill", "decode")
+            if name in role_by_name
+        ),
+    ]
+    for candidate in candidates:
+        if candidate:
+            return str(candidate)
     return None
 
 
@@ -1083,8 +1110,9 @@ class PDMode(BaseModel):
         if backend_version and self.router_variants:
             from gpustack.utils.version import version_in_range
 
+            normalized = _normalize_router_version(backend_version)
             for variant in self.router_variants:
-                if version_in_range(backend_version, variant.backend_versions) is True:
+                if version_in_range(normalized, variant.backend_versions) is True:
                     return variant.router
         return self.router
 
