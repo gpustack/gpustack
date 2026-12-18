@@ -119,6 +119,13 @@ def gather_request(model: Model) -> GatherRequest:
     return GatherRequest()
 
 
+async def end_read_transaction(session: Optional[AsyncSession]) -> None:
+    """End an active read-only transaction before slow I/O or placement search."""
+    in_tx = getattr(session, "in_transaction", None)
+    if callable(in_tx) and in_tx() is True:
+        await session.commit()
+
+
 async def schedule_group(
     session: AsyncSession,
     config: Config,
@@ -169,6 +176,25 @@ async def schedule_group(
     # a host running one has fewer ports for the group — and a group is placed
     # onto cache-bearing hosts on purpose, not by accident.
     cache_instances = await cache_instances_in(session, model.cluster_id)
+    # Where this model's files already sit, read once and spent twice: it
+    # orders the workers *inside* a domain and it ranks whole placements
+    # *between* domains. The two pull the same way, so a placement assembled
+    # under the first scores better under the second rather than fighting it.
+    #
+    # Best-effort, like the scorer that shares the query: a fleet whose file
+    # table cannot be read is placed on capacity alone, which is the answer
+    # this path gave before locality was consulted at all.
+    try:
+        warm = await ready_worker_ids(session, model)
+    except Exception as e:
+        logger.warning(
+            "Could not read model file locality for group %s; placing on "
+            "capacity alone: %s",
+            model.name,
+            e,
+        )
+        warm = set()
+    await end_read_transaction(session)
     # The same narrowed list the tree was built from. `ClusterFilter` inside
     # `GroupCapacity` would reach the same verdict, but it would reach it after
     # the foreign workers have already been counted into the "matched N by
@@ -197,24 +223,6 @@ async def schedule_group(
     # search followed the network rungs or the accelerator ones — and it is
     # gone with the second chain: there is one tree, so there is one search.
     request = gather_request(model)
-    # Where this model's files already sit, read once and spent twice: it
-    # orders the workers *inside* a domain and it ranks whole placements
-    # *between* domains. The two pull the same way, so a placement assembled
-    # under the first scores better under the second rather than fighting it.
-    #
-    # Best-effort, like the scorer that shares the query: a fleet whose file
-    # table cannot be read is placed on capacity alone, which is the answer
-    # this path gave before locality was consulted at all.
-    try:
-        warm = await ready_worker_ids(session, model)
-    except Exception as e:
-        logger.warning(
-            "Could not read model file locality for group %s; placing on "
-            "capacity alone: %s",
-            model.name,
-            e,
-        )
-        warm = set()
     placement = await solve_group_placement(
         view.root,
         demands,

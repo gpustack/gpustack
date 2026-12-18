@@ -556,7 +556,12 @@ async def test_group_last_member_failure_has_zero_assignment_writes(
         'Group placement was fenced by a concurrent lifecycle or Worker change'
         in caplog.text
     )
-    assert caplog.records[-1].args == placement_identity
+    assert caplog.records[-1].levelname == 'INFO'
+    assert caplog.records[-1].args[:2] == placement_identity
+    if failure == 'drain':
+        assert 'draining' in caplog.records[-1].args[2]
+    else:
+        assert 'w8' in caplog.records[-1].args[2]
 
 
 @pytest.mark.asyncio

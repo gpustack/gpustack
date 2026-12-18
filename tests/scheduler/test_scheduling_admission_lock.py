@@ -1,14 +1,33 @@
 """The admission lock rechecks what a bound member's launch will be judged by."""
 
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy.dialects import mysql, postgresql
 
-from gpustack.scheduler import scheduler
-from gpustack.schemas.models import ModelInstanceStateEnum, PDRevisionState
+from gpustack.scheduler import group_schedule, scheduler
+from gpustack.schemas.models import (
+    ComputedResourceClaim,
+    DisaggregationSpec,
+    Model,
+    ModelInstance,
+    ModelInstanceStateEnum,
+    PDModeEnum,
+    PDRevisionState,
+    RoleSpec,
+)
 from gpustack.schemas.pd_mode_resolution import PD_EXECUTION_SCHEMA_VERSION
-from gpustack.schemas.workers import WorkerStateEnum
+from gpustack.schemas.workers import (
+    GPUDeviceStatus,
+    MemoryInfo,
+    SystemReserved,
+    Worker,
+    WorkerStateEnum,
+    WorkerStatus,
+)
 from tests.utils.model import new_model, new_model_instance
 
 
@@ -188,3 +207,367 @@ async def test_group_admission_allows_sibling_pending_to_analyzing(lock, monkeyp
 
     assert admission == {first.id: first_current, second.id: second_current}
     lock.session.rollback.assert_not_awaited()
+
+
+def _vram_worker(worker_id=3, vram_gib=288):
+    return Worker(
+        id=worker_id,
+        name=f"b300-{worker_id}",
+        ip=f"10.0.0.{worker_id}",
+        ifname="eth0",
+        cluster_id=1,
+        state=WorkerStateEnum.READY,
+        system_reserved=SystemReserved(ram=0, vram=0),
+        status=WorkerStatus(
+            memory=MemoryInfo(total=512 * 1024**3, is_unified_memory=False),
+            gpu_devices=[
+                GPUDeviceStatus(
+                    index=0,
+                    name="NVIDIA B300",
+                    vendor="NVIDIA",
+                    type="cuda",
+                    memory=MemoryInfo(total=vram_gib * 1024**3),
+                )
+            ],
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_vram_capacity_verified_under_worker_lock(monkeypatch):
+    worker = _vram_worker(worker_id=3, vram_gib=288)
+    model = new_model(1, "pd", replicas=1, cluster_id=1, huggingface_repo_id="org/m")
+    target = new_model_instance(7, "prefill", 1, state=ModelInstanceStateEnum.ANALYZING)
+    target.cluster_id = 1
+    competing = new_model_instance(
+        99,
+        "other",
+        2,
+        worker_id=3,
+        state=ModelInstanceStateEnum.SCHEDULED,
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 150 * 1024**3}),
+    )
+    competing.gpu_type = "cuda"
+    competing.cluster_id = 1
+    candidate = SimpleNamespace(
+        worker=worker,
+        gpu_type="cuda",
+        gpu_indexes=[0],
+        overcommit=False,
+        computed_resource_claim=ComputedResourceClaim(vram={0: 200 * 1024**3}),
+        subordinate_workers=[],
+    )
+
+    events = []
+    session = SimpleNamespace(rollback=AsyncMock())
+
+    async def lock_workers(db, ids, *, for_update, refresh):
+        events.append(("workers", sorted(ids)))
+        return [worker]
+
+    async def query_rows(statement):
+        assert events[-1][0] == "workers"
+        for dialect in (mysql.dialect(), postgresql.dialect()):
+            sql = str(
+                statement.compile(
+                    dialect=dialect, compile_kwargs={"literal_binds": True}
+                )
+            )
+            assert "FOR UPDATE" in sql and "worker_id IN (3)" in sql
+        events.append("exec")
+        return SimpleNamespace(all=lambda: [target, competing])
+
+    session.exec = AsyncMock(side_effect=query_rows)
+    monkeypatch.setattr(scheduler.Worker, "all_by_ids", lock_workers)
+    monkeypatch.setattr(ModelInstance, "all_by_field", AsyncMock(return_value=[target]))
+
+    reasons = []
+    assert (
+        await scheduler._lock_scheduling_admission(
+            session,
+            model,
+            [target],
+            {target.id: candidate},
+            instances=[target, competing],
+            reasons=reasons,
+        )
+        is None
+    )
+    session.rollback.assert_awaited_once()
+    assert any("VRAM insufficient" in r for r in reasons)
+
+    # Once the competing claim is deleted, admission passes under the same lock.
+    competing.deleted_at = datetime.now(timezone.utc)
+    reasons.clear()
+    session.rollback.reset_mock()
+    admission = await scheduler._lock_scheduling_admission(
+        session,
+        model,
+        [target],
+        {target.id: candidate},
+        instances=[target, competing],
+        reasons=reasons,
+    )
+    assert admission == {target.id: target}
+    assert reasons == []
+    session.rollback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_overcommit_candidate_skips_vram_capacity_rejection(monkeypatch):
+    worker = _vram_worker(worker_id=3, vram_gib=288)
+    model = new_model(1, "pd", replicas=1, cluster_id=1, huggingface_repo_id="org/m")
+    target = new_model_instance(7, "prefill", 1, state=ModelInstanceStateEnum.PENDING)
+    target.cluster_id = 1
+    competing = new_model_instance(
+        99,
+        "other",
+        2,
+        worker_id=3,
+        state=ModelInstanceStateEnum.SCHEDULED,
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 150 * 1024**3}),
+    )
+    competing.gpu_type = "cuda"
+    competing.cluster_id = 1
+    candidate = SimpleNamespace(
+        worker=worker,
+        gpu_type="cuda",
+        gpu_indexes=[0],
+        overcommit=True,
+        computed_resource_claim=ComputedResourceClaim(vram={0: 200 * 1024**3}),
+        subordinate_workers=[],
+    )
+    session = SimpleNamespace(rollback=AsyncMock())
+    monkeypatch.setattr(
+        scheduler.Worker, "all_by_ids", AsyncMock(return_value=[worker])
+    )
+    monkeypatch.setattr(ModelInstance, "all_by_field", AsyncMock(return_value=[target]))
+
+    admission = await scheduler._lock_scheduling_admission(
+        session,
+        model,
+        [target],
+        {target.id: candidate},
+        instances=[target, competing],
+    )
+    assert admission == {target.id: target}
+    session.rollback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_try_schedule_group_logs_info_with_specific_field_diff(
+    monkeypatch, caplog
+):
+    model = new_model(1, "pd", replicas=1, cluster_id=1, huggingface_repo_id="org/m")
+    first = new_model_instance(1, "pd-p-1", 1, state=ModelInstanceStateEnum.ANALYZING)
+    first.group_id = "g1"
+    first.role = "prefill"
+    second = new_model_instance(2, "pd-d-2", 1, state=ModelInstanceStateEnum.ANALYZING)
+    second.group_id = "g1"
+    second.role = "decode"
+    current_second = second.model_copy(
+        deep=True,
+        update={"state": ModelInstanceStateEnum.SCHEDULED, "worker_id": 8},
+    )
+
+    worker1 = _worker([PD_EXECUTION_SCHEMA_VERSION])
+    worker1.id = 7
+    worker1.cluster_id = 1
+    worker2 = _worker([PD_EXECUTION_SCHEMA_VERSION])
+    worker2.id = 8
+    worker2.cluster_id = 1
+    candidates = {
+        1: SimpleNamespace(worker=worker1, subordinate_workers=[]),
+        2: SimpleNamespace(worker=worker2, subordinate_workers=[]),
+    }
+
+    session = MagicMock(commit=AsyncMock(), rollback=AsyncMock())
+    monkeypatch.setattr(scheduler, "is_group_forming", lambda *a: True)
+    monkeypatch.setattr(
+        scheduler, "schedule_group", AsyncMock(return_value=(candidates, []))
+    )
+    monkeypatch.setattr(
+        scheduler.Worker, "all_by_ids", AsyncMock(return_value=[worker1, worker2])
+    )
+    monkeypatch.setattr(
+        ModelInstance,
+        "all_by_field",
+        AsyncMock(return_value=[first, current_second]),
+    )
+    sched = scheduler.Scheduler.__new__(scheduler.Scheduler)
+    sched._config = SimpleNamespace()
+
+    with caplog.at_level("INFO", logger=scheduler.__name__):
+        assert (
+            await sched._try_schedule_group(
+                session, model, first, [worker1, worker2], [first, second]
+            )
+            is True
+        )
+
+    info_records = [r for r in caplog.records if r.levelname == "INFO"]
+    assert info_records
+    msg = info_records[-1].getMessage()
+    assert "Group placement was fenced" in msg
+    assert "pd-d-2" in msg
+    assert "worker_id=None->8" in msg
+    assert "state=" in msg
+
+
+@pytest.mark.asyncio
+async def test_end_read_transaction_commits_only_active_bool_tx():
+    await group_schedule.end_read_transaction(None)
+    mock_session = MagicMock(commit=AsyncMock())
+    await group_schedule.end_read_transaction(mock_session)
+    mock_session.commit.assert_not_awaited()
+
+    inactive = SimpleNamespace(in_transaction=lambda: False, commit=AsyncMock())
+    await group_schedule.end_read_transaction(inactive)
+    inactive.commit.assert_not_awaited()
+
+    active = SimpleNamespace(in_transaction=lambda: True, commit=AsyncMock())
+    await group_schedule.end_read_transaction(active)
+    active.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_enqueue_pending_instances_closes_session_before_evaluate(monkeypatch):
+    events = []
+    inst = new_model_instance(1, "m-0", 1, state=ModelInstanceStateEnum.PENDING)
+
+    @asynccontextmanager
+    async def fake_session_cm():
+        events.append("enter")
+        try:
+            yield SimpleNamespace()
+        finally:
+            events.append("exit")
+
+    async def fake_evaluate(row):
+        assert "exit" in events
+        events.append(f"evaluate:{row.id}")
+
+    monkeypatch.setattr(scheduler, "async_session", fake_session_cm)
+    monkeypatch.setattr(ModelInstance, "all", AsyncMock(return_value=[inst]))
+    sched = scheduler.Scheduler.__new__(scheduler.Scheduler)
+    sched._should_schedule = lambda row: True
+    sched._evaluate = fake_evaluate
+
+    await sched._enqueue_pending_instances()
+    assert events == ["enter", "exit", "evaluate:1"]
+
+
+@pytest.mark.asyncio
+async def test_evaluate_and_schedule_group_end_read_tx_before_io(monkeypatch):
+    events = []
+
+    class TrackingSession:
+        def __init__(self):
+            self._in_tx = True
+
+        def in_transaction(self):
+            return self._in_tx
+
+        async def commit(self):
+            events.append("commit")
+            self._in_tx = False
+
+    session = TrackingSession()
+    model = new_model(
+        1,
+        "pd",
+        cluster_id=1,
+        huggingface_repo_id="org/pd",
+        disaggregation=DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL),
+        roles=[
+            RoleSpec(name="prefill", replicas=1),
+            RoleSpec(name="decode", replicas=1),
+        ],
+    )
+    now = datetime.now(timezone.utc)
+    inst = new_model_instance(1, "pd-p-1", 1, state=ModelInstanceStateEnum.PENDING)
+    inst.role = "prefill"
+    inst.group_id = "g1"
+    inst.created_at = now
+    inst.updated_at = now
+
+    @asynccontextmanager
+    async def fake_session_cm():
+        yield session
+
+    async def fake_prioritize(*a, **kw):
+        session._in_tx = True
+        return []
+
+    monkeypatch.setattr(scheduler, "async_session", fake_session_cm)
+    monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=inst))
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(
+        scheduler,
+        "ModelInstanceService",
+        lambda _s: SimpleNamespace(update=AsyncMock()),
+    )
+    monkeypatch.setattr(
+        scheduler, "load_model_backend_families", AsyncMock(return_value={})
+    )
+    monkeypatch.setattr(scheduler.Worker, "all", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        scheduler, "prioritize_workers_with_model_files", fake_prioritize
+    )
+    monkeypatch.setattr(scheduler, "is_gguf_model", lambda _m: False)
+
+    async def fake_eval(*a, **kw):
+        assert not session.in_transaction()
+        events.append("eval_pretrained")
+        return False
+
+    monkeypatch.setattr(scheduler, "evaluate_pretrained_config", fake_eval)
+    monkeypatch.setattr(scheduler, "_record_pd_connector_variant", lambda *a: False)
+    monkeypatch.setattr(
+        scheduler, "_claim_forming_group_siblings", AsyncMock(return_value=False)
+    )
+
+    sched = scheduler.Scheduler.__new__(scheduler.Scheduler)
+    sched._config = SimpleNamespace()
+    sched._queue = SimpleNamespace(put=AsyncMock())
+
+    await sched._evaluate_instance(inst)
+    assert events == ["commit", "eval_pretrained"]
+
+    # Also verify schedule_group ends its read transaction before port snapshots / solve.
+    events.clear()
+    session._in_tx = True
+
+    async def fake_ready(_s, _m):
+        assert session.in_transaction()
+        events.append("ready_worker_ids")
+        return set()
+
+    async def fake_ports(*a, **kw):
+        assert not session.in_transaction()
+        events.append("port_snapshots")
+        return {}
+
+    async def fake_solve(*a, **kw):
+        assert not session.in_transaction()
+        events.append("solve_group")
+        return SimpleNamespace(reason="none")
+
+    with (
+        patch.object(group_schedule.Cluster, "one_by_id", AsyncMock(return_value=None)),
+        patch.object(group_schedule, "cache_instances_in", AsyncMock(return_value=[])),
+        patch.object(group_schedule, "ready_worker_ids", fake_ready),
+        patch.object(group_schedule, "worker_port_snapshots", fake_ports),
+        patch.object(group_schedule, "solve_group_placement", fake_solve),
+    ):
+        await group_schedule.schedule_group(
+            session,
+            SimpleNamespace(),
+            model,
+            [],
+            [],
+            [inst],
+        )
+    assert events == ["ready_worker_ids", "commit", "port_snapshots", "solve_group"]

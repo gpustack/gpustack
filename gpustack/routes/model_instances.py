@@ -44,6 +44,7 @@ from gpustack.schemas.workers import PD_CONFIGURED_KV_CONDUCTOR, Worker
 from gpustack.schemas.model_revisions import PDExecutionConfig
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.inference_backend import is_built_in_backend
+from gpustack.api.auth import is_server_token_principal
 from gpustack.api.tenant import (
     TenantContext,
     assert_resource_visible,
@@ -2044,19 +2045,154 @@ def _preserve_router_identity(
         raise BadRequestException(message="Router recovery workload names are reserved")
 
 
+def _is_valid_single_vgpu_rekey(
+    stored_gpu_type: Optional[str],
+    stored_gpu_indexes: Optional[List[int]],
+    stored_claim,
+    incoming_gpu_type: Optional[str],
+    incoming_gpu_indexes: Optional[List[int]],
+    incoming_gpu_addresses: Optional[List[str]],
+    incoming_claim,
+) -> bool:
+    if incoming_gpu_type != stored_gpu_type:
+        return False
+    if stored_gpu_indexes is not None and len(stored_gpu_indexes) > 1:
+        return False
+    if (
+        not incoming_gpu_indexes
+        or len(incoming_gpu_indexes) != 1
+        or incoming_gpu_indexes[0] < 0
+    ):
+        return False
+    if not incoming_gpu_addresses or len(incoming_gpu_addresses) != 1:
+        return False
+    if stored_claim is None or not stored_claim.vram:
+        return incoming_claim == stored_claim
+    if incoming_claim is None:
+        return False
+    expected_claim = stored_claim.model_copy(
+        update={"vram": {incoming_gpu_indexes[0]: sum(stored_claim.vram.values())}}
+    )
+    return incoming_claim == expected_claim
+
+
+def _validate_worker_snapshot_assignment(
+    instance: ModelInstance,
+    update: ModelInstanceUpdate,
+    reporting_worker,
+) -> None:
+    if reporting_worker is None:
+        return
+    worker_cluster_id = getattr(reporting_worker, "cluster_id", None)
+    if (
+        worker_cluster_id is not None
+        and instance.cluster_id is not None
+        and worker_cluster_id != instance.cluster_id
+    ) or reporting_worker.id not in member_worker_ids(instance):
+        raise ConflictException(message="Report does not match the active assignment")
+    if (
+        "worker_id" in update.model_fields_set
+        and update.worker_id != instance.worker_id
+    ):
+        raise ConflictException(message="Worker assignment is server-owned")
+
+
+def _preserve_worker_identity_fields(
+    instance: ModelInstance,
+    update: ModelInstanceUpdate,
+    reporting_worker_id: Optional[int] = None,
+) -> None:
+    if reporting_worker_id is None:
+        return
+    for field in (
+        "worker_id",
+        "worker_name",
+        "worker_ip",
+        "worker_advertise_address",
+        "worker_ifname",
+    ):
+        setattr(update, field, getattr(instance, field))
+
+
+def _preserve_worker_binding_fields(
+    instance: ModelInstance,
+    update: ModelInstanceUpdate,
+    reporting_worker_id: Optional[int],
+) -> None:
+    """Keep bound Worker PUT snapshots from mutating scheduler-owned bindings."""
+    if reporting_worker_id is None:
+        return
+    _preserve_worker_identity_fields(instance, update, reporting_worker_id)
+    if not (
+        reporting_worker_id == instance.worker_id
+        and _is_valid_single_vgpu_rekey(
+            instance.gpu_type,
+            instance.gpu_indexes,
+            instance.computed_resource_claim,
+            update.gpu_type,
+            update.gpu_indexes,
+            update.gpu_addresses,
+            update.computed_resource_claim,
+        )
+    ):
+        for field in ("gpu_type", "gpu_indexes", "computed_resource_claim"):
+            setattr(update, field, getattr(instance, field))
+
+    stored_servers = instance.distributed_servers
+    if stored_servers is None or stored_servers.subordinate_workers is None:
+        return
+    stored_subs = stored_servers.subordinate_workers
+    if update.distributed_servers is None:
+        if "distributed_servers" in update.model_fields_set:
+            update.distributed_servers = stored_servers.model_copy(deep=True)
+        return
+    incoming_subs = update.distributed_servers.subordinate_workers
+    if incoming_subs is None or [sw.worker_id for sw in incoming_subs] != [
+        sw.worker_id for sw in stored_subs
+    ]:
+        update.distributed_servers.subordinate_workers = [
+            sw.model_copy(deep=True) for sw in stored_subs
+        ]
+        return
+    for stored_sw, incoming_sw in zip(stored_subs, incoming_subs):
+        for field in ("worker_id", "worker_name", "worker_ip", "worker_ifname"):
+            setattr(incoming_sw, field, getattr(stored_sw, field))
+        if not (
+            reporting_worker_id == stored_sw.worker_id
+            and _is_valid_single_vgpu_rekey(
+                stored_sw.gpu_type,
+                stored_sw.gpu_indexes,
+                stored_sw.computed_resource_claim,
+                incoming_sw.gpu_type,
+                incoming_sw.gpu_indexes,
+                incoming_sw.gpu_addresses,
+                incoming_sw.computed_resource_claim,
+            )
+        ):
+            for field in ("gpu_type", "gpu_indexes", "computed_resource_claim"):
+                setattr(incoming_sw, field, getattr(stored_sw, field))
+
+
 def _preserve_managed_fields(
     instance: ModelInstance,
     update: ModelInstanceUpdate,
     *,
     legacy: bool = False,
     reporting_worker_id: Optional[int] = None,
+    reporting_worker=None,
 ) -> None:
     """Keep ordinary instance snapshots from changing managed runtime ownership."""
+    reporting_worker_id = (
+        reporting_worker_id
+        if reporting_worker_id is not None
+        else getattr(reporting_worker, "id", None)
+    )
     stored = get_model_instance_workloads(instance)
     incoming = get_model_instance_workloads(update)
     guard = model_instance_legacy_stop(instance)
     rejection = router_cpu_rejection(instance)
     _preserve_router_identity(instance, update, reporting_worker_id)
+    _validate_worker_snapshot_assignment(instance, update, reporting_worker)
     if (
         update.distributed_servers is None
         and instance.distributed_servers is not None
@@ -2116,11 +2252,13 @@ def _preserve_managed_fields(
             'ports',
             'named_ports',
             'draining_since',
+            'gpu_type',
             'gpu_indexes',
             'gpu_addresses',
             'computed_resource_claim',
         ):
             setattr(update, field, getattr(instance, field))
+        _preserve_worker_identity_fields(instance, update, reporting_worker_id)
         update.distributed_servers = instance.distributed_servers
         update.model_fields_set.discard('model_config_snapshot')
         update.model_config_snapshot = None
@@ -2130,6 +2268,7 @@ def _preserve_managed_fields(
         and guard is None
         and (rejection is None or instance.worker_id is not None)
     ):
+        _preserve_worker_binding_fields(instance, update, reporting_worker_id)
         _preserve_router_recovery_history(
             instance, update, rejection, reporting_worker_id
         )
@@ -2551,13 +2690,15 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
         reporting_worker = (
             getattr(ctx.user, "worker", None)
             if getattr(ctx.user, "kind", None) == PrincipalType.SYSTEM
+            and getattr(ctx.user, "id", None) is not None
+            and not is_server_token_principal(ctx.user)
             else None
         )
         _preserve_managed_fields(
             model_instance,
             model_instance_in,
             legacy=legacy,
-            reporting_worker_id=getattr(reporting_worker, "id", None),
+            reporting_worker=reporting_worker,
         )
         if model_instance.group_id and _snapshot_requests_launch(
             model_instance, model_instance_in

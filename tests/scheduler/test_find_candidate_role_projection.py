@@ -983,3 +983,107 @@ async def test_port_admission_filters_candidates_before_the_score_chain(
     _, messages = await _run(model, role)
     assert order == ['ports', 'score']
     assert 'port shortage' in messages
+
+
+@pytest.mark.asyncio
+async def test_pd_role_single_instance_scale_out_enforces_gpu_memory_homogeneity(
+    harness,
+):
+    from gpustack.schemas.workers import GPUDeviceStatus, MemoryInfo, WorkerStatus
+
+    def _sized_worker(worker_id, vram_gib):
+        w = _worker()
+        w.id = worker_id
+        w.name = f"worker-{worker_id}"
+        w.status = WorkerStatus(
+            gpu_devices=[
+                GPUDeviceStatus(
+                    index=0,
+                    name="GPU",
+                    type="cuda",
+                    vendor="NVIDIA",
+                    memory=MemoryInfo(total=vram_gib * 1024**3),
+                )
+            ]
+        )
+        return w
+
+    w_b300_placed = _sized_worker(1, 288)
+    w_b300_free = _sized_worker(2, 288)
+    w_h200 = _sized_worker(3, 141)
+    w_b200 = _sized_worker(4, 180)
+    fleet = [w_b300_placed, w_b300_free, w_h200, w_b200]
+
+    pd_model = _pd_model()
+    placed_prefill = new_model_instance(
+        10, "pd-prefill-0", pd_model.id, worker_id=w_b300_placed.id
+    )
+    placed_prefill.role = "prefill"
+    placed_prefill.group_id = "g1"
+    scaling_prefill = new_model_instance(11, "pd-prefill-1", pd_model.id)
+    scaling_prefill.role = "prefill"
+    scaling_prefill.group_id = "g1"
+    instances = [placed_prefill, scaling_prefill]
+
+    harness.selectors["VLLMResourceFitSelector"].seen.clear()
+    _, messages = await scheduler.find_candidate(
+        None,
+        SimpleNamespace(cache_dir=None),
+        pd_model,
+        fleet,
+        instances,
+        role="prefill",
+        exclude_instance_id=scaling_prefill.id,
+        group_id="g1",
+    )
+    assert [
+        w.id for w in harness.selectors["VLLMResourceFitSelector"].seen[-1].workers
+    ] == [
+        1,
+        2,
+    ]
+    assert any("GPU memory size" in msg for msg in messages)
+
+    # Opposite role without placed siblings still sees the whole fleet.
+    harness.selectors["VLLMResourceFitSelector"].seen.clear()
+    await scheduler.find_candidate(
+        None,
+        SimpleNamespace(cache_dir=None),
+        pd_model,
+        fleet,
+        instances,
+        role="decode",
+        group_id="g1",
+    )
+    assert [
+        w.id for w in harness.selectors["VLLMResourceFitSelector"].seen[-1].workers
+    ] == [
+        1,
+        2,
+        3,
+        4,
+    ]
+
+    # Synthetic placed workers with no GPU memory totals do not block any candidate.
+    synthetic = _worker()
+    synthetic.id = 9
+    synthetic.status = None
+    harness.selectors["VLLMResourceFitSelector"].seen.clear()
+    placed_prefill.worker_id = 9
+    await scheduler.find_candidate(
+        None,
+        SimpleNamespace(cache_dir=None),
+        pd_model,
+        [synthetic, w_b300_free, w_h200],
+        [placed_prefill, scaling_prefill],
+        role="prefill",
+        exclude_instance_id=scaling_prefill.id,
+        group_id="g1",
+    )
+    assert [
+        w.id for w in harness.selectors["VLLMResourceFitSelector"].seen[-1].workers
+    ] == [
+        9,
+        2,
+        3,
+    ]

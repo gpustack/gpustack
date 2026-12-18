@@ -4416,3 +4416,185 @@ async def test_sglang_elastic_snapshot_accepts_old_worker_payload(
     assert api.instance.restart_count == restart_count
     assert api.instance.port == 40000 and api.instance.ports == [40000, 40001]
     assert api.instance.distributed_servers.legacy_stop is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    ["reassigned_worker", "unassigned_instance", "wrong_cluster"],
+)
+async def test_stale_worker_non_running_snapshot_cannot_overwrite_unmanaged_instance(
+    report_api, scenario
+):
+    api = report_api
+    api.instance.distributed_servers = None
+    api.instance.state = ModelInstanceStateEnum.SCHEDULED
+    api.instance.worker_name = "worker-1"
+    api.instance.worker_ip = "10.0.0.1"
+    if scenario == "reassigned_worker":
+        api.ctx.user.worker.id = 99
+    elif scenario == "unassigned_instance":
+        api.instance.worker_id = None
+        api.instance.worker_name = None
+        api.instance.worker_ip = None
+    else:
+        api.ctx.user.worker.cluster_id = 2
+
+    payload = api.instance.model_dump(mode="json")
+    payload.update(
+        state="downloading",
+        state_message="stale downloading snapshot",
+        worker_id=api.ctx.user.worker.id,
+        gpu_indexes=[7],
+    )
+    before = api.instance.model_dump()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+    assert response.status_code == 409, response.text
+    assert api.instance.model_dump() == before
+    api.service.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_active_worker_snapshot_preserves_unmanaged_binding_fields(report_api):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    api = report_api
+    api.instance.distributed_servers = DistributedServers(
+        workloads=None,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                worker_name="worker-2",
+                worker_ip="10.0.0.2",
+                worker_ifname="eth0",
+                gpu_type="cuda",
+                gpu_indexes=[0, 1],
+                computed_resource_claim=ComputedResourceClaim(
+                    ram=2048, vram={0: 1024, 1: 1024}
+                ),
+            )
+        ],
+    )
+    api.instance.worker_name = "worker-1"
+    api.instance.worker_ip = "10.0.0.1"
+    api.instance.worker_ifname = "eth0"
+    api.instance.gpu_type = "cuda"
+    api.instance.gpu_indexes = [0, 1]
+    api.instance.computed_resource_claim = ComputedResourceClaim(
+        ram=4096, vram={0: 2048, 1: 2048}
+    )
+
+    # Mutating worker_id itself is rejected outright.
+    forged_worker = api.instance.model_dump(mode="json")
+    forged_worker.update(worker_id=2, state="starting")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        resp_conflict = await client.put("/model-instances/7", json=forged_worker)
+        assert resp_conflict.status_code == 409, resp_conflict.text
+
+        # Stale worker identity/card/claim fields on a normal state update are ignored.
+        payload = api.instance.model_dump(mode="json")
+        payload.update(
+            state="starting",
+            state_message="booting",
+            pid=4321,
+            worker_name="stale-worker",
+            worker_ip="9.9.9.9",
+            worker_ifname="eth9",
+            gpu_type="rocm",
+            gpu_indexes=[5],
+            computed_resource_claim={"ram": 1, "vram": {"5": 1}},
+        )
+        payload["distributed_servers"]["subordinate_workers"][0].update(
+            worker_name="forged-sub",
+            worker_ip="8.8.8.8",
+            gpu_type="rocm",
+            gpu_indexes=[7],
+            computed_resource_claim={"ram": 2, "vram": {"7": 2}},
+        )
+        resp_ok = await client.put("/model-instances/7", json=payload)
+
+    assert resp_ok.status_code == 200, resp_ok.text
+    assert api.instance.state == ModelInstanceStateEnum.STARTING
+    assert api.instance.state_message == "booting"
+    assert api.instance.pid == 4321
+    assert api.instance.worker_id == 1
+    assert api.instance.worker_name == "worker-1"
+    assert api.instance.worker_ip == "10.0.0.1"
+    assert api.instance.worker_ifname == "eth0"
+    assert api.instance.gpu_type == "cuda"
+    assert api.instance.gpu_indexes == [0, 1]
+    assert api.instance.computed_resource_claim == ComputedResourceClaim(
+        ram=4096, vram={0: 2048, 1: 2048}
+    )
+    sub = api.instance.distributed_servers.subordinate_workers[0]
+    assert sub.worker_name == "worker-2"
+    assert sub.worker_ip == "10.0.0.2"
+    assert sub.gpu_type == "cuda"
+    assert sub.gpu_indexes == [0, 1]
+    assert sub.computed_resource_claim == ComputedResourceClaim(
+        ram=2048, vram={0: 1024, 1: 1024}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial_indexes", [None, [0]])
+async def test_active_worker_single_vgpu_rekey_put_is_accepted(
+    report_api, initial_indexes
+):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    api = report_api
+    vram_bytes = 42949672960
+    api.instance.gpu_type = "cuda"
+    api.instance.gpu_indexes = initial_indexes
+    api.instance.computed_resource_claim = ComputedResourceClaim(vram={0: vram_bytes})
+    api.instance.distributed_servers = DistributedServers(
+        workloads=None,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                worker_name="worker-2",
+                worker_ip="10.0.0.2",
+                gpu_type="cuda",
+                gpu_indexes=initial_indexes,
+                computed_resource_claim=ComputedResourceClaim(vram={0: vram_bytes}),
+            )
+        ],
+    )
+
+    payload = api.instance.model_dump(mode="json")
+    payload.update(
+        state="starting",
+        gpu_addresses=["GPU-uuid-2"],
+        gpu_indexes=[2],
+        computed_resource_claim={"vram": {"2": vram_bytes}},
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        resp_primary = await client.put("/model-instances/7", json=payload)
+        assert resp_primary.status_code == 200, resp_primary.text
+        assert api.instance.gpu_indexes == [2]
+        assert api.instance.gpu_addresses == ["GPU-uuid-2"]
+        assert api.instance.computed_resource_claim.vram == {2: vram_bytes}
+
+        # Now subordinate worker 2 rekeys its own single-vGPU allocation.
+        api.ctx.user.worker.id = 2
+        sub_payload = api.instance.model_dump(mode="json")
+        sub_payload["distributed_servers"]["subordinate_workers"][0].update(
+            gpu_addresses=["GPU-uuid-3"],
+            gpu_indexes=[3],
+            computed_resource_claim={"vram": {"3": vram_bytes}},
+        )
+        resp_sub = await client.put("/model-instances/7", json=sub_payload)
+        assert resp_sub.status_code == 200, resp_sub.text
+
+    sub = api.instance.distributed_servers.subordinate_workers[0]
+    assert sub.gpu_indexes == [3]
+    assert sub.gpu_addresses == ["GPU-uuid-3"]
+    assert sub.computed_resource_claim.vram == {3: vram_bytes}
