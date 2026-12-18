@@ -20,7 +20,10 @@ HTTP_422_UNPROCESSABLE = (
 
 
 class HTTPException(Exception):
-    def __init__(
+    # ``args`` are set by ``Exception.__new__`` from the caller's arguments (see
+    # ``http_exception_factory``), so this does not forward to
+    # ``super().__init__``, which would replace them with the stored fields.
+    def __init__(  # noqa: B042
         self,
         status_code: int,
         reason: str,
