@@ -347,6 +347,9 @@ class ModelInstanceSnapshot(ModelInstanceRuntimeInfo):
     image_name: Optional[str] = None
     run_command: Optional[str] = Field(sa_type=Text, default=None)
     env: Optional[Dict[str, str]] = Field(sa_type=JSON, default=None)
+    # What GPUStack added on top of `env` when it launched the member (PD
+    # connector wiring, backend defaults); `env` plus this is what it ran with.
+    injected_env: Optional[Dict[str, str]] = Field(sa_type=JSON, default=None)
 
     # Extended KV Cache configuration. Maps to vLLM's SimpleCPUOffloadConnector in local
     # mode (or a cache service in shared mode), and to SGLang's native HiCache

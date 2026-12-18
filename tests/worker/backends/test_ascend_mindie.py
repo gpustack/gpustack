@@ -486,3 +486,64 @@ def test_start_writes_timeouts_into_generated_config(tmp_path):
     server_config = json.loads(generated_config.content)["ServerConfig"]
     assert server_config["maxLinkNum"] == 100
     assert (server_config["tokenTimeout"], server_config["e2eTimeout"]) == (1200, 1800)
+
+
+def test_serving_script_env_applies_the_scripts_own_settings():
+    from gpustack.worker.backends.ascend_mindie import serving_script_env
+
+    effective = serving_script_env(
+        {
+            "MINDIE_LOG_TO_STDOUT": "0",
+            "MINDIE_LLM_LOG_LEVEL": "DEBUG",
+            "ATB_LOG_LEVEL": "",
+            "X": "1",
+        }
+    )
+
+    # Fixed exports replace the launch's value.
+    assert effective["MINDIE_LOG_TO_STDOUT"] == "1"
+    # Re-exported variables keep the launch's value or take the fallback.
+    assert effective["MINDIE_LLM_LOG_LEVEL"] == "DEBUG"
+    assert effective["MINDIE_LOG_LEVEL"] == "INFO"
+    # `${NAME:-fallback}` also replaces an empty value.
+    assert effective["ATB_LOG_LEVEL"] == "ERROR"
+    assert effective["X"] == "1"
+    # A fallback the script does not export never reaches the engine.
+    assert "CANN_HOME" not in effective
+
+
+@pytest.mark.parametrize("script", [True, False])
+def test_mindie_records_the_environment_after_its_serving_script(monkeypatch, script):
+    server = AscendMindIEServer.__new__(AscendMindIEServer)
+    server._model_instance = SimpleNamespace(name="mindie-test")
+    server._get_configured_image = Mock(return_value="image")
+    server._override_entrypoint = lambda command, args, script: (command, args)
+    server._get_configured_resources = Mock(return_value={})
+    server._get_configured_mounts = Mock(return_value=[])
+    server._get_configured_ports = Mock(return_value=[])
+    server._get_container_env_config = Mock(
+        return_value=SimpleNamespace(user=0, group=0, shm_size_gib=1)
+    )
+    server._should_enable_rdma = Mock(return_value=False)
+    server._host_ipc_enabled = Mock(return_value=False)
+    server._resolve_shm_size = Mock(return_value=None)
+    server._format_shm_size_for_log = Mock(return_value="")
+    server._transform_workload_plan = lambda plan: plan
+    server._record_injected_env = Mock()
+    monkeypatch.setattr(
+        "gpustack.worker.backends.ascend_mindie.create_workload", Mock()
+    )
+    env = {"MINDIE_LOG_TO_STDOUT": "0"}
+
+    server._create_workload(
+        deployment_metadata=SimpleNamespace(name="mindie-test", distributed=False),
+        command=["mindieservice_daemon"],
+        command_script="#!/usr/bin/bash" if script else None,
+        command_args=[],
+        env=env,
+        config_files=[],
+        working_dir="/",
+    )
+
+    (recorded,) = server._record_injected_env.call_args.args
+    assert recorded["MINDIE_LOG_TO_STDOUT"] == ("1" if script else "0")

@@ -23,7 +23,6 @@ from gpustack.schemas.models import ModelInstanceDeploymentMetadata
 from gpustack.utils.command import (
     build_pypi_packages_install_script,
     find_parameter,
-    format_backend_parameters,
 )
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.runtime import set_container_rdma
@@ -34,6 +33,108 @@ from gpustack.worker.backends.base import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Fallbacks the MindIE serving script assigns, before the Ascend environment
+# scripts run, to variables the launch leaves unset.
+_SERVING_SCRIPT_DEFAULT_ENV: Dict[str, str] = {
+    "MINDIE_LOG_LEVEL": "INFO",
+    "MIES_CERTS_LOG_LEVEL": "INFO",
+    "MINDIE_LLM_LOG_LEVEL": "WARN",
+    "MINDIE_LLM_PYTHON_LOG_LEVEL": "WARN",
+    "ASCEND_GLOBAL_LOG_LEVEL": "3",
+    "ASCEND_SLOG_LEVEL": "WARN",
+    "MINDIE_RT_LOG_LEVEL": "3",
+    "ATB_LOG_LEVEL": "ERROR",
+    "ASDOPS_LOG_LEVEL": "ERROR",
+    "OCK_LOG_LEVEL": "ERROR",
+    "LOG_LEVEL": "ERROR",
+    "TORCH_AIE_LOG_LEVEL": "3",
+    "CANN_HOME": "/usr/local/Ascend",
+}
+
+# What the MindIE serving script exports once the Ascend environment scripts
+# have run, in order. None re-exports the variable as it stands, so the launch's
+# value or the fallback above wins; any other value replaces the launch's.
+_SERVING_SCRIPT_EXPORTS: List[Tuple[str, Optional[str]]] = [
+    ("MINDIE_LOG_LEVEL", None),
+    ("MINDIE_LOG_TO_STDOUT", "1"),
+    ("MINDIE_LOG_TO_FILE", "0"),
+    ("MIES_CERTS_LOG_LEVEL", None),
+    ("MIES_CERTS_LOG_TO_STDOUT", "1"),
+    ("MIES_CERTS_LOG_TO_FILE", "0"),
+    ("MINDIE_LLM_LOG_LEVEL", None),
+    ("MINDIE_LLM_LOG_TO_STDOUT", "1"),
+    ("MINDIE_LLM_LOG_TO_FILE", "0"),
+    ("MINDIE_LLM_PYTHON_LOG_LEVEL", None),
+    ("MINDIE_LLM_PYTHON_LOG_TO_STDOUT", "1"),
+    ("MINDIE_LLM_PYTHON_LOG_TO_FILE", "0"),
+    ("ASCEND_GLOBAL_LOG_LEVEL", None),
+    ("ASCEND_GLOBAL_EVENT_ENABLE", "0"),
+    ("ASCEND_SLOG_LEVEL", None),
+    ("ASCEND_SLOG_PRINT_TO_STDOUT", "1"),
+    ("ASCEND_SLOG_PRINT_TO_FILE", "0"),
+    ("MINDIE_RT_LOG_LEVEL", None),
+    ("MINDIE_RT_LOG_PRINT_TO_STDOUT", "1"),
+    ("MINDIE_RT_LOG_PRINT_TO_FILE", "0"),
+    ("ATB_LOG_LEVEL", None),
+    ("ATB_LOG_TO_STDOUT", "1"),
+    ("ATB_LOG_TO_FILE", "0"),
+    ("ATB_STREAM_SYNC_EVERY_KERNEL_ENABLE", "0"),
+    ("ATB_LOG_TO_FILE_FLUSH", "0"),
+    ("ASDOPS_LOG_LEVEL", None),
+    ("ASDOPS_LOG_TO_STDOUT", "1"),
+    ("ASDOPS_LOG_TO_FILE", "0"),
+    ("OCK_LOG_LEVEL", None),
+    ("OCK_LOG_TO_STDOUT", "1"),
+    ("OCK_LOG_TO_FILE", "0"),
+    ("LOG_LEVEL", None),
+    ("LOG_TO_STDOUT", "1"),
+    ("LOG_TO_FILE", "0"),
+    ("TORCH_AIE_LOG_LEVEL", None),
+    ("TORCH_AIE_PRINT_TO_STDOUT", "1"),
+    ("TORCH_AIE_PRINT_TO_FILE", "0"),
+]
+
+
+def _serving_script_defaults() -> str:
+    return "\n".join(
+        f"{name}=${{{name}:-{value}}}"
+        for name, value in _SERVING_SCRIPT_DEFAULT_ENV.items()
+    )
+
+
+def _serving_script_exports() -> str:
+    return "\n".join(
+        f"export {name}=${{{name}}}" if value is None else f"export {name}={value}"
+        for name, value in _SERVING_SCRIPT_EXPORTS
+    )
+
+
+def serving_script_env(env: Dict[str, str]) -> Dict[str, str]:
+    """
+    The environment the MindIE serving script hands the engine.
+
+    Applies the script's fallbacks to the variables it re-exports and its fixed
+    exports. What the sourced Ascend environment scripts set is not included.
+
+    Args:
+        env: The container environment the script starts with.
+
+    Returns:
+        The environment after the script's own settings.
+    """
+    reexported = {name for name, value in _SERVING_SCRIPT_EXPORTS if value is None}
+    effective = dict(env)
+    # `${NAME:-fallback}` replaces an empty value as well as a missing one.
+    effective.update(
+        (name, value)
+        for name, value in _SERVING_SCRIPT_DEFAULT_ENV.items()
+        if name in reexported and not env.get(name)
+    )
+    effective.update(
+        (name, value) for name, value in _SERVING_SCRIPT_EXPORTS if value is not None
+    )
+    return effective
 
 
 @dataclasses.dataclass
@@ -1656,19 +1757,7 @@ class AscendMindIEServer(InferenceServer):
             ]
         )
 
-        try:
-            self._update_model_instance(
-                self._model_instance.id,
-                injected_backend_parameters=format_backend_parameters(
-                    injected_backend_parameters
-                )
-                or None,
-            )
-        except Exception as e:
-            logger.warning(
-                "Failed to persist injected backend parameters for "
-                f"{self._model_instance.name}: {e}"
-            )
+        self._record_injected_parameters(injected_backend_parameters)
 
         self._create_workload(
             deployment_metadata=deployment_metadata,
@@ -1951,7 +2040,12 @@ class AscendMindIEServer(InferenceServer):
             run_as_user=container_config.user,
             run_as_group=container_config.group,
         )
-        create_workload(self._transform_workload_plan(workload_plan))
+        transformed = self._transform_workload_plan(workload_plan)
+        # The serving script sets more on top of the container environment.
+        self._record_workload_env(
+            workload_plan, serving_script_env(env) if command_script else None
+        )
+        create_workload(transformed)
 
         logger.info(
             f"Created Ascend MindIE container workload: {deployment_metadata.name}"
@@ -1985,19 +2079,9 @@ class AscendMindIEServer(InferenceServer):
 
 ## Cache Envs Configured by GPUStack
 
-MINDIE_LOG_LEVEL=${MINDIE_LOG_LEVEL:-INFO}
-MIES_CERTS_LOG_LEVEL=${MIES_CERTS_LOG_LEVEL:-INFO}
-MINDIE_LLM_LOG_LEVEL=${MINDIE_LLM_LOG_LEVEL:-WARN}
-MINDIE_LLM_PYTHON_LOG_LEVEL=${MINDIE_LLM_PYTHON_LOG_LEVEL:-WARN}
-ASCEND_GLOBAL_LOG_LEVEL=${ASCEND_GLOBAL_LOG_LEVEL:-3}
-ASCEND_SLOG_LEVEL=${ASCEND_SLOG_LEVEL:-WARN}
-MINDIE_RT_LOG_LEVEL=${MINDIE_RT_LOG_LEVEL:-3}
-ATB_LOG_LEVEL=${ATB_LOG_LEVEL:-ERROR}
-ASDOPS_LOG_LEVEL=${ASDOPS_LOG_LEVEL:-ERROR}
-OCK_LOG_LEVEL=${OCK_LOG_LEVEL:-ERROR}
-LOG_LEVEL=${LOG_LEVEL:-ERROR}
-TORCH_AIE_LOG_LEVEL=${TORCH_AIE_LOG_LEVEL:-3}
-CANN_HOME=${CANN_HOME:-/usr/local/Ascend}
+"""
+            + _serving_script_defaults()
+            + """
 
 ## Activate Ascend Envs
 
@@ -2010,43 +2094,9 @@ source ${CANN_HOME}/mindie/set_env.sh
 
 ## Override Envs Configured by GPUStack
 
-export MINDIE_LOG_LEVEL=${MINDIE_LOG_LEVEL}
-export MINDIE_LOG_TO_STDOUT=1
-export MINDIE_LOG_TO_FILE=0
-export MIES_CERTS_LOG_LEVEL=${MIES_CERTS_LOG_LEVEL}
-export MIES_CERTS_LOG_TO_STDOUT=1
-export MIES_CERTS_LOG_TO_FILE=0
-export MINDIE_LLM_LOG_LEVEL=${MINDIE_LLM_LOG_LEVEL}
-export MINDIE_LLM_LOG_TO_STDOUT=1
-export MINDIE_LLM_LOG_TO_FILE=0
-export MINDIE_LLM_PYTHON_LOG_LEVEL=${MINDIE_LLM_PYTHON_LOG_LEVEL}
-export MINDIE_LLM_PYTHON_LOG_TO_STDOUT=1
-export MINDIE_LLM_PYTHON_LOG_TO_FILE=0
-export ASCEND_GLOBAL_LOG_LEVEL=${ASCEND_GLOBAL_LOG_LEVEL}
-export ASCEND_GLOBAL_EVENT_ENABLE=0
-export ASCEND_SLOG_LEVEL=${ASCEND_SLOG_LEVEL}
-export ASCEND_SLOG_PRINT_TO_STDOUT=1
-export ASCEND_SLOG_PRINT_TO_FILE=0
-export MINDIE_RT_LOG_LEVEL=${MINDIE_RT_LOG_LEVEL}
-export MINDIE_RT_LOG_PRINT_TO_STDOUT=1
-export MINDIE_RT_LOG_PRINT_TO_FILE=0
-export ATB_LOG_LEVEL=${ATB_LOG_LEVEL}
-export ATB_LOG_TO_STDOUT=1
-export ATB_LOG_TO_FILE=0
-export ATB_STREAM_SYNC_EVERY_KERNEL_ENABLE=0
-export ATB_LOG_TO_FILE_FLUSH=0
-export ASDOPS_LOG_LEVEL=${ASDOPS_LOG_LEVEL}
-export ASDOPS_LOG_TO_STDOUT=1
-export ASDOPS_LOG_TO_FILE=0
-export OCK_LOG_LEVEL=${OCK_LOG_LEVEL}
-export OCK_LOG_TO_STDOUT=1
-export OCK_LOG_TO_FILE=0
-export LOG_LEVEL=${LOG_LEVEL}
-export LOG_TO_STDOUT=1
-export LOG_TO_FILE=0
-export TORCH_AIE_LOG_LEVEL=${TORCH_AIE_LOG_LEVEL}
-export TORCH_AIE_PRINT_TO_STDOUT=1
-export TORCH_AIE_PRINT_TO_FILE=0
+"""
+            + _serving_script_exports()
+            + """
 
 ## Execute the binary preprocessed by GPUStack Runner if exists,
 ## otherwise, execute the original binary.
