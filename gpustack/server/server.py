@@ -17,6 +17,10 @@ import tenacity
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.gpu_instances import sync_builtin_templates_to_db
+from gpustack.schemas.request_priority_classes import (
+    default_request_priority_class,
+    sync_builtin_request_priority_classes,
+)
 from gpustack.logging import setup_logging, uvicorn_log_config
 from gpustack.schemas.users import (
     User,
@@ -418,7 +422,7 @@ class Server:
     def _start_default_registry_checker(self):
         registration.determine_default_registry(
             self._config.system_default_container_registry,
-        ),
+        )
 
     def _run_migrations(self):
         logger.info("Running database migration.")
@@ -907,6 +911,8 @@ class Server:
         await self._init_authenticated_principal_id(session)
 
         init_data_funcs = [
+            # Before the bootstrap user, which is given the default class.
+            sync_builtin_request_priority_classes,
             self._init_user,
             self._init_default_cluster,
             self._migrate_legacy_token,
@@ -1003,10 +1009,14 @@ class Server:
                         f"to {password_file}: {e}"
                     )
 
+        # What a user created through the API is given: the default class,
+        # so the administrator's own keys may choose one under a policy.
+        default_class = await default_request_priority_class(session)
         user = User(
             name="admin",
             display_name="Default System Admin",
             is_admin=True,
+            request_priority_class_id=default_class.id if default_class else None,
         )
         user = await User.create(session, user, auto_commit=False)
         await set_password(

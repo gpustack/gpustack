@@ -81,6 +81,7 @@ from gpustack.schemas.models import (
     LoraListEntry,
     ModelSource,
     Model,
+    RequestPriorityModeEnum,
     ROLE_BACKEND_FIELDS,
     ModelInstance,
     ModelInstanceCreate,
@@ -120,6 +121,7 @@ from gpustack.utils.model_instance_workers import (
 )
 from gpustack.utils.inference_backend import (
     load_model_backend_families,
+    load_model_backend_seeds,
     resolve_backend_family_name,
 )
 from gpustack.server.workqueue import WorkEvent, WorkEventType, WorkQueue
@@ -2464,6 +2466,16 @@ async def model_spec_digest(
         if independent_backends and field in ROLE_BACKEND_FIELDS:
             continue
         value = getattr(model, field, None)
+        if field == "request_priority_mode" and value in (
+            None,
+            RequestPriorityModeEnum.OFF,
+        ):
+            # v2.4 added the mode, default OFF. A deployment left on OFF is
+            # what every pre-v2.4 model is, so the field is left out there
+            # to keep its spec_digest identical on upgrade. Any other value
+            # reaches the engine's command -- the worker starts it on
+            # priority scheduling -- and belongs in the digest.
+            continue
         if field == "backend_version" and backend_version is not _UNSET:
             value = backend_version
         if field == "roles":
@@ -5826,6 +5838,47 @@ async def sync_model_ai_proxy(
         if live_targets:
             service_names = await calculate_model_ai_proxy_services(session, model)
             if service_names:
+                backend_families = await load_model_backend_families(session, model)
+                # Read only where the gateway translates: a deployment on
+                # OFF is left alone, and nothing is loaded for it.
+                translates = model.request_priority_mode != RequestPriorityModeEnum.OFF
+                # A versioned PD deployment's engines run on its frozen plan,
+                # not on the backend definitions as they stand. Reading the
+                # live defaults here would move the gateway's translation --
+                # SGLang's direction among them -- without moving the running
+                # engines, so the target is read off the execution the worker
+                # actually started, whose roles already carry the plan's
+                # resolved commands and parameters and need no seed composed
+                # from the definitions. A plain or unversioned deployment has
+                # no such plan and is read from the live words as before.
+                priority_model = model
+                if translates and model.pd_revision_state is not None:
+                    instances = await ModelInstance.all_by_field(
+                        session, "model_id", model_id
+                    )
+                    members = [
+                        instance
+                        for instance in instances
+                        if getattr(instance, "group_id", None)
+                    ]
+                    try:
+                        priority_model = await load_pd_execution_model(
+                            session, model, execution_revision_id(model, members)
+                        )
+                    except ConflictException:
+                        priority_model = model
+                backend_seeds = (
+                    None
+                    if priority_model is not model
+                    else (
+                        await load_model_backend_seeds(session, model)
+                        if translates
+                        else None
+                    )
+                )
+                mcp_handler.log_request_priority_warnings(
+                    priority_model, backend_families, backend_seeds
+                )
                 group = mcp_handler.ModelAIProxyGroup(
                     model_id=model.id,
                     api_tokens=await cluster_registration_tokens(
@@ -5833,6 +5886,9 @@ async def sync_model_ai_proxy(
                     ),
                     native_anthropic_api=model.native_anthropic_api,
                     engine=mcp_handler.model_ai_proxy_engine(model),
+                    request_priority_target=mcp_handler.request_priority_target(
+                        priority_model, backend_families, backend_seeds
+                    ),
                 )
                 group.service_names.update(service_names)
 

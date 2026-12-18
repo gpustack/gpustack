@@ -20,6 +20,7 @@ from gpustack.api.exceptions import (
 )
 from gpustack.schemas.users import UpdatePassword
 from gpustack.schemas.principals import PrincipalType
+from gpustack.schemas.request_priority_classes import default_request_priority_class
 from gpustack.schemas.users import User, AuthProviderEnum
 from gpustack.security import JWTManager
 from gpustack.api.auth import (
@@ -251,6 +252,9 @@ async def _resolve_or_provision_external_user(
     user = await _resolve_external_user(session, username, expected_source)
     if user is not None:
         return user
+    # Provisioned rather than created by an administrator, so the class a
+    # new user is given has to be named here too: the default.
+    default_class = await default_request_priority_class(session)
     user_info = User(
         kind=PrincipalType.USER,
         name=username,
@@ -259,6 +263,7 @@ async def _resolve_or_provision_external_user(
         is_admin=False,
         is_active=is_active,
         source=expected_source,
+        request_priority_class_id=default_class.id if default_class else None,
     )
     return await User.create(session, user_info)
 

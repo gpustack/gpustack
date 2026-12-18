@@ -8,6 +8,7 @@ from sqlmodel import select
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.exceptions import (
     AlreadyExistsException,
+    ForbiddenException,
     InternalServerErrorException,
     InvalidException,
     NotFoundException,
@@ -30,7 +31,16 @@ from gpustack.schemas.api_keys import (
     ApiKeysPublic,
     ApiKeyUpdate,
 )
-from gpustack.schemas.principals import OrgRole, PrincipalType
+from gpustack.schemas.principals import (
+    OrgRole,
+    PrincipalType,
+    class_within_ceiling,
+    key_class_selection_allowed,
+)
+from gpustack.schemas.request_priority_classes import (
+    RequestPriorityClass,
+    lock_request_priority_class,
+)
 from gpustack.schemas.users import User
 from gpustack.server.services import APIKeyService
 from gpustack.utils.api_keys import get_masked_api_key_value
@@ -63,6 +73,7 @@ def _api_key_to_public(
         value=value,
         masked_value=get_masked_api_key_value(api_key.access_key, api_key.is_custom),
         owner_principal_id=api_key.owner_principal_id,
+        request_priority_class_id=api_key.request_priority_class_id,
         created_at=api_key.created_at,
         updated_at=api_key.updated_at,
         expires_at=api_key.expires_at,
@@ -70,6 +81,58 @@ def _api_key_to_public(
         is_custom=api_key.is_custom,
         scope=api_key.scope,
     )
+
+
+async def ensure_key_class_allowed(
+    session, owner: User, class_id: Optional[int]
+) -> Optional[int]:
+    """The class a key of ``owner`` may run as, checked against the owner's grant.
+
+    ``None`` inherits, and needs no check. Whoever edits the key -- its
+    owner, an administrator -- may name one only under a policy that leaves
+    a choice, and only at or below the owner's own class: the grant is of a
+    place in a queue, and a key is not where it gets raised. An
+    administrator who wants a key higher raises the user; and the bound
+    holds at run time too, so a key written above it by an earlier build
+    runs at the user's class (see ``resolve_request_priority``).
+    """
+    if class_id is None:
+        return None
+    # Locked, so a deletion of the class in flight either completes first --
+    # and the class is not found -- or waits for this grant to be written.
+    cls = await lock_request_priority_class(session, class_id)
+    if cls is None:
+        raise InvalidException(message="Request priority class not found")
+    if owner is None:
+        # A key whose owner is gone has no grant to be held to, and so no
+        # class to run as: the request is refused rather than failing.
+        raise ForbiddenException(
+            message="This API key has no owner, so no request priority class "
+            "can be named for it."
+        )
+    if not key_class_selection_allowed(owner.request_priority_policy):
+        raise ForbiddenException(
+            message=(
+                "Your request priority is fixed by the administrator; an API key "
+                "cannot choose a class of its own."
+            )
+        )
+    owner_class = (
+        await RequestPriorityClass.one_by_id(session, owner.request_priority_class_id)
+        if owner.request_priority_class_id is not None
+        else None
+    )
+    if owner_class is None or not class_within_ceiling(cls.value, owner_class.value):
+        ceiling = (
+            f"'{owner_class.name}' ({owner_class.value})" if owner_class else "none"
+        )
+        raise ForbiddenException(
+            message=(
+                f"Request priority class '{cls.name}' ({cls.value}) is above your "
+                f"priority class {ceiling}."
+            )
+        )
+    return class_id
 
 
 def _is_hidden_api_key(api_key: ApiKey) -> bool:
@@ -215,6 +278,9 @@ async def create_api_key(
     if key_in.expires_in and key_in.expires_in > 0:
         expires_at = current + timedelta(seconds=key_in.expires_in)
 
+    class_id = await ensure_key_class_allowed(
+        session, user, key_in.request_priority_class_id
+    )
     try:
         api_key = ApiKey(
             name=key_in.name,
@@ -237,6 +303,7 @@ async def create_api_key(
             allowed_model_names=key_in.allowed_model_names,
             is_custom=key_in.custom is not None,
             scope=key_in.scope,
+            request_priority_class_id=class_id,
         )
         api_key = await ApiKey.create(session, api_key)
     except Exception as e:
@@ -294,10 +361,17 @@ async def update_api_key(
     user_name = api_key.user.name if api_key and api_key.user else None
     if not api_key or not _api_key_in_scope(api_key, ctx):
         raise NotFoundException(message="Api key not found")
+    source = key_in.model_dump(exclude_unset=True)
+    # Whoever edits the key, the owner's grant is the ceiling (see
+    # ``ensure_key_class_allowed``).
+    if "request_priority_class_id" in source:
+        source["request_priority_class_id"] = await ensure_key_class_allowed(
+            session, api_key.user, source["request_priority_class_id"]
+        )
     try:
         await APIKeyService(session).update(
             api_key=api_key,
-            source=key_in.model_dump(exclude_unset=True),
+            source=source,
         )
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to update api key: {e}")

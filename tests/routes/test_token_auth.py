@@ -14,6 +14,7 @@ access-log attribution and the rate-limit consumer dimension.
 """
 
 import logging
+from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -29,10 +30,11 @@ from gpustack.api.auth import (
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
     GATEWAY_DOWNSTREAM_CONN_HEADER,
+    GATEWAY_REQUEST_PRIORITY_HEADER,
 )
 from gpustack.api.exceptions import ForbiddenException, UnauthorizedException
 from gpustack.extension import Plugin, PluginContext
-from gpustack.routes.token import server_auth
+from gpustack.routes.token import _caller_priority, server_auth
 from gpustack.schemas.api_keys import PermissionScope
 from gpustack.schemas.model_routes import AccessPolicyEnum
 from gpustack.schemas.principals import PrincipalType
@@ -41,6 +43,53 @@ from gpustack.security import AUTH_CACHE_HEADER, JWTManager
 GATEWAY_TOKEN = "derived-gateway-token"
 ACCESS_KEY = "3192253c1f4a9b7e"
 MODEL = "my-org/qwen3-8b"
+
+# The request-priority classes under test, by id: a user's and a key's. The
+# values stand in for the classes table; a key or user names one by id.
+_classes = {1: 10, 2: 50, 3: 0, 4: -20}
+
+
+@pytest.fixture(autouse=True)
+def stub_classes(monkeypatch):
+    """Stand in for the classes table with the values above.
+
+    The tests hold the answer instead of a database.
+    """
+
+    async def values(session, class_ids):
+        return {c: _classes[c] for c in class_ids if c in _classes}
+
+    monkeypatch.setattr("gpustack.routes.token.request_priority_class_values", values)
+    yield
+
+
+# The live rows of the users and api_keys tables. A verified marker's cache
+# hit re-reads the caller from them rather than trusting the minted snapshot,
+# and what the tests put here -- or take away -- is what the hit answers.
+# Keys are indexed both ways: the marker names its row by id, and a marker
+# from before that binding is matched by access key.
+_live = {"users": {}, "keys": {}, "keys_by_id": {}}
+
+
+@pytest.fixture(autouse=True)
+def stub_rows(monkeypatch):
+    """Stand in for the two tables the marker hit reads the caller from."""
+
+    async def user_one_by_id(session, user_id, *args, **kwargs):
+        return _live["users"].get(user_id)
+
+    async def key_one_by_id(session, key_id, *args, **kwargs):
+        return _live["keys_by_id"].get(key_id)
+
+    async def key_one_by_fields(session, fields, *args, **kwargs):
+        return _live["keys"].get(fields.get("access_key"))
+
+    monkeypatch.setattr("gpustack.routes.token.User.one_by_id", user_one_by_id)
+    monkeypatch.setattr("gpustack.routes.token.ApiKey.one_by_id", key_one_by_id)
+    monkeypatch.setattr("gpustack.routes.token.ApiKey.one_by_fields", key_one_by_fields)
+    for table in _live.values():
+        table.clear()
+    yield
 
 
 def _request(headers):
@@ -63,7 +112,13 @@ def _request(headers):
 
 
 def _principal(**overrides):
-    fields = {"id": 7, "is_active": True, "kind": PrincipalType.USER}
+    fields = {
+        "id": 7,
+        "is_active": True,
+        "kind": PrincipalType.USER,
+        "request_priority_class_id": None,
+        "request_priority_policy": None,
+    }
     fields.update(overrides)
     return SimpleNamespace(**fields)
 
@@ -78,6 +133,7 @@ def _api_key(**overrides):
         "scope": [PermissionScope.ALL],
         "is_custom": False,
         "secret_key_digest": None,
+        "request_priority_class_id": None,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -258,6 +314,69 @@ async def test_anonymous_request_on_a_public_route_stays_anonymous(
     assert response.status_code == 200
     assert response.headers["X-Mse-Consumer"] == "none"
     assert GATEWAY_ASSERTED_KEY_REF_HEADER not in response.headers
+    # No caller, so nobody's priority to publish.
+    assert GATEWAY_REQUEST_PRIORITY_HEADER not in response.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "policy, key_class, user_class, expected",
+    [
+        # (DECREASE_ONLY) a key without a class runs at the user's.
+        ("DECREASE_ONLY", None, 1, "10"),
+        # A key above its owner's class -- left there by an earlier grant --
+        # runs at the owner's: the bound holds when the request is answered.
+        ("DECREASE_ONLY", 2, 1, "10"),
+        ("DECREASE_ONLY", 3, 1, "0"),
+        # A key still naming a class that no longer exists -- deleted under a
+        # grant that validated before it -- has no class of its own, and runs
+        # at the user's rather than failing the request.
+        ("DECREASE_ONLY", 999, 1, "10"),
+        # Fixed ignores the key; ceiling starts a key at the baseline.
+        ("FIXED", 2, 1, "10"),
+        ("CEILING", None, 1, "0"),
+        ("CEILING", 4, 1, "-20"),
+        # No policy stated is the default.
+        (None, 2, 1, "10"),
+        # A user without a class has no priority, key or not.
+        ("DECREASE_ONLY", 2, None, None),
+        ("DECREASE_ONLY", None, None, None),
+    ],
+)
+async def test_the_priority_is_answered_resolved_under_the_users_policy(
+    monkeypatch, route_policy, policy, key_class, user_class, expected
+):
+    """The same number the gateway tables carry for this caller, resolved the
+    same way -- and on the marker too, since a cache hit answers from it."""
+    api_key = _api_key(request_priority_class_id=key_class)
+    user = _principal(
+        request_priority_class_id=user_class, request_priority_policy=policy
+    )
+
+    async def _authenticate(request, **kwargs):
+        request.state.api_key = api_key
+        request.state.user = user
+        return user
+
+    monkeypatch.setattr("gpustack.routes.token.authenticate_request", _authenticate)
+
+    response = await server_auth(
+        _request(
+            {
+                GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                "authorization": f"Bearer gpustack_{ACCESS_KEY}_secret",
+                "x-higress-llm-model": MODEL,
+            }
+        ),
+        session=object(),
+    )
+
+    # Absent, not "0", for a caller with no priority.
+    assert response.headers.get(GATEWAY_REQUEST_PRIORITY_HEADER) == expected
+    marker = response.headers[AUTH_CACHE_HEADER]
+    decoded = JWTManager(secret_key="jwt-secret").decode_jwt_data(marker)
+    assert ("priority" in decoded) == (expected is not None)
+    assert decoded.get("priority") == (int(expected) if expected else None)
 
 
 def _with_plugin_contexts(request, plugin_cls):
@@ -443,37 +562,52 @@ async def test_the_marker_carries_no_upstream_credential(monkeypatch, route_poli
     claims = request.app.state.jwt_manager.decode_jwt_data(
         response.headers[AUTH_CACHE_HEADER]
     )
-    assert set(claims) == {"consumer", "model", "conn"}
+    # ``key`` names the key row the caller authenticated as -- an identifier
+    # for the cache-hit re-read, not a credential.
+    assert set(claims) == {"consumer", "model", "conn", "key"}
 
 
 CONN = "10.42.0.1:64586"
 
 
-def _mint_marker(monkeypatch, route_policy, conn=CONN):
+def _mint_marker(monkeypatch, route_policy, conn=CONN, priority=None, with_key=True):
     """Drive a legitimate authed call and return the server-signed marker it
-    emits -- the same value the plugin puts on the upstream request."""
+    emits -- the same value the plugin puts on the upstream request -- along
+    with the live rows it was minted from, which the cache hit re-reads.
+
+    Without a key the caller is a cookie session or a Basic credential: the
+    consumer names the user alone."""
     api_key = _api_key()
     user = _principal()
+    if priority is not None:
+        # A class of that value for the user to hold: with no class there is
+        # no priority to mint.
+        _classes[99] = priority
+        user.request_priority_class_id = 99
+    _live["users"][user.id] = user
+    if with_key:
+        _live["keys"][api_key.access_key] = api_key
+        _live["keys_by_id"][api_key.id] = api_key
 
     async def _authenticate(request, **kwargs):
-        request.state.api_key = api_key
+        if with_key:
+            request.state.api_key = api_key
         request.state.user = user
         return user
 
     monkeypatch.setattr("gpustack.routes.token.authenticate_request", _authenticate)
 
     async def run():
-        response = await server_auth(
-            _request(
-                {
-                    GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
-                    "authorization": f"Bearer gpustack_{ACCESS_KEY}_secret",
-                    "x-higress-llm-model": MODEL,
-                    GATEWAY_DOWNSTREAM_CONN_HEADER: conn,
-                }
-            ),
-            session=object(),
-        )
+        headers = {
+            GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+            "x-higress-llm-model": MODEL,
+            GATEWAY_DOWNSTREAM_CONN_HEADER: conn,
+        }
+        if with_key:
+            headers["authorization"] = f"Bearer gpustack_{ACCESS_KEY}_secret"
+        else:
+            headers["cookie"] = "session=cookie-token"
+        response = await server_auth(_request(headers), session=object())
         return response.headers[AUTH_CACHE_HEADER], response.headers["X-Mse-Consumer"]
 
     return run
@@ -508,6 +642,226 @@ async def test_a_marker_short_circuits_on_the_connection_it_was_minted_on(
 
     assert response.status_code == 200
     assert response.headers["X-Mse-Consumer"] == consumer
+
+
+@pytest.mark.asyncio
+async def test_a_cache_hit_reads_the_callers_current_class(monkeypatch, route_policy):
+    """The priority a marker carries is a snapshot of the mint, while the
+    bound holds when each request runs: a cache hit reads the caller's rows
+    again, so whatever the administrator did to the class or the key after
+    the mint -- re-value, lower, revoke -- reaches the next request rather
+    than the marker's expiry, and nothing stale rides on."""
+    marker, _ = await _mint_marker(monkeypatch, route_policy, priority=30)()
+
+    async def _reject(request, **kwargs):
+        raise AssertionError("short-circuit must return before authentication")
+
+    monkeypatch.setattr("gpustack.routes.token.authenticate_request", _reject)
+
+    async def hit():
+        return await server_auth(
+            _request(
+                {
+                    AUTH_CACHE_HEADER: marker,
+                    "x-higress-llm-model": MODEL,
+                    GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+                }
+            ),
+            session=object(),
+        )
+
+    response = await hit()
+    assert response.headers[GATEWAY_REQUEST_PRIORITY_HEADER] == "30"
+
+    # The class is re-valued: the hit follows the table, not the marker.
+    _classes[99] = -20
+    response = await hit()
+    assert response.headers[GATEWAY_REQUEST_PRIORITY_HEADER] == "-20"
+
+    # The user is lowered to no class: the hit answers nothing.
+    _live["users"][7].request_priority_class_id = None
+    response = await hit()
+    assert GATEWAY_REQUEST_PRIORITY_HEADER not in response.headers
+
+    # The key is revoked: nothing is answered, not the minted snapshot --
+    # even with the user holding a class again.
+    _live["users"][7].request_priority_class_id = 99
+    _live["keys"][ACCESS_KEY].deleted_at = datetime.now(timezone.utc).replace(
+        tzinfo=None
+    )
+    response = await hit()
+    assert GATEWAY_REQUEST_PRIORITY_HEADER not in response.headers
+
+    # The key is expired, the same judgment the asserted identity makes.
+    _live["keys"][ACCESS_KEY].deleted_at = None
+    _live["keys"][ACCESS_KEY].expires_at = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    response = await hit()
+    assert GATEWAY_REQUEST_PRIORITY_HEADER not in response.headers
+
+    # A deleted user answers nothing either.
+    _live["keys"][ACCESS_KEY].expires_at = None
+    response = await hit()
+    assert response.headers[GATEWAY_REQUEST_PRIORITY_HEADER] == "-20"
+    del _live["users"][7]
+    response = await hit()
+    assert GATEWAY_REQUEST_PRIORITY_HEADER not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_a_marker_names_the_key_it_was_minted_for(monkeypatch, route_policy):
+    """The hit follows the key row the marker carries, not merely its access
+    key: a key deleted and recreated under the same access key belongs to a
+    different caller, and that replacement's class must not answer for the
+    old marker."""
+    marker, _ = await _mint_marker(monkeypatch, route_policy, priority=30)()
+
+    # The original row is gone and a replacement carries its access key,
+    # under another owner and holding a class of its own.
+    del _live["keys"][ACCESS_KEY]
+    del _live["keys_by_id"][58]
+    replacement = _api_key(id=88, user_id=8, request_priority_class_id=99)
+    _live["keys"][ACCESS_KEY] = replacement
+    _live["keys_by_id"][replacement.id] = replacement
+    _live["users"][8] = _principal(id=8, request_priority_class_id=99)
+
+    response = await server_auth(
+        _request(
+            {
+                AUTH_CACHE_HEADER: marker,
+                "x-higress-llm-model": MODEL,
+                GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+            }
+        ),
+        session=object(),
+    )
+
+    assert response.status_code == 200
+    assert GATEWAY_REQUEST_PRIORITY_HEADER not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_a_pre_binding_marker_is_matched_by_access_key(monkeypatch, route_policy):
+    """A marker minted before the row binding names no key id: the hit falls
+    back to the access key, but only to the marker's own user's key. A
+    replacement recreated under that name, belonging to someone else, does
+    not ride on."""
+    _classes[99] = 30
+    user = _principal(id=7, request_priority_class_id=99)
+    original = _api_key()
+    _live["users"][user.id] = user
+    _live["keys"][original.access_key] = original
+    marker = JWTManager(secret_key="jwt-secret").create_token(
+        {
+            "consumer": f"{ACCESS_KEY}.gpustack-7",
+            "model": MODEL,
+            "conn": CONN,
+            "priority": 30,
+        },
+        expires_delta=timedelta(minutes=5),
+    )
+
+    async def hit():
+        return await server_auth(
+            _request(
+                {
+                    AUTH_CACHE_HEADER: marker,
+                    "x-higress-llm-model": MODEL,
+                    GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+                }
+            ),
+            session=object(),
+        )
+
+    assert (await hit()).headers[GATEWAY_REQUEST_PRIORITY_HEADER] == "30"
+
+    replacement = _api_key(id=88, user_id=8)
+    _live["keys"][ACCESS_KEY] = replacement
+    assert GATEWAY_REQUEST_PRIORITY_HEADER not in (await hit()).headers
+
+
+@pytest.mark.asyncio
+async def test_a_cache_hit_applies_a_class_granted_after_the_mint(
+    monkeypatch, route_policy
+):
+    """The re-read runs whether or not the marker names a priority: a caller
+    minted with no class and granted one afterwards is answered at it on the
+    next request, the same way a lowered class is caught. A hit never
+    invents a priority, though -- a caller still without a class is
+    answered with none."""
+    marker, _ = await _mint_marker(monkeypatch, route_policy)()
+
+    async def hit():
+        return await server_auth(
+            _request(
+                {
+                    AUTH_CACHE_HEADER: marker,
+                    "x-higress-llm-model": MODEL,
+                    GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+                }
+            ),
+            session=object(),
+        )
+
+    assert GATEWAY_REQUEST_PRIORITY_HEADER not in (await hit()).headers
+
+    _classes[99] = 20
+    _live["users"][7].request_priority_class_id = 99
+    assert (await hit()).headers[GATEWAY_REQUEST_PRIORITY_HEADER] == "20"
+
+
+@pytest.mark.asyncio
+async def test_a_cache_hit_of_a_keyless_caller_runs_at_the_users_class(
+    monkeypatch, route_policy
+):
+    """A cookie session or a Basic credential carries no key: its consumer
+    names the user alone, and the hit resolves the user's class as the full
+    authentication path does -- no key is invented from the name, and none
+    has to exist for the caller to keep its priority."""
+    marker, consumer = await _mint_marker(
+        monkeypatch, route_policy, priority=40, with_key=False
+    )()
+    assert consumer == "gpustack-7"
+
+    response = await server_auth(
+        _request(
+            {
+                AUTH_CACHE_HEADER: marker,
+                "x-higress-llm-model": MODEL,
+                GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+            }
+        ),
+        session=object(),
+    )
+
+    assert response.status_code == 200
+    assert response.headers[GATEWAY_REQUEST_PRIORITY_HEADER] == "40"
+
+    # Revalued class, caught the same way.
+    _classes[99] = 0
+    response = await server_auth(
+        _request(
+            {
+                AUTH_CACHE_HEADER: marker,
+                "x-higress-llm-model": MODEL,
+                GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+            }
+        ),
+        session=object(),
+    )
+    assert response.headers[GATEWAY_REQUEST_PRIORITY_HEADER] == "0"
+
+
+@pytest.mark.asyncio
+async def test_a_marker_minted_without_a_priority_carries_none(
+    monkeypatch, route_policy
+):
+    """A caller with no priority must not come back from a cache hit with
+    one: the claim is left out of the marker rather than set to 0."""
+    marker, _ = await _mint_marker(monkeypatch, route_policy)()
+
+    claims = JWTManager(secret_key="jwt-secret").decode_jwt_data(marker)
+
+    assert "priority" not in claims
 
 
 @pytest.mark.asyncio
@@ -631,3 +985,15 @@ def test_consumer_golden_value():
         _build_consumer("3192253c1f4a9b7e", _principal())
         == "3192253c1f4a9b7e.gpustack-7"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_request_without_a_key_runs_at_the_users_class():
+    """A cookie session carries no key, so no key policy applies: under
+    CEILING the user still runs at their own class, not at the baseline a
+    key of theirs would start from."""
+    user = _principal(request_priority_class_id=1, request_priority_policy="CEILING")
+
+    assert await _caller_priority(object(), user, None) == 10
+    with_key = _api_key(request_priority_class_id=None)
+    assert await _caller_priority(object(), user, with_key) == 0
