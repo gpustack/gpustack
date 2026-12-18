@@ -1,6 +1,7 @@
 ---
 hide:
   - toc
+translation_status: translated
 ---
 
 # gpustack info

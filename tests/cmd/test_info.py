@@ -2,6 +2,7 @@ import json
 import sys
 from unittest.mock import Mock
 
+import pytest
 from gpustack_runtime import detector
 
 from gpustack.cmd import info
@@ -36,6 +37,28 @@ def test_info_reports_local_devices_without_identifiers(monkeypatch, capsys):
         }
     ]
     detect.assert_called_once_with(fast=False, usage=False)
+
+
+@pytest.mark.parametrize(
+    "devices, vendors",
+    [
+        (None, []),
+        (
+            [
+                detector.Device(manufacturer=detector.ManufacturerEnum.NVIDIA),
+                detector.Device(manufacturer="amd"),
+                detector.Device(manufacturer=None),
+            ],
+            ["nvidia", "amd", None],
+        ),
+    ],
+)
+def test_info_preserves_partial_device_results(monkeypatch, capsys, devices, vendors):
+    monkeypatch.setattr(detector, "detect_devices", Mock(return_value=devices))
+    monkeypatch.setattr(sys, "argv", ["gpustack", "info"])
+    main()
+    report = json.loads(capsys.readouterr().out)
+    assert [item["vendor"] for item in report["accelerators"]] == vendors
 
 
 def test_info_preserves_system_details_on_detection_error(monkeypatch, capsys):
