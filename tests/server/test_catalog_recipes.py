@@ -201,10 +201,9 @@ async def test_a_source_keeps_the_recipes_its_catalog_lists():
 
 
 def test_the_packaged_recipe_document_is_a_valid_one():
-    document = catalog_recipes.load_recipe_document(
-        catalog_recipes.read_packaged_recipes()
-    )
-    assert document.recipes
+    raw = catalog_recipes.read_packaged_recipes()
+    assert len(raw.encode("utf-8")) <= core_module.MAX_SOURCE_BYTES
+    assert catalog_recipes.load_recipe_document(raw).recipes
 
 
 @pytest.mark.asyncio

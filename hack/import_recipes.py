@@ -65,6 +65,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
+from gpustack.server.sources.core import MAX_SOURCE_BYTES  # noqa: E402
 from gpustack.utils.recipes import (  # noqa: E402
     MODELSLIM_DESCRIPTION,
     declares_quantization,
@@ -2458,7 +2459,15 @@ HEADER = """\
 
 def write_document(document: Dict[str, Any], output: Path) -> None:
     text = yaml.safe_dump(document, sort_keys=False, allow_unicode=True, width=100)
-    output.write_text(HEADER + text)
+    # OTA serves these exact bytes. Keep the existing document if the server
+    # would reject its replacement during refresh.
+    raw = (HEADER + text).encode("utf-8")
+    if len(raw) > MAX_SOURCE_BYTES:
+        raise ValueError(
+            f"recipe document is {len(raw)} bytes, exceeding the "
+            f"source download limit of {MAX_SOURCE_BYTES} bytes"
+        )
+    output.write_bytes(raw)
 
 
 def print_report(report: Report) -> None:

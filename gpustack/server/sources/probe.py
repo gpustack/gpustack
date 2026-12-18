@@ -353,7 +353,7 @@ async def _fetch_raw(client: httpx.AsyncClient, url: str) -> str:
                 if total > MAX_SOURCE_BYTES:
                     raise ValueError(
                         f"document exceeds the "
-                        f"{MAX_SOURCE_BYTES // (1024 * 1024)} MB limit"
+                        f"{MAX_SOURCE_BYTES // (1024 * 1024)} MiB limit"
                     )
                 chunks.append(chunk)
     except (httpx.HTTPError, httpx.InvalidURL) as e:
