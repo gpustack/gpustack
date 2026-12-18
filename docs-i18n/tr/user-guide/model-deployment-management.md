@@ -312,7 +312,7 @@ Bu özellik yalnızca belirli arka uçlar ve çerçeveler için çalışır.
 | vLLM | CUDA, ROCm, CANN |
 | SGLang | CUDA, ROCm, CANN |
 
-CANN üzerinde vLLM ile yerel genişletilmiş KV önbelleği için vLLM Ascend v0.21.0 veya üzeri (Atlas 300I Duo / 310P hariç), CANN üzerinde boru hattı paralelliği için ise vLLM Ascend v0.33.0 veya üzeri gerekir.
+CANN üzerinde vLLM ile yerel genişletilmiş KV önbelleğini kullanmak için vLLM Ascend v0.21.0 veya üzeri gerekir. Atlas 300I Duo / 310P desteklenmez. Boru hattı paralelliği etkinleştirildiğinde bazı sürümlerde yerel genişletilmiş KV önbelleği otomatik olarak etkinleştirilmeyebilir.
 
 vLLM'nin yerleşik CPU aktarımını (CUDA/ROCm üzerinde vLLM v0.33.0 veya üzeri ve CANN üzerinde vLLM Ascend) kullanırken önek önbelleklemeyi etkin tutun (`--no-enable-prefix-caching` geçirmeyin).
 
