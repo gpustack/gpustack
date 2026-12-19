@@ -14,8 +14,10 @@ Test:
     curl --proxy http://localhost:8080 https://example.com
 """
 
+import ipaddress
 import logging
 import asyncio
+import re
 from dataclasses import dataclass
 from functools import partial
 from fastapi import HTTPException
@@ -68,23 +70,48 @@ HeaderRouter: TypeAlias = Callable[
 ]
 
 
+# A CONNECT target: a host and an optional port, with an IPv6 host in brackets.
+# User info, a path, a query or a fragment do not match.
+_CONNECT_AUTHORITY = re.compile(
+    r"(?:\[(?P<ipv6>[0-9A-Fa-f:.]+)\]|(?P<host>[A-Za-z0-9._~%!$&'()*+,;=-]+))"
+    r"(?::(?P<port>[0-9]{1,5}))?"
+)
+
+
 def _url_host(host: str) -> str:
-    """Bracket an IPv6 literal so it can be followed by ``:port``."""
-    if ":" in host and not host.startswith("["):
-        return f"[{host}]"
-    return host
+    """Bracket an IPv6 literal so it can be followed by ``:port``.
+
+    This is the rule of ``gpustack.utils.network.format_url_host``, kept here
+    so this module does not import gpustack utilities.
+    """
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return f"[{host}]" if address.version == 6 else host
 
 
-def _split_authority(authority: str) -> Tuple[Optional[str], Optional[int]]:
-    """Split a ``host:port`` authority, where an IPv6 host is bracketed.
+def _split_authority(authority: str) -> Tuple[str, Optional[int]]:
+    """Split a CONNECT ``host[:port]`` target, where an IPv6 host is bracketed.
 
     The port is ``None`` when absent.
 
     Raises:
-        ValueError: If the authority is malformed or its port is invalid.
+        ValueError: If the target holds anything besides a host and a port,
+            a bracketed host is not an IPv6 address, or the port is out of
+            range.
     """
-    parsed = urlparse(f"//{authority}")
-    return parsed.hostname, parsed.port
+    match = _CONNECT_AUTHORITY.fullmatch(authority)
+    if match is None:
+        raise ValueError(f"Invalid CONNECT target: {authority!r}")
+    host = match["ipv6"] or match["host"]
+    if match["ipv6"] is not None:
+        # Raises ValueError unless the bracketed host is an IPv6 address.
+        ipaddress.IPv6Address(host)
+    port = None if match["port"] is None else int(match["port"])
+    if port is not None and port > 65535:
+        raise ValueError(f"Invalid CONNECT port: {port}")
+    return host, port
 
 
 async def _read_line(reader: asyncio.StreamReader) -> Optional[str]:
@@ -125,7 +152,7 @@ async def _handle_connect(
     try:
         host, port = _split_authority(target)
     except ValueError:
-        await client_connection.send_error(400, "Invalid port")
+        await client_connection.send_error(400, "Invalid CONNECT target")
         return
     if port is None:
         port = 443
