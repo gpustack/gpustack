@@ -12,8 +12,12 @@ from gpustack.worker import worker as worker_module
 OLD_IP, NEW_IP = "192.0.2.4", "192.0.2.5"
 
 
-def _instances(*ids):
-    return SimpleNamespace(items=[SimpleNamespace(id=i) for i in ids])
+def _instance(instance_id, ip=OLD_IP, ifname="eth0"):
+    return SimpleNamespace(id=instance_id, worker_ip=ip, worker_ifname=ifname)
+
+
+def _instances(*instances):
+    return SimpleNamespace(items=list(instances))
 
 
 def _tunnel_worker(detected, static_ip=None):
@@ -24,8 +28,11 @@ def _tunnel_worker(detected, static_ip=None):
     worker._worker_ifname = "eth0"
     worker._worker_id = 1
     worker._worker_manager = MagicMock()
+    worker._worker_manager.sync_worker_status.return_value = True
     worker._clientset = MagicMock()
-    worker._clientset.model_instances.list.return_value = _instances(11, 12)
+    worker._clientset.model_instances.list.return_value = _instances(
+        _instance(11), _instance(12)
+    )
     worker._message_client = MessageClient(
         "http://127.0.0.1:1", uuid.uuid4(), cidrs=[f"{static_ip or OLD_IP}/32"]
     )
@@ -46,23 +53,44 @@ async def _check_from_thread(worker):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "static_ip, detected, expected_cidrs",
+    "static_ip, detected, current_address",
     [
-        (None, (NEW_IP, "eth0"), [f"{NEW_IP}/32"]),
+        (None, (NEW_IP, "eth0"), (NEW_IP, "eth0")),
         # A statically configured IP keeps its route when only the ifname moves.
-        (OLD_IP, (None, "eth1"), [f"{OLD_IP}/32"]),
+        (OLD_IP, (None, "eth1"), (OLD_IP, "eth1")),
     ],
 )
 async def test_ip_change_moves_tunnel_route_and_deletes_legacy_instances(
-    static_ip, detected, expected_cidrs
+    static_ip, detected, current_address
 ):
     worker = _tunnel_worker(detected, static_ip=static_ip)
+    # Instance 13 was already placed with the current address and is kept.
+    worker._clientset.model_instances.list.return_value = _instances(
+        _instance(11), _instance(12), _instance(13, *current_address)
+    )
 
     await _check_from_thread(worker)
 
-    assert worker._message_client._client_info.cidrs == expected_cidrs
+    assert worker._message_client._client_info.cidrs == [f"{current_address[0]}/32"]
     worker._worker_manager.sync_worker_status.assert_called_once()
     assert _deleted_ids(worker) == [11, 12]
+
+
+@pytest.mark.asyncio
+async def test_failed_status_sync_holds_back_tunnel_and_cleanup():
+    worker = _tunnel_worker((NEW_IP, "eth0"))
+    worker._worker_manager.sync_worker_status.side_effect = [False, True]
+
+    await _check_from_thread(worker)
+
+    assert worker._message_client._client_info.cidrs == [f"{OLD_IP}/32"]
+    worker._clientset.model_instances.list.assert_not_called()
+
+    await _check_from_thread(worker)
+
+    assert worker._message_client._client_info.cidrs == [f"{NEW_IP}/32"]
+    assert _deleted_ids(worker) == [11, 12]
+    assert worker._worker_manager.sync_worker_status.call_count == 2
 
 
 @pytest.mark.asyncio
@@ -74,6 +102,10 @@ async def test_failed_tunnel_update_is_retried_on_next_check():
 
     with pytest.raises(ConnectionError):
         await _check_from_thread(worker)
+    # Instance 13 was scheduled with the new IP before the retry.
+    worker._clientset.model_instances.list.return_value = _instances(
+        _instance(11), _instance(12), _instance(13, NEW_IP)
+    )
     client.update_cidrs = update_cidrs
     await _check_from_thread(worker)
 
@@ -98,7 +130,7 @@ async def test_partial_instance_cleanup_is_resumed_on_next_check(retry_result):
     with pytest.raises(ConnectionError):
         await _check_from_thread(worker)
     # Instance 13 replaces the deleted instance 11 and already uses the new IP.
-    model_instances.list.return_value = _instances(12, 13)
+    model_instances.list.return_value = _instances(_instance(12), _instance(13, NEW_IP))
     await _check_from_thread(worker)
 
     assert _deleted_ids(worker) == [11, 12, 12]

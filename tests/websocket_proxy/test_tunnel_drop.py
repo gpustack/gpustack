@@ -399,7 +399,8 @@ class _ClosableSocket:
 
 @pytest.mark.asyncio
 async def test_cidr_update_during_dial_reconnects_with_new_cidrs(monkeypatch):
-    """A connection dialed with CIDRs that changed meanwhile is replaced."""
+    """A connection dialed with CIDRs that changed meanwhile is replaced at
+    once, without serving it or waiting for the reconnect backoff."""
     dialing, finish_dial = asyncio.Event(), asyncio.Event()
     stale = _ClosableSocket()
     dialed_cidrs = []
@@ -413,7 +414,7 @@ async def test_cidr_update_during_dial_reconnects_with_new_cidrs(monkeypatch):
         raise asyncio.CancelledError
 
     monkeypatch.setattr(message_client, "connect", fake_connect)
-    monkeypatch.setattr(message_client, "INITIAL_RECONNECT_DELAY", 0.0)
+    monkeypatch.setattr(message_client, "INITIAL_RECONNECT_DELAY", 60.0)
     client = message_client.MessageClient(
         "http://127.0.0.1:1", uuid.uuid4(), cidrs=["10.0.0.4/32"]
     )
@@ -425,4 +426,5 @@ async def test_cidr_update_during_dial_reconnects_with_new_cidrs(monkeypatch):
     await asyncio.wait_for(task, 1)
 
     assert stale.close_code == 1008
+    stale.send.assert_not_awaited()
     assert dialed_cidrs == ["10.0.0.4/32", "10.0.0.5/32"]

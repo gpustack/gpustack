@@ -137,3 +137,24 @@ async def test_register_warns_once_when_worker_api_key_changes(
         assert "local OTLP trace proxy" in caplog.text
         assert previous_token not in caplog.text
     assert registration.token not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "collect_error, create_error, reported",
+    [
+        (None, None, True),
+        (RuntimeError("collector failed"), None, False),
+        (None, RuntimeError("server unavailable"), False),
+    ],
+)
+def test_sync_worker_status_returns_whether_the_server_got_it(
+    collect_error, create_error, reported
+):
+    manager = worker_manager.WorkerManager.__new__(worker_manager.WorkerManager)
+    manager._clientset = Mock()
+    manager._collector = Mock()
+    manager._collector.timed_collect.side_effect = collect_error
+    manager._status_client = Mock()
+    manager._status_client.create.side_effect = create_error
+
+    assert manager.sync_worker_status() is reported

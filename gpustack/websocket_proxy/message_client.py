@@ -131,9 +131,12 @@ class MessageClient:
                     cidrs_changed = self._client_info.cidrs != advertised_cidrs
                 if cidrs_changed:
                     # update_cidrs() ran while this connection was being
-                    # established, so it could not close it; reconnect so the
-                    # server registers the current CIDRs instead of stale ones.
+                    # established, so it could not close it; replace it right
+                    # away so the server registers the current CIDRs instead
+                    # of stale ones.
                     await self._websocket.close(code=1008, reason="CIDRs updated")
+                    reconnect_delay = INITIAL_RECONNECT_DELAY
+                    continue
                 connection_manager = ClientConnectionManager(self._websocket)
                 heartbeat_task = asyncio.create_task(
                     self._send_heartbeats(self._websocket)
