@@ -1,7 +1,7 @@
 import asyncio
 import datetime
 import logging
-from typing import Dict, Set
+from typing import Dict, List, Optional, Set
 
 from sqlalchemy import update
 
@@ -16,6 +16,9 @@ FLUSH_INTERVAL_SECONDS = 5
 # Buffer to store worker IDs that need heartbeat update
 heartbeat_flush_buffer: Set[int] = set()
 heartbeat_flush_buffer_lock = asyncio.Lock()
+# Heartbeats of a failed flush, with the time that flush stamped them with:
+# {worker_id: heartbeat_time}. Guarded by heartbeat_flush_buffer_lock.
+heartbeat_retry_buffer: Dict[int, datetime.datetime] = {}
 
 # Buffer to store worker status updates: {worker_id: input_dict}
 worker_status_flush_buffer: Dict[int, dict] = {}
@@ -25,38 +28,54 @@ worker_status_flush_buffer_lock = asyncio.Lock()
 async def flush_heartbeats():
     """
     Flush worker heartbeat updates to the database periodically.
-    Uses a single UPDATE statement to update all workers with the same timestamp.
+
+    The heartbeats received since the last flush are stamped with the flush
+    time and written with a single UPDATE. A batch whose write fails is
+    retried with the time it was first stamped with, so a retry never makes
+    a worker look more recently alive than it was.
     """
-    if not heartbeat_flush_buffer:
+    if not heartbeat_flush_buffer and not heartbeat_retry_buffer:
         return
 
+    heartbeat_time = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
     # Copy buffer and clear it atomically
     async with heartbeat_flush_buffer_lock:
-        local_buffer = set(heartbeat_flush_buffer)
+        batch = dict(heartbeat_retry_buffer)
+        batch.update(dict.fromkeys(heartbeat_flush_buffer, heartbeat_time))
         heartbeat_flush_buffer.clear()
+        heartbeat_retry_buffer.clear()
+
+    worker_ids_by_time: Dict[datetime.datetime, List[int]] = {}
+    for worker_id, time in batch.items():
+        worker_ids_by_time.setdefault(time, []).append(worker_id)
 
     try:
         async with async_session() as session:
-            # Single UPDATE for all workers with the same timestamp
+            # One UPDATE per heartbeat time, a single one unless a failed
+            # batch is retried:
             # UPDATE workers SET heartbeat_time = '2024-01-27 10:00:00' WHERE id IN (1, 2, 3, ...)
-            heartbeat_time = datetime.datetime.now(datetime.timezone.utc).replace(
-                microsecond=0
-            )
-
-            stmt = (
-                update(Worker)
-                .where(Worker.id.in_(local_buffer))
-                .values(heartbeat_time=heartbeat_time)
-            )
-
-            await session.execute(stmt)
+            for time, worker_ids in worker_ids_by_time.items():
+                stmt = (
+                    update(Worker)
+                    .where(Worker.id.in_(worker_ids))
+                    .values(heartbeat_time=time)
+                )
+                await session.execute(stmt)
             await session.commit()
     except Exception as e:
         logger.error(f"Error flushing heartbeats to DB: {e}")
-        # Requeued so the next flush retries them; a set merges them with
-        # heartbeats that arrived meanwhile.
+        # Requeued so the next flush retries them, except for workers that
+        # heartbeated meanwhile: the next flush stamps those with its time.
         async with heartbeat_flush_buffer_lock:
-            heartbeat_flush_buffer.update(local_buffer)
+            for worker_id, time in batch.items():
+                if worker_id not in heartbeat_flush_buffer:
+                    heartbeat_retry_buffer[worker_id] = time
+
+
+def _is_older(
+    time: Optional[datetime.datetime], than: Optional[datetime.datetime]
+) -> bool:
+    return time is not None and than is not None and time < than
 
 
 async def flush_worker_status():
@@ -82,6 +101,12 @@ async def flush_worker_status():
             workers = [worker for worker in workers if worker.deleted_at is None]
             for worker in workers:
                 for key, value in to_update_worker_status.get(worker.id, {}).items():
+                    # A report carries the time it was received; a heartbeat
+                    # flushed after that is newer and is kept.
+                    if key == "heartbeat_time" and _is_older(
+                        value, worker.heartbeat_time
+                    ):
+                        continue
                     setattr(worker, key, value)
                 worker.compute_state()
 

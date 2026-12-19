@@ -1755,6 +1755,21 @@ async def update_model_route_target(
             existing.route_id,
             f"ModelRouteTarget with id '{id}' not found.",
         )
+        # The route's targets, this one included, are locked and reloaded in
+        # id order under the route lock: a provider write may have deleted
+        # this target, or another write changed it, since the unlocked read.
+        # The single target is validated against the route it joins, not in
+        # isolation: a contract check that only saw this one item would let a
+        # typesafe provider slip next to a vLLM decision deployment. Reading
+        # the siblings under the same lock, the batch path's discipline, means
+        # two target writes cannot both validate against the pre-mix set.
+        route_targets = await ModelRouteTarget.all_by_field(
+            session, "route_id", existing.route_id, for_update=True, refresh=True
+        )
+        existing = next((target for target in route_targets if target.id == id), None)
+        if existing is None or existing.deleted_at is not None:
+            raise NotFoundException(f"ModelRouteTarget with id '{id}' not found.")
+        siblings = [target for target in route_targets if target.id != id]
         # don't need to update fallback_status_codes here, handled in set-fallback target
         targets = [
             ModelRouteTargetUpdateItem.model_validate(
@@ -1775,19 +1790,6 @@ async def update_model_route_target(
                     ),
                 }
             )
-        ]
-        # The single target is validated against the route it joins, not in
-        # isolation: a contract check that only saw this one item would let a
-        # typesafe provider slip next to a vLLM decision deployment. The
-        # sibling rows are read under the route's target lock, the batch
-        # path's discipline, so two target writes cannot both validate
-        # against the pre-mix set.
-        siblings = [
-            target
-            for target in await ModelRouteTarget.all_by_field(
-                session, "route_id", existing.route_id, for_update=True
-            )
-            if target.id != id
         ]
         await validate_targets(
             session,
@@ -1855,6 +1857,13 @@ async def delete_model_route_target(
             existing.route_id,
             f"ModelRouteTarget with id '{id}' not found.",
         )
+        # Locked and reloaded after the route: a provider write may have
+        # deleted this target since the unlocked read.
+        existing = await ModelRouteTarget.one_by_id(
+            session=session, id=id, for_update=True, refresh=True
+        )
+        if existing is None or existing.deleted_at is not None:
+            raise NotFoundException(f"ModelRouteTarget with id '{id}' not found.")
         try:
             await dispatch_target_hooks("delete", existing, None, session)
             await existing.delete(session=session, auto_commit=False)

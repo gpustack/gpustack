@@ -497,6 +497,10 @@ async def delete_model_provider(session: SessionDep, ctx: TenantContextDep, id: 
         existing,
         not_found_message=f"provider {id} not found",
     )
+    # Ends the transaction of the visibility read, so on MySQL's REPEATABLE
+    # READ the reference checks below read a snapshot taken after the locks,
+    # which includes what a route write committed while this one waited.
+    await session.commit()
     # The cascade deletes the provider's target rows, so they are locked
     # before the provider row, the order the route write paths take.
     await ModelRouteTarget.all_by_field(
