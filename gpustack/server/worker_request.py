@@ -23,7 +23,7 @@ from gpustack.observability.tracing import (
 )
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker
-from gpustack.utils.network import use_proxy_env_for_url
+from gpustack.utils.network import format_url_host, use_proxy_env_for_url
 
 logger = logging.getLogger(__name__)
 
@@ -173,7 +173,7 @@ def _build_url(worker: Worker, path: str) -> str:
         if worker.advertise_address and not worker.get_proxy_address()
         else worker.ip
     )
-    return f"http://{hostname}:{worker.port}/{path.lstrip('/')}"
+    return f"http://{format_url_host(hostname)}:{worker.port}/{path.lstrip('/')}"
 
 
 def _convert_params(params: Optional[Dict]) -> Optional[Dict]:

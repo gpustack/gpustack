@@ -1087,3 +1087,96 @@ async def test_component_tunnel_disconnect_releases_upstream_stream():
                     break
             await asyncio.wait_for(closed.wait(), 2)
     route.assert_awaited_once()
+
+
+@asynccontextmanager
+async def _proxy_to_local_target(target_port):
+    """Proxy whose tunnel for any address leads to ``127.0.0.1:target_port``.
+
+    Yields the proxy port plus the addresses looked up and the tunnel targets
+    dialed, so a test can check how a worker address travels through.
+    """
+    from types import SimpleNamespace
+    from gpustack.websocket_proxy.connection import AsyncIOConnection
+
+    class ChunkConnection(AsyncIOConnection):
+        async def read(self, n=-1, timeout=None):
+            return await super().read(65536 if n < 0 else n, timeout)
+
+    lookups, targets = [], []
+
+    async def connect(target_url):
+        targets.append(target_url)
+        reader, writer = await asyncio.open_connection('127.0.0.1', target_port)
+        return ChunkConnection(reader, writer)
+
+    def connection_manager_getter(ip):
+        lookups.append(ip)
+        return SimpleNamespace(connect=connect)
+
+    proxy = HTTPSProxyServer('127.0.0.1', 0, connection_manager_getter)
+    async with await asyncio.start_server(
+        proxy._handle_client, '127.0.0.1', 0
+    ) as server:
+        yield server.sockets[0].getsockname()[1], lookups, targets
+
+
+_WORKER_ADDRESSES = [('10.0.0.5', '10.0.0.5'), ('fd00::10', '[fd00::10]')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('address', 'url_host'), _WORKER_ADDRESSES)
+async def test_http_request_reaches_worker_address_through_tunnel(address, url_host):
+    # aiohttp is the client the server dials workers with.
+    import aiohttp
+    from aiohttp import web
+    from tests.routes.test_worker_proxy import _fake_inference_server
+
+    hosts = []
+
+    async def handler(request):
+        hosts.append(request.headers['Host'])
+        return web.Response(text='ok')
+
+    async with _fake_inference_server(handler) as port:
+        async with _proxy_to_local_target(port) as (proxy_port, lookups, targets):
+            async with aiohttp.ClientSession() as session:
+                async with session.get(
+                    f'http://{url_host}:10150/healthz',
+                    proxy=f'http://127.0.0.1:{proxy_port}',
+                    timeout=aiohttp.ClientTimeout(total=5),
+                ) as response:
+                    status = response.status
+
+    assert status == 200
+    assert lookups == [address]
+    assert targets == [f'tcp://{url_host}:10150']
+    assert hosts == [f'{url_host}:10150']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('address', 'url_host'), _WORKER_ADDRESSES)
+async def test_peer_forwarding_reaches_worker_address(address, url_host):
+    from gpustack.websocket_proxy.connection_manager import RemoteConnectionManager
+
+    async def echo(reader, writer):
+        writer.write(await reader.read(4))
+        await writer.drain()
+        writer.close()
+
+    async with await asyncio.start_server(echo, '127.0.0.1', 0) as target:
+        target_port = target.sockets[0].getsockname()[1]
+        async with _proxy_to_local_target(target_port) as (
+            peer_proxy_port,
+            lookups,
+            targets,
+        ):
+            peer = RemoteConnectionManager('127.0.0.1', peer_proxy_port)
+            connection = await peer.connect(f'tcp://{url_host}:10150')
+            await connection.write(b'ping')
+            echoed = await connection.read(4, timeout=5)
+            await connection.close()
+
+    assert echoed == b'ping'
+    assert lookups == [address]
+    assert targets == [f'tcp://{url_host}:10150']

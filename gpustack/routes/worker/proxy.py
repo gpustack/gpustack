@@ -34,7 +34,7 @@ from gpustack.observability.tracing import (
     trace_log_fields,
 )
 from gpustack.utils.asgi import get_route_path
-from gpustack.utils.network import use_proxy_env_for_url
+from gpustack.utils.network import format_url_host, use_proxy_env_for_url
 from gpustack.utils.stall import stall_error_sse
 from gpustack.gateway.utils import router_header_key
 from gpustack.utils.model_instance_workers import parse_model_instance_target
@@ -325,7 +325,9 @@ async def proxy(path: str, request: Request):  # noqa: C901
         logger.debug(
             f"Proxying request to worker at port {target_service_port} for path: {path}"
         )
-        url = f"http://{worker_ip_getter()}:{target_service_port}/{path}"
+        url = (
+            f"http://{format_url_host(worker_ip_getter())}:{target_service_port}/{path}"
+        )
         if request.url.query:
             url = f"{url}?{request.url.query}"
         headers = dict(request.headers)

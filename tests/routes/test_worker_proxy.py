@@ -643,6 +643,35 @@ async def test_successful_inference_recorded_after_first_chunk(tight_budgets):
             assert recorded == [7]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("worker_ip", "expected_url"),
+    [
+        ("10.0.0.5", "http://10.0.0.5:9900/v1/models"),
+        ("fd00::10", "http://[fd00::10]:9900/v1/models"),
+    ],
+)
+async def test_proxy_dials_worker_ip_as_url_host(worker_ip, expected_url):
+    app = _build_worker_app(9900)
+    app.state.worker_ip_getter = lambda: worker_ip
+    upstream = SimpleNamespace(
+        status=200,
+        headers={"content-type": "application/json"},
+        content=SimpleNamespace(iter_chunked=lambda _: ScriptedBody([(0, b"{}")])),
+        close=Mock(),
+    )
+    session = SimpleNamespace(request=AsyncMock(return_value=upstream))
+    app.state.http_client = app.state.http_client_no_proxy = session
+
+    async with AsyncClient(
+        transport=ASGITransport(app), base_url="http://worker"
+    ) as client:
+        response = await client.get("/v1/models")
+
+    assert response.status_code == 200
+    assert session.request.await_args.kwargs["url"] == expected_url
+
+
 def test_stall_error_sse_is_a_terminated_stream():
     """The injected frames have to be parseable as SSE and end the stream, or a
     client still cannot tell a stall from a completed generation."""

@@ -398,8 +398,9 @@ class RemoteConnectionManager:
                 "RemoteConnectionManager does not support Unix socket connections"
             )
 
-        # TCP connection
-        target = f"{parsed.hostname}:{parsed.port}"
+        # TCP connection. The netloc keeps an IPv6 host bracketed, which the
+        # CONNECT authority needs to tell the address apart from the port.
+        target = parsed.netloc
 
         logger.trace(
             f"[RemoteConnectionManager] Forwarding to {self.peer_address}:{self.proxy_port} -> {target}"
