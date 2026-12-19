@@ -51,44 +51,142 @@ timeout = httpx.Timeout(connect=15.0, read=60.0, write=60.0, pool=10.0)
 logger = logging.getLogger(__name__)
 
 
-async def decode_and_validate_token(
-    client: httpx.AsyncClient, token: str, config: Config
-) -> Dict:
+def _rsa_signing_keys(jwks: Dict, kid: Optional[str]) -> List[Dict]:
     """
-    Decode the JWT token without verification and check if required fields are present.
+    Select the JWKS keys that may have signed a token.
+
+    A JWKS may hold keys without a ``kid`` and keys meant for encryption
+    (RFC 7517), so only RSA signing keys are candidates, narrowed to the
+    token's ``kid`` when its header names one.
 
     Args:
-        token: token from OIDC provider
+        jwks: The provider's JSON Web Key Set
+        kid: Key ID from the token header, if any
+    Returns:
+        Candidate JWKs in JWKS order
+    """
+    keys = [
+        key
+        for key in jwks.get("keys", [])
+        if isinstance(key, dict)
+        and key.get("kty") == "RSA"
+        and key.get("use", "sig") == "sig"
+    ]
+    if kid:
+        keys = [key for key in keys if key.get("kid") == kid]
+    return keys
+
+
+def decode_and_validate_token(
+    token: str, jwks: Dict, audience: Optional[str] = None
+) -> Dict:
+    """
+    Verify the RS256 signature and time claims of a JWT from the OIDC provider.
+
+    Args:
+        token: JWT from the OIDC token response
+        jwks: The provider's JSON Web Key Set
+        audience: Client ID the ``aud`` claim must contain; unchecked when unset
+    Returns:
+        Dictionary containing the verified claims
+    """
+    kid = jwt.get_unverified_header(token).get("kid")
+    keys = _rsa_signing_keys(jwks, kid)
+    if not keys:
+        raise jwt.InvalidTokenError(
+            f"No RSA signing key with kid {kid!r} found in JWKS"
+            if kid
+            else "No RSA signing key found in JWKS"
+        )
+
+    # Without a ``kid`` any of the provider's signing keys may have been used.
+    error = None
+    for key in keys:
+        try:
+            return jwt.decode(
+                token,
+                RSAAlgorithm.from_jwk(json.dumps(key)),
+                algorithms=['RS256'],
+                audience=audience,
+                options={"verify_aud": audience is not None, "verify_iss": False},
+            )
+        except jwt.InvalidSignatureError as e:
+            error = e
+    raise error
+
+
+def _validate_issuer(claims: Dict, issuer: str) -> None:
+    # Microsoft Entra ID multi-tenant metadata advertises a templated issuer;
+    # the token names the tenant that issued it in ``tid``.
+    tenant_id = claims.get("tid")
+    if "{tenantid}" in issuer and isinstance(tenant_id, str):
+        issuer = issuer.replace("{tenantid}", tenant_id)
+    iss = claims.get("iss")
+    if not isinstance(iss, str) or iss.rstrip("/") != issuer.rstrip("/"):
+        raise jwt.InvalidIssuerError(f"Issuer {iss!r} does not match {issuer!r}")
+
+
+def _decode_id_token(token: str, jwks: Dict, config: Config) -> Dict:
+    """
+    Validate an ID token as OpenID Connect Core 1.0 section 3.1.3.7 requires:
+    signed by the provider, issued by the configured issuer and for this client.
+
+    Args:
+        token: ID token from the OIDC token response
+        jwks: The provider's JSON Web Key Set
         config: Application configuration
     Returns:
-        Dictionary containing decoded token data
+        Dictionary containing the verified claims
     """
-    jwks_uri = config.openid_configuration["jwks_uri"]
-    jwks_res = await client.get(jwks_uri)
+    issuer = config.openid_configuration.get("issuer") or config.oidc_issuer
+    if not issuer or not config.oidc_client_id:
+        raise jwt.InvalidTokenError(
+            "OIDC issuer and client ID are required to validate the ID token"
+        )
+    claims = decode_and_validate_token(token, jwks, audience=config.oidc_client_id)
+    _validate_issuer(claims, issuer)
+    return claims
+
+
+async def _get_user_data_from_tokens(
+    client: httpx.AsyncClient, token_res: Dict, config: Config
+) -> Optional[Dict]:
+    """
+    Read user claims from the tokens of the authorization code exchange.
+
+    When the access token is a JWT signed by the provider, its claims are used
+    alone, as the usernames of existing users are derived from them. Only its
+    signature and time claims are checked because its ``aud``, and on some
+    providers such as AD FS its ``iss``, describe the resource server rather
+    than this client. Otherwise the ID token claims are used, and the ID token
+    must then pass OIDC validation or the login is rejected.
+
+    Args:
+        client: HTTP client for making requests
+        token_res: The token response from OIDC provider
+        config: Application configuration
+    Returns:
+        Dictionary containing user data, or None if no token could be verified
+    """
+    jwks_res = await client.get(config.openid_configuration["jwks_uri"])
     jwks = jwks_res.json()
 
-    unverified_header = jwt.get_unverified_header(token)
-    kid = unverified_header.get("kid", None)
+    if access_token := token_res.get("access_token"):
+        try:
+            access_claims = decode_and_validate_token(access_token, jwks)
+            if access_claims:
+                return access_claims
+        except Exception as e:
+            logger.debug(f"OIDC access token claims are not used: {e}")
 
-    public_key = None
-    if kid:
-        for key in jwks['keys']:
-            if key['kid'] == kid:
-                public_key = RSAAlgorithm.from_jwk(json.dumps(key))
-                break
-    else:
-        public_key = RSAAlgorithm.from_jwk(json.dumps(jwks['keys'][0]))
+    if id_token := token_res.get("id_token"):
+        try:
+            return _decode_id_token(id_token, jwks, config)
+        except Exception as e:
+            logger.warning(f"OIDC ID token validation failed: {e}")
+            raise UnauthorizedException(message="Invalid OIDC ID token") from e
 
-    if public_key is None:
-        raise UnauthorizedException(message="Public key not found in JWKS")
-
-    claims = jwt.decode(
-        token,
-        public_key,
-        algorithms=['RS256'],
-        options={"verify_aud": False, "verify_iss": False},
-    )
-    return claims
+    return None
 
 
 async def get_oidc_user_data(
@@ -98,7 +196,8 @@ async def get_oidc_user_data(
     Retrieve user data from OIDC token or userinfo endpoint.
 
     By default, it uses the userinfo endpoint (standard OIDC).
-    If `oidc_skip_userinfo` is set to True in config, it retrieves data from the ID token.
+    If `oidc_skip_userinfo` is set to True in config, it retrieves data from the
+    claims of a signed JWT access token, or else of the validated ID token.
 
     Args:
         client: HTTP client for making requests
@@ -113,18 +212,7 @@ async def get_oidc_user_data(
         raise InvalidException(message="Invalid token response")
 
     if config.oidc_skip_userinfo:
-        tokens = []
-        if access_token := token_res.get("access_token", None):
-            tokens.append(access_token)
-        if id_token := token_res.get("id_token", None):
-            tokens.append(id_token)
-        for token in tokens:
-            try:
-                user_data = await decode_and_validate_token(client, token, config)
-                if user_data:
-                    break
-            except Exception as e:
-                logger.warning(f"Token decoding/validation failed: {str(e)}")
+        user_data = await _get_user_data_from_tokens(client, token_res, config)
     else:
         token = token_res.get("access_token", "")
         userinfo_endpoint = config.openid_configuration["userinfo_endpoint"]
