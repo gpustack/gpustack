@@ -1321,6 +1321,11 @@ PROXY_BRIDGE_RENDERING = {
 }
 
 
+def _authority_host(host: str) -> str:
+    """A host as it appears in an authority: an IPv6 literal keeps brackets."""
+    return f"[{host}]" if ":" in host else host
+
+
 def provider_registry(provider: ModelProvider) -> Optional[McpBridgeRegistry]:
     try:
         # get_base_url() re-parses an operator-supplied endpoint itself
@@ -1345,13 +1350,9 @@ def provider_registry(provider: ModelProvider) -> Optional[McpBridgeRegistry]:
         "static" if result.hostname and is_ipaddress(result.hostname) else "dns"
     )
     if registry_type == "static":
-        host = result.hostname
-        if ":" in host:
-            # A bare IPv6 literal needs its brackets back to form an authority.
-            host = f"[{host}]"
         # Build the authority from the parsed parts: netloc would keep a legacy
         # row's userinfo and render "host::80" for a trailing-colon URL.
-        domain = f"{host}:{result.port or port}"
+        domain = f"{_authority_host(result.hostname)}:{result.port or port}"
     else:
         domain = result.hostname
         if result.port is not None:
@@ -1382,13 +1383,17 @@ def provider_proxy(
         return None
     try:
         proxy_url = parse_provider_url(
-            provider.proxy_url, "proxy_url", PROXY_URL_SCHEMES
+            provider.proxy_url,
+            "proxy_url",
+            PROXY_URL_SCHEMES,
+            allow_credentials=True,
         )
     except ValueError as e:
         if log_warning:
             logger.warning(
                 f"Skipping proxy for provider {provider.name} ({provider.id}): {e}. "
-                "Update the provider's proxy URL to restore it."
+                "Traffic for this provider will go direct until the proxy URL "
+                "is fixed."
             )
         return None
     # parse_provider_url() only accepts PROXY_URL_SCHEMES, which this maps.
@@ -1399,7 +1404,7 @@ def provider_proxy(
     connection_timeout = provider.proxy_timeout or 5
     return McpBridgeProxy(
         name=provider_proxy_name(provider.id),
-        serverAddress=proxy_url.hostname,
+        serverAddress=_authority_host(proxy_url.hostname),
         serverPort=port,
         type=proxy_type,
         # convert to milliseconds

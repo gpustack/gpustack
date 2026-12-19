@@ -47,6 +47,7 @@ from gpustack.schemas.model_provider import (
     ModelProviderTypeEnum,
     OpenAIConfig,
     OllamaConfig,
+    ProviderModel,
 )
 from gpustack.gateway.client.networking_higress_io_v1_api import (
     McpBridgeProxy,
@@ -238,6 +239,76 @@ def test_provider_proxy_skips_unusable_endpoint(caplog):
 
     assert proxy is None
     assert "provider-bad-proxy" in caplog.text
+    assert "go direct" in caplog.text
+
+
+def test_provider_proxy_brackets_ipv6_address():
+    provider = ModelProvider(
+        id=21,
+        name="provider-ipv6-proxy",
+        config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI),
+        proxy_url="socks5h://[2001:db8::1]:1080",
+    )
+
+    proxy = provider_proxy(provider)
+
+    assert proxy is not None
+    assert proxy.serverAddress == "[2001:db8::1]"
+    assert proxy.serverPort == 1080
+    assert proxy.type == "SOCKS5"
+
+
+def test_provider_proxy_accepts_credentials():
+    # httpx honours userinfo on an outbound proxy; the gateway entry renders
+    # only the host, so the proxy URL may keep its credentials.
+    provider = ModelProvider(
+        id=22,
+        name="provider-auth-proxy",
+        config=OpenAIConfig(
+            type=ModelProviderTypeEnum.OPENAI,
+            openaiCustomUrl="https://provider.example.com/v1",
+        ),
+        proxy_url="http://user:pass@proxy.example.com:8080",
+    )
+
+    proxy = provider_proxy(provider)
+
+    assert proxy is not None
+    assert proxy.serverAddress == "proxy.example.com"
+    assert proxy.serverPort == 8080
+    assert provider_registry(provider).proxyName == "provider-22-proxy"
+
+
+def test_unusable_provider_does_not_drop_the_pass(caplog):
+    # One provider the pass cannot render must not abort the pass: the good
+    # provider's config and match rule still come out.
+    good = ModelProvider(
+        id=23,
+        name="provider-good",
+        api_tokens=["sk-test"],
+        config=OpenAIConfig(
+            type=ModelProviderTypeEnum.OPENAI,
+            openaiCustomUrl="https://good.example.com/v1",
+        ),
+        models=[ProviderModel(name="gpt-4o", category="llm")],
+    )
+    bad = ModelProvider(
+        id=24,
+        name="provider-bad",
+        api_tokens=["sk-test"],
+        config=OpenAIConfig(
+            type=ModelProviderTypeEnum.OPENAI,
+            openaiCustomUrl="http://1.2.3.4:99999/v1",
+        ),
+        models=[ProviderModel(name="gpt-4o", category="llm")],
+    )
+
+    with caplog.at_level("WARNING"):
+        configs, rules = provider_proxy_plugin_spec(good, bad)
+
+    assert [c["id"] for c in configs] == ["provider-23"]
+    assert len(rules) == 1
+    assert "provider-bad" in caplog.text
 
 
 def test_provider_proxy_socks5():

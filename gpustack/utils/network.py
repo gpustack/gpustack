@@ -108,7 +108,6 @@ def host_cidr(ip: str) -> str:
     return f"{ip}/{prefixlen}"
 
 
-
 # The outbound proxy URL may use any scheme httpx dials. This is the write
 # path and gateway-rendering counterpart of the "proxy URL" schemes in
 # gpustack/routes/model_provider.py::_assert_provider_egress_allowed; both
@@ -120,6 +119,7 @@ def parse_provider_url(
     value: str,
     field: str,
     allowed_schemes: Tuple[str, ...] = ("http", "https"),
+    allow_credentials: bool = False,
 ) -> ParseResult:
     """Parse an operator-supplied provider or proxy URL.
 
@@ -137,21 +137,34 @@ def parse_provider_url(
         value: The URL to parse.
         field: The name to use in the error message.
         allowed_schemes: The schemes the caller can render.
+        allow_credentials: Whether a userinfo is allowed. Neither gateway
+            object can carry credentials, but an outbound proxy URL is also
+            handed to httpx, which does honour them, so the proxy callers
+            accept them and render only the host.
 
     Returns:
         The parsed URL.
 
     Raises:
         ValueError: The value is not an absolute URL of an allowed scheme with
-            a usable port and no embedded credentials.
+            a usable port, no query or fragment, and no embedded credentials
+            unless the caller allows them.
     """
+    if value != value.strip():
+        raise ValueError(f"{field} must not have leading or trailing whitespace")
+    if any(ch.isspace() for ch in value):
+        # urlparse() drops embedded tabs/newlines before hostname is read, so
+        # check the raw value: a host like "exa\tmple" would otherwise pass.
+        raise ValueError(f"{field} must not contain whitespace")
     try:
         parsed = urlparse(value)
     except ValueError:
         # urlparse() raises on its own for a malformed IPv6 literal, before any
         # field name could be attached.
         raise ValueError(f"{field} is not a parseable URL")
-    if parsed.username is not None or parsed.password is not None:
+    if not allow_credentials and (
+        parsed.username is not None or parsed.password is not None
+    ):
         # Neither McpBridgeRegistry nor McpBridgeProxy can carry credentials
         # safely: a static registry writes netloc straight into the domain, and
         # a custom OpenAI URL's userinfo reaches the upstream Host header.
@@ -162,6 +175,12 @@ def parse_provider_url(
             f"{field} must be an absolute URL using one of {schemes}, "
             "e.g. http://192.168.50.14:8080"
         )
+    if "?" in value or "#" in value:
+        # No caller renders either: the base URL drops them before dialing,
+        # while a raw openaiCustomUrl is written into the ai-proxy plugin
+        # config verbatim, so accepting them would ship a value never used.
+        # Checked on the raw value so a bare trailing "?" or "#" is refused too.
+        raise ValueError(f"{field} must not include a query or fragment")
     try:
         port = parsed.port
     except ValueError:
