@@ -1166,6 +1166,67 @@ async def test_update_model_route_notifies_created_model_targets(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_update_route_rename_without_targets_keeps_targets(monkeypatch):
+    # A PUT carrying only a new name keeps the existing targets and moves
+    # them to the renamed route.
+    _capture_target_updates(monkeypatch)
+    route = SimpleNamespace(
+        id=1,
+        name="r1",
+        targets=1,
+        owner_principal_id=None,
+        deleted_at=None,
+        meta=None,
+    )
+    target = ModelRouteTarget(
+        id=1,
+        name="r1-abcde",
+        route_name="r1",
+        route_id=1,
+        model_id=5,
+        weight=1,
+        state=TargetStateEnum.ACTIVE,
+    )
+    monkeypatch.setattr(model_routes, "assert_resource_visible", lambda *a, **k: None)
+    monkeypatch.setattr(
+        model_routes, "revoke_model_access_cache", AsyncMock(return_value=None)
+    )
+
+    async def fake_one_by_fields(session, fields, **kw):
+        return None
+
+    async def fake_one_by_id(session=None, id=None, **kw):
+        return route
+
+    async def fake_all_by_field(session=None, field=None, value=None, **kw):
+        return [target]
+
+    async def fake_dispatch(action, route_, plugins, session):
+        return None
+
+    monkeypatch.setattr(ModelRoute, "one_by_fields", fake_one_by_fields)
+    monkeypatch.setattr(ModelRoute, "one_by_id", fake_one_by_id)
+    monkeypatch.setattr(ModelRouteTarget, "all_by_field", fake_all_by_field)
+    monkeypatch.setattr(model_routes, "dispatch_route_hooks", fake_dispatch)
+    monkeypatch.setattr(
+        model_routes.ModelRouteService, "update", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        model_routes, "_route_with_fresh_lb_mode", AsyncMock(return_value=route)
+    )
+
+    result = await model_routes.update_model_route(
+        id=1,
+        session=MagicMock(commit=AsyncMock()),
+        ctx=MagicMock(),
+        input=ModelRouteUpdate(name="r2"),
+    )
+    assert result is route
+    assert target.route_name == "r2"
+    assert target.model_id == 5
+
+
+@pytest.mark.asyncio
 async def test_batch_rejects_mixed_weights(monkeypatch):
     """A write that would leave some targets weighted and others not is
     rejected at the API on the post-write ROW state: LB cannot render
@@ -2069,45 +2130,3 @@ async def test_invalid_plugins_section_names_the_row_before_rollback(
     with pytest.raises(InvalidException) as info:
         await getattr(model_routes, helper)(session, "update", row, {})
     assert "'the-row': unsupported condition" in info.value.message
-
-
-@pytest.mark.asyncio
-async def test_batch_handle_targets_rename_without_targets_keeps_targets(monkeypatch):
-    # A rename-only update carries no target list: existing targets are kept
-    # and only follow the new route name.
-    captured = _capture_target_updates(monkeypatch)
-    existing = ModelRouteTarget(
-        id=1,
-        name="r1-abcde",
-        route_name="r1",
-        route_id=1,
-        model_id=5,
-        weight=1,
-        state=TargetStateEnum.ACTIVE,
-    )
-
-    async def fake_all_by_field(session=None, field=None, value=None, **kw):
-        return [existing]
-
-    deleted = []
-
-    async def fake_delete(self, session=None, auto_commit=False):
-        deleted.append(self)
-
-    monkeypatch.setattr(ModelRouteTarget, "all_by_field", fake_all_by_field)
-    monkeypatch.setattr(ModelRouteTarget, "delete", fake_delete)
-
-    count, touched = await model_routes.batch_handle_targets(
-        session=MagicMock(),
-        route_id=1,
-        route_name="r1",
-        targets=None,
-        auto_commit=False,
-        new_route_name="r2",
-    )
-
-    assert count == 1
-    assert deleted == []
-    assert len(captured) == 1
-    assert captured[0]["route_name"] == "r2"
-    assert touched == [existing]
