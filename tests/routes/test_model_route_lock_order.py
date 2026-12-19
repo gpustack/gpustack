@@ -16,13 +16,14 @@ from typing import List, Optional, Tuple
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import event
+from sqlalchemy import Select, event
 from sqlalchemy.dialects import mysql, postgresql
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 import gpustack.schemas  # noqa: F401  (registers every table)
+from gpustack.api.exceptions import NotFoundException
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import model_provider as provider_routes
 from gpustack.routes import model_routes
@@ -46,6 +47,7 @@ from gpustack.schemas.principals import Principal, PrincipalType
 ROUTES = "model_routes"
 TARGETS = "model_route_targets"
 PROVIDERS = "model_providers"
+POLICIES = "model_route_capability_policies"
 
 
 def _decision_config() -> TypesafeConfig:
@@ -56,33 +58,50 @@ def _decision_config() -> TypesafeConfig:
 
 
 class _Recorder:
-    """Records the row locks and writes of the first transaction."""
+    """Records the reads, row locks and writes of each transaction."""
 
     def __init__(self, engine):
-        self.events: List[Tuple[str, Optional[str]]] = []
-        event.listen(engine.sync_engine, "before_execute", self._locks)
+        self.transactions: List[List[Tuple[str, Optional[str]]]] = []
+        event.listen(engine.sync_engine, "begin", self._begin)
+        event.listen(engine.sync_engine, "before_execute", self._reads)
         event.listen(engine.sync_engine, "before_cursor_execute", self._writes)
-        event.listen(engine.sync_engine, "commit", self._commit)
 
-    def _locks(self, conn, clauseelement, multiparams, params, execution_options):
-        if getattr(clauseelement, "_for_update_arg", None) is None:
+    def _begin(self, conn):
+        self.transactions.append([])
+
+    def _reads(self, conn, clauseelement, multiparams, params, execution_options):
+        if not isinstance(clauseelement, Select):
+            return
+        froms = clauseelement.get_final_froms()
+        table = getattr(froms[0], "name", None) if froms else None
+        if clauseelement._for_update_arg is None:
+            self.transactions[-1].append(("read", table))
             return
         for dialect in (postgresql.dialect(), mysql.dialect()):
             assert "FOR UPDATE" in str(clauseelement.compile(dialect=dialect))
-        self.events.append(("lock", clauseelement.get_final_froms()[0].name))
+        self.transactions[-1].append(("lock", table))
 
     def _writes(self, conn, cursor, statement, params, context, executemany):
         words = statement.split()
         if words[0] == "UPDATE":
-            self.events.append(("update", words[1]))
+            self.transactions[-1].append(("update", words[1]))
         elif words[0] in ("DELETE", "INSERT"):
-            self.events.append((words[0].lower(), words[2]))
+            self.transactions[-1].append((words[0].lower(), words[2]))
 
-    def _commit(self, conn):
-        self.events.append(("commit", None))
+    def locking_transaction(
+        self, reads: bool = False
+    ) -> List[Tuple[str, Optional[str]]]:
+        """The locks and writes of the first transaction that takes a lock.
 
-    def first_transaction(self) -> List[Tuple[str, Optional[str]]]:
-        return self.events[: self.events.index(("commit", None))]
+        Args:
+            reads: Also return the plain reads, in statement order.
+        """
+        events = next(
+            events
+            for events in self.transactions
+            if any(kind == "lock" for kind, _ in events)
+        )
+        return [item for item in events if reads or item[0] != "read"]
 
 
 def _first(events, table: str) -> int:
@@ -206,7 +225,7 @@ async def test_route_writers_lock_the_route_before_touching_targets(db, write):
     async with AsyncSession(engine, expire_on_commit=False) as session:
         await write(session, seeded)
 
-    events = seeded["recorder"].first_transaction()
+    events = seeded["recorder"].locking_transaction()
     route_lock = events.index(("lock", ROUTES))
     later = [
         index
@@ -237,7 +256,7 @@ async def test_decision_route_update_locks_route_then_targets_then_provider(db):
             ),
         )
 
-    events = seeded["recorder"].first_transaction()
+    events = seeded["recorder"].locking_transaction()
     assert (
         events.index(("lock", ROUTES))
         < events.index(("lock", TARGETS))
@@ -271,7 +290,46 @@ async def test_provider_writers_lock_targets_before_the_provider(db, write):
     async with AsyncSession(engine, expire_on_commit=False) as session:
         await write(session, seeded)
 
-    events = seeded["recorder"].first_transaction()
+    events = seeded["recorder"].locking_transaction()
     target_lock = events.index(("lock", TARGETS))
     assert target_lock < _first(events, PROVIDERS), events
     assert target_lock < events.index(("delete", TARGETS)), events
+
+
+@pytest.mark.asyncio
+async def test_provider_delete_locks_before_its_snapshot_is_taken(db):
+    """MySQL's REPEATABLE READ takes a transaction's snapshot at its first
+    plain read. The delete's reference checks see a route write that
+    committed while the delete waited for its locks only if no plain read
+    precedes those locks in the same transaction."""
+    engine, seeded = db
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _delete_provider(session, seeded)
+
+    events = seeded["recorder"].locking_transaction(reads=True)
+    provider_lock = events.index(("lock", PROVIDERS))
+    assert all(kind == "lock" for kind, _ in events[:provider_lock]), events
+    assert ("read", POLICIES) in events[provider_lock:], events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write", [_update_target, _delete_target])
+async def test_target_writers_404_on_a_target_deleted_before_the_lock(
+    db, monkeypatch, write
+):
+    """A provider write deletes its targets without taking the route lock, so
+    a target read before the route lock may be gone once it is held."""
+    engine, seeded = db
+    target_id = seeded["target_ids"][0]
+    table = ModelRouteTarget.__table__
+    lock_route = model_routes._lock_route
+
+    async def lock_route_after_a_provider_write(session, *args, **kwargs):
+        connection = await session.connection()
+        await connection.execute(table.delete().where(table.c.id == target_id))
+        return await lock_route(session, *args, **kwargs)
+
+    monkeypatch.setattr(model_routes, "_lock_route", lock_route_after_a_provider_write)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        with pytest.raises(NotFoundException):
+            await write(session, seeded)
