@@ -1846,6 +1846,9 @@ async def test_delete_target_recounts_route_counters(monkeypatch):
         committed["ready_targets"] = model_route.ready_targets
 
     monkeypatch.setattr(ModelRouteTarget, "one_by_id", AsyncMock(return_value=deleted))
+    monkeypatch.setattr(
+        ModelRoute, "one_by_id", AsyncMock(return_value=deleted.model_route)
+    )
     monkeypatch.setattr(ModelRouteTarget, "all_by_field", fake_all_by_field)
     monkeypatch.setattr(ModelRouteTarget, "delete", AsyncMock())
     monkeypatch.setattr(model_routes, "dispatch_target_hooks", AsyncMock())

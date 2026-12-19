@@ -53,6 +53,10 @@ async def flush_heartbeats():
             await session.commit()
     except Exception as e:
         logger.error(f"Error flushing heartbeats to DB: {e}")
+        # Requeued so the next flush retries them; a set merges them with
+        # heartbeats that arrived meanwhile.
+        async with heartbeat_flush_buffer_lock:
+            heartbeat_flush_buffer.update(local_buffer)
 
 
 async def flush_worker_status():
@@ -86,6 +90,11 @@ async def flush_worker_status():
             await WorkerService(session).batch_update(workers, sync_coordinator=False)
     except Exception as e:
         logger.error(f"Error flushing worker status to DB: {e}")
+        # Requeued so the next flush retries them, except where a newer
+        # report from the same worker arrived meanwhile and replaces it.
+        async with worker_status_flush_buffer_lock:
+            for worker_id, status in to_update_worker_status.items():
+                worker_status_flush_buffer.setdefault(worker_id, status)
 
 
 async def flush_worker_status_to_db():
