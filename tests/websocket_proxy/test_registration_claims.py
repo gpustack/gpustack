@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from gpustack.utils.network import host_cidr
 from gpustack.websocket_proxy import message_server
 from gpustack.websocket_proxy.message import (
     ClientUpdateInfo,
@@ -357,15 +358,18 @@ class TestRouteOwnership:
         worker_ws.close.assert_awaited()
 
     @pytest.mark.asyncio
-    async def test_worker_own_address_claim_is_accepted(self):
+    @pytest.mark.parametrize("ip", ["10.0.0.9", "fd00::10"])
+    async def test_worker_own_address_claim_is_accepted(self, ip):
+        # The worker claims its address with host_cidr; the claim must be the
+        # host route the server authorizes for either address family.
         handler = _handler()
         handler._server_info_getter = lambda websocket: None
 
         worker_id = uuid.uuid4()
         worker_ws = await _register_through_endpoint(
             handler,
-            _WorkerAuthenticator(ip="10.0.0.9"),
-            {"x-client-id": str(worker_id), "x-cidrs": "10.0.0.9/32"},
+            _WorkerAuthenticator(ip=ip),
+            {"x-client-id": str(worker_id), "x-cidrs": host_cidr(ip)},
         )
 
         # The registration passed every claim check: the connection was
