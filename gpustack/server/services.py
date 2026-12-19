@@ -260,21 +260,12 @@ class UserService:
 
     @locked_cached()
     async def get_user_accessible_model_names(self, user_id: int) -> Set[str]:
-        # Get all accessible model names for the user. The set holds two
-        # forms per route:
-        #   1. Org-effective name (`<owner-name>/<route>` for
-        #      non-platform Orgs, raw for platform) — matches
-        #      `/v1/models` output and the gateway's ingress header
-        #      matcher.
-        #   2. Raw `route.name` — matches the post-`modelMapping` value
-        #      that Higress's AI proxy hands back via
-        #      `x-higress-llm-model` on the auth callback. Without this
-        #      the callback would deny chat traffic for non-platform
-        #      Orgs even though the gateway already routed it to the
-        #      correct ingress.
-        # Cross-Org collisions on raw names are fine: each user's set is
-        # isolated, and Higress's per-Org ingress already disambiguates
-        # which underlying instance receives the request.
+        # Each accessible route contributes only its Org-effective name
+        # (`<owner-name>/<route>` for non-platform Orgs, the raw name for
+        # the platform Org). That is the name `/v1/models` publishes and the
+        # gateway's ingress matcher routes on. A route's raw name alone
+        # addresses the platform Org's route of that name, so granting it
+        # for another Org's route would authorize a different route.
         user: User = await self.get_by_id(user_id)
         if user is None:
             return set()
@@ -309,7 +300,6 @@ class UserService:
                     getattr(owner, "id", None) == platform_principal_id(),
                 )
             )
-            names.add(r.name)
         return names
 
 
@@ -886,39 +876,50 @@ class ModelRouteService:
     def __init__(self, session: AsyncSession):
         self.session = session
 
+    async def _route_by_request_name(self, name: str) -> Optional[ModelRoute]:
+        """Resolve a request model name to the route it addresses.
+
+        Names follow ``effective_route_name``, the scheme the gateway's
+        ingress matcher dispatches on: ``<owner-name>/<route>`` addresses a
+        route of that Org, and an unprefixed name addresses a route of the
+        platform Org. A same-named route of any other Org never answers for
+        the name. Route names cannot contain ``/``, so a prefix that is not a
+        live Org addresses no route.
+        """
+        if "/" not in name:
+            return await ModelRoute.one_by_fields(
+                self.session,
+                {"name": name, "owner_principal_id": platform_principal_id()},
+            )
+        owner_name, _, route_name = name.partition("/")
+        if not route_name:
+            return None
+        # Route owners are always ORG principals — USER / SYSTEM / GROUP
+        # never own routes. Scope the lookup accordingly so a same-named
+        # non-ORG principal can't be mis-resolved as the prefix owner.
+        owner = (
+            await self.session.exec(
+                select(Principal).where(
+                    Principal.name == owner_name,
+                    Principal.kind == PrincipalType.ORG,
+                    Principal.deleted_at.is_(None),
+                )
+            )
+        ).first()
+        if owner is None:
+            return None
+        return await ModelRoute.one_by_fields(
+            self.session,
+            {"name": route_name, "owner_principal_id": owner.id},
+        )
+
     @locked_cached()
     async def get_model_auth_info_by_name(
         self, name: str
     ) -> Optional[Tuple[AccessPolicyEnum, str]]:
-        # Higress's auth callback may hand us either the Org-effective
-        # name (`<owner-name>/<route>`) or the raw `route.name`
-        # depending on whether `modelMapping` has fired yet. Resolve
-        # both forms.
-        route: Optional[ModelRoute] = None
-        if "/" in name:
-            owner_name, _, rest = name.partition("/")
-            if rest:
-                # Route owners are always ORG principals — USER /
-                # SYSTEM / GROUP never own routes. Scope the lookup
-                # accordingly so a same-named non-ORG principal (e.g.
-                # a GROUP under the partitioned name model) can't be
-                # mis-resolved as the URL prefix owner.
-                owner = (
-                    await self.session.exec(
-                        select(Principal).where(
-                            Principal.name == owner_name,
-                            Principal.kind == PrincipalType.ORG,
-                            Principal.deleted_at.is_(None),
-                        )
-                    )
-                ).first()
-                if owner is not None:
-                    route = await ModelRoute.one_by_fields(
-                        self.session,
-                        {"name": rest, "owner_principal_id": owner.id},
-                    )
-        if route is None:
-            route = await ModelRoute.one_by_field(self.session, "name", name)
+        # The policy must come from the route the gateway routes this name
+        # to, so resolve it by the same owner-scoped scheme.
+        route = await self._route_by_request_name(name)
         if route is None:
             return None
         route_targets = await ModelRouteTarget.all_by_fields(
@@ -1021,37 +1022,11 @@ class ModelRouteService:
     async def get_by_name(self, name: str) -> Optional[ModelRoute]:
         """Resolve a request model name to its ``ModelRoute`` row.
 
-        Mirrors the ``<owner-name>/<route>`` prefix handling from
-        :meth:`get_model_auth_info_by_name` so the OpenAI proxy can
-        attribute requests to the route they entered through regardless
-        of whether Higress's ``modelMapping`` has rewritten the name yet.
+        Uses the same owner-scoped resolution as
+        :meth:`get_model_auth_info_by_name` and ``resolve_route_targets``,
+        so attribution resolves to the route the request was routed to.
         """
-        if "/" in name:
-            owner_name, _, rest = name.partition("/")
-            if rest:
-                owner = (
-                    await self.session.exec(
-                        select(Principal).where(
-                            Principal.name == owner_name,
-                            Principal.kind == PrincipalType.ORG,
-                            Principal.deleted_at.is_(None),
-                        )
-                    )
-                ).first()
-                if owner is not None:
-                    route = await ModelRoute.one_by_fields(
-                        self.session,
-                        {"name": rest, "owner_principal_id": owner.id},
-                    )
-                    if route is not None:
-                        return route
-        # An unprefixed name is the platform Org's namespace, matching
-        # resolve_route_targets — so attribution resolves to the same route
-        # the request was actually routed to.
-        return await ModelRoute.one_by_fields(
-            self.session,
-            {"name": name, "owner_principal_id": platform_principal_id()},
-        )
+        return await self._route_by_request_name(name)
 
     async def update(
         self,
