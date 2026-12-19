@@ -381,17 +381,33 @@ class ScheduleCandidatesSelector(ABC):
         """
         pass
 
+    async def _load_pretrained_config(self, workers: List[Worker]):
+        # Implicit vLLM placement can use the engine reservation even when
+        # model metadata cannot be fetched or the architecture is unknown.
+        optional = not self._model.backend and self._backend_family == BackendEnum.VLLM
+        try:
+            config = await get_pretrained_config_with_workers(
+                self._model,
+                workers,
+                backend_family=self._backend_family,
+            )
+        except (ValueError, OSError) as exc:
+            if not optional:
+                raise
+            logger.warning(
+                "Continuing implicit vLLM placement without model metadata (%s).",
+                type(exc).__name__,
+            )
+            config = None
+        return {} if optional and config is None else config
+
     async def _init_model_parameters(self, workers: List[Worker]):
         if is_omni_model(self._model, backend_family=self._backend_family):
             # Current model parameters are for llm-like models.
             return
 
         try:
-            pretrained_config = await get_pretrained_config_with_workers(
-                self._model,
-                workers,
-                backend_family=self._backend_family,
-            )
+            pretrained_config = await self._load_pretrained_config(workers)
             self._pretrained_config = pretrained_config
 
             self._model_params.from_model_pretrained_config(
@@ -437,6 +453,17 @@ class ScheduleCandidatesSelector(ABC):
                 self._gpu_count = world_size or default_manual_gpu_count(
                     model, backend_family=self._backend_family
                 )
+            # Placement can run before metadata evaluation has sized the pool.
+            elif (
+                not self._gpu_count
+                and world_size
+                and not model.backend
+                and self._backend_family == BackendEnum.VLLM
+                and not should_skip_gpu_count_check(
+                    model, backend_family=self._backend_family
+                )
+            ):
+                self._gpu_count = world_size
             self._gpu_count = self._gpu_count or len(selector.gpu_ids)
 
         # Only explicit GPU IDs allow manual world-size exceptions.

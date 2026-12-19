@@ -4,6 +4,7 @@ from itertools import accumulate
 import logging
 from math import ceil
 import re
+import shlex
 from typing import Dict, List, Optional, Tuple
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.resource_view import ResourceView
@@ -57,7 +58,10 @@ from gpustack.config import Config
 from gpustack.utils.command import (
     find_bool_parameter,
     find_parameter,
+    flatten_to_argv,
 )
+from gpustack.utils.context_length import explicit_memory_utilization
+from gpustack.utils.template import deployment_variables, placeholders, render
 from gpustack.utils.unit import byte_to_gib
 from gpustack.validation.pd.roles import validate_managed_pd_topology
 from gpustack.utils.vllm_topology import (
@@ -89,6 +93,25 @@ def parse_model_size_by_name(model_name: str) -> int:
         return int(size_in_billions * 1e9)
     else:
         raise ValueError(f"Cannot parse model size from model name: {model_name}")
+
+
+def declared_vllm_arguments(model: Model) -> List[str]:
+    """Read the command and trailing parameters in Worker launch order."""
+    command = getattr(model, "run_command", None) or ""
+    if command and model.env:
+        # Placement variables override env on the Worker and are unknown here.
+        variables = {key: "{{" + key + "}}" for key in placeholders(command)}
+        reserved = deployment_variables()
+        variables.update({k: v for k, v in model.env.items() if k not in reserved})
+        command = render(command, variables)
+    # The Worker uses shlex for the rendered command and flattens only the
+    # separate backend_parameters entries with JSON and continuation handling.
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        # A malformed command must not hide valid backend parameters.
+        tokens = []
+    return tokens + flatten_to_argv(model.backend_parameters)
 
 
 class VLLMResourceFitSelector(ScheduleCandidatesSelector):
@@ -210,6 +233,13 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             self._gpu_memory_utilization = 0
 
         self._gpu_memory_utilization_parameter_name = "gpu-memory-utilization"
+        if not model.backend:
+            fraction = explicit_memory_utilization(
+                declared_vllm_arguments(model), self._backend_family, tokenized=True
+            )
+            if fraction is not None:
+                self._gpu_memory_utilization = fraction
+            return
         gmu = find_parameter(
             model.backend_parameters, [self._gpu_memory_utilization_parameter_name]
         )

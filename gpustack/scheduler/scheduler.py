@@ -59,6 +59,9 @@ from gpustack.policies.candidate_selectors.instance_type_whole_card_selector imp
 from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector import (
     CustomBackendResourceFitSelector,
 )
+from gpustack.policies.candidate_selectors.vllm_resource_fit_selector import (
+    declared_vllm_arguments,
+)
 from gpustack.policies.omni_profiles import (
     declared_omni_arguments,
     parse_explicit_omni_parallelism,
@@ -113,6 +116,7 @@ from gpustack.schemas.models import (
     get_backend,
     find_role,
     is_gguf_model,
+    is_llm_model,
     DistributedServerCoordinateModeEnum,
     is_omni_model,
     is_image_or_video_model,
@@ -164,6 +168,7 @@ from gpustack.server.services import (
     ModelFileService,
 )
 from gpustack.utils.command import (
+    find_bool_parameter,
     find_last_parameter,
     find_parameter,
 )
@@ -1713,6 +1718,19 @@ def _cards_per_member(model: Model, *, backend_family: Optional[str] = None) -> 
     return max(int(world_size or 1), 1)
 
 
+def _uses_vllm_selector(model: Model, family: str) -> bool:
+    """Only non-Omni LLMs opt into vLLM scheduling by default."""
+    if family != BackendEnum.VLLM:
+        return False
+    if model.backend:
+        return True
+    if not is_llm_model(model) or is_omni_model(model, backend_family=family):
+        return False
+    return not find_bool_parameter(
+        declared_vllm_arguments(model), ["omni"], last_wins=True, tokenized=True
+    )
+
+
 def build_candidate_selector(
     config: Config,
     model: Model,
@@ -1813,7 +1831,7 @@ def build_candidate_selector(
             backend_family=family,
             families_by_owner=families_by_owner,
         )
-    if model.backend and family == BackendEnum.VLLM:
+    if _uses_vllm_selector(model, family):
         return VLLMResourceFitSelector(
             config,
             model,
@@ -2561,7 +2579,9 @@ async def find_candidate(
             families_by_owner=families_by_owner,
         )
     except Exception as e:
-        return None, [f"Failed to initialize {model.backend} candidates selector: {e}"]
+        backend = get_backend(model)
+        name = getattr(backend, "value", backend)
+        return None, [f"Failed to initialize {name} candidates selector: {e}"]
 
     # Select candidates.
     candidates = await candidates_selector.select_candidates(
@@ -2916,9 +2936,8 @@ async def _evaluate_pretrained_config_core(
                 backend_family=prefill_family,
             )
         except ValueError as e:
-            # Skip value error exceptions and defaults to LLM catagory for certain cases.
             if should_skip_architecture_check(effective):
-                model.categories = model.categories or [CategoryEnum.LLM]
+                _apply_missing_architecture_defaults(model, family)
                 return True
 
             if raise_raw:
@@ -3144,6 +3163,12 @@ def get_vllm_override_architectures(
     return []
 
 
+def _apply_missing_architecture_defaults(model: Union[Model, ModelSpec], family: str):
+    model.categories = model.categories or [CategoryEnum.LLM]
+    if not model.backend and _uses_vllm_selector(model, family):
+        set_model_gpus_per_replica(model, backend_family=family)
+
+
 def should_skip_architecture_check(model: Model) -> bool:
     """
     Check if the model should skip architecture check.
@@ -3202,7 +3227,11 @@ def _backend_world_size(model, backend_family):
         BackendEnum.ASCEND_MINDIE: AscendMindIEResourceFitSelector,
         BackendEnum.SGLANG: SGLangResourceFitSelector,
     }.get(family)
-    if selector and model.backend and model.backend_parameters:
+    if (
+        selector
+        and model.backend_parameters
+        and (model.backend or _uses_vllm_selector(model, family))
+    ):
         result = selector.get_world_size_from_backend_parameters(model)
         if result:
             return result[0]

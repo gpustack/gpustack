@@ -399,9 +399,11 @@ def resolve_candidate_parallelism(
     return attn_tp, pp, weight_mp
 
 
-def _explicit_memory_utilization(
+def explicit_memory_utilization(
     backend_parameters: Optional[Sequence[str]],
     backend_family: Optional[str],
+    *,
+    tokenized: bool = False,
 ) -> Optional[float]:
     """Read an explicit GPU memory utilization fraction if declared in CLI args."""
     if not backend_parameters:
@@ -412,7 +414,7 @@ def _explicit_memory_utilization(
         aliases = ["mem-fraction-static", "mem_fraction_static"]
     else:
         return None
-    raw = find_last_parameter(list(backend_parameters), aliases)
+    raw = find_last_parameter(list(backend_parameters), aliases, tokenized=tokenized)
     if raw is None:
         return None
     try:
@@ -429,7 +431,7 @@ def _resolve_memory_utilization(
     backend_family: Optional[str],
 ) -> float:
     """Resolve the engine's GPU memory utilization fraction for raw slice VRAM."""
-    explicit = _explicit_memory_utilization(backend_parameters, backend_family)
+    explicit = explicit_memory_utilization(backend_parameters, backend_family)
     return explicit if explicit is not None else 0.9
 
 
@@ -578,10 +580,10 @@ def estimate_available_kv_bytes_per_gpu(
             * _resolve_memory_utilization(backend_parameters, backend_family)
         )
     else:
-        # Selectors only inspect model.backend_parameters for utilization flags.
+        # Some selectors only inspect model.backend_parameters for utilization flags.
         # When run_command specifies a tighter utilization, clamp against the
         # physical GPU total so KV sizing does not budget at the selector's 0.9.
-        explicit_util = _explicit_memory_utilization(backend_parameters, backend_family)
+        explicit_util = explicit_memory_utilization(backend_parameters, backend_family)
         if explicit_util is not None:
             min_physical_total = _candidate_min_physical_gpu_total(
                 candidate, workers=workers
