@@ -67,7 +67,7 @@ GPUStack 支持在已部署的基础 LLM 上挂载多个 LoRA 适配器，并为
 
 ## 步骤 2：调用 LoRA 适配器 { #step-2-invoke-a-lora-adapter }
 
-部署后，GPUStack 为每个 LoRA 适配器自动创建名称为 `<base-model-name>:<adapter-name>` 的 Model Route。本例会产生三条路由：基础模型 `qwen3-8b`，以及 `qwen3-8b:devops` 和 `qwen3-8b:medical`。LoRA 路由与基础模型自身的路由一起出现在 `Model Routes` 页面，并带有 `LoRA` 标记，便于识别。
+部署后，GPUStack 为每个 LoRA 适配器自动创建名称为 `<base-model-name>:<adapter-name>` 的 Model Route。本例会产生三条路由：基础模型 `qwen3-8b`，以及 `qwen3-8b:devops` 和 `qwen3-8b:medical`。LoRA 路由与基础模型自身的路由一起出现在 `Model Routes` 页面，并带有 `LoRA` 标记，便于识别。每条 LoRA 路由与基础模型属于同一组织；在 `default` 以外的组织中，与该组织的其他 Model Route 一样，需要带组织前缀调用（例如 `team-a/qwen3-8b:devops`）。
 
 ![截图：Model Routes 页面列出基础路由及两个 LoRA 适配器路由](../assets/tutorials/serving-with-lora-adapters/3-model-routes-list.png)
 
@@ -107,7 +107,7 @@ curl http://<your-gpustack-server>/v1/chat/completions \
 
 - **添加适配器**：编辑已部署模型并保存。已处于 `Running` 状态的实例必须重启，才会挂载并提供新适配器的服务。
 - **移除适配器**：从已部署模型中删除对应项。当没有 `Running` 实例继续使用该适配器时，GPUStack 会自动删除对应 Model Route。
-- **名称冲突**：如果两个不同基础模型的适配器名称最终生成同一个 Model Route，提交会因冲突被拒绝。重命名其中一个适配器即可解决。
+- **名称冲突**：Model Route 名称在组织内唯一。如果同一组织中两个不同基础模型的适配器名称最终生成同一个 Model Route，提交会因冲突被拒绝。重命名其中一个适配器即可解决。其他组织可以使用相同的基础模型名称和适配器名称。
 
 ## 后端兼容性与限制 { #backend-compatibility-limits }
 
