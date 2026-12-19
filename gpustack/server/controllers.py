@@ -1236,17 +1236,20 @@ class CacheServiceController:
                     self._resync_requested.set()
                 continue
             try:
+                if event.type == EventType.DELETED:
+                    # A deleted instance whose worker is still in the
+                    # desired set gets a fresh PENDING replacement row
+                    # right away instead of on the next resync pass, so
+                    # instance deletion doubles as a relaunch from
+                    # scratch. The pass goes through the id to take the
+                    # service's turn, and runs before the session below
+                    # opens so the snapshot refresh reads its result.
+                    await self._reconcile_service_by_id(service_id)
                 async with async_session() as session:
                     service = await CacheService.one_by_id(session, service_id)
                     if service is None or service.deleted_at is not None:
                         continue
                     if event.type == EventType.DELETED:
-                        # A deleted instance whose worker is still in the
-                        # desired set gets a fresh PENDING replacement row
-                        # right away instead of on the next resync pass, so
-                        # instance deletion doubles as a relaunch from
-                        # scratch.
-                        await self._reconcile_service(session, service)
                         # Deletion also invalidates engines attached to the
                         # instance (e.g. a narrowed worker_selector).
                         await self._refresh_attached_snapshots(session, service)
