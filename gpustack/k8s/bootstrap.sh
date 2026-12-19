@@ -311,10 +311,11 @@ wait_for_previous_bootstrap() {
   local previous last=""
   while :; do
     exit_if_overtaken
-    # Older Job controllers only set the unprefixed job-name label.
+    # The chart requires Kubernetes 1.30+, where Jobs set the prefixed label.
+    # Avoid listing every worker Pod on each poll.
     if ! previous=$(
       kubectl get pods --namespace "${NAMESPACE}" \
-        --selector job-name \
+        --selector batch.kubernetes.io/job-name \
         --field-selector=status.phase=Running -o json |
         jq -r --arg prefix "${BOOTSTRAP_CONFIGMAP}-" --arg current "${BOOTSTRAP_CONFIGMAP}-${RENDERED_AT}" '
           .items[]
