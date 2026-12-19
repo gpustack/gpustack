@@ -194,10 +194,10 @@ class ResourceView:
                 0,
             )
 
-            # For UMA, we need to set the gpu memory to the minimum of
-            # the calculated with max allow gpu memory and the allocatable memory.
-            if allocatable.vram:
-                allocatable.vram[0] = min(allocatable.ram, allocatable.vram[0])
+            # UMA GPU memory comes out of shared host memory, so every reported
+            # GPU is capped by what remains of it.
+            for gpu_index, vram in allocatable.vram.items():
+                allocatable.vram[gpu_index] = min(allocatable.ram, vram)
 
         logger.debug(
             f"Worker {worker.name} gpu_type {gpu_type}, "

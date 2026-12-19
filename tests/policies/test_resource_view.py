@@ -246,6 +246,29 @@ def test_gpu_grouping_uses_shared_memory_after_reservations(ram_claim, expected_
         assert groups[0][0].allocatable_vram == 45
 
 
+@pytest.mark.parametrize(
+    "devices,gpu_type,expected",
+    [
+        ([(0, "cuda")], None, {0: 60}),
+        ([(1, "cuda")], None, {1: 60}),
+        ([(0, "cuda"), (1, "cuda")], None, {0: 60, 1: 60}),
+        ([(0, "rocm"), (1, "cuda")], "cuda", {1: 60}),
+    ],
+)
+def test_unified_memory_caps_every_reported_gpu(devices, gpu_type, expected):
+    worker = _worker()
+    worker.status = WorkerStatus(
+        memory=MemoryInfo(total=100, is_unified_memory=True),
+        gpu_devices=[
+            {"index": index, "type": type_, "memory": {"total": 80}}
+            for index, type_ in devices
+        ],
+    )
+    resources = ResourceView([], {1: Allocated(ram=30, vram={})})
+
+    assert resources.allocatable(worker, gpu_type).vram == expected
+
+
 def test_scheduling_policies_require_an_explicit_resource_view():
     from gpustack.scheduler.scheduler import build_candidate_selector
     from gpustack.policies.scorers.placement_scorer import PlacementScorer

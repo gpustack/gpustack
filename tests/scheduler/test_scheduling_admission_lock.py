@@ -358,6 +358,79 @@ async def test_overcommit_candidate_skips_vram_capacity_rejection(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unified_memory,requested_gib,admitted",
+    [(True, 20, False), (True, 8, True), (False, 20, True)],
+)
+async def test_vram_admission_counts_cache_reservations_on_unified_memory(
+    monkeypatch, unified_memory, requested_gib, admitted
+):
+    from gpustack.schemas.cache_services import CacheServiceInstance
+
+    gib = 1024**3
+    worker = _vram_worker(worker_id=3, vram_gib=32)
+    worker.status.memory = MemoryInfo(total=32 * gib, is_unified_memory=unified_memory)
+    model = new_model(1, "m", replicas=1, cluster_id=1, huggingface_repo_id="org/m")
+    target = new_model_instance(7, "m-0", 1, state=ModelInstanceStateEnum.PENDING)
+    target.cluster_id = 1
+    candidate = SimpleNamespace(
+        worker=worker,
+        gpu_type="cuda",
+        gpu_indexes=[0],
+        overcommit=False,
+        computed_resource_claim=ComputedResourceClaim(vram={0: requested_gib * gib}),
+        subordinate_workers=[],
+    )
+    # A cache service committed after candidate selection holds shared memory.
+    cache = CacheServiceInstance(
+        worker_id=3,
+        cluster_id=1,
+        cache_service_id=5,
+        computed_resource_claim={"ram": 24 * gib},
+    )
+    read_cache = AsyncMock(return_value=[cache])
+    monkeypatch.setattr(CacheServiceInstance, "all_by_fields", read_cache)
+    monkeypatch.setattr(
+        scheduler.Worker, "all_by_ids", AsyncMock(return_value=[worker])
+    )
+    monkeypatch.setattr(ModelInstance, "all_by_field", AsyncMock(return_value=[target]))
+    session = SimpleNamespace(
+        rollback=AsyncMock(),
+        exec=AsyncMock(return_value=SimpleNamespace(all=lambda: [target])),
+    )
+
+    reasons = []
+    admission = await scheduler._lock_scheduling_admission(
+        session,
+        model,
+        [target],
+        {target.id: candidate},
+        instances=[target],
+        reasons=reasons,
+    )
+
+    if admitted:
+        assert admission == {target.id: target}
+        session.rollback.assert_not_awaited()
+    else:
+        assert admission is None
+        session.rollback.assert_awaited_once()
+        assert any("gpu 0 VRAM insufficient" in r for r in reasons)
+    if not unified_memory:
+        # Cache RAM cannot limit discrete VRAM, so no reservation is read.
+        read_cache.assert_not_awaited()
+        return
+    read_cache.assert_awaited_once()
+    assert read_cache.await_args.args[1] == {"cluster_id": 1}
+    (condition,) = read_cache.await_args.kwargs["extra_conditions"]
+    assert "worker_id IN (3)" in str(
+        condition.compile(
+            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+        )
+    )
+
+
+@pytest.mark.asyncio
 async def test_try_schedule_group_logs_info_with_specific_field_diff(
     monkeypatch, caplog
 ):
