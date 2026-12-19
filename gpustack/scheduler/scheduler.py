@@ -1313,8 +1313,15 @@ def _vram_reservations_fit(
     current: Sequence[ModelInstance],
     replaced: Mapping[int, object],
     *,
+    resource_view: Optional[ResourceView] = None,
     reasons: Optional[List[str]] = None,
 ) -> bool:
+    """Check requested VRAM against the locked model rows.
+
+    ``resource_view`` supplies non-model reservations, such as cache-service
+    RAM that shares unified memory; its model bindings are replaced by the
+    active ``current`` rows.
+    """
     active = [
         row
         for row in current
@@ -1322,7 +1329,11 @@ def _vram_reservations_fit(
         and getattr(row, "deleted_at", None) is None
     ]
 
-    view = ResourceView(active)
+    view = (
+        resource_view.with_model_instances(active)
+        if resource_view is not None
+        else ResourceView(active)
+    )
     for worker_id in sorted(requested_vram):
         worker = workers.get(worker_id)
         if not _worker_has_vram_capacity_info(worker):
@@ -1460,6 +1471,27 @@ def _reject_admission(reasons: Optional[List[str]], reason: str) -> None:
         reasons.append(reason)
 
 
+async def _load_vram_reservations(
+    session: AsyncSession,
+    model: Model,
+    workers: Mapping[int, Worker],
+    worker_ids: Set[int],
+) -> ResourceView:
+    """Read the non-model reservations that bound VRAM on the locked Workers.
+
+    Cache services reserve only host RAM, which limits VRAM solely on unified
+    memory, so discrete-GPU Workers need no read.
+    """
+    unified = sorted(
+        worker_id
+        for worker_id in worker_ids
+        if workers[worker_id].status.memory.is_unified_memory
+    )
+    return await load_resource_view(
+        session, [], cluster_id=model.cluster_id, worker_ids=unified
+    )
+
+
 async def _lock_scheduling_admission(
     session, model, expected, candidates, instances=None, *, reasons=None
 ):
@@ -1524,15 +1556,22 @@ async def _lock_scheduling_admission(
         )
         await session.rollback()
         return None
-    if vram_worker_ids and not _vram_reservations_fit(
-        indexed,
-        requested_vram,
-        locked,
-        candidates,
-        reasons=reasons,
-    ):
-        await session.rollback()
-        return None
+    if vram_worker_ids:
+        # Read after the Worker locks so cache reservations committed since
+        # candidate selection count against the shared memory they consume.
+        reservations = await _load_vram_reservations(
+            session, model, indexed, vram_worker_ids
+        )
+        if not _vram_reservations_fit(
+            indexed,
+            requested_vram,
+            locked,
+            candidates,
+            resource_view=reservations,
+            reasons=reasons,
+        ):
+            await session.rollback()
+            return None
     required = model_requires_managed_worker_binding(current, model.id)
     rows = {row.id: row for row in current}
     if reason := _describe_post_lock_failure(
