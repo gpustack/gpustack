@@ -2069,3 +2069,45 @@ async def test_invalid_plugins_section_names_the_row_before_rollback(
     with pytest.raises(InvalidException) as info:
         await getattr(model_routes, helper)(session, "update", row, {})
     assert "'the-row': unsupported condition" in info.value.message
+
+
+@pytest.mark.asyncio
+async def test_batch_handle_targets_rename_without_targets_keeps_targets(monkeypatch):
+    # A rename-only update carries no target list: existing targets are kept
+    # and only follow the new route name.
+    captured = _capture_target_updates(monkeypatch)
+    existing = ModelRouteTarget(
+        id=1,
+        name="r1-abcde",
+        route_name="r1",
+        route_id=1,
+        model_id=5,
+        weight=1,
+        state=TargetStateEnum.ACTIVE,
+    )
+
+    async def fake_all_by_field(session=None, field=None, value=None, **kw):
+        return [existing]
+
+    deleted = []
+
+    async def fake_delete(self, session=None, auto_commit=False):
+        deleted.append(self)
+
+    monkeypatch.setattr(ModelRouteTarget, "all_by_field", fake_all_by_field)
+    monkeypatch.setattr(ModelRouteTarget, "delete", fake_delete)
+
+    count, touched = await model_routes.batch_handle_targets(
+        session=MagicMock(),
+        route_id=1,
+        route_name="r1",
+        targets=None,
+        auto_commit=False,
+        new_route_name="r2",
+    )
+
+    assert count == 1
+    assert deleted == []
+    assert len(captured) == 1
+    assert captured[0]["route_name"] == "r2"
+    assert touched == [existing]
