@@ -205,6 +205,7 @@ class Scheduler:
             WeakValueDictionary()
         )
         self._cache_dir = None
+        self._schedule_cycle_task: Optional[asyncio.Task] = None
 
         if self._config.cache_dir is not None:
             self._cache_dir = os.path.join(self._config.cache_dir, "gguf-parser")
@@ -213,28 +214,33 @@ class Scheduler:
     async def start(self):
         """
         Start the scheduler.
+
+        Safe to call again after it raised: the schedule cycle and the periodic
+        job are started once per scheduler, and a repeated call only redoes the
+        bootstrap scan and the event subscription.
         """
 
-        try:
-            # scheduler queue.
-            asyncio.create_task(self._schedule_cycle())
+        if self._schedule_cycle_task is None:
+            try:
+                # scheduler queue.
+                self._schedule_cycle_task = asyncio.create_task(self._schedule_cycle())
 
-            # scheduler job trigger by time interval.
-            trigger = IntervalTrigger(
-                seconds=self._check_interval, timezone=timezone.utc
-            )
-            scheduler = AsyncIOScheduler(timezone=timezone.utc)
-            scheduler.add_job(
-                self._enqueue_pending_instances,
-                trigger=trigger,
-                id=self._id,
-                max_instances=1,
-            )
-            scheduler.start()
-        except Exception as e:
-            logger.error(f"Failed to start scheduler: {e}")
+                # scheduler job trigger by time interval.
+                trigger = IntervalTrigger(
+                    seconds=self._check_interval, timezone=timezone.utc
+                )
+                scheduler = AsyncIOScheduler(timezone=timezone.utc)
+                scheduler.add_job(
+                    self._enqueue_pending_instances,
+                    trigger=trigger,
+                    id=self._id,
+                    max_instances=1,
+                )
+                scheduler.start()
+            except Exception as e:
+                logger.error(f"Failed to start scheduler: {e}")
 
-        logger.info("Scheduler started.")
+            logger.info("Scheduler started.")
 
         # Bootstrap pending state once at startup; replaces the bus replay
         # of every existing instance which would flood the queue (#4794).

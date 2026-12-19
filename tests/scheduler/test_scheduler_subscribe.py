@@ -133,6 +133,46 @@ async def test_scheduler_subscribes_to_creation_and_cpu_recovery_without_replay(
 
 
 @pytest.mark.asyncio
+async def test_restarted_scheduler_starts_its_cycle_and_periodic_job_once():
+    scheduler = Scheduler(SimpleNamespace(cache_dir=None), check_interval=180)
+    subscriptions = 0
+    resubscribed = asyncio.Event()
+    forever = asyncio.Event()
+
+    async def fake_subscribe(*args, **kwargs):
+        nonlocal subscriptions
+        subscriptions += 1
+        if subscriptions == 1:
+            raise OSError("database unavailable")
+        resubscribed.set()
+        await forever.wait()
+        yield  # pragma: no cover
+
+    with (
+        patch(
+            "gpustack.scheduler.scheduler.ModelInstance.subscribe",
+            side_effect=fake_subscribe,
+        ),
+        patch.object(scheduler, "_schedule_cycle", AsyncMock()) as schedule_cycle,
+        patch.object(
+            scheduler, "_enqueue_pending_instances", AsyncMock()
+        ) as enqueue_pending,
+        patch("gpustack.scheduler.scheduler.AsyncIOScheduler") as periodic,
+    ):
+        with pytest.raises(OSError):
+            await scheduler.start()
+        task = asyncio.create_task(scheduler.start())
+        try:
+            await asyncio.wait_for(resubscribed.wait(), timeout=2)
+            schedule_cycle.assert_called_once()
+            periodic.assert_called_once()
+            assert enqueue_pending.await_count == 2
+        finally:
+            forever.set()
+            await _stop_task(task)
+
+
+@pytest.mark.asyncio
 async def test_enqueue_event_instance_evaluates_only_the_passed_instance():
     cfg = SimpleNamespace(cache_dir=None)
     scheduler = Scheduler(cfg, check_interval=180)

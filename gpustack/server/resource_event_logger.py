@@ -195,10 +195,11 @@ class ResourceEventLogger:
         # restart doesn't re-emit transitions for resources that were already
         # metered / created.
         await self._warmup_state()
-        await asyncio.gather(
-            self._run_instances(),
-            self._run_persistent_volumes(),
-        )
+        # A task group, so a subscription that raises stops the other one
+        # instead of leaving it running beside the one a restart creates.
+        async with asyncio.TaskGroup() as group:
+            group.create_task(self._run_instances())
+            group.create_task(self._run_persistent_volumes())
 
     async def _warmup_state(self) -> None:
         """Seed ``_instance_metered`` / ``_instance_created`` / ``_volume_created``
