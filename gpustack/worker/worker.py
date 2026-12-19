@@ -41,6 +41,7 @@ from gpustack.server import catalog
 from gpustack.utils.network import (
     get_first_non_loopback_ip,
     get_ifname_by_ip_hostname,
+    host_cidr,
 )
 from gpustack.client import ClientSet
 from gpustack.logging import set_worker_log_identity, setup_logging, uvicorn_log_config
@@ -415,7 +416,7 @@ class Worker:
                 self._message_client = MessageClient(
                     server_endpoint=self._config.get_server_url(),
                     client_id=uuid.UUID(self.worker_uuid()),
-                    cidrs=[f"{self.worker_ip()}/32"] if self.worker_ip() else [],
+                    cidrs=[host_cidr(self.worker_ip())] if self.worker_ip() else [],
                     unix_sockets=sockets,
                     authenticator=BearerTokenAuthenticator(
                         headers=self._clientset.headers
@@ -647,7 +648,7 @@ class Worker:
         if self._message_client:
             loop = asyncio.get_event_loop()
             asyncio.run_coroutine_threadsafe(
-                self._message_client.update_cidrs([f"{self._worker_ip}/32"]),
+                self._message_client.update_cidrs([host_cidr(self._worker_ip)]),
                 loop,
             )
 

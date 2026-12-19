@@ -68,6 +68,25 @@ HeaderRouter: TypeAlias = Callable[
 ]
 
 
+def _url_host(host: str) -> str:
+    """Bracket an IPv6 literal so it can be followed by ``:port``."""
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
+def _split_authority(authority: str) -> Tuple[Optional[str], Optional[int]]:
+    """Split a ``host:port`` authority, where an IPv6 host is bracketed.
+
+    The port is ``None`` when absent.
+
+    Raises:
+        ValueError: If the authority is malformed or its port is invalid.
+    """
+    parsed = urlparse(f"//{authority}")
+    return parsed.hostname, parsed.port
+
+
 async def _read_line(reader: asyncio.StreamReader) -> Optional[str]:
     """Read a line from the client"""
     try:
@@ -103,20 +122,16 @@ async def _handle_connect(
     """Handle CONNECT request for HTTPS tunnel"""
     logger.debug(f"[Proxy] CONNECT target: {target}")
 
-    # Parse host and port
-    if ":" in target:
-        host, port_str = target.rsplit(":", 1)
-        try:
-            port = int(port_str)
-        except ValueError:
-            await client_connection.send_error(400, "Invalid port")
-            return
-    else:
-        host = target
+    try:
+        host, port = _split_authority(target)
+    except ValueError:
+        await client_connection.send_error(400, "Invalid port")
+        return
+    if port is None:
         port = 443
 
     try:
-        target_url = f"tcp://{host}:{port}"
+        target_url = f"tcp://{_url_host(host)}:{port}"
         logger.debug(
             f"[Proxy] Connecting to {target_url} with manager: {connection_manager}"
         )
@@ -252,11 +267,12 @@ async def _handle_http(
 
     # Filter hop-by-hop headers
     filtered_headers: list[tuple[str, str]] = _filter_headers(headers)
-    host_value = f"{host}:{port}" if port != 80 else host
+    url_host = _url_host(host)
+    host_value = f"{url_host}:{port}" if port != 80 else url_host
     filtered_headers.append(('host', host_value))
 
     try:
-        target_url = f"tcp://{host}:{port}"
+        target_url = f"tcp://{url_host}:{port}"
         connection = await asyncio.wait_for(
             connection_manager.connect(target_url), timeout=30
         )
@@ -666,8 +682,12 @@ class HTTPSProxyServer:
     ) -> Optional[str]:
         """Extract target IP/hostname from request"""
         if method == "CONNECT":
-            # CONNECT target is the host:port (e.g., "example.com:443")
-            return uri.split(":")[0] if ":" in uri else uri
+            # CONNECT target is the host:port (e.g., "example.com:443" or
+            # "[2001:db8::1]:443")
+            try:
+                return _split_authority(uri)[0]
+            except ValueError:
+                return None
         elif self.header_router:
             target_ip, _ = (
                 resolved_target
