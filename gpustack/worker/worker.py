@@ -3,7 +3,7 @@ from collections import defaultdict
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 import logging
 from threading import Lock
-from typing import List, Optional, Tuple
+from typing import Optional, Tuple
 import json
 import os
 import uuid
@@ -103,12 +103,11 @@ class Worker:
     _cluster_id: Optional[int] = None
     _loop: Optional[asyncio.AbstractEventLoop] = None
     _message_client: Optional[MessageClient] = None
-    # Work left over from the last worker IP change, retried by every
-    # _check_worker_ip_change run until it succeeds. _legacy_instance_ids is
-    # None until the instances to delete have been listed.
+    # Work left over from the last worker IP change, retried in this order by
+    # every _check_worker_ip_change run until it succeeds.
+    _worker_status_pending = False
     _tunnel_cidrs_pending = False
     _legacy_instances_pending = False
-    _legacy_instance_ids: Optional[List[int]] = None
 
     def worker_ip(self) -> str:
         return self._config.worker_ip or self._worker_ip
@@ -640,9 +639,10 @@ class Worker:
         move the tunnel route to the new IP and delete legacy model instances
         so they can be recreated with the new worker IP.
 
-        Each follow-up step stays pending until it succeeds, so a step that
-        fails (e.g. while the network is still settling) is retried on the
-        next run rather than lost once the new IP has been recorded.
+        Each follow-up step stays pending until it succeeds and runs only
+        after the previous ones have, so a step that fails (e.g. while the
+        network is still settling) is retried on the next run rather than
+        lost once the new IP has been recorded.
         """
 
         new_ip, new_ifname = self._detect_worker_ip_and_ifname()
@@ -654,12 +654,20 @@ class Worker:
             old_worker_ip = self.worker_ip()
             self._worker_ip = new_ip
             self._worker_ifname = new_ifname
+            self._worker_status_pending = True
             # A statically configured IP keeps its route when only the ifname moves.
             if self.worker_ip() != old_worker_ip:
                 self._tunnel_cidrs_pending = True
             self._legacy_instances_pending = True
-            self._legacy_instance_ids = None
-            self._worker_manager.sync_worker_status()
+
+        if self._worker_status_pending:
+            # The server accepts a tunnel route only for the worker's
+            # registered IP and places replacement instances on that IP, so
+            # the other steps wait until it has stored the new one.
+            # sync_worker_status() logs its own failures.
+            if not self._worker_manager.sync_worker_status():
+                return
+            self._worker_status_pending = False
 
         if self._tunnel_cidrs_pending:
             self._update_tunnel_cidrs()
@@ -690,21 +698,20 @@ class Worker:
 
     def _delete_legacy_model_instances(self):
         """
-        Delete the model instances placed on this worker before its IP
-        changed. Deleted IDs leave the pending list, so a retry after a
-        partial failure does not delete instances recreated in the meantime.
+        Delete the model instances placed on this worker with an outdated IP
+        or interface so they are recreated with the current ones. Instances
+        already placed with the current address are kept, so neither a late
+        run nor a retry deletes instances scheduled after the change.
         """
-        if self._legacy_instance_ids is None:
-            self._legacy_instance_ids = [
-                instance.id
-                for instance in self._clientset.model_instances.list(
-                    params={"worker_id": str(self._worker_id)}
-                ).items
-            ]
-        while self._legacy_instance_ids:
+        current_address = (self.worker_ip(), self.worker_ifname())
+        for instance in self._clientset.model_instances.list(
+            params={"worker_id": str(self._worker_id)}
+        ).items:
+            if (instance.worker_ip, instance.worker_ifname) == current_address:
+                continue
+            # An instance removed in the meantime needs no cleanup.
             with suppress(exceptions.NotFoundException):
-                self._clientset.model_instances.delete(self._legacy_instance_ids[0])
-            self._legacy_instance_ids.pop(0)
+                self._clientset.model_instances.delete(instance.id)
 
     def _heartbeat(self):
         """

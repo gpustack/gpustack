@@ -66,22 +66,27 @@ class WorkerManager:
         )
         self._status_client = WorkerStatusClient(self._clientset.http_client)
 
-    def sync_worker_status(self):
+    def sync_worker_status(self) -> bool:
         """
         Should be called periodically to sync the worker node status with the server.
         It registers the worker node with the server if necessary.
+
+        Returns:
+            Whether the status was reported to the server. Failures are logged.
         """
         if self._status_client is None:
-            return
+            return False
         try:
             workerStatus = self._collector.timed_collect(self._clientset)
         except Exception as e:
             logger.error(f"Failed to collect status for worker: {e}")
-            return
+            return False
         try:
             self._status_client.create(workerStatus)
         except Exception as e:
             logger.error(f"Failed to update worker status: {e}")
+            return False
+        return True
 
     async def register_with_server(
         self,
