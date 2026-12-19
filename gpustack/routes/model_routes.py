@@ -976,6 +976,43 @@ async def create_model_route(
             )
 
 
+async def _lock_route(
+    session: AsyncSession,
+    route_id: int,
+    not_found_message: str,
+    options: Optional[List] = None,
+) -> ModelRoute:
+    """Lock a route row before any of its targets are locked or written.
+
+    Writers of routes, route targets and providers take row locks in one
+    order: the route, then its targets in id order, then providers. The
+    provider update and delete paths lock the provider's targets before the
+    provider row. Any other order lets two concurrent writers deadlock.
+
+    Callers check visibility on an unlocked read first, so a caller never
+    locks a row it cannot see.
+
+    Args:
+        session: Database session of the caller's transaction.
+        route_id: The route to lock.
+        not_found_message: Message of the 404 when the route is gone.
+        options: Loader options for the locked read.
+
+    Returns:
+        The route, reloaded under the row lock.
+    """
+    route = await ModelRoute.one_by_id(
+        session=session,
+        id=route_id,
+        for_update=True,
+        options=options,
+        refresh=True,
+    )
+    if route is None or route.deleted_at is not None:
+        raise NotFoundException(not_found_message)
+    return route
+
+
 @router.put(
     "/{id}",
     response_model=ModelRoutePublic,
@@ -1001,6 +1038,9 @@ async def update_model_route(
             not_found_message=f"ModelRoute with id '{id}' not found.",
         )
         audit.bind_owner(existing)
+        existing = await _lock_route(
+            session, id, f"ModelRoute with id '{id}' not found."
+        )
         # Names are unique within their owning Org (effective name on the
         # gateway side carries the owner-name prefix for non-platform
         # Orgs).
@@ -1084,11 +1124,7 @@ async def delete_model_route(
     request: Request = None,
 ):
     with ManagementAudit(ctx, "model_route.delete", request, id) as audit:
-        existing = await ModelRoute.one_by_id(
-            session=session,
-            id=id,
-            options=[selectinload(ModelRoute.route_targets)],
-        )
+        existing = await ModelRoute.one_by_id(session=session, id=id)
         if not existing or existing.deleted_at is not None:
             raise NotFoundException(f"ModelRoute with id '{id}' not found.")
         assert_resource_visible(
@@ -1097,6 +1133,14 @@ async def delete_model_route(
             not_found_message=f"ModelRoute with id '{id}' not found.",
         )
         audit.bind_owner(existing)
+        # The cascade below writes the route row before its targets; the
+        # route lock comes first so the targets are read after it.
+        existing = await _lock_route(
+            session,
+            id,
+            f"ModelRoute with id '{id}' not found.",
+            options=[selectinload(ModelRoute.route_targets)],
+        )
         try:
             await dispatch_route_hooks("delete", existing, None, session)
             await revoke_model_access_cache(session=session, model=existing)
@@ -1161,6 +1205,7 @@ async def add_model_route_targets(
             not_found_message=f"ModelRoute with id '{id}' not found.",
         )
         audit.bind_owner(route)
+        route = await _lock_route(session, id, f"ModelRoute with id '{id}' not found.")
         _, touched_targets = await batch_handle_targets(
             session=session,
             route_id=route.id,
@@ -1523,10 +1568,9 @@ async def validate_targets(
                 )
             fallback_index = index
         if target.provider_id is not None:
-            # Read unlocked, deliberately: the provider PUT holds its own
-            # row while it cascades target deletions, so a provider lock
-            # here (taken after the route's target-row lock) would invert
-            # the order and deadlock against it.
+            # Read unlocked: validation only needs the provider's config.
+            # Where a provider must stay put, the decision plugin locks it
+            # after the target rows, the order documented on ``_lock_route``.
             provider = await ModelProvider.one_by_id(
                 session=session, id=target.provider_id
             )
@@ -1706,6 +1750,11 @@ async def update_model_route_target(
         )
         route_owner_principal_id = parent_route.owner_principal_id
         audit.bind_tenant(route_owner_principal_id)
+        parent_route = await _lock_route(
+            session,
+            existing.route_id,
+            f"ModelRouteTarget with id '{id}' not found.",
+        )
         # don't need to update fallback_status_codes here, handled in set-fallback target
         targets = [
             ModelRouteTargetUpdateItem.model_validate(
@@ -1801,14 +1850,16 @@ async def delete_model_route_target(
             not_found_message=f"ModelRouteTarget with id '{id}' not found.",
         )
         audit.bind_owner(route)
+        route = await _lock_route(
+            session,
+            existing.route_id,
+            f"ModelRouteTarget with id '{id}' not found.",
+        )
         try:
             await dispatch_target_hooks("delete", existing, None, session)
             await existing.delete(session=session, auto_commit=False)
-            if route:
-                await _recount_route_targets(session, route)
-                await ModelRouteService(session=session).update(
-                    route, auto_commit=False
-                )
+            await _recount_route_targets(session, route)
+            await ModelRouteService(session=session).update(route, auto_commit=False)
             await session.commit()
             audit.record("committed", resource=existing)
             await _refresh_route_lb_mode(session, existing.route_id)

@@ -347,9 +347,9 @@ async def update_model_provider(
     id: int,
     input: ModelProviderUpdate,
 ):
-    # Unlocked, deliberately: the cascade below deletes target rows while
-    # this row would be held, the reverse of the target write path's order
-    # (target rows, then provider reads); locking here would deadlock.
+    # Read unlocked: the write below locks the provider's target rows before
+    # the provider row, the order documented on ``_lock_route`` in
+    # routes/model_routes.py.
     provider = await ModelProvider.one_by_id(session=session, id=id)
     assert_resource_visible(
         ctx,
@@ -410,19 +410,19 @@ async def update_model_provider(
                 existing_tokens=provider.api_tokens or [],
                 api_tokens=input.api_tokens or [],
             )
+        if len(deleted_models) > 0:
+            # Target rows are locked before the provider row is written,
+            # the order the route write paths take.
+            targets = await ModelRouteTarget.all_by_field(
+                session=session, field="provider_id", value=id, for_update=True
+            )
+            for target in targets:
+                if target.overridden_model_name in deleted_models:
+                    await target.delete(session=session, auto_commit=False)
         await provider.update(
             session=session, source=input_dict, auto_commit=len(deleted_models) == 0
         )
         if len(deleted_models) > 0:
-            routes = await ModelRouteTarget.all_by_fields(
-                session=session,
-                fields={"provider_id": id},
-                extra_conditions=[
-                    ModelRouteTarget.overridden_model_name.in_(deleted_models)
-                ],
-            )
-            for route in routes:
-                await route.delete(session=session, auto_commit=False)
             await session.commit()
     except Exception as e:
         raise InternalServerErrorException(
@@ -489,12 +489,7 @@ async def _refresh_routes_decision_image_input_best_effort(
     "/{id}",
 )
 async def delete_model_provider(session: SessionDep, ctx: TenantContextDep, id: int):
-    existing = await ModelProvider.one_by_id(
-        session=session,
-        id=id,
-        for_update=True,
-        options=[selectinload(ModelProvider.model_route_targets)],
-    )
+    existing = await ModelProvider.one_by_id(session=session, id=id)
     if not existing or existing.deleted_at is not None:
         raise NotFoundException(message=f"provider {id} not found")
     assert_resource_visible(
@@ -502,6 +497,20 @@ async def delete_model_provider(session: SessionDep, ctx: TenantContextDep, id: 
         existing,
         not_found_message=f"provider {id} not found",
     )
+    # The cascade deletes the provider's target rows, so they are locked
+    # before the provider row, the order the route write paths take.
+    await ModelRouteTarget.all_by_field(
+        session=session, field="provider_id", value=id, for_update=True
+    )
+    existing = await ModelProvider.one_by_id(
+        session=session,
+        id=id,
+        for_update=True,
+        options=[selectinload(ModelProvider.model_route_targets)],
+        refresh=True,
+    )
+    if not existing or existing.deleted_at is not None:
+        raise NotFoundException(message=f"provider {id} not found")
     # A decision-service provider pinned by a route's decision policy would
     # leave the route rendering a dangling providerId after deletion. The
     # row lock above serializes this check with the route-write path:
