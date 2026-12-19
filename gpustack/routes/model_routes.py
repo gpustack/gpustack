@@ -1051,6 +1051,7 @@ async def update_model_route(
                     new_route_name=input.name,
                     auto_commit=False,
                 )
+                await _recount_route_targets(session, existing)
             await ModelRouteService(session).update(
                 existing, source=input_data, auto_commit=False
             )
