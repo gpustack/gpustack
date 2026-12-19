@@ -92,7 +92,11 @@ from gpustack.server.services import WorkerService
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker
 from gpustack.schemas.clusters import Cluster
-from gpustack.utils.network import is_ipaddress
+from gpustack.utils.network import (
+    PROXY_URL_SCHEMES,
+    is_ipaddress,
+    parse_provider_url,
+)
 from kubernetes_asyncio import client as k8s_client
 from kubernetes_asyncio.client import ApiException, V1IngressTLS
 from gpustack import envs
@@ -1304,26 +1308,62 @@ def provider_proxy_name(id: int) -> str:
     return f"{provider_registry_name(id)}-proxy"
 
 
+# How each proxy scheme the write path accepts is rendered for Higress, whose
+# ParseProxyType knows http/https/socks4/socks5 only: socks5h is httpx's
+# spelling of "let the proxy resolve the name", which the gateway dials as
+# SOCKS5. The second element is the scheme's default port, so a portless
+# socks5 proxy is not dialed on the http(s) fallback.
+PROXY_BRIDGE_RENDERING = {
+    "http": ("HTTP", 80),
+    "https": ("HTTPS", 443),
+    "socks5": ("SOCKS5", 1080),
+    "socks5h": ("SOCKS5", 1080),
+}
+
+
+def _authority_host(host: str) -> str:
+    """A host as it appears in an authority: an IPv6 literal keeps brackets."""
+    return f"[{host}]" if ":" in host else host
+
+
 def provider_registry(provider: ModelProvider) -> Optional[McpBridgeRegistry]:
-    provider_url = provider.config.get_base_url()
-    if provider_url is None:
+    try:
+        # get_base_url() re-parses an operator-supplied endpoint itself
+        # (openaiCustomUrl, claudeCustomUrl), so a malformed legacy value
+        # raises here rather than in parse_provider_url.
+        provider_url = provider.config.get_base_url()
+        if provider_url is None:
+            return None
+        result = parse_provider_url(provider_url, "provider URL")
+    except ValueError as e:
+        # An unrenderable endpoint yields no registry. None is the controller's
+        # existing "remove it" signal, so one provider cannot abort the pass
+        # that renders every other provider's registry.
+        logger.warning(
+            f"Skipping provider {provider.name} ({provider.id}): {e}. "
+            "Update the provider to restore its gateway registry."
+        )
         return None
-    result = urlparse(url=provider_url)
     protocol = "http" if result.scheme == "http" else "https"
     port = 443 if protocol == "https" else 80
     registry_type = (
         "static" if result.hostname and is_ipaddress(result.hostname) else "dns"
     )
     if registry_type == "static":
-        domain = result.netloc
-        if result.port is None:
-            domain = f"{domain}:{port}"
+        # Build the authority from the parsed parts: netloc would keep a legacy
+        # row's userinfo and render "host::80" for a trailing-colon URL.
+        domain = f"{_authority_host(result.hostname)}:{result.port or port}"
     else:
         domain = result.hostname
         if result.port is not None:
             port = result.port
     registry_name = provider_registry_name(provider.id)
-    proxyName = f"{registry_name}-proxy" if provider.proxy_url else None
+    # Take the proxy name from the same decision provider_proxy makes, not
+    # from proxy_url: naming a proxy this pass refuses to render would leave
+    # the registry pointing at an entry nobody creates. Its own warning is
+    # suppressed because callers that need the proxy render it themselves.
+    proxy = provider_proxy(provider, log_warning=False)
+    proxyName = proxy.name if proxy is not None else None
     return McpBridgeRegistry(
         domain=domain,
         port=port,
@@ -1334,21 +1374,39 @@ def provider_registry(provider: ModelProvider) -> Optional[McpBridgeRegistry]:
     )
 
 
-def provider_proxy(provider: ModelProvider) -> Optional[McpBridgeProxy]:
-    if provider.proxy_url is None:
+def provider_proxy(
+    provider: ModelProvider, log_warning: bool = True
+) -> Optional[McpBridgeProxy]:
+    if not provider.proxy_url:
+        # Empty is how the write path stores "no proxy" (validate_provider only
+        # parses a truthy value), so it must not warn on every pass.
         return None
-    proxy_url = urlparse(provider.proxy_url)
-    scheme = proxy_url.scheme
-    port = proxy_url.port
-    if port is None:
-        port = 443 if scheme == "https" else 80
+    try:
+        proxy_url = parse_provider_url(
+            provider.proxy_url,
+            "proxy_url",
+            PROXY_URL_SCHEMES,
+            allow_credentials=True,
+        )
+    except ValueError as e:
+        if log_warning:
+            logger.warning(
+                f"Skipping proxy for provider {provider.name} ({provider.id}): {e}. "
+                "Traffic for this provider will go direct until the proxy URL "
+                "is fixed."
+            )
+        return None
+    # parse_provider_url() only accepts PROXY_URL_SCHEMES, which this maps.
+    proxy_type, port = PROXY_BRIDGE_RENDERING[proxy_url.scheme]
+    if proxy_url.port is not None:
+        port = proxy_url.port
     # timeout in seconds
     connection_timeout = provider.proxy_timeout or 5
     return McpBridgeProxy(
         name=provider_proxy_name(provider.id),
-        serverAddress=proxy_url.hostname,
+        serverAddress=_authority_host(proxy_url.hostname),
         serverPort=port,
-        type=scheme.upper(),
+        type=proxy_type,
         # convert to milliseconds
         connectTimeout=connection_timeout * 1000,
     )
