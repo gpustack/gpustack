@@ -1,7 +1,13 @@
+import threading
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+from prometheus_client import CollectorRegistry, generate_latest
 from prometheus_client.core import GaugeMetricFamily
+import pytest
 
+from gpustack.utils.task import run_periodically
+from gpustack.worker import exporter as exporter_module
 from gpustack.worker.exporter import MetricExporter
 
 
@@ -80,3 +86,57 @@ def test_worker_metric_families_use_the_gpustack_prefix():
     gpu_info = families["gpustack:worker_node_gpu"]
     assert [s.name for s in gpu_info.samples] == ["gpustack:worker_node_gpu_info"]
     assert gpu_info.samples[0].labels["gpu_name"] == "NVIDIA A100"
+
+
+@pytest.fixture
+def served_exporter(monkeypatch):
+    """An exporter whose registries are isolated and whose uvicorn server is
+    mocked, so start() never binds a port."""
+    monkeypatch.setattr(exporter_module, "raw_registry", CollectorRegistry())
+    monkeypatch.setattr(exporter_module, "unified_registry", CollectorRegistry())
+    monkeypatch.setattr(exporter_module, "setup_logging", lambda: None)
+    server = MagicMock()
+    monkeypatch.setattr(exporter_module.uvicorn, "Server", server)
+    exporter = _exporter(
+        cache={
+            "unified": {"u": GaugeMetricFamily("unified_sample", "d", value=1)},
+            "raw": {"r": GaugeMetricFamily("raw_sample", "d", value=2)},
+        }
+    )
+    exporter.collect_worker_metrics = lambda: iter(())
+    return exporter, server.return_value
+
+
+def test_server_startup_exit_is_retried(served_exporter):
+    """uvicorn calls sys.exit() when it cannot start, e.g. when the metrics
+    port is already in use. The periodic runner must keep retrying instead of
+    letting SystemExit end the exporter thread."""
+    exporter, server = served_exporter
+    stop = threading.Event()
+    outcomes = iter([SystemExit(1), None])
+
+    def run():
+        error = next(outcomes)
+        if error is not None:
+            raise error
+        stop.set()
+
+    server.run.side_effect = run
+
+    run_periodically(exporter.start, interval=0, stop_event=stop)
+
+    assert server.run.call_count == 2
+
+
+def test_repeated_starts_publish_each_sample_once(served_exporter):
+    """Retried starts share the module-level registries, so each collector is
+    registered once and every sample appears once per scrape."""
+    exporter, server = served_exporter
+
+    for _ in range(3):
+        exporter.start()
+
+    unified = generate_latest(exporter_module.unified_registry).decode()
+    raw = generate_latest(exporter_module.raw_registry).decode()
+    assert unified.count("unified_sample 1.0") == 1
+    assert raw.count("raw_sample 2.0") == 1
