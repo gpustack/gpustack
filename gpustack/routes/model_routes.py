@@ -1257,7 +1257,7 @@ async def update_model_route(
             input_data["meta"] = _merge_meta_update(existing.meta, input_data["meta"])
         touched_targets = []
         try:
-            if input.targets is not None or input.name != existing.name:
+            if input.targets is not None:
                 _, touched_targets = await batch_handle_targets(
                     session=session,
                     route_id=existing.id,
@@ -1268,6 +1268,21 @@ async def update_model_route(
                     route_owner_principal_id=existing.owner_principal_id,
                 )
                 await _recount_route_targets(session, existing)
+            elif input.name != existing.name:
+                # Rename only: keep every target and carry the new route name.
+                existing_targets = await ModelRouteTarget.all_by_field(
+                    session=session,
+                    field="route_id",
+                    value=existing.id,
+                    for_update=True,
+                )
+                touched_targets = await update_model_route_targets(
+                    session=session,
+                    targets=[],
+                    existing_target_map={t.id: t for t in existing_targets},
+                    new_route_name=input.name,
+                    auto_commit=False,
+                )
             await ModelRouteService(session).update(
                 existing, source=input_data, auto_commit=False
             )
@@ -1486,7 +1501,7 @@ async def batch_handle_targets(
     session: AsyncSession,
     route_id: int,
     route_name: str,
-    targets: Optional[List[ModelRouteTargetUpdateItem]],
+    targets: List[ModelRouteTargetUpdateItem],
     auto_commit: bool = True,
     new_route_name: Optional[str] = None,
     route_owner_principal_id: Optional[int] = None,
@@ -1499,22 +1514,6 @@ async def batch_handle_targets(
     )
     target_count = len(existing_targets)
     existing_target_map = {target.id: target for target in existing_targets}
-    if targets is None:
-        # No target list supplied: keep every existing target and only
-        # propagate the route rename to them.
-        try:
-            renamed = await update_model_route_targets(
-                session=session,
-                targets=[],
-                existing_target_map=existing_target_map,
-                new_route_name=new_route_name,
-                auto_commit=auto_commit,
-            )
-        except Exception as e:
-            raise InternalServerErrorException(
-                f"Failed to batch handle ModelRouteTargets: {e}"
-            )
-        return target_count, renamed
     invalid_target_ids = [
         target.id
         for target in targets
