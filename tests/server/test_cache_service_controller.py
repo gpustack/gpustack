@@ -1814,6 +1814,79 @@ async def test_instance_delete_reconcile_waits_for_the_service_turn(monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event",
+    [
+        Event(type=EventType.DELETED, data=_instance()),
+        Event(
+            type=EventType.UPDATED,
+            data=_instance(state=CacheServiceStateEnum.RUNNING),
+            changed_fields={
+                "state": (CacheServiceStateEnum.STARTING, CacheServiceStateEnum.RUNNING)
+            },
+        ),
+    ],
+    ids=["deleted", "state-changed"],
+)
+async def test_instance_event_refresh_reads_after_its_reconcile(monkeypatch, event):
+    """An instance event that re-runs the service's reconcile refreshes the
+    attached snapshots in a session opened after that pass: the pass commits
+    in a session of its own, and a transaction begun before it would keep a
+    REPEATABLE READ snapshot (MySQL/OceanBase) that predates its writes."""
+    service = _service()
+    log = []
+
+    class _LoggedSessionCtx:
+        async def __aenter__(self):
+            session = MagicMock()
+            log.append(("open", session))
+            return session
+
+        async def __aexit__(self, *exc):
+            return False
+
+    async def reconcile(session, reconciled):
+        log.append(("reconcile", session))
+
+    async def refresh(session, refreshed):
+        log.append(("refresh", session))
+
+    async def events(**kwargs):
+        yield event
+
+    provider = SimpleNamespace(components={"store": object()})
+    monkeypatch.setattr(
+        cache_service_controller, "get_cache_provider", _fake_lookup(provider)
+    )
+    monkeypatch.setattr(cache_service_controller, "async_session", _LoggedSessionCtx)
+    monkeypatch.setattr(
+        cache_service_controller.CacheService,
+        "one_by_id",
+        AsyncMock(return_value=service),
+    )
+    monkeypatch.setattr(
+        cache_service_controller.CacheServiceInstance, "subscribe", events
+    )
+    controller = CacheServiceController(MagicMock())
+    monkeypatch.setattr(controller, "_reconcile_service", reconcile)
+    monkeypatch.setattr(controller, "_sync_service_aggregate", AsyncMock())
+    monkeypatch.setattr(controller, "_refresh_attached_snapshots", refresh)
+
+    await controller._watch_instances()
+
+    steps = [step for step, _ in log]
+    assert steps.count("reconcile") == 1
+    assert steps.count("refresh") == 1
+    refresh_session = log[steps.index("refresh")][1]
+    opened_at = next(
+        index
+        for index, (step, session) in enumerate(log)
+        if step == "open" and session is refresh_session
+    )
+    assert opened_at > steps.index("reconcile")
+
+
+@pytest.mark.asyncio
 async def test_a_pool_smaller_than_asked_for_says_so(monkeypatch):
     """A component takes one worker per replica, so a cluster with fewer
     matching workers runs a smaller pool. It serves — and the service
