@@ -1025,7 +1025,7 @@ async def update_model_route(
             input_data["meta"] = _merge_meta_update(existing.meta, input_data["meta"])
         touched_targets = []
         try:
-            if input.targets is not None or input.name != existing.name:
+            if input.targets is not None:
                 _, touched_targets = await batch_handle_targets(
                     session=session,
                     route_id=existing.id,
@@ -1034,6 +1034,22 @@ async def update_model_route(
                     auto_commit=False,
                     new_route_name=input.name if input.name != existing.name else None,
                     route_owner_principal_id=existing.owner_principal_id,
+                )
+                await _recount_route_targets(session, existing)
+            elif input.name != existing.name:
+                # Rename only: keep every target and carry the new route name.
+                existing_targets = await ModelRouteTarget.all_by_field(
+                    session=session,
+                    field="route_id",
+                    value=existing.id,
+                    for_update=True,
+                )
+                touched_targets = await update_model_route_targets(
+                    session=session,
+                    targets=[],
+                    existing_target_map={t.id: t for t in existing_targets},
+                    new_route_name=input.name,
+                    auto_commit=False,
                 )
                 await _recount_route_targets(session, existing)
             await ModelRouteService(session).update(
