@@ -73,8 +73,11 @@ def _stubs(monkeypatch):
         "seen": seen,
     }
 
-    async def provider_by_id(session, id, for_update=False, options=None):
+    async def provider_by_id(session, id, for_update=False, options=None, **kwargs):
         return state["provider"]
+
+    async def provider_targets(session, field, value, for_update=False, **kwargs):
+        return []
 
     async def all_policies(session, fields=None):
         rows = list(state["policies"])
@@ -102,6 +105,7 @@ def _stubs(monkeypatch):
     state["target_route_ids"] = target_route_ids
 
     monkeypatch.setattr(route_module.ModelProvider, "one_by_id", provider_by_id)
+    monkeypatch.setattr(route_module.ModelRouteTarget, "all_by_field", provider_targets)
     monkeypatch.setattr(route_module.CapabilityPolicy, "all_by_fields", all_policies)
     monkeypatch.setattr(route_module.ModelRoute, "all_by_fields", all_routes)
     monkeypatch.setattr(

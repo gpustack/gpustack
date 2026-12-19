@@ -530,14 +530,14 @@ class TestTypeTransition:
         async def do_update(self, source=None, **kw):
             self.models = [ProviderModel(**m) for m in source["models"]]
 
-        async def no_targets(cls, session, fields=None, extra_conditions=None, **kw):
+        async def no_targets(cls, session, field, value, for_update=False, **kw):
             return []
 
         refresh = AsyncMock()
         monkeypatch.setattr(ModelProvider, "one_by_id", classmethod(one_by_id))
         monkeypatch.setattr(ModelProvider, "update", do_update)
         monkeypatch.setattr(
-            mrt.ModelRouteTarget, "all_by_fields", classmethod(no_targets)
+            mrt.ModelRouteTarget, "all_by_field", classmethod(no_targets)
         )
         monkeypatch.setattr(
             route_module, "provider_target_route_ids", AsyncMock(return_value=[3])
@@ -617,13 +617,11 @@ class TestTypeTransition:
         monkeypatch.setattr(route_module, "provider_target_route_ids", route_ids)
         import gpustack.schemas.model_routes as mrt
 
-        async def no_doomed_targets(
-            cls, session, fields=None, extra_conditions=None, **kw
-        ):
+        async def no_doomed_targets(cls, session, field, value, for_update=False, **kw):
             return []
 
         monkeypatch.setattr(
-            mrt.ModelRouteTarget, "all_by_fields", classmethod(no_doomed_targets)
+            mrt.ModelRouteTarget, "all_by_field", classmethod(no_doomed_targets)
         )
         check = AsyncMock()
         refresh = AsyncMock()
@@ -653,9 +651,6 @@ class TestTypeTransition:
         check.assert_awaited_once_with(session, [3])
         assert lookups == [None, ["gpt-y"]]
         refresh.assert_awaited_once_with(session, [1, 3])
-        # The provider row is read unlocked: the cascade below deletes the
-        # target rows while it would be held, the reverse of the target
-        # write path's lock order.
         assert provider.config.type == ModelProviderTypeEnum.GPUSTACK_LB_TYPESAFE
 
     @pytest.mark.asyncio
