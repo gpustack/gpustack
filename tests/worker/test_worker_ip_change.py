@@ -1,0 +1,121 @@
+import asyncio
+import uuid
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from gpustack.api.exceptions import NotFoundException
+from gpustack.websocket_proxy.message_client import MessageClient
+from gpustack.worker import worker as worker_module
+
+OLD_IP, NEW_IP = "192.0.2.4", "192.0.2.5"
+
+
+def _instances(*ids):
+    return SimpleNamespace(items=[SimpleNamespace(id=i) for i in ids])
+
+
+def _tunnel_worker(detected, static_ip=None):
+    """A tunnel-mode worker whose IP detection returns ``detected``."""
+    worker = worker_module.Worker.__new__(worker_module.Worker)
+    worker._config = SimpleNamespace(worker_ip=static_ip, worker_ifname=None)
+    worker._worker_ip = None if static_ip else OLD_IP
+    worker._worker_ifname = "eth0"
+    worker._worker_id = 1
+    worker._worker_manager = MagicMock()
+    worker._clientset = MagicMock()
+    worker._clientset.model_instances.list.return_value = _instances(11, 12)
+    worker._message_client = MessageClient(
+        "http://127.0.0.1:1", uuid.uuid4(), cidrs=[f"{static_ip or OLD_IP}/32"]
+    )
+    worker._loop = asyncio.get_running_loop()
+    worker._detect_worker_ip_and_ifname = lambda: detected
+    return worker
+
+
+def _deleted_ids(worker):
+    delete = worker._clientset.model_instances.delete
+    return [call.args[0] for call in delete.call_args_list]
+
+
+async def _check_from_thread(worker):
+    # Periodic checks run in a thread that has no event loop of its own.
+    await asyncio.to_thread(worker._check_worker_ip_change)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "static_ip, detected, expected_cidrs",
+    [
+        (None, (NEW_IP, "eth0"), [f"{NEW_IP}/32"]),
+        # A statically configured IP keeps its route when only the ifname moves.
+        (OLD_IP, (None, "eth1"), [f"{OLD_IP}/32"]),
+    ],
+)
+async def test_ip_change_moves_tunnel_route_and_deletes_legacy_instances(
+    static_ip, detected, expected_cidrs
+):
+    worker = _tunnel_worker(detected, static_ip=static_ip)
+
+    await _check_from_thread(worker)
+
+    assert worker._message_client._client_info.cidrs == expected_cidrs
+    worker._worker_manager.sync_worker_status.assert_called_once()
+    assert _deleted_ids(worker) == [11, 12]
+
+
+@pytest.mark.asyncio
+async def test_failed_tunnel_update_is_retried_on_next_check():
+    worker = _tunnel_worker((NEW_IP, "eth0"))
+    client = worker._message_client
+    update_cidrs = client.update_cidrs
+    client.update_cidrs = AsyncMock(side_effect=ConnectionError("tunnel busy"))
+
+    with pytest.raises(ConnectionError):
+        await _check_from_thread(worker)
+    client.update_cidrs = update_cidrs
+    await _check_from_thread(worker)
+
+    assert client._client_info.cidrs == [f"{NEW_IP}/32"]
+    assert _deleted_ids(worker) == [11, 12]
+    worker._worker_manager.sync_worker_status.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retry_result", [None, NotFoundException("model instance not found")]
+)
+async def test_partial_instance_cleanup_is_resumed_on_next_check(retry_result):
+    worker = _tunnel_worker((NEW_IP, "eth0"))
+    model_instances = worker._clientset.model_instances
+    model_instances.delete.side_effect = [
+        None,
+        ConnectionError("unreachable"),
+        retry_result,
+    ]
+
+    with pytest.raises(ConnectionError):
+        await _check_from_thread(worker)
+    # Instance 13 replaces the deleted instance 11 and already uses the new IP.
+    model_instances.list.return_value = _instances(12, 13)
+    await _check_from_thread(worker)
+
+    assert _deleted_ids(worker) == [11, 12, 12]
+    assert worker._message_client._client_info.cidrs == [f"{NEW_IP}/32"]
+
+
+@pytest.mark.asyncio
+async def test_checks_without_a_new_ip_change_nothing():
+    worker = _tunnel_worker((NEW_IP, "eth0"))
+    await _check_from_thread(worker)
+    worker._worker_manager.reset_mock()
+    worker._clientset.reset_mock()
+    worker._message_client.update_cidrs = AsyncMock()
+
+    await _check_from_thread(worker)
+
+    worker._worker_manager.sync_worker_status.assert_not_called()
+    worker._clientset.model_instances.list.assert_not_called()
+    worker._clientset.model_instances.delete.assert_not_called()
+    worker._message_client.update_cidrs.assert_not_called()
