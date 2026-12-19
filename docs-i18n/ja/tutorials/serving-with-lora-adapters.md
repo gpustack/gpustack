@@ -67,7 +67,7 @@ GPUStack は、デプロイ済みの基盤 LLM に複数の LoRA アダプター
 
 ## 手順 2：LoRA アダプターの呼び出し { #step-2-invoke-a-lora-adapter }
 
-デプロイ後、GPUStack は各 LoRA アダプターに `<base-model-name>:<adapter-name>` 形式のモデルルートを作成します。この例では基盤の `qwen3-8b` と、`qwen3-8b:devops`、`qwen3-8b:medical` の 3 ルートになります。`Model Routes` ページでは基盤モデルのルートと並び、識別しやすい `LoRA` バッジが付きます。
+デプロイ後、GPUStack は各 LoRA アダプターに `<base-model-name>:<adapter-name>` 形式のモデルルートを作成します。この例では基盤の `qwen3-8b` と、`qwen3-8b:devops`、`qwen3-8b:medical` の 3 ルートになります。`Model Routes` ページでは基盤モデルのルートと並び、識別しやすい `LoRA` バッジが付きます。各 LoRA ルートは基盤モデルと同じ組織に属します。`default` 以外の組織では、その組織の他のモデルルートと同様に組織の接頭辞を付けて呼び出します（例：`team-a/qwen3-8b:devops`）。
 
 ![基盤ルートと 2 つの LoRA アダプタールートの一覧](../assets/tutorials/serving-with-lora-adapters/3-model-routes-list.png)
 
@@ -107,7 +107,7 @@ curl http://<your-gpustack-server>/v1/chat/completions \
 
 - **追加**：デプロイ済みモデルを編集・保存します。すでに `Running` のインスタンスでは、再起動後に新しいアダプターがマウント・提供されます。
 - **削除**：モデル設定から該当項目を削除します。使用する `Running` インスタンスがなくなったら、対応するモデルルートを自動削除します。
-- **名前の競合**：異なる基盤モデルのアダプターが同じモデルルート名になる場合、保存は競合エラーで拒否されます。どちらかのアダプターを改名してください。
+- **名前の競合**：モデルルート名は組織内で一意です。同じ組織の異なる基盤モデルのアダプターが同じモデルルート名になる場合、保存は競合エラーで拒否されます。どちらかのアダプターを改名してください。他の組織では同じ基盤モデル名とアダプター名を使用できます。
 
 
 ## バックエンドの互換性と制限 { #backend-compatibility-limits }

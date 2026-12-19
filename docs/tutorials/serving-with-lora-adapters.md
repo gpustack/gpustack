@@ -63,7 +63,7 @@ Both adapters declare `Qwen/Qwen3-8B` as their base model. This is a hard requir
 
 ## Step 2: Invoke a LoRA Adapter
 
-After deployment, GPUStack automatically creates a Model Route for each LoRA adapter, named `<base-model-name>:<adapter-name>`. In this tutorial that yields three routes — the base `qwen3-8b`, plus `qwen3-8b:devops` and `qwen3-8b:medical`. Each LoRA route appears alongside the base model's own Model Route on the `Model Routes` page and is tagged with a `LoRA` badge for easy identification.
+After deployment, GPUStack automatically creates a Model Route for each LoRA adapter, named `<base-model-name>:<adapter-name>`. In this tutorial that yields three routes — the base `qwen3-8b`, plus `qwen3-8b:devops` and `qwen3-8b:medical`. Each LoRA route appears alongside the base model's own Model Route on the `Model Routes` page and is tagged with a `LoRA` badge for easy identification. Each LoRA route belongs to the base model's organization; outside the `default` organization it is addressed with the organization prefix, like the organization's other Model Routes (for example, `team-a/qwen3-8b:devops`).
 
 ![Screenshot: Model Routes page listing the base route and both LoRA adapter routes](../assets/tutorials/serving-with-lora-adapters/3-model-routes-list.png)
 
@@ -103,7 +103,7 @@ You can adjust the LoRA configuration after the deployment is created:
 
 - **Add an adapter**: Edit the deployed model and save. Instances already in the `Running` state must be restarted before the newly added adapter is mounted and served.
 - **Remove an adapter**: Delete the corresponding entry from the deployed model. GPUStack automatically removes the matching Model Route once no `Running` instance is still using the adapter.
-- **Name conflicts**: If two different base models add adapters whose names resolve to the same Model Route, submission is rejected with a conflict error. Rename one of the adapters to recover.
+- **Name conflicts**: Model Route names are unique within an organization. If two different base models in the same organization add adapters whose names resolve to the same Model Route, submission is rejected with a conflict error. Rename one of the adapters to recover. Other organizations can use the same base model and adapter names.
 
 
 ## Backend Compatibility & Limits
