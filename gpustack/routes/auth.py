@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 import secrets
+import zlib
 from pathlib import Path
 import httpx
 import logging
@@ -475,6 +476,62 @@ saml_router = APIRouter(dependencies=[Depends(_provider_gate(AuthProviderEnum.SA
 cas_router = APIRouter(dependencies=[Depends(_provider_gate(AuthProviderEnum.CAS))])
 
 
+# Upper bound for a SAML message received through the HTTP-Redirect binding,
+# both as base64 text and once inflated to XML. Real IdP messages stay in the
+# KiB range, and even responses carrying large group lists remain well below
+# 1 MiB. The bound keeps a DEFLATE bomb (about 1000:1) sent by an
+# unauthenticated caller from expanding into gigabytes before any signature
+# is checked.
+SAML_REDIRECT_MESSAGE_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _check_saml_redirect_message_length(value: str) -> None:
+    if len(value) > SAML_REDIRECT_MESSAGE_MAX_BYTES:
+        raise BadRequestException(message="SAML message is too large")
+
+
+def _inflate_saml_redirect_message(value: str) -> bytes:
+    """Decode an HTTP-Redirect binding SAML message (base64 of raw DEFLATE)
+    into XML bytes, refusing oversized input or output.
+
+    Raises:
+        BadRequestException: The encoded message exceeds the size limit.
+        ValueError: The inflated message exceeds the size limit.
+        zlib.error: The decoded bytes are not a complete DEFLATE stream.
+    """
+    _check_saml_redirect_message_length(value)
+    return inflate_data(safe_b64decode(value), max_size=SAML_REDIRECT_MESSAGE_MAX_BYTES)
+
+
+def _check_saml_slo_message_size(query_params) -> None:
+    """Refuse an oversized HTTP-Redirect Single Logout message before
+    python3-saml sees it.
+
+    ``process_slo`` inflates ``SAMLRequest`` / ``SAMLResponse`` from the
+    query string with an unbounded ``zlib.decompress`` before checking any
+    signature, so the same message is decoded the way the toolkit does it
+    (plain ``base64.b64decode``) and inflated with a bound first.
+
+    Raises:
+        BadRequestException: An encoded message exceeds the size limit.
+        ValueError: An inflated message exceeds the size limit.
+    """
+    for key in ("SAMLRequest", "SAMLResponse"):
+        for value in query_params.getlist(key):
+            _check_saml_redirect_message_length(value)
+            try:
+                decoded = base64.b64decode(value)
+            except ValueError:
+                # The toolkit cannot decode it either, so never inflates it.
+                continue
+            try:
+                inflate_data(decoded, max_size=SAML_REDIRECT_MESSAGE_MAX_BYTES)
+            except zlib.error:
+                # Not a DEFLATE stream: the toolkit falls back to the decoded
+                # bytes, which the length check already bounds.
+                continue
+
+
 async def init_saml_auth(request: Request):
     """
     Initialize SAML authentication configuration.
@@ -512,7 +569,7 @@ async def saml_callback(request: Request, session: SessionDep):
     # toolkit doesn't unwrap on its own — inflate here and re-encode.
     if request.method == "GET":
         raw = request.query_params.get("SAMLResponse", "")
-        xml_bytes = inflate_data(safe_b64decode(raw))
+        xml_bytes = _inflate_saml_redirect_message(raw)
         saml_response = base64.b64encode(xml_bytes).decode("ascii")
     else:
         form_data = await request.form()
@@ -680,6 +737,7 @@ async def saml_callback(request: Request, session: SessionDep):
 @saml_router.api_route("/saml/logout/callback", methods=["GET", "POST"])
 async def saml_logout_callback(request: Request):
     try:
+        _check_saml_slo_message_size(request.query_params)
         auth = await init_saml_auth(request)
         auth.process_slo(False)
     except Exception:

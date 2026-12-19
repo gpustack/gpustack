@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import ssl
+import zlib
 from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -9,6 +11,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.testclient import TestClient
+from starlette.datastructures import QueryParams
 from gpustack.api.exceptions import register_handlers
 from gpustack.api.auth import (
     GATEWAY_AUTH_TOKEN_HEADER,
@@ -1859,6 +1862,93 @@ async def test_saml_callback_unsigned_escape_hatch_skips_toolkit(monkeypatch, ca
         "signature verification is disabled" in rec.message.lower()
         and "production" in rec.message.lower()
         for rec in caplog.records
+    )
+
+
+def _redirect_binding(xml: bytes, level: int = 9) -> str:
+    """Encode a SAML message the HTTP-Redirect binding way: raw DEFLATE,
+    then base64."""
+    compressor = zlib.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)
+    return base64.b64encode(compressor.compress(xml) + compressor.flush()).decode()
+
+
+_SAML_LIMIT = auth_route.SAML_REDIRECT_MESSAGE_MAX_BYTES
+# A few KiB on the wire that inflates past the limit.
+_SAML_DEFLATE_BOMB = _redirect_binding(b"A" * (_SAML_LIMIT + 1))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "saml_response",
+    [
+        _SAML_DEFLATE_BOMB,
+        # Stored (level 0) blocks inflate within the limit, but the encoded
+        # message itself exceeds it.
+        _redirect_binding(b"A" * (_SAML_LIMIT * 3 // 4 + 1), level=0),
+    ],
+    ids=["inflated-too-large", "encoded-too-large"],
+)
+async def test_saml_callback_get_rejects_oversized_message(monkeypatch, saml_response):
+    """An oversized HTTP-Redirect SAMLResponse is refused before the
+    toolkit (and any signature check) sees it, through the same
+    ``auth_failed`` redirect as any other invalid response."""
+    toolkit = MagicMock()
+    monkeypatch.setattr(auth_route, "OneLogin_Saml2_Auth", toolkit)
+    request = _saml_callback_request("")
+    request.method = "GET"
+    request.query_params = QueryParams({"SAMLResponse": saml_response})
+
+    response = await auth_route.saml_callback(request=request, session=MagicMock())
+
+    assert response.status_code == 303
+    assert response.headers["location"] == auth_route.AUTH_FAILED_LOGIN_URL
+    toolkit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_saml_callback_get_passes_inflated_response_to_toolkit(monkeypatch):
+    xml = _saml_response_xml(response_signed=True, assertion_signed=False)
+    _patch_saml_auth(monkeypatch, errors=["invalid_response"])
+    request = _saml_callback_request("")
+    request.method = "GET"
+    request.query_params = QueryParams({"SAMLResponse": _redirect_binding(xml)})
+
+    with pytest.raises(UnauthorizedException):
+        await auth_route.saml_callback.__wrapped__(request=request, session=MagicMock())
+
+    req = auth_route.OneLogin_Saml2_Auth.call_args.args[0]
+    assert req["post_data"] == {"SAMLResponse": base64.b64encode(xml).decode()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query,processed",
+    [
+        ({"SAMLResponse": _SAML_DEFLATE_BOMB}, False),
+        ({"SAMLRequest": _SAML_DEFLATE_BOMB}, False),
+        ({"SAMLResponse": _redirect_binding(b"<samlp:LogoutResponse/>")}, True),
+        # Not DEFLATE-compressed: the toolkit falls back to the raw bytes.
+        ({"SAMLResponse": base64.b64encode(b"<samlp:LogoutResponse/>").decode()}, True),
+    ],
+    ids=["response-bomb", "request-bomb", "deflated", "not-deflated"],
+)
+async def test_saml_logout_callback_bounds_redirect_message(
+    monkeypatch, query, processed
+):
+    """python3-saml inflates SLO messages without a size limit, so an
+    oversized one must never reach ``process_slo``; the local session is
+    still cleared either way."""
+    saml_auth = MagicMock()
+    monkeypatch.setattr(auth_route, "init_saml_auth", AsyncMock(return_value=saml_auth))
+    request = MagicMock()
+    request.query_params = QueryParams(query)
+
+    response = await auth_route.saml_logout_callback(request)
+
+    assert saml_auth.process_slo.called is processed
+    assert any(
+        cookie.startswith(f"{SESSION_COOKIE_NAME}=")
+        for cookie in response.headers.getlist("set-cookie")
     )
 
 
