@@ -1180,3 +1180,74 @@ async def test_peer_forwarding_reaches_worker_address(address, url_host):
     assert echoed == b'ping'
     assert lookups == [address]
     assert targets == [f'tcp://{url_host}:10150']
+
+
+_MALFORMED_CONNECT_TARGETS = [
+    '10.0.0.5:10150/bad',
+    '10.0.0.5:10150?q=1',
+    '10.0.0.5:10150#frag',
+    'user@10.0.0.5:10150',
+    ':10150',
+    '10.0.0.5:',
+    '10.0.0.5:99999',
+    'fd00::10:10150',
+    '[fd00::10]x:10150',
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('target', _MALFORMED_CONNECT_TARGETS)
+async def test_malformed_connect_target_is_rejected_before_route_lookup(
+    monkeypatch, target
+):
+    from unittest.mock import AsyncMock, MagicMock
+    from gpustack.websocket_proxy import proxy_server as module
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(f'CONNECT {target} HTTP/1.1\r\n\r\n'.encode())
+    reader.feed_eof()
+    connection = MagicMock(send_error=AsyncMock(), close=AsyncMock())
+    monkeypatch.setattr(module, 'AsyncIOConnection', lambda **kwargs: connection)
+    getter = MagicMock()
+    proxy = HTTPSProxyServer('127.0.0.1', 0, getter)
+    await proxy._handle_client(reader, MagicMock())
+
+    getter.assert_not_called()
+    assert connection.send_error.call_args.args[0] == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('target', 'tunnel_target'),
+    [
+        ('10.0.0.5:10150', 'tcp://10.0.0.5:10150'),
+        ('10.0.0.5', 'tcp://10.0.0.5:443'),
+        ('[fd00::10]:10150', 'tcp://[fd00::10]:10150'),
+        ('[fd00::10]', 'tcp://[fd00::10]:443'),
+    ]
+    + [(target, None) for target in _MALFORMED_CONNECT_TARGETS],
+)
+async def test_connect_tunnels_only_to_a_host_and_port(target, tunnel_target):
+    from unittest.mock import AsyncMock, MagicMock
+    from gpustack.websocket_proxy.proxy_server import _handle_connect
+
+    client = MagicMock(send_error=AsyncMock())
+    manager = MagicMock(connect=AsyncMock(side_effect=OSError('unreachable')))
+    await _handle_connect(client, target, manager)
+
+    if tunnel_target is None:
+        manager.connect.assert_not_awaited()
+        client.send_error.assert_awaited_once_with(400, 'Invalid CONNECT target')
+    else:
+        manager.connect.assert_awaited_once_with(tunnel_target)
+
+
+@pytest.mark.parametrize(
+    'host',
+    ['10.0.0.5', 'fd00::10', 'fe80::1%eth0', '[fd00::10]', 'worker-1', 'not:an:ip'],
+)
+def test_tunnel_url_host_follows_format_url_host(host):
+    from gpustack.utils.network import format_url_host
+    from gpustack.websocket_proxy.proxy_server import _url_host
+
+    assert _url_host(host) == format_url_host(host)
