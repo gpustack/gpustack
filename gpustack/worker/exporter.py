@@ -142,6 +142,7 @@ class MetricExporter(Collector):
         self._hardware_identity = None
         self._hardware_identity_lock = Lock()
         self._hardware_identity_refresh_lock = Lock()
+        self._collectors_registered = False
 
     def collect(self):
         with ThreadPoolExecutor() as executor:
@@ -619,13 +620,23 @@ class MetricExporter(Collector):
     def collect_runtime_metrics(self):
         yield from runtime_metrics_values(self._cache, "unified")
 
+    def _register_collectors(self):
+        """Register the collectors once; start() is retried after failures and
+        a second RawCollector would publish every raw sample twice."""
+        if self._collectors_registered:
+            return
+        raw_registry.register(RawCollector(cache=self._cache))
+        unified_registry.register(self)
+        self._collectors_registered = True
+
     def start(self):
+        """Serve the metrics endpoints, blocking until the server stops.
+
+        Startup failures are logged and the method returns, so the caller can
+        retry it periodically.
+        """
         try:
-            raw_collector = RawCollector(
-                cache=self._cache,
-            )
-            raw_registry.register(raw_collector)
-            unified_registry.register(self)
+            self._register_collectors()
 
             # Start FastAPI server
             app = FastAPI(
@@ -660,7 +671,16 @@ class MetricExporter(Collector):
             setup_logging()
             logger.info(f"Serving metric exporter on {config.host}:{config.port}.")
             server = uvicorn.Server(config)
-            server.run()
+            try:
+                server.run()
+            except SystemExit as e:
+                # uvicorn calls sys.exit() when it cannot start, e.g. when the
+                # port is already in use. Report it as an ordinary failure so
+                # it does not end the retrying thread.
+                raise RuntimeError(
+                    f"server on {config.host}:{config.port} failed to start "
+                    f"(exit code {e.code})"
+                ) from e
         except Exception as e:
             logger.error(f"Failed to start metric exporter: {e}")
 
