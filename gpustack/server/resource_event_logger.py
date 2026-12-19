@@ -236,6 +236,15 @@ class ResourceEventLogger:
             logger.exception("resource_event_logger: startup warmup failed")
             return
 
+        # Replaced rather than merged: a restarted ``start`` reuses this
+        # logger, and a guard set for a write that was cancelled before it
+        # committed would otherwise make the replay skip that transition for
+        # good. The rebuilt guards hold only what the event log holds.
+        self._instance_metered.clear()
+        self._instance_created.clear()
+        self._instance_metadata.clear()
+        self._volume_created.clear()
+        self._volume_metadata.clear()
         for e in events:
             # A deleted resource is gone (ids aren't reused) — nothing to dedup.
             if e.resource_id is None or e.event_type == EVENT_TYPE_DELETED:

@@ -1,7 +1,8 @@
 """Tests for ResourceEventLogger dedup — only metering-relevant transitions are
 recorded, not every reconciler status heartbeat."""
 
-from contextlib import asynccontextmanager, contextmanager
+import asyncio
+from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -632,3 +633,58 @@ async def test_unseen_id_only_delete_is_skipped(events_session):
         )
 
     write_event.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_restart_writes_a_transition_whose_write_was_cancelled(events_session):
+    """A restarted ``start`` reuses the logger, so its guards must come from the
+    event log alone: a ``created`` whose write a failing sibling subscription
+    cancelled is written by the replay instead of being skipped for good."""
+    logger_ = ResourceEventLogger()
+    volume = SimpleNamespace(id=88, name="pv-data", owner_principal_id=6, creator_id=10)
+    writing = asyncio.Event()
+    replayed = asyncio.Event()
+    written = []
+    instance_subscriptions = 0
+
+    async def write_event(**kwargs):
+        if not writing.is_set():
+            writing.set()
+            await asyncio.Event().wait()
+        written.append((kwargs["resource_id"], kwargs["event_type"]))
+        replayed.set()
+
+    async def subscribe_instances(**kwargs):
+        nonlocal instance_subscriptions
+        instance_subscriptions += 1
+        if instance_subscriptions == 1:
+            await writing.wait()
+            raise OSError("database unavailable")
+        await asyncio.Event().wait()
+        yield  # pragma: no cover
+
+    async def subscribe_volumes(**kwargs):
+        yield SimpleNamespace(
+            type=EventType.CREATED, data=volume, id=88, changed_fields={}
+        )
+        await asyncio.Event().wait()
+
+    with (
+        patch.object(rel, "async_session", lambda: _yield(events_session)),
+        patch.object(rel.GPUInstance, "subscribe", side_effect=subscribe_instances),
+        patch.object(
+            rel.GPUInstancePersistentVolume, "subscribe", side_effect=subscribe_volumes
+        ),
+        patch.object(logger_, "_write_event", side_effect=write_event),
+    ):
+        with pytest.raises(ExceptionGroup):
+            await asyncio.wait_for(logger_.start(), timeout=2)
+        task = asyncio.create_task(logger_.start())
+        try:
+            await asyncio.wait_for(replayed.wait(), timeout=2)
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    assert written == [(88, EVENT_TYPE_CREATED)]

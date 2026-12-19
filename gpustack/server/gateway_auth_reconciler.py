@@ -691,25 +691,32 @@ class GatewayAuthReconciler:
         # Reconcile once up front instead of waiting out an interval: a server
         # that just restarted may be the one that missed the deletion.
         self._flush_now.set()
-        await asyncio.gather(
+        # A task group, so a child that raises stops the others instead of
+        # leaving them running beside the ones a restart creates.
+        async with asyncio.TaskGroup() as group:
             # Keys are an input too, not just members: a priority granted to
             # or revoked from one changes its entry, in the lowering direction
             # included, so the change has to reach the tables promptly.
-            self._watch(ApiKey, "api_key"),
+            group.create_task(self._watch(ApiKey, "api_key"))
             # Principals are an input too, not just an owner: deactivating one,
             # or deleting it outside the ORM's cascade, takes its keys out of
             # the tables. Without this watch that tightening would wait out the
             # periodic pass, which is the one direction that must not wait.
-            self._watch(Principal, "principal"),
+            group.create_task(self._watch(Principal, "principal"))
             # A class is an input too: re-valuing one, or moving the default,
             # changes what every key naming it runs as, and no key or
             # principal row changes to say so.
-            self._watch(RequestPriorityClass, "request_priority_class"),
-            self._watch(
-                ModelRoute, "model_route", relevant=self._model_route_may_change_rules
-            ),
-            self._flush_loop(),
-        )
+            group.create_task(
+                self._watch(RequestPriorityClass, "request_priority_class")
+            )
+            group.create_task(
+                self._watch(
+                    ModelRoute,
+                    "model_route",
+                    relevant=self._model_route_may_change_rules,
+                )
+            )
+            group.create_task(self._flush_loop())
 
     def _model_route_may_change_rules(self, event) -> bool:
         """Whether this route event could change the rules array.

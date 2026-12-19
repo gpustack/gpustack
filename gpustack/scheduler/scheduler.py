@@ -206,6 +206,7 @@ class Scheduler:
         )
         self._cache_dir = None
         self._schedule_cycle_task: Optional[asyncio.Task] = None
+        self._periodic_scheduler: Optional[AsyncIOScheduler] = None
 
         if self._config.cache_dir is not None:
             self._cache_dir = os.path.join(self._config.cache_dir, "gguf-parser")
@@ -216,30 +217,32 @@ class Scheduler:
         Start the scheduler.
 
         Safe to call again after it raised: the schedule cycle and the periodic
-        job are started once per scheduler, and a repeated call only redoes the
-        bootstrap scan and the event subscription.
+        job are each started once per scheduler, a periodic job that failed to
+        start is started by the next call, and a repeated call otherwise only
+        redoes the bootstrap scan and the event subscription.
         """
 
         if self._schedule_cycle_task is None:
-            try:
-                # scheduler queue.
-                self._schedule_cycle_task = asyncio.create_task(self._schedule_cycle())
+            # scheduler queue.
+            self._schedule_cycle_task = asyncio.create_task(self._schedule_cycle())
 
-                # scheduler job trigger by time interval.
-                trigger = IntervalTrigger(
-                    seconds=self._check_interval, timezone=timezone.utc
-                )
-                scheduler = AsyncIOScheduler(timezone=timezone.utc)
-                scheduler.add_job(
-                    self._enqueue_pending_instances,
-                    trigger=trigger,
-                    id=self._id,
-                    max_instances=1,
-                )
-                scheduler.start()
-            except Exception as e:
-                logger.error(f"Failed to start scheduler: {e}")
-
+        if self._periodic_scheduler is None:
+            # scheduler job trigger by time interval. A setup failure is raised
+            # so the caller retries it, and the scheduler is kept only once it
+            # runs: a retry neither skips the full-scan fallback nor starts it
+            # twice.
+            trigger = IntervalTrigger(
+                seconds=self._check_interval, timezone=timezone.utc
+            )
+            scheduler = AsyncIOScheduler(timezone=timezone.utc)
+            scheduler.add_job(
+                self._enqueue_pending_instances,
+                trigger=trigger,
+                id=self._id,
+                max_instances=1,
+            )
+            scheduler.start()
+            self._periodic_scheduler = scheduler
             logger.info("Scheduler started.")
 
         # Bootstrap pending state once at startup; replaces the bus replay
