@@ -8,9 +8,8 @@ import pytest
 from gpustack.api.exceptions import InvalidException, NotFoundException
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import model_provider as route_module
-from gpustack.schemas.model_provider import ModelProviderCreate
+from gpustack.schemas.model_provider import ModelProviderCreate, ModelProviderUpdate
 from gpustack.schemas.principals import OrgRole, PrincipalType
-
 
 SOURCE_TOKEN = "test-source-token"
 SOURCE_HASH = hashlib.sha256(SOURCE_TOKEN.encode()).hexdigest()
@@ -107,20 +106,20 @@ async def test_clone_source_access(
         pytest.param(
             {"type": "openai", "openaiCustomUrl": "http://1.2.3.4:99999/v1"},
             None,
-            "provider URL has an invalid port",
+            "openaiCustomUrl has an invalid port",
             id="url-port",
         ),
         # urlparse().port accepts 0, but 0 is not a destination port.
         pytest.param(
             {"type": "openai", "openaiCustomUrl": "http://1.2.3.4:0/v1"},
             None,
-            "provider URL has an invalid port",
+            "openaiCustomUrl has an invalid port",
             id="url-port-zero",
         ),
         pytest.param(
             {"type": "openai", "openaiCustomUrl": "192.168.50.14/v1"},
             None,
-            "provider URL must be an absolute URL",
+            "openaiCustomUrl must be an absolute URL",
             id="url-without-scheme",
         ),
         # No gateway object can carry credentials, and the 400 must not echo
@@ -128,18 +127,56 @@ async def test_clone_source_access(
         pytest.param(
             {"type": "openai", "openaiCustomUrl": "http://user:pass@1.2.3.4/v1"},
             None,
-            "provider URL must not embed credentials",
+            "openaiCustomUrl must not embed credentials",
             id="url-credentials",
         ),
-        # Has a query string but the path is empty: the "must include a path"
-        # rule is decided on the parsed path, so it is refused too.
+        # get_base_url() drops the query and fragment before parsing, so the
+        # raw openaiCustomUrl is checked too: the value is written into the
+        # ai-proxy plugin config verbatim.
+        pytest.param(
+            {"type": "openai", "openaiCustomUrl": "http://host:8080/v1?api_key=SECRET"},
+            None,
+            "openaiCustomUrl must not include a query or fragment",
+            id="url-query",
+        ),
+        pytest.param(
+            {"type": "openai", "openaiCustomUrl": "http://host/v1#frag"},
+            None,
+            "openaiCustomUrl must not include a query or fragment",
+            id="url-fragment",
+        ),
         pytest.param(
             {"type": "openai", "openaiCustomUrl": "http://host/?x=1"},
             None,
-            "must include a path",
+            "openaiCustomUrl must not include a query or fragment",
             id="url-query-only",
         ),
-        # Every provider type renders through get_base_url(), not only OpenAI.
+        pytest.param(
+            {"type": "openai", "openaiCustomUrl": " http://host/v1"},
+            None,
+            "openaiCustomUrl must not have leading or trailing whitespace",
+            id="url-leading-whitespace",
+        ),
+        pytest.param(
+            {"type": "openai", "openaiCustomUrl": "http://exa mple/v1"},
+            None,
+            "openaiCustomUrl must not contain whitespace",
+            id="url-space-in-host",
+        ),
+        pytest.param(
+            {"type": "openai", "openaiCustomUrl": "http://exa\tmple/v1"},
+            None,
+            "openaiCustomUrl must not contain whitespace",
+            id="url-tab-in-host",
+        ),
+        pytest.param(
+            {"type": "openai", "openaiCustomUrl": "http://host/v1?"},
+            None,
+            "openaiCustomUrl must not include a query or fragment",
+            id="url-empty-query",
+        ),
+        # Every provider type renders through get_base_url(), not only OpenAI;
+        # the 400 names the field that supplied the endpoint.
         pytest.param(
             {
                 "type": "ollama",
@@ -147,8 +184,20 @@ async def test_clone_source_access(
                 "ollamaServerPort": 99999,
             },
             None,
-            "provider URL has an invalid port",
+            "ollamaServerHost/ollamaServerPort has an invalid port",
             id="other-provider-endpoint",
+        ),
+        pytest.param(
+            {"type": "azure", "azureServiceUrl": "http://1.2.3.4:99999/v1"},
+            None,
+            "azureServiceUrl has an invalid port",
+            id="azure-endpoint-field-name",
+        ),
+        pytest.param(
+            {"type": "dify", "difyApiUrl": "http://host/v1?x=1"},
+            None,
+            "difyApiUrl must not include a query or fragment",
+            id="dify-endpoint-field-name",
         ),
         pytest.param(
             {"type": "openai"},
@@ -190,13 +239,17 @@ async def test_create_rejects_unusable_endpoint(
 
     assert expected in raised.value.message
     assert "user:pass" not in raised.value.message
+    assert "SECRET" not in raised.value.message
     provider_store.create.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_create_accepts_socks5_proxy(provider_store):
-    # socks5 is how httpx dials outbound provider calls, so it must not be
-    # rejected the way a non-proxy URL is.
+@pytest.mark.parametrize(
+    "proxy_url", ["socks5://127.0.0.1:1080", "socks5h://127.0.0.1:1080"]
+)
+async def test_create_accepts_socks5_proxy(provider_store, proxy_url):
+    # socks5/socks5h are how httpx dials outbound provider calls, so they must
+    # not be rejected the way a non-proxy URL is.
     ctx = TenantContext(
         user=SimpleNamespace(kind=PrincipalType.USER),
         is_platform_admin=False,
@@ -206,7 +259,7 @@ async def test_create_accepts_socks5_proxy(provider_store):
     input = ModelProviderCreate.model_validate(
         {
             "name": "socks-proxy",
-            "proxy_url": "socks5://127.0.0.1:1080",
+            "proxy_url": proxy_url,
             "api_tokens": [{"input": "test-new-token"}],
             "config": {"type": "openai"},
             "models": [{"name": "x", "category": "llm"}],
@@ -217,7 +270,71 @@ async def test_create_accepts_socks5_proxy(provider_store):
 
     provider_store.create.assert_awaited_once()
     saved = provider_store.create.call_args.kwargs["source"]
-    assert saved["proxy_url"] == "socks5://127.0.0.1:1080"
+    assert saved["proxy_url"] == proxy_url
+
+
+@pytest.mark.asyncio
+async def test_create_accepts_authenticated_proxy(provider_store):
+    # An authenticated corporate proxy is a valid outbound proxy: httpx honours
+    # the userinfo, and the gateway entry renders the host alone.
+    ctx = TenantContext(
+        user=SimpleNamespace(kind=PrincipalType.USER),
+        is_platform_admin=False,
+        current_principal_id=20,
+        org_role=OrgRole.OWNER,
+    )
+    proxy_url = "http://user:pass@proxy.example.com:8080"
+    input = ModelProviderCreate.model_validate(
+        {
+            "name": "auth-proxy",
+            "proxy_url": proxy_url,
+            "api_tokens": [{"input": "test-new-token"}],
+            "config": {"type": "openai"},
+            "models": [{"name": "x", "category": "llm"}],
+        }
+    )
+
+    await route_module.create_model_provider(None, ctx, input)
+
+    provider_store.create.assert_awaited_once()
+    saved = provider_store.create.call_args.kwargs["source"]
+    assert saved["proxy_url"] == proxy_url
+
+
+@pytest.mark.asyncio
+async def test_update_rejects_unusable_endpoint(monkeypatch):
+    # The update path shares validate_provider: a bad endpoint must not be
+    # persisted on PUT either.
+    stored = SimpleNamespace(
+        id=5,
+        name="p",
+        config=SimpleNamespace(type=SimpleNamespace(value="openai")),
+        models=[],
+        api_tokens=[],
+        owner_principal_id=10,
+        deleted_at=None,
+    )
+    monkeypatch.setattr(
+        route_module.ModelProvider, "one_by_id", AsyncMock(return_value=stored)
+    )
+    monkeypatch.setattr(route_module, "assert_resource_visible", lambda *a, **k: None)
+    update = AsyncMock()
+    monkeypatch.setattr(route_module.ModelProvider, "update", update)
+    input = ModelProviderUpdate.model_validate(
+        {
+            "name": "p",
+            "config": {"type": "openai", "openaiCustomUrl": "http://1.2.3.4:99999/v1"},
+            "models": [{"name": "x", "category": "llm"}],
+        }
+    )
+
+    with pytest.raises(InvalidException) as raised:
+        await route_module.update_model_provider(
+            session=object(), ctx=SimpleNamespace(), id=5, input=input
+        )
+
+    assert "openaiCustomUrl has an invalid port" in raised.value.message
+    update.assert_not_awaited()
 
 
 @pytest.mark.asyncio

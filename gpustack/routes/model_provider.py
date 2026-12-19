@@ -202,6 +202,29 @@ async def get_model_providers(
     return provider_list
 
 
+# Config fields that replace get_base_url()'s hosted default, in the order
+# they are checked. A 400 naming the field tells the operator which value to
+# fix: a stored bad row blocks every later update to that provider.
+_ENDPOINT_FIELD_LABELS = (
+    ("openaiCustomUrl", "openaiCustomUrl"),
+    ("claudeCustomUrl", "claudeCustomUrl"),
+    ("azureServiceUrl", "azureServiceUrl"),
+    ("difyApiUrl", "difyApiUrl"),
+    ("doubaoDomain", "doubaoDomain"),
+    ("qwenDomain", "qwenDomain"),
+    ("tritonDomain", "tritonDomain"),
+    ("ollamaServerHost", "ollamaServerHost/ollamaServerPort"),
+    ("endpoint", "endpoint"),
+)
+
+
+def _endpoint_field_label(config) -> str:
+    for field, label in _ENDPOINT_FIELD_LABELS:
+        if getattr(config, field, None):
+            return label
+    return "provider URL"
+
+
 def validate_provider(provider: Union[ModelProviderCreate, ModelProviderUpdate]):
     if provider.config is not None and len(provider.config.model_extra or {}) > 0:
         raise InvalidException(
@@ -232,12 +255,25 @@ def validate_provider(provider: Union[ModelProviderCreate, ModelProviderUpdate])
     # refused here rather than written and then skipped on every pass. Parsing
     # the base URL covers every provider type, not only the OpenAI custom URL.
     try:
+        if (
+            isinstance(provider.config, OpenAIConfig)
+            and provider.config.openaiCustomUrl
+        ):
+            # get_base_url() reduces openaiCustomUrl to scheme://netloc, which
+            # would drop a query or fragment before it is checked, while the
+            # raw value is written into the ai-proxy plugin config verbatim.
+            network.parse_provider_url(
+                provider.config.openaiCustomUrl, "openaiCustomUrl"
+            )
         base_url = provider.config.get_base_url()
         if base_url is not None:
-            network.parse_provider_url(base_url, "provider URL")
+            network.parse_provider_url(base_url, _endpoint_field_label(provider.config))
         if provider.proxy_url:
             network.parse_provider_url(
-                provider.proxy_url, "proxy_url", network.PROXY_URL_SCHEMES
+                provider.proxy_url,
+                "proxy_url",
+                network.PROXY_URL_SCHEMES,
+                allow_credentials=True,
             )
     except ValueError as e:
         raise InvalidException(message=f"{e}")
