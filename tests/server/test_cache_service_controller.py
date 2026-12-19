@@ -1762,6 +1762,58 @@ async def test_concurrent_reconciles_of_one_service_take_turns(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_instance_delete_reconcile_waits_for_the_service_turn(monkeypatch):
+    """The replacement pass an instance deletion triggers is one of the
+    drivers the per-service turn serializes: while another pass holds the
+    service, the deletion's pass waits instead of reading the same gap."""
+    service = _service()
+    controller = CacheServiceController(MagicMock())
+    held = asyncio.Event()
+    release = asyncio.Event()
+    running = 0
+    overlapped = False
+    reconciles = 0
+
+    async def reconcile(session, reconciled):
+        nonlocal running, overlapped, reconciles
+        reconciles += 1
+        running += 1
+        overlapped = overlapped or running > 1
+        held.set()
+        await release.wait()
+        running -= 1
+
+    async def events(**kwargs):
+        yield Event(type=EventType.DELETED, data=_instance(cache_service_id=service.id))
+
+    monkeypatch.setattr(cache_service_controller, "async_session", _FakeSessionCtx)
+    monkeypatch.setattr(
+        cache_service_controller.CacheService,
+        "one_by_id",
+        AsyncMock(return_value=service),
+    )
+    monkeypatch.setattr(
+        cache_service_controller.CacheServiceInstance, "subscribe", events
+    )
+    monkeypatch.setattr(controller, "_reconcile_service", reconcile)
+    refresh = AsyncMock()
+    monkeypatch.setattr(controller, "_refresh_attached_snapshots", refresh)
+
+    service_pass = asyncio.create_task(controller._reconcile_service_by_id(service.id))
+    await held.wait()
+    watch = asyncio.create_task(controller._watch_instances())
+    # Let the deletion event reach the service while the first pass holds it.
+    for _ in range(10):
+        await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(asyncio.gather(service_pass, watch), timeout=5)
+
+    assert reconciles == 2, "the deletion still triggers its own pass"
+    assert overlapped is False
+    refresh.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_a_pool_smaller_than_asked_for_says_so(monkeypatch):
     """A component takes one worker per replica, so a cluster with fewer
     matching workers runs a smaller pool. It serves — and the service
