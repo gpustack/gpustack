@@ -99,20 +99,34 @@ def decode_and_validate_token(
             else "No RSA signing key found in JWKS"
         )
 
-    # Without a ``kid`` any of the provider's signing keys may have been used.
+    # Without a ``kid`` any of the provider's signing keys may have been used,
+    # so a malformed key must not stop the others from being tried.
     error = None
     for key in keys:
         try:
+            public_key = RSAAlgorithm.from_jwk(json.dumps(key))
+        except (jwt.InvalidKeyError, TypeError, ValueError) as e:
+            logger.warning(
+                f"Skipping JWKS key {key.get('kid')!r} that cannot be loaded: {e}"
+            )
+            continue
+        try:
             return jwt.decode(
                 token,
-                RSAAlgorithm.from_jwk(json.dumps(key)),
+                public_key,
                 algorithms=['RS256'],
                 audience=audience,
                 options={"verify_aud": audience is not None, "verify_iss": False},
             )
         except jwt.InvalidSignatureError as e:
             error = e
-    raise error
+    raise error or jwt.InvalidTokenError("No RSA signing key in JWKS could be loaded")
+
+
+# Google documents both its issuer URL and the bare host as the ``iss`` of its
+# ID tokens, while its discovery document advertises only the URL.
+_GOOGLE_ISSUER = "https://accounts.google.com"
+_GOOGLE_ISSUER_HOST = "accounts.google.com"
 
 
 def _validate_issuer(claims: Dict, issuer: str) -> None:
@@ -121,8 +135,12 @@ def _validate_issuer(claims: Dict, issuer: str) -> None:
     tenant_id = claims.get("tid")
     if "{tenantid}" in issuer and isinstance(tenant_id, str):
         issuer = issuer.replace("{tenantid}", tenant_id)
+    expected = issuer.rstrip("/")
+    accepted = {expected}
+    if expected == _GOOGLE_ISSUER:
+        accepted.add(_GOOGLE_ISSUER_HOST)
     iss = claims.get("iss")
-    if not isinstance(iss, str) or iss.rstrip("/") != issuer.rstrip("/"):
+    if not isinstance(iss, str) or iss.rstrip("/") not in accepted:
         raise jwt.InvalidIssuerError(f"Issuer {iss!r} does not match {issuer!r}")
 
 

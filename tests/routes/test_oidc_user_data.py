@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
 from gpustack.api.exceptions import UnauthorizedException
-from gpustack.routes.auth import get_oidc_user_data
+from gpustack.routes.auth import decode_and_validate_token, get_oidc_user_data
 
 ISSUER = "https://idp.example.com/realms/gpustack"
 CLIENT_ID = "gpustack"
@@ -32,9 +32,10 @@ def keys():
 
 
 def _jwk(private_key, **fields) -> dict:
+    """Build a public RSA JWK; a field set to None is left out."""
     jwk = RSAAlgorithm.to_jwk(private_key.public_key(), as_dict=True)
     jwk.update(fields)
-    return jwk
+    return {name: value for name, value in jwk.items() if value is not None}
 
 
 def _token(key, kid="k1", algorithm="RS256", **claims) -> str:
@@ -90,6 +91,11 @@ def _config(issuer: str = ISSUER):
             [("other", {"kid": "old"}), ("signer", {"kid": "new"})],
             id="no-kid-tries-each-signing-key",
         ),
+        pytest.param(
+            None,
+            [("other", {"kid": "broken", "n": None}), ("signer", {"kid": "new"})],
+            id="no-kid-skips-malformed-key",
+        ),
     ],
 )
 async def test_id_token_is_verified_with_its_signing_key(keys, token_kid, jwks_keys):
@@ -102,6 +108,13 @@ async def test_id_token_is_verified_with_its_signing_key(keys, token_kid, jwks_k
     )
 
     assert user_data["sub"] == "alice-id"
+
+
+def test_token_is_rejected_when_no_signing_key_can_be_loaded(keys):
+    jwks = {"keys": [_jwk(keys["signer"], kid="k1", n=None)]}
+
+    with pytest.raises(jwt.InvalidTokenError):
+        decode_and_validate_token(_token(keys["signer"]), jwks)
 
 
 @pytest.mark.asyncio
@@ -176,6 +189,9 @@ async def test_id_token_is_not_validated_when_access_token_claims_are_used(
         pytest.param({"aud": "another-client"}, id="wrong-audience"),
         pytest.param({"iss": "https://other-idp.example.com"}, id="wrong-issuer"),
         pytest.param({"iss": None}, id="missing-issuer"),
+        pytest.param(
+            {"iss": "idp.example.com/realms/gpustack"}, id="issuer-without-scheme"
+        ),
     ],
 )
 async def test_id_token_for_another_client_or_issuer_is_rejected(keys, claims):
@@ -200,6 +216,11 @@ async def test_id_token_for_another_client_or_issuer_is_rejected(keys, claims):
             "https://login.microsoftonline.com/{tenantid}/v2.0",
             {"iss": "https://login.microsoftonline.com/t1/v2.0", "tid": "t1"},
             id="entra-multi-tenant",
+        ),
+        pytest.param(
+            "https://accounts.google.com",
+            {"iss": "accounts.google.com"},
+            id="google-issuer-host",
         ),
     ],
 )
