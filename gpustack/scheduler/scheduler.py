@@ -2895,7 +2895,7 @@ def _pretrained_config_error(
 ) -> Exception:
     name = model.name or model.readable_source
     if isinstance(error, ValueError):
-        logger.debug("Failed to get config for model %s, ValueError: %s", name, error)
+        logger.debug("Failed to get config for model %s (ValueError)", name)
         return simplify_auto_config_value_error(error)
     if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
         return Exception(f"Timeout while getting config for model {name}: {error}.")
@@ -2923,7 +2923,11 @@ async def _evaluate_pretrained_config_core(
         ):
             return True
     except Exception as e:
-        index_unavailable = not raise_raw and transient_metadata_error(e) is not None
+        index_unavailable = (
+            not raise_raw
+            and not should_skip_model_evaluation(model.env)
+            and transient_metadata_error(e) is not None
+        )
 
     # Prefer explicit architecture overrides over the root config.
     effective = pairing_metadata_model(model)
@@ -2939,23 +2943,23 @@ async def _evaluate_pretrained_config_core(
                 backend_family=prefill_family,
             )
         except Exception as e:
+            if index_unavailable:
+                raise _unavailable_diffusers_metadata(type(e).__name__) from None
             if isinstance(e, ValueError) and should_skip_architecture_check(effective):
                 model.categories = model.categories or [CategoryEnum.LLM]
                 return True
             if raise_raw and isinstance(e, ValueError):
                 raise
-            if index_unavailable:
-                raise _unavailable_diffusers_metadata(type(e).__name__) from None
             raise _pretrained_config_error(model, e)
 
         architectures = getattr(pretrained_config, "architectures", []) or []
+        if not architectures and index_unavailable:
+            raise _unavailable_diffusers_metadata("missing architecture")
         if (
             not architectures
             and not effective.backend_version
             and not effective.image_name
         ):
-            if index_unavailable:
-                raise _unavailable_diffusers_metadata("missing architecture")
             raise ValueError(f"Unrecognized architecture. {UNSUPPORTED_MODEL_REMEDY}")
 
     model_type = detect_model_type(architectures)
