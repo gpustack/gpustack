@@ -13,7 +13,7 @@ GPUStack supports cloud credential management, allowing secure connections to ex
 3. Fill in the following information:
 
    - `Name`: Unique credential name.
-   - The provider's secret, which is the only credential field either one needs:
+   - The provider's secret, which is the only credential field each of them needs:
      - `DigitalOcean` — `Access Token`, the API token generated on the DigitalOcean `Applications & API` page. The token scope must be `Full Access`.
      - `SHUIHUA FUTURE` — `API Key`, created on the [Shuihua console](https://hub.do.top/cn/signin) and prefixed with `amp_live_`.
      - `Fluence` — `API Key`, with the `gpu:read` and `gpu:write` scopes.
