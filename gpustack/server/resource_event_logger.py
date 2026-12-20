@@ -25,8 +25,9 @@ so the row publishes onto the event bus the collectors subscribe to.
 
 import asyncio
 import logging
+from contextlib import suppress
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, Optional, Set, Tuple
 
 from gpustack.schemas.gpu_instance_persistent_volumes import GPUInstancePersistentVolume
 from gpustack.schemas.gpu_instances import GPUInstance
@@ -196,7 +197,9 @@ class ResourceEventLogger:
         # metered / created.
         await self._warmup_state()
         # A task group, so a subscription that raises stops the other one
-        # instead of leaving it running beside the one a restart creates.
+        # instead of leaving it running beside the one a restart creates. The
+        # other one stops between events: ``_handle_to_completion`` lets the
+        # event in progress finish its writes first.
         async with asyncio.TaskGroup() as group:
             group.create_task(self._run_instances())
             group.create_task(self._run_persistent_volumes())
@@ -215,31 +218,33 @@ class ResourceEventLogger:
         event per resource makes a restart a no-op: no duplicate event, the
         collector keeps the window it reconciled from the original
         ``phase_to_metered``.
+
+        A failed read propagates, so supervision restarts ``start`` and the
+        subscriptions begin only once the guards match the event log. Guards
+        left over from before a restart would skip a transition whose write
+        failed, and empty ones would re-emit transitions already written. No
+        transition can be written while the database is unreachable anyway.
         """
-        try:
-            async with async_session() as session:
-                # CPU and GPU events share instance IDs. Volumes use a
-                # separate ID space and only open or close once.
-                events = await latest_lifecycle_events(
+        async with async_session() as session:
+            # CPU and GPU events share instance IDs. Volumes use a separate ID
+            # space and only open or close once.
+            events = await latest_lifecycle_events(
+                session,
+                _INSTANCE_RESOURCE_TYPES,
+                _INSTANCE_LIFECYCLE_TYPES,
+            )
+            events.extend(
+                await latest_lifecycle_events(
                     session,
-                    _INSTANCE_RESOURCE_TYPES,
-                    _INSTANCE_LIFECYCLE_TYPES,
+                    (RESOURCE_TYPE_PERSISTENT_VOLUME,),
+                    _VOLUME_LIFECYCLE_TYPES,
                 )
-                events.extend(
-                    await latest_lifecycle_events(
-                        session,
-                        (RESOURCE_TYPE_PERSISTENT_VOLUME,),
-                        _VOLUME_LIFECYCLE_TYPES,
-                    )
-                )
-        except Exception:
-            logger.exception("resource_event_logger: startup warmup failed")
-            return
+            )
 
         # Replaced rather than merged: a restarted ``start`` reuses this
-        # logger, and a guard set for a write that was cancelled before it
-        # committed would otherwise make the replay skip that transition for
-        # good. The rebuilt guards hold only what the event log holds.
+        # logger, and a guard set for a write that then failed would otherwise
+        # make the replay skip that transition for good. The rebuilt guards
+        # hold only what the event log holds.
         self._instance_metered.clear()
         self._instance_created.clear()
         self._instance_metadata.clear()
@@ -274,7 +279,8 @@ class ResourceEventLogger:
         self, rid: int
     ) -> Optional[Tuple[Dict[str, Any], bool]]:
         """Look up the latest lifecycle row for an instance whose in-memory
-        metadata is missing (e.g. after a failed startup warmup)."""
+        metadata is missing (e.g. rows a previous leader wrote after the
+        startup warmup read the event log)."""
         try:
             async with async_session() as session:
                 events = await latest_lifecycle_events(
@@ -305,7 +311,8 @@ class ResourceEventLogger:
 
     async def _recover_volume_metadata(self, rid: int) -> Optional[Dict[str, Any]]:
         """Look up the latest lifecycle row for a persistent volume whose
-        in-memory metadata is missing (e.g. after a failed startup warmup)."""
+        in-memory metadata is missing (e.g. rows a previous leader wrote after
+        the startup warmup read the event log)."""
         try:
             async with async_session() as session:
                 events = await latest_lifecycle_events(
@@ -329,6 +336,42 @@ class ResourceEventLogger:
             "creator_id": latest.creator_id,
         }
 
+    async def _handle_to_completion(
+        self,
+        handler: Callable[[Any], Awaitable[None]],
+        event: Any,
+        kind: str,
+    ) -> None:
+        """Handle one event in a task that cancelling the subscription does
+        not interrupt.
+
+        The task group in ``start`` cancels one subscription when the other
+        fails. A deleted resource is not replayed when they resubscribe, so a
+        ``deleted`` write cancelled before it committed would be lost and the
+        resource would stay metered. A cancellation therefore takes effect once
+        this event's writes are done, so it waits for one event at most.
+        """
+
+        async def handle() -> None:
+            try:
+                await handler(event)
+            except Exception:
+                logger.exception(
+                    "resource_event_logger: failed to handle %s event type=%s id=%s",
+                    kind,
+                    event.type,
+                    event.id,
+                )
+
+        task = asyncio.create_task(handle())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            while not task.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait((task,))
+            raise
+
     # ------------------------------------------------------------------
     # GPU / CPU instances — state-gated time-based (Pending/Ready/...)
     # ------------------------------------------------------------------
@@ -339,15 +382,9 @@ class ResourceEventLogger:
                 continue
             if event.data is None:
                 continue
-            try:
-                await self._handle_instance(event)
-            except Exception:
-                logger.exception(
-                    "resource_event_logger: failed to handle GPUInstance event "
-                    "type=%s id=%s",
-                    event.type,
-                    event.id,
-                )
+            await self._handle_to_completion(
+                self._handle_instance, event, "GPUInstance"
+            )
 
     async def _handle_instance(self, event) -> None:
         instance = event.data
@@ -436,14 +473,7 @@ class ResourceEventLogger:
                 continue
             if event.data is None:
                 continue
-            try:
-                await self._handle_volume(event)
-            except Exception:
-                logger.exception(
-                    "resource_event_logger: failed to handle PV event type=%s id=%s",
-                    event.type,
-                    event.id,
-                )
+            await self._handle_to_completion(self._handle_volume, event, "PV")
 
     async def _handle_volume(self, event) -> None:
         volume = event.data
