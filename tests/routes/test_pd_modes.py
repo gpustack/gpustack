@@ -108,22 +108,10 @@ async def test_recipe_search_matches_flat_recipes_and_derives_facets():
     }
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("confirmable", [True, False])
-async def test_deployment_preview_hides_env_and_signs_confirmable_plans(
-    config, monkeypatch, confirmable
-):
-    from gpustack.routes import pd_modes
-    from gpustack.schemas.pd_mode_resolution import (
-        PDDeploymentResolveRequest,
-        PDResolutionReason,
-    )
-    from gpustack.server.pd.mode_resolver import (
-        resolve_pd_deployment,
-        verify_pd_preview_token,
-    )
+def _preview_request():
+    from gpustack.schemas.pd_mode_resolution import PDDeploymentResolveRequest
 
-    request = PDDeploymentResolveRequest.model_validate(
+    return PDDeploymentResolveRequest.model_validate(
         {
             'deployment': {
                 'name': 'draft',
@@ -137,13 +125,31 @@ async def test_deployment_preview_hides_env_and_signs_confirmable_plans(
             }
         }
     )
-    internal = resolve_pd_deployment(
+
+
+def _resolve_preview(request):
+    from gpustack.server.pd.mode_resolver import resolve_pd_deployment
+
+    return resolve_pd_deployment(
         request.deployment,
         {'nvidia'},
         {},
         {},
         router_platforms={'linux/amd64'},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmable", [True, False])
+async def test_deployment_preview_hides_env_and_signs_confirmable_plans(
+    config, monkeypatch, confirmable
+):
+    from gpustack.routes import pd_modes
+    from gpustack.schemas.pd_mode_resolution import PDResolutionReason
+    from gpustack.server.pd.mode_resolver import verify_pd_preview_token
+
+    request = _preview_request()
+    internal = _resolve_preview(request)
     assert internal.status == "needs_confirmation"
     if confirmable:
         internal.reasons = [
@@ -180,6 +186,76 @@ async def test_deployment_preview_hides_env_and_signs_confirmable_plans(
         assert response.commit_context is None
     resolve.assert_awaited_once_with(
         None, request.deployment, owner_principal_id=12, cluster_id=None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider, target, error",
+    [
+        ("Docker", "duplicate", "Duplicate volume mount_path '/output'"),
+        ("Docker", "pvc", "only supported on Kubernetes clusters"),
+        (None, "pvc", "valid target cluster is required"),
+        ("Docker", "router", "isolated container"),
+        ("Kubernetes", "pvc", None),
+    ],
+)
+async def test_deployment_preview_validates_mounts_before_signing(
+    config, monkeypatch, provider, target, error
+):
+    from gpustack.api.tenant import TenantContext
+    from gpustack.routes import pd_modes
+    from gpustack.schemas.clusters import ClusterProvider
+    from gpustack.schemas.models import VolumeMount, find_role
+    from gpustack.schemas.principals import Principal, PrincipalType
+
+    ctx = TenantContext(
+        user=Principal(id=22, kind=PrincipalType.USER),
+        is_platform_admin=False,
+        current_principal_id=12,
+        org_role=None,
+    )
+    request = _preview_request()
+    deployment = request.deployment
+    if provider:
+        deployment.cluster_id = 3
+        cluster = SimpleNamespace(
+            owner_principal_id=12, provider=ClusterProvider(provider)
+        )
+        monkeypatch.setattr(
+            pd_modes.Cluster, "one_by_id", AsyncMock(return_value=cluster)
+        )
+    mount = VolumeMount(host_path="/data", mount_path="/output")
+    if target == "router":
+        find_role(deployment, "router").volume_mounts = [mount]
+    elif target == "pvc":
+        deployment.volume_mounts = [
+            VolumeMount(type="pvc", claim_name="results", mount_path="/output")
+        ]
+    else:
+        deployment.volume_mounts = [
+            mount,
+            VolumeMount(host_path="/other", mount_path="/output/"),
+        ]
+    resolved = _resolve_preview(request)
+    assert resolved.plan is not None
+    monkeypatch.setattr(
+        pd_modes, "load_pd_deployment_resolution", AsyncMock(return_value=resolved)
+    )
+
+    preview = await pd_modes.resolve_pd_deployment(None, ctx, request)
+    if error is None:
+        assert preview.can_commit
+        assert preview.preview_token
+        return
+    assert preview.status == "mismatch"
+    assert preview.plan is None
+    assert not preview.can_commit
+    assert preview.preview_token is None
+    assert preview.commit_context is None
+    assert any(
+        reason.code == "invalid_volume_mounts" and error in reason.message
+        for reason in preview.reasons
     )
 
 

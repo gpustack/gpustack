@@ -13,6 +13,7 @@ from gpustack.schemas.pd_mode_resolution import (
     PDDeploymentResolveRequest,
     PDModeResolution,
     PDRecipeList,
+    PDResolutionReason,
 )
 from gpustack.schemas.pd_modes import PDMode
 from gpustack.schemas.principals import platform_principal_id
@@ -27,6 +28,7 @@ from gpustack.server.pd.mode_resolver import (
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.server.pd.plan_commit import pd_commit_context
 from gpustack.validation.pd.common import effective_model_spec
+from gpustack.validation.volume_mounts import validate_deployment_volume_mounts
 
 router = APIRouter()
 recipe_router = APIRouter()
@@ -97,6 +99,25 @@ async def resolve_pd_deployment(
         cluster_id=cluster_id,
         **resolve_options,
     )
+    if resolution.plan is not None:
+        try:
+            validate_deployment_volume_mounts(
+                deployment,
+                cluster=cluster,
+                require_cluster=True,
+                pd_plan=resolution.plan,
+            )
+        except ValueError as exc:
+            resolution.status = 'mismatch'
+            resolution.plan = None
+            resolution.reasons.insert(
+                0,
+                PDResolutionReason(
+                    code='invalid_volume_mounts',
+                    setting='volume_mounts',
+                    message=str(exc),
+                ),
+            )
     resolution.can_commit = resolution_can_commit(resolution)
     if resolution.can_commit:
         resolution.commit_context = await pd_commit_context(session, stored)
