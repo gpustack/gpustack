@@ -20,6 +20,29 @@ def _instances(*instances):
     return SimpleNamespace(items=list(instances))
 
 
+def _server_worker(ip, ifname="eth0"):
+    return _instances(SimpleNamespace(ip=ip, ifname=ifname))
+
+
+class _BufferedStatusServer:
+    """The worker record on the server, starting with the old address. Like
+    the server's periodic write of buffered status reports, a reported status
+    is stored by the time of the next read."""
+
+    def __init__(self, worker):
+        self._worker = worker
+        self._stored = (OLD_IP, "eth0")
+        self._reported = None
+
+    def report_status(self):
+        self._reported = (self._worker.worker_ip(), self._worker.worker_ifname())
+
+    def list_workers(self, params=None, use_cache=True):
+        if self._reported is not None:
+            self._stored, self._reported = self._reported, None
+        return _server_worker(*self._stored)
+
+
 def _tunnel_worker(detected, static_ip=None):
     """A tunnel-mode worker whose IP detection returns ``detected``."""
     worker = worker_module.Worker.__new__(worker_module.Worker)
@@ -27,9 +50,11 @@ def _tunnel_worker(detected, static_ip=None):
     worker._worker_ip = None if static_ip else OLD_IP
     worker._worker_ifname = "eth0"
     worker._worker_id = 1
+    server = _BufferedStatusServer(worker)
     worker._worker_manager = MagicMock()
-    worker._worker_manager.sync_worker_status.return_value = True
+    worker._worker_manager.sync_worker_status.side_effect = server.report_status
     worker._clientset = MagicMock()
+    worker._clientset.workers.list.side_effect = server.list_workers
     worker._clientset.model_instances.list.return_value = _instances(
         _instance(11), _instance(12)
     )
@@ -51,8 +76,15 @@ async def _check_from_thread(worker):
     await asyncio.to_thread(worker._check_worker_ip_change)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
+async def _report_ip_change(worker):
+    """Run the check that detects the change and reports it to the server."""
+    await _check_from_thread(worker)
+    worker._worker_manager.sync_worker_status.assert_called_once()
+    assert worker._message_client._client_info.cidrs == [f"{OLD_IP}/32"]
+    worker._clientset.model_instances.list.assert_not_called()
+
+
+address_changes = pytest.mark.parametrize(
     "static_ip, detected, current_address",
     [
         (None, (NEW_IP, "eth0"), (NEW_IP, "eth0")),
@@ -60,6 +92,10 @@ async def _check_from_thread(worker):
         (OLD_IP, (None, "eth1"), (OLD_IP, "eth1")),
     ],
 )
+
+
+@pytest.mark.asyncio
+@address_changes
 async def test_ip_change_moves_tunnel_route_and_deletes_legacy_instances(
     static_ip, detected, current_address
 ):
@@ -69,6 +105,7 @@ async def test_ip_change_moves_tunnel_route_and_deletes_legacy_instances(
         _instance(11), _instance(12), _instance(13, *current_address)
     )
 
+    await _report_ip_change(worker)
     await _check_from_thread(worker)
 
     assert worker._message_client._client_info.cidrs == [f"{current_address[0]}/32"]
@@ -77,20 +114,31 @@ async def test_ip_change_moves_tunnel_route_and_deletes_legacy_instances(
 
 
 @pytest.mark.asyncio
-async def test_failed_status_sync_holds_back_tunnel_and_cleanup():
-    worker = _tunnel_worker((NEW_IP, "eth0"))
-    worker._worker_manager.sync_worker_status.side_effect = [False, True]
+@address_changes
+async def test_tunnel_and_cleanup_wait_until_the_server_stores_the_address(
+    static_ip, detected, current_address
+):
+    worker = _tunnel_worker(detected, static_ip=static_ip)
+    workers = worker._clientset.workers
+    # The server accepted the status reports but has not stored them yet.
+    workers.list.side_effect = None
+    workers.list.return_value = _server_worker(OLD_IP, "eth0")
 
+    await _report_ip_change(worker)
     await _check_from_thread(worker)
 
+    # The status is reported again while the stored address is outdated.
+    assert worker._worker_manager.sync_worker_status.call_count == 2
     assert worker._message_client._client_info.cidrs == [f"{OLD_IP}/32"]
     worker._clientset.model_instances.list.assert_not_called()
 
+    workers.list.return_value = _server_worker(*current_address)
     await _check_from_thread(worker)
 
-    assert worker._message_client._client_info.cidrs == [f"{NEW_IP}/32"]
+    assert worker._message_client._client_info.cidrs == [f"{current_address[0]}/32"]
     assert _deleted_ids(worker) == [11, 12]
     assert worker._worker_manager.sync_worker_status.call_count == 2
+    workers.list.assert_called_with(params={"me": "true"}, use_cache=False)
 
 
 @pytest.mark.asyncio
@@ -100,6 +148,7 @@ async def test_failed_tunnel_update_is_retried_on_next_check():
     update_cidrs = client.update_cidrs
     client.update_cidrs = AsyncMock(side_effect=ConnectionError("tunnel busy"))
 
+    await _report_ip_change(worker)
     with pytest.raises(ConnectionError):
         await _check_from_thread(worker)
     # Instance 13 was scheduled with the new IP before the retry.
@@ -127,6 +176,7 @@ async def test_partial_instance_cleanup_is_resumed_on_next_check(retry_result):
         retry_result,
     ]
 
+    await _report_ip_change(worker)
     with pytest.raises(ConnectionError):
         await _check_from_thread(worker)
     # Instance 13 replaces the deleted instance 11 and already uses the new IP.
@@ -140,6 +190,7 @@ async def test_partial_instance_cleanup_is_resumed_on_next_check(retry_result):
 @pytest.mark.asyncio
 async def test_checks_without_a_new_ip_change_nothing():
     worker = _tunnel_worker((NEW_IP, "eth0"))
+    await _report_ip_change(worker)
     await _check_from_thread(worker)
     worker._worker_manager.reset_mock()
     worker._clientset.reset_mock()
@@ -148,6 +199,7 @@ async def test_checks_without_a_new_ip_change_nothing():
     await _check_from_thread(worker)
 
     worker._worker_manager.sync_worker_status.assert_not_called()
+    worker._clientset.workers.list.assert_not_called()
     worker._clientset.model_instances.list.assert_not_called()
     worker._clientset.model_instances.delete.assert_not_called()
     worker._message_client.update_cidrs.assert_not_called()
