@@ -1,13 +1,15 @@
 """User claims read from OIDC tokens when ``oidc_skip_userinfo`` is enabled.
 
-Tokens are verified against the signing keys in the provider's JWKS. The ID
-token must also carry an expiry, be issued by the configured issuer and be
-addressed to this client. Claims of a signed access token are used alone;
-otherwise the ID token claims are used, and only then must the ID token pass
-validation.
+Tokens are verified against the provider's JWKS: first with the single key
+chosen from the token's ``kid`` or the JWKS order, and only if neither token
+verifies that way with every RSA signing key. The ID token must also carry an
+expiry, be issued by the configured issuer and be addressed to this client.
+Claims of a signed access token are used alone; otherwise the ID token claims
+are used, and only then must the ID token pass validation.
 """
 
 import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -17,9 +19,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
 from gpustack.api.exceptions import UnauthorizedException
-from gpustack.routes.auth import decode_and_validate_token, get_oidc_user_data
+from gpustack.routes.auth import get_oidc_user_data
 
 ISSUER = "https://idp.example.com/realms/gpustack"
+ENTRA_ISSUER = "https://login.microsoftonline.com/{tenantid}/v2.0"
 CLIENT_ID = "gpustack"
 CLIENT_SECRET = "gpustack-test-client-secret-0123456789"
 
@@ -111,11 +114,120 @@ async def test_id_token_is_verified_with_its_signing_key(keys, token_kid, jwks_k
     assert user_data["sub"] == "alice-id"
 
 
-def test_token_is_rejected_when_no_signing_key_can_be_loaded(keys):
+@pytest.mark.asyncio
+async def test_token_is_rejected_when_no_signing_key_can_be_loaded(keys):
     jwks = {"keys": [_jwk(keys["signer"], kid="k1", n=None)]}
 
-    with pytest.raises(jwt.InvalidTokenError):
-        decode_and_validate_token(_token(keys["signer"]), jwks)
+    with pytest.raises(UnauthorizedException):
+        await get_oidc_user_data(
+            _client(jwks), {"id_token": _token(keys["signer"])}, _config()
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "jwks_keys, access_kid, access_claims, id_key, id_kid",
+    [
+        pytest.param(
+            [("other", {"kid": "old"}), ("signer", {"kid": "current"})],
+            None,
+            {"sub": "user-123"},
+            "signer",
+            "current",
+            id="access-token-without-kid-or-email",
+        ),
+        pytest.param(
+            [("other", {"kid": "old"}), ("signer", {"kid": "current"})],
+            None,
+            {"sub": "user-123", "email": "alice@example.org"},
+            "signer",
+            "current",
+            id="access-token-without-kid-or-groups",
+        ),
+        pytest.param(
+            [
+                ("other", {"kid": "id-key"}),
+                ("signer", {"use": "enc"}),
+                ("signer", {"kid": "k1"}),
+            ],
+            "k1",
+            {"sub": "user-123"},
+            "other",
+            "id-key",
+            id="access-token-key-after-key-without-kid",
+        ),
+    ],
+)
+async def test_id_token_claims_are_used_when_it_verifies_with_its_first_choice_key(
+    keys, jwks_keys, access_kid, access_claims, id_key, id_kid
+):
+    # The access token verifies only after its first-choice key: the first
+    # JWKS key when it has no kid, or the key with its kid when no key without
+    # a kid comes first. The ID token verifies with its first-choice key, so
+    # its claims, including email and groups, identify the user.
+    jwks = {"keys": [_jwk(keys[name], **fields) for name, fields in jwks_keys]}
+    token_res = {
+        "access_token": _token(
+            keys["signer"], kid=access_kid, aud="api://resource", **access_claims
+        ),
+        "id_token": _token(
+            keys[id_key], kid=id_kid, email="alice@example.org", groups=["ml"]
+        ),
+    }
+
+    user_data = await get_oidc_user_data(_client(jwks), token_res, _config())
+
+    assert user_data["sub"] == "alice-id"
+    assert user_data["email"] == "alice@example.org"
+    assert user_data["groups"] == ["ml"]
+
+
+@pytest.mark.asyncio
+async def test_invalid_id_token_is_rejected_when_it_verifies_with_its_first_choice_key(
+    keys,
+):
+    signer = keys["signer"]
+    jwks = {"keys": [_jwk(keys["other"], kid="old"), _jwk(signer, kid="current")]}
+    token_res = {
+        "access_token": _token(signer, kid=None, aud="api://resource"),
+        "id_token": _token(signer, kid="current", aud="another-client"),
+    }
+
+    with pytest.raises(UnauthorizedException):
+        await get_oidc_user_data(_client(jwks), token_res, _config())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "token_kid, jwks_keys",
+    [
+        pytest.param(
+            "k1",
+            [("other", {"use": "enc"}), ("signer", {"kid": "k1"})],
+            id="kid-match-after-key-without-kid",
+        ),
+        pytest.param(
+            None,
+            [("other", {"kid": "old"}), ("signer", {"kid": "current"})],
+            id="no-kid-signed-by-later-key",
+        ),
+    ],
+)
+async def test_access_token_claims_are_used_when_no_first_choice_key_verifies(
+    keys, token_kid, jwks_keys
+):
+    signer = keys["signer"]
+    jwks = {"keys": [_jwk(keys[name], **fields) for name, fields in jwks_keys]}
+    token_res = {
+        "access_token": _token(
+            signer, kid=token_kid, aud="api://resource", sub="alice-login"
+        ),
+        "id_token": _token(signer, kid=token_kid),
+    }
+
+    user_data = await get_oidc_user_data(_client(jwks), token_res, _config())
+
+    assert user_data["sub"] == "alice-login"
 
 
 @pytest.mark.asyncio
@@ -193,6 +305,7 @@ async def test_id_token_is_not_validated_when_access_token_claims_are_used(
         pytest.param(
             {"iss": "idp.example.com/realms/gpustack"}, id="issuer-without-scheme"
         ),
+        pytest.param({"iss": ISSUER + "/"}, id="issuer-with-extra-trailing-slash"),
         pytest.param({"exp": None}, id="missing-expiry"),
     ],
 )
@@ -213,9 +326,13 @@ async def test_id_token_for_another_client_or_issuer_is_rejected(keys, claims):
 @pytest.mark.parametrize(
     "issuer, claims",
     [
-        pytest.param(ISSUER + "/", {}, id="trailing-slash"),
         pytest.param(
-            "https://login.microsoftonline.com/{tenantid}/v2.0",
+            "https://idp.example.com/",
+            {"iss": "https://idp.example.com/"},
+            id="issuer-ending-in-slash",
+        ),
+        pytest.param(
+            ENTRA_ISSUER,
             {"iss": "https://login.microsoftonline.com/t1/v2.0", "tid": "t1"},
             id="entra-multi-tenant",
         ),
@@ -236,6 +353,38 @@ async def test_id_token_issuer_matches_discovered_issuer(keys, issuer, claims):
     )
 
     assert user_data["sub"] == "alice-id"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key_issuer, expectation",
+    [
+        pytest.param(ENTRA_ISSUER, nullcontext(), id="templated-key"),
+        pytest.param(
+            "https://login.microsoftonline.com/t1/v2.0",
+            nullcontext(),
+            id="key-for-token-tenant",
+        ),
+        pytest.param(
+            "https://login.microsoftonline.com/t2/v2.0",
+            pytest.raises(UnauthorizedException),
+            id="key-for-another-tenant",
+        ),
+    ],
+)
+async def test_entra_id_token_issuer_must_match_its_signing_key_issuer(
+    keys, key_issuer, expectation
+):
+    signer = keys["signer"]
+    id_token = _token(signer, iss="https://login.microsoftonline.com/t1/v2.0", tid="t1")
+
+    with expectation:
+        user_data = await get_oidc_user_data(
+            _client({"keys": [_jwk(signer, kid="k1", issuer=key_issuer)]}),
+            {"id_token": id_token},
+            _config(ENTRA_ISSUER),
+        )
+        assert user_data["sub"] == "alice-id"
 
 
 @pytest.mark.asyncio
