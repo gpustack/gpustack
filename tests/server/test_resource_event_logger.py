@@ -2,18 +2,19 @@
 recorded, not every reconciler status heartbeat."""
 
 import asyncio
-from contextlib import asynccontextmanager, contextmanager, suppress
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import create_async_engine
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from unittest.mock import AsyncMock, patch
 
 import gpustack.server.resource_event_logger as rel
-from gpustack.server.bus import EventType
+from gpustack.server.bus import Event, EventBus, EventType
 from gpustack.server.resource_event_logger import (
     ResourceEventLogger,
     _resolve_principals,
@@ -690,20 +691,50 @@ async def test_next_event_writes_a_transition_whose_write_failed(
             raise OSError("database unavailable")
         written.append(kwargs["event_type"])
 
-    async def subscribe(**kwargs):
+    handle = logger_._handle_volume if volume else logger_._handle_instance
+    with patch.object(logger_, "_write_event", side_effect=write_event):
         for event in events:
-            yield event
-
-    model = rel.GPUInstancePersistentVolume if volume else rel.GPUInstance
-    run = logger_._run_persistent_volumes if volume else logger_._run_instances
-    with (
-        patch.object(model, "subscribe", side_effect=subscribe),
-        patch.object(logger_, "_write_event", side_effect=write_event),
-    ):
-        await run()
+            # The subscription logs a failed event and handles the next one.
+            with suppress(OSError):
+                await handle(event)
 
     assert failed == [failing]
     assert written == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "volume,events,expected",
+    [
+        (False, [_evt(EventType.CREATED, None)] * 2, EVENT_TYPE_CREATED),
+        (False, [_evt(EventType.UPDATED, "Ready")] * 2, EVENT_TYPE_PHASE_TO_METERED),
+        (
+            True,
+            [_volume_evt(EventType.CREATED), _volume_evt(EventType.UPDATED)],
+            EVENT_TYPE_CREATED,
+        ),
+    ],
+    ids=["instance-created", "phase-to-metered", "volume-created"],
+)
+async def test_committed_transition_is_not_written_again_after_a_failed_refresh(
+    events_session, volume, events, expected
+):
+    """A guard is set once the transition's row is committed, so a step that
+    fails after the commit does not make the next event write it again."""
+    logger_ = ResourceEventLogger()
+    handle = logger_._handle_volume if volume else logger_._handle_instance
+    with (
+        patch.object(rel, "async_session", lambda: _yield(events_session)),
+        patch.object(rel, "_model_dump_safe", lambda obj: None),
+        patch.object(events_session, "refresh", side_effect=OSError("lost")),
+        _patch_services({}, {}),
+    ):
+        for event in events:
+            with suppress(OSError):
+                await handle(event)
+
+    rows = (await events_session.exec(select(ResourceEvent))).all()
+    assert [row.event_type for row in rows] == [expected]
 
 
 @pytest.mark.asyncio
@@ -730,9 +761,10 @@ async def test_warmup_keeps_the_other_subscriptions_guards(events_session, resta
 
 
 @pytest.mark.asyncio
-async def test_failed_warmup_read_is_retried_before_subscribing(events_session):
-    """A failed warmup read propagates, so supervision retries it and the
-    subscription replays only once the guards hold what the event log holds."""
+async def test_failed_warmup_read_is_retried_before_the_replay(events_session):
+    """A failed warmup read propagates, so supervision retries the
+    subscription and the live rows are replayed only once the guards hold what
+    the event log holds."""
     events_session.add(
         _row(
             datetime(2026, 5, 26, 10),
@@ -744,28 +776,26 @@ async def test_failed_warmup_read_is_retried_before_subscribing(events_session):
     await events_session.commit()
     logger_ = ResourceEventLogger()
     replayed = asyncio.Event()
-    reads = 0
-    subscriptions = 0
+    sessions = 0
 
     def session():
-        nonlocal reads
-        reads += 1
-        if reads == 1:
+        nonlocal sessions
+        sessions += 1
+        if sessions == 1:
             raise OSError("database unavailable")
         return _yield(events_session)
 
-    async def subscribe_volumes(**kwargs):
-        nonlocal subscriptions
-        subscriptions += 1
-        yield _volume_evt(EventType.CREATED)
+    async def handle_volume(event):
+        await original(event)
         replayed.set()
-        await asyncio.Event().wait()
 
+    original = logger_._handle_volume
+    live_rows = AsyncMock(return_value=[_volume_evt(EventType.CREATED).data])
     with (
+        patch.object(rel, "event_bus", EventBus()),
         patch.object(rel, "async_session", session),
-        patch.object(
-            rel.GPUInstancePersistentVolume, "subscribe", side_effect=subscribe_volumes
-        ),
+        patch.object(rel.GPUInstancePersistentVolume, "all", live_rows),
+        patch.object(logger_, "_handle_volume", side_effect=handle_volume),
         patch.object(logger_, "_write_event", new=AsyncMock()) as write_event,
     ):
         task = asyncio.create_task(
@@ -781,4 +811,157 @@ async def test_failed_warmup_read_is_retried_before_subscribing(events_session):
                 await task
 
     write_event.assert_not_awaited()
-    assert (reads, subscriptions) == (2, 1)
+    # The failed warmup read, the retried one and the live rows' read.
+    assert sessions == 3
+    live_rows.assert_awaited_once()
+
+
+async def _until(predicate, timeout=1):
+    async def poll():
+        while not predicate():
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(poll(), timeout)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("volume", [False, True], ids=["instance", "volume"])
+@pytest.mark.parametrize(
+    "missed",
+    [
+        "warmup-failed",
+        "snapshot-failed",
+        "queued-during-snapshot",
+        "delete-write-failed",
+    ],
+)
+async def test_deletion_missed_by_the_subscription_is_written_once(volume, missed):
+    """A deletion the subscription did not record is written once its next
+    attempt finds the lifecycle open in the event log and the row gone:
+    published while no subscriber was registered, dropped with the queue of an
+    attempt that failed, or handled by a write that failed and so ended the
+    attempt. One queued while the live rows are read is not written a second
+    time."""
+    model = rel.GPUInstancePersistentVolume if volume else rel.GPUInstance
+    topic = model.__name__.lower()
+    if volume:
+        rid, new_rid = 88, 90
+        live = _volume_evt(EventType.CREATED).data
+        new = _volume_evt(EventType.CREATED, rid=new_rid).data
+        opened = ResourceEvent(
+            resource_type=RESOURCE_TYPE_PERSISTENT_VOLUME,
+            resource_id=rid,
+            event_type=EVENT_TYPE_CREATED,
+            resource_name="pv-data",
+            consumer_principal_id=6,
+            creator_id=10,
+        )
+        expected = [(rid, EVENT_TYPE_DELETED), (new_rid, EVENT_TYPE_CREATED)]
+    else:
+        rid, new_rid = 1, 2
+        live = _evt(EventType.CREATED, "Ready").data
+        new = _evt(EventType.CREATED, None, rid=new_rid).data
+        opened = ResourceEvent(
+            resource_type=RESOURCE_TYPE_GPU_INSTANCE,
+            resource_id=rid,
+            event_type=EVENT_TYPE_PHASE_TO_METERED,
+            phase="Ready",
+            resource_name="g1",
+            consumer_principal_id=5,
+        )
+        expected = [
+            (rid, EVENT_TYPE_PHASE_LEFT_METERED),
+            (rid, EVENT_TYPE_DELETED),
+            (new_rid, EVENT_TYPE_CREATED),
+        ]
+
+    bus = EventBus()
+    event_log = {rid: opened}
+    written = []
+    warmup_failures = [OSError("database unavailable")] * (missed == "warmup-failed")
+    delete_failures = [OSError("database unavailable")] * (
+        missed == "delete-write-failed"
+    )
+
+    async def latest_lifecycle_events(*args, **kwargs):
+        if warmup_failures:
+            raise warmup_failures.pop()
+        return list(event_log.values())
+
+    async def write_event(**kwargs):
+        if kwargs["event_type"] == EVENT_TYPE_DELETED and delete_failures:
+            raise delete_failures.pop()
+        written.append((kwargs["resource_id"], kwargs["event_type"]))
+        event_log[kwargs["resource_id"]] = ResourceEvent(
+            resource_type=kwargs["resource_type"],
+            resource_id=kwargs["resource_id"],
+            event_type=kwargs["event_type"],
+            phase=kwargs["phase"],
+            resource_name=kwargs["resource_name"],
+            consumer_principal_id=kwargs["consumer_principal_id"],
+            creator_id=kwargs["creator_id"],
+            cluster_id=kwargs["cluster_id"],
+        )
+
+    async def publish(event_type, data):
+        await bus.publish(topic, Event(type=event_type, data=data))
+
+    async def read_live():
+        return [live]
+
+    async def read_after_create():
+        await publish(EventType.CREATED, new)
+        return []
+
+    async def read_after_delete():
+        await publish(EventType.DELETED, live)
+        return await read_after_create()
+
+    async def fail_after_delete():
+        await publish(EventType.DELETED, live)
+        raise OSError("database unavailable")
+
+    reads = {
+        "warmup-failed": [read_after_create],
+        "snapshot-failed": [fail_after_delete, read_after_create],
+        "queued-during-snapshot": [read_after_delete],
+        "delete-write-failed": [read_live, read_after_create],
+    }[missed]
+
+    async def all_rows(*args, **kwargs):
+        return await reads.pop(0)()
+
+    logger_ = ResourceEventLogger()
+    start = logger_.start_volumes if volume else logger_.start_instances
+    with (
+        patch.object(rel, "event_bus", bus),
+        patch.object(rel, "async_session", nullcontext),
+        patch.object(rel, "latest_lifecycle_events", latest_lifecycle_events),
+        patch.object(model, "all", side_effect=all_rows),
+        patch.object(logger_, "_write_event", side_effect=write_event),
+    ):
+        if missed == "delete-write-failed":
+            first = asyncio.create_task(start())
+            await _until(lambda: len(reads) == 1)
+            await publish(EventType.DELETED, live)
+            await asyncio.wait({first}, timeout=1)
+            ended = first.done()
+            first.cancel()
+            assert ended
+            with pytest.raises(OSError, match="database unavailable"):
+                first.result()
+        elif missed != "queued-during-snapshot":
+            with pytest.raises(OSError):
+                await start()
+            # Published while no attempt is subscribed.
+            await publish(EventType.DELETED, live)
+
+        task = asyncio.create_task(start())
+        try:
+            await _until(lambda: (new_rid, EVENT_TYPE_CREATED) in written)
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    assert written == expected

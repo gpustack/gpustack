@@ -134,8 +134,8 @@ async def test_failing_background_task_is_restarted_while_the_server_serves(
 async def test_failing_instance_subscription_leaves_volume_events_queued(monkeypatch):
     """The resource event logger's subscriptions are supervised apart: while the
     instance subscription fails and is restarted, the volume subscription keeps
-    its queue and writes both deletions queued for it. A resubscribe would not
-    replay them, since the volumes are gone."""
+    its queue and writes both deletions queued for it as they arrive, not only
+    once a restart of its own finds the volumes gone."""
     bus = EventBus()
     volume_reads = []
     instance_reads = []
@@ -146,12 +146,12 @@ async def test_failing_instance_subscription_leaves_volume_events_queued(monkeyp
     drained = asyncio.Event()
     written = []
 
-    async def cached_volumes(*args, **kwargs):
+    async def read_volumes(*args, **kwargs):
         volume_reads.append(kwargs)
         volumes_subscribed.set()
         return []
 
-    async def cached_instances(*args, **kwargs):
+    async def read_instances(*args, **kwargs):
         instance_reads.append(kwargs)
         if len(instance_reads) == 1:
             await writing.wait()
@@ -171,9 +171,9 @@ async def test_failing_instance_subscription_leaves_volume_events_queued(monkeyp
         if name.startswith(ResourceEventLogger.__name__):
             await run_supervised(name, factory, initial_delay=0)
 
-    monkeypatch.setattr(active_record, "event_bus", bus)
-    monkeypatch.setattr(GPUInstance, "cached_all", cached_instances)
-    monkeypatch.setattr(GPUInstancePersistentVolume, "cached_all", cached_volumes)
+    monkeypatch.setattr(resource_event_logger, "event_bus", bus)
+    monkeypatch.setattr(GPUInstance, "all", read_instances)
+    monkeypatch.setattr(GPUInstancePersistentVolume, "all", read_volumes)
     monkeypatch.setattr(resource_event_logger, "async_session", nullcontext)
     monkeypatch.setattr(
         resource_event_logger,

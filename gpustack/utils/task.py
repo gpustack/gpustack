@@ -26,7 +26,8 @@ async def run_supervised(
 
     A normal return ends supervision: the loops this runs return only when they
     are meant to stop, e.g. for a disabled feature. Cancellation is never
-    caught, so cancelling the supervising task still stops the coroutine.
+    caught, so cancelling the supervising task still stops the coroutine, also
+    when the cancellation makes the attempt fail with another exception.
 
     Args:
         name: Name of the task, used in log messages.
@@ -34,12 +35,21 @@ async def run_supervised(
         initial_delay: Seconds to wait before the first restart.
         max_delay: Upper bound in seconds for the wait between restarts.
     """
+    supervisor = asyncio.current_task()
     delay = initial_delay
     while True:
         started_at = time.monotonic()
         try:
-            await factory()
+            # Each attempt runs in its own task. A ``TaskGroup`` whose child
+            # fails cancels the task it runs in and then raises an
+            # ``ExceptionGroup`` even when a shutdown cancelled that task too.
+            # That cancellation stays on the attempt task, so one still
+            # pending on the supervisor can only come from outside.
+            await asyncio.ensure_future(factory())
         except Exception:
+            if supervisor.cancelling():
+                logger.exception("Background task %s failed while stopping", name)
+                raise asyncio.CancelledError
             if time.monotonic() - started_at > max_delay:
                 delay = initial_delay
             logger.exception(

@@ -108,3 +108,35 @@ async def test_run_supervised_propagates_cancellation(during_backoff):
 
     assert task.cancelled()
     assert attempts == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_run_supervised_stops_when_cancelled_while_a_task_group_fails(
+    shutdown,
+):
+    attempts = 0
+
+    async def fail():
+        if shutdown:
+            # Lands before the task group cancels its own task for the failure.
+            asyncio.get_running_loop().call_soon(supervisor.cancel)
+        raise OSError("database unavailable")
+
+    async def attempt():
+        nonlocal attempts
+        attempts += 1
+        if attempts > 1:
+            return
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(asyncio.Event().wait())
+            tasks.create_task(fail())
+
+    supervisor = asyncio.create_task(
+        run_supervised("subscription", attempt, initial_delay=0)
+    )
+    await asyncio.wait({supervisor}, timeout=1)
+
+    assert supervisor.done()
+    assert supervisor.cancelled() is shutdown
+    assert attempts == (1 if shutdown else 2)

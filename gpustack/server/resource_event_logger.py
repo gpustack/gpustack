@@ -19,6 +19,11 @@ resource): without that, a restart would re-emit a spurious
 Started" in the audit log AND a window-start reset that drops the pre-restart /
 downtime tail from the rollup.
 
+The bus never replays a deletion committed while nothing was subscribed, and
+the collectors keep metering a resource until its ``deleted`` row exists. So
+each subscription also closes, on startup, every lifecycle the event log holds
+open for a row that no longer exists.
+
 Leader-only: one logger across the cluster, else each transition is written
 twice. Events are written via ``ResourceEvent.create`` (NOT raw ``session.add``)
 so the row publishes onto the event bus the collectors subscribe to.
@@ -26,8 +31,9 @@ so the row publishes onto the event bus the collectors subscribe to.
 
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Awaitable, Callable, Dict, Optional, Set, Tuple, Type
 
+from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.gpu_instance_persistent_volumes import GPUInstancePersistentVolume
 from gpustack.schemas.gpu_instances import GPUInstance
 from gpustack.schemas.resource_events import (
@@ -41,7 +47,9 @@ from gpustack.schemas.resource_events import (
     ResourceEvent,
 )
 from gpustack.server.bus import (
+    Event,
     EventType,
+    event_bus,
     event_field,
     is_id_only,
     resolve_event_id,
@@ -189,29 +197,112 @@ class ResourceEventLogger:
         # resource_ids we've already written a ``created`` row for this process.
         self._instance_created: Set[int] = set()
         self._volume_created: Set[int] = set()
+        # resource_ids whose deletion a subscription's startup reconciliation
+        # wrote. Events the bus still delivers for them predate that deletion,
+        # so they are skipped: the deletion is written once and the resource is
+        # not reopened.
+        self._instance_reconciled: Set[int] = set()
+        self._volume_reconciled: Set[int] = set()
 
     async def start_instances(self) -> None:
         """Record GPU / CPU instance transitions until cancelled.
 
         The instance and volume subscriptions run as separately supervised
-        tasks, so one that fails is restarted on its own. The other one keeps
-        running: cancelling it would drop the events still queued for it, and
-        a resubscribe does not replay the ``deleted`` events among them. Each
-        warmup therefore rebuilds only its own subscription's guards.
+        tasks, so one that fails is restarted on its own while the other one
+        keeps running. Each warmup therefore rebuilds only its own
+        subscription's guards.
         """
-        await self._warmup_instances()
-        await self._run_instances()
+        await self._run(
+            GPUInstance,
+            self._warmup_instances,
+            self._handle_instance,
+            self._instance_reconciled,
+        )
 
     async def start_volumes(self) -> None:
         """Record persistent volume lifecycle events until cancelled. Runs
         apart from ``start_instances``, for the reason given there."""
-        await self._warmup_volumes()
-        await self._run_persistent_volumes()
+        await self._run(
+            GPUInstancePersistentVolume,
+            self._warmup_volumes,
+            self._handle_volume,
+            self._volume_reconciled,
+        )
 
-    async def _warmup_instances(self) -> None:
+    async def _run(
+        self,
+        model: Type[BaseModelMixin],
+        warmup: Callable[[], Awaitable[Set[int]]],
+        handle: Callable[[Event], Awaitable[None]],
+        reconciled: Set[int],
+    ) -> None:
+        """Record the events of one resource family until cancelled.
+
+        The bus subscriber is registered before the event log and the live
+        table are read, so every change committed after that is queued while
+        they are read. A resource whose lifecycle the event log holds open but
+        whose row is gone was deleted before that, while nothing recorded it:
+        during a failed attempt's backoff, a leader failover or a restart, or
+        when the write of its ``deleted`` row failed. Its closing rows are
+        written here, through the same path as an id-only delete, before the
+        live rows are replayed and the queued events are handled. A failure
+        while closing or replaying a resource is logged rather than raised, so
+        one resource cannot keep the subscription from starting; a later event
+        or attempt retries it.
+        """
+        topic = model.__name__.lower()
+        subscriber = event_bus.subscribe(topic, source=self.SOURCE)
+        try:
+            open_ids = await warmup()
+            # Read the table itself: a ``cached_all`` snapshot can predate the
+            # subscriber and still list a row deleted since.
+            async with async_session() as session:
+                rows = await model.all(session)
+            for rid in sorted(open_ids - {row.id for row in rows}):
+                deleted = Event(type=EventType.DELETED, data={"id": rid})
+                if await self._handle(topic, handle, deleted):
+                    reconciled.add(rid)
+            for row in rows:
+                await self._handle(
+                    topic, handle, Event(type=EventType.CREATED, data=row)
+                )
+            while True:
+                event = await subscriber.receive()
+                if event.data is None or resolve_event_id(event) in reconciled:
+                    continue
+                if event.type == EventType.DELETED:
+                    # No later event carries a deletion, so a failed write
+                    # ends the attempt and the next one's reconciliation
+                    # writes it.
+                    await handle(event)
+                else:
+                    await self._handle(topic, handle, event)
+        finally:
+            event_bus.unsubscribe(topic, subscriber)
+
+    @staticmethod
+    async def _handle(
+        topic: str, handle: Callable[[Event], Awaitable[None]], event: Event
+    ) -> bool:
+        """Run ``handle`` on ``event`` and return whether it succeeded. A
+        failure is logged; its guards are unchanged, so a later event retries
+        the transition."""
+        try:
+            await handle(event)
+        except Exception:
+            logger.exception(
+                "resource_event_logger: failed to handle %s event type=%s id=%s",
+                topic,
+                event.type,
+                event.id,
+            )
+            return False
+        return True
+
+    async def _warmup_instances(self) -> Set[int]:
         """Seed ``_instance_metered`` / ``_instance_created`` /
         ``_instance_metadata`` from live and archived lifecycle events before
-        the instance subscription starts.
+        the instance subscription replays the live rows.
 
         The dedup guards are per-process in-memory state. Without rehydrating
         them, a restart sees ``prev_metered=False`` for an instance that is in
@@ -224,10 +315,13 @@ class ResourceEventLogger:
         collector keeps the window it reconciled from the original
         ``phase_to_metered``.
 
-        A failed read propagates, so supervision retries it before the
-        subscription starts: empty guards would re-emit every transition the
-        event log already holds. No transition can be written while the
-        database is unreachable anyway.
+        A failed read propagates, so supervision retries the subscription
+        before it replays anything: empty guards would re-emit every transition
+        the event log already holds, and would close no lifecycle. No
+        transition can be written while the database is unreachable anyway.
+
+        Returns:
+            The ids of the instances whose lifecycle the event log holds open.
         """
         async with async_session() as session:
             # CPU and GPU events share instance IDs.
@@ -256,12 +350,17 @@ class ResourceEventLogger:
                 "cluster_id": e.cluster_id,
             }
             self._instance_metered[rid] = e.event_type == EVENT_TYPE_PHASE_TO_METERED
+        return set(self._instance_metadata)
 
-    async def _warmup_volumes(self) -> None:
+    async def _warmup_volumes(self) -> Set[int]:
         """Seed ``_volume_created`` / ``_volume_metadata`` from live and
-        archived lifecycle events before the volume subscription starts, like
-        ``_warmup_instances``. Volumes use a separate ID space and only open or
-        close once."""
+        archived lifecycle events before the volume subscription replays the
+        live rows, like ``_warmup_instances``. Volumes use a separate ID space
+        and only open or close once.
+
+        Returns:
+            The ids of the volumes whose lifecycle the event log holds open.
+        """
         async with async_session() as session:
             events = await latest_lifecycle_events(
                 session,
@@ -281,6 +380,7 @@ class ResourceEventLogger:
                 "owner_principal_id": e.consumer_principal_id,
                 "creator_id": e.creator_id,
             }
+        return set(self._volume_metadata)
 
     async def _recover_instance_metadata(
         self, rid: int
@@ -347,22 +447,6 @@ class ResourceEventLogger:
     # GPU / CPU instances — state-gated time-based (Pending/Ready/...)
     # ------------------------------------------------------------------
 
-    async def _run_instances(self) -> None:
-        async for event in GPUInstance.subscribe(source=self.SOURCE):
-            if event.type == EventType.HEARTBEAT:
-                continue
-            if event.data is None:
-                continue
-            try:
-                await self._handle_instance(event)
-            except Exception:
-                logger.exception(
-                    "resource_event_logger: failed to handle GPUInstance event "
-                    "type=%s id=%s",
-                    event.type,
-                    event.id,
-                )
-
     async def _handle_instance(self, event) -> None:
         instance = event.data
         rid = resolve_event_id(event)
@@ -428,8 +512,8 @@ class ResourceEventLogger:
 
         # CREATED / UPDATED — write ``created`` once, then only on metered flips.
         # A guard changes only once its row is written: a write that raises is
-        # logged by ``_run_instances``, and the next event for this instance
-        # retries the transition instead of the guard skipping it for good.
+        # logged by ``_run``, and the next event for this instance retries the
+        # transition instead of the guard skipping it for good.
         if event.type == EventType.CREATED and rid not in self._instance_created:
             await emit(EVENT_TYPE_CREATED, "instance created")
             self._instance_created.add(rid)
@@ -446,21 +530,6 @@ class ResourceEventLogger:
     # ------------------------------------------------------------------
     # Persistent volumes — lifecycle-gated (created → ... → deleted)
     # ------------------------------------------------------------------
-
-    async def _run_persistent_volumes(self) -> None:
-        async for event in GPUInstancePersistentVolume.subscribe(source=self.SOURCE):
-            if event.type == EventType.HEARTBEAT:
-                continue
-            if event.data is None:
-                continue
-            try:
-                await self._handle_volume(event)
-            except Exception:
-                logger.exception(
-                    "resource_event_logger: failed to handle PV event type=%s id=%s",
-                    event.type,
-                    event.id,
-                )
 
     async def _handle_volume(self, event) -> None:
         volume = event.data
@@ -568,5 +637,10 @@ class ResourceEventLogger:
                 spec_snapshot=spec_snapshot,
             )
             # Must go through ``create`` (not raw session.add) so the row
-            # publishes onto the event bus the collectors subscribe to.
-            await ResourceEvent.create(session, row)
+            # publishes onto the event bus the collectors subscribe to. The
+            # commit is the last step that can fail: callers set their dedup
+            # guards once this returns, so a step failing after the row is
+            # durable, such as the refresh ``create`` runs after committing,
+            # would make the next event write the transition a second time.
+            await ResourceEvent.create(session, row, auto_commit=False)
+            await session.commit()
