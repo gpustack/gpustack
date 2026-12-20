@@ -353,6 +353,7 @@ async def proxy_to(
 
         use_proxy_env = use_proxy_env_for_url(url)
         session = aiohttp.ClientSession(timeout=timeout, trust_env=use_proxy_env)
+        resp = None
         try:
             resp = await session.request(
                 method=request.method,
@@ -360,7 +361,16 @@ async def proxy_to(
                 headers=forwarded_headers,
                 data=data,
             )
+            headers = {
+                k: v for k, v in resp.headers.items() if k.lower() not in HEADER_SKIPPED
+            }
+            # Building the response can fail, e.g. Starlette rejects a header
+            # value that is not Latin-1 encodable; the streaming response only
+            # takes ownership of the upstream and session once it exists.
+            return _UpstreamStreamingResponse(resp, session, headers)
         except BaseException:
+            if resp is not None:
+                resp.close()
             await session.close()
             raise
     except Exception as e:
@@ -370,9 +380,6 @@ async def proxy_to(
             content={"detail": "Failed to proxy the request."},
             media_type="application/json",
         )
-
-    headers = {k: v for k, v in resp.headers.items() if k.lower() not in HEADER_SKIPPED}
-    return _UpstreamStreamingResponse(resp, session, headers)
 
 
 def process_headers(headers: dict) -> dict:

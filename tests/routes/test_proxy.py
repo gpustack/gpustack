@@ -504,3 +504,24 @@ async def test_proxy_upstream_failure_returns_500_and_closes_session(monkeypatch
     assert response.status_code == 500
     assert response.json() == {"detail": "Failed to proxy the request."}
     session.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_proxy_unencodable_upstream_header_returns_500_and_closes(monkeypatch):
+    async def body():
+        yield b"never-sent"
+
+    upstream = FakeUpstreamResponse(body)
+    # aiohttp decodes header bytes as UTF-8, which Starlette cannot encode
+    # back into a Latin-1 response header.
+    upstream.headers["Content-Disposition"] = 'attachment; filename="模型.bin"'
+    session = FakeClientSession(upstream)
+    app = streaming_app(monkeypatch, session)
+    client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+
+    response = await client.get("/proxy", params={"url": SHARD_URL})
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "Failed to proxy the request."}
+    upstream.close.assert_called_once()
+    session.close.assert_awaited_once()

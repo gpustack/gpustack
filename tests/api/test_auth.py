@@ -1952,6 +1952,54 @@ async def test_saml_logout_callback_bounds_redirect_message(
     )
 
 
+_SAML_LOGOUT_RESPONSE = _redirect_binding(b"<samlp:LogoutResponse/>")
+_SAML_LOGOUT_REQUEST = _redirect_binding(b"<samlp:LogoutRequest/>")
+_DUPLICATE_SLO_QUERIES = [
+    [("SAMLResponse", _SAML_LOGOUT_RESPONSE), ("SAMLResponse", _SAML_LOGOUT_RESPONSE)],
+    [("SAMLRequest", _SAML_LOGOUT_REQUEST), ("SAMLRequest", _SAML_LOGOUT_REQUEST)],
+    # A single SAMLRequest is not inflated while SAMLResponse is repeated.
+    [
+        ("SAMLRequest", _SAML_LOGOUT_REQUEST),
+        ("SAMLResponse", _SAML_LOGOUT_RESPONSE),
+        ("SAMLResponse", _SAML_LOGOUT_RESPONSE),
+    ],
+]
+
+
+@pytest.mark.parametrize(
+    "query",
+    _DUPLICATE_SLO_QUERIES,
+    ids=["response-twice", "request-twice", "request-and-response-twice"],
+)
+def test_check_saml_slo_message_size_rejects_repeated_parameter(monkeypatch, query):
+    """The toolkit reads only the last value of each SLO parameter, so a
+    repeated one is refused before any value is inflated."""
+    inflate = MagicMock()
+    monkeypatch.setattr(auth_route, "inflate_data", inflate)
+
+    with pytest.raises(BadRequestException):
+        auth_route._check_saml_slo_message_size(QueryParams(query))
+
+    inflate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_saml_logout_callback_repeated_parameter_clears_session(monkeypatch):
+    init_saml_auth = AsyncMock()
+    monkeypatch.setattr(auth_route, "init_saml_auth", init_saml_auth)
+    request = MagicMock()
+    request.query_params = QueryParams(_DUPLICATE_SLO_QUERIES[0])
+
+    response = await auth_route.saml_logout_callback(request)
+
+    init_saml_auth.assert_not_awaited()
+    assert response.status_code == 307
+    cookies = response.headers.getlist("set-cookie")
+    for name in (SESSION_COOKIE_NAME, SSO_LOGIN_COOKIE_NAME):
+        cookie = next(cookie for cookie in cookies if cookie.startswith(f"{name}="))
+        assert "Max-Age=0" in cookie
+
+
 def _build_client_ip_request(
     headers, *, gateway_mode, gateway_token="tok", trusted_proxy_cidrs=None
 ):

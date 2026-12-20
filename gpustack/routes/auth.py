@@ -504,32 +504,41 @@ def _inflate_saml_redirect_message(value: str) -> bytes:
 
 
 def _check_saml_slo_message_size(query_params) -> None:
-    """Refuse an oversized HTTP-Redirect Single Logout message before
-    python3-saml sees it.
+    """Refuse an oversized or repeated HTTP-Redirect Single Logout message
+    before python3-saml sees it.
 
     ``process_slo`` inflates ``SAMLRequest`` / ``SAMLResponse`` from the
     query string with an unbounded ``zlib.decompress`` before checking any
     signature, so the same message is decoded the way the toolkit does it
-    (plain ``base64.b64decode``) and inflated with a bound first.
+    (plain ``base64.b64decode``) and inflated with a bound first. The
+    toolkit only reads the last value of each parameter, so a repeated
+    parameter is refused before any value is inflated.
 
     Raises:
-        BadRequestException: An encoded message exceeds the size limit.
+        BadRequestException: A message parameter is repeated, or an encoded
+            message exceeds the size limit.
         ValueError: An inflated message exceeds the size limit.
     """
-    for key in ("SAMLRequest", "SAMLResponse"):
-        for value in query_params.getlist(key):
-            _check_saml_redirect_message_length(value)
-            try:
-                decoded = base64.b64decode(value)
-            except ValueError:
-                # The toolkit cannot decode it either, so never inflates it.
-                continue
-            try:
-                inflate_data(decoded, max_size=SAML_REDIRECT_MESSAGE_MAX_BYTES)
-            except zlib.error:
-                # Not a DEFLATE stream: the toolkit falls back to the decoded
-                # bytes, which the length check already bounds.
-                continue
+    keys = ("SAMLRequest", "SAMLResponse")
+    for key in keys:
+        if len(query_params.getlist(key)) > 1:
+            raise BadRequestException(message=f"Duplicate {key} parameter")
+    for key in keys:
+        value = query_params.get(key)
+        if value is None:
+            continue
+        _check_saml_redirect_message_length(value)
+        try:
+            decoded = base64.b64decode(value)
+        except ValueError:
+            # The toolkit cannot decode it either, so never inflates it.
+            continue
+        try:
+            inflate_data(decoded, max_size=SAML_REDIRECT_MESSAGE_MAX_BYTES)
+        except zlib.error:
+            # Not a DEFLATE stream: the toolkit falls back to the decoded
+            # bytes, which the length check already bounds.
+            continue
 
 
 async def init_saml_auth(request: Request):
