@@ -21,6 +21,7 @@ Two differences from the other providers shape the adapter:
 """
 
 import asyncio
+from dataclasses import dataclass
 import hashlib
 import logging
 import re
@@ -64,7 +65,12 @@ MAX_LABELS = 16
 LABEL_MAX_SIZE = 63
 # Credential.external_id is a String(255).
 MAX_SSH_KEY_ID_SIZE = 255
-DEFAULT_SSH_PORT = 22
+# Pauses between looks for an instance whose create outcome is not known: a
+# create still in flight, a 429 or a dropped connection can all hide an instance
+# that exists. A longer Retry-After from the API takes precedence.
+RECOVERY_DELAYS = (2.0, 5.0, 10.0)
+# Distributions the worker bootstrap can set up (it installs with apt).
+SUPPORTED_DISTRIBUTIONS = ("ubuntu", "debian")
 
 
 # Statuses the API documents: pending, provisioning, running, updating,
@@ -166,13 +172,17 @@ class FluenceAPIError(Exception):
         payload: Optional[Any] = None,
         retry_after: Optional[str] = None,
     ):
+        super().__init__(message, status_code, code, payload, retry_after)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.payload = payload
         self.retry_after = retry_after
-        super().__init__(
-            f"Fluence API error (status={status_code}, code={code}): {message}"
+
+    def __str__(self) -> str:
+        return (
+            f"Fluence API error (status={self.status_code}, code={self.code}): "
+            f"{self.message}"
         )
 
     @property
@@ -229,15 +239,19 @@ class FluenceClient:
         request_headers = {"X-API-KEY": self._api_key, "Accept": "application/json"}
         if headers:
             request_headers.update(headers)
+        failure: Optional[str] = None
         try:
             response = await self._client.request(
                 method, url, json=json, headers=request_headers
             )
         except httpx.HTTPError as e:
-            # Never format the request: its headers carry the API key.
-            raise FluenceAPIError(
-                f"Request to {method} {url} failed: {type(e).__name__} {e}"
-            ) from e
+            # The exception text can quote the rejected header bytes, API key
+            # included (a key with a stray newline does this), so only its type
+            # is kept. The raise sits outside this block so that the original
+            # exception is not chained to the new one.
+            failure = type(e).__name__
+        if failure is not None:
+            raise FluenceAPIError(f"Request to {method} {url} failed: {failure}")
 
         try:
             body = response.json()
@@ -251,12 +265,15 @@ class FluenceClient:
                 code = body.get("code")
                 message = body.get("error") or message
             raise FluenceAPIError(
-                message,
+                self._redact(str(message)),
                 status_code=response.status_code,
                 code=code,
                 payload=body,
                 retry_after=response.headers.get("Retry-After"),
             )
+        if method == "DELETE" and not response.content:
+            # A delete may answer 204 with nothing to parse.
+            return {}
         if not isinstance(body, dict):
             raise FluenceAPIError(
                 f"Unexpected response body from {method} {url}",
@@ -264,6 +281,12 @@ class FluenceClient:
                 payload=body,
             )
         return body
+
+    def _redact(self, text: str) -> str:
+        """Drop the API key from text that came back from the server, in case an
+        error body echoes the request."""
+        key = self._api_key.strip()
+        return text.replace(key, "***") if key else text
 
     async def get_offer(self, offer_id: str) -> Offer:
         return Offer(**await self._request("GET", f"/offers/{offer_id}"))
@@ -411,8 +434,52 @@ def _write_file_lines(entry: Dict[str, Any]) -> List[str]:
 class FluenceUserDataTemplate(UserDataTemplate):
     """The worker's first-boot document, rendered as a shell script."""
 
+    # An image that ships Docker must not also get ``docker.io``, which
+    # conflicts with the Docker packages already on it.
+    image_has_docker: bool = False
+
     def format(self) -> str:
-        return _cloud_config_to_shell(yaml.safe_load(super().format()))
+        config = yaml.safe_load(super().format())
+        if self.image_has_docker:
+            config["packages"] = [
+                p for p in config.get("packages") or [] if p != "docker.io"
+            ]
+        return _cloud_config_to_shell(config)
+
+
+@dataclass(frozen=True)
+class BootstrapProfile:
+    """What an OS image already has, and so what first boot must still do."""
+
+    distribution: str
+    driver_shipped: bool
+    docker_shipped: bool
+
+
+def _bootstrap_profile(os_image: Optional[str]) -> BootstrapProfile:
+    """Read an OS image slug (``ubuntu-24.04-cuda12.8-docker``) for what it ships.
+
+    No image means the API's default, which is taken to be a CUDA-ready Ubuntu.
+    An image the bootstrap cannot set up is refused here, before a VM is rented
+    for it.
+    """
+    slug = (os_image or "").strip().lower()
+    if not slug:
+        return BootstrapProfile("ubuntu", driver_shipped=True, docker_shipped=True)
+    match = re.match(r"[a-z]+", slug)
+    distribution = match.group(0) if match else ""
+    if distribution not in SUPPORTED_DISTRIBUTIONS:
+        raise ValueError(
+            f"Fluence OS image {os_image!r} is not supported: the worker setup "
+            f"installs with apt, so pick an {' or '.join(SUPPORTED_DISTRIBUTIONS)} "
+            "image"
+        )
+    parts = slug.split("-")
+    return BootstrapProfile(
+        distribution,
+        driver_shipped=any(part.startswith("cuda") for part in parts),
+        docker_shipped="docker" in parts,
+    )
 
 
 class FluenceProviderClient(ProviderClientBase):
@@ -583,25 +650,30 @@ class FluenceProviderClient(ProviderClientBase):
         image_name,
         os_image,
         worker_name,
-        secret_configs: Dict[str, Any] = {},
+        secret_configs: Optional[Dict[str, Any]] = None,
         ssh_public_key: Optional[str] = None,
         *,
         trace_otlp_endpoint: Optional[str] = None,
     ) -> UserDataTemplate:
+        profile = _bootstrap_profile(os_image)
         user_data = FluenceUserDataTemplate(
             server_url=server_url,
             token=token,
             image_name=image_name,
-            secret_configs=secret_configs,
+            secret_configs=secret_configs or {},
             worker_name=worker_name,
             trace_otlp_endpoint=trace_otlp_endpoint,
         )
-        # Fluence's CUDA images ship the NVIDIA driver, so setup only has to point
-        # Docker at the runtime. The SSH key rides on the create request, so it
-        # is not written into the script.
-        user_data.distribution = "ubuntu"
+        # The SSH key rides on the create request, so it is not written into
+        # the script. CUDA images ship the NVIDIA driver, so setup only has to
+        # point Docker at the runtime; any other image gets the driver installed
+        # first (which reboots into it).
+        user_data.distribution = profile.distribution
         user_data.setup_driver = ManufacturerEnum.NVIDIA
-        user_data.install_driver = None
+        user_data.install_driver = (
+            None if profile.driver_shipped else ManufacturerEnum.NVIDIA
+        )
+        user_data.image_has_docker = profile.docker_shipped
         user_data.insert_runcmd("mkdir -p /var/lib/gpustack")
         return user_data
 
@@ -645,16 +717,39 @@ def _check_offer(offer: Offer, user_data: str) -> None:
 async def _recover_by_key(
     client: FluenceClient, idempotency_key: str, error: FluenceAPIError
 ) -> Instance:
-    try:
-        found = await client.get_instance_by_idempotency_key(idempotency_key)
-    except FluenceAPIError as lookup_error:
-        logger.warning(f"Could not look up the instance by key: {lookup_error}")
+    """Find the instance a create of unknown outcome made, if it made one.
+
+    One look is not enough: a create still in flight is not found yet, and a
+    429 or a dropped connection on the lookup says nothing either way. So the
+    lookup is repeated a few times. If it never settles, the original error is
+    raised and the key is logged, because an instance may exist under it.
+    """
+    lookup_error: Optional[FluenceAPIError] = None
+    for attempt, delay in enumerate((0.0, *RECOVERY_DELAYS)):
+        if attempt:
+            if lookup_error is not None and lookup_error.retry_after:
+                try:
+                    delay = max(delay, min(float(lookup_error.retry_after), 30.0))
+                except ValueError:
+                    pass
+            await asyncio.sleep(delay)
+        try:
+            found = await client.get_instance_by_idempotency_key(idempotency_key)
+        except FluenceAPIError as e:
+            lookup_error = e
+            continue
+        lookup_error = None
+        if found is not None:
+            logger.info(f"Fluence instance {found.id} was created despite: {error}")
+            return found
+    logger.warning(
+        "Could not tell whether Fluence created an instance under idempotency "
+        f"key {idempotency_key}: the create failed with {error}"
+        + (f" and the lookup with {lookup_error}" if lookup_error else "")
+    )
+    if lookup_error is not None:
         raise error from lookup_error
-    if found is None:
-        # No instance exists under the key, so nothing was accepted.
-        raise error
-    logger.info(f"Fluence instance {found.id} was created despite: {error}")
-    return found
+    raise error
 
 
 def _idempotency_key(instance: CloudInstanceCreate) -> str:
@@ -722,10 +817,12 @@ def _raise_if_terminal(external_id: str, instance: Optional[CloudInstance]) -> N
 
 
 def _ssh_endpoint(connection: Optional[Connection]) -> Optional[Tuple[str, int]]:
-    """``(host, port)`` SSH answers on, when that is not ``host:22``."""
+    """``(host, port)`` SSH answers on, port 22 included.
+
+    The endpoint is what carries the SSH user into the worker's connection
+    metadata, so a direct ``host:22`` connection reports one too.
+    """
     if connection is None or not connection.host or not connection.port:
-        return None
-    if connection.port == DEFAULT_SSH_PORT:
         return None
     return connection.host, connection.port
 
