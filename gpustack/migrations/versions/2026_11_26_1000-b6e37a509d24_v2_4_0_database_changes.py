@@ -103,6 +103,16 @@ Bundles the pre-release schema changes for v2.4.0:
     a payload hash on catalog entries, and custom recipes scoped by owner
     and model with optimistic concurrency control.
 
+11. ``model_routes.owner_principal_id`` of LoRA child routes: the route a
+    deployment creates for each of its adapters belongs to the deployment's
+    Org, as the deployment's own route does, so the Org manages it and
+    addresses it as ``<org>/<deployment>:<adapter>``. Rows that sit in
+    another principal (the platform Org, which a route written without an
+    owner falls back to) are moved to the deployment's Org. Data only and
+    not reversed by the downgrade: the previous release serves a LoRA route
+    in either Org, and moving one back would put it outside the Org of the
+    deployment it targets again.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -110,6 +120,7 @@ Create Date: 2026-11-26 10:00:00.000000
 """
 
 from typing import Sequence, Union
+import logging
 
 from alembic import op
 import sqlalchemy as sa
@@ -123,6 +134,8 @@ revision: str = 'b6e37a509d24'
 down_revision: Union[str, None] = 'f8c4a291bd65'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
+
+logger = logging.getLogger(__name__)
 
 CATALOG_SOURCES = 'catalog_sources'
 # Each catalog source keeps its recipe document beside the catalog document,
@@ -373,6 +386,7 @@ def upgrade() -> None:
     _upgrade_usage_details_indexes()
 
     _upgrade_lb_target_groups()
+    _upgrade_lora_route_owners()
 
     _upgrade_versioned_deployment_columns()
     _consolidate_runner_artifacts()
@@ -678,6 +692,9 @@ def downgrade() -> None:
     _drop_router_source_tables()
     _downgrade_versioned_deployment_columns()
 
+    # LoRA child route owners (step 11) stay with the deployment's Org: the
+    # previous release serves the route there, and nothing tells a moved row
+    # apart from one created in that Org after the upgrade.
     _downgrade_lb_target_groups()
     _downgrade_usage_details_indexes()
     _downgrade_usage_details_tags()
@@ -905,6 +922,111 @@ def _downgrade_lb_target_groups() -> None:
         'model_route_targets', 'groups'
     ):
         op.drop_column('model_route_targets', 'groups')
+
+
+def _upgrade_lora_route_owners() -> None:
+    """Move each LoRA child route into the Org of the deployment it serves.
+
+    Only a row that is unambiguously such a route moves: one a deployment
+    created (``created_model_id``), named ``<deployment>:<adapter>`` after
+    it, owned by another principal than the deployment, and whose every live
+    target is that deployment. A row whose name the deployment's Org already
+    holds stays where it is, since route names are unique per Org.
+
+    API key allowlists (``api_keys.allowed_model_names``) are deliberately
+    left untouched. A moved route is published as
+    ``<org>/<deployment>:<adapter>``, and allowlists compare model IDs as
+    exact strings, so an entry naming the bare ``<deployment>:<adapter>`` no
+    longer admits it. The column decides what a key may call, and a bare
+    entry cannot be attributed to the moved route with certainty: the key's
+    user may belong to several Orgs, and the bare name now resolves in the
+    ``default`` Org. Operators update both the model IDs their clients send
+    and the allowlists of affected keys.
+    """
+    if not (
+        table_exists('model_routes')
+        and table_exists('models')
+        and table_exists('model_route_targets')
+        and column_exists('model_routes', 'created_model_id')
+        and column_exists('model_routes', 'owner_principal_id')
+        and column_exists('models', 'owner_principal_id')
+    ):
+        return
+    conn = op.get_bind()
+    routes = sa.table(
+        'model_routes',
+        sa.column('id', sa.Integer()),
+        sa.column('name', sa.String()),
+        sa.column('created_model_id', sa.Integer()),
+        sa.column('owner_principal_id', sa.Integer()),
+        sa.column('deleted_at', sa.DateTime()),
+    )
+    models = sa.table(
+        'models',
+        sa.column('id', sa.Integer()),
+        sa.column('name', sa.String()),
+        sa.column('owner_principal_id', sa.Integer()),
+    )
+    targets = sa.table(
+        'model_route_targets',
+        sa.column('route_id', sa.Integer()),
+        sa.column('model_id', sa.Integer()),
+        sa.column('deleted_at', sa.DateTime()),
+    )
+    candidates = conn.execute(
+        sa.select(
+            routes.c.id,
+            routes.c.name,
+            models.c.id,
+            models.c.name,
+            models.c.owner_principal_id,
+        )
+        .select_from(routes.join(models, models.c.id == routes.c.created_model_id))
+        .where(
+            routes.c.deleted_at.is_(None),
+            routes.c.owner_principal_id != models.c.owner_principal_id,
+        )
+        .order_by(routes.c.id)
+    ).fetchall()
+    for route_id, route_name, model_id, model_name, model_owner in candidates:
+        # The suffix rules out the deployment's own route, named exactly
+        # after it, and anything not named as one of its adapters.
+        if not route_name.startswith(f'{model_name}:'):
+            continue
+        other_target = conn.execute(
+            sa.select(targets.c.route_id)
+            .where(
+                targets.c.route_id == route_id,
+                targets.c.deleted_at.is_(None),
+                sa.or_(targets.c.model_id.is_(None), targets.c.model_id != model_id),
+            )
+            .limit(1)
+        ).first()
+        if other_target is not None:
+            continue
+        # Soft-deleted rows count too: the per-Org unique constraint does.
+        taken = conn.execute(
+            sa.select(routes.c.id)
+            .where(
+                routes.c.owner_principal_id == model_owner,
+                routes.c.name == route_name,
+            )
+            .limit(1)
+        ).first()
+        if taken is not None:
+            logger.warning(
+                "LoRA model route %s (%r) keeps its current owner: the Org of "
+                "its deployment already has model route %s of that name.",
+                route_id,
+                route_name,
+                taken[0],
+            )
+            continue
+        conn.execute(
+            sa.update(routes)
+            .where(routes.c.id == route_id)
+            .values(owner_principal_id=model_owner)
+        )
 
 
 def _batches(connection, query, identifier):
