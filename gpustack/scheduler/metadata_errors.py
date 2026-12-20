@@ -10,6 +10,10 @@ import requests
 from gpustack.server.worker_selector import WorkerPathCheckError
 
 
+class _GGUFMetadataUnavailable(ConnectionError):
+    """A sanitized diagnostic constructed by the parser adapter."""
+
+
 def _retryable_http_status(status: int) -> bool:
     return status in (408, 429) or 500 <= status < 600
 
@@ -23,12 +27,13 @@ def _gguf_transport_failure(detail: str) -> bool:
         detail.rstrip(),
     ):
         return _retryable_http_status(int(match.group(1)))
-    if "open http file" not in detail and not re.search(
+    if "open http file" in detail or re.search(
         r'\bread [^:\n]+: get "https?://', detail
     ):
+        if match := re.search(r"\bstatus(?: code)? ([0-9]{3})\b", detail):
+            return _retryable_http_status(int(match.group(1)))
+    elif not re.search(r"\bread [^:\r\n]+:", detail):
         return False
-    if match := re.search(r"\bstatus(?: code)? ([0-9]{3})\b", detail):
-        return _retryable_http_status(int(match.group(1)))
     # Only connection-level EOF is transient. A truncated GGUF can also
     # report EOF while parsing its contents.
     if re.search(
@@ -55,7 +60,7 @@ def gguf_parser_error(output: bytes) -> Exception:
     """Keep parser network diagnostics out of responses and scheduler logs."""
     detail = output.decode(errors="replace")
     if _gguf_transport_failure(detail.lower()):
-        return ConnectionError("Unable to fetch GGUF metadata. Please retry.")
+        return _GGUFMetadataUnavailable("Unable to fetch GGUF metadata. Please retry.")
     if re.search(r"https?://|\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b", detail, re.I):
         return RuntimeError("Unable to fetch GGUF metadata.")
     return RuntimeError(detail or "GGUF parser failed.")
@@ -82,24 +87,24 @@ def transient_metadata_error(error: Exception) -> Optional[Exception]:
     current: Optional[BaseException] = error
     while current is not None and id(current) not in seen:
         seen.add(id(current))
+        if isinstance(current, (WorkerPathCheckError, _GGUFMetadataUnavailable)):
+            return current
+        if _retryable_modelscope_error(current):
+            return ConnectionError("Unable to fetch ModelScope metadata. Please retry.")
+        # Hub exceptions and their wrappers can contain signed download URLs.
+        status = getattr(getattr(current, "response", None), "status_code", None)
         if isinstance(
             current,
             (
-                WorkerPathCheckError,
                 TimeoutError,
                 ConnectionError,
                 httpx.TransportError,
                 httpx2.TransportError,
                 requests.Timeout,
                 requests.ConnectionError,
+                requests.exceptions.RetryError,
             ),
-        ):
-            return error
-        if _retryable_modelscope_error(current):
-            # ModelScope includes the request URL and raw response in APIError.
-            return ConnectionError("Unable to fetch ModelScope metadata. Please retry.")
-        status = getattr(getattr(current, "response", None), "status_code", None)
-        if isinstance(status, int) and _retryable_http_status(status):
-            return error
+        ) or (isinstance(status, int) and _retryable_http_status(status)):
+            return ConnectionError("Unable to fetch model metadata. Please retry.")
         current = current.__cause__ or current.__context__
     return None

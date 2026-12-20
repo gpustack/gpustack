@@ -474,14 +474,27 @@ async def test_modelscope_auth_cache(monkeypatch, config, tmp_path, status):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "fallback", ["missing", "wrapped", "empty", "malformed", "readable"]
+    "fallback, overrides",
+    [
+        ("missing", {}),
+        ("wrapped", {}),
+        ("empty", {}),
+        ("malformed", {}),
+        ("readable", {}),
+        ("malformed", {"backend_parameters": ["--tokenizer-mode=mistral"]}),
+        ("empty", {"backend_version": "v1"}),
+        ("empty", {"image_name": "org/inference:v1"}),
+    ],
 )
 async def test_diffusers_timeout_only_retries_when_fallback_fails(
-    monkeypatch, config, caplog, fallback
+    monkeypatch, config, caplog, fallback, overrides
 ):
     caplog.set_level("DEBUG", logger=evaluator.scheduler.__name__)
     model = ModelSpec(
-        source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/model", backend="vLLM"
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/model",
+        backend="vLLM",
+        **overrides,
     )
     check = _cached_metadata_check(monkeypatch, config, model, cached=True)
     error = TimeoutError()
@@ -556,6 +569,7 @@ async def test_raw_config_error_survives_diffusers_timeout(monkeypatch):
         httpx.ReadTimeout("response timed out"),
         httpx2.ConnectError("connection lost"),
         requests.ConnectionError("connection lost"),
+        requests.exceptions.RetryError("retry limit reached at https://192.0.2.1"),
         requests.HTTPError("unavailable", response=SimpleNamespace(status_code=503)),
     ],
 )
@@ -576,11 +590,40 @@ async def test_unavailable_hub_retries_then_caches_compatibility(
     unavailable = await check()
     assert unavailable.error and not unavailable.compatible
     assert unavailable.error_message
+    assert "192.0.2.1" not in unavailable.error_message
     assert not evaluator.evaluate_cache
     verdict = await check()
     assert not verdict.error and verdict.compatibility_messages == ["No GPU"]
     assert await check() is verdict
     assert fetch.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skip", [False, True])
+@pytest.mark.parametrize("failure", ["status", "transport"])
+async def test_hub_failure_omits_signed_urls(
+    monkeypatch, config, caplog, skip, failure
+):
+    model = ModelSpec(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/model",
+        env={"GPUSTACK_SKIP_MODEL_EVALUATION": "1"} if skip else {},
+    )
+    check = _cached_metadata_check(monkeypatch, config, model, cached=False)
+    url = "https://example.org/model?X-Amz-Signature=synthetic-signature"
+    if failure == "status":
+        error = requests.HTTPError(url, response=SimpleNamespace(status_code=503))
+    else:
+        error = httpx.ReadTimeout(url)
+    monkeypatch.setattr(evaluator, "run_in_thread", AsyncMock(side_effect=error))
+
+    result = await check()
+    assert "synthetic-signature" not in (result.error_message or "") + caplog.text
+    if skip:
+        assert result.compatibility_messages == ["No GPU"]
+    else:
+        assert result.error and not evaluator.evaluate_cache
+        assert result.error_message == "Unable to fetch model metadata. Please retry."
 
 
 @pytest.mark.asyncio
@@ -613,6 +656,11 @@ async def test_unavailable_hub_retries_then_caches_compatibility(
         (
             b"failed to parse GGUF file: open http file: stat: do get request: "
             b"stat: status code 503",
+            True,
+        ),
+        (b"failed to parse GGUF file: read magic: context deadline exceeded", True),
+        (
+            b"failed to parse GGUF file: read magic: read tcp 192.0.2.1:443: i/o timeout",
             True,
         ),
         (b"failed to parse GGUF file: read magic: 503 Service Unavailable", True),
