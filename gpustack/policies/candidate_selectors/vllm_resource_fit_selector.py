@@ -4,7 +4,6 @@ from itertools import accumulate
 import logging
 from math import ceil
 import re
-import shlex
 from typing import Dict, List, Optional, Tuple
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.resource_view import ResourceView
@@ -25,7 +24,11 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
     RequestEstimateUsage,
     ScheduleCandidatesSelector,
 )
-from gpustack.policies.event_recorder.recorder import EventCollector, EventLevelEnum
+from gpustack.policies.event_recorder.recorder import (
+    EventCollector,
+    EventLevelEnum,
+    log_selector_info,
+)
 from gpustack.policies.utils import (
     ListMessageBuilder,
     estimate_model_vram,
@@ -54,13 +57,13 @@ from gpustack.config import Config
 from gpustack.utils.command import (
     find_bool_parameter,
     find_parameter,
-    flatten_to_argv,
 )
 from gpustack.utils.context_length import explicit_memory_utilization
-from gpustack.utils.template import deployment_variables, placeholders, render
 from gpustack.utils.unit import byte_to_gib
 from gpustack.validation.pd.roles import validate_managed_pd_topology
 from gpustack.utils.vllm_topology import (
+    declared_vllm_arguments,
+    implicit_vllm_command_parallelism,
     parse_user_parallelism,
     validate_multinode_topology,
     vllm_lb_mode,
@@ -89,25 +92,6 @@ def parse_model_size_by_name(model_name: str) -> int:
         return int(size_in_billions * 1e9)
     else:
         raise ValueError(f"Cannot parse model size from model name: {model_name}")
-
-
-def declared_vllm_arguments(model: Model) -> List[str]:
-    """Read the command and trailing parameters in Worker launch order."""
-    command = getattr(model, "run_command", None) or ""
-    if command and model.env:
-        # Placement variables override env on the Worker and are unknown here.
-        variables = {key: "{{" + key + "}}" for key in placeholders(command)}
-        reserved = deployment_variables()
-        variables.update({k: v for k, v in model.env.items() if k not in reserved})
-        command = render(command, variables)
-    # The Worker uses shlex for the rendered command and flattens only the
-    # separate backend_parameters entries with JSON and continuation handling.
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        # A malformed command must not hide valid backend parameters.
-        tokens = []
-    return tokens + flatten_to_argv(model.backend_parameters)
 
 
 class VLLMResourceFitSelector(ScheduleCandidatesSelector):
@@ -162,7 +146,9 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         world_size, strategies = (
             VLLMResourceFitSelector.get_world_size_from_backend_parameters(model)
         )
-        self._set_gpu_count(world_size, strategies)
+        self._set_gpu_count(
+            world_size, strategies, infer_manual_width=not model.backend
+        )
 
     async def _init_model_parameters(self, workers: List[Worker]):
         await super()._init_model_parameters(workers)
@@ -184,6 +170,10 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         model: Model,
     ) -> Tuple[Optional[int], Optional[List[str]]]:
         parallelism = parse_user_parallelism(model.backend_parameters, last_wins=True)
+        # Without trailing parallelism the Worker can override command defaults
+        # based on the allocation. Defer those checks to candidate validation.
+        if parallelism.suppresses_auto_tp:
+            parallelism = implicit_vllm_command_parallelism(model) or parallelism
         tp = parallelism.tp
         pp = parallelism.pp
         dp = parallelism.dp
@@ -383,9 +373,12 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         # shares one table budget per PCP replica, without extra headroom.
         self._offloaded_ram = lookup_estimate.ram_bytes
         self._ram_claim = get_model_ram_claim(self._model, self._offloaded_ram)
-        logger.info(
-            f"Calculated resource claim for model {self._model.readable_source}, "
-            f"VRAM claim: {self._vram_claim}, RAM claim: {self._ram_claim}"
+        log_selector_info(
+            logger,
+            "Calculated resource claim for model %s, VRAM claim: %s, RAM claim: %s",
+            self._model.readable_source,
+            self._vram_claim,
+            self._ram_claim,
         )
 
         default_msg_list = ListMessageBuilder(
@@ -1345,9 +1338,12 @@ def _create_candidate(
                     parse_user_parallelism(model.backend_parameters, last_wins=True),
                 )
     except ValueError as e:
-        logger.info(
-            f"Skipping worker combination {[w.name for w in selected_workers]} "
-            f"for {model.name}: {e}"
+        log_selector_info(
+            logger,
+            "Skipping worker combination %s for %s: %s",
+            [w.name for w in selected_workers],
+            model.name,
+            e,
         )
         return None, str(e)
 

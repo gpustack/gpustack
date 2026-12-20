@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import List
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
@@ -21,7 +21,13 @@ from gpustack.schemas.principals import (
     Principal,
     PrincipalMembership,
     PrincipalType,
+    RequestPriorityPolicyEnum,
     get_platform_principal_id,
+)
+from gpustack.schemas.request_priority_classes import (
+    lock_request_priority_class,
+    RequestPriorityClass,
+    default_request_priority_class,
 )
 from gpustack.server.db import async_session
 from gpustack.server.deps import CurrentUserDep, SessionDep, TenantContextDep
@@ -53,6 +59,7 @@ async def _to_user_public(session, user: User) -> UserPublic:
     # reflects the actual force-change state.
     result = UserPublic.model_validate(user)
     result.require_password_change = await is_password_change_required(session, user.id)
+    await _fill_request_priority_class(session, [result])
     return result
 
 
@@ -63,7 +70,35 @@ async def _to_users_public(session, page) -> UsersPublic:
         item = UserPublic.model_validate(u)
         item.require_password_change = flag_map.get(u.id, False)
         items.append(item)
+    await _fill_request_priority_class(session, items)
     return UsersPublic(items=items, pagination=page.pagination)
+
+
+async def _fill_request_priority_class(session, users: List[UserPublic]) -> None:
+    """Name and value of each user's class, for display beside its id."""
+    classes = await RequestPriorityClass.all_by_fields(session)
+    by_id = {row.id: row for row in classes}
+    for user in users:
+        row = by_id.get(user.request_priority_class_id)
+        user.request_priority_class_name = row.name if row else None
+        user.request_priority = row.value if row else None
+
+
+async def _checked_class_id(session, class_id: Optional[int]) -> Optional[int]:
+    """The id as given, once the class is known to exist."""
+    if (
+        class_id is not None
+        and await lock_request_priority_class(session, class_id) is None
+    ):
+        raise InvalidException(message="Request priority class not found")
+    return class_id
+
+
+async def _default_request_priority_class_id(session) -> Optional[int]:
+    """The class a new user is given: the default, ``baseline`` until an
+    administrator makes another one it."""
+    default = await default_request_priority_class(session)
+    return default.id if default else None
 
 
 class UserMembership(BaseModel):
@@ -177,6 +212,11 @@ async def create_user(session: SessionDep, user_in: UserCreate):
             message=f"require_password_change is not applicable to {source} users."
         )
 
+    # A user starts at the baseline unless the administrator names a class;
+    # one named has to exist, or every later read of it would come up empty.
+    class_id = await _checked_class_id(session, user_in.request_priority_class_id)
+    if class_id is None:
+        class_id = await _default_request_priority_class_id(session)
     try:
         to_create = User(
             name=user_in.username,
@@ -184,6 +224,8 @@ async def create_user(session: SessionDep, user_in: UserCreate):
             is_admin=user_in.is_admin,
             is_active=user_in.is_active,
             source=source,
+            request_priority_class_id=class_id,
+            request_priority_policy=user_in.request_priority_policy.value,
         )
         # Admin additionally joins the platform Org as OWNER; regular
         # users do NOT auto-join — admin can add them later if shared
@@ -259,6 +301,14 @@ async def update_user(session: SessionDep, id: int, user_in: UserUpdate):
             message=("Password is required when switching a user's source to Local.")
         )
 
+    # Checked before the transaction wrapper below: a class that does not
+    # exist is the client's to put right, not a failed update.
+    sets_class = "request_priority_class_id" in user_in.model_fields_set
+    checked_class = (
+        await _checked_class_id(session, user_in.request_priority_class_id)
+        if sets_class
+        else None
+    )
     try:
         # ``exclude_unset=True`` so only the fields the client
         # actually sent get written — a partial PUT that omits e.g.
@@ -284,6 +334,14 @@ async def update_user(session: SessionDep, id: int, user_in: UserUpdate):
         update_data.pop("source", None)
         if is_switching:
             update_data["source"] = new_source
+        # The class was checked above; the policy is stored by its value,
+        # not the enum object the dump carries.
+        if sets_class:
+            update_data["request_priority_class_id"] = checked_class
+        if "request_priority_policy" in update_data:
+            update_data["request_priority_policy"] = RequestPriorityPolicyEnum(
+                update_data["request_priority_policy"]
+            ).value
 
         # Single transaction across all three writes (source column,
         # password row create, password row clear). Otherwise a

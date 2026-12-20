@@ -204,7 +204,12 @@ from gpustack.utils.command import find_parameter
 from gpustack.utils.export_limits import attachment_headers, sanitize_filename
 from gpustack.utils.convert import safe_int
 from gpustack.utils.gpu import parse_gpu_id
-from gpustack.utils.inference_backend import load_model_backend_families
+from gpustack.schemas.models import RequestPriorityModeEnum
+from gpustack.utils.inference_backend import (
+    load_model_backend_families,
+    load_model_backend_seeds,
+)
+from gpustack.utils.command import BackendSeed
 from gpustack.routes.model_common import (
     ModelStateFilterEnum,
     build_category_conditions,
@@ -956,6 +961,24 @@ def _validate_manual_dp_config(
     return enabled
 
 
+def _validate_request_priority_mode(
+    model: ModelSpecBase,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
+    backend_seeds: Optional[Mapping[Tuple[str, Optional[str]], BackendSeed]] = None,
+) -> None:
+    """Refuse a ``request_priority_mode`` no engine parameter could put right.
+
+    Judged on the merged deployment, like every other check here, and ahead
+    of the custom-backend shortcut: a backend the gateway cannot translate a
+    priority for is exactly the case this has to refuse.
+    """
+    from gpustack.gateway.utils import request_priority_problems
+
+    for problem in request_priority_problems(model, backend_families, backend_seeds):
+        raise BadRequestException(message=problem)
+
+
 async def validate_model_in(
     session: SessionDep,
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
@@ -973,12 +996,28 @@ async def validate_model_in(
     # merged state rather than against the handful of fields it happened to
     # send. Absent on create, where there is nothing to merge.
     effective = effective_model_spec(model_in, stored)
+    # Resolved whatever the caller preloaded: the seeded commands are read
+    # in the same scope below.
+    owner = stored.owner_principal_id if stored is not None else owner_principal_id
     if backend_families is None:
-        owner = stored.owner_principal_id if stored is not None else owner_principal_id
         backend_families = await load_model_backend_families(
             session, effective, owner, cached=False
         )
     family = get_backend_family(effective, backend_families)
+    # Read only where the gateway would: a deployment on OFF has the
+    # gateway translate nothing, and nothing is loaded for it.
+    mode = getattr(effective, "request_priority_mode", None)
+    backend_seeds = (
+        await load_model_backend_seeds(session, effective, owner, cached=False)
+        if mode in tuple(RequestPriorityModeEnum)
+        and mode != RequestPriorityModeEnum.OFF
+        else None
+    )
+    _validate_request_priority_mode(
+        effective,
+        backend_families=backend_families,
+        backend_seeds=backend_seeds,
+    )
     _default_distributed_inference(model_in, effective, family, stored)
     generic_custom = is_custom_backend(effective.backend) and family not in (
         BackendEnum.VLLM,
@@ -3299,6 +3338,55 @@ async def update_model(
         )
 
 
+# The words an engine is finally started with. Under a priority mode other
+# than OFF these decide whether it schedules by priority, so a change to any
+# of them restarts the deployment: the gateway reads the saved words while a
+# running instance keeps the old ones, and vLLM refuses a priority it was not
+# started for.
+_ENGINE_COMMAND_FIELDS = (
+    "backend",
+    "backend_version",
+    "backend_parameters",
+    "run_command",
+)
+
+
+def _engine_command_changed(before: Dict[str, Any], model_in: ModelUpdate) -> bool:
+    """Whether the edit changes what an engine of the deployment is started
+    with, at the top level or in any role.
+
+    A disaggregated deployment is entered through its router, which only
+    forwards, so each role's own words start its own engine. Roles are
+    replaced wholesale by an edit that names them, so a role's field is
+    compared however it got there: an override dropped with the rewrite
+    changes the engine's command like one edited in place does.
+
+    An empty string and an unset command are the same words to the engine,
+    and ``deployment_spec`` normalizes away the empty -- except a role's
+    ``backend_parameters``, where the two differ: unset inherits the
+    deployment's parameters and an empty list clears them, so a role moving
+    from one to the other changes the engine's command too.
+    """
+    if any(
+        field in model_in.model_fields_set
+        and (before.get(field) or None) != (getattr(model_in, field) or None)
+        for field in _ENGINE_COMMAND_FIELDS
+    ):
+        return True
+    if "roles" not in model_in.model_fields_set or model_in.roles is None:
+        return False
+    stored = {role.get("name"): role for role in before.get("roles") or []}
+    for role in model_in.roles:
+        prior = stored.get(role.name) or {}
+        for field in _ENGINE_COMMAND_FIELDS:
+            old, new = prior.get(field), getattr(role, field, None)
+            if field != "backend_parameters":
+                old, new = old or None, new or None
+            if old != new:
+                return True
+    return False
+
+
 async def save_model_update(
     session: AsyncSession,
     ctx: TenantContext,
@@ -3329,6 +3417,29 @@ async def save_model_update(
         )
         latest = None if is_system else await ensure_baseline(session, model)
         before = deployment_spec(model) if latest is not None else None
+        if (
+            before is not None
+            and "request_priority_mode" in model_in.model_fields_set
+            and before.get("request_priority_mode")
+            != model_in.request_priority_mode.value
+        ):
+            # The mode reaches the engine's command. An instance started
+            # under the old mode and a gateway translating under the new one
+            # disagree in a way that fails requests -- vLLM refuses a priority
+            # it was not started for -- so the change restarts, rather than
+            # leaving the gateway ahead of the members until each is retired.
+            restart = True
+        if (
+            before is not None
+            and before.get("request_priority_mode") != RequestPriorityModeEnum.OFF.value
+            and _engine_command_changed(before, model_in)
+        ):
+            # The same disagreement, from the other side: with the mode on, an
+            # edit to the engine's command may turn priority scheduling on or
+            # off while the gateway begins translating from the saved words.
+            # A disaggregated deployment is entered through its router, so
+            # each role's own words start its own engine and count too.
+            restart = True
         stopped = model.replicas == 0
         disables_pd = _disables_pd(model, model_in)
         planned = not disables_pd and bool(

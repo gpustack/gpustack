@@ -119,6 +119,11 @@ def _authorized_host_route(cidr: str, authorized_addresses: List[str]) -> bool:
     overlapped traffic. Subnet claims stay legal in the generic protocol
     module (no authorized addresses); only the production wiring passes
     them in.
+
+    Addresses are compared as parsed IPs, so any spelling of the worker's
+    address (``FD00::10``, ``fd00:0:0:0:0:0:0:10``) matches its host route.
+    An authorized entry that is not an IP address, such as a hostname
+    advertise address, matches nothing.
     """
     try:
         network = ipaddress.ip_network(cidr, strict=False)
@@ -126,7 +131,13 @@ def _authorized_host_route(cidr: str, authorized_addresses: List[str]) -> bool:
         return False
     if network.prefixlen != network.max_prefixlen:
         return False
-    return str(network.network_address) in authorized_addresses
+    for address in authorized_addresses:
+        try:
+            if ipaddress.ip_address(address) == network.network_address:
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def _invalid_client_claims(client_info: 'RegisteredClientInfo') -> List[str]:
@@ -1573,9 +1584,10 @@ def authenticator_getter(websocket: WebSocket) -> Authenticator:
 def _authenticated_worker_addresses(websocket: WebSocket) -> Optional[List[str]]:
     """Addresses the authenticated worker may register routes for.
 
-    ``BearerTokenAuthenticator`` stores the resolved user on the websocket
-    scope; the worker on it is the identity the bearer token was checked
-    against, so its own addresses are the only routes it may claim.
+    ``BearerTokenAuthenticator`` stores the worker the bearer token is bound
+    to on the websocket scope, read from the database when the connection
+    is authenticated, so its current addresses are the only routes it may
+    claim.
 
     Returns ``None`` only when the connection carries no authenticated
     worker (standalone deployment). An authenticated worker with no
@@ -1583,8 +1595,7 @@ def _authenticated_worker_addresses(websocket: WebSocket) -> Optional[List[str]]
     ``None`` would disable the address check entirely and re-open the
     generic protocol policy (subnet claims) to it.
     """
-    user = websocket.scope.get("user")
-    worker = getattr(user, "worker", None)
+    worker = websocket.scope.get("worker")
     if worker is None:
         return None
     return [

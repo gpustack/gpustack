@@ -10,6 +10,7 @@ side — see ``gpustack.worker.backends.vllm.cal_multinode_topology``.
 from dataclasses import dataclass
 from functools import reduce
 from math import gcd
+import shlex
 from typing import Dict, List, Literal, Optional, Tuple, Union
 
 from gpustack.schemas.models import BackendEnum, ModelSpecBase
@@ -22,6 +23,7 @@ from gpustack.utils.command import (
     flatten_to_argv,
     resolve_executor_backend,
 )
+from gpustack.utils.template import deployment_variables, placeholders, render
 
 # vLLM excludes this window from automatic ports when VLLM_DP_MASTER_PORT
 # is set. Both placement budgeting and Worker reservations protect it.
@@ -431,6 +433,11 @@ class MultinodeUserParallelism:
     # reuses the TP group's GPUs and never widens the topology.
     pcp: Optional[int] = None
 
+    @property
+    def suppresses_auto_tp(self) -> bool:
+        """Trailing TP, PP or DP disables auto-TP on single-node and Ray launches."""
+        return self.tp is not None or self.pp is not None or self.dp is not None
+
 
 @dataclass
 class ValidatedTopology:
@@ -585,6 +592,40 @@ def validate_multinode_topology(  # noqa: C901
         dp=inferred_dp,
         dpl_per_node=[1] * nnodes,
         nnodes_within_dp=nnodes_within_dp,
+    )
+
+
+def declared_vllm_arguments(model: ModelSpecBase) -> List[str]:
+    """Read the command and trailing parameters in Worker launch order."""
+    command = getattr(model, "run_command", None) or ""
+    if command and model.env:
+        # Placement variables override env on the Worker and are unknown here.
+        variables = {key: "{{" + key + "}}" for key in placeholders(command)}
+        reserved = deployment_variables()
+        variables.update({k: v for k, v in model.env.items() if k not in reserved})
+        command = render(command, variables)
+    # The Worker uses shlex for the rendered command and flattens only the
+    # separate backend_parameters entries with JSON and continuation handling.
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        # A malformed command must not hide valid backend parameters.
+        tokens = []
+    return tokens + flatten_to_argv(model.backend_parameters)
+
+
+def implicit_vllm_command_parallelism(
+    model: ModelSpecBase,
+) -> Optional[MultinodeUserParallelism]:
+    """Read declared dimensions for implicit vLLM before Worker defaults."""
+    if (
+        model.backend
+        or not getattr(model, "run_command", None)
+        or vllm_lb_mode(model.backend_parameters) != "internal"
+    ):
+        return None
+    return parse_user_parallelism(
+        declared_vllm_arguments(model), last_wins=True, tokenized=True
     )
 
 

@@ -16,6 +16,7 @@ from gpustack.scheduler.evaluator import evaluate_model_metadata
 from gpustack.scheduler import evaluator, scheduler
 from tests.fixtures.workers.fixtures import (
     linux_nvidia_1_4090_24gx1,
+    linux_nvidia_4_4080_16gx4,
     linux_nvidia_19_4090_24gx2,
 )
 from tests.utils.model import make_model, new_model
@@ -695,6 +696,151 @@ async def test_default_vllm_reserves_the_engine_fraction(
         assert candidates[0].computed_resource_claim.vram == {
             gpu.index: int(gpu.memory.total * fraction)
         }
+
+
+@pytest.mark.asyncio
+async def test_evaluation_returns_the_deferred_text_pool_width(config, monkeypatch):
+    worker = linux_nvidia_4_4080_16gx4()
+    worker.cluster_id = 1
+    model = ModelSpec(
+        source="huggingface",
+        huggingface_repo_id="Qwen/Qwen2-0.5B-Instruct",
+        gpu_selector={"gpu_ids": [f"{worker.name}:cuda:{i}" for i in range(4)]},
+        backend_parameters=["--tp=2"],
+        distributed_inference_across_workers=True,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(4 * 1024**3)},
+    )
+    monkeypatch.setattr(
+        evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.models.WorkerService.get_by_cluster_id_name",
+        AsyncMock(return_value=worker),
+    )
+    monkeypatch.setattr(
+        evaluator, "evaluate_environment", AsyncMock(return_value=(True, []))
+    )
+    monkeypatch.setattr(scheduler, "placement_worker_filters", lambda *a, **kw: [])
+    result = await evaluator.evaluate_model(
+        config,
+        None,
+        model,
+        [worker],
+        [],
+        cluster_id=worker.cluster_id,
+        backend_families={},
+        resource_view=ResourceView([]),
+    )
+    assert result.compatible, result.compatibility_messages
+    assert result.default_spec is not None
+    assert result.default_spec.gpu_selector.gpus_per_replica == 2
+    assert model.backend is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [None, 2, 4])
+async def test_unclassified_pool_waits_for_diffusion_detection(
+    config, monkeypatch, width
+):
+    worker = linux_nvidia_19_4090_24gx2()
+    model = ModelSpec(
+        source="huggingface",
+        huggingface_repo_id="Tongyi-MAI/Z-Image-Turbo",
+        categories=[],
+        gpu_selector={
+            "gpu_ids": [f"{worker.name}:cuda:{i}" for i in range(2)],
+            "gpus_per_replica": width,
+        },
+        backend_parameters=["--tensor-parallel-size=4"],
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(4 * 1024**3)},
+    )
+    monkeypatch.setattr(
+        evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.models.WorkerService.get_by_cluster_id_name",
+        AsyncMock(return_value=worker),
+    )
+    await evaluator.set_default_spec(None, model, [worker], backend_families={})
+    valid, messages = await evaluator.evaluate_model_input(
+        None, model, cluster_id=1, backend_families={}
+    )
+    if width == 4:
+        assert not valid and "gpus_per_replica" in messages[0]
+        assert model.gpu_selector.gpus_per_replica == 4
+        return
+    assert valid, messages
+    assert model.gpu_selector.gpus_per_replica == width
+    assert await evaluate_model_metadata(config, model, [worker]) == (True, [])
+    assert model.categories == [CategoryEnum.IMAGE]
+    assert model.gpu_selector.gpus_per_replica == 2
+    selector = scheduler.build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    assert isinstance(selector, scheduler.VLLMOmniResourceFitSelector)
+    [candidate] = await selector.select_candidates([worker])
+    assert candidate.overcommit
+    assert candidate.gpu_indexes == [0, 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "width,command,parameters,tp,pp",
+    [
+        (None, "--tensor-parallel-size 2", ["--pipeline-parallel-size=2"], 2, 2),
+        (4, "--tensor-parallel-size 2", ["--pipeline-parallel-size=2"], 2, 2),
+        (None, "--pp 2 --tp 1", ["--tensor_parallel_size=2"], 2, 2),
+        (2, "--tp 1", ["--served-model-name=demo"], 2, 1),
+    ],
+)
+async def test_implicit_vllm_parallelism_matches_the_worker(
+    config, width, command, parameters, tp, pp
+):
+    worker = linux_nvidia_4_4080_16gx4()
+    model = make_model(
+        repo_id="Qwen/Qwen2-0.5B-Instruct",
+        gpu_ids=[f"{worker.name}:cuda:{i}" for i in range(4)],
+        gpus_per_replica=width,
+        run_command="{{model_path}} " + command,
+        backend_parameters=parameters,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(4 * 1024**3)},
+    )
+    assert set_model_gpus_per_replica(model) == (width is None)
+    assert model.gpu_selector.gpus_per_replica == tp * pp
+    selector = scheduler.build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    [candidate] = await selector.select_candidates([worker])
+    assert len(set(candidate.gpu_indexes)) == tp * pp
+    assert candidate.parallelism == {"tp": tp, "pp": pp, "dp": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parameters,expected", [([], 2), (["--tp=1"], 1)])
+async def test_implicit_pool_without_metadata_shares_gpus_between_replicas(
+    config, monkeypatch, parameters, expected
+):
+    worker = linux_nvidia_4_4080_16gx4()
+    model = make_model(
+        repo_id="Qwen/Qwen2-0.5B-Instruct",
+        categories=[],
+        gpu_ids=[f"{worker.name}:cuda:{i}" for i in range(4)],
+        gpus_per_replica=None,
+        backend_parameters=parameters,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(4 * 1024**3)},
+    )
+    model.replicas = 2
+    monkeypatch.setattr(
+        evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
+    )
+    await evaluator.set_default_spec(None, model, [worker], backend_families={})
+    selector = scheduler.build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    candidates = await selector.select_candidates([worker])
+    assert candidates
+    assert {len(c.gpu_indexes) for c in candidates} == {expected}
+    assert model.gpu_selector.gpus_per_replica is None
 
 
 def test_default_vllm_uses_parallelism_to_size_a_manual_gpu_pool(config):

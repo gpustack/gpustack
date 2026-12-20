@@ -48,6 +48,15 @@ The **Applies to** column indicates where the environment variable should be set
 | --- | --- | --- | --- |
 | `GPUSTACK_DEBUG_ENABLE_TRACEMALLOC` | Enable Python memory allocation tracing at startup. Independent of `--debug`; tracing adds CPU and memory overhead. Restart GPUStack after changing this setting. | `false` | Server & Worker |
 
+### Built-in Prometheus
+
+| Variable | Description | Default | Applies to |
+| --- | --- | --- | --- |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_TIME` | Maximum age of stored metrics, e.g. `90d` (`--storage.tsdb.retention.time`). | (empty) | Server |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_SIZE` | Storage limit for metrics, e.g. `80GB` (`--storage.tsdb.retention.size`). | (empty) | Server |
+
+Set these on the server container and restart it. Empty values leave the corresponding flags unset. If both limits are set, Prometheus applies whichever it reaches first. Leave room on disk for the write-ahead log and temporary files.
+
 ### Database Configuration
 
 | Variable                   | Description                                  | Default | Applies to |
@@ -189,6 +198,7 @@ warning.
 
 | Variable                                   | Description                                                                                                                                                                                                                                                                                                                 | Default | Applies to |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | ---------- |
+| `GPUSTACK_MODEL_CATALOG_SOURCE` | Select the model hub for the packaged and official OTA catalogs. Set `modelscope` or `huggingface` to skip connectivity checks. With `auto`, the server uses ModelScope only when it can reach ModelScope but cannot reach Hugging Face. An explicit `--model-catalog-file` overrides the packaged catalog. | `auto` | Server |
 | `GPUSTACK_BOOTSTRAP_WITH_EMBEDDED_SOURCES` | Bring every content kind (model catalog, community backends, built-in backend versions, cache providers) up on its embedded content instead of the published documents, so nothing is fetched from the OTA server. This sets the starting point only: a kind put in service afterwards stays there. Useful where the OTA server is unreachable, or to keep content pinned to the installed version. | `false` (`true` on a development build; an empty value counts as unset) | Server     |
 
 ### Scheduler Configuration

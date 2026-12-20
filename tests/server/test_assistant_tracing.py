@@ -110,6 +110,10 @@ def test_parse_trace_reference_with_bare_id_and_request_selector():
         f'{_PATH}/bad-id',
         f'/v2/models/0/request-traces/{_TRACE}',
         f'{_PATH}/{_TRACE}?entry_span_id=invalid',
+        f'{_URL}&scope=invalid',
+        f'{_URL}&scope=platform&scope=engine',
+        f'{_URL}&scope=platform&next=http://other',
+        f'{_PATH}/{_TRACE}?scope=engine',
         f'{_PATH}/{_TRACE}?request_id=1&request_id=2',
         f'{_PATH}/{_TRACE}?request_id=',
         f'{_PATH}/{_TRACE}?request_id=%20',
@@ -304,10 +308,17 @@ def test_key_spans_keep_diagnostic_spans_ahead_of_early_miscellaneous_spans():
 
 
 @pytest.mark.asyncio
-async def test_fetch_trace_url_uses_only_local_capabilities_and_detail_paths():
+@pytest.mark.parametrize('scope', [None, 'platform', 'router', 'engine'])
+@pytest.mark.parametrize('request_id', [None, 'req-7'])
+async def test_fetch_trace_url_uses_only_local_capabilities_and_detail_paths(
+    scope, request_id
+):
     read_json = AsyncMock(side_effect=[_CAPABILITIES, _detail()])
 
-    result = await fetch_request_trace(read_json=read_json, trace_url=_URL)
+    url = f'{_URL}&scope={scope}' if scope else _URL
+    if request_id:
+        url = f'{url}&request_id={request_id}'
+    result = await fetch_request_trace(read_json=read_json, trace_url=url)
 
     assert result['available'] is True
     assert result['found'] is True
@@ -315,7 +326,14 @@ async def test_fetch_trace_url_uses_only_local_capabilities_and_detail_paths():
     assert result['request']['trace_id'] == _TRACE
     assert read_json.await_args_list == [
         call(f'{_PATH}/capabilities'),
-        call(f'{_PATH}/{_TRACE}', params={'entry_span_id': _ENTRY}),
+        call(
+            f'{_PATH}/{_TRACE}',
+            params={
+                'entry_span_id': _ENTRY,
+                **({'scope': scope} if scope else {}),
+                **({'request_id': request_id} if request_id else {}),
+            },
+        ),
     ]
 
 

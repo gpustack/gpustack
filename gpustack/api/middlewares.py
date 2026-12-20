@@ -748,7 +748,9 @@ async def process_chunk(
             yield f"{line}\n\n".encode("utf-8")
             continue
 
-        data = line.split('data: ')[-1]
+        # The payload is everything after the field name. Generated text inside
+        # the JSON can itself contain "data: ", so the line is not split on it.
+        data = line.removeprefix('data: ')
         if data.startswith('[DONE]'):
             request.state.stream_done = True
             yield "data: [DONE]\n\n".encode("utf-8")

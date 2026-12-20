@@ -1185,6 +1185,7 @@ def test_entry_fields_are_pinned():
         "image_name",
         "run_command",
         "native_anthropic_api",
+        "request_priority_mode",
         "env",
         "restart_on_error",
         "distributable",

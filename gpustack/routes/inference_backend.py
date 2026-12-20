@@ -1821,6 +1821,13 @@ async def update_inference_backend_from_yaml(  # noqa: C901
         versions = await _prepare_backend_version_update(session, backend, versions)
         if versions is not None:
             yaml_data['version_configs'] = versions
+            # Replacing a custom version list also replaces its default selection.
+            # A metadata-only edit leaves both intact.
+            if "default_version" in allowed_keys and backend.backend_source in (
+                BackendSourceEnum.CUSTOM,
+                None,
+            ):
+                yaml_data.setdefault("default_version", None)
         # Same ownership rule as the JSON route: the stored row keeps its
         # source, so /from-yaml cannot demote a BUILT_IN row either.
         if 'backend_source' in yaml_data:

@@ -485,8 +485,8 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
 
         If `for_update` is True, the row is locked until the caller's
         transaction ends, so a read-modify-write against it is serialized
-        across concurrent writers. Dialects without row locks (SQLite)
-        ignore the clause.
+        across concurrent writers. Matching rows are locked in primary-key
+        order. Dialects without row locks (SQLite) ignore the clause.
         """
 
         statement = select(cls)
@@ -496,7 +496,9 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         if options:
             statement = statement.options(*options)
         if for_update:
-            statement = statement.with_for_update()
+            statement = statement.order_by(
+                *cls.__mapper__.primary_key
+            ).with_for_update()
 
         result = await session.exec(statement)
         return result.first()
@@ -534,14 +536,18 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
 
         Explicit refresh reloads rows in primary-key order without autoflush,
         using the same pending-change and transaction contract as one_by_id.
+        Locked reads also take their rows in primary-key order, so concurrent
+        lockers of overlapping rows cannot deadlock on the order alone.
         """
         if refresh:
             cls._check_refreshable(session)
         statement = select(cls).where(getattr(cls, field) == value)
+        if refresh or for_update:
+            statement = statement.order_by(*cls.__mapper__.primary_key)
         if refresh:
-            statement = statement.order_by(
-                *cls.__mapper__.primary_key
-            ).execution_options(populate_existing=True, autoflush=False)
+            statement = statement.execution_options(
+                populate_existing=True, autoflush=False
+            )
         if for_update:
             statement = statement.with_for_update()
 

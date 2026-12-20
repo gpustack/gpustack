@@ -20,7 +20,9 @@ HTTP_422_UNPROCESSABLE = (
 
 
 class HTTPException(Exception):
-    def __init__(
+    # B042 also rejects keyword arguments, and callers pass the keyword-only
+    # ``log_level``. Handlers read the attributes below, not ``args``.
+    def __init__(  # noqa: B042
         self,
         status_code: int,
         reason: str,
@@ -98,6 +100,9 @@ ConflictException = http_exception_factory(
 NotFoundException = http_exception_factory(
     status.HTTP_404_NOT_FOUND, "NotFound", "Not found"
 )
+PreconditionFailedException = http_exception_factory(
+    status.HTTP_412_PRECONDITION_FAILED, "PreconditionFailed", "Precondition failed"
+)
 UnauthorizedException = http_exception_factory(
     status.HTTP_401_UNAUTHORIZED, "Unauthorized", "Unauthorized"
 )
@@ -157,6 +162,9 @@ def raise_errors(response: httpx.Response):
 
     if response.status_code == status.HTTP_404_NOT_FOUND:
         raise NotFoundException(error.message)
+
+    if response.status_code == status.HTTP_412_PRECONDITION_FAILED:
+        raise PreconditionFailedException(error.message)
 
     if (
         response.status_code == status.HTTP_409_CONFLICT

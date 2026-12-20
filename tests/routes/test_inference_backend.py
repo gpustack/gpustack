@@ -398,6 +398,37 @@ def _custom_backend_with_version(backend_id: int) -> InferenceBackend:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "versions,default,expected",
+    [
+        (True, "", None),
+        (True, "default_version: v2-custom", "v2-custom"),
+        (False, "", "v1-custom"),
+    ],
+)
+async def test_yaml_custom_backend_version_selection(
+    monkeypatch, versions, default, expected
+):
+    backend = _custom_backend_with_version(backend_id=41)
+    backend.backend_name = "engine-custom"
+    monkeypatch.setattr(InferenceBackend, "one_by_id", AsyncMock(return_value=backend))
+    update = AsyncMock()
+    monkeypatch.setattr(InferenceBackend, "update", update)
+    content = "backend_name: engine-custom\ndescription: edited\n"
+    if versions:
+        content += (
+            "version_configs:\n"
+            "  v1-custom: {image_name: 'custom:v1'}\n"
+            "  v2-custom: {image_name: 'custom:v2'}\n"
+        )
+    await ib_route.update_inference_backend_from_yaml(
+        None, _all_mode_admin_ctx(), backend.id, {"content": content + default}
+    )
+    changes = update.await_args.args[1]
+    assert changes.get("default_version", backend.default_version) == expected
+
+
+@pytest.mark.asyncio
 async def test_delete_backend_fails_closed_when_usage_query_fails(monkeypatch):
     """A failed usage lookup must not be treated as proof that deletion is safe."""
     backend = _custom_backend_with_version(backend_id=41)

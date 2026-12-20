@@ -41,6 +41,14 @@ class ApiKeyUpdate(SQLModel):
         default=[PermissionScope.ALL],
         sa_column=Column(JSON, nullable=False),
     )
+    # The request priority class the key runs as, within what its owner's
+    # policy allows (see ``ensure_key_class_allowed`` in the route); NULL
+    # leaves it to the owner's class. Whoever writes it, administrator
+    # included, may name one only within the owner's grant; the bound
+    # holds at run time too (``resolve_request_priority``).
+    # Not a column: ``ApiKeyUpdate`` is a payload, and the table column is
+    # declared on ``ApiKey``.
+    request_priority_class_id: Optional[int] = None
 
 
 class ApiKeyBase(ApiKeyUpdate):
@@ -56,6 +64,14 @@ class ApiKey(ApiKeyBase, BaseModelMixin, table=True):
     )
     id: Optional[int] = Field(default=None, primary_key=True)
     access_key: str = Field(unique=True, index=True)
+    # The request priority class this key runs as, overriding its owner's
+    # default; NULL means the key inherits it. Whether the owner may choose
+    # it is decided by the owner's policy, at the key's create and update
+    # routes. A plain id, not a foreign key: a class in use is refused
+    # deletion by its route, which can say who uses it.
+    request_priority_class_id: Optional[int] = Field(
+        default=None, sa_column=Column(Integer, nullable=True)
+    )
     hashed_secret_key: str = Field(unique=True)
     # Second verifier for the *same* plaintext, ``sha256$<salt>$<hash>``, issued
     # only for secrets this server generated (see
@@ -161,6 +177,12 @@ class ApiKeyPublic(ApiKeyBase):
     # the wire/UI typically renders this as "Global" or "All
     # Organizations".
     owner_principal_id: Optional[int] = None
+    # The class the key runs as, ``None`` when it inherits its owner's. Read
+    # with the key, like ``owner_principal_id``; set through the key's own
+    # create and update, within the owner's policy. An id, not also a name
+    # and value: the list is streamed row by row, and the classes are a small
+    # table the client reads once to resolve names.
+    request_priority_class_id: Optional[int] = None
     created_at: datetime
     updated_at: datetime
     expires_at: Optional[datetime] = None

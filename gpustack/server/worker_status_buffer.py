@@ -1,9 +1,11 @@
 import asyncio
 import datetime
 import logging
-from typing import Dict, Set
+from typing import Dict, List, Optional, Set
 
-from sqlalchemy import update
+from sqlalchemy import or_, update
+from sqlalchemy.exc import StatementError
+from sqlmodel import select
 
 from gpustack.schemas.workers import Worker
 from gpustack.server.db import async_session
@@ -16,6 +18,9 @@ FLUSH_INTERVAL_SECONDS = 5
 # Buffer to store worker IDs that need heartbeat update
 heartbeat_flush_buffer: Set[int] = set()
 heartbeat_flush_buffer_lock = asyncio.Lock()
+# Heartbeats of a failed flush, with the time that flush stamped them with:
+# {worker_id: heartbeat_time}. Guarded by heartbeat_flush_buffer_lock.
+heartbeat_retry_buffer: Dict[int, datetime.datetime] = {}
 
 # Buffer to store worker status updates: {worker_id: input_dict}
 worker_status_flush_buffer: Dict[int, dict] = {}
@@ -25,67 +30,206 @@ worker_status_flush_buffer_lock = asyncio.Lock()
 async def flush_heartbeats():
     """
     Flush worker heartbeat updates to the database periodically.
-    Uses a single UPDATE statement to update all workers with the same timestamp.
+
+    The heartbeats received since the last flush are stamped with the flush
+    time and written with a single UPDATE. A batch whose write fails is
+    retried with the time it was first stamped with, so a retry never makes
+    a worker look more recently alive than it was. A write never moves a
+    heartbeat time back, so a retry cannot undo a newer heartbeat time that
+    a status report wrote meanwhile.
     """
-    if not heartbeat_flush_buffer:
+    if not heartbeat_flush_buffer and not heartbeat_retry_buffer:
         return
 
+    heartbeat_time = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
     # Copy buffer and clear it atomically
     async with heartbeat_flush_buffer_lock:
-        local_buffer = set(heartbeat_flush_buffer)
+        batch = dict(heartbeat_retry_buffer)
+        batch.update(dict.fromkeys(heartbeat_flush_buffer, heartbeat_time))
         heartbeat_flush_buffer.clear()
+        heartbeat_retry_buffer.clear()
+
+    worker_ids_by_time: Dict[datetime.datetime, List[int]] = {}
+    for worker_id, time in batch.items():
+        worker_ids_by_time.setdefault(time, []).append(worker_id)
 
     try:
         async with async_session() as session:
-            # Single UPDATE for all workers with the same timestamp
-            # UPDATE workers SET heartbeat_time = '2024-01-27 10:00:00' WHERE id IN (1, 2, 3, ...)
-            heartbeat_time = datetime.datetime.now(datetime.timezone.utc).replace(
-                microsecond=0
-            )
-
-            stmt = (
-                update(Worker)
-                .where(Worker.id.in_(local_buffer))
-                .values(heartbeat_time=heartbeat_time)
-            )
-
-            await session.execute(stmt)
+            if len(worker_ids_by_time) > 1:
+                # Each UPDATE holds its row locks until the commit, so lock
+                # the whole batch first, in primary-key order like the other
+                # multi-worker writers, before writing it group by group.
+                await session.exec(
+                    select(Worker.id)
+                    .where(Worker.id.in_(list(batch)))
+                    .order_by(Worker.id)
+                    .with_for_update()
+                )
+            # One UPDATE per heartbeat time, a single one unless a failed
+            # batch is retried:
+            # UPDATE workers SET heartbeat_time = '2024-01-27 10:00:00'
+            # WHERE id IN (1, 2, 3, ...)
+            # AND (heartbeat_time IS NULL OR heartbeat_time < '2024-01-27 10:00:00')
+            for time, worker_ids in worker_ids_by_time.items():
+                stmt = (
+                    update(Worker)
+                    .where(
+                        Worker.id.in_(worker_ids),
+                        or_(
+                            Worker.heartbeat_time.is_(None),
+                            Worker.heartbeat_time < time,
+                        ),
+                    )
+                    .values(heartbeat_time=time)
+                )
+                await session.exec(stmt)
             await session.commit()
     except Exception as e:
         logger.error(f"Error flushing heartbeats to DB: {e}")
+        # Requeued so the next flush retries them, except for workers that
+        # heartbeated meanwhile: the next flush stamps those with its time.
+        async with heartbeat_flush_buffer_lock:
+            for worker_id, time in batch.items():
+                if worker_id not in heartbeat_flush_buffer:
+                    heartbeat_retry_buffer[worker_id] = time
 
 
-async def flush_worker_status():
+def _is_older(
+    time: Optional[datetime.datetime], than: Optional[datetime.datetime]
+) -> bool:
+    return time is not None and than is not None and time < than
+
+
+class _ReportsRejected(Exception):
+    """Writing status reports failed after their worker rows were locked.
+
+    The failure may come from a report's values, such as one the database
+    rejects, rather than from the database being unavailable.
     """
-    Flush worker status updates to the database periodically.
-    Uses batch_update to update multiple workers with different status data.
+
+
+async def _write_worker_status(reports: Dict[int, dict]) -> None:
+    """Write status reports to their workers in one transaction.
+
+    Args:
+        reports: The reports to write, by worker id.
+
+    Raises:
+        _ReportsRejected: Applying or writing the reports failed after the
+            worker rows were locked.
     """
-    if not worker_status_flush_buffer:
-        return
-
-    async with worker_status_flush_buffer_lock:
-        to_update_worker_ids = list(worker_status_flush_buffer.keys())
-        to_update_worker_status = dict(worker_status_flush_buffer)
-        worker_status_flush_buffer.clear()
-
-    try:
-        async with async_session() as session:
-            # Query workers by ids
-            workers = await Worker.all_by_ids(
-                session, to_update_worker_ids, for_update=True, refresh=True
-            )
-
+    async with async_session() as session:
+        workers = await Worker.all_by_ids(
+            session, list(reports), for_update=True, refresh=True
+        )
+        try:
             workers = [worker for worker in workers if worker.deleted_at is None]
             for worker in workers:
-                for key, value in to_update_worker_status.get(worker.id, {}).items():
+                for key, value in reports[worker.id].items():
+                    # A report carries the time it was received; a heartbeat
+                    # flushed after that is newer and is kept.
+                    if key == "heartbeat_time" and _is_older(
+                        value, worker.heartbeat_time
+                    ):
+                        continue
                     setattr(worker, key, value)
                 worker.compute_state()
 
             # Status flushes run every 5s across the fleet; skip cross-replica
             # broadcast and rely on WorkerService.get_by_id's 15s TTL in HA.
             await WorkerService(session).batch_update(workers, sync_coordinator=False)
-    except Exception as e:
+        except Exception as e:
+            if isinstance(e, StatementError):
+                # The bound parameters are whole status reports; keep them
+                # out of the logs.
+                e.hide_parameters = True
+            raise _ReportsRejected(str(e)) from e
+
+
+async def _retry_heartbeats(reports: Dict[int, dict]) -> None:
+    """Queue the receive times of unwritten status reports as heartbeats.
+
+    The next heartbeat flush writes them, never moving a heartbeat back.
+    """
+    async with heartbeat_flush_buffer_lock:
+        for worker_id, report in reports.items():
+            time = report.get("heartbeat_time")
+            retried = heartbeat_retry_buffer.get(worker_id)
+            if time is not None and (retried is None or retried < time):
+                heartbeat_retry_buffer[worker_id] = time
+
+
+async def flush_worker_status():
+    """
+    Flush worker status updates to the database periodically.
+
+    The reports received since the last flush are written in one batch. If
+    the batch fails after its rows are locked, each report is written on its
+    own, so a report that keeps failing does not hold back the other
+    workers' reports. A report that cannot be written is dropped: it carries
+    no version, so a later retry could overwrite a newer report that another
+    server replica wrote meanwhile, and the worker's next report replaces
+    it. Its receive time is retried as a heartbeat, which never moves a
+    worker's heartbeat time back.
+    """
+    if not worker_status_flush_buffer:
+        return
+
+    async with worker_status_flush_buffer_lock:
+        reports = dict(worker_status_flush_buffer)
+        worker_status_flush_buffer.clear()
+
+    try:
+        await _write_worker_status(reports)
+        return
+    except _ReportsRejected as e:
         logger.error(f"Error flushing worker status to DB: {e}")
+        failed = (
+            reports
+            if len(reports) == 1
+            else await _write_worker_status_one_by_one(reports)
+        )
+    except Exception as e:
+        # Raised before any report was applied, so writing the reports one
+        # by one would fail the same way.
+        logger.error(f"Error flushing worker status to DB: {e}")
+        failed = reports
+    if failed:
+        logger.warning(
+            f"Dropped the status reports of workers {sorted(failed)}; "
+            "their next reports replace them"
+        )
+        await _retry_heartbeats(failed)
+
+
+async def _write_worker_status_one_by_one(
+    reports: Dict[int, dict],
+) -> Dict[int, dict]:
+    """Write status reports in a transaction each.
+
+    Args:
+        reports: The reports to write, by worker id.
+
+    Returns:
+        The reports that were not written, by worker id.
+    """
+    failed: Dict[int, dict] = {}
+    items = list(reports.items())
+    for index, (worker_id, report) in enumerate(items):
+        try:
+            await _write_worker_status({worker_id: report})
+        except _ReportsRejected as e:
+            logger.warning(
+                f"Failed to write the status report of worker {worker_id}: {e}"
+            )
+            failed[worker_id] = report
+        except Exception as e:
+            # The rows could not be read and locked, so the remaining
+            # reports would fail the same way.
+            logger.error(f"Error flushing worker status to DB: {e}")
+            failed.update(items[index:])
+            break
+    return failed
 
 
 async def flush_worker_status_to_db():

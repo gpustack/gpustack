@@ -53,6 +53,51 @@ def _instance(g_main, *subordinate_gs):
     return mi
 
 
+@pytest.mark.parametrize(
+    "counts,executor,command,trailing",
+    [
+        ([1], "mp", "--tp=2", []),
+        ([4], "mp", "--tp=2", []),
+        ([4], "mp", "--pp=2", []),
+        ([4], "mp", "--tp=2", ["--pp=2"]),
+        ([2, 2], "ray", "--pp=1", []),
+        ([2, 2], "ray", "--dp=2", []),
+        ([2, 2], "mp", "--pp=2", ["--tp=2"]),
+        ([2, 2], "mp", "--dp=2", ["--tp=4"]),
+        ([1, 1, 1, 1], "mp", "--tp=2", ["--pp=2"]),
+    ],
+)
+def test_implicit_vllm_placement_matches_worker_arguments(
+    counts, executor, command, trailing
+):
+    from gpustack.utils.context_length import placement_parallelism
+    from gpustack.utils.vllm_topology import parse_user_parallelism
+    from gpustack.worker.backends.vllm import get_auto_parallelism_arguments
+    from tests.utils.model import make_model
+
+    params = [*trailing, f"--distributed-executor-backend={executor}"]
+    model = make_model(
+        run_command="{{model_path}} " + command, backend_parameters=params
+    )
+    auto = get_auto_parallelism_arguments(
+        params,
+        _instance(*counts),
+        len(counts) > 1,
+        _meta("leader"),
+        executor_backend=executor,
+    )
+    actual = parse_user_parallelism(
+        shlex.split(command) + auto + params, last_wins=True, tokenized=True
+    )
+    layout = placement_parallelism(model, BackendEnum.VLLM, counts)
+    assert (layout.tp, layout.pp, layout.dp, layout.pcp) == (
+        actual.tp or 1,
+        actual.pp or 1,
+        actual.dp or 1,
+        actual.pcp or 1,
+    )
+
+
 @pytest.mark.parametrize("subordinate_count, expected", [(4, (4, 2)), (2, (1, 6))])
 def test_distributed_parallelism_warns_on_uneven_gpu_counts(
     caplog, subordinate_count, expected

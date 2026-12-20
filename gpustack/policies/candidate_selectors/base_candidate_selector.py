@@ -395,7 +395,8 @@ class ScheduleCandidatesSelector(ABC):
             if not optional:
                 raise
             logger.warning(
-                "Continuing implicit vLLM placement without model metadata (%s).",
+                "Continuing implicit vLLM placement for %s without metadata (%s).",
+                self._model.name,
                 type(exc).__name__,
             )
             config = None
@@ -428,6 +429,8 @@ class ScheduleCandidatesSelector(ABC):
         self,
         world_size: Optional[int] = None,
         strategies: Optional[List[str]] = None,
+        *,
+        infer_manual_width: bool = False,
     ):
         model = self._model
         self._explicit_parallelism = bool(world_size)
@@ -453,17 +456,14 @@ class ScheduleCandidatesSelector(ABC):
                 self._gpu_count = world_size or default_manual_gpu_count(
                     model, backend_family=self._backend_family
                 )
-            # Placement can run before metadata evaluation has sized the pool.
-            elif (
-                not self._gpu_count
-                and world_size
-                and not model.backend
-                and self._backend_family == BackendEnum.VLLM
-                and not should_skip_gpu_count_check(
+            elif not self._gpu_count and infer_manual_width:
+                if not should_skip_gpu_count_check(
+                    model, backend_family=self._backend_family
+                ):
+                    self._gpu_count = world_size
+                self._gpu_count = self._gpu_count or default_manual_gpu_count(
                     model, backend_family=self._backend_family
                 )
-            ):
-                self._gpu_count = world_size
             self._gpu_count = self._gpu_count or len(selector.gpu_ids)
 
         # Only explicit GPU IDs allow manual world-size exceptions.

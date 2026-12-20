@@ -33,7 +33,10 @@ from gpustack.utils.command import (
 )
 from gpustack.utils.model_config import get_hf_text_config, get_max_model_len
 from gpustack.utils.vllm_topology import (
+    MultinodeUserParallelism,
+    implicit_vllm_command_parallelism,
     managed_lb_parallelism,
+    model_executor_backend,
     parse_user_parallelism,
     validate_multinode_topology,
     vllm_executor_backend,
@@ -338,6 +341,27 @@ def _resolve_sglang_parallelism(
     return CandidateParallelism(tp, pp, dp_flag, attention_dp=attn_dp)
 
 
+def _implicit_vllm_launch(
+    model, counts: List[int], declared: MultinodeUserParallelism
+) -> CandidateParallelism:
+    """Apply only the defaults the Worker inserts between command and parameters."""
+    trailing = parse_user_parallelism(model.backend_parameters, last_wins=True)
+    tp, pp, dp = declared.tp or 1, declared.pp or 1, declared.dp or 1
+    if len(counts) > 1 and model_executor_backend(model) == "mp":
+        # MP derives TP from the trailing parameters and allocation. It emits
+        # no DP default for mp_only and leaves command PP and PCP intact.
+        topology = validate_multinode_topology(counts, trailing)
+        tp = topology.tp
+        if topology.shape != "mp_only":
+            dp = topology.dp
+    elif not trailing.suppresses_auto_tp:
+        if len(counts) > 1:
+            tp, pp = distributed_ray_or_sglang_parallelism(counts)
+        elif sum(counts) > 1:
+            tp = counts[0]
+    return CandidateParallelism(tp, pp, dp, declared.pcp or 1)
+
+
 def placement_parallelism(
     model, family: str, counts: List[int]
 ) -> CandidateParallelism:
@@ -345,6 +369,9 @@ def placement_parallelism(
     params = model.backend_parameters or []
     if family == BackendEnum.SGLANG:
         return _resolve_sglang_parallelism(params, sum(counts), counts)
+    declared = implicit_vllm_command_parallelism(model)
+    if declared is not None:
+        return _implicit_vllm_launch(model, counts, declared)
     return _resolve_vllm_parallelism(
         params,
         sum(counts),

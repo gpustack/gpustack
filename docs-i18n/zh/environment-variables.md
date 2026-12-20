@@ -52,6 +52,15 @@ GPUStack 支持通过多种环境变量进行配置。
 | --- | --- | --- | --- |
 | `GPUSTACK_DEBUG_ENABLE_TRACEMALLOC` | 启动时启用 Python 内存分配追踪。独立于 `--debug`；追踪会增加 CPU 和内存开销。修改后需要重启 GPUStack。 | `false` | Server 和 Worker |
 
+### 内置 Prometheus { #built-in-prometheus }
+
+| 变量 | 说明 | 默认值 | 适用对象 |
+| --- | --- | --- | --- |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_TIME` | 指标最长保留时间，例如 `90d`（`--storage.tsdb.retention.time`）。 | (empty) | Server |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_SIZE` | 指标存储空间上限，例如 `80GB`（`--storage.tsdb.retention.size`）。 | (empty) | Server |
+
+在 Server 容器上设置这些变量后重启容器。留空时不传递对应参数。如果同时设置两个上限，Prometheus 会按先达到的上限清理数据。请为预写日志和临时文件预留磁盘空间。
+
 ### 数据库配置 { #database-configuration }
 
 | 变量                   | 说明                                  | 默认值 | 适用对象 |
@@ -178,6 +187,7 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 
 | 变量                                   | 说明                                                                                                                                                                                                                                                                                                                 | 默认值 | 适用对象 |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | ---------- |
+| `GPUSTACK_MODEL_CATALOG_SOURCE` | 指定内置目录和 OTA 官方目录使用的模型源。设为 `modelscope` 或 `huggingface` 可跳过连通性检查。设为 `auto` 时，仅当 Server 能访问 ModelScope 且无法访问 Hugging Face 时才使用 ModelScope。显式指定的 `--model-catalog-file` 优先于内置目录。 | `auto` | Server |
 | `GPUSTACK_BOOTSTRAP_WITH_EMBEDDED_SOURCES` | 使用内置内容启动所有内容类型（模型目录、社区后端、内置后端版本、缓存提供方），而不是使用已发布文档，因此不会从 OTA Server 获取任何内容。此设置仅决定初始状态：之后投入使用的内容类型仍保留其当前来源。适用于无法访问 OTA Server 的环境，或需要将内容固定为已安装版本的情况。 | `false` (`true` on a development build; an empty value counts as unset) | Server     |
 
 ### 调度器配置 { #scheduler-configuration }

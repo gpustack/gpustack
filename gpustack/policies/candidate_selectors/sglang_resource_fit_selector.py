@@ -21,7 +21,11 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
     RequestEstimateUsage,
     ScheduleCandidatesSelector,
 )
-from gpustack.policies.event_recorder.recorder import EventCollector, EventLevelEnum
+from gpustack.policies.event_recorder.recorder import (
+    EventCollector,
+    EventLevelEnum,
+    log_selector_info,
+)
 from gpustack.policies.utils import (
     get_computed_ram_claim,
     ListMessageBuilder,
@@ -350,9 +354,12 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         # are not modeled. Users can override the RAM claim if needed.
         self._ram_claim = get_model_ram_claim(self._model, self._offloaded_ram)
 
-        logger.info(
-            f"Calculated SGLang resource claim for model {self._model.readable_source}, "
-            f"VRAM claim: {self._vram_claim}, RAM claim: {self._ram_claim}"
+        log_selector_info(
+            logger,
+            "Calculated SGLang resource claim for model %s, VRAM claim: %s, RAM claim: %s",
+            self._model.readable_source,
+            self._vram_claim,
+            self._ram_claim,
         )
 
         default_msg_list = ListMessageBuilder(

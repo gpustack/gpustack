@@ -4416,3 +4416,1339 @@ async def test_sglang_elastic_snapshot_accepts_old_worker_payload(
     assert api.instance.restart_count == restart_count
     assert api.instance.port == 40000 and api.instance.ports == [40000, 40001]
     assert api.instance.distributed_servers.legacy_stop is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    ["reassigned_worker", "unassigned_instance", "wrong_cluster"],
+)
+async def test_stale_worker_non_running_snapshot_cannot_overwrite_unmanaged_instance(
+    report_api, scenario
+):
+    api = report_api
+    api.instance.distributed_servers = None
+    api.instance.state = ModelInstanceStateEnum.SCHEDULED
+    api.instance.worker_name = "worker-1"
+    api.instance.worker_ip = "10.0.0.1"
+    if scenario == "reassigned_worker":
+        api.ctx.user.worker.id = 99
+    elif scenario == "unassigned_instance":
+        api.instance.worker_id = None
+        api.instance.worker_name = None
+        api.instance.worker_ip = None
+    else:
+        api.ctx.user.worker.cluster_id = 2
+
+    payload = api.instance.model_dump(mode="json")
+    payload.update(
+        state="downloading",
+        state_message="stale downloading snapshot",
+        worker_id=api.ctx.user.worker.id,
+        gpu_indexes=[7],
+    )
+    before = api.instance.model_dump()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+    assert response.status_code == 409, response.text
+    assert api.instance.model_dump() == before
+    api.service.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_active_worker_snapshot_preserves_unmanaged_binding_fields(report_api):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    api = report_api
+    api.instance.distributed_servers = DistributedServers(
+        workloads=None,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                worker_name="worker-2",
+                worker_ip="10.0.0.2",
+                worker_ifname="eth0",
+                gpu_type="cuda",
+                gpu_indexes=[0, 1],
+                computed_resource_claim=ComputedResourceClaim(
+                    ram=2048, vram={0: 1024, 1: 1024}
+                ),
+            )
+        ],
+    )
+    api.instance.worker_name = "worker-1"
+    api.instance.worker_ip = "10.0.0.1"
+    api.instance.worker_ifname = "eth0"
+    api.instance.gpu_type = "cuda"
+    api.instance.gpu_indexes = [0, 1]
+    api.instance.computed_resource_claim = ComputedResourceClaim(
+        ram=4096, vram={0: 2048, 1: 2048}
+    )
+
+    # Mutating worker_id itself is rejected outright.
+    forged_worker = api.instance.model_dump(mode="json")
+    forged_worker.update(worker_id=2, state="starting")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        resp_conflict = await client.put("/model-instances/7", json=forged_worker)
+        assert resp_conflict.status_code == 409, resp_conflict.text
+
+        # Stale worker identity/card/claim fields on a normal state update are ignored.
+        payload = api.instance.model_dump(mode="json")
+        payload.update(
+            state="starting",
+            state_message="booting",
+            pid=4321,
+            worker_name="stale-worker",
+            worker_ip="9.9.9.9",
+            worker_ifname="eth9",
+            gpu_type="rocm",
+            gpu_indexes=[5],
+            computed_resource_claim={"ram": 1, "vram": {"5": 1}},
+        )
+        payload["distributed_servers"]["subordinate_workers"][0].update(
+            worker_name="forged-sub",
+            worker_ip="8.8.8.8",
+            gpu_type="rocm",
+            gpu_indexes=[7],
+            computed_resource_claim={"ram": 2, "vram": {"7": 2}},
+        )
+        resp_ok = await client.put("/model-instances/7", json=payload)
+
+    assert resp_ok.status_code == 200, resp_ok.text
+    assert api.instance.state == ModelInstanceStateEnum.STARTING
+    assert api.instance.state_message == "booting"
+    assert api.instance.pid == 4321
+    assert api.instance.worker_id == 1
+    assert api.instance.worker_name == "worker-1"
+    assert api.instance.worker_ip == "10.0.0.1"
+    assert api.instance.worker_ifname == "eth0"
+    assert api.instance.gpu_type == "cuda"
+    assert api.instance.gpu_indexes == [0, 1]
+    assert api.instance.computed_resource_claim == ComputedResourceClaim(
+        ram=4096, vram={0: 2048, 1: 2048}
+    )
+    sub = api.instance.distributed_servers.subordinate_workers[0]
+    assert sub.worker_name == "worker-2"
+    assert sub.worker_ip == "10.0.0.2"
+    assert sub.gpu_type == "cuda"
+    assert sub.gpu_indexes == [0, 1]
+    assert sub.computed_resource_claim == ComputedResourceClaim(
+        ram=2048, vram={0: 1024, 1: 1024}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial_indexes", [None, [0]])
+@pytest.mark.parametrize("role_level_selector", [False, True])
+async def test_active_worker_single_vgpu_rekey_put_is_accepted(
+    report_api, monkeypatch, initial_indexes, role_level_selector
+):
+    from gpustack.schemas.models import ComputedResourceClaim, GPUTypeSelector, RoleSpec
+
+    api = report_api
+    selector = GPUTypeSelector(type="a100-slice")
+    if role_level_selector:
+        api.instance.role = "prefill"
+        model = new_model(
+            1,
+            "m",
+            huggingface_repo_id="org/m",
+            roles=[RoleSpec(name="prefill", replicas=1, gpu_type_selector=selector)],
+        )
+    else:
+        model = new_model(
+            1,
+            "m",
+            huggingface_repo_id="org/m",
+            gpu_type_selector=selector,
+        )
+    monkeypatch.setattr(routes.Model, "one_by_id", AsyncMock(return_value=model))
+    workers_by_id = {
+        1: SimpleNamespace(
+            id=1,
+            status=SimpleNamespace(
+                gpu_devices=[SimpleNamespace(index=2, uuid="GPU-uuid-2", type="cuda")]
+            ),
+        ),
+        2: SimpleNamespace(
+            id=2,
+            status=SimpleNamespace(
+                gpu_devices=[SimpleNamespace(index=3, uuid="GPU-uuid-3", type="cuda")]
+            ),
+        ),
+    }
+    monkeypatch.setattr(
+        routes.Worker,
+        "one_by_id",
+        AsyncMock(side_effect=lambda _s, wid, **_kw: workers_by_id.get(wid)),
+    )
+
+    vram_bytes = 42949672960
+    api.instance.gpu_type = "cuda"
+    api.instance.gpu_indexes = initial_indexes
+    api.instance.gpu_addresses = ["GPU-uuid-init"] if initial_indexes else None
+    api.instance.computed_resource_claim = ComputedResourceClaim(vram={0: vram_bytes})
+    api.instance.distributed_servers = DistributedServers(
+        workloads=None,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                worker_name="worker-2",
+                worker_ip="10.0.0.2",
+                gpu_type="cuda",
+                gpu_indexes=initial_indexes,
+                gpu_addresses=["GPU-uuid-sub-init"] if initial_indexes else None,
+                computed_resource_claim=ComputedResourceClaim(vram={0: vram_bytes}),
+            )
+        ],
+    )
+
+    payload = api.instance.model_dump(mode="json")
+    payload.update(
+        state="starting",
+        gpu_addresses=["GPU-uuid-2"],
+        gpu_indexes=[2],
+        computed_resource_claim={"vram": {"2": vram_bytes}},
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        resp_primary = await client.put("/model-instances/7", json=payload)
+        assert resp_primary.status_code == 200, resp_primary.text
+        assert api.instance.gpu_indexes == [2]
+        assert api.instance.gpu_addresses == ["GPU-uuid-2"]
+        assert api.instance.computed_resource_claim.vram == {2: vram_bytes}
+
+        # Now subordinate worker 2 rekeys its own single-vGPU allocation.
+        api.ctx.user.worker.id = 2
+        sub_payload = api.instance.model_dump(mode="json")
+        sub_payload["distributed_servers"]["subordinate_workers"][0].update(
+            gpu_addresses=["GPU-uuid-3"],
+            gpu_indexes=[3],
+            computed_resource_claim={"vram": {"3": vram_bytes}},
+        )
+        resp_sub = await client.put("/model-instances/7", json=sub_payload)
+        assert resp_sub.status_code == 200, resp_sub.text
+
+    sub = api.instance.distributed_servers.subordinate_workers[0]
+    assert sub.gpu_indexes == [3]
+    assert sub.gpu_addresses == ["GPU-uuid-3"]
+    assert sub.computed_resource_claim.vram == {3: vram_bytes}
+
+
+@pytest.mark.asyncio
+async def test_active_worker_cannot_rekey_physical_single_gpu_binding(
+    report_api, monkeypatch
+):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    api = report_api
+    model = new_model(
+        1,
+        "m",
+        huggingface_repo_id="org/m",
+        gpu_type_selector=None,
+    )
+    monkeypatch.setattr(routes.Model, "one_by_id", AsyncMock(return_value=model))
+
+    vram_bytes = 42949672960
+    api.instance.gpu_type = "cuda"
+    api.instance.gpu_indexes = [0]
+    api.instance.gpu_addresses = ["GPU-uuid-0"]
+    api.instance.computed_resource_claim = ComputedResourceClaim(vram={0: vram_bytes})
+    api.instance.distributed_servers = DistributedServers(
+        workloads=None,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                worker_name="worker-2",
+                worker_ip="10.0.0.2",
+                gpu_type="cuda",
+                gpu_indexes=[1],
+                gpu_addresses=["GPU-uuid-1"],
+                computed_resource_claim=ComputedResourceClaim(vram={1: vram_bytes}),
+            )
+        ],
+    )
+
+    payload = api.instance.model_dump(mode="json")
+    payload.update(
+        state="starting",
+        gpu_addresses=["GPU-uuid-2"],
+        gpu_indexes=[2],
+        computed_resource_claim={"vram": {"2": vram_bytes}},
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        resp_primary = await client.put("/model-instances/7", json=payload)
+        assert resp_primary.status_code == 200, resp_primary.text
+        assert api.instance.gpu_indexes == [0]
+        assert api.instance.gpu_addresses == ["GPU-uuid-0"]
+        assert api.instance.computed_resource_claim.vram == {0: vram_bytes}
+
+        api.ctx.user.worker.id = 2
+        sub_payload = api.instance.model_dump(mode="json")
+        sub_payload["distributed_servers"]["subordinate_workers"][0].update(
+            gpu_addresses=["GPU-uuid-3"],
+            gpu_indexes=[3],
+            computed_resource_claim={"vram": {"3": vram_bytes}},
+        )
+        resp_sub = await client.put("/model-instances/7", json=sub_payload)
+        assert resp_sub.status_code == 200, resp_sub.text
+
+    sub = api.instance.distributed_servers.subordinate_workers[0]
+    assert sub.gpu_indexes == [1]
+    assert sub.gpu_addresses == ["GPU-uuid-1"]
+    assert sub.computed_resource_claim.vram == {1: vram_bytes}
+
+
+@pytest.mark.asyncio
+async def test_active_worker_gpu_type_selector_still_isolates_cross_worker_and_identity(
+    report_api, monkeypatch
+):
+    from gpustack.schemas.models import ComputedResourceClaim, GPUTypeSelector
+
+    api = report_api
+    model = new_model(
+        1,
+        "m",
+        huggingface_repo_id="org/m",
+        gpu_type_selector=GPUTypeSelector(type="a100-slice"),
+    )
+    monkeypatch.setattr(routes.Model, "one_by_id", AsyncMock(return_value=model))
+    workers_by_id = {
+        1: SimpleNamespace(
+            id=1,
+            status=SimpleNamespace(
+                gpu_devices=[SimpleNamespace(index=2, uuid="GPU-uuid-2", type="cuda")]
+            ),
+        ),
+        2: SimpleNamespace(
+            id=2,
+            status=SimpleNamespace(
+                gpu_devices=[SimpleNamespace(index=1, uuid="GPU-uuid-1", type="cuda")]
+            ),
+        ),
+    }
+    monkeypatch.setattr(
+        routes.Worker,
+        "one_by_id",
+        AsyncMock(side_effect=lambda _s, wid, **_kw: workers_by_id.get(wid)),
+    )
+
+    vram_bytes = 42949672960
+    api.instance.worker_name = "worker-1"
+    api.instance.worker_ip = "10.0.0.1"
+    api.instance.gpu_type = "cuda"
+    api.instance.gpu_indexes = [0]
+    api.instance.gpu_addresses = ["GPU-uuid-0"]
+    api.instance.computed_resource_claim = ComputedResourceClaim(vram={0: vram_bytes})
+    api.instance.distributed_servers = DistributedServers(
+        workloads=None,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                worker_name="worker-2",
+                worker_ip="10.0.0.2",
+                gpu_type="cuda",
+                gpu_indexes=[1],
+                gpu_addresses=["GPU-uuid-1"],
+                computed_resource_claim=ComputedResourceClaim(vram={1: vram_bytes}),
+            )
+        ],
+    )
+
+    # Primary worker 1 can update its own GPU binding fields, while worker identity
+    # and subordinate worker 2's GPU binding fields stay preserved.
+    payload = api.instance.model_dump(mode="json")
+    payload.update(
+        state="starting",
+        worker_name="forged-worker",
+        worker_ip="9.9.9.9",
+        gpu_addresses=["GPU-uuid-2"],
+        gpu_indexes=[2],
+        computed_resource_claim={"vram": {"2": vram_bytes}},
+    )
+    payload["distributed_servers"]["subordinate_workers"][0].update(
+        worker_name="forged-sub",
+        gpu_addresses=["GPU-uuid-sub-forged"],
+        gpu_indexes=[3],
+        computed_resource_claim={"vram": {"3": 1}},
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        resp_primary = await client.put("/model-instances/7", json=payload)
+        assert resp_primary.status_code == 200, resp_primary.text
+        assert api.instance.worker_name == "worker-1"
+        assert api.instance.worker_ip == "10.0.0.1"
+        assert api.instance.gpu_indexes == [2]
+        assert api.instance.gpu_addresses == ["GPU-uuid-2"]
+        sub = api.instance.distributed_servers.subordinate_workers[0]
+        assert sub.worker_name == "worker-2"
+        assert sub.gpu_indexes == [1]
+        assert sub.gpu_addresses == ["GPU-uuid-1"]
+        assert sub.computed_resource_claim.vram == {1: vram_bytes}
+
+        # Subordinate worker 2 cannot overwrite primary worker 1's GPU binding.
+        api.ctx.user.worker.id = 2
+        sub_payload = api.instance.model_dump(mode="json")
+        sub_payload.update(
+            gpu_addresses=["GPU-uuid-primary-forged"],
+            gpu_indexes=[4],
+            computed_resource_claim={"vram": {"4": 1}},
+        )
+        resp_sub = await client.put("/model-instances/7", json=sub_payload)
+        assert resp_sub.status_code == 200, resp_sub.text
+
+    assert api.instance.gpu_indexes == [2]
+    assert api.instance.gpu_addresses == ["GPU-uuid-2"]
+    assert api.instance.computed_resource_claim.vram == {2: vram_bytes}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_servers", ["none", "empty"])
+async def test_active_worker_snapshot_clears_stale_subordinates_when_single_worker(
+    report_api, stored_servers
+):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    api = report_api
+    api.instance.gpu_type = "cuda"
+    api.instance.gpu_indexes = [0, 1]
+    api.instance.gpu_addresses = ["GPU-uuid-0", "GPU-uuid-1"]
+    api.instance.computed_resource_claim = ComputedResourceClaim(
+        vram={0: 2048, 1: 2048}
+    )
+    api.instance.distributed_servers = (
+        None
+        if stored_servers == "none"
+        else DistributedServers(workloads=None, subordinate_workers=[])
+    )
+
+    payload = api.instance.model_dump(mode="json")
+    payload["state"] = "starting"
+    payload["distributed_servers"] = {
+        "mode": "delegated",
+        "subordinate_workers": [
+            {
+                "worker_id": 2,
+                "worker_name": "stale-sub",
+                "worker_ip": "10.0.0.2",
+                "gpu_type": "cuda",
+                "gpu_indexes": [0],
+                "computed_resource_claim": {"ram": 1024, "vram": {"0": 1024}},
+            }
+        ],
+    }
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+
+    assert response.status_code == 200, response.text
+    if stored_servers == "none":
+        assert api.instance.distributed_servers is None
+    else:
+        assert api.instance.distributed_servers is not None
+        assert api.instance.distributed_servers.subordinate_workers == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "shape", ["per_card", "collapsed_with_devices", "collapsed_missing_device"]
+)
+async def test_active_worker_multi_card_gpu_type_selector_rekey_succeeds(
+    report_api, monkeypatch, shape
+):
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.scheduler import scheduler
+    from gpustack.schemas.models import ComputedResourceClaim, GPUTypeSelector
+    from gpustack.schemas.workers import (
+        GPUDeviceStatus,
+        MemoryInfo,
+        SystemReserved,
+        Worker,
+        WorkerStateEnum,
+        WorkerStatus,
+    )
+
+    api = report_api
+    model = new_model(
+        1,
+        "m",
+        huggingface_repo_id="org/m",
+        gpu_type_selector=GPUTypeSelector(type="h100-whole"),
+    )
+    monkeypatch.setattr(routes.Model, "one_by_id", AsyncMock(return_value=model))
+
+    per_card = 80 * 1024**3
+    worker_devices = [
+        GPUDeviceStatus(
+            index=3,
+            uuid="GPU-uuid-3",
+            name="H100",
+            type="cuda",
+            vendor="NVIDIA",
+            memory=MemoryInfo(total=per_card),
+        ),
+    ]
+    if shape != "collapsed_missing_device":
+        worker_devices.append(
+            GPUDeviceStatus(
+                index=4,
+                uuid="GPU-uuid-4",
+                name="H100",
+                type="cuda",
+                vendor="NVIDIA",
+                memory=MemoryInfo(total=per_card),
+            )
+        )
+    worker = Worker(
+        id=1,
+        name="worker-1",
+        ip="10.0.0.1",
+        ifname="eth0",
+        cluster_id=1,
+        state=WorkerStateEnum.READY,
+        system_reserved=SystemReserved(ram=0, vram=0),
+        status=WorkerStatus(
+            memory=MemoryInfo(total=256 * 1024**3, is_unified_memory=False),
+            gpu_devices=worker_devices,
+        ),
+    )
+    monkeypatch.setattr(routes.Worker, "one_by_id", AsyncMock(return_value=worker))
+
+    api.instance.distributed_servers = None
+    api.instance.gpu_type = "cuda"
+    api.instance.gpu_indexes = None
+    api.instance.gpu_addresses = None
+    api.instance.computed_resource_claim = ComputedResourceClaim(
+        vram={0: per_card, 1: per_card}
+    )
+
+    payload = api.instance.model_dump(mode="json")
+    payload["state"] = "starting"
+    payload["gpu_addresses"] = ["GPU-uuid-3", "GPU-uuid-4"]
+    if shape == "per_card":
+        payload["gpu_indexes"] = [3, 4]
+        payload["computed_resource_claim"] = {"vram": {"3": per_card, "4": per_card}}
+    else:
+        payload["gpu_indexes"] = [3]
+        payload["computed_resource_claim"] = {"vram": {"3": per_card * 2}}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+
+    assert response.status_code == 200, response.text
+    if shape == "collapsed_missing_device":
+        assert api.instance.gpu_addresses is None
+        assert api.instance.gpu_indexes is None
+        assert api.instance.computed_resource_claim.vram == {0: per_card, 1: per_card}
+        return
+
+    assert api.instance.gpu_addresses == ["GPU-uuid-3", "GPU-uuid-4"]
+    assert api.instance.gpu_indexes == [3, 4]
+    assert api.instance.computed_resource_claim.vram == {3: per_card, 4: per_card}
+
+    # Neither card can admit a competing 79 GiB claim after read-back.
+    alloc = ResourceView([api.instance]).allocated(1, "cuda")
+    assert alloc.vram == {3: per_card, 4: per_card}
+    for gpu_idx in (3, 4):
+        competing = {
+            99: SimpleNamespace(
+                worker=worker,
+                overcommit=False,
+                gpu_type="cuda",
+                gpu_indexes=[gpu_idx],
+                computed_resource_claim=ComputedResourceClaim(
+                    vram={gpu_idx: 79 * 1024**3}
+                ),
+                subordinate_workers=None,
+            )
+        }
+        assert not scheduler._vram_reservations_fit(
+            {1: worker},
+            {1: {"cuda": {gpu_idx: 79 * 1024**3}}},
+            [api.instance],
+            competing,
+        )
+
+
+@pytest.mark.asyncio
+async def test_active_worker_physical_gpu_preserves_addresses_when_mutated(
+    report_api, monkeypatch
+):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    api = report_api
+    model = new_model(
+        1,
+        "m",
+        huggingface_repo_id="org/m",
+        gpu_type_selector=None,
+    )
+    monkeypatch.setattr(routes.Model, "one_by_id", AsyncMock(return_value=model))
+
+    per_card = 80 * 1024**3
+    stored_claim = ComputedResourceClaim(vram={0: per_card, 1: per_card})
+    api.instance.distributed_servers = None
+    api.instance.gpu_type = "cuda"
+    api.instance.gpu_indexes = [0, 1]
+    api.instance.gpu_addresses = ["GPU-uuid-0", "GPU-uuid-1"]
+    api.instance.computed_resource_claim = stored_claim
+
+    payload = api.instance.model_dump(mode="json")
+    payload["state"] = "starting"
+    payload["gpu_indexes"] = [3, 4]
+    payload["gpu_addresses"] = ["GPU-uuid-3", "GPU-uuid-4"]
+    payload["computed_resource_claim"] = {"vram": {"3": per_card, "4": per_card}}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+
+    assert response.status_code == 200, response.text
+    assert api.instance.gpu_indexes == [0, 1]
+    assert api.instance.gpu_addresses == ["GPU-uuid-0", "GPU-uuid-1"]
+    assert api.instance.computed_resource_claim == stored_claim
+
+
+@pytest.mark.asyncio
+async def test_active_worker_gpu_type_selector_ignores_delayed_preallocation_snapshot(
+    report_api, monkeypatch
+):
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.schemas.models import ComputedResourceClaim, GPUTypeSelector
+
+    api = report_api
+    model = new_model(
+        1,
+        "m",
+        huggingface_repo_id="org/m",
+        gpu_type_selector=GPUTypeSelector(type="a100-slice"),
+    )
+    monkeypatch.setattr(routes.Model, "one_by_id", AsyncMock(return_value=model))
+
+    vram_bytes = 42949672960
+    resolved_primary_claim = ComputedResourceClaim(vram={3: vram_bytes}, ram=1024)
+    resolved_sub_claim = ComputedResourceClaim(vram={4: vram_bytes}, ram=1024)
+    api.instance.gpu_type = "cuda"
+    api.instance.gpu_indexes = [3]
+    api.instance.gpu_addresses = ["GPU-uuid-3"]
+    api.instance.computed_resource_claim = resolved_primary_claim
+    api.instance.distributed_servers = DistributedServers(
+        workloads=None,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                worker_name="worker-2",
+                worker_ip="10.0.0.2",
+                gpu_type="cuda",
+                gpu_indexes=[4],
+                gpu_addresses=["GPU-uuid-4"],
+                computed_resource_claim=resolved_sub_claim,
+            )
+        ],
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        # Delayed pre-allocation snapshot from primary lacks device assignments.
+        primary_stale = api.instance.model_dump(mode="json")
+        primary_stale.update(
+            state="starting",
+            gpu_indexes=None,
+            gpu_addresses=None,
+            computed_resource_claim={"vram": {"0": vram_bytes}, "ram": 1024},
+        )
+        resp = await client.put("/model-instances/7", json=primary_stale)
+        assert resp.status_code == 200, resp.text
+        assert api.instance.gpu_indexes == [3]
+        assert api.instance.gpu_addresses == ["GPU-uuid-3"]
+        assert api.instance.computed_resource_claim == resolved_primary_claim
+        assert ResourceView([api.instance]).allocated(1).vram == {3: vram_bytes}
+
+        # Delayed pre-allocation snapshot from subordinate also preserves its binding.
+        api.ctx.user.worker.id = 2
+        sub_stale = api.instance.model_dump(mode="json")
+        sub_stale["distributed_servers"]["subordinate_workers"][0].update(
+            gpu_indexes=None,
+            gpu_addresses=None,
+            computed_resource_claim={"vram": {"0": vram_bytes}, "ram": 1024},
+        )
+        resp_sub = await client.put("/model-instances/7", json=sub_stale)
+        assert resp_sub.status_code == 200, resp_sub.text
+
+    sub = api.instance.distributed_servers.subordinate_workers[0]
+    assert sub.gpu_indexes == [4]
+    assert sub.gpu_addresses == ["GPU-uuid-4"]
+    assert sub.computed_resource_claim == resolved_sub_claim
+    assert ResourceView([api.instance]).allocated(2).vram == {4: vram_bytes}
+    routes.Model.one_by_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target_role", ["primary", "subordinate"])
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "null_claim",
+        "reduced_vram",
+        "changed_ram",
+        "changed_gpu_type",
+        "mismatched_vram_key",
+        "missing_addresses",
+        "unequal_multicard_split",
+        "uneven_expansion",
+    ],
+)
+async def test_active_worker_gpu_type_selector_rejects_invalid_rekey_mutations(
+    report_api, monkeypatch, target_role, mutation
+):
+    from gpustack.schemas.models import ComputedResourceClaim, GPUTypeSelector
+
+    api = report_api
+    model = new_model(
+        1,
+        "m",
+        huggingface_repo_id="org/m",
+        gpu_type_selector=GPUTypeSelector(type="h100-whole"),
+    )
+    monkeypatch.setattr(routes.Model, "one_by_id", AsyncMock(return_value=model))
+
+    per_card = 80 * 1024**3
+    stored_claim = ComputedResourceClaim(
+        ram=2048,
+        offload_layers=64,
+        total_layers=64,
+        vram={0: per_card, 1: per_card},
+    )
+    api.instance.gpu_type = "cuda"
+    api.instance.gpu_indexes = None
+    api.instance.gpu_addresses = None
+    api.instance.computed_resource_claim = stored_claim
+    api.instance.distributed_servers = DistributedServers(
+        workloads=None,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(
+                worker_id=2,
+                worker_name="worker-2",
+                worker_ip="10.0.0.2",
+                gpu_type="cuda",
+                gpu_indexes=None,
+                gpu_addresses=None,
+                computed_resource_claim=stored_claim.model_copy(deep=True),
+            )
+        ],
+    )
+
+    bad_claim = {
+        "ram": 2048,
+        "offload_layers": 64,
+        "total_layers": 64,
+        "vram": {"3": per_card, "4": per_card},
+    }
+    bad_fields = {
+        "gpu_type": "cuda",
+        "gpu_indexes": [3, 4],
+        "gpu_addresses": ["GPU-uuid-3", "GPU-uuid-4"],
+        "computed_resource_claim": bad_claim,
+    }
+    if mutation == "null_claim":
+        bad_fields["computed_resource_claim"] = None
+    elif mutation == "reduced_vram":
+        bad_claim["vram"] = {"3": per_card - 1, "4": per_card}
+    elif mutation == "changed_ram":
+        bad_claim["ram"] = 1024
+    elif mutation == "changed_gpu_type":
+        bad_fields["gpu_type"] = "rocm"
+    elif mutation == "mismatched_vram_key":
+        bad_claim["vram"] = {"5": per_card, "6": per_card}
+    elif mutation == "missing_addresses":
+        bad_fields["gpu_addresses"] = ["GPU-uuid-3"]
+    elif mutation == "unequal_multicard_split":
+        bad_claim["vram"] = {"3": per_card * 2, "4": 0}
+    elif mutation == "uneven_expansion":
+        bad_claim["vram"] = {"3": per_card * 2 - 1, "4": 1}
+
+    payload = api.instance.model_dump(mode="json")
+    payload["state"] = "starting"
+    if target_role == "primary":
+        payload.update(bad_fields)
+    else:
+        api.ctx.user.worker.id = 2
+        payload["distributed_servers"]["subordinate_workers"][0].update(bad_fields)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        resp = await client.put("/model-instances/7", json=payload)
+
+    assert resp.status_code == 200, resp.text
+    target = (
+        api.instance
+        if target_role == "primary"
+        else api.instance.distributed_servers.subordinate_workers[0]
+    )
+    assert target.gpu_type == "cuda"
+    assert target.gpu_indexes is None
+    assert target.gpu_addresses is None
+    assert target.computed_resource_claim == stored_claim
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_shape", ["per_card", "legacy_collapsed"])
+async def test_active_worker_multi_card_gpu_type_selector_second_rekey_succeeds(
+    report_api, monkeypatch, stored_shape
+):
+    from gpustack.schemas.models import ComputedResourceClaim, GPUTypeSelector
+
+    api = report_api
+    model = new_model(
+        1,
+        "m",
+        huggingface_repo_id="org/m",
+        gpu_type_selector=GPUTypeSelector(type="h100-whole"),
+    )
+    monkeypatch.setattr(routes.Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(
+        routes.Worker,
+        "one_by_id",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                id=1,
+                status=SimpleNamespace(
+                    gpu_devices=[
+                        SimpleNamespace(index=5, uuid="GPU-uuid-5", type="cuda"),
+                        SimpleNamespace(index=6, uuid="GPU-uuid-6", type="cuda"),
+                    ]
+                ),
+            )
+        ),
+    )
+
+    per_card = 80 * 1024**3
+    api.instance.distributed_servers = None
+    api.instance.gpu_type = "cuda"
+    api.instance.gpu_addresses = ["GPU-uuid-3", "GPU-uuid-4"]
+    if stored_shape == "legacy_collapsed":
+        api.instance.gpu_indexes = [3]
+        api.instance.computed_resource_claim = ComputedResourceClaim(
+            ram=1024, vram={3: per_card * 2}
+        )
+    else:
+        api.instance.gpu_indexes = [3, 4]
+        api.instance.computed_resource_claim = ComputedResourceClaim(
+            ram=1024, vram={3: per_card, 4: per_card}
+        )
+
+    payload = api.instance.model_dump(mode="json")
+    payload.update(
+        state="starting",
+        gpu_indexes=[5, 6],
+        gpu_addresses=["GPU-uuid-5", "GPU-uuid-6"],
+        computed_resource_claim={"ram": 1024, "vram": {"5": per_card, "6": per_card}},
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+
+    assert response.status_code == 200, response.text
+    assert api.instance.gpu_addresses == ["GPU-uuid-5", "GPU-uuid-6"]
+    assert api.instance.gpu_indexes == [5, 6]
+    assert api.instance.computed_resource_claim == ComputedResourceClaim(
+        ram=1024, vram={5: per_card, 6: per_card}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revision_has_selector", [True, False])
+async def test_active_worker_gpu_type_selector_uses_bound_pd_revision(
+    report_api, monkeypatch, revision_has_selector
+):
+    from gpustack.schemas.models import ComputedResourceClaim, GPUTypeSelector, RoleSpec
+
+    api = report_api
+    selector = GPUTypeSelector(type="a100-slice")
+    live_model = new_model(
+        1,
+        "m",
+        huggingface_repo_id="org/m",
+        roles=[
+            RoleSpec(
+                name="prefill",
+                replicas=1,
+                gpu_type_selector=None if revision_has_selector else selector,
+            )
+        ],
+    )
+    revision_model = new_model(
+        1,
+        "m",
+        huggingface_repo_id="org/m",
+        roles=[
+            RoleSpec(
+                name="prefill",
+                replicas=1,
+                gpu_type_selector=selector if revision_has_selector else None,
+            )
+        ],
+    )
+    monkeypatch.setattr(routes.Model, "one_by_id", AsyncMock(return_value=live_model))
+    monkeypatch.setattr(
+        routes.Worker,
+        "one_by_id",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                id=1,
+                status=SimpleNamespace(
+                    gpu_devices=[
+                        SimpleNamespace(index=2, uuid="GPU-uuid-2", type="cuda")
+                    ]
+                ),
+            )
+        ),
+    )
+    load_rev = AsyncMock(return_value=revision_model)
+    monkeypatch.setattr(routes, "load_pd_execution_model", load_rev)
+
+    vram_bytes = 42949672960
+    stored_claim = ComputedResourceClaim(vram={0: vram_bytes})
+    api.instance.distributed_servers = None
+    api.instance.role = "prefill"
+    api.instance.pd_revision_id = 23
+    api.instance.gpu_type = "cuda"
+    api.instance.gpu_indexes = [0]
+    api.instance.gpu_addresses = ["GPU-uuid-0"]
+    api.instance.computed_resource_claim = stored_claim
+
+    payload = api.instance.model_dump(mode="json")
+    payload.update(
+        state="starting",
+        gpu_indexes=[2],
+        gpu_addresses=["GPU-uuid-2"],
+        computed_resource_claim={"vram": {"2": vram_bytes}},
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+
+    assert response.status_code == 200, response.text
+    load_rev.assert_awaited_once_with(api.session, live_model, 23)
+    if revision_has_selector:
+        assert api.instance.gpu_indexes == [2]
+        assert api.instance.gpu_addresses == ["GPU-uuid-2"]
+        assert api.instance.computed_resource_claim.vram == {2: vram_bytes}
+    else:
+        assert api.instance.gpu_indexes == [0]
+        assert api.instance.gpu_addresses == ["GPU-uuid-0"]
+        assert api.instance.computed_resource_claim == stored_claim
+
+
+@pytest.mark.asyncio
+async def test_active_worker_rejects_older_restart_count_and_allows_local_restart(
+    report_api, monkeypatch
+):
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.schemas.models import ComputedResourceClaim, GPUTypeSelector
+
+    api = report_api
+    model = new_model(
+        1,
+        "m",
+        huggingface_repo_id="org/m",
+        gpu_type_selector=GPUTypeSelector(type="a100-slice"),
+    )
+    monkeypatch.setattr(routes.Model, "one_by_id", AsyncMock(return_value=model))
+
+    vram_bytes = 42949672960
+    resolved_claim = ComputedResourceClaim(vram={3: vram_bytes})
+    api.instance.distributed_servers = None
+    api.instance.state = ModelInstanceStateEnum.RUNNING
+    api.instance.restart_count = 2
+    api.instance.gpu_type = "cuda"
+    api.instance.gpu_indexes = [3]
+    api.instance.gpu_addresses = ["GPU-uuid-3"]
+    api.instance.computed_resource_claim = resolved_claim
+
+    # Delayed STARTING snapshot from an earlier restart round returns 409.
+    stale_payload = api.instance.model_dump(mode="json")
+    stale_payload.update(
+        restart_count=1,
+        state="starting",
+        gpu_indexes=[0],
+        gpu_addresses=["GPU-uuid-0"],
+        computed_resource_claim={"vram": {"0": vram_bytes}},
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        stale_resp = await client.put("/model-instances/7", json=stale_payload)
+        assert stale_resp.status_code == 409
+        assert api.instance.restart_count == 2
+        assert api.instance.state == ModelInstanceStateEnum.RUNNING
+        assert ResourceView([api.instance]).allocated(1).vram == {3: vram_bytes}
+
+        # Legitimate local restart from ERROR -> SCHEDULED advancing restart_count succeeds.
+        api.instance.state = ModelInstanceStateEnum.ERROR
+        restart_payload = api.instance.model_dump(mode="json")
+        restart_payload.update(restart_count=3, state="scheduled")
+        ok_resp = await client.put("/model-instances/7", json=restart_payload)
+
+    assert ok_resp.status_code == 200, ok_resp.text
+    assert api.instance.restart_count == 3
+    assert api.instance.state == ModelInstanceStateEnum.SCHEDULED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["mismatched_indexes", "unresolvable_uuid"])
+async def test_active_worker_direct_rekey_rejects_mismatched_or_unresolvable_device_indexes(
+    report_api, monkeypatch, case
+):
+    from gpustack.scheduler import scheduler
+    from gpustack.schemas.models import ComputedResourceClaim, GPUTypeSelector
+    from gpustack.schemas.workers import (
+        GPUDeviceStatus,
+        MemoryInfo,
+        SystemReserved,
+        Worker,
+        WorkerStateEnum,
+        WorkerStatus,
+    )
+
+    api = report_api
+    model = new_model(
+        1,
+        "m",
+        huggingface_repo_id="org/m",
+        gpu_type_selector=GPUTypeSelector(type="h100-whole"),
+    )
+    monkeypatch.setattr(routes.Model, "one_by_id", AsyncMock(return_value=model))
+
+    per_card = 80 * 1024**3
+    worker = Worker(
+        id=1,
+        name="worker-1",
+        ip="10.0.0.1",
+        ifname="eth0",
+        cluster_id=1,
+        state=WorkerStateEnum.READY,
+        system_reserved=SystemReserved(ram=0, vram=0),
+        status=WorkerStatus(
+            memory=MemoryInfo(total=256 * 1024**3, is_unified_memory=False),
+            gpu_devices=[
+                GPUDeviceStatus(
+                    index=3,
+                    uuid="GPU-uuid-3",
+                    name="H100",
+                    type="cuda",
+                    vendor="NVIDIA",
+                    memory=MemoryInfo(total=per_card),
+                ),
+                GPUDeviceStatus(
+                    index=4,
+                    uuid="GPU-uuid-4",
+                    name="H100",
+                    type="cuda",
+                    vendor="NVIDIA",
+                    memory=MemoryInfo(total=per_card),
+                ),
+            ],
+        ),
+    )
+    monkeypatch.setattr(routes.Worker, "one_by_id", AsyncMock(return_value=worker))
+
+    stored_claim = ComputedResourceClaim(vram={3: per_card, 4: per_card})
+    api.instance.distributed_servers = None
+    api.instance.gpu_type = "cuda"
+    api.instance.gpu_indexes = [3, 4]
+    api.instance.gpu_addresses = ["GPU-uuid-3", "GPU-uuid-4"]
+    api.instance.computed_resource_claim = stored_claim
+
+    payload = api.instance.model_dump(mode="json")
+    payload["state"] = "starting"
+    if case == "mismatched_indexes":
+        payload["gpu_indexes"] = [5, 6]
+        payload["computed_resource_claim"] = {"vram": {"5": per_card, "6": per_card}}
+    else:
+        payload["gpu_addresses"] = ["GPU-uuid-3", "GPU-uuid-unknown"]
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+
+    assert response.status_code == 200, response.text
+    assert api.instance.gpu_indexes == [3, 4]
+    assert api.instance.gpu_addresses == ["GPU-uuid-3", "GPU-uuid-4"]
+    assert api.instance.computed_resource_claim == stored_claim
+    competing = {
+        99: SimpleNamespace(
+            worker=worker,
+            overcommit=False,
+            gpu_type="cuda",
+            gpu_indexes=[4],
+            computed_resource_claim=ComputedResourceClaim(vram={4: 79 * 1024**3}),
+            subordinate_workers=None,
+        )
+    }
+    assert not scheduler._vram_reservations_fit(
+        {1: worker}, {1: {"cuda": {4: 79 * 1024**3}}}, [api.instance], competing
+    )
+
+
+@pytest.mark.asyncio
+async def test_active_worker_unchanged_legacy_collapsed_snapshot_repairs_both_cards(
+    report_api, monkeypatch
+):
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.scheduler import scheduler
+    from gpustack.schemas.models import ComputedResourceClaim, GPUTypeSelector
+    from gpustack.schemas.workers import (
+        GPUDeviceStatus,
+        MemoryInfo,
+        SystemReserved,
+        Worker,
+        WorkerStateEnum,
+        WorkerStatus,
+    )
+
+    api = report_api
+    model = new_model(
+        1,
+        "m",
+        huggingface_repo_id="org/m",
+        gpu_type_selector=GPUTypeSelector(type="h100-whole"),
+    )
+    model_lookup = AsyncMock(return_value=model)
+    monkeypatch.setattr(routes.Model, "one_by_id", model_lookup)
+
+    per_card = 80 * 1024**3
+    worker = Worker(
+        id=1,
+        name="worker-1",
+        ip="10.0.0.1",
+        ifname="eth0",
+        cluster_id=1,
+        state=WorkerStateEnum.READY,
+        system_reserved=SystemReserved(ram=0, vram=0),
+        status=WorkerStatus(
+            memory=MemoryInfo(total=256 * 1024**3, is_unified_memory=False),
+            gpu_devices=[
+                GPUDeviceStatus(
+                    index=3,
+                    uuid="GPU-uuid-3",
+                    name="H100",
+                    type="cuda",
+                    vendor="NVIDIA",
+                    memory=MemoryInfo(total=per_card),
+                ),
+                GPUDeviceStatus(
+                    index=4,
+                    uuid="GPU-uuid-4",
+                    name="H100",
+                    type="cuda",
+                    vendor="NVIDIA",
+                    memory=MemoryInfo(total=per_card),
+                ),
+            ],
+        ),
+    )
+    worker_lookup = AsyncMock(return_value=worker)
+    monkeypatch.setattr(routes.Worker, "one_by_id", worker_lookup)
+
+    api.instance.distributed_servers = None
+    api.instance.gpu_type = "cuda"
+    api.instance.gpu_addresses = ["GPU-uuid-3", "GPU-uuid-4"]
+    api.instance.gpu_indexes = [3]
+    api.instance.computed_resource_claim = ComputedResourceClaim(vram={3: per_card * 2})
+
+    # Replaying the identical legacy collapsed snapshot repairs it to per-card claims.
+    replayed_collapsed = api.instance.model_dump(mode="json")
+    replayed_collapsed["state"] = "starting"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        repair_resp = await client.put("/model-instances/7", json=replayed_collapsed)
+        assert repair_resp.status_code == 200, repair_resp.text
+        assert api.instance.gpu_indexes == [3, 4]
+        assert api.instance.gpu_addresses == ["GPU-uuid-3", "GPU-uuid-4"]
+        assert api.instance.computed_resource_claim.vram == {3: per_card, 4: per_card}
+        assert ResourceView([api.instance]).allocated(1, "cuda").vram == {
+            3: per_card,
+            4: per_card,
+        }
+        for gpu_idx in (3, 4):
+            competing = {
+                99: SimpleNamespace(
+                    worker=worker,
+                    overcommit=False,
+                    gpu_type="cuda",
+                    gpu_indexes=[gpu_idx],
+                    computed_resource_claim=ComputedResourceClaim(
+                        vram={gpu_idx: 79 * 1024**3}
+                    ),
+                    subordinate_workers=None,
+                )
+            }
+            assert not scheduler._vram_reservations_fit(
+                {1: worker},
+                {1: {"cuda": {gpu_idx: 79 * 1024**3}}},
+                [api.instance],
+                competing,
+            )
+
+        # Already-normalized unchanged snapshot hits the fast path without DB lookups.
+        model_lookup.reset_mock()
+        worker_lookup.reset_mock()
+        normalized_snapshot = api.instance.model_dump(mode="json")
+        normalized_resp = await client.put(
+            "/model-instances/7", json=normalized_snapshot
+        )
+        assert normalized_resp.status_code == 200, normalized_resp.text
+
+    model_lookup.assert_not_awaited()
+    worker_lookup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("report_kind", ["stale_cached_indexes", "fresh_db_indexes"])
+async def test_active_worker_rekey_uses_fresh_worker_inventory_over_auth_cache(
+    report_api, monkeypatch, report_kind
+):
+    from gpustack.scheduler import scheduler
+    from gpustack.schemas.models import ComputedResourceClaim, GPUTypeSelector
+    from gpustack.schemas.workers import (
+        GPUDeviceStatus,
+        MemoryInfo,
+        SystemReserved,
+        Worker,
+        WorkerStateEnum,
+    )
+
+    api = report_api
+    model = new_model(
+        1,
+        "m",
+        huggingface_repo_id="org/m",
+        gpu_type_selector=GPUTypeSelector(type="h100-whole"),
+    )
+    monkeypatch.setattr(routes.Model, "one_by_id", AsyncMock(return_value=model))
+
+    per_card = 80 * 1024**3
+    api.ctx.user.worker.status = WorkerStatus(
+        memory=MemoryInfo(total=256 * 1024**3, is_unified_memory=False),
+        gpu_devices=[
+            GPUDeviceStatus(
+                index=5,
+                uuid="GPU-uuid-3",
+                name="H100",
+                type="cuda",
+                vendor="NVIDIA",
+                memory=MemoryInfo(total=per_card),
+            ),
+            GPUDeviceStatus(
+                index=6,
+                uuid="GPU-uuid-4",
+                name="H100",
+                type="cuda",
+                vendor="NVIDIA",
+                memory=MemoryInfo(total=per_card),
+            ),
+        ],
+    )
+
+    fresh_worker = Worker(
+        id=1,
+        name="worker-1",
+        ip="10.0.0.1",
+        ifname="eth0",
+        cluster_id=1,
+        state=WorkerStateEnum.READY,
+        system_reserved=SystemReserved(ram=0, vram=0),
+        status=WorkerStatus(
+            memory=MemoryInfo(total=256 * 1024**3, is_unified_memory=False),
+            gpu_devices=[
+                GPUDeviceStatus(
+                    index=3,
+                    uuid="GPU-uuid-3",
+                    name="H100",
+                    type="cuda",
+                    vendor="NVIDIA",
+                    memory=MemoryInfo(total=per_card),
+                ),
+                GPUDeviceStatus(
+                    index=4,
+                    uuid="GPU-uuid-4",
+                    name="H100",
+                    type="cuda",
+                    vendor="NVIDIA",
+                    memory=MemoryInfo(total=per_card),
+                ),
+            ],
+        ),
+    )
+    worker_lookup = AsyncMock(return_value=fresh_worker)
+    monkeypatch.setattr(routes.Worker, "one_by_id", worker_lookup)
+
+    stored_claim = ComputedResourceClaim(vram={0: per_card, 1: per_card})
+    api.instance.distributed_servers = None
+    api.instance.gpu_type = "cuda"
+    api.instance.gpu_indexes = None
+    api.instance.gpu_addresses = None
+    api.instance.computed_resource_claim = stored_claim
+
+    payload = api.instance.model_dump(mode="json")
+    payload["state"] = "starting"
+    payload["gpu_addresses"] = ["GPU-uuid-3", "GPU-uuid-4"]
+    if report_kind == "stale_cached_indexes":
+        payload["gpu_indexes"] = [5, 6]
+        payload["computed_resource_claim"] = {"vram": {"5": per_card, "6": per_card}}
+    else:
+        payload["gpu_indexes"] = [3, 4]
+        payload["computed_resource_claim"] = {"vram": {"3": per_card, "4": per_card}}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+
+    assert response.status_code == 200, response.text
+    worker_lookup.assert_awaited_once_with(api.session, 1, refresh=True)
+    if report_kind == "stale_cached_indexes":
+        assert api.instance.gpu_indexes is None
+        assert api.instance.gpu_addresses is None
+        assert api.instance.computed_resource_claim.vram == {0: per_card, 1: per_card}
+    else:
+        assert api.instance.gpu_indexes == [3, 4]
+        assert api.instance.gpu_addresses == ["GPU-uuid-3", "GPU-uuid-4"]
+        assert api.instance.computed_resource_claim.vram == {3: per_card, 4: per_card}
+        competing = {
+            99: SimpleNamespace(
+                worker=fresh_worker,
+                overcommit=False,
+                gpu_type="cuda",
+                gpu_indexes=[4],
+                computed_resource_claim=ComputedResourceClaim(vram={4: 79 * 1024**3}),
+                subordinate_workers=None,
+            )
+        }
+        assert not scheduler._vram_reservations_fit(
+            {1: fresh_worker},
+            {1: {"cuda": {4: 79 * 1024**3}}},
+            [api.instance],
+            competing,
+        )

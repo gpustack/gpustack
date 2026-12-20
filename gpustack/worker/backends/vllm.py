@@ -55,7 +55,10 @@ from gpustack.utils.command import (
     find_bool_parameter,
     find_last_int_parameter,
     extend_args_no_exist,
+    engine_version_schedules_by_priority,
+    extend_vllm_priority_scheduling_arguments,
     format_backend_parameters,
+    request_priority_injection_enabled,
     resolve_executor_backend,
 )
 from gpustack.utils.envs import sanitize_env
@@ -1714,6 +1717,21 @@ class VLLMServer(InferenceServer):
             self._model.name,
             self._model.backend_parameters,
         )
+
+        # The deployment's request priority switch reaches the engine here:
+        # priority scheduling on, unless the deployment set the policy itself.
+        # An omni model is not known to take a priority.
+        if (
+            request_priority_injection_enabled(self._model)
+            and not ctx.is_omni
+            # An engine from before the flag would not start with it.
+            and engine_version_schedules_by_priority(
+                "vllm", get_engine_version(self._model)
+            )
+        ):
+            extend_vllm_priority_scheduling_arguments(
+                arguments, self._model.backend_parameters
+            )
 
         # Inject user-defined backend parameters
         if (

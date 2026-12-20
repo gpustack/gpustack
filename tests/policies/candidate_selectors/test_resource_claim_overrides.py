@@ -320,6 +320,72 @@ async def test_multinode_placement_obeys_launch_topology(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["--pp=2", "--pcp=2"])
+@pytest.mark.parametrize("parameters", [[], ["--tp=2"]])
+async def test_implicit_vllm_mp_checks_command_dimensions_left_by_worker(
+    config, monkeypatch, engine_metadata, command, parameters
+):
+    from gpustack.scheduler.scheduler import build_candidate_selector
+    from tests.fixtures.workers.fixtures import linux_nvidia_2_4080_16gx2
+    from tests.utils.model import make_model
+
+    workers = [linux_nvidia_2_4080_16gx2(), linux_nvidia_2_4080_16gx2()]
+    workers[1].id += 1
+    workers[1].name += "-other"
+    model = make_model(
+        backend_version="0.18.0",
+        run_command="{{model_path}} " + command,
+        backend_parameters=[*parameters, "--distributed-executor-backend=mp"],
+        gpu_ids=[f"{w.name}:cuda:{i}" for w in workers for i in range(2)],
+        gpus_per_replica=None,
+    )
+    monkeypatch.setattr(
+        "gpustack.policies.utils.get_model_weight_size", lambda *a: 6 * GIB
+    )
+    selector = build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    # MP adds DP=2 without replacing the command's PP or PCP.
+    assert not await selector.select_candidates(workers)
+    assert "Parallelism requires 8 GPUs" in " ".join(selector.get_messages())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.parametrize("weight", [20, 45])
+async def test_implicit_vllm_mp_checks_each_worker_derived_copy(
+    config, monkeypatch, engine_metadata, manual, weight
+):
+    from gpustack.scheduler.scheduler import build_candidate_selector
+    from tests.utils.model import make_model
+
+    workers = [linux_nvidia_1_4090_24gx1() for _ in range(4)]
+    for index, worker in enumerate(workers, 1):
+        worker.id = index
+        worker.name = f"worker-{index}"
+    model = make_model(
+        backend_version="0.18.0",
+        run_command="{{model_path}} --tp 2",
+        backend_parameters=["--pp=2", "--distributed-executor-backend=mp"],
+        gpu_ids=[f"{w.name}:cuda:0" for w in workers] if manual else None,
+        gpus_per_replica=4,
+    )
+    monkeypatch.setattr(
+        "gpustack.policies.utils.get_model_weight_size", lambda *a: weight * GIB
+    )
+    selector = build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    candidates = await selector.select_candidates(workers)
+    if weight == 45:
+        assert not candidates
+        assert "Each model copy needs" in " ".join(selector.get_messages())
+    else:
+        [candidate] = candidates
+        assert candidate.parallelism == {"tp": 1, "pp": 2, "dp": 2}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("backend", [BackendEnum.SGLANG, BackendEnum.VLLM])
 @pytest.mark.parametrize("width", [-1, 0, 3])
 async def test_manual_width_checks_implicit_tensor_parallelism(

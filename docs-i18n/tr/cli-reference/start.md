@@ -99,6 +99,7 @@ gpustack start [OPTIONS]
 | `--oidc-client-secret` değer                     | (boş)                                          | OpenID Connect istemci sırrı. |
 | `--oidc-redirect-uri` değer                      | (boş)                                          | OIDC uygulamanızda yapılandırılan yönlendirme URI'si. `<server-url>/auth/oidc/callback` olarak ayarlanmalıdır. |
 | `--external-auth-post-logout-redirect-key` değer | (boş)                                          | Farklı IdP'lerde oturum kapatma sonrası yönlendirme için kullanılan ortak parametre adı. Hem OIDC hem SAML için uygulanır. |
+| `--oidc-pkce`                                    | `False`                                          | OIDC ile giriş için `S256` yöntemiyle PKCE etkinleştirir. |
 | `--oidc-skip-userinfo`                           | `False`                                          | OIDC userinfo_endpoint isteğini atlar ve bilgileri doğrudan başlıktan ayrıştırmayı dener. |
 | `--oidc-use-userinfo`                            | (boş)                                          | [Kullanımdan kaldırıldı] Kimlik doğrulamadan sonra kullanıcı ayrıntılarını almak için UserInfo uç noktasını kullanır. |
 | `--saml-idp-server-url` değer                    | (boş)                                          | SAML kimlik sağlayıcısı sunucu URL'si. |

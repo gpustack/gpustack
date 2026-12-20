@@ -488,6 +488,30 @@ async def test_refresh_batch_locks_rows_in_primary_key_order(dialect, by_ids):
     session.close.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dialect", [postgresql.dialect(), mysql.dialect()])
+@pytest.mark.parametrize("helper", ["all_by_field", "one_by_fields"])
+async def test_locked_read_without_refresh_locks_rows_in_primary_key_order(
+    dialect, helper
+):
+    session = MagicMock()
+    result = MagicMock()
+    result.all.return_value = []
+    result.first.return_value = None
+    session.exec = AsyncMock(return_value=result)
+    if helper == "all_by_field":
+        await GPUInstanceType.all_by_field(session, "cluster_id", 1, for_update=True)
+    else:
+        await GPUInstanceType.one_by_fields(session, {"cluster_id": 1}, for_update=True)
+    statement = session.exec.await_args.args[0]
+    sql = str(
+        statement.compile(dialect=dialect, compile_kwargs={"literal_binds": True})
+    )
+    assert "ORDER BY gpu_instance_types.id" in sql
+    assert "FOR UPDATE" in sql
+    assert "populate_existing" not in statement.get_execution_options()
+
+
 @pytest.fixture
 def published_events(monkeypatch):
     publish = AsyncMock()

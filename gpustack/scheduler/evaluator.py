@@ -55,8 +55,13 @@ from gpustack.policies.worker_filters.local_path_filter import (
 )
 from gpustack import envs
 from gpustack.routes.models import validate_model_in
-from gpustack.policies.utils import _CACHED_ESTIMATE_VRAM
+from gpustack.policies.utils import _CACHED_ESTIMATE_VRAM, gpu_pool_width
 from gpustack.scheduler import port_budget, scheduler
+from gpustack.scheduler.metadata_errors import transient_metadata_error
+from gpustack.scheduler.group_schedule import (
+    end_read_transaction,
+    hold_read_transaction,
+)
 from gpustack.scheduler.calculator import (
     _CACHED_PRETRAINED_CONFIG,
     get_pretrained_config_with_workers,
@@ -90,6 +95,7 @@ from gpustack.schemas.models import (
     get_engine_version,
     is_gguf_model,
     is_audio_model,
+    is_omni_model,
     role_container_resources,
     role_effective_model,
     role_takes_no_accelerator,
@@ -307,9 +313,13 @@ async def evaluate_models(
             retiring_by_worker=retiring_by_worker,
         )
 
-    tasks = [evaluate(model) for model in model_specs]
-    results = await asyncio.gather(*tasks)
-    return results
+    if len(model_specs) <= 1:
+        await end_read_transaction(session)
+        tasks = [evaluate(model) for model in model_specs]
+        return await asyncio.gather(*tasks)
+    with hold_read_transaction():
+        tasks = [evaluate(model) for model in model_specs]
+        return await asyncio.gather(*tasks)
 
 
 def _has_router(model: ModelSpec) -> bool:
@@ -662,7 +672,7 @@ async def evaluate_model_with_cache(
             error=True,
             error_message=(
                 "Failed to evaluate model compatibility."
-                if private_worker_ids
+                if private_worker_ids or not error_message
                 else error_message
             ),
         )
@@ -871,6 +881,7 @@ async def _run_pre_placement_evaluations(
     result: ModelEvaluationResult,
 ) -> bool:
     """Run input, metadata, environment, and hybrid KV checks before placement."""
+    initial_width = gpu_pool_width(model)
     evaluations = [
         (evaluate_model_input, (session, model, cluster_id), {}),
         (evaluate_model_metadata, (config, model, workers), {}),
@@ -887,6 +898,8 @@ async def _run_pre_placement_evaluations(
         ),
     ]
     for evaluation, args, kwargs in evaluations:
+        if evaluation is evaluate_model_metadata:
+            await end_read_transaction(session)
         compatible, messages = await evaluation(
             *args, backend_families=backend_families, **kwargs
         )
@@ -898,6 +911,8 @@ async def _run_pre_placement_evaluations(
                 else messages
             )
             return False
+    if initial_width is None and gpu_pool_width(model) is not None:
+        result.default_spec = model.model_copy()
     return True
 
 
@@ -1452,6 +1467,7 @@ async def evaluate_group(
         )
     else:
         resource_view = resource_view.with_model_instances(model_instances)
+    await end_read_transaction(session)
     capacity = GroupCapacity(
         config,
         group_model,
@@ -2305,18 +2321,19 @@ async def evaluate_model_metadata(
                 model, workers=workers, backend_families=backend_families
             )
     except Exception as e:
+        unavailable = transient_metadata_error(e)
         if should_skip_model_evaluation(model.env):
             secrets = _evaluation_secrets(config, model)
             logger.warning(
                 "Ignore model evaluation error for model %s: %s",
                 redact_text(model.name or model.readable_source, secrets),
-                redact_text(str(e), secrets),
+                redact_text(str(unavailable or e), secrets),
             )
             return True, []
 
-        if isinstance(e, WorkerPathCheckError):
+        if unavailable is not None:
             # Unavailable checks must not become cached compatibility results.
-            raise
+            raise unavailable from None
 
         return False, [str(e)]
 
@@ -2412,6 +2429,15 @@ async def set_default_spec(
             family in (BackendEnum.VLLM, BackendEnum.ASCEND_MINDIE, BackendEnum.SGLANG),
         )
     modified = modified or before != model.distributed_inference_across_workers
+    # Empty categories also match is_llm_model(). A provisional text width
+    # would become an explicit constraint before we can detect diffusion.
+    if (
+        not model.backend
+        and not model.categories
+        and family == BackendEnum.VLLM
+        and not is_omni_model(model, backend_family=family)
+    ):
+        return modified
     gpus_per_replica_modified = scheduler.set_model_gpus_per_replica(
         model, backend_family=family
     )

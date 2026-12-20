@@ -9,6 +9,7 @@ import requests
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack import envs
 from gpustack.schemas.model_sets import (
     ModelSet,
     DraftModel,
@@ -222,16 +223,37 @@ def read_builtin_catalog_text(model_catalog_file: Optional[str] = None) -> str:
         return f.read()
 
 
+def configured_catalog_hub() -> Optional[SourceEnum]:
+    """The explicitly selected hub, or None for automatic detection."""
+    if envs.MODEL_CATALOG_SOURCE in ("modelscope", "model_scope"):
+        return SourceEnum.MODEL_SCOPE
+    if envs.MODEL_CATALOG_SOURCE == "huggingface":
+        return SourceEnum.HUGGING_FACE
+    return None
+
+
 def get_builtin_model_catalog_file() -> str:
-    huggingface_url = "https://huggingface.co"
-    modelscope_url = "https://modelscope.cn"
+    """Select the packaged catalog, probing the hubs only in automatic mode."""
+    hub = configured_catalog_hub()
+    if hub is None and envs.MODEL_CATALOG_SOURCE not in ("", "auto"):
+        logger.warning(
+            "Invalid GPUSTACK_MODEL_CATALOG_SOURCE. Expected auto, huggingface "
+            "or modelscope. Falling back to automatic detection."
+        )
 
-    model_catalog_file_name = "model-catalog.yaml"
-    if not can_access(huggingface_url) and can_access(modelscope_url):
-        model_catalog_file_name = "model-catalog-modelscope.yaml"
-        logger.info(f"Cannot access {huggingface_url}, using ModelScope model catalog.")
-
-    return str(pkg_resources.files("gpustack.assets").joinpath(model_catalog_file_name))
+    use_modelscope = hub == SourceEnum.MODEL_SCOPE
+    if hub is None:
+        use_modelscope = not can_access("https://huggingface.co") and can_access(
+            "https://modelscope.cn"
+        )
+        if use_modelscope:
+            logger.info(
+                "Cannot access https://huggingface.co, using ModelScope model catalog."
+            )
+    filename = (
+        "model-catalog-modelscope.yaml" if use_modelscope else "model-catalog.yaml"
+    )
+    return str(pkg_resources.files("gpustack.assets").joinpath(filename))
 
 
 def can_access(url: str) -> bool:
