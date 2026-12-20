@@ -24,7 +24,9 @@ the collectors keep metering a resource until its ``deleted`` row exists. So
 each subscription also closes, on startup, every lifecycle the event log holds
 open for a row that no longer exists. A resource whose transition fails to be
 written is handled again from its current row, without waiting for another
-event that may never come.
+event that may never come. Once a subscription knows a resource's row is gone,
+the events the bus still delivers for it predate the deletion and are skipped,
+so they neither cancel a pending deletion nor reopen the resource.
 
 Leader-only: one logger across the cluster, else each transition is written
 twice. Events are written via ``ResourceEvent.create`` (NOT raw ``session.add``)
@@ -206,12 +208,15 @@ class ResourceEventLogger:
         # resource_ids we've already written a ``created`` row for this process.
         self._instance_created: Set[int] = set()
         self._volume_created: Set[int] = set()
-        # resource_ids whose closing rows a subscription wrote after finding
-        # their row gone, on startup or on a retry. Events the bus still
-        # delivers for them predate that deletion, so they are skipped: the
-        # deletion is written once and the resource is not reopened.
-        self._instance_reconciled: Set[int] = set()
-        self._volume_reconciled: Set[int] = set()
+        # resource_ids whose row a subscription knows is gone: the bus
+        # delivered their deletion, or a read found the row missing. Rows are
+        # hard-deleted and ids are not reused, so the events the bus still
+        # delivers for them predate the deletion and are skipped (see
+        # ``_handle_queued``). The ids stay here whether or not their closing
+        # rows are written yet; a pending one also stays in its
+        # subscription's ``failed`` set until a retry writes them.
+        self._instance_gone: Set[int] = set()
+        self._volume_gone: Set[int] = set()
 
     async def start_instances(self) -> None:
         """Record GPU / CPU instance transitions until cancelled.
@@ -225,7 +230,7 @@ class ResourceEventLogger:
             GPUInstance,
             self._warmup_instances,
             self._handle_instance,
-            self._instance_reconciled,
+            self._instance_gone,
         )
 
     async def start_volumes(self) -> None:
@@ -235,7 +240,7 @@ class ResourceEventLogger:
             GPUInstancePersistentVolume,
             self._warmup_volumes,
             self._handle_volume,
-            self._volume_reconciled,
+            self._volume_gone,
         )
 
     async def _run(
@@ -243,7 +248,7 @@ class ResourceEventLogger:
         model: Type[BaseModelMixin],
         warmup: Callable[[], Awaitable[Set[int]]],
         handle: Callable[[Event], Awaitable[None]],
-        reconciled: Set[int],
+        gone: Set[int],
     ) -> None:
         """Record the events of one resource family until cancelled.
 
@@ -262,6 +267,14 @@ class ResourceEventLogger:
         event follows a deletion and none need follow a replayed row, so the
         retry does not wait for one, and one failing resource does not keep
         the subscription from handling the others.
+
+        A deletion takes precedence over the events delivered after it. The
+        bus re-reads a changed row in a task of its own, so an update read
+        before a deletion can be delivered after it. Once the subscription
+        receives a deletion, or finds a row gone, the resource's id joins
+        ``gone`` and its later events are skipped, whether its closing rows
+        were written or are still pending in ``failed``. A pending deletion is
+        therefore written only by ``_retry``, through ``_close``.
         """
         topic = model.__name__.lower()
         subscriber = event_bus.subscribe(topic, source=self.SOURCE)
@@ -273,7 +286,7 @@ class ResourceEventLogger:
             async with async_session() as session:
                 rows = await model.all(session)
             for rid in sorted(open_ids - {row.id for row in rows}):
-                await self._close(topic, handle, rid, reconciled, failed)
+                await self._close(topic, handle, rid, gone, failed)
             for row in rows:
                 replayed = Event(type=EventType.CREATED, data=row)
                 await self._handle(topic, handle, replayed, failed)
@@ -289,9 +302,9 @@ class ResourceEventLogger:
                     async with asyncio.timeout_at(retry_at):
                         event = await subscriber.receive()
                 if event is not None:
-                    await self._handle_queued(topic, handle, event, reconciled, failed)
+                    await self._handle_queued(topic, handle, event, gone, failed)
                 if retry_at is not None and loop.time() >= retry_at:
-                    await self._retry(model, topic, handle, reconciled, failed)
+                    await self._retry(model, topic, handle, gone, failed)
                     delay = min(delay * 2, self.MAX_RETRY_DELAY)
                     retry_at = None
         finally:
@@ -302,15 +315,25 @@ class ResourceEventLogger:
         topic: str,
         handle: Callable[[Event], Awaitable[None]],
         event: Event,
-        reconciled: Set[int],
+        gone: Set[int],
         failed: Set[int],
     ) -> None:
-        """Handle an event the bus delivered, unless it is for a resource whose
-        closing rows ``_close`` wrote."""
+        """Handle an event the bus delivered, unless the resource's row is
+        known to be gone (see ``_run``).
+
+        A deletion adds its id to ``gone`` before it is handled. An update read
+        before the deletion but delivered after it is then skipped, instead of
+        being handled in place of the deletion's retry, which would drop the
+        pending deletion, or reopening the resource once its closing rows are
+        written. A deletion delivered for an id already in ``gone``, such as
+        one queued while ``_run`` found the row gone on startup, is skipped
+        too: its closing rows are written or pending in ``failed``."""
         rid = resolve_event_id(event)
-        if event.data is None or rid in reconciled:
+        if event.data is None or rid in gone:
             return
-        if rid in failed and event.type == EventType.UPDATED:
+        if event.type == EventType.DELETED:
+            gone.add(rid)
+        elif rid in failed and event.type == EventType.UPDATED:
             # An update carries the resource's current row, so it is handled
             # like a retry, as CREATED: an instance whose ``created`` write
             # failed gets that row before its next phase row.
@@ -322,14 +345,15 @@ class ResourceEventLogger:
         model: Type[BaseModelMixin],
         topic: str,
         handle: Callable[[Event], Awaitable[None]],
-        reconciled: Set[int],
+        gone: Set[int],
         failed: Set[int],
     ) -> None:
         """Handle each resource in ``failed`` again from its row, read now
         rather than taken from the event that failed: as CREATED while the row
         exists, which writes a missing ``created`` and the transition its phase
-        calls for, and through ``_close`` once it is gone. A failed read is
-        logged and leaves every id in ``failed`` for the next retry."""
+        calls for, and through ``_close`` once it is gone, as it is for every
+        deletion the bus delivered. A failed read is logged and leaves every id
+        in ``failed`` for the next retry."""
         try:
             async with async_session() as session:
                 rows = {row.id: row for row in await model.all_by_ids(session, failed)}
@@ -341,7 +365,7 @@ class ResourceEventLogger:
         for rid in sorted(failed):
             row = rows.get(rid)
             if row is None:
-                await self._close(topic, handle, rid, reconciled, failed)
+                await self._close(topic, handle, rid, gone, failed)
             else:
                 current = Event(type=EventType.CREATED, data=row)
                 await self._handle(topic, handle, current, failed)
@@ -351,15 +375,17 @@ class ResourceEventLogger:
         topic: str,
         handle: Callable[[Event], Awaitable[None]],
         rid: int,
-        reconciled: Set[int],
+        gone: Set[int],
         failed: Set[int],
     ) -> None:
         """Write the closing rows of a resource whose row is gone, through the
-        id-only delete path. Events the bus still delivers for it predate the
-        deletion, so once they are written its id joins ``reconciled``."""
+        id-only delete path. Its id joins ``gone`` first: the events the bus
+        still delivers for it predate the deletion, so they are skipped whether
+        or not the write succeeds. A failed write leaves the id in ``failed``
+        for ``_retry``."""
+        gone.add(rid)
         deleted = Event(type=EventType.DELETED, data={"id": rid})
-        if await self._handle(topic, handle, deleted, failed):
-            reconciled.add(rid)
+        await self._handle(topic, handle, deleted, failed)
 
     @staticmethod
     async def _handle(
@@ -367,10 +393,11 @@ class ResourceEventLogger:
         handle: Callable[[Event], Awaitable[None]],
         event: Event,
         failed: Set[int],
-    ) -> bool:
-        """Run ``handle`` on ``event`` and return whether it succeeded. A
-        failure is logged and leaves the resource's guards unchanged; its id
-        stays in ``failed`` until an event or a retry for it succeeds."""
+    ) -> None:
+        """Run ``handle`` on ``event``. A failure, including a failed read of
+        the event log, is logged and leaves the resource's guards unchanged;
+        its id stays in ``failed`` until an event or a retry for it
+        succeeds."""
         rid = resolve_event_id(event)
         try:
             await handle(event)
@@ -383,9 +410,8 @@ class ResourceEventLogger:
             )
             if rid is not None:
                 failed.add(rid)
-            return False
+            return
         failed.discard(rid)
-        return True
 
     async def _warmup_instances(self) -> Set[int]:
         """Seed ``_instance_metered`` / ``_instance_created`` /
@@ -475,21 +501,21 @@ class ResourceEventLogger:
     ) -> Optional[Tuple[Dict[str, Any], bool]]:
         """Look up the latest lifecycle row for an instance whose in-memory
         metadata is missing (e.g. rows a previous leader wrote after the
-        startup warmup read the event log)."""
-        try:
-            async with async_session() as session:
-                events = await latest_lifecycle_events(
-                    session,
-                    _INSTANCE_RESOURCE_TYPES,
-                    _INSTANCE_LIFECYCLE_TYPES,
-                    resource_id=rid,
-                )
-        except Exception:
-            logger.exception(
-                "resource_event_logger: failed to look up metadata for instance %s",
-                rid,
+        startup warmup read the event log).
+
+        Returns:
+            The instance's metadata and whether its metering window is open, or
+            ``None`` when the event log holds no open lifecycle for it. A failed
+            lookup raises, so its deletion is retried instead of being skipped
+            as one of an unseen instance.
+        """
+        async with async_session() as session:
+            events = await latest_lifecycle_events(
+                session,
+                _INSTANCE_RESOURCE_TYPES,
+                _INSTANCE_LIFECYCLE_TYPES,
+                resource_id=rid,
             )
-            return None
         if not events or events[0].event_type == EVENT_TYPE_DELETED:
             return None
         latest = events[0]
@@ -507,21 +533,20 @@ class ResourceEventLogger:
     async def _recover_volume_metadata(self, rid: int) -> Optional[Dict[str, Any]]:
         """Look up the latest lifecycle row for a persistent volume whose
         in-memory metadata is missing (e.g. rows a previous leader wrote after
-        the startup warmup read the event log)."""
-        try:
-            async with async_session() as session:
-                events = await latest_lifecycle_events(
-                    session,
-                    (RESOURCE_TYPE_PERSISTENT_VOLUME,),
-                    _VOLUME_LIFECYCLE_TYPES,
-                    resource_id=rid,
-                )
-        except Exception:
-            logger.exception(
-                "resource_event_logger: failed to look up metadata for volume %s",
-                rid,
+        the startup warmup read the event log).
+
+        Returns:
+            The volume's metadata, or ``None`` when the event log holds no open
+            lifecycle for it. A failed lookup raises, like
+            ``_recover_instance_metadata``.
+        """
+        async with async_session() as session:
+            events = await latest_lifecycle_events(
+                session,
+                (RESOURCE_TYPE_PERSISTENT_VOLUME,),
+                _VOLUME_LIFECYCLE_TYPES,
+                resource_id=rid,
             )
-            return None
         if not events or events[0].event_type == EVENT_TYPE_DELETED:
             return None
         latest = events[0]

@@ -1172,3 +1172,183 @@ async def test_failed_reread_is_retried_after_a_doubled_delay():
     gaps = [later - earlier for earlier, later in pairwise(attempts)]
     for gap, delay in zip(gaps, (0.01, 0.02, 0.04), strict=True):
         assert gap >= delay - 0.001
+
+
+def _opened(volume, row):
+    """The event-log row that opens ``row``'s lifecycle: a volume's
+    ``created``, or a metered instance's ``phase_to_metered``."""
+    return ResourceEvent(
+        resource_type=(
+            RESOURCE_TYPE_PERSISTENT_VOLUME if volume else RESOURCE_TYPE_GPU_INSTANCE
+        ),
+        resource_id=row.id,
+        event_type=EVENT_TYPE_CREATED if volume else EVENT_TYPE_PHASE_TO_METERED,
+        resource_name=row.name,
+        consumer_principal_id=row.owner_principal_id,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "volume,gone,failing",
+    [
+        (False, "deleted", None),
+        (False, "deleted", EVENT_TYPE_PHASE_LEFT_METERED),
+        (False, "deleted", EVENT_TYPE_DELETED),
+        (True, "deleted", None),
+        (True, "deleted", EVENT_TYPE_DELETED),
+        (False, "on-startup", EVENT_TYPE_PHASE_LEFT_METERED),
+        (True, "on-startup", EVENT_TYPE_DELETED),
+    ],
+    ids=[
+        "instance-written",
+        "instance-left-metered-failed",
+        "instance-deleted-failed",
+        "volume-written",
+        "volume-deleted-failed",
+        "instance-closed-on-startup-failed",
+        "volume-closed-on-startup-failed",
+    ],
+)
+async def test_update_delivered_after_a_deletion_is_skipped(volume, gone, failing):
+    """The bus can deliver an update it read before a deletion after that
+    deletion. The update neither replaces the retry of a deletion whose write
+    failed nor reopens the deleted resource, so the closing rows are the only
+    rows written, exactly once. This holds for a deletion the bus delivered
+    and for the closing rows of a row found gone on startup."""
+    model = rel.GPUInstancePersistentVolume if volume else rel.GPUInstance
+    topic = model.__name__.lower()
+    row = (_volume_evt(EventType.CREATED) if volume else _evt(None, "Ready")).data
+    table = {} if gone == "on-startup" else {row.id: row}
+    expected = (
+        [EVENT_TYPE_DELETED]
+        if volume
+        else [EVENT_TYPE_PHASE_LEFT_METERED, EVENT_TYPE_DELETED]
+    )
+    bus = EventBus()
+    stale = [Event(type=EventType.UPDATED, data=row)]
+    failures = [failing] if failing else []
+    written = []
+
+    async def write_event(**kwargs):
+        # The replay writes nothing, so this is the first closing write: the
+        # update is delivered while the deletion is being written.
+        if stale:
+            await bus.publish(topic, stale.pop())
+        if kwargs["event_type"] in failures:
+            failures.remove(kwargs["event_type"])
+            raise OSError("database unavailable")
+        written.append(kwargs["event_type"])
+
+    async def all_by_ids(session, ids):
+        return [table[rid] for rid in ids if rid in table]
+
+    logger_ = ResourceEventLogger()
+    start = logger_.start_volumes if volume else logger_.start_instances
+    with (
+        patch.object(rel, "event_bus", bus),
+        patch.object(rel, "async_session", nullcontext),
+        patch.object(
+            rel,
+            "latest_lifecycle_events",
+            AsyncMock(return_value=[_opened(volume, row)]),
+        ),
+        patch.object(model, "all", AsyncMock(return_value=list(table.values()))),
+        patch.object(model, "all_by_ids", side_effect=all_by_ids),
+        patch.object(ResourceEventLogger, "RETRY_DELAY", 0.01),
+        patch.object(logger_, "_write_event", side_effect=write_event),
+    ):
+        task = asyncio.create_task(start())
+        try:
+            if gone == "deleted":
+                await _until(lambda: model.all.await_count == 1)
+                table.clear()
+                await bus.publish(topic, Event(type=EventType.DELETED, data=row))
+            await _until(lambda: len(written) >= len(expected))
+            # A handled update or a further retry would write another row.
+            await asyncio.sleep(0.05)
+            assert not task.done()
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    assert stale == []
+    assert failures == []
+    assert written == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("volume", [False, True], ids=["instance", "volume"])
+async def test_failed_metadata_lookup_keeps_the_deletion_pending(volume):
+    """An id-only deletion of a resource whose metadata is not in memory looks
+    it up in the event log. When its first closing write fails and the lookup
+    on the next retry fails too, the deletion stays pending instead of being
+    skipped as one of an unseen resource, so a later retry writes the closing
+    rows exactly once without another event."""
+    model = rel.GPUInstancePersistentVolume if volume else rel.GPUInstance
+    topic = model.__name__.lower()
+    row = (_volume_evt(EventType.CREATED) if volume else _evt(None, "Ready")).data
+    expected = (
+        [EVENT_TYPE_DELETED]
+        if volume
+        else [EVENT_TYPE_PHASE_LEFT_METERED, EVENT_TYPE_DELETED]
+    )
+    event_log = [_opened(volume, row)]
+    failures = [expected[0]]
+    lookups = []
+    written = []
+
+    async def latest_lifecycle_events(*args, resource_id=None, **kwargs):
+        if resource_id is None:
+            # The warmup read the event log before the lifecycle was opened.
+            return []
+        lookups.append(resource_id)
+        if len(lookups) == 2:
+            raise OSError("database unavailable")
+        return list(event_log)
+
+    async def write_event(**kwargs):
+        if kwargs["event_type"] in failures:
+            failures.remove(kwargs["event_type"])
+            raise OSError("database unavailable")
+        written.append(kwargs["event_type"])
+        event_log[:] = [
+            ResourceEvent(
+                resource_type=kwargs["resource_type"],
+                resource_id=kwargs["resource_id"],
+                event_type=kwargs["event_type"],
+                resource_name=kwargs["resource_name"],
+                consumer_principal_id=kwargs["consumer_principal_id"],
+            )
+        ]
+
+    bus = EventBus()
+    logger_ = ResourceEventLogger()
+    start = logger_.start_volumes if volume else logger_.start_instances
+    with (
+        patch.object(rel, "event_bus", bus),
+        patch.object(rel, "async_session", nullcontext),
+        patch.object(rel, "latest_lifecycle_events", latest_lifecycle_events),
+        patch.object(model, "all", AsyncMock(return_value=[])),
+        patch.object(model, "all_by_ids", AsyncMock(return_value=[])),
+        patch.object(ResourceEventLogger, "RETRY_DELAY", 0.01),
+        patch.object(logger_, "_write_event", side_effect=write_event),
+    ):
+        task = asyncio.create_task(start())
+        try:
+            await _until(lambda: model.all.await_count == 1)
+            await bus.publish(topic, Event(type=EventType.DELETED, data={"id": row.id}))
+            await _until(lambda: written == expected)
+            # A further retry would look the resource up again.
+            await asyncio.sleep(0.05)
+            assert not task.done()
+        finally:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    assert failures == []
+    assert written == expected
+    # The lookup that found the lifecycle, the failed one, and the retry's.
+    assert lookups == [row.id] * 3
