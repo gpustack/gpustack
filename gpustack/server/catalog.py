@@ -223,18 +223,26 @@ def read_builtin_catalog_text(model_catalog_file: Optional[str] = None) -> str:
         return f.read()
 
 
+def configured_catalog_hub() -> Optional[SourceEnum]:
+    """The explicitly selected hub, or None for automatic detection."""
+    if envs.MODEL_CATALOG_SOURCE in ("modelscope", "model_scope"):
+        return SourceEnum.MODEL_SCOPE
+    if envs.MODEL_CATALOG_SOURCE == "huggingface":
+        return SourceEnum.HUGGING_FACE
+    return None
+
+
 def get_builtin_model_catalog_file() -> str:
     """Select the packaged catalog, probing the hubs only in automatic mode."""
-    source = envs.MODEL_CATALOG_SOURCE or "auto"
-    if source not in ("auto", "huggingface", "modelscope", "model_scope"):
+    hub = configured_catalog_hub()
+    if hub is None and envs.MODEL_CATALOG_SOURCE not in ("", "auto"):
         logger.warning(
             "Invalid GPUSTACK_MODEL_CATALOG_SOURCE. Expected auto, huggingface "
             "or modelscope. Falling back to automatic detection."
         )
-        source = "auto"
 
-    use_modelscope = source in ("modelscope", "model_scope")
-    if source == "auto":
+    use_modelscope = hub == SourceEnum.MODEL_SCOPE
+    if hub is None:
         use_modelscope = not can_access("https://huggingface.co") and can_access(
             "https://modelscope.cn"
         )
