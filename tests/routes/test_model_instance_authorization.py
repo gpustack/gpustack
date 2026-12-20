@@ -414,6 +414,7 @@ async def test_checked_get_validates_visible_instance_configuration(
     [
         # Placed on another worker after the caller listed the instance.
         ({"worker_id": 2, "worker_ip": "192.0.2.4", "worker_ifname": "eth0"}, False),
+        ({"worker_id": 2**31}, False),
         # Placed again on the same worker with its new address.
         ({"worker_id": 1, "worker_ip": "192.0.2.5", "worker_ifname": "eth0"}, False),
         ({"worker_id": 1, "worker_ip": "192.0.2.4", "worker_ifname": "eth1"}, False),

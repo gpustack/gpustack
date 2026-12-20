@@ -41,7 +41,7 @@ from gpustack.api.exceptions import (
     InvalidException,
     NotFoundException,
 )
-from gpustack.schemas.common import Pagination
+from gpustack.schemas.common import DatabaseId, Pagination
 from gpustack.schemas.model_metrics import (
     KVConductorStatus,
     MetricRole,
@@ -268,7 +268,7 @@ async def get_models(
     ),
     search: str = None,
     categories: Optional[List[str]] = Query(None, description="Filter by categories."),
-    cluster_id: int = None,
+    cluster_id: DatabaseId = None,
     backend: Optional[str] = Query(None, description="Filter by backend."),
     include_pd_status: bool = False,
 ):

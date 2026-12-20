@@ -22,6 +22,7 @@ from gpustack.schemas import (
     GPUInstanceTypeFlavorsPublic,
 )
 from gpustack.schemas.clusters import ClusterProvider, is_gpu_service_cluster
+from gpustack.schemas.common import DatabaseId
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
 
@@ -94,7 +95,7 @@ async def get_gpu_instance_type_flavors(
     request: Request,
     session: SessionDep,
     ctx: TenantContextDep,
-    cluster_id: int,
+    cluster_id: DatabaseId,
 ):
     cluster = ensure_visible(
         await Cluster.one_by_id(

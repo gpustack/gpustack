@@ -23,6 +23,7 @@ from gpustack.schemas.cache_services import (
     CacheServiceInstancesPublic,
     CacheServiceStateEnum,
 )
+from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.principals import PrincipalType
 from gpustack.server.bus import Event
 from gpustack.server.db import async_session
@@ -106,9 +107,9 @@ async def _assert_instance_visible(
 async def get_cache_service_instances(
     ctx: TenantContextDep,
     params: ListParamsDep,
-    id: Optional[int] = None,
-    cache_service_id: Optional[int] = None,
-    worker_id: Optional[int] = None,
+    id: Optional[DatabaseId] = None,
+    cache_service_id: Optional[DatabaseId] = None,
+    worker_id: Optional[DatabaseId] = None,
     state: Optional[CacheServiceStateEnum] = None,
 ):
     fields = {}

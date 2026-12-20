@@ -12,7 +12,7 @@ from gpustack.api.exceptions import (
 from gpustack.api.tenant import TenantContext, cluster_scoped_system
 from gpustack.routes.models import assert_cluster_belongs_to_org
 from gpustack.schemas.clusters import Cluster
-from gpustack.schemas.common import PaginatedList, Pagination
+from gpustack.schemas.common import DatabaseId, PaginatedList, Pagination
 from gpustack.schemas.custom_recipes import RecipeExportRequest
 from gpustack.schemas.models import ModelSource
 from gpustack.schemas.recipes import (
@@ -96,7 +96,7 @@ async def list_recipes(
     session: SessionDep,
     ctx: TenantContextDep,
     search: Optional[str] = None,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
 ):
     """Every recipe a deployment can use, for browsing and managing them."""
     org = await _target_org(session, ctx, cluster_id)
@@ -191,7 +191,7 @@ async def get_recipe(
     session: SessionDep,
     ctx: TenantContextDep,
     id: str,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
 ):
     org = await _target_org(session, ctx, cluster_id)
     return recipe_service.to_public(await _recipe_or_404(session, id, org))
