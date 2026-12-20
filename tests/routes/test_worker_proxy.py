@@ -697,6 +697,89 @@ def _consumed() -> asyncio.Event:
 
 class TestCancelOnClientDisconnect:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("outcome", ["success", "error", "cancelled"])
+    async def test_disconnect_racing_watcher_cancellation_discards_only_success(
+        self, outcome
+    ):
+        listening = asyncio.Event()
+        discarded = []
+
+        async def disconnect_during_cancel():
+            listening.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return {"type": "http.disconnect"}
+
+        async def work():
+            await listening.wait()
+            if outcome == "error":
+                raise RuntimeError("upstream failed")
+            if outcome == "cancelled":
+                raise asyncio.CancelledError()
+            return "upstream"
+
+        with pytest.raises(worker_proxy._ClientDisconnected):
+            await asyncio.wait_for(
+                worker_proxy._cancel_on_client_disconnect(
+                    _ScriptedReceive(disconnect_during_cancel),
+                    work(),
+                    _consumed(),
+                    discard=discarded.append,
+                ),
+                1,
+            )
+        assert discarded == (["upstream"] if outcome == "success" else [])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("timing", ["once", "twice", "late_result"])
+    async def test_handler_cancellation_discards_completed_upstream(self, timing):
+        discarded = []
+        listening = asyncio.Event()
+        watcher_cancelled = asyncio.Event()
+        cancel_twice = timing != "once"
+
+        async def never_disconnects():
+            listening.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if cancel_twice:
+                    watcher_cancelled.set()
+                    await asyncio.Event().wait()
+                raise
+
+        async def work():
+            await listening.wait()
+            task.cancel()
+            if timing == "late_result":
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    pass
+            return "upstream"
+
+        task = asyncio.create_task(
+            worker_proxy._cancel_on_client_disconnect(
+                _ScriptedReceive(never_disconnects),
+                work(),
+                _consumed(),
+                discard=discarded.append,
+            )
+        )
+        try:
+            if cancel_twice:
+                await asyncio.wait_for(watcher_cancelled.wait(), 1)
+                task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        assert discarded == ["upstream"]
+
+    @pytest.mark.asyncio
     async def test_result_is_returned_while_client_stays(self):
         async def never_disconnects():
             await asyncio.sleep(STALL)
