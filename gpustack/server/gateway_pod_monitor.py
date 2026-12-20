@@ -51,10 +51,21 @@ class GatewayPodMonitor:
             label_selector="app=higress-gateway",
         )
         pods = await api.list_namespaced_pod(**selector, _request_timeout=30)
-        for uid in self._reported.keys() - {pod.metadata.uid for pod in pods.items}:
-            del self._reported[uid]
+        active_uids = set()
         for pod in pods.items:
+            if pod.metadata and pod.metadata.uid:
+                active_uids.add(pod.metadata.uid)
             self._observe(pod)
+
+        # Report visible terminations before retrying the list. Starting a
+        # watch without a version could miss a restart since the snapshot.
+        if not pods.metadata or not pods.metadata.resource_version:
+            raise RuntimeError("Gateway Pod list is missing resourceVersion")
+
+        # An incomplete snapshot cannot tell us which Pods disappeared.
+        if len(active_uids) == len(pods.items):
+            for uid in self._reported.keys() - active_uids:
+                del self._reported[uid]
 
         async with watch.Watch() as watcher:
             async for event in watcher.stream(

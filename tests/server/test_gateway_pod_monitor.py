@@ -113,6 +113,43 @@ async def test_watch_resumes_from_list_without_repeating_warnings(
 
 
 @pytest.mark.asyncio
+async def test_incomplete_pod_identity_preserves_deduplication(
+    config, caplog, monkeypatch
+):
+    monitor = GatewayPodMonitor(config)
+    monitor._observe(_pod())
+    pods = client.V1PodList(
+        items=[client.V1Pod(), _pod(uid=None), _pod(uid="pod-2")],
+        metadata=client.V1ListMeta(resource_version="42"),
+    )
+    api = SimpleNamespace(list_namespaced_pod=AsyncMock(return_value=pods))
+
+    async def events(self, func, **kwargs):
+        yield {"type": "MODIFIED", "object": _pod()}
+
+    monkeypatch.setattr(watch.Watch, "stream", events)
+    await monitor._list_and_watch(api)
+    assert len(caplog.records) == 2
+    assert "uid=pod-2" in caplog.messages[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", [None, client.V1ListMeta()])
+async def test_missing_list_version_preserves_oom_across_retries(
+    config, metadata, monkeypatch, caplog
+):
+    monitor = GatewayPodMonitor(config)
+    pods = client.V1PodList(items=[_pod()], metadata=metadata)
+    api = SimpleNamespace(list_namespaced_pod=AsyncMock(return_value=pods))
+    monkeypatch.setattr(watch.Watch, "stream", Mock(side_effect=AssertionError))
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="resourceVersion"):
+            await monitor._list_and_watch(api)
+    assert len(caplog.records) == 1
+    assert "OOMKilled" in caplog.messages[0]
+
+
+@pytest.mark.asyncio
 async def test_forbidden_pod_access_disables_only_the_monitor(monkeypatch, caplog):
     config = SimpleNamespace(
         gateway_mode=GatewayModeEnum.incluster, gateway_namespace="edge"
