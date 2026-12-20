@@ -18,6 +18,7 @@ from gpustack.config.config import get_global_config
 from gpustack.policies.worker_filters.gpu_matching_filter import GPUMatchingFilter
 from gpustack.policies.worker_filters.label_matching_filter import LabelMatchingFilter
 from gpustack.policies.worker_filters.local_path_filter import LocalPathFilter
+from gpustack.scheduler.metadata_errors import gguf_parser_error
 from gpustack.schemas.models import (
     BackendEnum,
     Model,
@@ -1250,9 +1251,7 @@ async def calculate_gguf_model_resource_claim(
     env = _gguf_parser_env(model)
     try:
         start_time = time.time()
-        logger.trace(
-            f"Running parser for model {model.name} with command: {' '.join(map(str, command))}"
-        )
+        logger.trace("Running GGUF parser for model %s", model.name)
 
         process = await asyncio.create_subprocess_exec(
             *command,
@@ -1295,15 +1294,12 @@ async def calculate_gguf_model_resource_claim(
             resource_architecture=claim.architecture,
         )
     except subprocess.CalledProcessError as e:
-        logger.error(
-            f"Failed to execute {command}, error: {e}, "
-            + f"stderr: {e.stderr.decode()}, "
-            + f"stdout: {e.stdout.decode()}"
-        )
-        raise Exception(e.stderr.decode() if stderr else e.stdout.decode()) from e
+        # Parser output can contain signed URLs and private network addresses.
+        logger.error("GGUF parser exited with status %s", e.returncode)
+        raise gguf_parser_error(e.stderr or e.stdout or b"") from None
     except Exception as e:
         raise Exception(
-            f"Failed to parse the output of {command}, error: {e}",
+            f"Failed to parse the output of the GGUF parser, error: {e}",
         )
 
 

@@ -85,6 +85,7 @@ from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
 from gpustack.policies.worker_filters.gather_floor_filter import GatherFloorFilter
 from gpustack.scheduler.model_registry import detect_model_type
 from gpustack.scheduler.meta_registry import get_model_meta
+from gpustack.scheduler.metadata_errors import transient_metadata_error
 from gpustack.scheduler.queue import AsyncUniqueQueue
 from gpustack.scheduler.pd_artifact_platform import (
     filter_pd_artifact_workers,
@@ -2881,6 +2882,18 @@ async def evaluate_pretrained_config(
     return apply_decision_image_input_meta(model) or modified
 
 
+def _pretrained_config_error(
+    model: Union[Model, ModelSpec], error: Exception
+) -> Exception:
+    name = model.name or model.readable_source
+    if isinstance(error, ValueError):
+        logger.debug("Failed to get config for model %s, ValueError: %s", name, error)
+        return simplify_auto_config_value_error(error)
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+        return Exception(f"Timeout while getting config for model {name}: {error}.")
+    return Exception(f"Failed to get config for model {name}: {error}")
+
+
 async def _evaluate_pretrained_config_core(
     model: Union[Model, ModelSpec],
     workers: Optional[List[Worker]] = None,
@@ -2893,16 +2906,18 @@ async def _evaluate_pretrained_config_core(
     prefill_family = get_backend_family(
         model, backend_families, find_role(model, "prefill")
     )
-    # 1) try to evaluate as diffusion model
+    # A valid root config can still establish compatibility when the optional
+    # Diffusers index is unavailable. Keep the outage if neither source works.
+    index_error = None
     try:
-        is_diffusion = await evaluate_diffusion_model(
+        if await evaluate_diffusion_model(
             model, workers=workers, backend_family=family
-        )
-        if is_diffusion:
+        ):
             return True
-    except Exception:
-        pass
-    # 2) Check overrided architectures if specified in backend parameters.
+    except Exception as e:
+        index_error = None if raise_raw else transient_metadata_error(e)
+
+    # Prefer explicit architecture overrides over the root config.
     effective = pairing_metadata_model(model)
     pretrained_config = None
     architectures = get_vllm_override_architectures(
@@ -2915,27 +2930,17 @@ async def _evaluate_pretrained_config_core(
                 workers=workers,
                 backend_family=prefill_family,
             )
-        except ValueError as e:
-            # Skip value error exceptions and defaults to LLM catagory for certain cases.
-            if should_skip_architecture_check(effective):
+        except Exception as e:
+            if isinstance(e, ValueError) and should_skip_architecture_check(effective):
                 model.categories = model.categories or [CategoryEnum.LLM]
                 return True
-
-            if raise_raw:
+            if raise_raw and isinstance(e, ValueError):
                 raise
-
-            logger.debug(
-                f"Failed to get config for model {model.name or model.readable_source}, ValueError: {e}"
-            )
-            raise simplify_auto_config_value_error(e)
-        except (TimeoutError, asyncio.TimeoutError) as e:
-            raise Exception(
-                f"Timeout while getting config for model {model.name or model.readable_source}: {e}."
-            )
-        except Exception as e:
-            raise Exception(
-                f"Failed to get config for model {model.name or model.readable_source}: {e}"
-            )
+            if index_error is not None:
+                # Re-raising here would replace a wrapped timeout's context
+                # with the fallback exception.
+                raise ConnectionError(str(index_error)) from None
+            raise _pretrained_config_error(model, e)
 
         architectures = getattr(pretrained_config, "architectures", []) or []
         if (
@@ -2943,6 +2948,8 @@ async def _evaluate_pretrained_config_core(
             and not effective.backend_version
             and not effective.image_name
         ):
+            if index_error is not None:
+                raise index_error
             raise ValueError(f"Unrecognized architecture. {UNSUPPORTED_MODEL_REMEDY}")
 
     model_type = detect_model_type(architectures)
