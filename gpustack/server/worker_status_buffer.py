@@ -3,7 +3,8 @@ import datetime
 import logging
 from typing import Dict, List, Optional, Set
 
-from sqlalchemy import update
+from sqlalchemy import or_, update
+from sqlmodel import select
 
 from gpustack.schemas.workers import Worker
 from gpustack.server.db import async_session
@@ -32,7 +33,9 @@ async def flush_heartbeats():
     The heartbeats received since the last flush are stamped with the flush
     time and written with a single UPDATE. A batch whose write fails is
     retried with the time it was first stamped with, so a retry never makes
-    a worker look more recently alive than it was.
+    a worker look more recently alive than it was. A write never moves a
+    heartbeat time back, so a retry cannot undo a newer heartbeat time that
+    a status report wrote meanwhile.
     """
     if not heartbeat_flush_buffer and not heartbeat_retry_buffer:
         return
@@ -51,16 +54,34 @@ async def flush_heartbeats():
 
     try:
         async with async_session() as session:
+            if len(worker_ids_by_time) > 1:
+                # Each UPDATE holds its row locks until the commit, so lock
+                # the whole batch first, in primary-key order like the other
+                # multi-worker writers, before writing it group by group.
+                await session.exec(
+                    select(Worker.id)
+                    .where(Worker.id.in_(list(batch)))
+                    .order_by(Worker.id)
+                    .with_for_update()
+                )
             # One UPDATE per heartbeat time, a single one unless a failed
             # batch is retried:
-            # UPDATE workers SET heartbeat_time = '2024-01-27 10:00:00' WHERE id IN (1, 2, 3, ...)
+            # UPDATE workers SET heartbeat_time = '2024-01-27 10:00:00'
+            # WHERE id IN (1, 2, 3, ...)
+            # AND (heartbeat_time IS NULL OR heartbeat_time < '2024-01-27 10:00:00')
             for time, worker_ids in worker_ids_by_time.items():
                 stmt = (
                     update(Worker)
-                    .where(Worker.id.in_(worker_ids))
+                    .where(
+                        Worker.id.in_(worker_ids),
+                        or_(
+                            Worker.heartbeat_time.is_(None),
+                            Worker.heartbeat_time < time,
+                        ),
+                    )
                     .values(heartbeat_time=time)
                 )
-                await session.execute(stmt)
+                await session.exec(stmt)
             await session.commit()
     except Exception as e:
         logger.error(f"Error flushing heartbeats to DB: {e}")
