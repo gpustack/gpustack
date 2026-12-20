@@ -236,6 +236,26 @@ async def test_route_writers_lock_the_route_before_touching_targets(db, write):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "write",
+    [_update_route, _delete_route, _add_targets, _update_target, _delete_target],
+)
+async def test_route_writers_lock_before_their_snapshot_is_taken(db, write):
+    """MySQL's REPEATABLE READ takes a transaction's snapshot at its first
+    plain read. The target reads after the route lock (the route's target
+    counters, the targets a route delete notifies about) see a target that
+    another writer committed while this one waited for the lock only if no
+    plain read precedes the route lock in the same transaction."""
+    engine, seeded = db
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await write(session, seeded)
+
+    events = seeded["recorder"].locking_transaction(reads=True)
+    assert events[0] == ("lock", ROUTES), events
+    assert ("read", TARGETS) in events, events
+
+
+@pytest.mark.asyncio
 async def test_decision_route_update_locks_route_then_targets_then_provider(db):
     engine, seeded = db
     async with AsyncSession(engine, expire_on_commit=False) as session:

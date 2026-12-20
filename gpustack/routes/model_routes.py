@@ -990,7 +990,14 @@ async def _lock_route(
     provider row. Any other order lets two concurrent writers deadlock.
 
     Callers check visibility on an unlocked read first, so a caller never
-    locks a row it cannot see.
+    locks a row it cannot see, and call this before they write anything.
+    The caller's transaction then holds only reads, and this commits it, so
+    the lock is the first statement of a new transaction. On MySQL's
+    REPEATABLE READ a transaction reads one snapshot, taken at its first
+    plain read. Taken after the lock, it includes every target write that
+    committed while the caller waited for the lock, so the plain reads that
+    follow (the route's target counters, the targets a route delete
+    notifies about) see the route's current targets.
 
     Args:
         session: Database session of the caller's transaction.
@@ -1001,6 +1008,7 @@ async def _lock_route(
     Returns:
         The route, reloaded under the row lock.
     """
+    await session.commit()
     route = await ModelRoute.one_by_id(
         session=session,
         id=route_id,
