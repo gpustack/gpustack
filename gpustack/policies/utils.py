@@ -32,16 +32,17 @@ from pydantic import BaseModel
 
 from gpustack.server.db import async_session
 from gpustack.server.services import ModelFileService
-from gpustack.utils.command import find_last_parameter, flatten_to_argv
+from gpustack.utils.command import find_last_parameter, format_backend_parameters
 from gpustack.utils.hub import get_model_weight_size, get_diffusion_model_weight_size
 from gpustack.utils.lora_model_source import (
     lora_entry_to_model_source,
     normalized_lora_list,
 )
 from gpustack.utils.math import largest_power_of_2_leq
+from gpustack.utils.model_instance_workers import sglang_speculative_algorithm
 from gpustack.utils.model_source import get_draft_model_source
 from gpustack.utils.recipes import split_speculative
-from gpustack.utils.vllm_topology import manual_dp_enabled
+from gpustack.utils.vllm_topology import manual_dp_enabled, normalize_vllm_parameters
 
 logger = logging.getLogger(__name__)
 
@@ -488,14 +489,26 @@ def _normalize_weight_size(value: Any) -> int:
 
 
 def _draft_model_override(model: Model, family: str) -> Optional[str]:
-    """Read the draft the engine's parameters set over the deployment's."""
+    """Read a draft supplied by engine flags, with or without a deployment config."""
+    if not model.backend_parameters:
+        return None
     if family == BackendEnum.SGLANG:
         return find_last_parameter(
             model.backend_parameters,
             ["speculative-draft-model", "speculative-draft-model-path"],
         )
-    _, config = split_speculative(family, flatten_to_argv(model.backend_parameters))
-    return config.get("draft_model") if config else None
+
+    argv = normalize_vllm_parameters(model.backend_parameters)
+    config = model.speculative_config
+    if not (config and config.enabled and (config.algorithm or config.draft_model)):
+        # Without a deployment config the worker passes the flags through.
+        # vLLM takes the last JSON object, grouping dotted keys into one at the end.
+        flags = format_backend_parameters(argv)
+        dotted = [p for p in flags if p.startswith("--speculative-config.")]
+        objects = [p for p in flags if p.startswith("--speculative-config=")]
+        argv = dotted or objects[-1:]
+    _, spec = split_speculative(family, argv)
+    return spec.get("draft_model") if spec else None
 
 
 async def _estimate_draft_weights_bytes(
@@ -506,18 +519,29 @@ async def _estimate_draft_weights_bytes(
     backend_family: Optional[str],
 ) -> int:
     config = model.speculative_config
-    if not config or not config.enabled or not config.draft_model:
-        return 0
-
-    # Only vLLM can infer the algorithm from the draft checkpoint.
-    family = require_backend_family(get_backend(model), backend_family)
-    if family != BackendEnum.VLLM and not (
-        family == BackendEnum.SGLANG and config.algorithm
+    configured = config.draft_model if config and config.enabled else None
+    if not configured and not any(
+        "speculative" in p for p in model.backend_parameters or []
     ):
         return 0
 
+    family = require_backend_family(get_backend(model), backend_family)
+    if family not in (BackendEnum.VLLM, BackendEnum.SGLANG):
+        return 0
+
     try:
+        if family == BackendEnum.SGLANG:
+            if sglang_speculative_algorithm(model) in (None, "NGRAM"):
+                return 0
+            # SGLang's worker emits the structured draft only alongside its algorithm.
+            if config and not config.algorithm:
+                configured = None
+
         override = _draft_model_override(model, family)
+        draft_model = override or configured
+        if not draft_model:
+            return 0
+
         # Release an estimator-owned session before waiting on a worker or hub.
         async with (
             nullcontext(session) if session is not None else async_session()
@@ -533,7 +557,7 @@ async def _estimate_draft_weights_bytes(
             return await get_local_model_weight_size(source.local_path, workers)
 
         draft = Model(
-            name=override or config.draft_model,
+            name=draft_model,
             **source.model_dump(include=set(ModelSource.model_fields)),
         )
         return await _get_remote_model_weight_size(draft, token, 15)
