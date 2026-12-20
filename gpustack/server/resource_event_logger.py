@@ -22,14 +22,19 @@ downtime tail from the rollup.
 The bus never replays a deletion committed while nothing was subscribed, and
 the collectors keep metering a resource until its ``deleted`` row exists. So
 each subscription also closes, on startup, every lifecycle the event log holds
-open for a row that no longer exists.
+open for a row that no longer exists. A resource whose transition fails to be
+written is handled again from its current row, without waiting for another
+event that may never come.
 
 Leader-only: one logger across the cluster, else each transition is written
 twice. Events are written via ``ResourceEvent.create`` (NOT raw ``session.add``)
 so the row publishes onto the event bus the collectors subscribe to.
 """
 
+import asyncio
 import logging
+from contextlib import suppress
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, Optional, Set, Tuple, Type
 
@@ -186,6 +191,10 @@ class ResourceEventLogger:
     """Long-running task: bridges DB pub/sub → ``resource_events`` rows."""
 
     SOURCE = "resource_event_logger"
+    # Seconds before the resources whose handling failed are handled again.
+    # The delay doubles while some keep failing, up to ``MAX_RETRY_DELAY``.
+    RETRY_DELAY = 1.0
+    MAX_RETRY_DELAY = 60.0
 
     def __init__(self) -> None:
         # resource_id → last-known metered state (open window or not).
@@ -197,10 +206,10 @@ class ResourceEventLogger:
         # resource_ids we've already written a ``created`` row for this process.
         self._instance_created: Set[int] = set()
         self._volume_created: Set[int] = set()
-        # resource_ids whose deletion a subscription's startup reconciliation
-        # wrote. Events the bus still delivers for them predate that deletion,
-        # so they are skipped: the deletion is written once and the resource is
-        # not reopened.
+        # resource_ids whose closing rows a subscription wrote after finding
+        # their row gone, on startup or on a retry. Events the bus still
+        # delivers for them predate that deletion, so they are skipped: the
+        # deletion is written once and the resource is not reopened.
         self._instance_reconciled: Set[int] = set()
         self._volume_reconciled: Set[int] = set()
 
@@ -242,16 +251,21 @@ class ResourceEventLogger:
         table are read, so every change committed after that is queued while
         they are read. A resource whose lifecycle the event log holds open but
         whose row is gone was deleted before that, while nothing recorded it:
-        during a failed attempt's backoff, a leader failover or a restart, or
-        when the write of its ``deleted`` row failed. Its closing rows are
-        written here, through the same path as an id-only delete, before the
-        live rows are replayed and the queued events are handled. A failure
-        while closing or replaying a resource is logged rather than raised, so
-        one resource cannot keep the subscription from starting; a later event
-        or attempt retries it.
+        during a failed attempt's backoff, a leader failover or a restart.
+        Its closing rows are written here, through the same path as an id-only
+        delete, before the live rows are replayed and the queued events are
+        handled.
+
+        A resource whose handling fails, on startup or for a queued event, is
+        handled again from its current row once ``RETRY_DELAY`` has passed
+        (see ``_retry``), unless a later event for it is handled first. No
+        event follows a deletion and none need follow a replayed row, so the
+        retry does not wait for one, and one failing resource does not keep
+        the subscription from handling the others.
         """
         topic = model.__name__.lower()
         subscriber = event_bus.subscribe(topic, source=self.SOURCE)
+        failed: Set[int] = set()
         try:
             open_ids = await warmup()
             # Read the table itself: a ``cached_all`` snapshot can predate the
@@ -259,34 +273,105 @@ class ResourceEventLogger:
             async with async_session() as session:
                 rows = await model.all(session)
             for rid in sorted(open_ids - {row.id for row in rows}):
-                deleted = Event(type=EventType.DELETED, data={"id": rid})
-                if await self._handle(topic, handle, deleted):
-                    reconciled.add(rid)
+                await self._close(topic, handle, rid, reconciled, failed)
             for row in rows:
-                await self._handle(
-                    topic, handle, Event(type=EventType.CREATED, data=row)
-                )
+                replayed = Event(type=EventType.CREATED, data=row)
+                await self._handle(topic, handle, replayed, failed)
+            loop = asyncio.get_running_loop()
+            delay, retry_at = self.RETRY_DELAY, None
             while True:
-                event = await subscriber.receive()
-                if event.data is None or resolve_event_id(event) in reconciled:
-                    continue
-                if event.type == EventType.DELETED:
-                    # No later event carries a deletion, so a failed write
-                    # ends the attempt and the next one's reconciliation
-                    # writes it.
-                    await handle(event)
-                else:
-                    await self._handle(topic, handle, event)
+                if not failed:
+                    delay, retry_at = self.RETRY_DELAY, None
+                elif retry_at is None:
+                    retry_at = loop.time() + delay
+                event = None
+                with suppress(TimeoutError):
+                    async with asyncio.timeout_at(retry_at):
+                        event = await subscriber.receive()
+                if event is not None:
+                    await self._handle_queued(topic, handle, event, reconciled, failed)
+                if retry_at is not None and loop.time() >= retry_at:
+                    await self._retry(model, topic, handle, reconciled, failed)
+                    delay = min(delay * 2, self.MAX_RETRY_DELAY)
+                    retry_at = None
         finally:
             event_bus.unsubscribe(topic, subscriber)
 
+    async def _handle_queued(
+        self,
+        topic: str,
+        handle: Callable[[Event], Awaitable[None]],
+        event: Event,
+        reconciled: Set[int],
+        failed: Set[int],
+    ) -> None:
+        """Handle an event the bus delivered, unless it is for a resource whose
+        closing rows ``_close`` wrote."""
+        rid = resolve_event_id(event)
+        if event.data is None or rid in reconciled:
+            return
+        if rid in failed and event.type == EventType.UPDATED:
+            # An update carries the resource's current row, so it is handled
+            # like a retry, as CREATED: an instance whose ``created`` write
+            # failed gets that row before its next phase row.
+            event = replace(event, type=EventType.CREATED)
+        await self._handle(topic, handle, event, failed)
+
+    async def _retry(
+        self,
+        model: Type[BaseModelMixin],
+        topic: str,
+        handle: Callable[[Event], Awaitable[None]],
+        reconciled: Set[int],
+        failed: Set[int],
+    ) -> None:
+        """Handle each resource in ``failed`` again from its row, read now
+        rather than taken from the event that failed: as CREATED while the row
+        exists, which writes a missing ``created`` and the transition its phase
+        calls for, and through ``_close`` once it is gone. A failed read is
+        logged and leaves every id in ``failed`` for the next retry."""
+        try:
+            async with async_session() as session:
+                rows = {row.id: row for row in await model.all_by_ids(session, failed)}
+        except Exception:
+            logger.exception(
+                "resource_event_logger: failed to read %s rows to retry", topic
+            )
+            return
+        for rid in sorted(failed):
+            row = rows.get(rid)
+            if row is None:
+                await self._close(topic, handle, rid, reconciled, failed)
+            else:
+                current = Event(type=EventType.CREATED, data=row)
+                await self._handle(topic, handle, current, failed)
+
+    async def _close(
+        self,
+        topic: str,
+        handle: Callable[[Event], Awaitable[None]],
+        rid: int,
+        reconciled: Set[int],
+        failed: Set[int],
+    ) -> None:
+        """Write the closing rows of a resource whose row is gone, through the
+        id-only delete path. Events the bus still delivers for it predate the
+        deletion, so once they are written its id joins ``reconciled``."""
+        deleted = Event(type=EventType.DELETED, data={"id": rid})
+        if await self._handle(topic, handle, deleted, failed):
+            reconciled.add(rid)
+
     @staticmethod
     async def _handle(
-        topic: str, handle: Callable[[Event], Awaitable[None]], event: Event
+        topic: str,
+        handle: Callable[[Event], Awaitable[None]],
+        event: Event,
+        failed: Set[int],
     ) -> bool:
         """Run ``handle`` on ``event`` and return whether it succeeded. A
-        failure is logged; its guards are unchanged, so a later event retries
-        the transition."""
+        failure is logged and leaves the resource's guards unchanged; its id
+        stays in ``failed`` until an event or a retry for it succeeds."""
+        rid = resolve_event_id(event)
         try:
             await handle(event)
         except Exception:
@@ -296,7 +381,10 @@ class ResourceEventLogger:
                 event.type,
                 event.id,
             )
+            if rid is not None:
+                failed.add(rid)
             return False
+        failed.discard(rid)
         return True
 
     async def _warmup_instances(self) -> Set[int]:
@@ -501,6 +589,9 @@ class ResourceEventLogger:
         if event.type == EventType.DELETED:
             if self._instance_metered.get(rid):
                 await emit(EVENT_TYPE_PHASE_LEFT_METERED)
+                # Set before the ``deleted`` write, so a retry of a deletion
+                # whose ``deleted`` write failed does not close it twice.
+                self._instance_metered[rid] = False
             await emit(EVENT_TYPE_DELETED, "instance deleted")
             self._instance_metered.pop(rid, None)
             self._instance_created.discard(rid)
@@ -512,8 +603,8 @@ class ResourceEventLogger:
 
         # CREATED / UPDATED — write ``created`` once, then only on metered flips.
         # A guard changes only once its row is written: a write that raises is
-        # logged by ``_run``, and the next event for this instance retries the
-        # transition instead of the guard skipping it for good.
+        # logged by ``_run``, which handles this instance again (see ``_retry``)
+        # instead of the guard skipping the transition for good.
         if event.type == EventType.CREATED and rid not in self._instance_created:
             await emit(EVENT_TYPE_CREATED, "instance created")
             self._instance_created.add(rid)
@@ -582,8 +673,8 @@ class ResourceEventLogger:
         # PV meters from creation regardless of attach; only ``created`` matters
         # to the collector. ``updated`` (attach/detach/resize) is intentionally
         # not recorded — it would add audit noise without affecting metering.
-        # The guard is set once the row is written, so the next event for this
-        # volume retries a ``created`` whose write raised.
+        # The guard is set once the row is written, so ``_run`` retries a
+        # ``created`` whose write raised.
         if rid not in self._volume_created:
             await emit(EVENT_TYPE_CREATED, "persistent volume created")
             self._volume_created.add(rid)
