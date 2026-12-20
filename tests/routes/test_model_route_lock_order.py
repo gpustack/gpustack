@@ -216,6 +216,23 @@ async def _create_route(session, seeded):
     )
 
 
+async def _create_decision_route(session, seeded):
+    await model_routes.create_model_route(
+        session,
+        seeded["ctx"],
+        ModelRouteCreate(
+            name="route-new",
+            plugins={
+                "decision-service": {
+                    "enabled": True,
+                    "providerId": seeded["provider_id"],
+                    "decisionModel": "jev-latest",
+                }
+            },
+        ),
+    )
+
+
 async def _delete_route(session, seeded):
     await model_routes.delete_model_route(seeded["route_id"], session, seeded["ctx"])
 
@@ -311,6 +328,115 @@ async def test_route_writers_lock_their_providers_first(db, write):
     events = seeded["recorder"].locking_transaction(reads=True)
     assert events[0] == ("lock", PROVIDERS), events
     assert any(name in (ROUTES, TARGETS) for _, name in events[1:]), events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "write",
+    [
+        _create_route,
+        _update_route,
+        _update_decision_route,
+        _add_targets,
+        _update_target,
+    ],
+)
+async def test_route_writers_do_not_lock_another_orgs_provider(db, write):
+    """A write naming another Org's provider is rejected, and never locks
+    that provider's row: a lock held while the write waits for its own route
+    would block the other Org's provider update or delete."""
+    engine, seeded = db
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        org_b = Principal(name="org-b", kind=PrincipalType.ORG)
+        session.add(org_b)
+        await session.flush()
+        provider_b = ModelProvider(
+            name="decision-b",
+            owner_principal_id=org_b.id,
+            config=_decision_config(),
+            models=[ProviderModel(name="dec-1"), ProviderModel(name="dec-2")],
+        )
+        session.add(provider_b)
+        await session.commit()
+        foreign = {**seeded, "provider_id": provider_b.id}
+
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        with pytest.raises(InvalidException, match="same Org"):
+            await write(session, foreign)
+
+    transactions = seeded["recorder"].transactions
+    assert all(
+        ("lock", PROVIDERS) not in events for events in transactions
+    ), transactions
+
+
+_PROVIDER_NOT_FOUND = "ModelProvider with id '{id}' not found."
+
+
+def _decision_provider_not_found(route: str) -> str:
+    return (
+        f"Invalid plugins section for ModelRoute '{route}': providerId {{id}} "
+        "does not reference a decision-service ModelProvider "
+        "(gpustack-lb-typesafe type)"
+    )
+
+
+_MISSED_PROVIDER_CASES = [
+    (_create_route, NotFoundException, _PROVIDER_NOT_FOUND),
+    (_update_route, NotFoundException, _PROVIDER_NOT_FOUND),
+    (_add_targets, NotFoundException, _PROVIDER_NOT_FOUND),
+    (_update_target, NotFoundException, _PROVIDER_NOT_FOUND),
+    (
+        _create_decision_route,
+        InvalidException,
+        _decision_provider_not_found("route-new"),
+    ),
+    (_update_decision_route, InvalidException, _decision_provider_not_found("route-a")),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "write, error, message",
+    _MISSED_PROVIDER_CASES,
+    ids=[write.__name__ for write, _, _ in _MISSED_PROVIDER_CASES],
+)
+async def test_route_writers_reject_a_provider_their_ownership_read_missed(
+    db, monkeypatch, write, error, message
+):
+    """A provider the write's unlocked ownership read does not find is
+    rejected with the error validation reports for a missing provider,
+    before the write locks or writes anything. Here the provider is created
+    after that read, when the write takes its provider locks: validated
+    after the route lock instead, it would be accepted without its row
+    lock, or locked after the route row."""
+    engine, seeded = db
+    created_id = seeded["provider_id"] + 1
+    lock_providers = model_routes._lock_providers
+
+    async def create_provider_then_lock(session, provider_ids):
+        session.add(
+            ModelProvider(
+                id=created_id,
+                name="decision-created",
+                owner_principal_id=seeded["org_id"],
+                config=_decision_config(),
+                models=[ProviderModel(name="dec-1"), ProviderModel(name="dec-2")],
+            )
+        )
+        await session.flush()
+        await lock_providers(session, provider_ids)
+
+    monkeypatch.setattr(model_routes, "_lock_providers", create_provider_then_lock)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        with pytest.raises(error) as raised:
+            await write(session, {**seeded, "provider_id": created_id})
+
+    assert raised.value.message == message.format(id=created_id)
+    transactions = seeded["recorder"].transactions
+    assert all(
+        kind == "read" for events in transactions for kind, _ in events
+    ), transactions
 
 
 async def _remove_provider_model(session, seeded):
