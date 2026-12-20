@@ -2,6 +2,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from cachetools import TTLCache
+from huggingface_hub import HfApi, RepoFile
 
 from gpustack.scheduler.evaluator import evaluate_model_metadata
 from gpustack.schemas.model_sets import ModelSpec
@@ -96,6 +97,25 @@ async def test_gguf_refreshes_a_stale_listing_only_on_missing_filename(config, h
         for _ in range(2):
             assert await _gguf_parser_command_args_from_source(model) == expected
         assert listing.call_count == 2
+
+
+def test_required_filename_refreshes_hugging_face_directory_cache(config):
+    repo = "org/hf-directory-cache"
+    source = SourceEnum.HUGGING_FACE
+    old = RepoFile(path="old.gguf", oid="a" * 40, size=1)
+    new = RepoFile(path="new.gguf", oid="b" * 40, size=2)
+
+    with (
+        patch.object(HfApi, "repo_info"),
+        patch.object(HfApi, "list_repo_tree", side_effect=[[old], [old, new]]) as tree,
+    ):
+        assert list_repo(repo, source, required_filename="old.gguf") == [
+            {"name": "old.gguf", "size": 1}
+        ]
+        for _ in range(2):
+            files = list_repo(repo, source, required_filename="new.gguf")
+            assert {"name": "new.gguf", "size": 2} in files
+        assert tree.call_count == 2
 
 
 @pytest.mark.asyncio
