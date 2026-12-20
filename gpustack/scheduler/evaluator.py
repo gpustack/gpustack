@@ -4,8 +4,6 @@ import hashlib
 import json
 import logging
 import os
-import re
-import subprocess
 from collections import defaultdict
 from dataclasses import dataclass, field
 from functools import partial
@@ -22,9 +20,6 @@ from typing import (
     Tuple,
 )
 
-import httpx
-import httpx2
-import requests
 from gpustack_runtime.detector import ManufacturerEnum
 from sqlalchemy.orm import selectinload
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -62,6 +57,7 @@ from gpustack import envs
 from gpustack.routes.models import validate_model_in
 from gpustack.policies.utils import _CACHED_ESTIMATE_VRAM
 from gpustack.scheduler import port_budget, scheduler
+from gpustack.scheduler.metadata_errors import transient_metadata_error
 from gpustack.scheduler.group_schedule import (
     end_read_transaction,
     hold_read_transaction,
@@ -2253,73 +2249,6 @@ async def lmcache_service_serves_hybrid_models(
     )
 
 
-def _retryable_http_status(status: int) -> bool:
-    return status in (408, 429) or 500 <= status < 600
-
-
-def _gguf_transport_failure(error: subprocess.CalledProcessError) -> bool:
-    """The GGUF parser reports network errors in its stderr."""
-    detail = error.stderr or ""
-    if isinstance(detail, bytes):
-        detail = detail.decode(errors="replace")
-    _, marker, detail = detail.lower().partition("open http file")
-    if not marker:
-        return False
-    if match := re.search(r"\bstatus(?: code)? ([0-9]{3})\b", detail):
-        return _retryable_http_status(int(match.group(1)))
-    # Only connection-level EOF is transient. A truncated GGUF can also
-    # report EOF while parsing its contents.
-    if re.search(
-        r"\bdo (?:head|get) request: (?:.*: )?(?:unexpected )?eof\s*$",
-        detail,
-        re.MULTILINE,
-    ):
-        return True
-    return any(
-        signal in detail
-        for signal in (
-            "i/o timeout",
-            "context deadline exceeded",
-            "connection refused",
-            "connection reset by peer",
-            "network is unreachable",
-            "no such host",
-            "tls handshake timeout",
-        )
-    )
-
-
-def _transient_metadata_error(error: Exception) -> Optional[Exception]:
-    """Recognize transient hub failures even when a config reader wraps them."""
-    seen = set()
-    current: Optional[BaseException] = error
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        if isinstance(
-            current,
-            (
-                WorkerPathCheckError,
-                TimeoutError,
-                ConnectionError,
-                httpx.TransportError,
-                httpx2.TransportError,
-                requests.Timeout,
-                requests.ConnectionError,
-            ),
-        ):
-            return error
-        if isinstance(
-            current, subprocess.CalledProcessError
-        ) and _gguf_transport_failure(current):
-            # The parser includes the complete request URL and DNS server in stderr.
-            return RuntimeError("Unable to fetch GGUF metadata. Please retry.")
-        status = getattr(getattr(current, "response", None), "status_code", None)
-        if isinstance(status, int) and _retryable_http_status(status):
-            return error
-        current = current.__cause__ or current.__context__
-    return None
-
-
 async def evaluate_model_metadata(
     config: Config,
     model: ModelSpec,
@@ -2388,7 +2317,7 @@ async def evaluate_model_metadata(
                 model, workers=workers, backend_families=backend_families
             )
     except Exception as e:
-        unavailable = _transient_metadata_error(e)
+        unavailable = transient_metadata_error(e)
         if should_skip_model_evaluation(model.env):
             secrets = _evaluation_secrets(config, model)
             logger.warning(
