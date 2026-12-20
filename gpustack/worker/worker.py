@@ -635,9 +635,9 @@ class Worker:
 
     def _check_worker_ip_change(self):
         """
-        Detect if the worker IP has changed. If so, report it to the server,
-        move the tunnel route to the new IP and delete legacy model instances
-        so they can be recreated with the new worker IP.
+        Detect if the worker IP has changed. If so, wait until the server has
+        stored it, then move the tunnel route to the new IP and delete legacy
+        model instances so they can be recreated with the new worker IP.
 
         Each follow-up step stays pending until it succeeds and runs only
         after the previous ones have, so a step that fails (e.g. while the
@@ -662,10 +662,13 @@ class Worker:
 
         if self._worker_status_pending:
             # The server accepts a tunnel route only for the worker's
-            # registered IP and places replacement instances on that IP, so
-            # the other steps wait until it has stored the new one.
-            # sync_worker_status() logs its own failures.
-            if not self._worker_manager.sync_worker_status():
+            # registered IP and schedules replacement instances with the IP in
+            # its database, so the other steps wait until it has stored the
+            # new one. Status reports are buffered and written every few
+            # seconds, so a report is confirmed on the next run and sent again
+            # while the stored address is outdated.
+            if not self._server_has_current_address():
+                self._worker_manager.sync_worker_status()
                 return
             self._worker_status_pending = False
 
@@ -676,6 +679,18 @@ class Worker:
         if self._legacy_instances_pending:
             self._delete_legacy_model_instances()
             self._legacy_instances_pending = False
+
+    def _server_has_current_address(self) -> bool:
+        """
+        Whether the worker record in the server's database has the current
+        worker IP and interface. The list API reads the database directly,
+        unlike the client's watch cache and the server's per-worker cache.
+        """
+        current_address = (self.worker_ip(), self.worker_ifname())
+        workers = self._clientset.workers.list(params={"me": "true"}, use_cache=False)
+        return any(
+            (worker.ip, worker.ifname) == current_address for worker in workers.items
+        )
 
     def _update_tunnel_cidrs(self):
         """
