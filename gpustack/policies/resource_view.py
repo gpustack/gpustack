@@ -187,10 +187,13 @@ class ResourceView:
         )
 
         if is_unified_memory:
+            # Per-GPU capacity above counts only claims of the requested type,
+            # but VRAM committed on every GPU type draws from the shared memory.
+            committed = allocated if gpu_type is None else self.allocated(worker.id)
             allocatable.ram = max(
                 allocatable.ram
                 - worker.system_reserved.vram
-                - sum(allocated.vram.values()),
+                - sum(committed.vram.values()),
                 0,
             )
 

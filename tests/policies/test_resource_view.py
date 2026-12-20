@@ -247,26 +247,37 @@ def test_gpu_grouping_uses_shared_memory_after_reservations(ram_claim, expected_
 
 
 @pytest.mark.parametrize(
-    "devices,gpu_type,expected",
+    "devices,gpu_type,rocm_vram,expected",
     [
-        ([(0, "cuda")], None, {0: 60}),
-        ([(1, "cuda")], None, {1: 60}),
-        ([(0, "cuda"), (1, "cuda")], None, {0: 60, 1: 60}),
-        ([(0, "rocm"), (1, "cuda")], "cuda", {1: 60}),
+        ([(0, "cuda", 80)], None, 0, {0: 60}),
+        ([(1, "cuda", 80)], None, 0, {1: 60}),
+        ([(0, "cuda", 80), (1, "cuda", 80)], None, 0, {0: 60, 1: 60}),
+        ([(0, "rocm", 80), (1, "cuda", 80)], "cuda", 0, {1: 60}),
+        # VRAM committed on a GPU of any type comes out of the shared memory.
+        ([(0, "rocm", 80), (1, "cuda", 80)], "cuda", 20, {1: 40}),
+        ([(0, "rocm", 80), (1, "cuda", 80)], None, 20, {0: 40, 1: 40}),
+        # Per-GPU capacity still counts only claims of the requested type.
+        ([(0, "rocm", 30), (0, "cuda", 30)], "cuda", 20, {0: 30}),
     ],
 )
-def test_unified_memory_caps_every_reported_gpu(devices, gpu_type, expected):
+def test_unified_memory_caps_every_reported_gpu(devices, gpu_type, rocm_vram, expected):
     worker = _worker()
     worker.status = WorkerStatus(
         memory=MemoryInfo(total=100, is_unified_memory=True),
         gpu_devices=[
-            {"index": index, "type": type_, "memory": {"total": 80}}
-            for index, type_ in devices
+            {"index": index, "type": type_, "memory": {"total": total}}
+            for index, type_, total in devices
         ],
     )
-    resources = ResourceView([], {1: Allocated(ram=30, vram={})})
+    rocm = _instance(1, ram=0, vram=rocm_vram)
+    rocm.gpu_type = "rocm"
+    resources = ResourceView(
+        [rocm] if rocm_vram else [], {1: Allocated(ram=30, vram={})}
+    )
 
-    assert resources.allocatable(worker, gpu_type).vram == expected
+    allocatable = resources.allocatable(worker, gpu_type)
+    assert allocatable.vram == expected
+    assert allocatable.ram == 60 - rocm_vram
 
 
 def test_scheduling_policies_require_an_explicit_resource_view():
