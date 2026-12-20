@@ -526,6 +526,21 @@ def _merge_meta_update(
     return {**cleaned, **preserved}
 
 
+def _route_section_error(route_name: Optional[str], reason: Any) -> InvalidException:
+    """The error for a route write whose plugins section fails validation.
+
+    Args:
+        route_name: Name of the written route.
+        reason: Why the section is rejected.
+
+    Returns:
+        The exception to raise.
+    """
+    return InvalidException(
+        f"Invalid plugins section for ModelRoute '{route_name}': {reason}"
+    )
+
+
 async def _dispatch_route_hooks_or_400(
     session: AsyncSession, action: str, route: ModelRoute, sections: Any
 ) -> None:
@@ -542,9 +557,7 @@ async def _dispatch_route_hooks_or_400(
         # IO from this sync context.
         route_name = route.name
         await session.rollback()
-        raise InvalidException(
-            f"Invalid plugins section for ModelRoute '{route_name}': {e}"
-        )
+        raise _route_section_error(route_name, e)
 
 
 async def _dispatch_target_hooks_or_400(
@@ -918,7 +931,7 @@ async def create_model_route(
         source["meta"] = _merge_meta_update(None, source.get("meta")) or None
         targets = input.targets or []
         provider_ids = await _route_write_provider_ids(
-            session, target_org_id, targets, input.plugins
+            session, target_org_id, targets, input.plugins, route_name=input.name
         )
         # A new route has no row to lock yet; the providers are still locked
         # first, as on ``_lock_route``, before the targets are validated
@@ -998,11 +1011,48 @@ async def create_model_route(
             )
 
 
+def _provider_not_found(provider_id: int) -> NotFoundException:
+    """The error for a target whose ModelProvider is not found.
+
+    Args:
+        provider_id: The target's provider_id.
+
+    Returns:
+        The exception to raise.
+    """
+    return NotFoundException(f"ModelProvider with id '{provider_id}' not found.")
+
+
+def _decision_section_provider_id(plugins: Any) -> Optional[int]:
+    """The providerId a write's decision-service section pins.
+
+    Args:
+        plugins: The write's ``plugins`` payload.
+
+    Returns:
+        The providerId, or None when the section does not pin one or fails
+        validation; the plugin hook rejects an invalid section before it
+        locks anything.
+    """
+    from gpustack.routes.plugins.decision_service.config import (
+        DecisionServiceRouteConfig,
+    )
+
+    section = plugins.get("decision-service") if isinstance(plugins, dict) else None
+    if not isinstance(section, dict):
+        return None
+    try:
+        return DecisionServiceRouteConfig.model_validate(section).providerId
+    except ValueError:
+        return None
+
+
 async def _route_write_provider_ids(
     session: AsyncSession,
     route_owner_principal_id: Optional[int],
     targets: Optional[Sequence[ModelRouteTargetUpdate]],
     plugins: Any = None,
+    route_name: Optional[str] = None,
 ) -> Set[int]:
     """Providers a route write must lock before the route row.
 
@@ -1012,6 +1062,12 @@ async def _route_write_provider_ids(
     providers the route's owner may target (``_target_tenant_aligned``) are
     returned: validation rejects any other provider, and the write must not
     hold another Org's provider row lock while it waits for its own route.
+
+    A requested provider this read does not find is rejected here, with the
+    error validation reports for it, before the write locks or writes
+    anything. Validation after the route lock therefore only accepts
+    providers this read found, so a provider created since is never locked
+    after the route row.
 
     Ownership is read without a lock, and callers read it before the commit
     that starts their locking transaction. A locking read filtered by owner
@@ -1023,37 +1079,48 @@ async def _route_write_provider_ids(
         route_owner_principal_id: Owner of the written route.
         targets: Target items of the write.
         plugins: The write's ``plugins`` payload.
+        route_name: Name the write gives the route, reported when the
+            decision-service section's provider is not found.
 
     Returns:
         The provider ids, unordered.
+
+    Raises:
+        NotFoundException: A target's provider is not found.
+        InvalidException: The decision-service section's provider is not
+            found.
     """
-    from gpustack.routes.plugins.decision_service.config import (
-        DecisionServiceRouteConfig,
+    from gpustack.routes.plugins.decision_service.plugin import (
+        invalid_provider_id_reason,
     )
 
     provider_ids = {
         target.provider_id for target in targets or [] if target.provider_id is not None
     }
-    section = plugins.get("decision-service") if isinstance(plugins, dict) else None
-    if isinstance(section, dict):
-        try:
-            config = DecisionServiceRouteConfig.model_validate(section)
-        except ValueError:
-            # The plugin hook rejects the section with a 400 before it
-            # locks anything.
-            config = None
-        if config is not None and config.providerId is not None:
-            provider_ids.add(config.providerId)
+    decision_provider_id = _decision_section_provider_id(plugins)
+    if decision_provider_id is not None:
+        provider_ids.add(decision_provider_id)
     if not provider_ids:
         return set()
-    owners = await session.exec(
-        select(ModelProvider.id, ModelProvider.owner_principal_id).where(
-            col(ModelProvider.id).in_(sorted(provider_ids))
-        )
+    owners: Dict[int, Optional[int]] = dict(
+        (
+            await session.exec(
+                select(ModelProvider.id, ModelProvider.owner_principal_id).where(
+                    col(ModelProvider.id).in_(sorted(provider_ids))
+                )
+            )
+        ).all()
     )
+    for target in targets or []:
+        if target.provider_id is not None and target.provider_id not in owners:
+            raise _provider_not_found(target.provider_id)
+    if decision_provider_id is not None and decision_provider_id not in owners:
+        raise _route_section_error(
+            route_name, invalid_provider_id_reason(decision_provider_id)
+        )
     return {
         provider_id
-        for provider_id, owner_principal_id in owners.all()
+        for provider_id, owner_principal_id in owners.items()
         if _target_tenant_aligned(route_owner_principal_id, owner_principal_id)
     }
 
@@ -1064,7 +1131,10 @@ async def _lock_providers(session: AsyncSession, provider_ids: Iterable[int]) ->
     A provider update locks the provider before it deletes the targets of
     the models it removes. A target written under this lock therefore
     either commits before that scan or validates against the provider's new
-    model list. Missing rows are skipped; target validation reports them.
+    model list. Route writes pass every provider they validate that their
+    owner may target; ``_route_write_provider_ids`` rejects one it does not
+    find before this runs. Rows deleted since that read are skipped;
+    validation reports them.
 
     Args:
         session: Database session of the caller's transaction.
@@ -1087,9 +1157,10 @@ async def _lock_route(
     order. A route write locks the providers it validates targets against
     or pins in its decision-service section, through ``provider_ids``; only
     those its owner may target, read by ``_route_write_provider_ids`` before
-    this is called. The provider update and delete paths lock the provider
-    row before its targets. Any other order lets two concurrent writers
-    deadlock.
+    this is called. That read rejects a provider it does not find, so every
+    provider row the write locks is locked here, before the route row. The
+    provider update and delete paths lock the provider row before its
+    targets. Any other order lets two concurrent writers deadlock.
 
     Callers check visibility on an unlocked read first, so a caller never
     locks a row it cannot see, and call this before they write anything.
@@ -1155,7 +1226,11 @@ async def update_model_route(
             id,
             f"ModelRoute with id '{id}' not found.",
             provider_ids=await _route_write_provider_ids(
-                session, existing.owner_principal_id, input.targets, input.plugins
+                session,
+                existing.owner_principal_id,
+                input.targets,
+                input.plugins,
+                route_name=input.name,
             ),
         )
         # Names are unique within their owning Org (effective name on the
@@ -1711,16 +1786,17 @@ async def validate_targets(
                 )
             fallback_index = index
         if target.provider_id is not None:
-            # Write paths lock the provider before they validate, the order
-            # documented on ``_lock_route``, so this read returns the locked
-            # row from the identity map.
+            # Write paths lock the providers their route's owner may target
+            # before they validate, the order documented on ``_lock_route``,
+            # and reject a provider their ownership read did not find. This
+            # read therefore returns a locked row from the identity map,
+            # unless the provider was deleted since or belongs to another
+            # Org; both are rejected below.
             provider = await ModelProvider.one_by_id(
                 session=session, id=target.provider_id
             )
             if provider is None or provider.deleted_at is not None:
-                raise NotFoundException(
-                    f"ModelProvider with id '{target.provider_id}' not found."
-                )
+                raise _provider_not_found(target.provider_id)
             # A gpustack-lb-typesafe (Jev decision service) provider may be
             # a route target too: the decision contract is served through
             # the route as a passthrough provider, so the target validates

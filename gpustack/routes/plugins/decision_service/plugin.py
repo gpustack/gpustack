@@ -214,6 +214,22 @@ async def _provider_default_decision_model(
     return provider.config.model
 
 
+def invalid_provider_id_reason(provider_id: int) -> str:
+    """Why a section's providerId is rejected when it names no live
+    decision-service ModelProvider.
+
+    Args:
+        provider_id: The section's providerId.
+
+    Returns:
+        The reason, as the route-write hook reports it.
+    """
+    return (
+        f"providerId {provider_id} does not reference a decision-service "
+        "ModelProvider (gpustack-lb-typesafe type)"
+    )
+
+
 async def _validate_provider_id(
     session: Optional[AsyncSession],
     provider_id: Optional[int],
@@ -238,10 +254,12 @@ async def _validate_provider_id(
     # references, so a provider delete cannot race a route write that is
     # mid-validation of this providerId. Route writes already hold it, taken
     # before the route row (``_route_write_provider_ids`` in
-    # routes/model_routes.py), so this does not invert the lock order.
-    # Another Org's provider is rejected below without locking its row:
-    # route writes do not lock it either, and a lock taken here, after the
-    # route row, would invert the order.
+    # routes/model_routes.py), so this does not invert the lock order: a
+    # route write rejects a providerId its ownership read did not find, so
+    # one created since never reaches this lock. Another Org's provider is
+    # rejected below without locking its row: route writes do not lock it
+    # either, and a lock taken here, after the route row, would invert the
+    # order.
     provider = await ModelProvider.one_by_id(session, provider_id)
     if provider is not None and _target_tenant_aligned(
         route_owner_principal_id, getattr(provider, "owner_principal_id", None)
@@ -254,10 +272,7 @@ async def _validate_provider_id(
         or provider.deleted_at is not None
         or not is_decision_config(provider.config)
     ):
-        raise ValueError(
-            f"providerId {provider_id} does not reference a decision-service "
-            "ModelProvider (gpustack-lb-typesafe type)"
-        )
+        raise ValueError(invalid_provider_id_reason(provider_id))
     _assert_target_tenant_aligned(
         route_owner_principal_id,
         getattr(provider, "owner_principal_id", None),
