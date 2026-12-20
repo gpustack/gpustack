@@ -231,7 +231,9 @@ async def _validate_provider_id(
     # The row lock pairs with the delete path in
     # routes/model_provider.py: both hold it while reading/writing the
     # references, so a provider delete cannot race a route write that is
-    # mid-validation of this providerId.
+    # mid-validation of this providerId. Route writes already hold it, taken
+    # before the route row (``_route_write_provider_ids`` in
+    # routes/model_routes.py), so this does not invert the lock order.
     provider = await ModelProvider.one_by_id(session, provider_id, for_update=True)
     if (
         provider is None

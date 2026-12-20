@@ -355,7 +355,10 @@ class TestTypeTransition:
             }
         )
         updated = await route_module.update_model_provider(
-            session=object(), ctx=SimpleNamespace(), id=5, input=update
+            session=SimpleNamespace(commit=AsyncMock()),
+            ctx=SimpleNamespace(),
+            id=5,
+            input=update,
         )
         assert updated is not None
         # The referencing routes are refreshed, not the targets removed.
@@ -415,7 +418,10 @@ class TestTypeTransition:
         )
         with pytest.raises(InvalidException) as exc_info:
             await route_module.update_model_provider(
-                session=SimpleNamespace(), ctx=SimpleNamespace(), id=5, input=update
+                session=SimpleNamespace(commit=AsyncMock()),
+                ctx=SimpleNamespace(),
+                id=5,
+                input=update,
             )
         assert "cannot change" in exc_info.value.message
 
@@ -459,7 +465,7 @@ class TestTypeTransition:
         async def failing_refresh(session, route_ids):
             raise RuntimeError("db went away")
 
-        session = SimpleNamespace(rollback=AsyncMock())
+        session = SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock())
         monkeypatch.setattr(ModelProvider, "one_by_id", classmethod(one_by_id))
         monkeypatch.setattr(ModelProvider, "update", do_update)
         monkeypatch.setattr(
@@ -564,9 +570,10 @@ class TestTypeTransition:
             input=update,
         )
         refresh.assert_awaited_once_with(ANY, [3])
-        # The post-write read reloads the row: ``update`` leaves the ORM
-        # config as the raw input dict, which reads as non-decision.
-        assert reads == [None, True]
+        # The locked read and the post-write read reload the row: ``update``
+        # leaves the ORM config as the raw input dict, which reads as
+        # non-decision.
+        assert reads == [None, True, True]
 
     @pytest.mark.asyncio
     async def test_move_onto_decision_checks_only_surviving_targets(self, monkeypatch):
@@ -703,7 +710,10 @@ class TestTypeTransition:
             }
         )
         updated = await route_module.update_model_provider(
-            session=object(), ctx=SimpleNamespace(), id=5, input=update
+            session=SimpleNamespace(commit=AsyncMock()),
+            ctx=SimpleNamespace(),
+            id=5,
+            input=update,
         )
         assert updated is not None
         refresh.assert_not_awaited()

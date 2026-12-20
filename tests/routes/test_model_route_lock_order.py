@@ -1,18 +1,21 @@
-"""Route, route-target and provider writers lock rows in one order.
+"""Provider, route and route-target writers lock rows in one order.
 
 Two transactions that lock the same rows in opposite orders deadlock on
 PostgreSQL and MySQL, and the database aborts one of them. Every writer of
 this family therefore takes its row locks in the order documented on
-``_lock_route``: the route, then its targets in id order, then providers.
-The provider writers never lock a route, so they lock the provider's
-targets before the provider row.
+``_lock_route``: providers in id order, then the route, then its targets
+in id order. A route write locks the providers it validates targets
+against before the route, and the provider writers lock the provider row
+before its targets, so a provider update that removes a model and a target
+write naming it serialize.
 
 SQLite has no row locks, so each handler runs against an in-memory SQLite
 database while the statements it issues are recorded; a locking read
 counts as the lock it takes on PostgreSQL and MySQL.
 """
 
-from typing import List, Optional, Tuple
+import asyncio
+from typing import Dict, List, Optional, Set, Tuple
 
 import pytest
 import pytest_asyncio
@@ -23,7 +26,7 @@ from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 import gpustack.schemas  # noqa: F401  (registers every table)
-from gpustack.api.exceptions import NotFoundException
+from gpustack.api.exceptions import InvalidException, NotFoundException
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import model_provider as provider_routes
 from gpustack.routes import model_routes
@@ -36,6 +39,7 @@ from gpustack.schemas.model_provider import (
 )
 from gpustack.schemas.model_routes import (
     ModelRoute,
+    ModelRouteCreate,
     ModelRouteTarget,
     ModelRouteTargetUpdateItem,
     ModelRouteTargetUpdateWithPlugins,
@@ -104,10 +108,6 @@ class _Recorder:
         return [item for item in events if reads or item[0] != "read"]
 
 
-def _first(events, table: str) -> int:
-    return next(index for index, (_, name) in enumerate(events) if name == table)
-
-
 @pytest_asyncio.fixture
 async def db():
     engine = create_async_engine("sqlite+aiosqlite://")
@@ -150,6 +150,7 @@ async def db():
                 current_principal_id=None,
                 org_role=None,
             ),
+            "org_id": org.id,
             "route_id": route.id,
             "provider_id": provider.id,
             "target_ids": [target.id for target in targets],
@@ -179,6 +180,38 @@ async def _update_route(session, seeded):
             name="route-a",
             description="new description",
             targets=[_target_item(seeded, 0), _target_item(seeded, 1)],
+        ),
+    )
+
+
+async def _update_decision_route(session, seeded):
+    """Drops the route's targets while the decision section pins their
+    provider, so only the section names the provider."""
+    await model_routes.update_model_route(
+        seeded["route_id"],
+        session,
+        seeded["ctx"],
+        ModelRouteUpdate(
+            name="route-a",
+            targets=[],
+            plugins={
+                "decision-service": {
+                    "enabled": True,
+                    "providerId": seeded["provider_id"],
+                    "decisionModel": "jev-latest",
+                }
+            },
+        ),
+    )
+
+
+async def _create_route(session, seeded):
+    await model_routes.create_model_route(
+        session,
+        seeded["ctx"],
+        ModelRouteCreate(
+            name="route-new",
+            targets=[_target_item(seeded, 0, id=None, weight=100)],
         ),
     )
 
@@ -251,37 +284,33 @@ async def test_route_writers_lock_before_their_snapshot_is_taken(db, write):
         await write(session, seeded)
 
     events = seeded["recorder"].locking_transaction(reads=True)
-    assert events[0] == ("lock", ROUTES), events
-    assert ("read", TARGETS) in events, events
+    route_lock = events.index(("lock", ROUTES))
+    assert all(item == ("lock", PROVIDERS) for item in events[:route_lock]), events
+    assert ("read", TARGETS) in events[route_lock:], events
 
 
 @pytest.mark.asyncio
-async def test_decision_route_update_locks_route_then_targets_then_provider(db):
+@pytest.mark.parametrize(
+    "write",
+    [
+        _create_route,
+        _update_route,
+        _update_decision_route,
+        _add_targets,
+        _update_target,
+    ],
+)
+async def test_route_writers_lock_their_providers_first(db, write):
+    """The providers a write validates targets against, or pins in its
+    decision-service section, are locked before the route and its targets
+    and before any plain read, the snapshot MySQL's REPEATABLE READ takes."""
     engine, seeded = db
     async with AsyncSession(engine, expire_on_commit=False) as session:
-        await model_routes.update_model_route(
-            seeded["route_id"],
-            session,
-            seeded["ctx"],
-            ModelRouteUpdate(
-                name="route-a",
-                targets=[_target_item(seeded, 0), _target_item(seeded, 1)],
-                plugins={
-                    "decision-service": {
-                        "enabled": True,
-                        "providerId": seeded["provider_id"],
-                        "decisionModel": "jev-latest",
-                    }
-                },
-            ),
-        )
+        await write(session, seeded)
 
-    events = seeded["recorder"].locking_transaction()
-    assert (
-        events.index(("lock", ROUTES))
-        < events.index(("lock", TARGETS))
-        < events.index(("lock", PROVIDERS))
-    ), events
+    events = seeded["recorder"].locking_transaction(reads=True)
+    assert events[0] == ("lock", PROVIDERS), events
+    assert any(name in (ROUTES, TARGETS) for _, name in events[1:]), events
 
 
 async def _remove_provider_model(session, seeded):
@@ -305,14 +334,14 @@ async def _delete_provider(session, seeded):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("write", [_remove_provider_model, _delete_provider])
-async def test_provider_writers_lock_targets_before_the_provider(db, write):
+async def test_provider_writers_lock_the_provider_before_its_targets(db, write):
     engine, seeded = db
     async with AsyncSession(engine, expire_on_commit=False) as session:
         await write(session, seeded)
 
-    events = seeded["recorder"].locking_transaction()
+    events = seeded["recorder"].locking_transaction(reads=True)
+    assert events[0] == ("lock", PROVIDERS), events
     target_lock = events.index(("lock", TARGETS))
-    assert target_lock < _first(events, PROVIDERS), events
     assert target_lock < events.index(("delete", TARGETS)), events
 
 
@@ -353,3 +382,117 @@ async def test_target_writers_404_on_a_target_deleted_before_the_lock(
     async with AsyncSession(engine, expire_on_commit=False) as session:
         with pytest.raises(NotFoundException):
             await write(session, seeded)
+
+
+class _ProviderRowLocks:
+    """Emulates provider row locks, which SQLite lacks.
+
+    A locking read of a provider row waits while another session's
+    transaction holds the row, and the row is released when the holding
+    transaction ends, as on PostgreSQL and MySQL.
+    """
+
+    def __init__(self, monkeypatch):
+        self.contended = asyncio.Event()
+        self._locks: Dict[int, asyncio.Lock] = {}
+        self._holders: Dict[int, AsyncSession] = {}
+        self._sessions: Set[int] = set()
+        one_by_id = ModelProvider.one_by_id
+        all_by_ids = ModelProvider.all_by_ids
+
+        async def locked_one_by_id(session, id, for_update=False, *args, **kwargs):
+            if for_update:
+                await self._acquire(session, [id])
+            return await one_by_id(session, id, for_update, *args, **kwargs)
+
+        async def locked_all_by_ids(session, ids, *, for_update=False, **kwargs):
+            ids = sorted(set(ids))
+            if for_update:
+                await self._acquire(session, ids)
+            return await all_by_ids(session, ids, for_update=for_update, **kwargs)
+
+        monkeypatch.setattr(ModelProvider, "one_by_id", locked_one_by_id)
+        monkeypatch.setattr(ModelProvider, "all_by_ids", locked_all_by_ids)
+
+    async def _acquire(self, session: AsyncSession, ids: List[int]) -> None:
+        for row_id in sorted(ids):
+            if self._holders.get(row_id) is session:
+                continue
+            lock = self._locks.setdefault(row_id, asyncio.Lock())
+            if lock.locked():
+                self.contended.set()
+            await lock.acquire()
+            self._holders[row_id] = session
+            self._release_when_transaction_ends(session)
+
+    def _release_when_transaction_ends(self, session: AsyncSession) -> None:
+        if id(session) in self._sessions:
+            return
+        self._sessions.add(id(session))
+
+        def release(sync_session, transaction):
+            if transaction.parent is not None:
+                return
+            for row_id, holder in list(self._holders.items()):
+                if holder is session:
+                    del self._holders[row_id]
+                    self._locks[row_id].release()
+
+        event.listen(session.sync_session, "after_transaction_end", release)
+
+
+@pytest.mark.asyncio
+async def test_target_naming_a_model_removed_concurrently_is_not_left_active(
+    db, monkeypatch
+):
+    """A provider update removing a model and a target write naming that
+    model on another route serialize on the provider row: the target either
+    commits first and is deleted by the update, or validates against the
+    updated model list and is rejected."""
+    engine, seeded = db
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        route_b = ModelRoute(
+            name="route-b", owner_principal_id=seeded["org_id"], targets=0
+        )
+        session.add(route_b)
+        await session.commit()
+        route_b_id = route_b.id
+    locks = _ProviderRowLocks(monkeypatch)
+
+    async def add_removed_model_to_route_b():
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            await model_routes.add_model_route_targets(
+                route_b_id,
+                session,
+                seeded["ctx"],
+                [_target_item(seeded, 0, id=None, weight=100)],
+            )
+
+    provider_update = ModelProvider.update
+    concurrent: List[asyncio.Task] = []
+
+    async def update_while_a_target_is_added(self, *args, **kwargs):
+        # The target write starts after the update has scanned the targets
+        # of the removed model and runs until it finishes or waits on a lock.
+        if not concurrent:
+            concurrent.append(asyncio.create_task(add_removed_model_to_route_b()))
+            contended = asyncio.create_task(locks.contended.wait())
+            await asyncio.wait(
+                {concurrent[0], contended}, return_when=asyncio.FIRST_COMPLETED
+            )
+            contended.cancel()
+        return await provider_update(self, *args, **kwargs)
+
+    monkeypatch.setattr(ModelProvider, "update", update_while_a_target_is_added)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _remove_provider_model(session, seeded)
+    (added,) = await asyncio.gather(*concurrent, return_exceptions=True)
+
+    async with AsyncSession(engine) as session:
+        live = await ModelRouteTarget.all_by_fields(
+            session, fields={"provider_id": seeded["provider_id"], "deleted_at": None}
+        )
+    assert sorted((t.route_id, t.overridden_model_name) for t in live) == [
+        (seeded["route_id"], "dec-2")
+    ]
+    assert isinstance(added, InvalidException), added
