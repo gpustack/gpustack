@@ -7,7 +7,10 @@ catalog, trimmed to nothing; the instance and error fixtures follow the shapes
 in Fluence's published OpenAPI document.
 """
 
+import copy
 import json
+import pickle
+import traceback
 from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -185,10 +188,11 @@ def test_running_instance_maps_to_a_cloud_instance():
     assert instance.ssh_user == "ubuntu"
 
 
-def test_ssh_on_port_22_needs_no_endpoint_override():
+def test_ssh_on_port_22_still_reports_the_endpoint_and_user():
     instance = _to_cloud_instance(Instance(**fixture("instance_running_direct_ssh")))
 
-    assert instance.ssh_endpoint is None
+    assert instance.ssh_endpoint == ("203.0.113.10", 22)
+    assert instance.ssh_user == "ubuntu"
     assert instance.ip_address == "203.0.113.10"
 
 
@@ -266,6 +270,57 @@ async def test_transport_failure_never_leaks_the_api_key():
 
     assert caught.value.outcome_unknown
     assert KEY not in str(caught.value)
+
+
+@pytest.mark.asyncio
+async def test_transport_error_text_is_not_kept_or_chained():
+    """An httpx error can quote the rejected header bytes, key included."""
+    api = Api(
+        {
+            ("GET", f"/instances/{INSTANCE_ID}"): httpx.LocalProtocolError(
+                f"Illegal header value b'{KEY}\\n'"
+            )
+        }
+    )
+
+    with pytest.raises(FluenceAPIError) as caught:
+        await client_for(api).get_instance(INSTANCE_ID)
+
+    error = caught.value
+    assert "LocalProtocolError" in str(error)
+    assert KEY not in str(error)
+    assert error.__cause__ is None and error.__context__ is None
+    assert KEY not in "".join(traceback.format_exception(error))
+
+
+@pytest.mark.asyncio
+async def test_api_key_echoed_in_an_error_body_is_redacted():
+    api = Api(
+        {
+            ("GET", f"/instances/{INSTANCE_ID}"): (
+                401,
+                {"code": "unauthorized", "error": f"bad key {KEY}"},
+            )
+        }
+    )
+
+    with pytest.raises(FluenceAPIError) as caught:
+        await client_for(api).get_instance(INSTANCE_ID)
+
+    assert caught.value.status_code == 401
+    assert KEY not in str(caught.value)
+    assert "bad key ***" in str(caught.value)
+
+
+def test_api_error_survives_pickle_and_copy():
+    error = FluenceAPIError(
+        "boom", status_code=409, code="operation_outcome_unknown", retry_after="3"
+    )
+
+    for clone in (pickle.loads(pickle.dumps(error)), copy.copy(error)):
+        assert str(clone) == str(error)
+        assert clone.status_code == 409
+        assert clone.retry_after == "3"
 
 
 @pytest.mark.asyncio
@@ -393,6 +448,31 @@ async def test_delete_sends_a_delete_request():
     await client_for(api).delete_instance(INSTANCE_ID)
 
     assert len(api.made("DELETE", f"/instances/{INSTANCE_ID}")) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 202, 204])
+async def test_delete_accepts_an_empty_success_body(status):
+    def empty_body(_):
+        return httpx.Response(status)
+
+    transport = httpx.MockTransport(empty_body)
+    client = FluenceClient(
+        api_key=KEY, base_url=BASE, client=httpx.AsyncClient(transport=transport)
+    )
+
+    await client.delete_instance(INSTANCE_ID)
+
+
+@pytest.mark.asyncio
+async def test_empty_body_is_still_an_error_for_other_methods():
+    transport = httpx.MockTransport(lambda _: httpx.Response(200))
+    client = FluenceClient(
+        api_key=KEY, base_url=BASE, client=httpx.AsyncClient(transport=transport)
+    )
+
+    with pytest.raises(FluenceAPIError):
+        await client.get_instance(INSTANCE_ID)
 
 
 # --------------------------------------------------------------------------
@@ -541,7 +621,9 @@ async def test_create_instance_recovers_an_unknown_outcome_by_key():
 
 
 @pytest.mark.asyncio
-async def test_create_instance_raises_when_an_unknown_outcome_left_no_instance():
+async def test_create_instance_raises_when_an_unknown_outcome_left_no_instance(
+    no_sleep,
+):
     api = Api(create_routes(create=(500, fixture("error_outcome_unknown"))))
 
     with pytest.raises(FluenceAPIError) as caught:
@@ -551,7 +633,9 @@ async def test_create_instance_raises_when_an_unknown_outcome_left_no_instance()
 
 
 @pytest.mark.asyncio
-async def test_create_instance_raises_the_original_error_when_the_lookup_fails_too():
+async def test_create_instance_raises_the_original_error_when_the_lookup_fails_too(
+    no_sleep,
+):
     api = Api(
         {
             **create_routes(create=(500, fixture("error_outcome_unknown"))),
@@ -566,6 +650,59 @@ async def test_create_instance_raises_the_original_error_when_the_lookup_fails_t
         await provider_for(api).create_instance(create_request())
 
     assert caught.value.status_code == 500
+
+
+@pytest.mark.asyncio
+async def test_recovery_looks_again_while_the_create_is_still_in_flight(no_sleep):
+    """A create that has not landed yet is not found on the first look."""
+    not_found = (404, fixture("error_not_found"))
+    found = (200, fixture("instance_provisioning"))
+    api = Api(
+        {
+            **create_routes(create=httpx.ReadTimeout("slow")),
+            ("GET", "/instances/by-idempotency-key"): lambda n: (
+                not_found if n < 5 else found
+            ),
+        }
+    )
+
+    external_id = await provider_for(api).create_instance(create_request())
+
+    assert external_id == fixture("instance_provisioning")["id"]
+    assert len(api.made("GET", "/instances/by-idempotency-key")) == 3
+    assert len(api.made("POST", "/instances")) == 1
+    assert no_sleep.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_recovery_waits_out_a_rate_limited_lookup(no_sleep):
+    limited = (429, fixture("error_rate_limited"), {"Retry-After": "20"})
+    found = (200, fixture("instance_provisioning"))
+    api = Api(
+        {
+            **create_routes(create=(500, fixture("error_outcome_unknown"))),
+            ("GET", "/instances/by-idempotency-key"): lambda n: (
+                limited if n < 4 else found
+            ),
+        }
+    )
+
+    external_id = await provider_for(api).create_instance(create_request())
+
+    assert external_id == fixture("instance_provisioning")["id"]
+    assert [c.args[0] for c in no_sleep.await_args_list] == [20.0]
+
+
+@pytest.mark.asyncio
+async def test_recovery_gives_up_after_its_attempts_and_names_the_key(no_sleep, caplog):
+    api = Api(create_routes(create=(500, fixture("error_outcome_unknown"))))
+
+    with pytest.raises(FluenceAPIError):
+        await provider_for(api).create_instance(create_request())
+
+    attempts = 1 + len(fluence.RECOVERY_DELAYS)
+    assert len(api.made("GET", "/instances/by-idempotency-key")) == attempts
+    assert "gpustack-0123456789abcdef0123456789abcdef" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -946,3 +1083,75 @@ async def test_construct_user_data_fits_the_startup_script_limit():
     assert len(script.encode()) <= OFFER["capabilities"]["startupScriptMaxBytes"]
     # Fluence runs a shell script, so the cloud-config header must be gone.
     assert not script.lstrip().startswith("#cloud-config")
+
+
+# --------------------------------------------------------------------------
+# bootstrap follows the chosen OS image
+# --------------------------------------------------------------------------
+
+
+async def format_user_data(os_image):
+    user_data = await FluenceProviderClient(
+        api_key=KEY, base_url=BASE
+    ).construct_user_data(
+        server_url="https://gpustack.test",
+        token="registration-token",
+        image_name="gpustack/gpustack:latest",
+        os_image=os_image,
+        worker_name="pool-3-abc",
+    )
+    return user_data.format()
+
+
+@pytest.mark.asyncio
+async def test_cuda_docker_image_needs_no_driver_and_no_docker_package():
+    script = await format_user_data("ubuntu-24.04-cuda12.8-docker")
+
+    assert "nvidia-ctk runtime configure" in script
+    assert "docker.io" not in script
+    assert "cuda-toolkit" not in script
+    assert "sleep 30; reboot" not in script
+
+
+@pytest.mark.asyncio
+async def test_cuda_image_without_docker_gets_docker_installed():
+    script = await format_user_data("ubuntu-22.04-cuda12.4")
+
+    assert "docker.io" in script
+    assert "cuda-toolkit" not in script
+
+
+@pytest.mark.asyncio
+async def test_plain_image_gets_the_driver_installed_before_the_runtime_is_set_up():
+    script = await format_user_data("debian-12")
+
+    assert "docker.io" in script
+    assert "cuda-toolkit" in script
+    assert "nvidia-ctk runtime configure" in script
+    assert script.index("cuda-toolkit") < script.index("nvidia-ctk runtime configure")
+    assert "sleep 30; reboot" in script
+
+
+@pytest.mark.asyncio
+async def test_no_image_assumes_the_default_is_cuda_ready_ubuntu():
+    script = await format_user_data("")
+
+    assert "nvidia-ctk runtime configure" in script
+    assert "cuda-toolkit" not in script
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("os_image", ["almalinux-9", "rocky-9", "weird"])
+async def test_an_image_the_setup_cannot_handle_is_refused(os_image):
+    with pytest.raises(ValueError, match="not supported"):
+        await format_user_data(os_image)
+
+
+@pytest.mark.asyncio
+async def test_every_ubuntu_or_debian_offer_image_stays_within_the_script_limit():
+    limit = OFFER["capabilities"]["startupScriptMaxBytes"]
+    for os_image in OFFER["osImages"]:
+        if os_image.split("-")[0] not in ("ubuntu", "debian"):
+            continue
+        script = await format_user_data(os_image)
+        assert len(script.encode()) <= limit, os_image
