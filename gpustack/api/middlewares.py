@@ -415,12 +415,7 @@ class _ModelUsageResponder:
             elif not more_body:
                 # The stream ended without [DONE]; usage held from a finish
                 # chunk is still this request's only usage.
-                try:
-                    await _record_pending_stream_usage(self._request, self._operation)
-                except Exception as e:
-                    logger.error(
-                        "Error recording streamed usage (%s)", type(e).__name__
-                    )
+                await _record_pending_stream_usage(self._request, self._operation)
             await self._send(out_message)
             return
 
@@ -664,12 +659,18 @@ async def _record_streamed_image_usage(request: Request, status_code: int) -> No
 async def _record_pending_stream_usage(
     request: Request, operation: OperationEnum
 ) -> None:
-    """Record finish-chunk usage that no trailing usage chunk superseded."""
+    """Record finish-chunk usage that no trailing usage chunk superseded.
+
+    A metering failure is logged and never breaks the client's stream.
+    """
     usage = getattr(request.state, "pending_stream_usage", None)
     if usage is None:
         return
     request.state.pending_stream_usage = None
-    await record_model_usage(request, usage, operation)
+    try:
+        await record_model_usage(request, usage, operation)
+    except Exception as e:
+        logger.error("Error recording streamed usage (%s)", type(e).__name__)
 
 
 def _track_streamed_images(request: Request, data: str) -> None:

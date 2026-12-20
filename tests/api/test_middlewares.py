@@ -1178,6 +1178,22 @@ async def test_stream_usage_chunk_quoting_data_field_is_recorded(monkeypatch):
     assert payload["choices"][0]["delta"]["content"] == "prefix data: suffix"
 
 
+@pytest.mark.asyncio
+async def test_failed_pending_usage_record_still_forwards_done(monkeypatch):
+    record = AsyncMock(side_effect=RuntimeError("db down"))
+    monkeypatch.setattr(middlewares, "record_model_usage", record)
+    usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    raw = (
+        _chat_chunk_line("Hi", finish_reason="stop", usage=usage) + b"data: [DONE]\n\n"
+    )
+
+    request, out = await _process_chat_chunk(raw)
+
+    record.assert_awaited_once()
+    assert out.endswith(b"data: [DONE]\n\n")
+    assert request.state.stream_done
+
+
 def _stream_usage(completion_tokens):
     return {
         "prompt_tokens": 10,
