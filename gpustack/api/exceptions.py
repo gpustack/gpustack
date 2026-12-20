@@ -20,7 +20,9 @@ HTTP_422_UNPROCESSABLE = (
 
 
 class HTTPException(Exception):
-    def __init__(
+    # B042 also rejects keyword arguments, and callers pass the keyword-only
+    # ``log_level``. Handlers read the attributes below, not ``args``.
+    def __init__(  # noqa: B042
         self,
         status_code: int,
         reason: str,
