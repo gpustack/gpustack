@@ -243,19 +243,95 @@ async def test_draft_weights_affect_single_gpu_admission(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "backend,algorithm,draft",
+    "backend,params,config",
     [
-        ("vLLM", "mtp", None),
-        ("vLLM", "ngram", None),
-        ("SGLang", None, "org/draft"),
-        ("Custom", "eagle3", "org/draft"),
+        ("vLLM", ['--speculative-config={"model":"org/draft"}'], None),
+        (
+            "vLLM",
+            ["--speculative_config.model", "org/draft"],
+            SpeculativeConfig(enabled=False, draft_model="org/disabled"),
+        ),
+        (
+            "vLLM",
+            [
+                "--speculative-config.model=org/draft",
+                '--speculative-config={"model":"org/ignored"}',
+            ],
+            None,
+        ),
+        (
+            "SGLang",
+            [
+                "--speculative-algorithm=EAGLE3",
+                "--speculative-draft-model=org/ignored",
+                "--speculative-draft-model-path=org/draft",
+            ],
+            None,
+        ),
+        (
+            "SGLang",
+            ["--speculative-draft-model", "org/draft"],
+            SpeculativeConfig(enabled=True, algorithm="eagle3"),
+        ),
     ],
 )
-async def test_no_draft_lookup_when_engine_does_not_load_one(backend, algorithm, draft):
+async def test_backend_parameters_can_supply_the_draft(backend, params, config):
+    model = deployment(backend, backend_parameters=params, speculative_config=config)
+    sizes = {model.model_source_key: 14 * GIB, "org/draft": 6 * GIB}
+    async with mock_async_session() as session:
+        with (
+            patch("gpustack.utils.model_source.get_catalog_draft_models") as catalog,
+            patch(
+                "gpustack.policies.utils.get_model_weight_size",
+                side_effect=lambda source, token: sizes[source.model_source_key],
+            ),
+        ):
+            assert await estimate_model_vram(model, session=session) == 26 * GIB
+    catalog.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend,algorithm,draft,params",
+    [
+        ("vLLM", "mtp", None, None),
+        ("vLLM", "ngram", None, []),
+        ("SGLang", None, "org/draft", None),
+        ("Custom", "eagle3", "org/draft", None),
+        (
+            "vLLM",
+            None,
+            None,
+            [
+                '--speculative-config={"model":"org/ignored"}',
+                '--speculative-config={"method":"mtp"}',
+            ],
+        ),
+        (
+            "vLLM",
+            None,
+            None,
+            [
+                '--speculative-config={"model":"org/ignored"}',
+                "--speculative-config.method=ngram",
+            ],
+        ),
+        ("SGLang", None, None, ["--speculative-draft-model=org/ignored"]),
+        ("SGLang", "ngram", None, ["--speculative-draft-model=org/ignored"]),
+        ("SGLang", None, "org/ignored", ["--speculative-algorithm=EAGLE3"]),
+        ("Custom", None, None, ["--speculative-config.model=org/ignored"]),
+    ],
+)
+async def test_no_draft_lookup_when_engine_does_not_load_one(
+    backend, algorithm, draft, params
+):
     model = deployment(
         backend,
-        speculative_config=SpeculativeConfig(
-            enabled=True, algorithm=algorithm, draft_model=draft
+        backend_parameters=params,
+        speculative_config=(
+            SpeculativeConfig(enabled=True, algorithm=algorithm, draft_model=draft)
+            if algorithm or draft
+            else None
         ),
     )
     with (
