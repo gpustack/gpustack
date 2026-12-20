@@ -100,8 +100,17 @@ async def get_model_routes(
     name: str = None,
     search: str = None,
     categories: Optional[List[str]] = Query(None, description="Filter by categories."),
+    model_id: Optional[int] = None,
+    provider_id: Optional[int] = None,
 ):
+    """Filter management routes by a referenced model or provider on list requests."""
+    if model_id is not None and provider_id is not None:
+        raise InvalidException(message="Specify either model_id or provider_id.")
+    if params.watch and (model_id is not None or provider_id is not None):
+        raise InvalidException(message="Target filters are not supported with watch.")
     return await _get_model_routes(
+        model_id=model_id,
+        provider_id=provider_id,
         ctx=ctx,
         params=params,
         name=name,
@@ -309,6 +318,20 @@ def _state_conditions(
     return []
 
 
+def _target_conditions(model_id: Optional[int], provider_id: Optional[int]) -> list:
+    if model_id is None and provider_id is None:
+        return []
+    target_filter = (
+        ModelRouteTarget.model_id == model_id
+        if model_id is not None
+        else ModelRouteTarget.provider_id == provider_id
+    )
+    route_ids = select(ModelRouteTarget.route_id).where(
+        col(ModelRouteTarget.deleted_at).is_(None), target_filter
+    )
+    return [col(ModelRoute.id).in_(route_ids)]
+
+
 async def _get_model_routes(
     params: ModelRouteListParams,
     name: str = None,
@@ -321,6 +344,8 @@ async def _get_model_routes(
     ctx: Optional[TenantContext] = None,
     include_grants: bool = False,
     include_owner_prefix: bool = False,
+    model_id: Optional[int] = None,
+    provider_id: Optional[int] = None,
 ):
     fuzzy_fields = {}
     if search:
@@ -427,6 +452,7 @@ async def _get_model_routes(
             conditions = build_category_conditions(session, target_class, categories)
             extra_conditions.append(or_(*conditions))
 
+        extra_conditions.extend(_target_conditions(model_id, provider_id))
         extra_conditions.extend(_state_conditions(target_class, state))
 
         result = await target_class.paginated_by_query(
