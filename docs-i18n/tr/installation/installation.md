@@ -42,6 +42,8 @@ sudo docker logs -f gpustack
 
 Sunucu açıldığında, GPUStack kullanıcı arayüzüne erişmek için tarayıcıda `http://your_host_ip` öğesini açın.
 
+İlk giriş ekranındaki komut, Docker Compose kapsayıcı adı olan `gpustack-server` değerini kullanır. Yukarıdaki `docker run` örneğini kullandıysanız bu adı `gpustack` ile değiştirin. Farklı bir ad seçtiyseniz `docker ps` çıktısındaki sunucu kapsayıcısının adını veya kimliğini kullanın.
+
 Kullanıcı adı `admin` ve varsayılan şifreyle giriş yapın. İlk şifreyi şununla alın:
 
 ```bash
