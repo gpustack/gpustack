@@ -5,6 +5,7 @@ Connection Managers - Handle tunnel connections lifecycle
 
 import asyncio
 import logging
+import re
 import urllib.parse
 import uuid
 from typing import Optional, Dict, TYPE_CHECKING, Union, Protocol
@@ -378,9 +379,15 @@ class RemoteConnectionManager:
     Only supports TCP connections. Unix socket targets will raise an error.
     """
 
-    def __init__(self, peer_address: str, proxy_port: int):
+    def __init__(
+        self, peer_address: str, proxy_port: int, *, proxy_token: Optional[str] = None
+    ):
+        # Allow visible ASCII, including the colon in a SYSTEM API key.
+        if proxy_token is not None and not re.fullmatch(r"[!-~]+", proxy_token):
+            raise ValueError("Invalid peer proxy token")
         self.peer_address = peer_address
         self.proxy_port = proxy_port
+        self._proxy_token = proxy_token
 
     async def connect(
         self,
@@ -411,24 +418,27 @@ class RemoteConnectionManager:
             self.peer_address, self.proxy_port
         )
 
-        # For HTTP CONNECT method, we need to send CONNECT request to the proxy
-        # The proxy will then connect to the target
-        connect_request = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"
-        writer.write(connect_request.encode())
-        await writer.drain()
+        try:
+            request = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
+            if self._proxy_token is not None:
+                request += f"Proxy-Authorization: Bearer {self._proxy_token}\r\n"
+            writer.write((request + "\r\n").encode())
+            await writer.drain()
 
-        # Read response from proxy
-        response = await reader.read(4096)
-        response_str = response.decode('utf-8', errors='ignore')
-
-        # Check if proxy accepted the connection
-        if not response_str.startswith("HTTP/1.1 200 "):
-            logger.error(
-                f"[RemoteConnectionManager] Proxy rejected connection: {response_str}"
-            )
+            # Leave any tunnel data buffered. Only expose the status code:
+            # the peer's error response could reflect the credential.
+            response = await reader.readuntil(b"\r\n\r\n")
+            status = re.match(rb"HTTP/1\.1 ([0-9]{3}) ", response)
+            if not status:
+                raise ConnectionError("Invalid peer proxy response")
+            if status[1] != b"200":
+                raise ConnectionError(
+                    f"Proxy connection failed: HTTP/1.1 {status[1].decode()}"
+                )
+        except BaseException:
             writer.close()
             await writer.wait_closed()
-            raise Exception(f"Proxy connection failed: {response_str}")
+            raise
 
         logger.trace(
             f"[RemoteConnectionManager] Connected to {target} via remote proxy"
