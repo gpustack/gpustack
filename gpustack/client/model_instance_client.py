@@ -1,3 +1,5 @@
+from typing import Optional
+
 from gpustack.api.exceptions import raise_if_response_error
 from gpustack.schemas.model_revisions import PDExecutionConfig
 from gpustack.schemas.models import (
@@ -25,6 +27,28 @@ class ModelInstanceClient(GeneratedModelInstanceClient):
         )
         raise_if_response_error(response)
         return ModelInstancePublic.model_validate(response.json())
+
+    def delete_if_placed(
+        self,
+        id: int,
+        worker_id: int,
+        worker_ip: Optional[str],
+        worker_ifname: Optional[str],
+    ) -> None:
+        """Delete the instance only while it keeps the given placement.
+
+        Raises:
+            PreconditionFailedException: The instance has been placed again.
+        """
+        response = self._client.get_httpx_client().delete(
+            f"{self._url}/{id}",
+            params={
+                "worker_id": worker_id,
+                "worker_ip": worker_ip or "",
+                "worker_ifname": worker_ifname or "",
+            },
+        )
+        raise_if_response_error(response)
 
     def get_pd_execution_config(self, id: int) -> PDExecutionConfig:
         response = self._client.get_httpx_client().get(

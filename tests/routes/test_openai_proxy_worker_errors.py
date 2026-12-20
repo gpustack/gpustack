@@ -39,9 +39,9 @@ from gpustack.api.middlewares import (
     RequestTimeMiddleware,
 )
 from gpustack.routes import openai as openai_route
-from gpustack.schemas.config import GatewayModeEnum
 from gpustack.server import app as server_app, worker_request
 from gpustack.server.app import create_app
+from gpustack.schemas.config import GatewayModeEnum, ModelInstanceProxyModeEnum
 from gpustack.server.services import RouteTargetResolution
 from tests.utils.mock import mock_async_session
 
@@ -103,6 +103,8 @@ def _stub_pipeline(monkeypatch):
         port=8080,
         advertise_address=None,
         token="worker-token",
+        proxy_mode=ModelInstanceProxyModeEnum.WORKER,
+        proxy_address=None,
         get_proxy_address=lambda: None,
     )
     monkeypatch.setattr(openai_route, "async_session", lambda: mock_async_session())
@@ -137,6 +139,7 @@ def _stub_pipeline(monkeypatch):
     monkeypatch.setattr(
         openai_route.WorkerService, "get_by_id", AsyncMock(return_value=worker)
     )
+    return worker
 
 
 def _patch_http_session(request, monkeypatch, *, response=None, error=None):
@@ -354,9 +357,19 @@ def test_internal_benchmark_proxy_keeps_trace_context():
     assert headers == request.headers
 
 
-async def _proxy(monkeypatch, *, status_code=None, body=b"", error=None, headers=None):
+async def _proxy(
+    monkeypatch,
+    *,
+    status_code=None,
+    body=b"",
+    error=None,
+    headers=None,
+    worker_overrides=None,
+):
     request = _request()
-    _stub_pipeline(monkeypatch)
+    worker = _stub_pipeline(monkeypatch)
+    for key, value in (worker_overrides or {}).items():
+        setattr(worker, key, value)
     _patch_http_session(
         request,
         monkeypatch,
@@ -367,6 +380,7 @@ async def _proxy(monkeypatch, *, status_code=None, body=b"", error=None, headers
         ),
         error=error,
     )
+    _proxy.session = request.app.state.http_client
     return await openai_route.proxy_request_by_model(
         request=request, user=SimpleNamespace(id=1)
     )
@@ -512,3 +526,73 @@ async def test_disconnect_cancels_non_streaming_worker_request(monkeypatch, phas
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+_TUNNEL = ModelInstanceProxyModeEnum.TUNNEL
+_PROXY_URL = "http://127.0.0.1:30079"
+
+
+def _tunnel_worker(address):
+    return SimpleNamespace(
+        id=1,
+        name="worker-a",
+        ip="10.0.0.1",
+        port=8080,
+        advertise_address=None,
+        token="worker-token",
+        proxy_mode=_TUNNEL,
+        proxy_address=address,
+        get_proxy_address=lambda: address,
+    )
+
+
+@pytest.mark.asyncio
+async def test_tunnel_worker_without_tunnel_fails_fast(monkeypatch):
+    """A tunnel-mode worker is unroutable from the server, so with no tunnel
+    the request is refused at once instead of dialing its address."""
+    monkeypatch.setattr(
+        openai_route.Worker, "one_by_id", AsyncMock(return_value=_tunnel_worker(None))
+    )
+    with pytest.raises(ServiceUnavailableException):
+        await _proxy(
+            monkeypatch,
+            status_code=200,
+            worker_overrides={"proxy_mode": _TUNNEL, "proxy_address": None},
+        )
+
+    _proxy.session.request.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_stale_cached_tunnel_worker_uses_current_tunnel(monkeypatch):
+    """A cached worker row from before the tunnel reconnected must not stop
+    the request: the current address is read back and the request goes
+    through the tunnel."""
+    monkeypatch.setattr(
+        openai_route.Worker,
+        "one_by_id",
+        AsyncMock(return_value=_tunnel_worker(_PROXY_URL)),
+    )
+    dropped = AsyncMock()
+    monkeypatch.setattr(openai_route, "delete_cache_by_key", dropped)
+
+    response = await _proxy(
+        monkeypatch,
+        status_code=200,
+        body=b"{}",
+        worker_overrides={"proxy_mode": _TUNNEL, "proxy_address": None},
+    )
+
+    assert response.status_code == 200
+    assert _proxy.session.request.call_args.kwargs["proxy"] == _PROXY_URL
+    dropped.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_worker_connect_is_bounded(monkeypatch):
+    """Generation may run long, but reaching the worker may not."""
+    await _proxy(monkeypatch, status_code=200, body=b"{}")
+
+    timeout = _proxy.session.request.call_args.kwargs["timeout"]
+    assert timeout.sock_connect is not None
+    assert timeout.sock_connect < timeout.total

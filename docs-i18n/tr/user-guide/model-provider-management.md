@@ -83,6 +83,12 @@ Görsel yanıtları satır içi base64 yerine `data[].url` —— 24 saat geçer
 4. Sağlayıcı için `Name` ve `Route Targets` rotasını gerektiği gibi değiştirin.
 5. `Save` düğmesine tıklayın.
 
+## Sağlayıcı Yetkilendirme Hatalarını Tanılama { #diagnose-upstream-authorization-errors }
+
+Sağlayıcıya yönlendirilen bir istek HTTP `502 Bad Gateway` ile sonuçlandığında hata GPUStack'ten değil, model sağlayıcısından kaynaklanıyor olabilir. Örneğin ağ geçidi, sağlayıcıdan gelen HTTP `403` yanıtını, yanıt gövdesini koruyarak `502` olarak bildirebilir.
+
+Yeniden denemeye karar vermeden önce ağ geçidi günlüklerinde `upstream_auth_error_remapped` kaydını ve `original_status` alanını kontrol edin. Özgün durum kodu sağlayıcının yetkilendirmeyi reddettiğini gösteriyorsa sağlayıcı kimlik bilgilerini, yapılandırılan modele erişim iznini ve sağlayıcı tarafındaki erişim kısıtlamalarını kontrol edin. Bağlantı testinin başarılı olması, tek tek çıkarım isteklerinin reddedilmeyeceği anlamına gelmez.
+
 ## Sağlayıcıyı Düzenle { #edit-provider }
 
 1. `Providers` Sayfasına gidin.

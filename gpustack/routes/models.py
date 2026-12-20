@@ -77,6 +77,7 @@ from gpustack.schemas.models import (
     get_engine_version,
     ModelListParams,
     RoleNameEnum,
+    SourceEnum,
     shared_cache_service_ids_by_role,
     require_backend_family,
 )
@@ -141,6 +142,11 @@ from gpustack.schemas.models import (
 from gpustack.routes.plugins.decision_service.providers import (
     assert_model_routes_accept_contract,
 )
+from gpustack.utils.model_meta import (
+    has_heterogeneous_serving_backends,
+    merge_observed_model_meta,
+    strip_backend_context_meta,
+)
 from gpustack.schemas.model_revisions import ModelRevision
 from gpustack.schemas.pd_mode_resolution import PDDeploymentPlan
 from gpustack.server.pd.plan_commit import (
@@ -198,7 +204,12 @@ from gpustack.utils.command import find_parameter
 from gpustack.utils.export_limits import attachment_headers, sanitize_filename
 from gpustack.utils.convert import safe_int
 from gpustack.utils.gpu import parse_gpu_id
-from gpustack.utils.inference_backend import load_model_backend_families
+from gpustack.schemas.models import RequestPriorityModeEnum
+from gpustack.utils.inference_backend import (
+    load_model_backend_families,
+    load_model_backend_seeds,
+)
+from gpustack.utils.command import BackendSeed
 from gpustack.routes.model_common import (
     ModelStateFilterEnum,
     build_category_conditions,
@@ -212,7 +223,12 @@ from gpustack.utils.grafana import (
     model_monitoring_dashboard_params,
     resolve_grafana_base_url,
 )
-from gpustack.utils.lora_model_source import lora_route_name_for
+from gpustack.utils.lora_model_source import (
+    lora_entry_to_model_source,
+    lora_route_name_for,
+    lora_source_matches_base_model,
+    normalized_lora_list,
+)
 from gpustack.server.pd.router_membership import router_worker_ips
 from gpustack.utils.model_instance_workers import (
     is_motor_metrics_router,
@@ -839,7 +855,13 @@ def _is_schedule_pause_only_update(
         exclude={"paused"}
     ):
         return False
-    fields = model_in.model_fields_set - {"replicas", "scaling_schedule"}
+    return _unchanged_model_settings(model_in, stored, {"replicas", "scaling_schedule"})
+
+
+def _unchanged_model_settings(
+    model_in: ModelSpecBase, stored: Model, ignored_fields: Set[str]
+) -> bool:
+    fields = model_in.model_fields_set - ignored_fields
     if (
         not is_custom_backend(model_in.backend)
         and model_in.image_name
@@ -849,7 +871,24 @@ def _is_schedule_pause_only_update(
         # An unchanged image selects the runtime; clearing its unused catalog
         # version does not change the deployment's placement configuration.
         fields.discard("backend_version")
-    return all(getattr(model_in, field) == getattr(stored, field) for field in fields)
+    # A null request-only field such as pd_plan_commit matches its absence in storage.
+    return all(
+        getattr(model_in, field) == getattr(stored, field, None) for field in fields
+    )
+
+
+def _is_manual_stop_only_update(
+    model_in: ModelSpecBase, stored: Optional[Model], effective: ModelSpecBase
+) -> bool:
+    """Allow stopping an unchanged deployment with legacy LoRA settings."""
+    return (
+        isinstance(model_in, ModelUpdate)
+        and stored is not None
+        and "replicas" in model_in.model_fields_set
+        and model_in.replicas == 0
+        and not (effective.scaling_schedule and effective.scaling_schedule.enabled)
+        and _unchanged_model_settings(model_in, stored, {"replicas"})
+    )
 
 
 def _validate_gpu_selector_conflicts(effective: ModelSpecBase) -> None:
@@ -922,6 +961,24 @@ def _validate_manual_dp_config(
     return enabled
 
 
+def _validate_request_priority_mode(
+    model: ModelSpecBase,
+    *,
+    backend_families: Optional[Mapping[str, str]] = None,
+    backend_seeds: Optional[Mapping[Tuple[str, Optional[str]], BackendSeed]] = None,
+) -> None:
+    """Refuse a ``request_priority_mode`` no engine parameter could put right.
+
+    Judged on the merged deployment, like every other check here, and ahead
+    of the custom-backend shortcut: a backend the gateway cannot translate a
+    priority for is exactly the case this has to refuse.
+    """
+    from gpustack.gateway.utils import request_priority_problems
+
+    for problem in request_priority_problems(model, backend_families, backend_seeds):
+        raise BadRequestException(message=problem)
+
+
 async def validate_model_in(
     session: SessionDep,
     model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
@@ -939,12 +996,28 @@ async def validate_model_in(
     # merged state rather than against the handful of fields it happened to
     # send. Absent on create, where there is nothing to merge.
     effective = effective_model_spec(model_in, stored)
+    # Resolved whatever the caller preloaded: the seeded commands are read
+    # in the same scope below.
+    owner = stored.owner_principal_id if stored is not None else owner_principal_id
     if backend_families is None:
-        owner = stored.owner_principal_id if stored is not None else owner_principal_id
         backend_families = await load_model_backend_families(
             session, effective, owner, cached=False
         )
     family = get_backend_family(effective, backend_families)
+    # Read only where the gateway would: a deployment on OFF has the
+    # gateway translate nothing, and nothing is loaded for it.
+    mode = getattr(effective, "request_priority_mode", None)
+    backend_seeds = (
+        await load_model_backend_seeds(session, effective, owner, cached=False)
+        if mode in tuple(RequestPriorityModeEnum)
+        and mode != RequestPriorityModeEnum.OFF
+        else None
+    )
+    _validate_request_priority_mode(
+        effective,
+        backend_families=backend_families,
+        backend_seeds=backend_seeds,
+    )
     _default_distributed_inference(model_in, effective, family, stored)
     generic_custom = is_custom_backend(effective.backend) and family not in (
         BackendEnum.VLLM,
@@ -952,7 +1025,7 @@ async def validate_model_in(
     )
     manual_dp = _validate_manual_dp_config(effective, backend_family=family)
     # API responses use short LoRA names; compare their stored form when
-    # deciding whether a request only pauses an unchanged deployment.
+    # deciding whether a request only stops an unchanged deployment.
     if not generic_custom:
         validate_and_normalize_lora_list(model_in)
 
@@ -975,6 +1048,12 @@ async def validate_model_in(
     )
 
     if not pause_only:
+        if canonical_builtin_backend_name(family) in (
+            BackendEnum.VLLM,
+            BackendEnum.SGLANG,
+            BackendEnum.ASCEND_MINDIE,
+        ) and not _is_manual_stop_only_update(model_in, stored, effective):
+            _validate_lora_sources(effective)
         _validate_gpu_selector_conflicts(effective)
         if effective.gpu_type_selector is not None:
             await validate_gpu_type_selector(session, effective, cluster_id=cluster_id)
@@ -1108,6 +1187,27 @@ def _default_distributed_inference(
     else:
         model_in.distributed_inference_across_workers = value
         effective.distributed_inference_across_workers = value
+
+
+def _validate_lora_sources(model: ModelSpecBase) -> None:
+    """Require valid adapter sources distinct from the base model."""
+    for entry in normalized_lora_list(model):
+        try:
+            adapter = lora_entry_to_model_source(entry)
+        except ValueError as exc:
+            raise BadRequestException(message=str(exc)) from exc
+        if lora_source_matches_base_model(adapter, model):
+            distinct_field = (
+                "local path"
+                if adapter.source == model.source == SourceEnum.LOCAL_PATH
+                else "source"
+            )
+            raise BadRequestException(
+                message=(
+                    f"LoRA adapter '{entry.lora_name}' must use a different {distinct_field} "
+                    "from the base model."
+                )
+            )
 
 
 def validate_and_normalize_lora_list(
@@ -1708,7 +1808,7 @@ def _drop_local_only_cache_knobs(declarations: List[_CacheDeclaration]) -> None:
     into host memory, and only a "local" cache has one. In "shared" mode the
     cache is a separate service with its own memory, which both worker
     backends say outright by returning before they apply either knob —
-    `vllm.py`'s `_set_lmcache_env` never sets `LMCACHE_MAX_LOCAL_CPU_SIZE`,
+    `vllm.py` never passes `cpu_bytes_to_use_per_rank` in shared mode,
     `sglang.py` never passes `--hicache-ratio`.
 
     Left on the row they are not merely inert. The scheduler books host RAM
@@ -3238,6 +3338,55 @@ async def update_model(
         )
 
 
+# The words an engine is finally started with. Under a priority mode other
+# than OFF these decide whether it schedules by priority, so a change to any
+# of them restarts the deployment: the gateway reads the saved words while a
+# running instance keeps the old ones, and vLLM refuses a priority it was not
+# started for.
+_ENGINE_COMMAND_FIELDS = (
+    "backend",
+    "backend_version",
+    "backend_parameters",
+    "run_command",
+)
+
+
+def _engine_command_changed(before: Dict[str, Any], model_in: ModelUpdate) -> bool:
+    """Whether the edit changes what an engine of the deployment is started
+    with, at the top level or in any role.
+
+    A disaggregated deployment is entered through its router, which only
+    forwards, so each role's own words start its own engine. Roles are
+    replaced wholesale by an edit that names them, so a role's field is
+    compared however it got there: an override dropped with the rewrite
+    changes the engine's command like one edited in place does.
+
+    An empty string and an unset command are the same words to the engine,
+    and ``deployment_spec`` normalizes away the empty -- except a role's
+    ``backend_parameters``, where the two differ: unset inherits the
+    deployment's parameters and an empty list clears them, so a role moving
+    from one to the other changes the engine's command too.
+    """
+    if any(
+        field in model_in.model_fields_set
+        and (before.get(field) or None) != (getattr(model_in, field) or None)
+        for field in _ENGINE_COMMAND_FIELDS
+    ):
+        return True
+    if "roles" not in model_in.model_fields_set or model_in.roles is None:
+        return False
+    stored = {role.get("name"): role for role in before.get("roles") or []}
+    for role in model_in.roles:
+        prior = stored.get(role.name) or {}
+        for field in _ENGINE_COMMAND_FIELDS:
+            old, new = prior.get(field), getattr(role, field, None)
+            if field != "backend_parameters":
+                old, new = old or None, new or None
+            if old != new:
+                return True
+    return False
+
+
 async def save_model_update(
     session: AsyncSession,
     ctx: TenantContext,
@@ -3268,6 +3417,29 @@ async def save_model_update(
         )
         latest = None if is_system else await ensure_baseline(session, model)
         before = deployment_spec(model) if latest is not None else None
+        if (
+            before is not None
+            and "request_priority_mode" in model_in.model_fields_set
+            and before.get("request_priority_mode")
+            != model_in.request_priority_mode.value
+        ):
+            # The mode reaches the engine's command. An instance started
+            # under the old mode and a gateway translating under the new one
+            # disagree in a way that fails requests -- vLLM refuses a priority
+            # it was not started for -- so the change restarts, rather than
+            # leaving the gateway ahead of the members until each is retired.
+            restart = True
+        if (
+            before is not None
+            and before.get("request_priority_mode") != RequestPriorityModeEnum.OFF.value
+            and _engine_command_changed(before, model_in)
+        ):
+            # The same disagreement, from the other side: with the mode on, an
+            # edit to the engine's command may turn priority scheduling on or
+            # off while the gateway begins translating from the saved words.
+            # A disaggregated deployment is entered through its router, so
+            # each role's own words start its own engine and count too.
+            restart = True
         stopped = model.replicas == 0
         disables_pd = _disables_pd(model, model_in)
         planned = not disables_pd and bool(
@@ -3375,7 +3547,8 @@ async def _save_pd_worker_metadata(
             message="The Worker has no member of this PD execution."
         )
     if "meta" in update.model_fields_set:
-        async with _pd_worker_metadata_lock(model.id):
+        model_id = model.id
+        async with _pd_worker_metadata_lock(model_id):
             if _is_sqlite_session(session):
                 # SQLite ignores SELECT ... FOR UPDATE, so serialize concurrent
                 # worker reporters in-process and re-read the latest committed meta.
@@ -3383,7 +3556,7 @@ async def _save_pd_worker_metadata(
                 fresh = (
                     await session.exec(
                         select(Model)
-                        .where(Model.id == model.id)
+                        .where(Model.id == model_id)
                         .execution_options(populate_existing=True)
                     )
                 ).one_or_none()
@@ -3393,7 +3566,11 @@ async def _save_pd_worker_metadata(
             current_meta = model.meta or {}
             observations = dict(update.meta or {})
             observations.pop(DECISION_IMAGE_INPUT_META_KEY, None)
-            metadata = {**current_meta, **observations}
+            metadata = merge_observed_model_meta(
+                current_meta,
+                observations,
+                replace_context_keys=not has_heterogeneous_serving_backends(model),
+            )
             if metadata != current_meta:
                 await ModelService(session).update(
                     model, {"meta": metadata}, auto_commit=False
@@ -3707,6 +3884,10 @@ async def _apply_model_update(
 
     model_in.model_fields_set.discard("pd_plan_commit")
     await ModelService(session).update(model, model_in, auto_commit=False)
+    if backend_switched and model.meta:
+        cleaned_meta = strip_backend_context_meta(model.meta)
+        if cleaned_meta != model.meta:
+            model.meta = cleaned_meta
     # Same contract as the create path: an update is the one write that can
     # change the deployment's category or serving backend after creation,
     # and existing rows created before the contract existed heal here too

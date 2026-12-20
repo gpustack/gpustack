@@ -49,6 +49,10 @@ class _Provider:
         self.deleted = True
 
 
+def _session() -> SimpleNamespace:
+    return SimpleNamespace(commit=AsyncMock(), rollback=AsyncMock())
+
+
 def _decision_config() -> TypesafeConfig:
     return TypesafeConfig.model_validate(
         {
@@ -73,8 +77,11 @@ def _stubs(monkeypatch):
         "seen": seen,
     }
 
-    async def provider_by_id(session, id, for_update=False, options=None):
+    async def provider_by_id(session, id, for_update=False, options=None, **kwargs):
         return state["provider"]
+
+    async def provider_targets(session, field, value, for_update=False, **kwargs):
+        return []
 
     async def all_policies(session, fields=None):
         rows = list(state["policies"])
@@ -102,6 +109,7 @@ def _stubs(monkeypatch):
     state["target_route_ids"] = target_route_ids
 
     monkeypatch.setattr(route_module.ModelProvider, "one_by_id", provider_by_id)
+    monkeypatch.setattr(route_module.ModelRouteTarget, "all_by_field", provider_targets)
     monkeypatch.setattr(route_module.CapabilityPolicy, "all_by_fields", all_policies)
     monkeypatch.setattr(route_module.ModelRoute, "all_by_fields", all_routes)
     monkeypatch.setattr(
@@ -130,17 +138,17 @@ async def test_delete_blocked_only_when_decision_routes_reference(_stubs, config
 
     if config_kind == "decision":
         with pytest.raises(BadRequestException) as exc:
-            await route_module.delete_model_provider(session=None, ctx=None, id=7)
+            await route_module.delete_model_provider(session=_session(), ctx=None, id=7)
         assert "my-route" in str(vars(exc.value).get("message", ""))
         assert not state["provider"].deleted
     else:
-        await route_module.delete_model_provider(session=None, ctx=None, id=7)
+        await route_module.delete_model_provider(session=_session(), ctx=None, id=7)
         assert state["provider"].deleted
 
 
 @pytest.mark.asyncio
 async def test_decision_provider_without_references_deletes(_stubs):
-    await route_module.delete_model_provider(session=None, ctx=None, id=7)
+    await route_module.delete_model_provider(session=_session(), ctx=None, id=7)
     assert _stubs["provider"].deleted
 
 
@@ -151,7 +159,7 @@ async def test_deleting_a_decision_target_refreshes_its_routes(_stubs):
     image declaration refreshed after it -- not at their next write."""
     _stubs["target_route_ids"][7] = [3, 1]
 
-    await route_module.delete_model_provider(session=None, ctx=None, id=7)
+    await route_module.delete_model_provider(session=_session(), ctx=None, id=7)
 
     assert _stubs["provider"].deleted
     assert _stubs["seen"]["refreshed"] == [3, 1]
@@ -164,7 +172,7 @@ async def test_deleting_a_plain_provider_refreshes_nothing(_stubs):
     _stubs["provider"].config = {"type": "openai"}
     _stubs["target_route_ids"][7] = [3]
 
-    await route_module.delete_model_provider(session=None, ctx=None, id=7)
+    await route_module.delete_model_provider(session=_session(), ctx=None, id=7)
 
     assert _stubs["provider"].deleted
     assert _stubs["seen"].get("refreshed") == []
@@ -183,7 +191,7 @@ async def test_a_failed_refresh_does_not_fail_the_delete(_stubs, monkeypatch, ca
         route_module, "refresh_routes_decision_image_input", failing_refresh
     )
     _stubs["target_route_ids"][7] = [3]
-    session = SimpleNamespace(rollback=AsyncMock())
+    session = _session()
 
     await route_module.delete_model_provider(session=session, ctx=None, id=7)
 
@@ -198,7 +206,7 @@ async def test_soft_deleted_policy_does_not_block_delete(_stubs):
     longer pins the provider: it must not show up as a live reference."""
     _stubs["policies"].append(_Policy(route_id=3, provider_id=7, deleted=True))
     _stubs["routes"][3] = _Route(3, "my-route")
-    await route_module.delete_model_provider(session=None, ctx=None, id=7)
+    await route_module.delete_model_provider(session=_session(), ctx=None, id=7)
     assert _stubs["provider"].deleted
 
 
@@ -215,7 +223,7 @@ async def test_reference_lookup_is_scoped_to_the_caller(_stubs, monkeypatch):
         lambda ctx, model: ["OWNED-BY-CALLER"],
     )
     with pytest.raises(BadRequestException):
-        await route_module.delete_model_provider(session=None, ctx=None, id=7)
+        await route_module.delete_model_provider(session=_session(), ctx=None, id=7)
     conditions = _stubs["seen"]["extra_conditions"]
     assert "OWNED-BY-CALLER" in conditions
     assert _stubs["provider"].deleted is False

@@ -67,7 +67,7 @@ GPUStack は、デプロイ済みの基盤 LLM に複数の LoRA アダプター
 
 ## 手順 2：LoRA アダプターの呼び出し { #step-2-invoke-a-lora-adapter }
 
-デプロイ後、GPUStack は各 LoRA アダプターに `<base-model-name>:<adapter-name>` 形式のモデルルートを作成します。この例では基盤の `qwen3-8b` と、`qwen3-8b:devops`、`qwen3-8b:medical` の 3 ルートになります。`Model Routes` ページでは基盤モデルのルートと並び、識別しやすい `LoRA` バッジが付きます。
+デプロイ後、GPUStack は各 LoRA アダプターに `<base-model-name>:<adapter-name>` 形式のモデルルートを作成します。この例では基盤の `qwen3-8b` と、`qwen3-8b:devops`、`qwen3-8b:medical` の 3 ルートになります。`Model Routes` ページでは基盤モデルのルートと並び、識別しやすい `LoRA` バッジが付きます。各 LoRA ルートは基盤モデルと同じ組織に属します。`default` 以外の組織では、その組織の他のモデルルートと同様に組織の接頭辞を付けて呼び出します（例：`team-a/qwen3-8b:devops`）。
 
 ![基盤ルートと 2 つの LoRA アダプタールートの一覧](../assets/tutorials/serving-with-lora-adapters/3-model-routes-list.png)
 
@@ -101,13 +101,17 @@ curl http://<your-gpustack-server>/v1/chat/completions \
 
 `<your-gpustack-server>` をサーバーアドレス、`<your-api-key>` を `API Keys` ページで作ったキーに置き換えます。`"model": "qwen3-8b"` を指定すると、アダプターなしの基盤モデルを使います。
 
+!!! note "以前のバージョンからアップグレードする場合"
+
+    アップグレード後、`default` 以外の組織のデプロイにある既存の LoRA ルートは、それぞれそのデプロイの組織に移動し、`<organization-name>/<base-model-name>:<adapter-name>` の形式で呼び出します（例：`team-a/qwen3-8b:devops`）。接頭辞のない `<base-model-name>:<adapter-name>` では、そのルートに到達しなくなります。ルートにそのデプロイ以外のターゲットがある場合や、デプロイの組織に同じ名前のモデルルートがすでにある場合、アップグレードはそのルートを移動せず、接頭辞のない名前で引き続き呼び出せます。後者の場合は警告 `LoRA model route <id> ('<route-name>') keeps its current owner` をログに記録します。クライアントを変更する前に、アップグレード時のログでこの警告を確認し、ルートがデプロイの組織の `Model Routes` ページに表示されていることを確認してください。移動したルートについてのみ、組織の接頭辞付きの名前を送信するようクライアントの設定を更新し、`Allowed models` に制限され、その一覧に接頭辞のない名前を含む API キーを確認してください。アップグレードは API キーを変更しないため、その名前を組織の接頭辞付きの名前に置き換えてください。置き換えないと、それらのキーはアダプターにアクセスできなくなります。
+
 ## 手順 3：LoRA アダプターの管理 { #step-3-manage-lora-adapters }
 
 デプロイ後にも LoRA の設定を調整できます。
 
 - **追加**：デプロイ済みモデルを編集・保存します。すでに `Running` のインスタンスでは、再起動後に新しいアダプターがマウント・提供されます。
 - **削除**：モデル設定から該当項目を削除します。使用する `Running` インスタンスがなくなったら、対応するモデルルートを自動削除します。
-- **名前の競合**：異なる基盤モデルのアダプターが同じモデルルート名になる場合、保存は競合エラーで拒否されます。どちらかのアダプターを改名してください。
+- **名前の競合**：モデルルート名は組織内で一意です。同じ組織の異なる基盤モデルのアダプターが同じモデルルート名になる場合、保存は競合エラーで拒否されます。どちらかのアダプターを改名してください。他の組織では同じ基盤モデル名とアダプター名を使用できます。
 
 
 ## バックエンドの互換性と制限 { #backend-compatibility-limits }

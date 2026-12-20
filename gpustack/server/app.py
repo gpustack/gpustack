@@ -1,5 +1,6 @@
+import asyncio
 from functools import partial
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
 import logging
 from pathlib import Path
@@ -22,9 +23,13 @@ from gpustack.routes import ui
 from gpustack.routes.routes import api_router, inference_router
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.server.assistant_mcp import AssistantMCP
+from gpustack.server.worker_tunnel import start_worker_tunnel_release_watcher
+from gpustack.server.db import async_session
+from gpustack.schemas.workers import Worker
 from gpustack.utils.forwarded import ForwardedHostPortMiddleware
 from gpustack.security import JWTManager
 from gpustack.gateway.utils import worker_websocket_connect_callback
+from gpustack.websocket_proxy.message import RegisteredClientInfo
 from gpustack.websocket_proxy.message_server import MessageServerHandler
 
 
@@ -89,16 +94,27 @@ def create_app(cfg: Config) -> FastAPI:
                 # Managed ingest must have valid credentials before serving requests.
                 ingest_client = _tempo_http_client(cfg.get_trace_tls_dir())
                 app.state.tempo_ingest_client = ingest_client
-            async with (
-                assistant_mcp.run(),
-                inference_tracing(
-                    cfg.effective_trace_otlp_endpoint if native_inference else None,
-                    "server",
-                    tls_dir=cfg.get_trace_tls_dir(),
-                ) as tracer,
-            ):
-                app.state.inference_tracer = tracer
-                yield
+            tunnel_release = start_worker_tunnel_release_watcher(
+                app.state.message_server_handler
+            )
+            try:
+                async with (
+                    assistant_mcp.run(),
+                    inference_tracing(
+                        cfg.effective_trace_otlp_endpoint if native_inference else None,
+                        "server",
+                        tls_dir=cfg.get_trace_tls_dir(),
+                    ) as tracer,
+                ):
+                    app.state.inference_tracer = tracer
+                    yield
+            finally:
+                # Joined, not just cancelled: unsubscribing from the event
+                # bus happens in the watcher's own cleanup, and a subscriber
+                # left behind would keep receiving releases for a stopped app.
+                tunnel_release.cancel()
+                with suppress(asyncio.CancelledError):
+                    await tunnel_release
         finally:
             app.state.inference_tracer = None
             if ingest_client is not None:
@@ -180,9 +196,29 @@ def create_app(cfg: Config) -> FastAPI:
             proxy_address=cfg.get_proxy_url(),
         ),
         callback_on_disconnect=worker_websocket_connect_callback,
+        registration_guard=worker_is_registered,
     )
 
     return app
+
+
+async def worker_is_registered(client: Optional[RegisteredClientInfo]) -> bool:
+    """Whether the worker behind a tunnel connection still exists.
+
+    The guard for ``MessageServerHandler``. A deleted worker's process may
+    keep running and reconnect its tunnel; with its row gone (or soft
+    deleted) the registration is refused, so it cannot take back the address
+    a replacement worker needs.
+    """
+    if client is None:
+        return False
+    async with async_session() as session:
+        # worker_uuid is not unique: a soft-deleted row can share it with the
+        # worker that registered again. Any live row is enough.
+        workers = await Worker.all_by_field(
+            session=session, field="worker_uuid", value=str(client.client_id)
+        )
+    return any(worker.deleted_at is None for worker in workers)
 
 
 def _load_extension_plugins(app: FastAPI, cfg: Config):

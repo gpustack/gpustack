@@ -53,6 +53,10 @@ no prompts, the run fails before sending benchmark requests.
 2. Find the benchmark you want to view.
 3. Click the benchmark name to view the results and configurations snapshot.
 
+If a Prefill or Decode engine logs HTTP 403 for `/v1/chat/completions/render`
+during a PD benchmark, check the original `/v1/chat/completions` result
+separately. See [HTTP 403 on render requests](pd-disaggregation.md#http-403-on-render-requests).
+
 ## Saved monitoring
 
 GPUStack saves monitoring for new benchmarks in its server database. This is the embedded PostgreSQL database by default, or the database configured with `--database-url`. The **Stages and Monitoring** view can replay the available curves for the full benchmark and individual measured phases after deployment resources are gone. An archive can be partial if source metrics were incomplete. Viewers authorized to access the archived hardware details can see the compressed size alongside the save status. Benchmark results remain available without an archive.

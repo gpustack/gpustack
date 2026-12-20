@@ -1,4 +1,4 @@
-"""``--external-auth-provider-name`` plumbing: flag, environment variable and
+"""External auth plumbing: flag, environment variable and
 config-file key must all reach ``Config``.
 
 The ``/auth/config`` tests build a ``Config`` by hand, so they stay green even
@@ -64,3 +64,14 @@ def test_flag_beats_config_file():
 
 def test_unset_leaves_the_option_out():
     assert OPTION not in _config_data([])
+
+
+def test_oidc_pkce_is_opt_in(monkeypatch):
+    monkeypatch.delenv("GPUSTACK_OIDC_PKCE", raising=False)
+    assert "oidc_pkce" not in _config_data([])
+    assert _config_data(["--oidc-pkce"])["oidc_pkce"] is True
+    assert _config_data([], {"oidc_pkce": True})["oidc_pkce"] is True
+    monkeypatch.setenv("GPUSTACK_OIDC_PKCE", "true")
+    assert _config_data([])["oidc_pkce"] is True
+    monkeypatch.setenv("GPUSTACK_OIDC_PKCE", "false")
+    assert _config_data([])["oidc_pkce"] is False

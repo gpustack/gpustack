@@ -4,7 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from asyncmy.constants.ER import LOCK_WAIT_TIMEOUT
@@ -127,6 +127,86 @@ async def test_scheduler_subscribes_to_creation_and_cpu_recovery_without_replay(
             assert captured_kwargs.get("replay_existing") is False
             # Bootstrap scan must have run at least once before the live loop.
             assert mock_enqueue.await_count >= 1
+        finally:
+            forever.set()
+            await _stop_task(task)
+
+
+@pytest.mark.asyncio
+async def test_restarted_scheduler_starts_its_cycle_and_periodic_job_once():
+    scheduler = Scheduler(SimpleNamespace(cache_dir=None), check_interval=180)
+    subscriptions = 0
+    resubscribed = asyncio.Event()
+    forever = asyncio.Event()
+
+    async def fake_subscribe(*args, **kwargs):
+        nonlocal subscriptions
+        subscriptions += 1
+        if subscriptions == 1:
+            raise OSError("database unavailable")
+        resubscribed.set()
+        await forever.wait()
+        yield  # pragma: no cover
+
+    with (
+        patch(
+            "gpustack.scheduler.scheduler.ModelInstance.subscribe",
+            side_effect=fake_subscribe,
+        ),
+        patch.object(scheduler, "_schedule_cycle", AsyncMock()) as schedule_cycle,
+        patch.object(
+            scheduler, "_enqueue_pending_instances", AsyncMock()
+        ) as enqueue_pending,
+        patch("gpustack.scheduler.scheduler.AsyncIOScheduler") as periodic,
+    ):
+        with pytest.raises(OSError):
+            await scheduler.start()
+        task = asyncio.create_task(scheduler.start())
+        try:
+            await asyncio.wait_for(resubscribed.wait(), timeout=2)
+            schedule_cycle.assert_called_once()
+            periodic.assert_called_once()
+            assert enqueue_pending.await_count == 2
+        finally:
+            forever.set()
+            await _stop_task(task)
+
+
+@pytest.mark.asyncio
+async def test_restarted_scheduler_retries_a_periodic_job_that_failed_to_start():
+    scheduler = Scheduler(SimpleNamespace(cache_dir=None), check_interval=180)
+    subscribed = asyncio.Event()
+    forever = asyncio.Event()
+
+    async def fake_subscribe(*args, **kwargs):
+        subscribed.set()
+        await forever.wait()
+        yield  # pragma: no cover
+
+    failing = MagicMock()
+    failing.start.side_effect = RuntimeError("periodic job failed to start")
+    working = MagicMock()
+
+    with (
+        patch(
+            "gpustack.scheduler.scheduler.ModelInstance.subscribe",
+            side_effect=fake_subscribe,
+        ),
+        patch.object(scheduler, "_schedule_cycle", AsyncMock()) as schedule_cycle,
+        patch.object(scheduler, "_enqueue_pending_instances", AsyncMock()),
+        patch(
+            "gpustack.scheduler.scheduler.AsyncIOScheduler",
+            side_effect=[failing, working],
+        ),
+    ):
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(scheduler.start(), timeout=2)
+        task = asyncio.create_task(scheduler.start())
+        try:
+            await asyncio.wait_for(subscribed.wait(), timeout=2)
+            working.add_job.assert_called_once()
+            working.start.assert_called_once()
+            schedule_cycle.assert_called_once()
         finally:
             forever.set()
             await _stop_task(task)

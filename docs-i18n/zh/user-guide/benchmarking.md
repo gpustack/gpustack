@@ -41,6 +41,8 @@ GPUStack 可以对运行中的模型实例执行基准测试。基准测试由 W
 2. 找到要查看的基准测试。
 3. 单击基准测试名称，查看结果和配置快照。
 
+如果 PD 基准测试期间 Prefill 或 Decode 引擎的日志显示 `/v1/chat/completions/render` 返回 HTTP 403，请单独检查原始 `/v1/chat/completions` 请求的结果。详见[渲染请求返回 HTTP 403](pd-disaggregation.md#http-403-on-render-requests)。
+
 ## 已保存的监控 { #saved-monitoring }
 
 GPUStack 将新建基准测试的监控数据存入 Server 数据库。默认使用内置 PostgreSQL，也可通过 `--database-url` 配置数据库。即使部署资源已移除，仍可在「阶段与监控」回看整场和各测点已有的曲线。源指标不全时，归档可能只覆盖一部分。拥有归档硬件详情查看权限的用户可在保存状态旁看到压缩后的大小。基准测试结果可独立查看。

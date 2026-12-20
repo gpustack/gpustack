@@ -28,12 +28,11 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Coroutine, Dict, Generator, List, Optional, Tuple, TYPE_CHECKING
 
-from fastapi import FastAPI, Request
-
-from gpustack.config.config import Config
-
 if TYPE_CHECKING:
+    from fastapi import FastAPI, Request
+
     from gpustack.api.exceptions import HTTPException
+    from gpustack.config.config import Config
     from gpustack.server.coordinator import Coordinator
     from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -136,8 +135,8 @@ class PluginContext:
     name: str
     """Entry-point name of the owning plugin."""
 
-    app: FastAPI
-    cfg: Config
+    app: "FastAPI"
+    cfg: "Config"
 
     plugin_cls: Optional[type] = None
     """The plugin class this context was created for. Core plumbing —
@@ -200,7 +199,7 @@ class Plugin:
     # Legacy shape only — the preferred shape overrides build_coordinator.
     coordinator: Optional["Coordinator"] = None
 
-    def __init__(self, app: FastAPI, cfg: Config) -> None:
+    def __init__(self, app: "FastAPI", cfg: "Config") -> None:
         pass
 
     def async_tasks(self) -> List[Coroutine[Any, Any, Any]]:
@@ -342,7 +341,12 @@ class Plugin:
     ) -> None:
         """Apply a policy at the moment a request authenticates.
 
-        Called once when authentication settles — at the end of
+        Local and SSO logins call this hook only after resolving an active
+        user, before group sync or session issuance. Failed credential
+        checks during login do not trigger it. SSO callbacks translate
+        policy errors into the usual login failure redirect.
+
+        For request authentication, the hook runs at the end of
         ``authenticate_request``, and on the inference gateway path of
         ``authenticate_gateway_asserted_identity``, for identities the
         gateway verified itself — on success and on failure alike. On

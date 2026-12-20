@@ -16,13 +16,14 @@ from gpustack.server.db import get_session
 
 DATES = {"start_date": "2026-01-01", "end_date": "2026-01-02"}
 
-# Logs check worker membership first. Motor compares the launch generation,
-# and request traces filter Tempo spans.
+# Conditional deletion compares the locked instance's placement. Logs check
+# membership first, Motor compares generations, and traces filter Tempo spans.
 NON_SQL_FILTERS = {
-    ("/v2/model-instances/{id}/logs", "worker_id"),
-    ("/v2/model-instances/{id}/logs/download", "worker_id"),
-    ("/v2/model-instances/{id}/router-launch-config", "pd_revision_id"),
-    ("/v2/models/{id}/request-traces", "instance_id"),
+    ("delete", "/v2/model-instances/{id}", "worker_id"),
+    ("get", "/v2/model-instances/{id}/logs", "worker_id"),
+    ("get", "/v2/model-instances/{id}/logs/download", "worker_id"),
+    ("get", "/v2/model-instances/{id}/router-launch-config", "pd_revision_id"),
+    ("get", "/v2/models/{id}/request-traces", "instance_id"),
 }
 
 
@@ -45,7 +46,10 @@ def _database_id_queries():
         for method, operation in operations.items():
             for param in operation.get("parameters", []):
                 name = param["name"]
-                if _integer_id_query(param) and (path, name) not in NON_SQL_FILTERS:
+                if (
+                    _integer_id_query(param)
+                    and (method, path, name) not in NON_SQL_FILTERS
+                ):
                     yield method.upper(), re.sub(r"\{[^}]+\}", "1", path), name
 
 

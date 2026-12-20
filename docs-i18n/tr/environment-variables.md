@@ -52,6 +52,15 @@ Bu ortam değişkenleri genellikle üçüncü taraf hizmet entegrasyonları içi
 | --- | --- | --- | --- |
 | `GPUSTACK_DEBUG_ENABLE_TRACEMALLOC` | Başlangıçta Python bellek ayırma izlemeyi etkinleştirir. `--debug` seçeneğinden bağımsızdır; izleme CPU ve bellek yükünü artırır. Değişiklikten sonra GPUStack yeniden başlatılmalıdır. | `false` | Server ve Worker |
 
+### Yerleşik Prometheus { #built-in-prometheus }
+
+| Değişken | Açıklama | Varsayılan | Uygulandığı yer |
+| --- | --- | --- | --- |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_TIME` | Metriklerin en uzun saklama süresi, örneğin `90d` (`--storage.tsdb.retention.time`). | (boş) | Sunucu |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_SIZE` | Metrikler için depolama sınırı, örneğin `80GB` (`--storage.tsdb.retention.size`). | (boş) | Sunucu |
+
+Bu değişkenleri sunucu konteynerinde ayarlayıp konteyneri yeniden başlatın. Boş değerler için ilgili bayrak iletilmez. Her iki sınır da ayarlandığında Prometheus ilk ulaşılan sınırı uygular. Ön yazma günlüğü ve geçici dosyalar için diskte yer bırakın.
+
 ### Veritabanı Yapılandırması { #database-configuration }
 
 | Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
@@ -71,8 +80,9 @@ Bu ortam değişkenleri genellikle üçüncü taraf hizmet entegrasyonları içi
 | `GPUSTACK_PROXY_TIMEOUT_SECONDS`               | Saniye cinsinden temsili çıkarım isteğinde mutlak tavan. | `1800`  | Sunucu ve Çalışan |
 | `GPUSTACK_LOG_STREAM_TIMEOUT_SECONDS` | Çalışana gönderilen canlı günlük isteğinin saniye cinsinden toplam zaman aşımı. Model örnekleri, benchmark'lar ve KV Cache için geçerlidir. `0`, toplam süre sınırını kaldırır; çıktısı olmayan boşta kalmış akışlar yine de `GPUSTACK_PROXY_TIMEOUT_SECONDS` (varsayılan `1800`) sonunda zaman aşımına uğrar. | `GPUSTACK_PROXY_TIMEOUT_SECONDS` (varsayılan `1800`) | Sunucu |
 | `GPUSTACK_PROXY_TTFT_TIMEOUT_SECONDS`          | Bir akış yanıtının ilk parçası için saniyeler içinde beklemede geri durdurma. Sıralamayı ve önceden doldurmayı kapsar, böylece cömert kalır. | `300`   | Sunucu ve Çalışan |
-| `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | Bir akış yanıtı başladıktan sonra parçalar arasındaki saniye cinsinden maksimum boşluk. Gövdesi yalnızca sona ulaşan akışsız bir yanıta hiçbir zaman uygulanmaz. | `60`    | Sunucu ve Çalışan |
+| `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | Bir akış yanıtı başladıktan sonra parçalar arasındaki saniye cinsinden maksimum boşluk. Gövdesi yalnızca sona ulaşan akışsız bir yanıta hiçbir zaman uygulanmaz. Bazı arka uçlar uzun bir araç çağrısı argümanı üretilirken hiçbir veri göndermez; bu yüzden çok küçük olmamalıdır. `0` denetimi kapatır ve yalnızca `GPUSTACK_PROXY_TIMEOUT_SECONDS` geçerli kalır. | `300`  | Sunucu ve Çalışan |
 | `GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS` | Higress'in upstream bağlantı havuzundaki boşta kalma zaman aşımı, saniye cinsinden. İstek süresiyle ilgili değildir: boşta kalan bağlantıları kapatır, isteğin süresini sınırlamaz. | `3`     | Sunucu |
+| `GPUSTACK_TUNNEL_COALESCE_MS` | Çalışanın, bir tünel oturumunun yanıtında sonraki parçayı okumadan önce milisaniye cinsinden bekleme süresi; art arda gelen parçalar tek bir tünel mesajı olarak gönderilir. Akış yanıtına grup başına en fazla bu kadar gecikme ekler; sessizlikten sonraki ilk parça hiçbir zaman geciktirilmez. Yalnızca tünel proxy modundaki çalışanlar için geçerlidir. `0` devre dışı bırakır. | `5` | Çalışan |
 | `GPUSTACK_TCP_CONNECTOR_LIMIT`                 | HTTP istemcisi TCP bağlayıcı sınırı. | `1000`  | Sunucu ve Çalışan |
 | `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | Başlangıçta GPUStack'in yapılandırılmış port aralıklarını `/proc/sys/net/ipv4/ip_local_reserved_ports` dosyasına yazmayı atlar. Ana makine rezervasyonu zaten yönetiyorsa veya aralıkların ayrılması geçici port havuzunu tüketecekse kullanın. | `false` | İşçi |
 
@@ -174,6 +184,7 @@ Bir ağ geçidi eklentisinin **inside** yapılandırmasıyla sonuçlanan ayarlar
 
 | Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | ---------- |
+| `GPUSTACK_MODEL_CATALOG_SOURCE` | Yerleşik katalog ve resmî OTA kataloğu için model kaynağını seçer. Bağlantı denetimlerini atlamak için `modelscope` veya `huggingface` değerini kullanın. `auto` modunda sunucu yalnızca ModelScope’a erişebildiğinde ve Hugging Face’e erişemediğinde ModelScope’u seçer. `--model-catalog-file` ile belirtilen dosya yerleşik katalogdan önceliklidir. | `auto` | Sunucu |
 | `GPUSTACK_BOOTSTRAP_WITH_EMBEDDED_SOURCES` | Her içerik türünü (model kataloğu, topluluk arka uçları, yerleşik arka uç sürümleri, önbellek sağlayıcıları) yayınlanan belgeler yerine gömülü içeriğine getirin, böylece OTA sunucusundan hiçbir şey alınmaz. Bu sadece başlangıç ​​noktasını belirler: Daha sonra hizmete sunulan bir tür orada kalır. OTA sunucusuna ulaşılamadığında veya içeriğin kurulu sürüme sabitlenmesinde kullanışlıdır. | `false` (`true` geliştirme yapısında; boş bir değer ayarlanmamış olarak sayılır) | Sunucu |
 
 ### Zamanlayıcı Yapılandırması { #scheduler-configuration }

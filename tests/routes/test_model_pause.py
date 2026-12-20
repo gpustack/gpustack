@@ -138,6 +138,58 @@ def unavailable_placement(boundary, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('full', [False, True])
+@pytest.mark.parametrize('mode', ['manual', 'disabled_schedule', 'scheduled'])
+@pytest.mark.parametrize(
+    'adapter',
+    [
+        LoraListEntry(
+            lora_name='scheduled:adapter',
+            source='local_path',
+            local_path='/models/base',
+            lora_repo_name='/models/adapter',
+        ),
+        LoraListEntry(lora_name='scheduled:adapter', source='unknown'),
+        None,
+    ],
+    ids=['same-local-path', 'unknown-source', 'no-lora'],
+)
+async def test_stop_preserves_unchanged_legacy_lora(
+    unavailable_placement, full, mode, adapter
+):
+    session, ctx, updates, _, _ = unavailable_placement
+    model = deployment(
+        source=SourceEnum.LOCAL_PATH,
+        local_path='/models/base',
+        replicas=4,
+        scaling_schedule=(
+            None if mode == 'manual' else schedule(enabled=mode == 'scheduled')
+        ),
+        lora_list=[adapter] if adapter else None,
+    )
+    values = {'replicas': 0, 'pd_plan_commit': None}
+    if mode == 'scheduled':
+        values['scaling_schedule'] = schedule(paused=True)
+    if full:
+        values = {**ModelPublic.model_validate(model).model_dump(), **values}
+    else:
+        values |= {
+            'name': model.name,
+            'source': model.source,
+            'local_path': model.local_path,
+        }
+    incoming = ModelUpdate.model_validate(values)
+
+    await routes._apply_model_update(session, ctx, model, incoming)
+
+    assert model.replicas == 0
+    assert model.lora_list == ([adapter] if adapter else None)
+    assert 'pd_plan_commit' not in updates[-1]
+    if mode == 'scheduled':
+        assert model.scaling_schedule.paused
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('full', [False, True])
 @pytest.mark.parametrize('placement', ['manual', 'pool'])
 @pytest.mark.parametrize('lora', [False, True])
 @pytest.mark.parametrize('runtime', ['catalog', 'image', 'image_reported_version'])
@@ -209,6 +261,7 @@ async def test_pause_preserves_unavailable_placement(
         'lora_repo',
         'image',
         'backend_version',
+        'pd_plan_commit',
     ],
 )
 async def test_pause_with_configuration_changes_still_validates_placement(
@@ -234,7 +287,11 @@ async def test_pause_with_configuration_changes_still_validates_placement(
             else None
         ),
     )
-    values = {'scaling_schedule': schedule(paused=True), 'replicas': 0}
+    values = {
+        'scaling_schedule': schedule(paused=True),
+        'replicas': 0,
+        'pd_plan_commit': None,
+    }
     if change == 'resume':
         values['scaling_schedule'] = schedule(paused=False)
     elif change == 'baseline':
@@ -251,6 +308,8 @@ async def test_pause_with_configuration_changes_still_validates_placement(
         values['image_name'] = 'vllm/vllm-openai:changed'
     elif change == 'backend_version':
         values['backend_version'] = 'changed-version'
+    elif change == 'pd_plan_commit':
+        values['pd_plan_commit'] = {'preview_token': 'preview'}
     elif change.startswith('lora_'):
         values['lora_list'] = [
             LoraListEntry(

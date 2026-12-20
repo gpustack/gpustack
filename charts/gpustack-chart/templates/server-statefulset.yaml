@@ -77,6 +77,12 @@ spec:
               value: 'true'
             - name: GPUSTACK_SERVICE_DISCOVERY_NAME
               value: "{{ .Release.Name }}-server-cluster-ip"
+            {{- if .Values.server.usageIngest.enabled }}
+            # The gateway reports usage to the ingest deployment, off this
+            # pod's event loop; see usage-ingest-deployment.yaml.
+            - name: GPUSTACK_USAGE_INGEST_ADDRESS
+              value: "{{ printf "%s-usage-ingest.%s.svc.%s:%v" .Release.Name .Release.Namespace .Values.clusterDomain .Values.server.usageIngest.port }}"
+            {{- end }}
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:

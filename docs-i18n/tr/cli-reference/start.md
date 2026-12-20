@@ -71,6 +71,9 @@ gpustack start [OPTIONS]
 | `--database-port` değer                          | `5432`                                           | Yerleşik PostgresSQL veritabanının portu. |
 | `--metrics-port` değer                           | `10161`                                          | Sunucu metriklerinin yayımlanacağı port. |
 | `--disable-metrics`                              | `False`                                          | Sunucu metriklerini devre dışı bırakır. |
+| `--usage-ingest-port` değer                       | `30081`                                          | Ağ geçidi kullanım alma servisinin bağlandığı port. |
+| `--usage-ingest-address` değer                    | (boş)                                            | Alma servisi bu ana makinenin dışında çalıştığında ağ geçidinin kullanım raporlarını gönderdiği `host:port` (örneğin Kubernetes'te bir Service). Belirtilmezse gömülü ağ geçidi için loopback servisi, aksi halde API sunucusu kullanılır. |
+| `--disable-usage-ingest`                         | `False`                                          | Ağ geçidi kullanım raporlarını ayrı bir alma servisi yerine API sunucusunda işler. |
 | `--disable-worker`                               | (boş)                                          | (KULLANIMDAN KALDIRILDI) GPUStack sunucusunun yerleşik worker'ını devre dışı bırakır. Yeni kurulumlarda varsayılan olarak yerleşik worker bulunmaz. Gerekirse '--enable-worker' ile etkinleştirin. İki bayrak da ayarlanmazsa geriye uyumluluk için v2.0.1 öncesindeki eski kurulumlarda yerleşik worker varsayılan olarak etkinleştirilir. |
 | `--enable-worker`                                | `False`                                          | GPUStack sunucusunun yerleşik worker'ını etkinleştirir. |
 | `--bootstrap-password` değer                     | Otomatik oluşturulur.                                  | Varsayılan yönetici kullanıcısının ilk parolası. |
@@ -96,6 +99,7 @@ gpustack start [OPTIONS]
 | `--oidc-client-secret` değer                     | (boş)                                          | OpenID Connect istemci sırrı. |
 | `--oidc-redirect-uri` değer                      | (boş)                                          | OIDC uygulamanızda yapılandırılan yönlendirme URI'si. `<server-url>/auth/oidc/callback` olarak ayarlanmalıdır. |
 | `--external-auth-post-logout-redirect-key` değer | (boş)                                          | Farklı IdP'lerde oturum kapatma sonrası yönlendirme için kullanılan ortak parametre adı. Hem OIDC hem SAML için uygulanır. |
+| `--oidc-pkce`                                    | `False`                                          | OIDC ile giriş için `S256` yöntemiyle PKCE etkinleştirir. |
 | `--oidc-skip-userinfo`                           | `False`                                          | OIDC userinfo_endpoint isteğini atlar ve bilgileri doğrudan başlıktan ayrıştırmayı dener. |
 | `--oidc-use-userinfo`                            | (boş)                                          | [Kullanımdan kaldırıldı] Kimlik doğrulamadan sonra kullanıcı ayrıntılarını almak için UserInfo uç noktasını kullanır. |
 | `--saml-idp-server-url` değer                    | (boş)                                          | SAML kimlik sağlayıcısı sunucu URL'si. |

@@ -81,7 +81,7 @@ async def _run(monkeypatch, targets, ctx, lb_enabled=False):
     import gpustack.routes.plugins.fallback.plugin as plugin_mod
     import gpustack.routes.plugins.lb.reconciler as lb_rec
 
-    monkeypatch.setattr(plugin_mod, "_fallback_target_names", _has_targets(targets))
+    monkeypatch.setattr(plugin_mod, "_fallback_targets", _has_targets(targets))
 
     async def fake_lb_enabled(cfg, session, model_route):
         return lb_enabled
@@ -104,7 +104,7 @@ async def _run(monkeypatch, targets, ctx, lb_enabled=False):
 def _has_targets(targets):
     async def inner(ctx):
         return [
-            t.name
+            t
             for t in targets
             if t.fallback_status_codes and len(t.fallback_status_codes) > 0
         ]
@@ -221,6 +221,26 @@ class TestFallbackIngressAndFilter:
         assert fallback_ingress["extra_annotations"]
         (filter_call,) = filter_calls
         assert filter_call["ingress_name"] == "ai-route-route-1.internal"
+        assert filter_call["fallback_status_codes"] == ["5xx"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("fallback_codes", "expected_codes"),
+        [
+            (["4xx"], ["4xx"]),
+            (["5xx"], ["5xx"]),
+            (["5xx", "4xx"], ["4xx", "5xx"]),
+        ],
+    )
+    async def test_fallback_target_forwards_configured_status_codes(
+        self, monkeypatch, fallback_codes, expected_codes
+    ):
+        route, target = _route(fallback_codes=fallback_codes)
+        ctx = _Ctx(route, fallback_destinations=[(1, "m1", _Registry("s.static"))])
+        _, filter_calls = await _run(monkeypatch, [target], ctx)
+
+        (filter_call,) = filter_calls
+        assert filter_call["fallback_status_codes"] == expected_codes
 
     @pytest.mark.asyncio
     async def test_lb_enabled_reclaims_ingress_and_legacy_filter(self, monkeypatch):

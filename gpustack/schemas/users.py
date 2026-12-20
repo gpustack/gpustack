@@ -44,9 +44,12 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.common import ListParams, PaginatedList
 from gpustack.schemas.principals import (  # noqa: F401  re-exports
+    REQUEST_PRIORITY_MAX,
+    REQUEST_PRIORITY_MIN,
     AuthProviderEnum,
     Principal,
     PrincipalType,
+    RequestPriorityPolicyEnum,
 )
 from gpustack.security import PASSWORD_SPECIAL_CHARACTERS
 
@@ -138,6 +141,15 @@ class UserBase(SQLModel):
     )
     source: Optional[str] = Field(default=AuthProviderEnum.Local.value)
     require_password_change: bool = Field(default=False)
+    # Administrator-granted: absent from ``UserSelfUpdate`` so a user cannot
+    # raise their own share of the inference queues. The class is one of
+    # ``request_priority_classes``; ``None`` leaves the user without a
+    # priority. The policy decides how much of the queue the user's own API
+    # keys may choose for themselves within it.
+    request_priority_class_id: Optional[int] = None
+    request_priority_policy: RequestPriorityPolicyEnum = PField(
+        default=RequestPriorityPolicyEnum.DECREASE_ONLY
+    )
 
 
 class UserCreate(UserBase):
@@ -181,7 +193,7 @@ class UserUpdate(UserBase):
 
 class UserSelfUpdate(SQLModel):
     """Schema for users updating their own profile — excludes
-    privileged fields.
+    privileged fields, ``request_priority`` among them.
 
     Wire field name stays ``full_name``; persisted as ``display_name``
     on the Principal row (see :class:`UserBase` for the alias
@@ -249,6 +261,10 @@ class UserPublic(UserBase):
     id: int
     created_at: datetime
     updated_at: datetime
+    # For display, filled by the route: the name and value of the user's
+    # class, ``None`` without one.
+    request_priority_class_name: Optional[str] = None
+    request_priority: Optional[int] = None
 
 
 UsersPublic = PaginatedList[UserPublic]

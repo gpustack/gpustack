@@ -36,12 +36,12 @@ MAPPER_RULE_OWNER = "mapper"
 logger = logging.getLogger(__name__)
 
 
-async def _fallback_target_names(ctx: RouteReconcileContext) -> List[str]:
+async def _fallback_targets(ctx: RouteReconcileContext) -> List[ModelRouteTarget]:
     targets = await ModelRouteTarget.all_by_field(
         ctx.session, "route_id", ctx.model_route.id
     )
     return [
-        target.name
+        target
         for target in targets
         if target.deleted_at is None and bool(target.fallback_status_codes)
     ]
@@ -197,16 +197,27 @@ class FallbackPlugin(RoutePlugin):
         # the body. The declaration lingers as a warning instead — one
         # per reconcile pass, and a pass only runs on a route/target/
         # model row change, so a parked fallback model does not spam it.
-        declared = not ctx.event_is_delete and await _fallback_target_names(ctx)
-        has_fallback = bool(declared) and bool(ctx.fallback_destinations)
-        if declared and not has_fallback:
+        declared_targets = [] if ctx.event_is_delete else await _fallback_targets(ctx)
+        has_fallback = bool(declared_targets) and bool(ctx.fallback_destinations)
+        if declared_targets and not has_fallback:
             logger.warning(
                 "ModelRoute %s declares fallback status codes on %s but has no "
                 "active fallback destination; the fallback path stays disabled "
                 "until its target becomes ready",
                 ctx.model_route.name,
-                ", ".join(declared),
+                ", ".join(target.name for target in declared_targets),
             )
+        fallback_status_codes = (
+            sorted(
+                {
+                    code
+                    for target in declared_targets
+                    for code in (target.fallback_status_codes or [])
+                }
+            )
+            if has_fallback
+            else None
+        )
         fallback_event_type = EventType.UPDATED if has_fallback else EventType.DELETED
         fallback_name = mcp_handler.fallback_ingress_name(ctx.ingress_name)
         await mcp_handler.ensure_model_ingress(
@@ -228,6 +239,7 @@ class FallbackPlugin(RoutePlugin):
             ingress_name=ctx.ingress_name,
             namespace=ctx.cfg.get_namespace(),
             networking_istio_api=ctx.istio_networking_api,
+            fallback_status_codes=fallback_status_codes,
         )
 
 

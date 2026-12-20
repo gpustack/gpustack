@@ -1,4 +1,6 @@
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
 
 from gpustack.gateway import transformer_plugin
 from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
@@ -9,9 +11,12 @@ from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
     get_ingress_fallback_envoyfilter,
 )
 from gpustack.gateway.utils import (
+    ensure_fallback_filter,
     gpustack_fallback_path_header,
     gpustack_original_path_header,
 )
+from gpustack.schemas.model_routes import FallbackStatusEnum
+from gpustack.server.bus import EventType
 
 FALLBACK_PATH_VALUE_EXPR = f"%REQ({gpustack_original_path_header.upper()})%"
 
@@ -168,6 +173,142 @@ def test_get_ingress_fallback_envoyfilter_shape():
     policy = _redirect_policy(patch.patch.value)
     req_keys = [h["header"]["key"] for h in policy["request_headers_to_add"]]
     assert gpustack_fallback_path_header in req_keys
+
+
+@pytest.mark.parametrize(
+    ("codes", "expected_class"),
+    [
+        (["5xx"], "5xx"),
+        (["4xx"], "4xx"),
+        ([FallbackStatusEnum.ERROR_500], "5xx"),
+    ],
+)
+def test_get_4xx_5xx_fallback_value_single_status_class(codes, expected_class):
+    value = get_4xx_5xx_fallback_value(
+        "ai-route-route-41.internal",
+        fallback_status_codes=codes,
+    )
+    matcher = value["typed_per_filter_config"]["envoy.filters.http.custom_response"][
+        "value"
+    ]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+
+    # Envoy PredicateList (or_matcher) requires min_items: 2, so a single status
+    # class must emit single_predicate directly rather than wrapping in or_matcher.
+    status_pred, _not_lb = matcher["predicate"]["and_matcher"]["predicate"]
+    assert "or_matcher" not in status_pred
+    assert status_pred["single_predicate"]["value_match"] == {"exact": expected_class}
+    assert (
+        status_pred["single_predicate"]["input"]["name"] == f"{expected_class}_response"
+    )
+
+
+def test_get_4xx_5xx_fallback_value_both_classes_sorted_and_deduped():
+    value = get_4xx_5xx_fallback_value(
+        "ai-route-route-41.internal",
+        fallback_status_codes=["5xx", "4xx", "5xx"],
+    )
+    matcher = value["typed_per_filter_config"]["envoy.filters.http.custom_response"][
+        "value"
+    ]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+    status_or, _not_lb = matcher["predicate"]["and_matcher"]["predicate"]
+    classes = [
+        p["single_predicate"]["value_match"]["exact"]
+        for p in status_or["or_matcher"]["predicate"]
+    ]
+    assert classes == ["4xx", "5xx"]
+
+
+def test_get_4xx_5xx_fallback_value_single_exact_code():
+    # An exact code re-enters on that code alone, as a plain
+    # single_predicate: the LB drain triggers on the one connectivity
+    # code (NC/UF/UH synthesise under 503) without pulling deterministic
+    # application errors into a class. The local-reply discriminator is
+    # deliberately NOT used here -- it needs Envoy 1.38 and the bundled
+    # gateway ships 1.36, and an unknown typed_config NACKs the whole
+    # route patch; the drain default is scoped by pool composition instead
+    # (see sync_model_route_lb).
+    value = get_4xx_5xx_fallback_value(
+        "ai-route-route-41.internal",
+        fallback_status_codes=["503"],
+    )
+    matcher = value["typed_per_filter_config"]["envoy.filters.http.custom_response"][
+        "value"
+    ]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+    status_pred, _not_lb = matcher["predicate"]["and_matcher"]["predicate"]
+    assert "or_matcher" not in status_pred
+    assert status_pred["single_predicate"]["value_match"] == {"exact": "503"}
+    assert status_pred["single_predicate"]["input"]["typed_config"]["@type"].endswith(
+        "HttpResponseStatusCodeMatchInput"
+    )
+
+
+def test_get_4xx_5xx_fallback_value_class_and_exact_mixed():
+    value = get_4xx_5xx_fallback_value(
+        "ai-route-route-41.internal",
+        fallback_status_codes=["5xx", "404"],
+    )
+    matcher = value["typed_per_filter_config"]["envoy.filters.http.custom_response"][
+        "value"
+    ]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+    status_or, _not_lb = matcher["predicate"]["and_matcher"]["predicate"]
+    # sorted: "404" before "5xx"; each keeps its own input kind
+    by_type = [
+        p["single_predicate"]["input"]["typed_config"]["@type"].rsplit(".", 1)[1]
+        for p in status_or["or_matcher"]["predicate"]
+    ]
+    assert by_type == [
+        "HttpResponseStatusCodeMatchInput",
+        "HttpResponseStatusCodeClassMatchInput",
+    ]
+    exacts = [
+        p["single_predicate"]["value_match"]["exact"]
+        for p in status_or["or_matcher"]["predicate"]
+    ]
+    assert exacts == ["404", "5xx"]
+
+
+@pytest.mark.parametrize(
+    "bad_codes",
+    [[], ["999"], ["600"], ["4x"], ["5xx", "invalid"], ["5033"], ["0xx"]],
+)
+def test_get_4xx_5xx_fallback_value_rejects_empty_or_invalid_codes(bad_codes):
+    with pytest.raises(ValueError):
+        get_4xx_5xx_fallback_value(
+            "ai-route-route-41.internal",
+            fallback_status_codes=bad_codes,
+        )
+
+
+@pytest.mark.asyncio
+async def test_ensure_fallback_filter_updates_existing_filter_on_status_code_change():
+    existing = get_ingress_fallback_envoyfilter(
+        ingress_name="ai-route-route-4.internal",
+        namespace="gpustack",
+        extra_req_headers={gpustack_fallback_path_header: FALLBACK_PATH_VALUE_EXPR},
+        fallback_status_codes=["4xx", "5xx"],
+    )
+    api = MagicMock()
+    api.get_envoyfilter = AsyncMock(return_value=existing.model_dump())
+    api.edit_envoyfilter = AsyncMock()
+    api.create_envoyfilter = AsyncMock()
+
+    await ensure_fallback_filter(
+        event_type=EventType.UPDATED,
+        ingress_name="ai-route-route-4.internal",
+        namespace="gpustack",
+        networking_istio_api=api,
+        fallback_status_codes=["5xx"],
+    )
+
+    api.create_envoyfilter.assert_not_awaited()
+    api.edit_envoyfilter.assert_awaited_once()
+    updated = api.edit_envoyfilter.call_args.kwargs["body"]
+    matcher = updated.spec.configPatches[0].patch.value["typed_per_filter_config"][
+        "envoy.filters.http.custom_response"
+    ]["value"]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+    status_pred, _not_lb = matcher["predicate"]["and_matcher"]["predicate"]
+    assert "or_matcher" not in status_pred
+    assert status_pred["single_predicate"]["value_match"] == {"exact": "5xx"}
 
 
 def test_transformer_plugin_fallback_path_req_rules():

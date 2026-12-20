@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import aiohttp
 import pytest
 
 from gpustack.api.exceptions import ServiceUnavailableException
@@ -670,9 +671,15 @@ async def test_detail_resolves_unnamed_vllm_from_reported_resource_metadata(
 
 
 @pytest.mark.asyncio
-async def test_unavailable_tempo_does_not_report_empty_results():
-    with pytest.raises(ServiceUnavailableException):
-        await _trace_rows(_client({}, status=503))
+@pytest.mark.parametrize("failure", [None, aiohttp.ClientConnectionError, TimeoutError])
+async def test_unavailable_tempo_does_not_report_empty_results(failure):
+    client = _client({}, status=503)
+    if failure:
+        client.http.get.side_effect = failure
+    with pytest.raises(ServiceUnavailableException) as error:
+        await _trace_rows(client)
+    assert error.value.status_code == 503
+    assert error.value.details is None
 
 
 @pytest.mark.asyncio
@@ -1581,6 +1588,7 @@ async def test_oversized_trace_does_not_block_other_requests(monkeypatch, lookup
     with pytest.raises(ServiceUnavailableException) as error:
         await get_request_trace(client, "http://tempo", 42, "3", None)
     assert error.value.status_code == 503
+    assert error.value.details is None
 
 
 @pytest.mark.asyncio
@@ -1589,6 +1597,16 @@ async def test_oversized_search_response_still_fails_the_page(monkeypatch):
     with pytest.raises(ServiceUnavailableException) as error:
         await _trace_rows(_client({"traces": [_candidate(1, 101 * _NS)]}))
     assert error.value.status_code == 503
+    assert error.value.details == {"code": "trace_search_limit"}
+
+
+@pytest.mark.asyncio
+async def test_search_candidate_limit_reports_a_query_limit_error(monkeypatch):
+    monkeypatch.setattr(request_traces, "_MAX_SEARCH_LIMIT", 1)
+    with pytest.raises(ServiceUnavailableException) as error:
+        await _trace_rows(_client({"traces": [_candidate(1, 101 * _NS)]}))
+    assert error.value.status_code == 503
+    assert error.value.details == {"code": "trace_search_limit"}
 
 
 @pytest.mark.asyncio
@@ -1942,10 +1960,11 @@ async def test_large_page_searches_once_for_its_candidates():
 async def test_timeout_returns_only_finished_batches_and_resumes_after_them(
     monkeypatch, outcome
 ):
-    timeout = 0.2
+    timeout = 5.0
     monkeypatch.setattr(request_traces, "_TEMPO_QUERY_TIMEOUT", timeout)
     candidates = [_candidate(i, 102 * _NS + i) for i in range(25, 0, -1)]
     slow_ids = {f"{i:x}" for i in range(1, 16)}
+    slow_batch = {f"{i:x}" for i in range(15, 5, -1)}
     client = _paged_tempo_client(
         candidates,
         {
@@ -1957,9 +1976,24 @@ async def test_timeout_returns_only_finished_batches_and_resumes_after_them(
     )
     lookup = request_traces._exact_trace_candidate
     cancelled = set()
+    started_slow = set()
+    real_timeout = asyncio.timeout
+    page_timeout = None
+
+    def capture_timeout(delay):
+        nonlocal page_timeout
+        ctx = real_timeout(delay)
+        if page_timeout is None:
+            page_timeout = ctx
+        return ctx
+
+    monkeypatch.setattr(request_traces.asyncio, "timeout", capture_timeout)
 
     async def load(client, url, trace_id):
         if trace_id in slow_ids:
+            started_slow.add(trace_id)
+            if started_slow >= slow_batch and page_timeout is not None:
+                page_timeout.reschedule(asyncio.get_running_loop().time())
             try:
                 await asyncio.Future()
             finally:
@@ -1982,20 +2016,21 @@ async def test_timeout_returns_only_finished_batches_and_resumes_after_them(
             position=TracePagePosition(start=1, end=200, before=200),
             **options,
         ),
-        timeout=2,
+        timeout=5,
     )
     finished = [f"{i:x}" for i in range(25, 15, -1)]
     assert {
         call.kwargs["timeout"].total for call in client.http.get.call_args_list
     } == {timeout}
     assert [row.trace_id for row in first.items] == ([] if outcome else finished)
-    assert cancelled == {f"{i:x}" for i in range(15, 5, -1)}
+    assert cancelled == slow_batch
     position = TracePagePosition.model_validate_json(
         base64.urlsafe_b64decode(first.next_cursor)
     )
     assert position.boundary == (102 * _NS + 16, finished[-1])
     assert position.skipped == len(finished)
 
+    monkeypatch.setattr(request_traces.asyncio, "timeout", real_timeout)
     monkeypatch.setattr(request_traces, "_exact_trace_candidate", lookup)
     second = await search_request_trace_page(
         client, "http://tempo", 42, position=position, **options

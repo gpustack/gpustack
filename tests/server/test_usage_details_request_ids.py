@@ -11,6 +11,7 @@ day's requests, where an id or a single TTFT would mean nothing.
 import logging
 from contextlib import asynccontextmanager
 from datetime import datetime
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -74,7 +75,7 @@ async def session(monkeypatch):
         await s.commit()
 
         @asynccontextmanager
-        async def _session():
+        async def _session(bind=None):
             yield s
 
         monkeypatch.setattr("gpustack.server.metrics_collector.async_session", _session)
@@ -386,3 +387,26 @@ async def test_bulk_insert_covers_all_detail_columns_and_snapshot_keys(
     assert row.request_path == "/v1/images/generations"
     assert row.request_method == "POST"
     assert row.tags == {"app": "studio", "env": "prod"}
+
+
+@pytest.mark.asyncio
+async def test_rollup_write_lock_is_taken_only_when_rollups_are_written(
+    session, monkeypatch
+):
+    """Details are append-only, so a details-only flush needs no cross-process
+    lock; both lock paths run for exactly the transactions that upsert rollups."""
+    import gpustack.server.metrics_collector as mc
+
+    mysql_acquire = AsyncMock(return_value=None)
+    session_acquire = AsyncMock()
+    monkeypatch.setattr(mc, "acquire_mysql_rollup_lock", mysql_acquire)
+    monkeypatch.setattr(mc, "acquire_session_rollup_lock", session_acquire)
+    monkeypatch.setattr(mc, "release_rollup_lock", AsyncMock())
+
+    await store_usage_metrics([], [_metric(request_id="req-detail-only")])
+    mysql_acquire.assert_awaited_once_with(False)
+    session_acquire.assert_not_awaited()
+
+    await store_usage_metrics([_metric(request_id="req-rollup")], [])
+    mysql_acquire.assert_awaited_with(True)
+    session_acquire.assert_awaited_once()

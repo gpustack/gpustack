@@ -2,17 +2,14 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy.exc import SQLAlchemyError
 
 from gpustack.api.auth import get_current_user
-from gpustack.api.exceptions import register_handlers
 from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.observability.log_query import SystemLogEntry, SystemLogResponse
 from gpustack.routes import system_diagnostics
-from gpustack.routes.routes import management_router
 from gpustack.schemas.models import ModelInstanceStateEnum
 from gpustack.schemas.principals import OrgRole, PrincipalType
 from gpustack.schemas.workers import WorkerStateEnum
@@ -20,10 +17,9 @@ from gpustack.server.db import get_session
 
 
 @pytest.fixture
-def api(monkeypatch, config):
-    app = FastAPI()
-    register_handlers(app)
-    app.include_router(management_router)
+def api(management_app, monkeypatch, config):
+    app = management_app
+    monkeypatch.setattr(app, "dependency_overrides", {})
     user = SimpleNamespace(id=1, is_admin=True, kind=PrincipalType.USER)
     context = TenantContext(
         user=user, is_platform_admin=True, current_principal_id=None, org_role=None

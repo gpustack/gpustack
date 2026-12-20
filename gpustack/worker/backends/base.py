@@ -2446,7 +2446,7 @@ exec "$@"
         """
 
         backend_variant = None
-        service = model.backend.lower()
+        service = get_backend(model).lower()
         # A blank backend version means "Auto", same as None. Legacy/migrated data
         # and API clients can store "", which would otherwise be used as an exact
         # version filter and match no runner at all.

@@ -53,6 +53,7 @@ from gpustack.schemas.links import (
     ModelInstanceModelFileLink,
 )
 from gpustack.utils.name import bounded_follower_name
+from gpustack.utils.recipes import SPECULATIVE_ALGORITHM_PATTERN
 from gpustack.utils.command import find_parameter, find_bool_parameter
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.schemas.model_routes import (
@@ -104,6 +105,15 @@ class CategoryEnum(str, Enum):
 class PlacementStrategyEnum(str, Enum):
     SPREAD = "spread"
     BINPACK = "binpack"
+
+
+class RequestPriorityModeEnum(str, Enum):
+    """How the gateway hands a caller's request priority to an engine."""
+
+    OFF = "OFF"
+    AUTO = "AUTO"
+    INCREASE = "INCREASE"
+    DECREASE = "DECREASE"
 
 
 class BackendEnum(str, Enum):
@@ -516,12 +526,22 @@ class ModelSource(BaseModel):
 
 
 class SpeculativeConfig(BaseModel):
-    """Configuration for speculative decoding."""
+    """Configuration for speculative decoding.
+
+    Further options are backend parameters, e.g. vLLM's
+    --speculative-config.draft_sample_method=probabilistic, which the worker
+    merges with these fields; the parameters win where both set a key.
+    """
 
     enabled: bool = False
     """Whether speculative decoding is enabled."""
-    algorithm: Optional[SpeculativeAlgorithmEnum] = None
-    """The algorithm to use for speculative decoding."""
+    algorithm: Optional[str] = None
+    """The algorithm to use for speculative decoding, lower-cased.
+
+    eagle3, mtp and ngram are mapped to each backend's own name for them; any
+    other is passed on as the backend names it, e.g. dflash, as vLLM's method
+    and, upper-cased, as SGLang's algorithm. Unset with a draft model, vLLM
+    takes the method from the draft model's config."""
     draft_model: Optional[str] = None
     """The draft model to use for speculative decoding.
 
@@ -533,6 +553,24 @@ class SpeculativeConfig(BaseModel):
     """Minimum length of the n-gram to match."""
     ngram_max_match_length: Optional[int] = None
     """Maximum length of the n-gram to match."""
+
+    @field_validator("algorithm", mode="before")
+    @classmethod
+    def _lower_algorithm(cls, value):
+        if isinstance(value, Enum):
+            value = value.value
+        if isinstance(value, str):
+            value = value.strip().lower() or None
+        if value is not None and (
+            not isinstance(value, str)
+            or not SPECULATIVE_ALGORITHM_PATTERN.fullmatch(value)
+        ):
+            raise ValueError(
+                f"{value!r} is not a speculative decoding algorithm. Use a name "
+                "starting with a letter and containing only letters, digits "
+                "and underscores, e.g. eagle3 or deepseek_mtp."
+            )
+        return value
 
 
 # Prefill/decode disaggregation. A Model with `roles` set is a *group*: one
@@ -1161,6 +1199,30 @@ class ModelSpecBase(SQLModel, ModelSource):
         sa_column_kwargs={"server_default": sa_false()},
     )
 
+    # Whether the gateway takes charge of the request priority on this
+    # deployment, and in which direction the engine reads one. ``OFF``, the
+    # default, leaves a request's priority alone: the gateway translates none,
+    # and one the client put in the body reaches the engine as sent. Every
+    # other value has the gateway overwrite it with the caller's own priority,
+    # in the direction the mode names -- ``AUTO`` being the engine family's
+    # own, larger values more urgent on SGLang and smaller ones first on vLLM.
+    #
+    # It is one switch for the whole chain: with any value but ``OFF`` the
+    # worker also starts the engine on priority scheduling --
+    # ``--scheduling-policy priority`` for vLLM, ``--enable-priority-scheduling``
+    # for SGLang -- unless the deployment's own parameters or run command
+    # already name a policy. So it is an execution field: changing it on a
+    # running deployment starts a new generation, and the instances the
+    # gateway translates a priority into are ones started to take it.
+    #
+    # Not nullable, for the reason ``native_anthropic_api`` is not: a NULL
+    # would be a second spelling of ``OFF``.
+    request_priority_mode: RequestPriorityModeEnum = Field(
+        default=RequestPriorityModeEnum.OFF,
+        nullable=False,
+        sa_column_kwargs={"server_default": RequestPriorityModeEnum.OFF.value},
+    )
+
     env: Optional[Dict[str, str]] = Field(sa_type=JSON, default=None)
     restart_on_error: Optional[bool] = True
     distributable: Optional[bool] = Field(
@@ -1174,7 +1236,9 @@ class ModelSpecBase(SQLModel, ModelSource):
         schema_extra={"json_schema_extra": {"deprecated": True}},
     )
 
-    # Extended KV Cache configuration. Maps to LMCache in vLLM, and to SGLang's native HiCache (LMCache in shared mode).
+    # Extended KV Cache configuration. Maps to vLLM's CPU offload connector in local
+    # mode (or a cache service in shared mode), and to SGLang's native HiCache
+    # (LMCache in shared mode).
     extended_kv_cache: Optional[ExtendedKVCacheConfig] = Field(
         sa_type=pydantic_column_type(ExtendedKVCacheConfig), default=None
     )

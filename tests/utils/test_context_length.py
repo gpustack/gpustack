@@ -745,7 +745,7 @@ def test_kv_cache_mimo_hybrid_layer_pattern_and_deepseek_v41_conservative_fallba
     # DeepSeek-V4.1-Flash: bare sliding_window=128 without layer_types or
     # use_sliding_window=True falls back conservatively to full attention.
     ds_cfg = safe_pretrained_config_from_dict(
-        json.loads((fixtures_dir / "DeepSeek-V4.1-Flash-1017.json").read_text())
+        json.loads((fixtures_dir / "DeepSeek-V4.1-Flash-1214.json").read_text())
     )
     ds_kv = estimate_request_kv_cache_bytes_per_gpu(ds_cfg, seq_len)
     assert ds_kv == 10 * GIB
