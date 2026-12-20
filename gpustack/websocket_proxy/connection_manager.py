@@ -428,16 +428,19 @@ class RemoteConnectionManager:
             # Leave any tunnel data buffered. Only expose the status code:
             # the peer's error response could reflect the credential.
             response = await reader.readuntil(b"\r\n\r\n")
-            status = re.match(rb"HTTP/1\.1 ([0-9]{3}) ", response)
+            status = re.match(rb"HTTP/1\.[01] ([0-9]{3})(?=[ \t]|\r\n)", response)
             if not status:
                 raise ConnectionError("Invalid peer proxy response")
             if status[1] != b"200":
-                raise ConnectionError(
-                    f"Proxy connection failed: HTTP/1.1 {status[1].decode()}"
-                )
+                raise ConnectionError(f"Proxy connection failed: {status[0].decode()}")
         except BaseException:
-            writer.close()
-            await writer.wait_closed()
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception as err:
+                # Preserve the handshake failure or cancellation without
+                # exposing any peer response in the cleanup diagnostic.
+                logger.debug("Peer proxy cleanup failed: %s", type(err).__name__)
             raise
 
         logger.trace(

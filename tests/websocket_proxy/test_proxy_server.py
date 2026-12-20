@@ -4,6 +4,7 @@ Tests for proxy_server module (HTTPSProxyServer).
 
 import asyncio
 import base64
+import ipaddress
 from contextlib import asynccontextmanager
 import json
 import logging
@@ -1139,7 +1140,7 @@ async def test_peer_forwarding_reaches_worker_address(address, url_host):
     assert targets == [f'tcp://{url_host}:10150']
 
 
-async def _peer_route(address, tokens):
+async def _peer_route(address, tokens, peer_host='peer'):
     from gpustack.websocket_proxy.message import (
         ClientUpdateInfo,
         ClientUpdateMessage,
@@ -1147,14 +1148,18 @@ async def _peer_route(address, tokens):
     )
 
     handler = MessageServerHandler('local', 0, 0, peer_proxy_tokens=tokens)
-    peer = ServerPeer(uuid.uuid4(), listen_address='peer', proxy_port=8080)
+    peer = ServerPeer(uuid.uuid4(), listen_address=peer_host, proxy_port=8080)
     handler.peers[peer.server_id] = peer
     cidr = f'{address}/128' if ':' in address else f'{address}/32'
     update = ClientUpdateInfo(uuid.uuid4(), cidrs=[cidr], action='add')
     await handler.handle_peer_client_update(
         ClientUpdateMessage(peer.server_id, [update])
     )
-    return handler.get_connection_manager_by_ip_in_cidr(address)
+    client_id, manager = handler.resolve_connection_manager(address)
+    assert client_id == (update.client_id if manager is not None else None)
+    if tokens is not None:
+        assert handler.get_connection_manager_by_ip_in_cidr(address) is manager
+    return manager
 
 
 @pytest.mark.asyncio
@@ -1164,9 +1169,7 @@ async def test_peer_proxy_auth_before_worker_lookup(
     config, monkeypatch, address, url_host, credential
 ):
     """Pass the actual CONNECT bytes through the peer proxy in memory."""
-    from unittest.mock import AsyncMock, MagicMock
     from gpustack.api import auth
-    from gpustack.websocket_proxy import proxy_server
 
     token = config.get_derived_gateway_token()
     tokens = None
@@ -1184,7 +1187,7 @@ async def test_peer_proxy_auth_before_worker_lookup(
     proxy = HTTPSProxyServer(
         'peer', 8080, lookup, authenticator=auth.authenticate_proxy_request_headers
     )
-    monkeypatch.setattr(proxy_server, 'tunnel', AsyncMock())
+    monkeypatch.setattr(proxy_server_module, 'tunnel', AsyncMock())
 
     request, response = asyncio.StreamReader(), asyncio.StreamReader()
     peer = MagicMock(drain=AsyncMock(), wait_closed=AsyncMock())
@@ -1225,6 +1228,45 @@ async def test_unconfigured_peer_cannot_receive_proxy_token(endpoint):
     assert await _peer_route('10.0.0.5', {endpoint: 'secret'}) is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'configured, advertised, expected',
+    [
+        ('Proxy.Example', 'PROXY.example', 'proxy.example'),
+        ('[FD00::10]', 'fd00:0:0:0:0:0:0:10', 'fd00::10'),
+        ('fd00::10', '[FD00::10]', 'fd00::10'),
+        (
+            '::ffff:192.0.2.1',
+            '::FFFF:c000:201',
+            str(ipaddress.IPv6Address('::ffff:192.0.2.1')),
+        ),
+        ('[FE80::1%ethA]', 'fe80::1%ethA', 'fe80::1%ethA'),
+        ('fe80::1%ethA', 'fe80::1%etha', None),
+        ('fd00::10', '[[fd00::10]]', None),
+        ('peer', '[peer]', None),
+    ],
+)
+async def test_peer_proxy_host_matching(configured, advertised, expected):
+    manager = await _peer_route('10.0.0.5', {(configured, 8080): 'secret'}, advertised)
+    if expected is None:
+        assert manager is None
+    else:
+        assert manager.peer_address == expected
+        assert manager.proxy_port == 8080
+
+
+def test_duplicate_peer_proxy_endpoint_rejected_at_startup():
+    tokens = {('FD00::10', 8080): 'first', ('[fd00::10]', 8080): 'second'}
+    with pytest.raises(ValueError, match='Duplicate peer proxy endpoint'):
+        MessageServerHandler('local', 0, 0, peer_proxy_tokens=tokens)
+
+
+@pytest.mark.parametrize('host', ['[peer]', '[fd00::10', 'fe80::1%eth0]'])
+def test_invalid_peer_proxy_host_rejected_at_startup(host):
+    with pytest.raises(ValueError, match='Invalid peer proxy host'):
+        MessageServerHandler('local', 0, 0, peer_proxy_tokens={(host, 8080): 'secret'})
+
+
 @pytest.mark.parametrize('token', ['', 'one\r\ntwo', 'one two'])
 def test_invalid_peer_token_rejected_at_startup(token):
     with pytest.raises(ValueError, match='peer proxy token'):
@@ -1232,15 +1274,25 @@ def test_invalid_peer_token_rejected_at_startup(token):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('accepted', [True, False])
-async def test_peer_proxy_response_boundary(monkeypatch, caplog, accepted):
+@pytest.mark.parametrize(
+    'status_line, error',
+    [
+        (b'HTTP/1.1 200 OK', None),
+        (b'HTTP/1.0 200 Connection established', None),
+        (b'HTTP/1.1 200', None),
+        (b'HTTP/1.0 200\t', None),
+        (b'HTTP/1.1 403 access:secret', '403'),
+        (b'HTTP/1.0 407', '407'),
+        (b'HTTP/1.1 2000', 'Invalid peer proxy response'),
+        (b'HTTP/1.1 200OK', 'Invalid peer proxy response'),
+        (b'HTTP/1.2 200 OK', 'Invalid peer proxy response'),
+    ],
+)
+async def test_peer_proxy_response_boundary(monkeypatch, caplog, status_line, error):
     """Preserve the first tunnel bytes and never relay a reflected credential."""
-    from unittest.mock import AsyncMock, MagicMock
-
     manager = await _peer_route('10.0.0.5', {('peer', 8080): 'access:secret'})
     reader = asyncio.StreamReader()
-    status = b'200 OK' if accepted else b'403 access:secret'
-    reader.feed_data(b'HTTP/1.1 ' + status + b'\r\nX-Info: access:secret\r\n\r\nping')
+    reader.feed_data(status_line + b'\r\nX-Info: access:secret\r\n\r\nping')
     reader.feed_eof()
     writer = MagicMock(drain=AsyncMock(), wait_closed=AsyncMock())
     monkeypatch.setattr(
@@ -1248,16 +1300,37 @@ async def test_peer_proxy_response_boundary(monkeypatch, caplog, accepted):
     )
 
     target = 'tcp://10.0.0.5:10150'
-    if accepted:
+    if error is None:
         connection = await manager.connect(target)
         assert await connection.read(4) == b'ping'
         await connection.close()
     else:
-        with pytest.raises(ConnectionError, match='403') as exc:
+        with pytest.raises(ConnectionError, match=error) as exc:
             await manager.connect(target)
         assert 'access:secret' not in str(exc.value)
     assert 'access:secret' not in caplog.text
     writer.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', [ConnectionError, asyncio.CancelledError])
+async def test_peer_proxy_cleanup_preserves_handshake_failure(monkeypatch, failure):
+    manager = await _peer_route('10.0.0.5', {('peer', 8080): 'secret'})
+    original = failure('handshake failed')
+    reader = AsyncMock()
+    reader.readuntil.side_effect = original
+    writer = MagicMock(
+        drain=AsyncMock(), wait_closed=AsyncMock(side_effect=BrokenPipeError)
+    )
+    monkeypatch.setattr(
+        asyncio, 'open_connection', AsyncMock(return_value=(reader, writer))
+    )
+
+    with pytest.raises(failure) as exc:
+        await manager.connect('tcp://10.0.0.5:10150')
+    assert exc.value is original
+    writer.close.assert_called_once()
+    writer.wait_closed.assert_awaited_once()
 
 
 _MALFORMED_CONNECT_TARGETS = [
