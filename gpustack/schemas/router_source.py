@@ -9,7 +9,7 @@ from sqlmodel import Field as SQLField, SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.mixins import BaseModelMixin
-from .common import pydantic_column_type
+from .common import NullToEmptyString, pydantic_column_type
 from .role_images import (
     ROLE_IMAGE_SERVICES,
     RoleImage,
@@ -82,7 +82,9 @@ class RouterOverrideEntryBase(SQLModel):
 
     service: str = SQLField(index=True)
     service_version: str = SQLField(default="")
-    variant: str = SQLField(default="")
+    variant: str = SQLField(
+        default="", sa_column=Column(NullToEmptyString(), nullable=True)
+    )
     platform: str = SQLField(default="")
     docker_image: str = SQLField(sa_column=Column(Text, nullable=False))
     deprecated: bool = SQLField(default=False)

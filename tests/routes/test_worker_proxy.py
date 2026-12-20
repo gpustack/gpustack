@@ -10,6 +10,7 @@ non-streaming generation.
 
 import asyncio
 import json
+import threading
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import AsyncIterator, List, Optional, Tuple, Union
@@ -26,7 +27,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from gpustack import envs
 from gpustack.api.auth import worker_proxy_auth
-from gpustack.api.exceptions import register_handlers
+from gpustack.api.exceptions import ServiceUnavailableException, register_handlers
 from gpustack.gateway.utils import router_header_key
 from gpustack.logging import _ApplicationLogFormatter
 from gpustack.routes.worker import proxy as worker_proxy
@@ -134,6 +135,86 @@ class TestStreamBody:
         assert chunks == [b"data: a\n\n", b"data: b\n\n", b"data: [DONE]\n\n"]
 
     @pytest.mark.asyncio
+    async def test_zero_idle_budget_waits_out_a_long_pause(self):
+        """An engine can stay silent while it generates a long tool-call
+        argument; 0 disables the budget and the pause must not end the stream."""
+        for disabled in (0, None):
+            chunks = await _collect(
+                worker_proxy._stream_body(
+                    ScriptedBody(
+                        [
+                            (SLOW_GENERATION, b"data: b\n\n"),
+                            (0, b"data: [DONE]\n\n"),
+                        ]
+                    ),
+                    b"data: a\n\n",
+                    disabled,
+                )
+            )
+            assert chunks == [
+                b"data: a\n\n",
+                b"data: b\n\n",
+                b"data: [DONE]\n\n",
+            ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("idle_timeout", "steps", "reported"),
+        [
+            # The gap outlasted the inter-chunk budget: a genuine stall, and the
+            # budget is the only thing that could have expired.
+            (
+                IDLE_TIMEOUT,
+                [(0.5, asyncio.TimeoutError())],
+                "stopped sending data for 0.2s",
+            ),
+            # The request-wide ceiling expired with most of the budget still
+            # unspent, so the stream must not be reported as an idle gap.
+            (
+                IDLE_TIMEOUT,
+                [(0, asyncio.TimeoutError())],
+                "exceeded the 1800s request timeout",
+            ),
+            # A disabled budget leaves the ceiling as the only bound.
+            (0, [(0, asyncio.TimeoutError())], "exceeded the 1800s request timeout"),
+        ],
+    )
+    async def test_timeout_log_names_the_budget_that_expired(
+        self, caplog, monkeypatch, idle_timeout, steps, reported
+    ):
+        """A timeout is attributed to the budget that actually ran out: both
+        bounds surface as a plain TimeoutError from the read, so reporting the
+        idle duration whenever one arrives describes a slow response as a stall."""
+        monkeypatch.setattr(envs, "PROXY_TIMEOUT", 1800)
+        caplog.clear()
+        chunks = await _collect(
+            worker_proxy._stream_body(ScriptedBody(steps), b"data: a\n\n", idle_timeout)
+        )
+        assert chunks == [b"data: a\n\n", stall_error_sse()]
+        (record,) = (
+            record for record in caplog.records if "mid-stream" in record.getMessage()
+        )
+        assert reported in record.getMessage()
+
+    @pytest.mark.asyncio
+    async def test_non_streaming_timeout_breaks_the_connection(
+        self, caplog, monkeypatch
+    ):
+        """A half-delivered JSON body cannot carry an error frame: appending one
+        leaves the client with corrupt JSON instead of a failed request."""
+        monkeypatch.setattr(envs, "PROXY_TIMEOUT", 1800)
+        caplog.clear()
+        stream = worker_proxy._stream_body(
+            ScriptedBody([(0, asyncio.TimeoutError())]), b'{"id":"x', None
+        )
+        with pytest.raises((asyncio.TimeoutError, TimeoutError)):
+            await _collect(stream)
+        (record,) = (
+            record for record in caplog.records if "mid-response" in record.getMessage()
+        )
+        assert "exceeded the 1800s request timeout" in record.getMessage()
+
+    @pytest.mark.asyncio
     async def test_non_streaming_body_is_not_bound_by_idle_budget(self):
         chunks = await _collect(
             worker_proxy._stream_body(
@@ -175,19 +256,25 @@ def _build_worker_app(port: int, instance_id: Optional[int] = None) -> FastAPI:
     app.dependency_overrides[worker_proxy_auth] = lambda: None
     app.state.worker_ip_getter = lambda: "127.0.0.1"
 
-    @app.middleware("http")
-    async def route_to_instance(request: Request, call_next):
-        # Stands in for set_port_from_model_name, which resolves the port from
+    class _RouteToInstanceMiddleware:
+        # Stands in for WorkerProxyRoutingMiddleware, which resolves the port from
         # the gateway's routing header and rewrites the path onto /proxy.
-        request.scope["path"] = f"/proxy{request.url.path}"
-        request.state.x_target_port = str(port)
-        request.state.model_instance_endpoint = getattr(
-            app.state, "routed_target", None
-        )
-        if instance_id is not None:
-            request.state.x_target_instance_id = instance_id
-        return await call_next(request)
+        def __init__(self, inner):
+            self._inner = inner
 
+        async def __call__(self, scope, receive, send):
+            if scope["type"] == "http":
+                scope["path"] = f"/proxy{scope['path']}"
+                state = scope.setdefault("state", {})
+                state["x_target_port"] = str(port)
+                state["model_instance_endpoint"] = getattr(
+                    app.state, "routed_target", None
+                )
+                if instance_id is not None:
+                    state["x_target_instance_id"] = instance_id
+            await self._inner(scope, receive, send)
+
+    app.add_middleware(_RouteToInstanceMiddleware)
     return app
 
 
@@ -410,10 +497,7 @@ async def test_cancellation_while_awaiting_first_chunk_closes_response(
 
     async with _fake_inference_server(handler) as port:
         async with _worker_client(port) as (client, _):
-            # Starlette's BaseHTTPMiddleware (the test fixture's router) wraps
-            # the cancellation as RuntimeError; either way the close must have
-            # happened before the error left the handler.
-            with pytest.raises((asyncio.CancelledError, RuntimeError)):
+            with pytest.raises(asyncio.CancelledError):
                 await client.post("/v1/chat/completions", json={"stream": True})
             assert closed, (
                 "upstream response must be closed when cancelled before "
@@ -439,6 +523,31 @@ async def test_stall_mid_stream_ends_stream_with_error_event(tight_budgets):
     body = resp.content
     assert body.startswith(b"data: one\n\ndata: two\n\n")
     assert body.endswith(stall_error_sse())
+
+
+@pytest.mark.asyncio
+async def test_request_ceiling_is_not_reported_as_an_idle_gap(monkeypatch, caplog):
+    """The request-wide ceiling arrives as the same plain TimeoutError the
+    inter-chunk budget does, so an upstream that outlived the ceiling while well
+    inside its budget must be logged as a request timeout, not as a gap of the
+    full budget duration."""
+    monkeypatch.setattr(envs, "PROXY_TTFT_TIMEOUT", TTFT_TIMEOUT)
+    monkeypatch.setattr(envs, "PROXY_STREAM_IDLE_TIMEOUT", 10)
+    monkeypatch.setattr(envs, "PROXY_TIMEOUT", 0.4)
+
+    async def handler(request):
+        return await _sse_response(request, [b"data: one\n\n"], stall_after=True)
+
+    async with _fake_inference_server(handler) as port:
+        async with _worker_client(port) as (client, _):
+            resp = await client.post("/v1/chat/completions", json={"stream": True})
+
+    assert resp.status_code == 200
+    assert resp.content.endswith(stall_error_sse())
+    (record,) = (
+        record for record in caplog.records if "mid-stream" in record.getMessage()
+    )
+    assert "exceeded the 0.4s request timeout" in record.getMessage()
 
 
 @pytest.mark.asyncio
@@ -532,6 +641,35 @@ async def test_successful_inference_recorded_after_first_chunk(tight_budgets):
             ok = await client.post("/v1/chat/completions", json={"stream": True})
             assert ok.status_code == 200
             assert recorded == [7]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("worker_ip", "expected_url"),
+    [
+        ("10.0.0.5", "http://10.0.0.5:9900/v1/models"),
+        ("fd00::10", "http://[fd00::10]:9900/v1/models"),
+    ],
+)
+async def test_proxy_dials_worker_ip_as_url_host(worker_ip, expected_url):
+    app = _build_worker_app(9900)
+    app.state.worker_ip_getter = lambda: worker_ip
+    upstream = SimpleNamespace(
+        status=200,
+        headers={"content-type": "application/json"},
+        content=SimpleNamespace(iter_chunked=lambda _: ScriptedBody([(0, b"{}")])),
+        close=Mock(),
+    )
+    session = SimpleNamespace(request=AsyncMock(return_value=upstream))
+    app.state.http_client = app.state.http_client_no_proxy = session
+
+    async with AsyncClient(
+        transport=ASGITransport(app), base_url="http://worker"
+    ) as client:
+        response = await client.get("/v1/models")
+
+    assert response.status_code == 200
+    assert session.request.await_args.kwargs["url"] == expected_url
 
 
 def test_stall_error_sse_is_a_terminated_stream():
@@ -862,14 +1000,13 @@ class TestCancelOnClientDisconnect:
         assert received == []
 
 
-@pytest.mark.asyncio
-async def test_stream_read_failure_closes_upstream_response():
-    body = ScriptedBody([(0, b"data: first\n\n"), (0, ConnectionResetError("reset"))])
+def _proxy_request(body: ScriptedBody):
+    close_threads = []
     upstream = SimpleNamespace(
         status=200,
         headers={"content-type": "text/event-stream"},
         content=SimpleNamespace(iter_chunked=lambda size: body),
-        close=Mock(),
+        close=lambda: close_threads.append(threading.get_ident()),
     )
     client = SimpleNamespace(request=AsyncMock(return_value=upstream))
     app = _build_worker_app(12345)
@@ -894,10 +1031,77 @@ async def test_stream_read_failure_closes_upstream_response():
         receive,
     )
     request.state.x_target_port = "12345"
+    return request, close_threads
+
+
+async def _proxy_stream(body: ScriptedBody):
+    request, close_threads = _proxy_request(body)
     response = await worker_proxy.proxy("v1/chat/completions", request)
+    return response, close_threads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["record", "headers"])
+async def test_response_setup_failure_closes_upstream_on_event_loop(
+    monkeypatch, failure
+):
+    request, close_threads = _proxy_request(ScriptedBody([(0, b"data: first\n\n")]))
+    request.state.x_target_instance_id = 7
+    fail = Mock(side_effect=RuntimeError("setup failed"))
+    if failure == "record":
+        request.app.state.record_successful_inference = fail
+    else:
+        monkeypatch.setattr(worker_proxy, "_filter_response_headers", fail)
+
+    with pytest.raises(ServiceUnavailableException):
+        await worker_proxy.proxy("v1/chat/completions", request)
+    fail.assert_called_once()
+    assert close_threads == [threading.get_ident()]
+
+
+@pytest.mark.asyncio
+async def test_stream_read_failure_closes_upstream_response():
+    body = ScriptedBody([(0, b"data: first\n\n"), (0, ConnectionResetError("reset"))])
+    response, close_threads = await _proxy_stream(body)
     with pytest.raises(ConnectionResetError, match="reset"):
-        await _collect(response.body_iterator)
-    upstream.close.assert_called_once()
+        await response({"type": "http"}, asyncio.Event().wait, AsyncMock())
+    assert close_threads == [threading.get_ident()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect_at", ["http.response.start", "http.response.body"])
+async def test_disconnect_closes_upstream_on_event_loop(disconnect_at):
+    response, close_threads = await _proxy_stream(
+        ScriptedBody([(0, b"data: first\n\n")])
+    )
+    sending = asyncio.Event()
+
+    async def send(message):
+        if message["type"] == disconnect_at:
+            sending.set()
+            await asyncio.Event().wait()
+
+    async def receive():
+        await sending.wait()
+        return {"type": "http.disconnect"}
+
+    async with asyncio.timeout(2):
+        await response({"type": "http"}, receive, send)
+    assert sending.is_set()
+    assert close_threads == [threading.get_ident()]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_send_closes_upstream_before_body_iteration():
+    response, close_threads = await _proxy_stream(
+        ScriptedBody([(0, b"data: first\n\n")])
+    )
+    scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
+    with pytest.raises(asyncio.CancelledError):
+        await response(
+            scope, AsyncMock(), AsyncMock(side_effect=asyncio.CancelledError)
+        )
+    assert close_threads == [threading.get_ident()]
 
 
 @pytest.fixture
@@ -1072,7 +1276,7 @@ async def test_rank_middleware_uses_selected_port(rank_instance):
 
     app = FastAPI()
     register_handlers(app)
-    app.middleware('http')(worker_proxy.set_port_from_model_name)
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     calls = []
 
     def get_port(instance_id, **kwargs):
@@ -1823,7 +2027,7 @@ async def test_component_middleware_carries_validated_target_through_existing_au
     register_handlers(app)
     app.state.token = 'worker-token'
     app.state.config = SimpleNamespace(token='registration-token')
-    app.middleware('http')(worker_proxy.set_port_from_model_name)
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     getter = MagicMock(side_effect=manager.get_instance_endpoint_by_model_instance_id)
     app.state.get_instance_endpoint_by_model_instance_id = getter
     forwards = []
@@ -1920,7 +2124,7 @@ async def test_component_middleware_does_not_forward_unavailable_default_smg(
     instance.distributed_servers.workloads[1].component.ready = False
     app = FastAPI()
     register_handlers(app)
-    app.middleware('http')(worker_proxy.set_port_from_model_name)
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     app.state.get_instance_endpoint_by_model_instance_id = (
         manager.get_instance_endpoint_by_model_instance_id
     )
@@ -2084,7 +2288,7 @@ async def test_removed_engine_rank_route_does_not_forward_during_smg_recovery(
         app.state.get_instance_endpoint_by_model_instance_id = (
             manager.get_instance_endpoint_by_model_instance_id
         )
-        app.middleware('http')(worker_proxy.set_port_from_model_name)
+        app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
         async with ClientSession() as upstream:
             app.state.http_client = app.state.http_client_no_proxy = upstream
             async with AsyncClient(
@@ -2168,7 +2372,7 @@ async def test_rank_middleware_reports_unsynchronized_watch_as_503():
     from gpustack.api.exceptions import ServiceUnavailableException
 
     app = FastAPI()
-    app.middleware('http')(worker_proxy.set_port_from_model_name)
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
     app.state.get_instance_endpoint_by_model_instance_id = MagicMock(
         side_effect=ServiceUnavailableException(message='Routing cache unavailable')
     )
@@ -2394,3 +2598,69 @@ async def test_video_delete_still_requires_worker_proxy_authentication():
         result = await client.delete('/v1/videos/native-video')
     assert result.status_code == 403
     upstream.request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_worker_proxy_routing_middleware_passthrough_without_header():
+    observed_send = None
+
+    async def inner(scope, receive, send):
+        nonlocal observed_send
+        observed_send = send
+
+    async def send(message):
+        pass
+
+    app = worker_proxy.WorkerProxyRoutingMiddleware(inner)
+    scope = {"type": "http", "method": "GET", "path": "/healthz", "headers": []}
+    await app(scope, AsyncMock(), send)
+
+    assert observed_send is send
+    assert scope["path"] == "/healthz"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header_value", "endpoint", "expected_status", "expected_port"),
+    [
+        (
+            "model-1-7.static",
+            ModelInstanceEndpoint(model_id=1, instance_id=7, worker_id=1, port=40007),
+            200,
+            "40007",
+        ),
+        ("model-1-99.static", None, 404, None),
+        ("not-a-valid-target", None, 404, None),
+    ],
+)
+async def test_worker_proxy_routing_middleware_resolves_target(
+    header_value, endpoint, expected_status, expected_port
+):
+    app = FastAPI()
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
+    app.state.get_instance_endpoint_by_model_instance_id = Mock(return_value=endpoint)
+
+    @app.post("/proxy/v1/chat/completions")
+    async def target(request: Request):
+        return {
+            "port": request.state.x_target_port,
+            "instance_id": request.state.x_target_instance_id,
+            "endpoint_port": request.state.model_instance_endpoint.port,
+        }
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://worker"
+    ) as client:
+        response = await client.post(
+            "/v1/chat/completions", headers={router_header_key: header_value}
+        )
+
+    assert response.status_code == expected_status
+    if expected_status == 200:
+        assert response.json() == {
+            "port": expected_port,
+            "instance_id": 7,
+            "endpoint_port": 40007,
+        }
+    else:
+        assert response.json()["code"] == 404

@@ -16,6 +16,7 @@ from typing import (
     Literal,
     Callable,
     Set,
+    Mapping,
 )
 from tenacity import retry, stop_after_attempt, wait_fixed
 from fastapi import HTTPException
@@ -44,10 +45,34 @@ from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
     get_ingress_fallback_envoyfilter,
 )
 from gpustack.schemas.models import (
+    BackendEnum,
     Model,
     ModelInstance,
     ModelInstancePublic,
+    RequestPriorityModeEnum,
+    RoleNameEnum,
+    RoleSpec,
+    get_backend,
+    get_engine_version,
+    get_backend_family,
+    is_image_or_video_model,
+    is_omni_model,
+    role_effective_model,
 )
+from gpustack.utils.command import (
+    flatten_to_argv,
+    safe_split,
+    sglang_low_priority_values_first,
+    BackendSeed,
+    engine_version_schedules_by_priority,
+    _iter_param_pairs,
+    SGLANG_LOW_PRIORITY_VALUES_FIRST_FLAGS,
+    SGLANG_PRIORITY_SCHEDULING_FLAGS,
+    sglang_priority_scheduling_state,
+    VLLM_SCHEDULING_POLICY_FLAGS,
+    vllm_priority_scheduling_state,
+)
+from gpustack.validation.pd.effective import resolve_parameters
 from gpustack.utils.model_instance_workers import (
     ModelInstanceEndpoint,
     get_model_instance_workloads,
@@ -156,9 +181,681 @@ class ModelAIProxyGroup:
     # is settled per instance, so a deployment spread over mismatched images
     # has to answer once for all of them.
     native_anthropic_api: bool = False
+    # The inference engine behind the deployment as ai-proxy names it
+    # (``vllm`` / ``sglang``), or None when the deployment does not run
+    # exactly one engine the plugin knows. Resolved by
+    # ``model_ai_proxy_engine``.
+    engine: Optional[str] = None
+    # The engine family ai-proxy should deliver the caller's request priority
+    # to, or None for a deployment it cannot be scheduled by. See
+    # :func:`request_priority_target`.
+    request_priority_target: Optional[str] = None
 
     def provider_id(self) -> str:
         return model_ai_proxy_provider_id(self.model_id)
+
+
+# Built-in backends ai-proxy's ``engine`` setting names. Only the engines the
+# plugin accepts are listed: any other value is reported by the plugin and
+# treated as unset, so rendering one would buy a log line and nothing else.
+_ai_proxy_engines: Dict[str, str] = {
+    BackendEnum.VLLM.value.lower(): "vllm",
+    BackendEnum.SGLANG.value.lower(): "sglang",
+}
+# Roles that front the engine rather than run one: a router or KV conductor
+# carries its own backend, which says nothing about the engine it fronts.
+_ai_proxy_engine_fronting_roles = frozenset(
+    {RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value}
+)
+
+
+def model_ai_proxy_engine(model: Model) -> Optional[str]:
+    """The ai-proxy ``engine`` of a deployment.
+
+    Read from the backend each member *effectively* runs: the deployment's
+    own backend for a role-less deployment, and ``get_backend(model, role)``
+    per non-fronting role otherwise -- a role that names no backend inherits
+    the deployment's, and an unset one is the vLLM default the scheduler
+    places it with. The provider entry is per Model, so the answer has to
+    hold for every instance of it: members that end up on different engines
+    render nothing, as does anything the plugin does not know. The plugin
+    then applies nothing that needs the engine, where a guessed value would
+    normalise payloads to a dialect the engine does not speak.
+
+    Fronting roles (router, KV conductor) are skipped: they carry a backend
+    of their own that says nothing about the engine they front.
+    """
+    backends = set()
+    for role in model.roles or []:
+        if role.name not in _ai_proxy_engine_fronting_roles:
+            backends.add(get_backend(model, role))
+    if not backends:
+        backends.add(get_backend(model))
+    engines = {_ai_proxy_engines.get(backend.strip().lower()) for backend in backends}
+    if len(engines) != 1:
+        return None
+    (engine,) = engines
+    return engine
+
+
+# What ai-proxy writes for a ``requestPriorityTarget``. The names are the
+# engine families', but what they decide is the direction the engine reads a
+# priority in: ``vllm`` is the form for one that schedules the lower value
+# first -- the priority negated, and a header only vLLM reads -- and
+# ``sglang`` for one that schedules the higher value first. vLLM is always the
+# former and SGLang by default the latter. An SGLang started with its
+# direction inverted reads the former, so it is given that target; the header
+# it carries is one SGLang does not read.
+_LOW_VALUE_FIRST_TARGET = "vllm"
+_HIGH_VALUE_FIRST_TARGET = "sglang"
+
+
+@dataclass(frozen=True)
+class _PriorityEngine:
+    """What the gateway needs to know about one engine family's priority."""
+
+    # What the deployment's own parameters say about priority scheduling in
+    # the family: ``None`` where nothing does, and GPUStack then starts the
+    # engine with it on; ``False`` only where the deployment chose otherwise.
+    state: Callable[..., Optional[bool]]
+    # The parameter that turns it on.
+    parameter: str
+    # What the engine does to a request's priority without that parameter.
+    without: str
+    # The direction that is the family's own.
+    own_mode: RequestPriorityModeEnum
+    # The direction no parameter starts the family on, so none can be asked
+    # for it.
+    unreadable_mode: Optional[RequestPriorityModeEnum]
+    # The parameter that inverts the direction, where the family has one.
+    inverted_by: Optional[str]
+
+
+_PRIORITY_ENGINES = {
+    "vllm": _PriorityEngine(
+        state=vllm_priority_scheduling_state,
+        parameter="--scheduling-policy priority",
+        without="rejects a request that carries a non-zero priority",
+        own_mode=RequestPriorityModeEnum.DECREASE,
+        unreadable_mode=RequestPriorityModeEnum.INCREASE,
+        inverted_by=None,
+    ),
+    "sglang": _PriorityEngine(
+        state=sglang_priority_scheduling_state,
+        parameter="--enable-priority-scheduling",
+        without="drops the priority of a request",
+        own_mode=RequestPriorityModeEnum.INCREASE,
+        unreadable_mode=None,
+        inverted_by="--schedule-low-priority-values-first",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class _Engine:
+    """One engine that finally schedules a deployment's requests.
+
+    ``where`` is the role's name, or the empty string for the deployment's
+    own engine. ``family`` is the family the gateway can translate a
+    priority into -- ``vllm`` or ``sglang``, ``None`` for any other engine.
+    ``spec`` is the model whose parameters the engine is started with, the
+    role's own overrides where it has any. ``parameters`` is what the engine
+    is started with: the backend version's defaults, then the deployment's
+    own, so the last mention of a flag wins as it does for the engine.
+    ``version`` is the engine release where the backend names one, ``None``
+    for an independent backend's own key. ``argv`` is the command the worker
+    seeds the engine with, the deployment's run command or else its backend
+    version's.
+    """
+
+    where: str
+    family: Optional[str]
+    spec: Model
+    parameters: List[str]
+    version: Optional[str]
+    argv: Optional[List[str]]
+
+
+def _scheduling_engines(
+    model: Model,
+    backend_families: Optional[Mapping[str, str]] = None,
+    backend_seeds: Optional[Mapping[Tuple[str, Optional[str]], BackendSeed]] = None,
+) -> List[_Engine]:
+    """The engines that finally schedule ``model``'s requests.
+
+    A disaggregated deployment is entered through its router, which only
+    forwards, so there the prefill and decode roles decide; an ordinary
+    deployment has no engine roles and its own backend decides.
+
+    ``backend_seeds`` maps ``(backend name, version)`` to what that version
+    seeds the engine with, where the caller could load them. The run command
+    seeds either shape of deployment: the worker starts the engine with it
+    where the deployment has no command of its own. The default parameters
+    are the PD plan's to apply -- it resolves them into each role's own
+    words, the plan's defaults before the role's -- where a plain deployment
+    starts on its own parameters and run command alone. Parameters are
+    flattened as ``_flatten_backend_param`` flattens them, so a whole
+    pasted line reads as the token stream the engine gets. Absent, only the
+    deployment's own words are read.
+    """
+    roles = [
+        role
+        for role in model.roles or []
+        if role.name not in (RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value)
+    ]
+    engines = []
+    for role in roles or [None]:
+        spec = role_effective_model(model, role.name) if role is not None else model
+        known = _known_backend_family(model, backend_families, role)
+        family = known.lower() if known else None
+        if family not in _PRIORITY_ENGINES:
+            # No form the gateway could translate a priority into.
+            family = None
+        if family == "vllm" and is_omni_model(spec, known):
+            # Not known to take a priority.
+            family = None
+        if family == "sglang" and is_image_or_video_model(spec):
+            # A diffusion deployment is started on another command path, one
+            # that takes no scheduling flag; it drops the priority.
+            family = None
+        backend = get_backend(model, role)
+        seed = (backend_seeds or {}).get((backend, spec.backend_version))
+        command = spec.run_command or (seed.run_command if seed else None)
+        if role is not None:
+            # The PD plan resolves the backend version's defaults into the
+            # role's own words the way :func:`resolve_parameters` composes
+            # the launch plan the worker starts the role from: a default whose
+            # flag the role re-states or suppresses is dropped, not stacked,
+            # so a role that clears ``--schedule-low-priority-values-first``
+            # (or the scheduling policy) reaches the engine with the option
+            # gone -- higher-first -- rather than under the default the naive
+            # concatenation would have left in front of it. A plain
+            # deployment applies no version defaults and is read on its own
+            # parameters alone.
+            parameters, _ = resolve_parameters(
+                role,
+                model,
+                defaults=list(seed.parameters) if seed else [],
+                default_source="backend_default",
+                required={},
+            )
+        else:
+            parameters = flatten_to_argv(spec.backend_parameters)
+        # The container entrypoint the worker prepends to the arguments
+        # (``_get_configured_entrypoint``): a scheduling flag written there,
+        # or on the plan's frozen role entrypoint, reaches the engine before
+        # the run command and is read in that order.
+        entrypoints = getattr(model, "_frozen_pd_entrypoints", None) or {}
+        if role is not None and role.name in entrypoints:
+            entry = entrypoints.get(role.name) or []
+        else:
+            entry = list(seed.entrypoint) if seed else []
+        argv = [*entry, *(safe_split(command) if command else [])] or None
+        engines.append(
+            _Engine(
+                where=role.name if role is not None else "",
+                family=family,
+                spec=spec,
+                parameters=parameters,
+                version=get_engine_version(model, role),
+                argv=argv,
+            )
+        )
+    return engines
+
+
+def _sglang_engines(engines: List[_Engine], inverted: bool) -> List[_Engine]:
+    """The SGLang engines started with their direction inverted, or without.
+
+    Only SGLang has a parameter that inverts its direction; every other
+    family reads a priority the one way, whatever it was started with.
+    """
+    return [
+        engine
+        for engine in engines
+        if engine.family == "sglang"
+        and sglang_low_priority_values_first(engine.parameters, engine.argv) is inverted
+    ]
+
+
+def _priority_family(engines: List[_Engine]) -> Optional[str]:
+    """The one family every engine belongs to, or ``None``.
+
+    An engine that does not take a priority may reject a request carrying one,
+    so a mixed group gets no translation at all rather than a value that is
+    right for some of its members.
+    """
+    families = {engine.family for engine in engines}
+    if len(families) == 1 and None not in families:
+        return families.pop()
+    return None
+
+
+# The template variables a deployment can reference that always render to a
+# structural scalar -- a path, an integer, an address -- and so can never stand
+# for a scheduling flag however they are written out. Every other placeholder
+# (an environment value like ``{{extra_flags}}``, an option name, an unset
+# name) can expand to arbitrary text, so it is treated as flag-capable.
+_SCALAR_TEMPLATE_VARIABLES = frozenset(
+    {"model_path", "port", "worker_ip", "gpu_count", "gpu_ids"}
+)
+
+
+def _placeholder_is_flag_capable(word: str) -> bool:
+    """Whether a token holds a placeholder that could render to a flag.
+
+    A token whose every placeholder is a known scalar variable -- an address,
+    a path, a count -- cannot introduce a scheduling flag; anything else might,
+    because the engine's boolean flags take no value, so a placeholder written
+    after one is really a bare token that can stand for flags of its own.
+    """
+    for name in re.findall(r"{{\s*([^{}]+?)\s*}}", word or ""):
+        if name.split(".", 1)[0] not in _SCALAR_TEMPLATE_VARIABLES:
+            return True
+    return False
+
+
+def _argv_templated(argv: Optional[List[str]]) -> bool:
+    """Whether the words could change the scheduling policy once rendered.
+
+    The worker renders the run command and the backend parameters alike
+    before the engine sees them. A placeholder is held against the deployment
+    wherever it can name a policy: as an option name, as a scheduling flag's
+    value, or as any flag-capable token -- including one that follows a
+    boolean flag (``--enable-prefix-caching {{flags}}``), which takes no value
+    so the placeholder is really bare. A scalar variable's placeholder
+    (``--host {{worker_ip}}``) names nothing about scheduling and is not held.
+    """
+    flags = (
+        set(VLLM_SCHEDULING_POLICY_FLAGS)
+        | set(SGLANG_PRIORITY_SCHEDULING_FLAGS)
+        | set(SGLANG_LOW_PRIORITY_VALUES_FIRST_FLAGS)
+    )
+    words = argv or []
+    for key, value in _iter_param_pairs(words, tokenized=True):
+        if key in flags and value and _placeholder_is_flag_capable(value):
+            return True
+    return any(_placeholder_is_flag_capable(word) for word in words)
+
+
+def _unknown_policy(engine: _Engine) -> bool:
+    """Whether a placeholder stands where the policy would be read.
+
+    The worker renders backend parameters and the run command alike before
+    the engine sees them, and a ``{{policy}}`` may stand for a policy that
+    turns priority scheduling off. Where nothing else names the policy, the
+    engine's is not known.
+    """
+    return _argv_templated(engine.argv) or _argv_templated(engine.parameters)
+
+
+def _policy_overridable(engine: _Engine) -> bool:
+    """Whether a placeholder could still change a policy that read as set.
+
+    The engine resolves the last mention of its flag, and the worker assembles
+    the run command first and the deployment's own parameters after it, so the
+    last concrete scheduling flag in that combined stream is the policy read. A
+    flag-capable placeholder that comes after it -- a bare token, an option
+    name, or the operand of a boolean flag that took none -- can render to a
+    later flag that wins; one before the concrete flag cannot. A scalar
+    variable's placeholder is never such a threat.
+    """
+    flags = (
+        set(VLLM_SCHEDULING_POLICY_FLAGS)
+        | set(SGLANG_PRIORITY_SCHEDULING_FLAGS)
+        | set(SGLANG_LOW_PRIORITY_VALUES_FIRST_FLAGS)
+    )
+    stream = [*(engine.argv or []), *(engine.parameters or [])]
+    last = -1
+    for index, word in enumerate(stream):
+        name = word.lstrip("-").partition("=")[0]
+        if name in flags and "{{" not in word:
+            last = index
+    if last < 0:
+        # Nothing concrete to override: the policy is unknown, not this
+        # question's to answer. ``_state`` is only True here because the
+        # last scheduling value was readable, so this is the ``None``
+        # branch's concern elsewhere.
+        return False
+    return any(_placeholder_is_flag_capable(word) for word in stream[last + 1 :])
+
+
+def _engine_where(where: str) -> str:
+    """The start of a sentence naming an engine: a role's, or the deployment's."""
+    return f"Role {where} is" if where else "The deployment is"
+
+
+def _priority_mode(model: Model) -> RequestPriorityModeEnum:
+    """The deployment's mode, ``OFF`` for anything that is not one.
+
+    The column is NOT NULL, so this is not a stored spelling: a spec
+    assembled in memory for validation, from a patch and whatever stands in
+    for the stored row, may carry no mode at all.
+    """
+    try:
+        return RequestPriorityModeEnum(getattr(model, "request_priority_mode", None))
+    except ValueError:
+        return RequestPriorityModeEnum.OFF
+
+
+def _state(engine: _Engine) -> Optional[bool]:
+    """What the engine is started with, as far as its command says.
+
+    ``True`` where the deployment turned priority scheduling on, ``False``
+    where it named the parameter another way, ``None`` where it said
+    nothing and GPUStack's own flag is what would turn it on.
+    """
+    kind = _PRIORITY_ENGINES[engine.family]
+    return kind.state(engine.parameters, engine.argv)
+
+
+def _turned_on_everywhere(engines: List[_Engine], family: str) -> bool:
+    """Whether priority scheduling is on, on every engine of ``family``.
+
+    Read off the command the engine is started with: on where it turns it
+    on, off only where it names the parameter and sets it another way, and
+    on again where it says nothing -- GPUStack starts the engine with it on,
+    from the same ``request_priority_mode``; see
+    ``extend_*_priority_scheduling_arguments``.
+    """
+    return all(
+        # On where the deployment turned it on itself AND nothing after that
+        # can take it back off; on where it said nothing only if GPUStack
+        # adds the flag, which it does not for a command still to be
+        # rendered, nor for an engine version from before the flag. An
+        # independent backend is started through the family's launcher and
+        # gets the flag as a built-in one does.
+        #
+        # The ``is True`` branch needs the same placeholder guard as the
+        # ``is None`` one: ``_state`` reads the last flag it can see, and a
+        # trailing bare placeholder -- ``--scheduling-policy priority
+        # {{flags}}`` -- can expand to a later flag of its own that argparse
+        # then wins with. A turned-on read that such a word follows is not
+        # known turned on.
+        (_state(engine) is True and not _policy_overridable(engine))
+        or (
+            _state(engine) is None
+            and not _unknown_policy(engine)
+            and engine_version_schedules_by_priority(family, engine.version)
+        )
+        for engine in engines
+        if engine.family == family
+    )
+
+
+def _engines_before_the_flag(engines: List[_Engine], family: str) -> List[_Engine]:
+    """The engines known to predate their flag, among those GPUStack starts.
+
+    One the deployment left for GPUStack to start on priority scheduling,
+    whatever the mode: the worker adds no flag to such a version, so no
+    priority can be carried into it. A deployment that passed the flag
+    itself is read as it stands, as the engine is started with it.
+    """
+    return [
+        engine
+        for engine in engines
+        if engine.family == family
+        and _state(engine) is None
+        and not engine_version_schedules_by_priority(family, engine.version)
+    ]
+
+
+def _direction_readable(
+    engines: List[_Engine],
+    family: str,
+    mode: RequestPriorityModeEnum,
+) -> bool:
+    """Whether the engines, as started, read a priority the way ``mode`` says.
+
+    Every engine has to: handed one direction, an engine reading the other
+    would put the least urgent caller first. For SGLang the direction is
+    whichever way it was started; a family with no parameter to invert it
+    reads its own way only.
+    """
+    kind = _PRIORITY_ENGINES[family]
+    if mode == kind.unreadable_mode:
+        return False
+    if family != "sglang":
+        return True
+    low_value_first = _sglang_engines(engines, inverted=True)
+    high_value_first = _sglang_engines(engines, inverted=False)
+    if mode == RequestPriorityModeEnum.DECREASE:
+        return bool(low_value_first) and not high_value_first
+    if mode == RequestPriorityModeEnum.AUTO:
+        # AUTO follows whichever way every engine was started, inverted
+        # included; only a mix of the two is not one direction.
+        return bool(low_value_first) != bool(high_value_first)
+    return bool(high_value_first) and not low_value_first
+
+
+def request_priority_target(
+    model: Model,
+    backend_families: Optional[Mapping[str, str]] = None,
+    backend_seeds: Optional[Mapping[Tuple[str, Optional[str]], BackendSeed]] = None,
+) -> Optional[str]:
+    """The ``requestPriorityTarget`` of a deployment, or ``None`` for none.
+
+    Read off ``Model.request_priority_mode``. ``OFF`` has the gateway leave a
+    request's priority alone, so no engine is named and a priority a client
+    put in the request reaches the engine as sent. ``AUTO`` names a target
+    where priority scheduling is on every engine that finally schedules the
+    request -- which, with the mode on, GPUStack itself sees to, unless the
+    deployment set the engine's policy another way -- and follows whichever
+    direction those engines read a priority in. ``INCREASE`` and ``DECREASE``
+    state the direction instead of looking for it, and name a target whatever
+    the parameters say -- that is what they are for.
+
+    A target is named only where every engine belongs to one the gateway can
+    translate for and reads a priority the way the mode says; see
+    :func:`request_priority_problems` for what cannot be saved that way. It
+    is then the direction that decides which, not the family: see the two
+    targets above.
+    """
+    mode = _priority_mode(model)
+    if mode == RequestPriorityModeEnum.OFF:
+        return None
+    engines = _scheduling_engines(model, backend_families, backend_seeds)
+    family = _priority_family(engines)
+    if family is None or not _direction_readable(engines, family, mode):
+        # Cannot be saved this way; see request_priority_problems.
+        return None
+    if _engines_before_the_flag(engines, family):
+        # The worker starts no such engine on priority scheduling, whatever
+        # the mode says; see request_priority_problems.
+        return None
+    if mode == RequestPriorityModeEnum.AUTO and (
+        not _turned_on_everywhere(engines, family)
+        # SGLang's direction is read off the command too, and a placeholder
+        # may stand for the parameter that inverts it; vLLM reads one way
+        # whatever the command says.
+        or any(
+            _unknown_policy(engine) for engine in engines if engine.family == "sglang"
+        )
+    ):
+        return None
+    if family == _LOW_VALUE_FIRST_TARGET or _sglang_engines(engines, inverted=True):
+        return _LOW_VALUE_FIRST_TARGET
+    return _HIGH_VALUE_FIRST_TARGET
+
+
+def request_priority_problems(
+    model: Model,
+    backend_families: Optional[Mapping[str, str]] = None,
+    backend_seeds: Optional[Mapping[Tuple[str, Optional[str]], BackendSeed]] = None,
+) -> List[str]:
+    """Why ``Model.request_priority_mode`` cannot be used as set, if it cannot.
+
+    Empty when it can. A problem is what no engine parameter put right
+    afterwards would make work: an engine the gateway cannot translate for, a
+    direction the family has no parameter to be started on, and an SGLang
+    started the other way round from the direction the mode names. An engine
+    not started with priority scheduling on is the operator's to change
+    later, so that is a warning instead; see :func:`request_priority_warnings`.
+    """
+    mode = _priority_mode(model)
+    if mode == RequestPriorityModeEnum.OFF:
+        return []
+    engines = _scheduling_engines(model, backend_families, backend_seeds)
+    family = _priority_family(engines)
+    if family is None:
+        return [
+            f"request_priority_mode \"{mode.value}\" needs every engine of "
+            "the deployment to be vLLM or SGLang."
+        ]
+    before_the_flag = _engines_before_the_flag(engines, family)
+    if before_the_flag:
+        engine = before_the_flag[0]
+        return [
+            f"{_engine_where(engine.where)} {family} {engine.version}, from before "
+            f"{_PRIORITY_ENGINES[family].parameter}: GPUStack does not start it "
+            "with priority scheduling, so a caller's priority would be "
+            "refused or dropped. Upgrade the engine, or set request_priority_mode "
+            'to "OFF".'
+        ]
+    kind = _PRIORITY_ENGINES[family]
+    if mode == kind.unreadable_mode:
+        urgent = "lower" if family == "vllm" else "higher"
+        return [
+            f"{family} schedules the {urgent} priority value as the more urgent "
+            f"one. Use request_priority_mode \"AUTO\" or "
+            f"\"{kind.own_mode.value}\"."
+        ]
+    upright = _sglang_engines(engines, inverted=False)
+    inverted = _sglang_engines(engines, inverted=True)
+    decrease = RequestPriorityModeEnum.DECREASE.value
+    if mode == RequestPriorityModeEnum.DECREASE and upright:
+        return [
+            f"{_engine_where(upright[0].where)} not started with "
+            f"{kind.inverted_by}, so SGLang schedules the higher priority value "
+            f"first and a \"{decrease}\" priority would put the least urgent "
+            f"caller first. Add the parameter, or use request_priority_mode "
+            f"\"AUTO\" or "
+            f"\"{kind.own_mode.value}\"."
+        ]
+    if upright and inverted:
+        # One direction for the whole group, whatever the mode: handed a
+        # priority read one way by prefill and the other by decode, the least
+        # urgent caller goes first on one of them.
+        return [
+            f"{_engine_where(inverted[0].where)} started with {kind.inverted_by} and "
+            f"{_engine_where(upright[0].where)} not, so the engines read a priority "
+            "in different directions. Start every SGLang engine of the deployment "
+            "the same way."
+        ]
+    if inverted and mode not in (
+        RequestPriorityModeEnum.DECREASE,
+        RequestPriorityModeEnum.AUTO,
+    ):
+        return [
+            f"{_engine_where(inverted[0].where)} started with {kind.inverted_by}, "
+            "which inverts the direction of a priority: only "
+            f'"AUTO" and "{decrease}" read it right. Remove the parameter, '
+            f'or set request_priority_mode to "OFF", "AUTO" or "{decrease}".'
+        ]
+    return []
+
+
+def request_priority_warnings(
+    model: Model,
+    backend_families: Optional[Mapping[str, str]] = None,
+    backend_seeds: Optional[Mapping[Tuple[str, Optional[str]], BackendSeed]] = None,
+) -> List[str]:
+    """What leaves a deployment's priority unscheduled, or refused, though it
+    can be saved.
+
+    An engine the deployment itself started with priority scheduling off -- a
+    vLLM given ``--scheduling-policy fcfs`` -- while the mode is on. GPUStack
+    starts an engine on priority scheduling when the deployment says nothing,
+    and does not override a policy the deployment sets. Under ``AUTO`` the
+    gateway then publishes no priority for the deployment, and a caller's
+    class has no effect there. Under a stated direction it still does -- the
+    mode is the operator's word that the engine takes one -- and the engine
+    does what it does with a priority it was not started for: vLLM refuses
+    the request, SGLang drops the priority. This says which, with the way
+    out of it.
+    """
+    mode = _priority_mode(model)
+    if mode == RequestPriorityModeEnum.OFF:
+        return []
+    engines = _scheduling_engines(model, backend_families, backend_seeds)
+    family = _priority_family(engines)
+    if family is None:
+        # request_priority_problems has that to say.
+        return []
+    kind = _PRIORITY_ENGINES[family]
+    warnings = []
+    for engine in engines:
+        if engine.family != family:
+            continue
+        if not engine_version_schedules_by_priority(family, engine.version):
+            # request_priority_problems has that to say.
+            continue
+        if _state(engine) is None and _unknown_policy(engine):
+            warnings.append(
+                f"{_engine_where(engine.where)} started with a run command or backend "
+                "parameter that has a template placeholder, which may stand for a "
+                + "scheduling policy; "
+                f'under request_priority_mode "{mode.value}" the gateway carries no '
+                "priority into it unless the deployment's backend parameters "
+                f"name {kind.parameter}. Put the parameter there, or set "
+                'request_priority_mode to "OFF".'
+            )
+            continue
+        if _state(engine) is not False:
+            continue
+        if mode == RequestPriorityModeEnum.AUTO:
+            consequence = "the gateway publishes no priority for the deployment"
+        else:
+            consequence = (
+                f"the gateway still hands it the caller's priority, and {family} "
+                f"{kind.without}"
+            )
+        warnings.append(
+            f"{_engine_where(engine.where)} started with its own scheduling parameters, "
+            "which leave priority scheduling off while request_priority_mode is "
+            f'"{mode.value}": {consequence}. GPUStack does not override them. '
+            f"Remove the parameter so GPUStack starts it with {kind.parameter}, "
+            'or set request_priority_mode to "OFF".'
+        )
+    return warnings
+
+
+_priority_warnings_logged: Set[Tuple[Any, str]] = set()
+
+
+def log_request_priority_warnings(
+    model: Model,
+    backend_families: Optional[Mapping[str, str]] = None,
+    backend_seeds: Optional[Mapping[Tuple[str, Optional[str]], BackendSeed]] = None,
+) -> None:
+    """Log :func:`request_priority_warnings`, once per model and message.
+
+    The gateway configuration is rebuilt from the model on every event that
+    touches it, and the same engine would otherwise be reported on each.
+    """
+    for warning in request_priority_warnings(model, backend_families, backend_seeds):
+        key = (model.id, warning)
+        if key in _priority_warnings_logged:
+            continue
+        _priority_warnings_logged.add(key)
+        logger.warning("Model %s: %s", model.name, warning)
+
+
+def _known_backend_family(
+    model: Model,
+    backend_families: Optional[Mapping[str, str]],
+    role: Optional[RoleSpec] = None,
+) -> Optional[str]:
+    """The role's engine family, or ``None`` when it cannot be named.
+
+    An independent backend whose definition was not resolved has no family to
+    answer for. That is one more engine a priority cannot be translated for,
+    not an error: the caller treats it like any other unaware engine.
+    """
+    try:
+        return get_backend_family(model, backend_families, role)
+    except ValueError:
+        return None
 
 
 @dataclass
@@ -1229,6 +1926,65 @@ def model_instances_registry_list(
     return registries
 
 
+def _is_pending_tunnel_worker(worker: Optional[Worker]) -> bool:
+    return (
+        worker is not None
+        and not maintenance_inference_path_unavailable(worker)
+        and worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL
+        and worker.get_proxy_address() is None
+    )
+
+
+def _pending_tunnel_workload_service_names(
+    model_instance: Union[ModelInstance, ModelInstancePublic],
+    workers: Optional[Dict[int, Worker]],
+) -> Set[str]:
+    endpoint_names: Set[str] = set()
+    has_pending_tunnel = False
+    for endpoint in model_instance_endpoints(model_instance):
+        worker = (workers or {}).get(endpoint.worker_id)
+        owns_endpoint = _owns_endpoint(worker, model_instance, endpoint)
+        if owns_endpoint and maintenance_inference_path_unavailable(worker):
+            continue
+        if owns_endpoint and _is_pending_tunnel_worker(worker):
+            has_pending_tunnel = True
+            endpoint_names.add(f"{endpoint.registry_name}.static")
+            continue
+        registry = model_instance_registry(
+            model_instance, worker=worker, endpoint=endpoint
+        )
+        if registry is None:
+            return set()
+        endpoint_names.add(registry.get_service_name())
+    return endpoint_names if has_pending_tunnel else set()
+
+
+def pending_tunnel_service_names(
+    model_instances: List[Union[ModelInstance, ModelInstancePublic]],
+    workers: Optional[Dict[int, Worker]] = None,
+) -> Set[str]:
+    """Return service names for RUNNING instances on TUNNEL workers whose
+    tunnel proxy address is not yet populated.
+
+    A worker restarting into tunnel mode updates ``proxy_mode`` before its
+    WebSocket tunnel connects and populates ``proxy_address``. Keeping the
+    deployment's static service names in ai-proxy across that window avoids
+    stripping upstream credential injection while routing transitions onto
+    the tunnel proxy.
+    """
+    names: Set[str] = set()
+    for model_instance in model_instances:
+        if get_model_instance_workloads(model_instance) is not None:
+            names.update(
+                _pending_tunnel_workload_service_names(model_instance, workers)
+            )
+            continue
+        worker = (workers or {}).get(model_instance.worker_id)
+        if _is_pending_tunnel_worker(worker):
+            names.add(f"{model_instance_prefix(model_instance)}.static")
+    return names
+
+
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
 async def ensure_model_ingress(
     ingress_name: str,
@@ -1732,7 +2488,17 @@ async def ensure_fallback_filter(
     ingress_name: str,
     namespace: str,
     networking_istio_api: NetworkingIstioIoV1Alpha3Api,
+    fallback_status_codes: Optional[List[str]] = None,
 ):
+    """Ensure the per-route fallback redirect EnvoyFilter of the legacy
+    (non-LB) fallback path, named after the route itself.
+
+    An LB route does not use it: its redirect policy rides the LB
+    reconciler's ``gpustack-lb-<route>`` filter, and the fallback plugin
+    calls this with ``DELETED`` to remove the legacy CR (the cleanup matches
+    every managed filter named after the route; the LB filter's prefix keeps
+    it out of that set).
+    """
     if event_type == EventType.DELETED:
         await cleanup_fallback_filters(
             namespace=namespace,
@@ -1760,6 +2526,7 @@ async def ensure_fallback_filter(
         extra_req_headers={
             gpustack_fallback_path_header: f'%REQ({gpustack_original_path_header.upper()})%'
         },
+        fallback_status_codes=fallback_status_codes,
     )
     if existing_filter is None:
         await networking_istio_api.create_envoyfilter(
@@ -1784,16 +2551,15 @@ async def ensure_fallback_filter(
             )
 
 
-# Anthropic capabilities added on top of the openai provider's own defaults.
-# Keys are the plugin's ``ApiName`` strings and their spelling is load-bearing:
-# ai-proxy matches them verbatim and drops keys it does not recognize without
-# complaining. Declaring them is what stops it converting an inbound
-# /v1/messages; the openai provider keeps its full default set either way,
-# which is why this is a top-up rather than a provider-type swap.
-_ai_proxy_anthropic_capabilities: Dict[str, str] = {
-    "anthropic/v1/messages": "/v1/messages",
-    "anthropic/v1/messages/count_tokens": "/v1/messages/count_tokens",
-}
+# The ai-proxy provider type GPUStack renders for its own model deployments.
+# The plugin ships it from 2.0.3-patched7 (gpustack-higress-plugins 0.6.0);
+# an older plugin treats an unknown type as a config error, so the wasm module
+# and this value move together with the package pin.
+ai_proxy_model_provider_type = "gpustack-model"
+
+# Protocol families the plugin's ``upstreamProtocols`` names.
+_ai_proxy_protocol_openai = "openai"
+_ai_proxy_protocol_anthropic = "anthropic"
 
 
 # Manifest name, which is also the ``gateway_plugin`` key -- the same name
@@ -1995,37 +2761,59 @@ def ai_proxy_model_provider_config(
     id: str,
     api_tokens: Optional[List[str]] = None,
     native_anthropic_api: bool = False,
+    engine: Optional[str] = None,
+    request_priority_target: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build an openai-type provider entry for a self-hosted upstream.
+    """Build the ``gpustack-model`` provider entry for a self-hosted upstream.
 
     ``api_tokens`` makes ai-proxy hold the upstream credential statically:
-    ``apiTokens`` has the highest priority in its openai provider, so the
-    credential no longer has to be injected per request by ``/token-auth``.
-    Left empty, ai-proxy falls back to reading the inbound ``Authorization``
-    header, which is the pre-existing behavior.
+    ``apiTokens`` has the highest priority in the provider, so the credential
+    no longer has to be injected per request by ``/token-auth``. Left empty,
+    ai-proxy falls back to reading the inbound ``Authorization`` header.
 
-    ``native_anthropic_api`` adds the Anthropic surfaces to ``capabilities``.
-    The provider type stays ``openai`` either way: it carries the widest default
-    capability set of any provider and never rejects an API it has no capability
-    for, where the ``vllm`` provider would trade ~20 of those defaults for two
-    and turn every unlisted API into a gateway error. A top-up on ``openai`` is
-    strictly additive; a type swap is not. Decision deployments ride the same
-    entry: ``/v1/systemone`` is a path the plugin does not recognize, and an
-    unrecognized path passes through untouched (headers included) — the model
-    name mapping upstream of ai-proxy already settled the route-name to
-    served-name translation.
+    ``upstreamProtocols`` lists the protocol families the engine serves
+    natively, and is always written: with the field absent the plugin loads
+    both families, and a deployment whose engine has no ``/v1/messages`` route
+    would have its Claude requests passed through to it. An inbound request
+    in a family the entry does not list is translated instead (Claude to
+    OpenAI chat, or the reverse), so ``native_anthropic_api`` adds
+    ``anthropic`` to the list rather than topping up ``capabilities``.
+
+    Decision deployments ride the same entry: ``/v1/systemone`` is in the
+    type's own capability set, and its model mapping is settled upstream of
+    ai-proxy.
+
+    ``engine`` (``vllm`` / ``sglang``) is the key for what follows from the
+    engine itself -- the payload dialect of multimodal embeddings and rerank
+    bodies, and the request-priority direction. Omitted when the deployment
+    does not run a single engine the plugin knows.
+
+    ``request_priority_target`` names the engine the upstream runs, which is
+    what lets ai-proxy turn the caller's request priority into that engine's
+    scheduling input. Omitted, ai-proxy leaves the priority alone.
     """
-    return ai_proxy_types.AIProxyDefaultConfig(
+    dumped = ai_proxy_types.AIProxyDefaultConfig(
         type=ModelProviderTypeEnum.OPENAI,
         id=id,
         apiTokens=api_tokens or None,
-        capabilities=_ai_proxy_anthropic_capabilities if native_anthropic_api else None,
+        upstreamProtocols=(
+            [_ai_proxy_protocol_openai, _ai_proxy_protocol_anthropic]
+            if native_anthropic_api
+            else [_ai_proxy_protocol_openai]
+        ),
+        engine=engine,
+        requestPriorityTarget=request_priority_target,
         failover=ai_proxy_types.FailoverConfig(enabled=False),
         retryOnFailure=ai_proxy_types.EnableState(enabled=False),
         # ``exclude_unset`` keeps the nested configs down to the flags set here,
-        # matching the entries already in the CR; ``apiTokens`` is omitted by
-        # ``exclude_none`` alone.
+        # matching the entries already in the CR; ``apiTokens`` and ``engine``
+        # are omitted by ``exclude_none`` alone.
     ).model_dump(exclude_none=True, exclude_unset=True)
+    # ModelProviderTypeEnum has no value for the plugin's own type: it is the
+    # discriminator of user-created providers, which this is not. Assigned
+    # over the existing key so the entry keeps its key order.
+    dumped["type"] = ai_proxy_model_provider_type
+    return dumped
 
 
 def model_ai_proxy_plugin_spec(
@@ -2051,6 +2839,8 @@ def model_ai_proxy_plugin_spec(
                 provider_id,
                 api_tokens=group.api_tokens,
                 native_anthropic_api=group.native_anthropic_api,
+                engine=group.engine,
+                request_priority_target=group.request_priority_target,
             )
         )
         match_rules.append(

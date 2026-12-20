@@ -126,6 +126,8 @@ Tempo 会在定期清理时移除过期的块。保留时间控制块的保留�
 
 部署详情中的 `Request Tracing` 标签页初始搜索最近 24 小时。查看 Trace 需要组织 Owner 角色或平台管理员权限。GPUStack 应用与部署指标相同的模型可见性规则。可以逐页查看结果，或粘贴 GPUStack 或 Tempo 中显示的请求 ID 或 Trace ID 进行搜索。在原生模式（禁用网关）下，每个目标均指向同一模型的路由所返回的 503 响应会在此处显示为错误，且不包含引擎指标。如果配置了日志上报，可以从请求详情复制请求 ID 并到日志后端查询。使用外部 Tempo 时，通过 `GPUSTACK_TRACE_QUERY_URL` 或 `tracing.queryURL` 配置查询端点。
 
+默认的**平台请求**范围按模型入口展示记录。发生 fallback 时，两个模型下可能各有一条记录。选择 **Router 调用**或**引擎调用**可查看各次下游调用，包括独立的 Prefill 和 Decode 执行。平台请求和 Router 调用支持按 HTTP 状态筛选。流式请求收到 HTTP 200 后断开，可同时命中 **2xx** 和**已断开**。打开详情可查看最终结果、重试和引擎耗时。
+
 使用外部 Tempo 时，每套 GPUStack 必须使用独立的 Tempo 实例或租户。若多套 GPUStack 共用一个 Tempo 集群，请将每套 GPUStack 的写入端点和查询端点都路由到各自的专属租户。模型 ID 仅在本套 GPUStack 内唯一，共享租户可能导致用户看到另一套 GPUStack 中相同模型 ID 的请求。
 
 启用日志上报后，Server 和 Worker 将日志以单一 JSON 流写入容器控制台。Alloy 同时读取该日志流和受支持格式的引擎日志。要检查丢弃的记录，请查看 Alloy 的 `otelcol_processor_filter_logs_filtered_total` 指标中的 `engine_format` 或 `higress_format` 组件。引擎过滤器会丢弃缺少可识别日志前缀的独立纯文本行。
@@ -194,7 +196,9 @@ logging:
     - '\b1[3-9][0-9]{9}\b'
 ```
 
-重新创建 Docker 容器或升级 Helm release 以应用规则，并在日志后端按 `request_id` 检查已上报的记录。规则适用于 GPUStack 管理的 Alloy 新上报的日志。通过 `docker logs`、`kubectl logs` 或运行时日志文件仍可访问原始记录。此前已上报的记录和 Trace 不受这些规则影响。无效规则可能导致 Alloy 停止上报日志，GPUStack 仍可处理请求。
+重新创建 Docker 容器或升级 Helm release 以应用规则，并在日志后端按 `request_id` 检查已上报的记录。规则适用于 GPUStack 管理的 Alloy 新上报的日志。通过 `docker logs`、`kubectl logs` 或运行时日志文件仍可访问原始记录。此前已上报的记录和 Trace 不受这些规则影响。
+
+对于 Docker 日志上报，格式错误的 `GPUSTACK_LOG_REDACT_PATTERNS` 会使预运行步骤在 GPUStack 服务启动前退出，因此容器无法完成启动。该值必须是有效的 JSON 数组，且其中每一项都必须是非空字符串。容器日志会报告 `Failed to pre-check the configuration: GPUSTACK_LOG_REDACT_PATTERNS must be a JSON array of strings`，或通过 `GPUSTACK_LOG_REDACT_PATTERNS[<index>] must be a non-empty RE2 expression` 指出有问题的条目。修正 JSON 或所指出的条目，然后重新创建容器。此预运行检查不会编译非空的 RE2 表达式；Alloy 无法编译的表达式仍可能导致日志停止上报，而 GPUStack 继续处理请求。
 
 ### 查询请求 { #look-up-a-request }
 
@@ -231,6 +235,23 @@ logging:
 !!! tip "查找 PD 引擎日志"
 
     对于 SGLang Mooncake，使用 `request_id` 查找两个引擎的日志，并使用 `pd_attempt_id` 区分派发尝试。对于 vLLM NIXL，先按 `request_id` 查找入口日志，再用其中的 `pd_coordinator_id` 查询两端引擎日志。如果入口日志缺少此字段，可按请求时间和实例缩小 Prefill 日志的范围，确认匹配记录后复制其 `pd_coordinator_id`。
+
+### 系统健康与导出日志查询 { #system-health-and-exported-log-queries }
+
+平台管理员可以通过 GPUStack REST API、内置[智能助手](assistant.md)或 [MCP 服务器](../integrations/mcp-server.md)直接检查控制面健康状态并查询导出的 Loki 日志：
+
+- **控制面健康状态**（`GET /v2/system/health`、`inspect_system_health` 工具）：返回数据库探测延迟、Event Bus 订阅者队列饱和度、异常 Worker 与模型实例，以及日志导出、日志查询、链路追踪和追踪查询的配置状态。无需配置日志查询后端即可使用。
+- **导出系统日志**（`GET /v2/system/logs`、`query_system_logs` 工具）：通过有界的结构化过滤条件查询 Loki 中已导出的日志（`service`：`all`、`gpustack.server`、`gpustack.worker`、`higress` 或 `gpustack.engine`；最低日志级别 `severity`（`ERROR`、`WARNING` 或 `INFO`）；`request_id`；`trace_id`；`worker_id`；`model_id`；`model_instance_id`；`keyword`；时间窗口最长 24 小时，默认 `15m`；`limit` 最多 100 条）。返回诊断文本中识别到的凭据会被自动脱敏。
+
+若要启用 `/v2/system/logs` 与 `query_system_logs`，请在 GPUStack Server 上配置 Loki 基础 URL：
+
+- `--log-query-url` / `GPUSTACK_LOG_QUERY_URL`：Loki HTTP(S) 基础 URL（例如 `https://loki.example.com:3100`）。
+- `GPUSTACK_LOG_QUERY_AUTHORIZATION`：可选，用于需要认证的 HTTPS Loki 端点的 `Authorization` 请求头值。
+- `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE`：可选，用于 HTTPS Loki 端点的自定义 CA 证书包路径。
+
+`GPUSTACK_LOG_QUERY_AUTHORIZATION` 与 `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE` 均要求 `GPUSTACK_LOG_QUERY_URL` 使用 `https://`。
+
+命令行参数优先于环境变量，环境变量优先于 YAML。若覆盖配置时改变了 Loki 的协议、主机或端口，请在同一配置来源中重新设置或显式清空继承的授权头和 CA 文件路径，否则服务器会拒绝启动。切换到需要认证的端点时，请用环境变量同时设置 URL 和凭据。
 
 ## 从旧版 Compose 配置迁移 { #migration-from-older-compose-setups }
 

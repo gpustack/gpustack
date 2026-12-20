@@ -60,6 +60,7 @@ _TEXT_CONFIG_PATHS = (
     ("llm_config",),
     ("text_config",),
     ("thinker_config", "text_config"),
+    ("language_config",),
 )
 _DEFAULT_MAX_MODEL_LEN_CAP = 8192
 

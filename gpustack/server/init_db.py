@@ -19,7 +19,7 @@ from sqlalchemy import inspect as sa_inspect
 
 from gpustack import envs
 from gpustack.server import db
-from gpustack.utils.db import is_opengauss
+from gpustack.utils.db import is_opengauss, patch_pg_version_info
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.model_usage import ModelUsage
@@ -131,10 +131,20 @@ def get_query_count() -> int:
         return _query_counter
 
 
-async def init_db(db_url: str):
+async def connect_db(db_url: str):
+    """Create the engine and its connection hooks without touching the schema.
+
+    For processes that join a server which already migrated: ``init_db``
+    also runs the metadata hooks that drop and recreate shared views, which
+    must not happen under a live API.
+    """
     if db.engine is None:
         db.engine = await init_db_engine(db_url)
         listen_events(db.engine)
+
+
+async def init_db(db_url: str):
+    await connect_db(db_url)
     await create_db_and_tables(db.engine)
 
 
@@ -363,6 +373,11 @@ async def init_db_engine(db_url: str):
         db_url = re.sub(r'^mysql://', 'mysql+asyncmy://', db_url)
     else:
         raise Exception(f"Unsupported database URL: {db_url}")
+
+    # The patch lives in migrations/env.py for the server, which imports it
+    # before any connection; a process that only connects (usage-ingest) has
+    # to apply it here or the first checkout fails to parse the version.
+    patch_pg_version_info()
 
     engine = create_async_engine(
         db_url,

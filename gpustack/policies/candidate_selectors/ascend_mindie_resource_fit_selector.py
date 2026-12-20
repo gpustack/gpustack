@@ -15,7 +15,10 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
     RequestEstimateUsage,
     ScheduleCandidatesSelector,
 )
-from gpustack.policies.event_recorder.recorder import EventCollector
+from gpustack.policies.event_recorder.recorder import (
+    EventCollector,
+    log_selector_info,
+)
 from gpustack.policies.utils import (
     estimate_lora_weights_bytes,
     ListMessageBuilder,
@@ -89,6 +92,12 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
         if max_seq_len is not None:
             self._serving_params.max_seq_len = min(max_seq_len, 8192)
         try:
+            world_size, strategies = self.get_world_size_from_backend_parameters(model)
+            self._set_gpu_count(world_size, strategies)
+            # Let the engine parameter parser derive and validate implicit TP
+            # from the requested width, just as it does on the worker.
+            if self._gpu_count and not world_size:
+                self._serving_params.world_size = self._gpu_count
             self._serving_params.from_args_and_envs(
                 model.backend_parameters or [], model.env or {}
             )
@@ -96,13 +105,6 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
             raise ValueError(
                 f"Failed to parse model {model.name} serve parameters: {e}"
             )
-
-        world_size, strategies = (
-            AscendMindIEResourceFitSelector.get_world_size_from_backend_parameters(
-                model
-            )
-        )
-        self._set_gpu_count(world_size, strategies)
 
     def _should_check_vision_tp_divisibility(self) -> bool:
         return False
@@ -173,14 +175,34 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
 
         # Filter workers based on estimated usage.
         candidates = await self._construct_candidates(estimated_usage, workers)
+        params = self._serving_params
+        if params.moe_expert_parallel_size <= 1 and params.context_parallel_size <= 1:
+            for candidate in candidates:
+                tp = params.tensor_parallel_size
+                if tp <= 0:
+                    tp = sum(
+                        len(member.gpu_indexes or [])
+                        for member in [
+                            candidate,
+                            *(candidate.subordinate_workers or []),
+                        ]
+                    )
+                candidate.parallelism = {
+                    "tp": tp,
+                    "pp": params.pipeline_parallel_size,
+                    "dp": max(1, params.data_parallel_size),
+                }
         if (not candidates) or (len(candidates) == 1 and candidates[0].overcommit):
             logger.error(
                 f"No suitable candidates found for the model {self._model.name}."
             )
             self._diagnostic_messages.append(str(self._scheduling_messages))
         else:
-            logger.info(
-                f"Found {len(candidates)} candidates for the model {self._model.name}."
+            log_selector_info(
+                logger,
+                "Found %s candidates for the model %s.",
+                len(candidates),
+                self._model.name,
             )
         return candidates
 
@@ -362,11 +384,25 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
             )
 
         vram = vram_footprint + vram_weight + vram_kv_cache + vram_computation
+        if (
+            self._serving_params.data_parallel_size > 1
+            and not self._model_params.moe_num_experts
+        ):
+            vram *= self._serving_params.data_parallel_size
 
-        logger.info(
-            f"Estimated model resource usage: "
-            f"RAM: footprint = {byte_to_gib(ram_footprint)} GiB, kv_cache_swappable = {byte_to_gib(ram_kv_cache_swappable)} GiB, total = {byte_to_gib(ram)} GiB, "
-            f"VRAM: footprint = {byte_to_gib(vram_footprint)} GiB, kv_cache = {byte_to_gib(vram_kv_cache)} GiB, weight = {byte_to_gib(vram_weight)} GiB, computation = {byte_to_gib(vram_computation)} GiB, total = {byte_to_gib(vram)} GiB"
+        log_selector_info(
+            logger,
+            "Estimated model resource usage: "
+            "RAM: footprint = %s GiB, kv_cache_swappable = %s GiB, total = %s GiB, "
+            "VRAM: footprint = %s GiB, kv_cache = %s GiB, weight = %s GiB, computation = %s GiB, total = %s GiB",
+            byte_to_gib(ram_footprint),
+            byte_to_gib(ram_kv_cache_swappable),
+            byte_to_gib(ram),
+            byte_to_gib(vram_footprint),
+            byte_to_gib(vram_kv_cache),
+            byte_to_gib(vram_weight),
+            byte_to_gib(vram_computation),
+            byte_to_gib(vram),
         )
 
         return RequestEstimateUsage(ram, vram)
@@ -750,6 +786,8 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
 
             # Iterate over the local world sizes to find candidates.
             for local_world_size in local_world_size_group:
+                if self._gpu_count and self._gpu_count % local_world_size:
+                    continue
                 candidate: Optional[ModelInstanceScheduleCandidate] = None
                 subworker: Optional[ModelInstanceSubordinateWorker] = None
                 subworker_index = -1

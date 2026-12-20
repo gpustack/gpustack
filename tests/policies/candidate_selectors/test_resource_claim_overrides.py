@@ -156,7 +156,7 @@ async def test_custom_cpu_only_role_resources_take_priority(
 
 
 @pytest.fixture
-def mindie_metadata():
+def engine_metadata():
     metadata = SimpleNamespace(
         architectures=["Qwen2ForCausalLM"],
         num_hidden_layers=2,
@@ -184,7 +184,7 @@ def mindie_metadata():
 @pytest.mark.parametrize("ram", [None, "0", str(8 * GIB), "invalid", "-1"])
 @pytest.mark.parametrize("vram", [None, str(6 * GIB), "0", "invalid", "-1"])
 async def test_mindie_resource_overrides_are_independent(
-    config, mindie_metadata, ram, vram
+    config, engine_metadata, ram, vram
 ):
     m = deployment(
         BackendEnum.ASCEND_MINDIE,
@@ -213,7 +213,7 @@ async def test_mindie_resource_overrides_are_independent(
 @pytest.mark.parametrize("selection", ["auto", "manual", "manual_replicas"])
 @pytest.mark.parametrize("ram", [8, 128])
 async def test_mindie_ram_only_override_controls_admission(
-    config, mindie_metadata, selection, ram
+    config, engine_metadata, selection, ram
 ):
     worker = linux_ascend_1_910b_64gx8(return_device=1)
     worker.status.memory.total = 64 * GIB
@@ -236,3 +236,158 @@ async def test_mindie_ram_only_override_controls_admission(
     if candidates:
         assert candidates[0].computed_resource_claim.ram == ram * GIB
         assert bool(candidates[0].overcommit) == (ram > 64)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend", [BackendEnum.VLLM, BackendEnum.SGLANG, BackendEnum.ASCEND_MINDIE]
+)
+@pytest.mark.parametrize("width", [1, 4, 8])
+async def test_automatic_selection_honors_replica_width(
+    config, monkeypatch, engine_metadata, backend, width
+):
+    from gpustack.scheduler.scheduler import build_candidate_selector
+    from tests.fixtures.workers.fixtures import linux_nvidia_4_4080_16gx4
+    from tests.utils.model import new_model
+
+    worker = (
+        linux_ascend_1_910b_64gx8(return_device=4)
+        if backend == BackendEnum.ASCEND_MINDIE
+        else linux_nvidia_4_4080_16gx4()
+    )
+    model = new_model(
+        1,
+        "model",
+        huggingface_repo_id="test/model",
+        backend=backend,
+        gpu_selector=GPUSelector(
+            label_selector={"pool": "test"}, gpus_per_replica=width
+        ),
+    )
+    monkeypatch.setattr("gpustack.policies.utils.get_model_weight_size", lambda *a: GIB)
+    selector = build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    candidates = await selector.select_candidates([worker])
+    assert bool(candidates) == (width <= 4)
+    assert all(len(c.gpu_indexes) == width for c in candidates)
+    assert all(c.parallelism == {'tp': width, 'pp': 1, 'dp': 1} for c in candidates)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend,params,weight,expected",
+    [
+        ("vLLM", [], 36, [2, 2]),
+        ("vLLM", ["--distributed-executor-backend=mp"], 36, []),
+        ("vLLM", ["--tp=2", "--pp=2", "--distributed-executor-backend=mp"], 36, [2, 2]),
+        ("vLLM", ["--tp=2", "--dp=2"], 36, []),
+        ("SGLang", ["--tp=4"], 1, [2, 2]),
+        ("SGLang", ["--tp=2", "--pp-size=2"], 1, [2, 2]),
+        ("SGLang", ["--tp=8"], 1, []),
+    ],
+)
+async def test_multinode_placement_obeys_launch_topology(
+    config, monkeypatch, engine_metadata, backend, params, weight, expected
+):
+    from gpustack.scheduler.scheduler import build_candidate_selector
+    from tests.fixtures.workers.fixtures import linux_nvidia_2_4080_16gx2
+    from tests.utils.model import new_model
+
+    workers = [linux_nvidia_2_4080_16gx2(), linux_nvidia_2_4080_16gx2()]
+    workers[1].id += 1
+    workers[1].name += "-other"
+    model = new_model(
+        1,
+        "model",
+        huggingface_repo_id="test/model",
+        backend=backend,
+        backend_parameters=params,
+    )
+    monkeypatch.setattr(
+        "gpustack.policies.utils.get_model_weight_size", lambda *a: weight * GIB
+    )
+    selector = build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    candidates = await selector.select_candidates(workers)
+    counts = [
+        len(node.gpu_indexes)
+        for c in candidates
+        for node in [c, *(c.subordinate_workers or [])]
+    ]
+    assert counts == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [BackendEnum.SGLANG, BackendEnum.VLLM])
+@pytest.mark.parametrize("width", [-1, 0, 3])
+async def test_manual_width_checks_implicit_tensor_parallelism(
+    config, monkeypatch, engine_metadata, backend, width
+):
+    from gpustack.scheduler.scheduler import build_candidate_selector
+    from tests.fixtures.workers.fixtures import linux_nvidia_4_4080_16gx4
+    from tests.utils.model import new_model
+
+    worker = linux_nvidia_4_4080_16gx4()
+    model = new_model(
+        1,
+        "manual",
+        huggingface_repo_id="test/model",
+        backend=backend,
+        gpu_selector=GPUSelector(
+            gpu_ids=[f"{worker.name}:cuda:{i}" for i in range(3)],
+            gpus_per_replica=width,
+        ),
+    )
+    monkeypatch.setattr("gpustack.policies.utils.get_model_weight_size", lambda *a: GIB)
+    if width < 0:
+        with pytest.raises(ValueError, match="gpus_per_replica must be positive"):
+            build_candidate_selector(config, model, [], resource_view=ResourceView([]))
+        return
+    selector = build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    assert not await selector.select_candidates([worker])
+    assert "divisible" in " ".join(selector.get_messages())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [BackendEnum.VLLM, BackendEnum.SGLANG])
+@pytest.mark.parametrize("per_node", [2, 4, 8])
+async def test_automatic_multi_worker_width_needs_distribution(
+    config, monkeypatch, engine_metadata, backend, per_node
+):
+    from gpustack.scheduler.scheduler import build_candidate_selector
+    from tests.fixtures.workers.fixtures import (
+        linux_nvidia_22_H100_80gx8,
+        linux_nvidia_23_H100_80gx8,
+    )
+    from tests.utils.model import new_model
+
+    workers = [linux_nvidia_22_H100_80gx8(), linux_nvidia_23_H100_80gx8()]
+    for worker in workers:
+        worker.status.gpu_devices = worker.status.gpu_devices[:per_node]
+    monkeypatch.setattr("gpustack.policies.utils.get_model_weight_size", lambda *a: GIB)
+    model = new_model(
+        1,
+        "distributed",
+        huggingface_repo_id="test/model",
+        backend=backend,
+        gpu_selector=GPUSelector(
+            label_selector={"pool": "test"}, gpus_per_replica=2 * per_node
+        ),
+    )
+    for distributed in (False, True):
+        model.distributed_inference_across_workers = distributed
+        selector = build_candidate_selector(
+            config, model, [], resource_view=ResourceView([])
+        )
+        candidates = await selector.select_candidates(workers)
+        if not distributed:
+            assert candidates == []
+            continue
+        (candidate,) = candidates
+        (subordinate,) = candidate.subordinate_workers
+        assert len(candidate.gpu_indexes) == len(subordinate.gpu_indexes) == per_node
+        assert candidate.parallelism == {"tp": per_node, "pp": 2, "dp": 1}

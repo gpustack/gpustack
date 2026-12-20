@@ -16,7 +16,7 @@ from gpustack.extension import iter_plugin_classes, Plugin
 from gpustack.utils.envs import get_gpustack_env
 
 # The higress version should be sync with HIGRESS_VERSION in pack/Dockerfile.
-higress_version = "2.1.9"
+higress_version = "2.2.8"
 
 # Keep in sync with ALLOY_VERSION / TEMPO_VERSION in pack/Dockerfile and
 # charts/gpustack-chart/templates/{alloy,tempo}.yaml.
@@ -34,12 +34,12 @@ csi_snapshotter_version = "v8.6.0"
 csi_livenessprobe_version = "v2.19.0"
 csi_node_driver_registrar_version = "v2.17.0"
 topograph_version = "v1.0.0"
-mooncake_version = "0.3.13.post1-cpu"
-model_transfer_version = "v0.1.1"
-modelexpress_server_version = "v0.8.0"
-llm_router_version = "v0.6.1"
+mooncake_version = "0.3.14-cpu"
+model_transfer_version = "v0.1.2"
+modelexpress_server_version = "v0.9.0"
+llm_router_version = "v0.6.3"
 envoy_version = "distroless-v1.33.2"
-llm_d_router_disagg_sidecar_version = "v1.0.0"
+llm_d_router_disagg_sidecar_version = "v1.1.0"
 python_version = "3.12-alpine"
 
 # Append images used by GPUStack here. The GPUStack image itself is appended
@@ -70,7 +70,7 @@ append_images(
     f"gpustack/mirrored-mooncake:{mooncake_version}",
     f"gpustack/model-transfer:{model_transfer_version}-cuda12.9",
     f"gpustack/model-transfer:{model_transfer_version}-rocm7.2",
-    f"gpustack/model-transfer:{model_transfer_version}-cann9.2-a5",
+    f"gpustack/model-transfer:{model_transfer_version}-cann9.3-a5",
     f"gpustack/mirrored-modelexpress-server:{modelexpress_server_version}",
     f"gpustack/llm-router:{llm_router_version}",
     f"gpustack/mirrored-envoy:{envoy_version}",

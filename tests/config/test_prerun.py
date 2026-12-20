@@ -4,6 +4,7 @@ from pathlib import Path
 import json
 import logging
 import re
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -213,6 +214,83 @@ def test_tempo_config_write_failure_aborts_prerun(tmp_path, monkeypatch, caplog)
 
     assert error.value.code == 1
     assert "Tempo config is not writable" in caplog.text
+
+
+@pytest.fixture
+def mock_prerun_setup(monkeypatch):
+    def configure(cfg):
+        prepare_logs = Mock(return_value=False)
+        prepare_tempo = Mock(return_value=False)
+        monkeypatch.setattr(prerun, "parse_args", Mock(return_value=cfg))
+        monkeypatch.setattr(prerun, "setup_logging", Mock())
+        monkeypatch.setattr(prerun, "prepare_log_collection", prepare_logs)
+        monkeypatch.setattr(prerun, "prepare_builtin_tempo", prepare_tempo)
+        monkeypatch.setattr(prerun, "determine_enabled_services", Mock(return_value=[]))
+        monkeypatch.setattr(
+            prerun, "migrate_hardcode_postgres_data_and_password", Mock()
+        )
+        monkeypatch.setattr(
+            prerun, "determine_dependency_services", Mock(return_value=[])
+        )
+        monkeypatch.setattr(prerun, "prepare_s6_overlay", Mock())
+        monkeypatch.setattr(prerun, "check_ports_availability", Mock())
+        monkeypatch.setattr(prerun, "reserve_ports_against_ephemeral", Mock())
+        return prepare_logs, prepare_tempo
+
+    return configure
+
+
+@pytest.mark.parametrize(
+    "patterns", ['"secret"', '["secret"', '["secret", ""]', '["secret", 1]']
+)
+def test_prerun_rejects_invalid_docker_log_redaction_patterns(
+    tmp_path, monkeypatch, caplog, mock_prerun_setup, patterns
+):
+    monkeypatch.setattr(envs, "LOG_REDACT_PATTERNS", patterns)
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        database_url="postgresql://user:pass@database.example/db",
+        gateway_mode="disabled",
+        disable_builtin_observability=True,
+        log_otlp_endpoint="http://collector/v1/logs",
+    )
+    prepare_logs, prepare_tempo = mock_prerun_setup(cfg)
+
+    with pytest.raises(SystemExit) as error:
+        prerun.run(argparse.Namespace(s6_base_path=str(tmp_path / "s6-rc.d")))
+
+    assert error.value.code == 1
+    assert (
+        "Failed to pre-check the configuration: GPUSTACK_LOG_REDACT_PATTERNS"
+        in caplog.text
+    )
+    assert "secret" not in caplog.text
+    prepare_logs.assert_not_called()
+    prepare_tempo.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "pod_release"),
+    [(None, None), ("http://collector/v1/logs", "inference")],
+)
+def test_prerun_skips_redaction_check_without_docker_owned_export(
+    tmp_path, monkeypatch, mock_prerun_setup, endpoint, pod_release
+):
+    monkeypatch.setattr(envs, "LOG_REDACT_PATTERNS", '"secret"')
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        database_url="postgresql://user:pass@database.example/db",
+        gateway_mode="disabled",
+        disable_builtin_observability=True,
+        log_otlp_endpoint=endpoint,
+        log_pod_release=pod_release,
+    )
+    prepare_logs, prepare_tempo = mock_prerun_setup(cfg)
+
+    prerun.run(argparse.Namespace(s6_base_path=str(tmp_path / "s6-rc.d")))
+
+    prepare_logs.assert_called_once_with(cfg)
+    prepare_tempo.assert_called_once_with(cfg)
 
 
 def test_helm_servers_use_the_service_without_a_container_tempo(tmp_path, monkeypatch):
@@ -704,15 +782,131 @@ def test_vllm_pd_logs_keep_native_engine_and_coordinator_ids():
             for pattern in patterns
         )
 
-    router = (
-        "2026-11-16 08:01:00 DEBUG vllm_router_rs::routers::http::vllm_pd_router: "
-        f"src/routers/http/vllm_pd_router.rs:1323: Generated vLLM request ID: {coordinator}"
+    for router in (
+        (
+            "2026-11-16 08:01:00 DEBUG vllm_router_rs::routers::http::vllm_pd_router: "
+            f"src/routers/http/vllm_pd_router.rs:1323: Generated vLLM request ID: {coordinator}"
+        ),
+        (
+            "\x1b[2m2026-11-16T08:01:00.123456Z\x1b[0m \x1b[34mDEBUG\x1b[0m "
+            "vllm_router_rs::routers::http::vllm_pd_router: "
+            f"src/routers/http/vllm_pd_router.rs:1323: Generated vLLM request ID: {coordinator}"
+        ),
+    ):
+        assert any(
+            (match := pattern.fullmatch(router))
+            and match.groupdict() == {"pd_coordinator_id": coordinator}
+            for pattern in patterns
+        )
+
+
+def test_alloy_engine_format_accepts_pd_router_runtime_logs():
+    root = Path(__file__).parents[2]
+    k8s_config = (
+        root / "charts/gpustack-chart/files/alloy/kubernetes.alloy"
+    ).read_text()
+    docker_config = (
+        root / "pack/rootfs/etc/gpustack/logging/docker.alloy.tmpl"
+    ).read_text()
+    common_config = (
+        root / "charts/gpustack-chart/files/alloy/common.alloy"
+    ).read_text()
+
+    k8s_pattern = re.search(r"firstline = `([^`]+)`", k8s_config).group(1)
+    docker_pattern = re.search(r"line_start_pattern = `([^`]+)`", docker_config).group(
+        1
     )
-    assert any(
-        (match := pattern.fullmatch(router))
-        and match.groupdict() == {"pd_coordinator_id": coordinator}
-        for pattern in patterns
+    assert k8s_pattern == docker_pattern
+
+    filter_literal = re.search(
+        r'otelcol\.processor\.filter "engine_format"[\s\S]*?'
+        r'not IsMatch\(log\.body, ("(?:[^"\\]|\\.)*")\)',
+        common_config,
+    ).group(1)
+    filter_pattern = json.loads(filter_literal)
+    assert filter_pattern == k8s_pattern
+
+    multiline_re = re.compile(k8s_pattern)
+    filter_re = re.compile(filter_pattern)
+
+    accepted = [
+        "[2026-12-14 07:12:09 TP0] Prefill batch",
+        "[2026-12-14T08:06:18Z INFO sgl_router] started",
+        "(APIServer pid=12) INFO 11-16 08:01:00 Added request chatcmpl-123.",
+        "DEBUG: vllm-router starting with config",
+        '{"timestamp":"2026-12-14T08:00:00Z","target":"smg::router","message":"ok"}',
+        (
+            "\x1b[2m2026-12-14 07:12:09\x1b[0m \x1b[32m INFO\x1b[0m "
+            "vllm_router_rs::server: registered worker"
+        ),
+        (
+            "\x1b[2m2026-12-14 07:12:09\x1b[0m \x1b[31mERROR\x1b[0m "
+            "vllm_router_rs::routers::http::vllm_pd_router: "
+            "src/routers/http/vllm_pd_router.rs:3075: transfer failed"
+        ),
+        (
+            "2026-11-16 08:01:00 DEBUG vllm_router_rs::routers::http::vllm_pd_router: "
+            "src/routers/http/vllm_pd_router.rs:1323: Generated vLLM request ID: abc"
+        ),
+        (
+            "\x1b[2m2026-12-14T08:06:18.484329Z\x1b[0m \x1b[32m INFO\x1b[0m "
+            "\x1b[2msgl_router::server::routes::chat\x1b[0m: forwarding"
+        ),
+        (
+            "\x1b[2m2026-12-14T08:06:18.484329Z\x1b[0m \x1b[31mERROR\x1b[0m "
+            "\x1b[2msgl_router::server::routes::chat\x1b[0m: backend 503"
+        ),
+        "2026-12-14T08:06:18.484329+08:00  WARN sgl_router::worker: unhealthy",
+        "2026-12-14 07:12:09,123 ERROR worker: failed\n  stack frame line 2",
+    ]
+    rejected = [
+        "Loading safetensors checkpoint shards: 100% Completed | 2/2 [00:01<00:00]",
+        '  File "/usr/local/lib/python3.12/site-packages/vllm/server.py", line 42',
+        "Traceback (most recent call last):",
+        "plain stdout banner without prefix",
+        "2026-12-14 07:12:09 plain text without a log level",
+        "2026-12-14 07:12:09INFO missing whitespace separator",
+        "    at src/routers/http/vllm_pd_router.rs:3075",
+    ]
+
+    for line in accepted:
+        assert multiline_re.search(line), f"multiline pattern rejected: {line!r}"
+        assert filter_re.search(line), f"engine_format filter rejected: {line!r}"
+
+    for line in rejected:
+        assert not multiline_re.search(line), f"multiline pattern accepted: {line!r}"
+        assert not filter_re.search(line), f"engine_format filter accepted: {line!r}"
+
+    payload_drop_literal = re.search(
+        r'otelcol\.processor\.filter "engine_format"[\s\S]*?'
+        r'log\.attributes\["role"\] == "router" and '
+        r'IsMatch\(log\.body, ("(?:[^"\\]|\\.)*")\)',
+        common_config,
     )
+    assert payload_drop_literal is not None
+    payload_drop_re = re.compile(json.loads(payload_drop_literal.group(1)))
+
+    dropped_router_payloads = [
+        (
+            '2026-12-14 07:12:09 DEBUG vllm_router_rs::routers::http::vllm_pd_router: '
+            'Prefill request payload: {"prompt":"secret user prompt"}'
+        ),
+        (
+            "\x1b[2m2026-12-14T08:06:18.484329Z\x1b[0m \x1b[34mDEBUG\x1b[0m "
+            'vllm_router_rs::routers::http::vllm_pd_router: '
+            'Decode request payload: {"messages":[{"role":"user","content":"secret"}]}'
+        ),
+    ]
+    for line in dropped_router_payloads:
+        assert filter_re.search(
+            line
+        ), f"engine_format should recognize record: {line!r}"
+        assert payload_drop_re.search(line), f"router payload filter missed: {line!r}"
+
+    for line in accepted:
+        assert not payload_drop_re.search(
+            line
+        ), f"router payload filter dropped normal log: {line!r}"
 
 
 @pytest.mark.parametrize("bootstrap_room", [0, 6_721_395_813_317_762_539, None])
@@ -861,3 +1055,86 @@ def test_gateway_trace_config_preserves_forwarded_scheme_policy():
     )
     assert "x-forwarded-proto" not in route["internal_only_headers"]
     assert "baggage" not in route["internal_only_headers"]
+
+
+@pytest.mark.parametrize(
+    ("gateway_mode", "disable_usage_ingest", "expected"),
+    [
+        ("embedded", False, True),
+        ("embedded", True, False),
+        ("disabled", False, False),
+    ],
+)
+def test_usage_ingest_service_starts_only_beside_the_embedded_gateway(
+    tmp_path, gateway_mode, disable_usage_ingest, expected
+):
+    """The ingest service exists to receive the embedded gateway's reports on
+    its own core; nothing else has reports to send it."""
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode=gateway_mode,
+        disable_usage_ingest=disable_usage_ingest,
+        disable_builtin_observability=True,
+        usage_ingest_port=30081,
+    )
+
+    services = prerun.determine_enabled_services(cfg)
+
+    assert ("usage-ingest" in services) is expected
+    ports = prerun.ports_for_services(cfg)
+    assert (30081 in ports) is expected
+    if expected:
+        assert ports[30081] == "usage-ingest"
+
+
+def test_usage_ingest_port_conflicts_fail_prerun_like_any_other_service(tmp_path):
+    """The ingest port is checked with the other services' ports, so a
+    collision is a startup error rather than a restart loop in s6."""
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="embedded",
+        disable_builtin_observability=True,
+        usage_ingest_port=15000,
+    )
+
+    with pytest.raises(Exception, match="Port conflict"):
+        prerun.ports_for_services(cfg)
+
+
+def test_usage_ingest_port_conflicting_with_api_port_is_rejected(tmp_path):
+    """The API port is assigned without a conflict check; the ingest port is
+    registered after it so that path still catches an overlap."""
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="embedded",
+        disable_builtin_observability=True,
+        api_port=30081,
+        usage_ingest_port=30081,
+    )
+
+    with pytest.raises(Exception, match="30081 is already used by gpustack"):
+        prerun.ports_for_services(cfg)
+
+
+@pytest.mark.parametrize(
+    ("services", "expected"),
+    [
+        (["usage-ingest", "postgres"], True),
+        (["usage-ingest"], False),
+        (["postgres"], False),
+    ],
+)
+def test_usage_ingest_stops_before_bundled_postgres_only_when_both_run(
+    tmp_path, services, expected
+):
+    """s6 stops a service before its dependencies, so depending on PostgreSQL
+    keeps the database up for the last flush. With an external database the
+    dependency must be absent, or s6 would start the bundled one."""
+    s6_base = tmp_path / "s6-rc.d"
+    marker = s6_base / "usage-ingest" / "dependencies.d" / "postgres"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+
+    prerun.prepare_s6_overlay(services, [], s6_base)
+
+    assert marker.exists() is expected

@@ -38,6 +38,8 @@ sudo docker logs -f gpustack
 
 GPUStack Server 启动后，在浏览器中打开 `http://your_host_ip` 访问 GPUStack UI。
 
+首次登录界面中的命令使用 Docker Compose 的容器名 `gpustack-server`。如果使用上面的 `docker run` 示例，请将其替换为 `gpustack`。如果自定义了名称，请使用 `docker ps` 显示的服务器容器名或 ID。
+
 使用用户名 `admin` 和默认密码登录。通过以下命令获取初始密码：
 
 ```bash

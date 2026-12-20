@@ -1,16 +1,19 @@
 import base64
 import functools
+import hashlib
 import hmac
 import json
 import os
 import secrets
+import shlex
+import zlib
 from pathlib import Path
 import httpx
 import logging
 import jwt
 from jwt.algorithms import RSAAlgorithm
 from gpustack.config.config import Config
-from typing import Annotated, Dict, List, Optional
+from typing import Annotated, Callable, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Depends, Form, Request, Response
 from gpustack.api.exceptions import (
     ConflictException,
@@ -20,6 +23,7 @@ from gpustack.api.exceptions import (
 )
 from gpustack.schemas.users import UpdatePassword
 from gpustack.schemas.principals import PrincipalType
+from gpustack.schemas.request_priority_classes import default_request_priority_class
 from gpustack.schemas.users import User, AuthProviderEnum
 from gpustack.security import JWTManager
 from gpustack.api.auth import (
@@ -28,6 +32,8 @@ from gpustack.api.auth import (
     OIDC_STATE_COOKIE_NAME,
     SSO_LOGIN_COOKIE_NAME,
     authenticate_user,
+    authorize_login,
+    is_policy_rejection,
 )
 from gpustack.server.deps import CurrentUserDep, SessionDep
 from gpustack.server.passwords import change_password, is_password_change_required
@@ -46,44 +52,280 @@ timeout = httpx.Timeout(connect=15.0, read=60.0, write=60.0, pool=10.0)
 logger = logging.getLogger(__name__)
 
 
-async def decode_and_validate_token(
-    client: httpx.AsyncClient, token: str, config: Config
-) -> Dict:
+def _first_choice_key(jwks: Dict, kid: Optional[str]) -> List[Dict]:
     """
-    Decode the JWT token without verification and check if required fields are present.
+    Select the one key a token is verified with before any wider search.
+
+    That is the first JWKS key when the token has no ``kid``, and otherwise
+    the first key with the token's ``kid``, searched only up to the first key
+    without a ``kid``. Existing deployments depend on this choice: trying it
+    before ``_rsa_signing_keys`` keeps each login whose tokens verify this way
+    reading its claims from the same token, so the key's ``use`` is not
+    checked. Only an RSA key can verify an RS256 signature, so any other key
+    type yields no candidate.
 
     Args:
-        token: token from OIDC provider
+        jwks: The provider's JSON Web Key Set
+        kid: Key ID from the token header, if any
+    Returns:
+        A list with the selected key, or an empty list if there is none
+    """
+    for key in jwks.get("keys", []):
+        if not isinstance(key, dict) or (kid and "kid" not in key):
+            break
+        if not kid or key["kid"] == kid:
+            return [key] if key.get("kty") == "RSA" else []
+    return []
+
+
+def _rsa_signing_keys(jwks: Dict, kid: Optional[str]) -> List[Dict]:
+    """
+    Select the JWKS keys that may have signed a token.
+
+    A JWKS may hold keys without a ``kid`` and keys meant for encryption
+    (RFC 7517), so only RSA signing keys are candidates, narrowed to the
+    token's ``kid`` when its header names one.
+
+    Args:
+        jwks: The provider's JSON Web Key Set
+        kid: Key ID from the token header, if any
+    Returns:
+        Candidate JWKs in JWKS order
+    """
+    keys = [
+        key
+        for key in jwks.get("keys", [])
+        if isinstance(key, dict)
+        and key.get("kty") == "RSA"
+        and key.get("use", "sig") == "sig"
+    ]
+    if kid:
+        keys = [key for key in keys if key.get("kid") == kid]
+    return keys
+
+
+_KeySelector = Callable[[Dict, Optional[str]], List[Dict]]
+
+
+class _UnverifiedTokenError(jwt.InvalidTokenError):
+    """
+    No candidate key in the JWKS verified the token's signature, or the token
+    failed before its signature was checked, for example because it is
+    malformed or not signed with RS256.
+    """
+
+
+def _verify_token(
+    token: str,
+    jwks: Dict,
+    select_keys: _KeySelector,
+    audience: Optional[str] = None,
+    required_claims: Optional[List[str]] = None,
+) -> Tuple[Dict, Dict]:
+    """
+    Verify the RS256 signature and time claims of a JWT from the OIDC provider.
+
+    Time claims such as ``exp`` are checked only when present, unless they are
+    listed in ``required_claims``.
+
+    Args:
+        token: JWT from the OIDC token response
+        jwks: The provider's JSON Web Key Set
+        select_keys: Selects the candidate keys for the token's ``kid``
+        audience: Client ID the ``aud`` claim must contain; unchecked when unset
+        required_claims: Claims the token must contain
+    Returns:
+        The verified claims and the JWK that verified the signature
+    Raises:
+        _UnverifiedTokenError: The token is malformed, or no candidate key
+            verified its RS256 signature
+        jwt.InvalidTokenError: The signature verified but the payload or one
+            of its claims is invalid
+    """
+    try:
+        kid = jwt.get_unverified_header(token).get("kid")
+    except jwt.InvalidTokenError as e:
+        raise _UnverifiedTokenError(f"Token is malformed: {e}") from e
+    # Without a ``kid`` any of the provider's signing keys may have been used,
+    # so a malformed key must not stop the others from being tried.
+    error = None
+    for key in select_keys(jwks, kid):
+        try:
+            public_key = RSAAlgorithm.from_jwk(json.dumps(key))
+        except (jwt.InvalidKeyError, TypeError, ValueError) as e:
+            logger.warning(
+                f"Skipping JWKS key {key.get('kid')!r} that cannot be loaded: {e}"
+            )
+            continue
+        # The signature is verified on its own first, because a failure before
+        # it verifies, such as an algorithm other than RS256, says nothing
+        # about whether the provider issued the token.
+        try:
+            jwt.PyJWS().decode(token, public_key, algorithms=['RS256'])
+        except jwt.PyJWTError as e:
+            error = e
+            continue
+        claims = jwt.decode(
+            token,
+            public_key,
+            algorithms=['RS256'],
+            audience=audience,
+            options={
+                "verify_aud": audience is not None,
+                "verify_iss": False,
+                "require": required_claims or [],
+            },
+        )
+        return claims, key
+    if error is None:
+        raise _UnverifiedTokenError(
+            f"JWKS has no loadable RSA signing key with kid {kid!r}"
+            if kid
+            else "JWKS has no loadable RSA signing key"
+        )
+    raise _UnverifiedTokenError(
+        f"No JWKS key with kid {kid!r} verified the token: {error}"
+        if kid
+        else f"No JWKS key verified the token: {error}"
+    ) from error
+
+
+# Google documents both its issuer URL and the bare host as the ``iss`` of its
+# ID tokens, while its discovery document advertises only the URL.
+_GOOGLE_ISSUER = "https://accounts.google.com"
+_GOOGLE_ISSUER_HOST = "accounts.google.com"
+
+
+def _validate_issuer(claims: Dict, issuer: str, key: Dict) -> None:
+    """
+    Check that ``iss`` equals the expected issuer exactly, as OpenID Connect
+    Core 1.0 section 3.1.3.7 requires, apart from two provider exceptions:
+
+    - Microsoft Entra ID tenant-independent metadata advertises a templated
+      issuer, and the token names its tenant in ``tid``, which replaces
+      ``{tenantid}``. When the signing key names an ``issuer`` of its own,
+      templated or for one tenant, ``iss`` must match it the same way.
+    - Google's bare host ``accounts.google.com`` is accepted for its issuer
+      URL.
+
+    Args:
+        claims: Verified claims of the ID token
+        issuer: Issuer from the provider's discovery document
+        key: The JWK that verified the token's signature
+    Raises:
+        jwt.InvalidIssuerError: ``iss`` does not match
+    """
+    iss = claims.get("iss")
+    tenant_id = claims.get("tid")
+    if "{tenantid}" in issuer and isinstance(tenant_id, str):
+        issuer = issuer.replace("{tenantid}", tenant_id)
+        key_issuer = key.get("issuer")
+        if (
+            isinstance(key_issuer, str)
+            and key_issuer.replace("{tenantid}", tenant_id) != iss
+        ):
+            raise jwt.InvalidIssuerError(
+                f"Issuer {iss!r} does not match {key_issuer!r} of its signing key"
+            )
+    accepted = {issuer}
+    if issuer == _GOOGLE_ISSUER:
+        accepted.add(_GOOGLE_ISSUER_HOST)
+    if not isinstance(iss, str) or iss not in accepted:
+        raise jwt.InvalidIssuerError(f"Issuer {iss!r} does not match {issuer!r}")
+
+
+def _decode_id_token(
+    token: str, jwks: Dict, select_keys: _KeySelector, config: Config
+) -> Dict:
+    """
+    Validate an ID token as OpenID Connect Core 1.0 section 3.1.3.7 requires:
+    signed by the provider, unexpired, issued by the configured issuer and for
+    this client. An ID token without ``exp`` is rejected, because OIDC
+    requires the claim.
+
+    Args:
+        token: ID token from the OIDC token response
+        jwks: The provider's JSON Web Key Set
+        select_keys: Selects the candidate keys for the token's ``kid``
         config: Application configuration
     Returns:
-        Dictionary containing decoded token data
+        Dictionary containing the verified claims
+    Raises:
+        _UnverifiedTokenError: The token is malformed, or no candidate key
+            verified its RS256 signature
+        jwt.InvalidTokenError: The signature verified but the token fails
+            validation, or the issuer or client ID is not configured
     """
-    jwks_uri = config.openid_configuration["jwks_uri"]
-    jwks_res = await client.get(jwks_uri)
-    jwks = jwks_res.json()
-
-    unverified_header = jwt.get_unverified_header(token)
-    kid = unverified_header.get("kid", None)
-
-    public_key = None
-    if kid:
-        for key in jwks['keys']:
-            if key['kid'] == kid:
-                public_key = RSAAlgorithm.from_jwk(json.dumps(key))
-                break
-    else:
-        public_key = RSAAlgorithm.from_jwk(json.dumps(jwks['keys'][0]))
-
-    if public_key is None:
-        raise UnauthorizedException(message="Public key not found in JWKS")
-
-    claims = jwt.decode(
+    issuer = config.openid_configuration.get("issuer") or config.oidc_issuer
+    if not issuer or not config.oidc_client_id:
+        raise jwt.InvalidTokenError(
+            "OIDC issuer and client ID are required to validate the ID token"
+        )
+    claims, key = _verify_token(
         token,
-        public_key,
-        algorithms=['RS256'],
-        options={"verify_aud": False, "verify_iss": False},
+        jwks,
+        select_keys,
+        audience=config.oidc_client_id,
+        required_claims=["exp"],
     )
+    _validate_issuer(claims, issuer, key)
     return claims
+
+
+async def _get_user_data_from_tokens(
+    client: httpx.AsyncClient, token_res: Dict, config: Config
+) -> Optional[Dict]:
+    """
+    Read user claims from the tokens of the authorization code exchange.
+
+    When the access token is a JWT signed by the provider, its claims are used
+    alone, as the usernames of existing users are derived from them. Only its
+    signature and time claims are checked because its ``aud``, and on some
+    providers such as AD FS its ``iss``, describe the resource server rather
+    than this client. Otherwise the ID token claims are used, and the ID token
+    must then pass OIDC validation or the login is rejected.
+
+    Both tokens are first verified with the key from ``_first_choice_key``.
+    Only if neither verifies that way are they verified with every RSA signing
+    key, so a wider search cannot move a login from the ID token's claims to
+    the access token's.
+
+    Args:
+        client: HTTP client for making requests
+        token_res: The token response from OIDC provider
+        config: Application configuration
+    Returns:
+        Dictionary containing user data, or None if no token could be verified
+    """
+    jwks_res = await client.get(config.openid_configuration["jwks_uri"])
+    jwks = jwks_res.json()
+    access_token = token_res.get("access_token")
+    id_token = token_res.get("id_token")
+
+    id_token_error = None
+    for select_keys in (_first_choice_key, _rsa_signing_keys):
+        if access_token:
+            try:
+                access_claims, _ = _verify_token(access_token, jwks, select_keys)
+                if access_claims:
+                    return access_claims
+            except Exception as e:
+                logger.debug("OIDC access token did not verify: %s", e)
+        if id_token:
+            try:
+                return _decode_id_token(id_token, jwks, select_keys, config)
+            except _UnverifiedTokenError as e:
+                id_token_error = e
+            except Exception as e:
+                # The ID token is signed by the provider but invalid, or the
+                # issuer or client ID needed to validate it is not configured.
+                id_token_error = e
+                break
+
+    if id_token_error is not None:
+        logger.warning(f"OIDC ID token validation failed: {id_token_error}")
+        raise UnauthorizedException(message="Invalid OIDC ID token") from id_token_error
+    return None
 
 
 async def get_oidc_user_data(
@@ -93,7 +335,8 @@ async def get_oidc_user_data(
     Retrieve user data from OIDC token or userinfo endpoint.
 
     By default, it uses the userinfo endpoint (standard OIDC).
-    If `oidc_skip_userinfo` is set to True in config, it retrieves data from the ID token.
+    If `oidc_skip_userinfo` is set to True in config, it retrieves data from the
+    claims of a signed JWT access token, or else of the validated ID token.
 
     Args:
         client: HTTP client for making requests
@@ -108,18 +351,7 @@ async def get_oidc_user_data(
         raise InvalidException(message="Invalid token response")
 
     if config.oidc_skip_userinfo:
-        tokens = []
-        if access_token := token_res.get("access_token", None):
-            tokens.append(access_token)
-        if id_token := token_res.get("id_token", None):
-            tokens.append(id_token)
-        for token in tokens:
-            try:
-                user_data = await decode_and_validate_token(client, token, config)
-                if user_data:
-                    break
-            except Exception as e:
-                logger.warning(f"Token decoding/validation failed: {str(e)}")
+        user_data = await _get_user_data_from_tokens(client, token_res, config)
     else:
         token = token_res.get("access_token", "")
         userinfo_endpoint = config.openid_configuration["userinfo_endpoint"]
@@ -168,21 +400,20 @@ def _sso_callback_errors_to_redirect(fn):
     """Decorator: turn auth failures inside an SSO callback into a
     redirect to ``/login?error=<code>``.
 
-    ``ConflictException`` maps to ``source_conflict`` (specific
-    actionable case). Any other exception — typed auth errors,
-    malformed-IdP-response errors, even programming errors — maps to
-    the generic ``auth_failed`` code and is logged with stacktrace so
-    the cause is recoverable from server-side logs without exposing
-    the original message to the browser.
+    Account source conflicts map to ``source_conflict``. All other
+    errors, including a policy hook raising ``ConflictException``, are
+    logged with a stack trace and map to ``auth_failed`` to keep the
+    original message out of the browser.
     """
 
     @functools.wraps(fn)
     async def wrapper(*args, **kwargs):
         try:
             return await fn(*args, **kwargs)
-        except ConflictException:
-            return _source_conflict_redirect()
         except Exception as exc:
+            if isinstance(exc, ConflictException) and not is_policy_rejection(exc):
+                return _source_conflict_redirect()
+
             # ``HTTPException`` subclasses store the description on
             # ``.message`` and don't pass it to ``Exception.__init__``,
             # so ``str(exc)`` (and thus the traceback's tail line) is
@@ -250,6 +481,9 @@ async def _resolve_or_provision_external_user(
     user = await _resolve_external_user(session, username, expected_source)
     if user is not None:
         return user
+    # Provisioned rather than created by an administrator, so the class a
+    # new user is given has to be named here too: the default.
+    default_class = await default_request_priority_class(session)
     user_info = User(
         kind=PrincipalType.USER,
         name=username,
@@ -258,6 +492,7 @@ async def _resolve_or_provision_external_user(
         is_admin=False,
         is_active=is_active,
         source=expected_source,
+        request_priority_class_id=default_class.id if default_class else None,
     )
     return await User.create(session, user_info)
 
@@ -468,6 +703,71 @@ saml_router = APIRouter(dependencies=[Depends(_provider_gate(AuthProviderEnum.SA
 cas_router = APIRouter(dependencies=[Depends(_provider_gate(AuthProviderEnum.CAS))])
 
 
+# Upper bound for a SAML message received through the HTTP-Redirect binding,
+# both as base64 text and once inflated to XML. Real IdP messages stay in the
+# KiB range, and even responses carrying large group lists remain well below
+# 1 MiB. The bound keeps a DEFLATE bomb (about 1000:1) sent by an
+# unauthenticated caller from expanding into gigabytes before any signature
+# is checked.
+SAML_REDIRECT_MESSAGE_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _check_saml_redirect_message_length(value: str) -> None:
+    if len(value) > SAML_REDIRECT_MESSAGE_MAX_BYTES:
+        raise BadRequestException(message="SAML message is too large")
+
+
+def _inflate_saml_redirect_message(value: str) -> bytes:
+    """Decode an HTTP-Redirect binding SAML message (base64 of raw DEFLATE)
+    into XML bytes, refusing oversized input or output.
+
+    Raises:
+        BadRequestException: The encoded message exceeds the size limit.
+        ValueError: The inflated message exceeds the size limit.
+        zlib.error: The decoded bytes are not a complete DEFLATE stream.
+    """
+    _check_saml_redirect_message_length(value)
+    return inflate_data(safe_b64decode(value), max_size=SAML_REDIRECT_MESSAGE_MAX_BYTES)
+
+
+def _check_saml_slo_message_size(query_params) -> None:
+    """Refuse an oversized or repeated HTTP-Redirect Single Logout message
+    before python3-saml sees it.
+
+    ``process_slo`` inflates ``SAMLRequest`` / ``SAMLResponse`` from the
+    query string with an unbounded ``zlib.decompress`` before checking any
+    signature, so the same message is decoded the way the toolkit does it
+    (plain ``base64.b64decode``) and inflated with a bound first. The
+    toolkit only reads the last value of each parameter, so a repeated
+    parameter is refused before any value is inflated.
+
+    Raises:
+        BadRequestException: A message parameter is repeated, or an encoded
+            message exceeds the size limit.
+        ValueError: An inflated message exceeds the size limit.
+    """
+    keys = ("SAMLRequest", "SAMLResponse")
+    for key in keys:
+        if len(query_params.getlist(key)) > 1:
+            raise BadRequestException(message=f"Duplicate {key} parameter")
+    for key in keys:
+        value = query_params.get(key)
+        if value is None:
+            continue
+        _check_saml_redirect_message_length(value)
+        try:
+            decoded = base64.b64decode(value)
+        except ValueError:
+            # The toolkit cannot decode it either, so never inflates it.
+            continue
+        try:
+            inflate_data(decoded, max_size=SAML_REDIRECT_MESSAGE_MAX_BYTES)
+        except zlib.error:
+            # Not a DEFLATE stream: the toolkit falls back to the decoded
+            # bytes, which the length check already bounds.
+            continue
+
+
 async def init_saml_auth(request: Request):
     """
     Initialize SAML authentication configuration.
@@ -505,7 +805,7 @@ async def saml_callback(request: Request, session: SessionDep):
     # toolkit doesn't unwrap on its own — inflate here and re-encode.
     if request.method == "GET":
         raw = request.query_params.get("SAMLResponse", "")
-        xml_bytes = inflate_data(safe_b64decode(raw))
+        xml_bytes = _inflate_saml_redirect_message(raw)
         saml_response = base64.b64encode(xml_bytes).decode("ascii")
     else:
         form_data = await request.form()
@@ -640,6 +940,7 @@ async def saml_callback(request: Request, session: SessionDep):
         is_active=not config.external_auth_default_inactive,
     )
 
+    await authorize_login(request, session, user)
     await _sync_saml_groups_if_enabled(session, user, attributes, config)
 
     jwt_manager: JWTManager = request.app.state.jwt_manager
@@ -672,6 +973,7 @@ async def saml_callback(request: Request, session: SessionDep):
 @saml_router.api_route("/saml/logout/callback", methods=["GET", "POST"])
 async def saml_logout_callback(request: Request):
     try:
+        _check_saml_slo_message_size(request.query_params)
         auth = await init_saml_auth(request)
         auth.process_slo(False)
     except Exception:
@@ -800,21 +1102,36 @@ def _coerce_group_claim(raw) -> List[str]:
 # OIDC login and callback endpoints
 
 
+def _oidc_code_verifier(config: Config, state: str) -> str:
+    # Any replica can recover the verifier from the fresh state. Domain
+    # separation keeps this use of the shared key distinct from session JWTs.
+    if not config.jwt_secret_key:
+        raise ValueError("OIDC PKCE requires a nonempty server signing key")
+    return hmac.new(
+        config.jwt_secret_key.encode(),
+        b"oidc-pkce\x00" + state.encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
 @oidc_router.get("/oidc/login")
 async def oidc_login(request: Request):
     config: Config = request.app.state.server_config
     authorization_endpoint = config.openid_configuration["authorization_endpoint"]
     state = secrets.token_urlsafe(32)
-    params = urlencode(
-        {
-            "response_type": "code",
-            "client_id": config.oidc_client_id,
-            "redirect_uri": config.oidc_redirect_uri,
-            "scope": "openid profile email",
-            "state": state,
-        }
-    )
-    authUrl = f'{authorization_endpoint}?{params}'
+    params = {
+        "response_type": "code",
+        "client_id": config.oidc_client_id,
+        "redirect_uri": config.oidc_redirect_uri,
+        "scope": "openid profile email",
+        "state": state,
+    }
+    if config.oidc_pkce:
+        verifier = _oidc_code_verifier(config, state)
+        digest = hashlib.sha256(verifier.encode("ascii")).digest()
+        params["code_challenge"] = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+        params["code_challenge_method"] = "S256"
+    authUrl = f'{authorization_endpoint}?{urlencode(params)}'
 
     response = RedirectResponse(url=authUrl)
     response.set_cookie(
@@ -826,6 +1143,23 @@ async def oidc_login(request: Request):
         secure=request.url.scheme == "https",
     )
     return response
+
+
+async def _exchange_oidc_code(
+    client: httpx.AsyncClient, token_endpoint: str, data: Dict
+) -> Dict:
+    # The provider may echo sensitive form fields in its error description.
+    try:
+        token_res = await client.request("POST", token_endpoint, data=data)
+    except httpx.HTTPError as exc:
+        raise UnauthorizedException(
+            message=f"OIDC token exchange failed ({type(exc).__name__})"
+        ) from None
+    if token_res.status_code != 200:
+        raise UnauthorizedException(
+            message=f"OIDC token exchange failed (HTTP {token_res.status_code})"
+        )
+    return json.loads(token_res.text)
 
 
 @oidc_router.get("/oidc/callback")
@@ -852,6 +1186,8 @@ async def oidc_callback(request: Request, session: SessionDep):
         "client_secret": config.oidc_client_secret,
         "redirect_uri": config.oidc_redirect_uri,
     }
+    if config.oidc_pkce:
+        data["code_verifier"] = _oidc_code_verifier(config, expected_state)
     token_endpoint = config.openid_configuration["token_endpoint"]
     use_proxy_env = use_proxy_env_for_url(token_endpoint)
     verify = (
@@ -860,14 +1196,8 @@ async def oidc_callback(request: Request, session: SessionDep):
     async with httpx.AsyncClient(
         timeout=timeout, verify=verify, trust_env=use_proxy_env
     ) as client:
+        res_data = await _exchange_oidc_code(client, token_endpoint, data)
         try:
-            token_res = await client.request("POST", token_endpoint, data=data)
-            res_data = json.loads(token_res.text)
-            if token_res.status_code != 200:
-                raise BadRequestException(
-                    message=f"Failed to get token, {res_data['error_description']}"
-                )
-
             # Get user data from token or userinfo endpoint
             user_data = await get_oidc_user_data(client, res_data, config)
 
@@ -917,6 +1247,7 @@ async def oidc_callback(request: Request, session: SessionDep):
         is_active=not config.external_auth_default_inactive,
     )
 
+    await authorize_login(request, session, user)
     await _sync_oidc_groups_if_enabled(session, user, user_data, config)
 
     jwt_manager: JWTManager = request.app.state.jwt_manager
@@ -1178,11 +1509,7 @@ async def cas_callback(request: Request, session: SessionDep):
     if config.cas_avatar_attribute:
         avatar_url = _first(user_data.get(config.cas_avatar_attribute))
 
-    # The JWT is keyed by ``username``; CAS has no group-sync step
-    # that would need the principal row, so the helper's return value
-    # is discarded once the resolve-or-provision side effects have
-    # run.
-    await _resolve_or_provision_external_user(
+    user = await _resolve_or_provision_external_user(
         session,
         username,
         AuthProviderEnum.CAS,
@@ -1191,6 +1518,7 @@ async def cas_callback(request: Request, session: SessionDep):
         is_active=not config.external_auth_default_inactive,
     )
 
+    await authorize_login(request, session, user)
     jwt_manager: JWTManager = request.app.state.jwt_manager
     access_token = jwt_manager.create_jwt_token(username=username)
     response = RedirectResponse(url="/")
@@ -1227,6 +1555,7 @@ async def login(
     password: Annotated[str, Form()] = "",
 ):
     user = await authenticate_user(session, username, password)
+    await authorize_login(request, session, user)
     jwt_manager: JWTManager = request.app.state.jwt_manager
     access_token = jwt_manager.create_jwt_token(
         username=user.name,
@@ -1406,7 +1735,11 @@ def _get_initial_password_command(config: Config) -> Optional[str]:
         )
         return f"kubectl exec {pod_name} -n {namespace} -- cat {initial_password_file}"
     elif Path("/.dockerenv").exists():
-        return f"docker exec <container_name_or_id> cat {initial_password_file}"
+        # Use the Compose service's container name. Docker does not expose
+        # the name to the container and its hostname can be an internal ID.
+        return shlex.join(
+            ["docker", "exec", "gpustack-server", "cat", str(initial_password_file)]
+        )
     return f"cat {initial_password_file}"
 
 

@@ -16,6 +16,7 @@ from gpustack.schemas.models import (
     ComputedResourceClaim,
     Model,
     ModelInstanceSubordinateWorker,
+    RoleEffectiveModel,
     find_role,
     get_backend_family,
     is_omni_model,
@@ -37,14 +38,20 @@ from gpustack.policies.base import (
 )
 from gpustack.policies.utils import (
     ListMessageBuilder,
+    default_manual_gpu_count,
     get_computed_ram_claim,
     get_model_num_attention_heads,
     get_model_vision_num_attention_heads,
     get_worker_model_instances,
+    gpu_pool_width,
     ram_not_enough,
     should_skip_gpu_count_check,
     sort_gpu_indexes_by_allocatable_rate,
     sort_selected_workers_by_gpu_type_and_resource,
+)
+from gpustack.utils.context_length import (
+    candidate_per_gpu_reserved_vram,
+    placement_parallelism,
 )
 from gpustack.utils.unit import byte_to_gib
 
@@ -108,6 +115,12 @@ class ModelParameters:
     is_multimodel: bool = False
     vision_config: Optional[Union[Dict, PretrainedConfig]] = None
     vision_num_attention_heads: Optional[int] = None
+
+    @property
+    def is_moe(self) -> bool:
+        return bool(self.moe_num_experts) or any(
+            "moe" in architecture.lower() for architecture in self.architectures or []
+        )
 
     def from_model_pretrained_config(  # noqa: C901
         self, model: Model, pretrained_config: Any
@@ -200,7 +213,7 @@ class ModelParameters:
                 "num_experts",
             ]:
                 if value := getattr(pretrained_config, key, None):
-                    setattr(self, "moe_num_experts", value)
+                    self.moe_num_experts = value
                     break
         if self.moe_num_experts and not self.moe_num_shared_experts:
             for key in [
@@ -208,7 +221,7 @@ class ModelParameters:
                 "num_shared_experts",
             ]:
                 if value := getattr(pretrained_config, key, None):
-                    setattr(self, "moe_num_shared_experts", value)
+                    self.moe_num_shared_experts = value
                     break
 
     def is_attention_free(self) -> bool:
@@ -401,7 +414,14 @@ class ScheduleCandidatesSelector(ABC):
         strategies: Optional[List[str]] = None,
     ):
         model = self._model
-        if model.gpu_selector and model.gpu_selector.gpu_ids:
+        self._explicit_parallelism = bool(world_size)
+        selector = model.gpu_selector
+        width = gpu_pool_width(model)
+        if width is not None:
+            if width < 1:
+                raise ValueError("gpus_per_replica must be positive.")
+            self._gpu_count = width
+        if selector and selector.gpu_ids:
             gpu_indexes_by_gpu_type_and_worker = (
                 group_gpu_indexes_by_gpu_type_and_worker(model.gpu_selector.gpu_ids)
             )
@@ -411,11 +431,15 @@ class ScheduleCandidatesSelector(ABC):
                 gpu_indexes_by_gpu_type_and_worker
             )
 
-            self._gpu_count = model.gpu_selector.gpus_per_replica or len(
-                model.gpu_selector.gpu_ids
-            )
+            # Role selectors are projected after the model defaults are
+            # applied. Size their pool using the role's own replica count.
+            if not self._gpu_count and isinstance(model, RoleEffectiveModel):
+                self._gpu_count = world_size or default_manual_gpu_count(
+                    model, backend_family=self._backend_family
+                )
+            self._gpu_count = self._gpu_count or len(selector.gpu_ids)
 
-        # When world_size is set.
+        # Only explicit GPU IDs allow manual world-size exceptions.
         if world_size and world_size > 0:
             if self._gpu_count and self._gpu_count != world_size:
                 # Both gpu selector and parallelism are set, validate they match.
@@ -436,6 +460,59 @@ class ScheduleCandidatesSelector(ABC):
                 )
 
             self._gpu_count = world_size
+
+    def _can_span_workers(self, per_node: int) -> bool:
+        """Automatic multi-worker allocation uses complete, equal-size nodes."""
+        if self._gpu_count and (
+            self._gpu_count <= per_node or self._gpu_count % per_node
+        ):
+            return False
+        return self._explicit_parallelism or self._is_tp_size_divisible(per_node)
+
+    def _fits_parallelism(self, candidate: ModelInstanceScheduleCandidate) -> bool:
+        """Check a physical vLLM or SGLang allocation against its launch parameters."""
+        if should_skip_gpu_count_check(
+            self._model, backend_family=self._backend_family
+        ):
+            return True
+        counts = [
+            len(member.gpu_indexes or [])
+            for member in [candidate, *(candidate.subordinate_workers or [])]
+        ]
+        try:
+            layout = placement_parallelism(self._model, self._backend_family, counts)
+        except ValueError as error:
+            if self._selected_gpu_workers and candidate.subordinate_workers:
+                # The backend validates execution topology for explicit placements.
+                return True
+            self._add_message(str(error))
+            return False
+        required = layout.weight_shards * layout.dp * layout.pcp
+        if sum(counts) != required:
+            self._add_message(
+                f"Parallelism requires {required} GPUs, but the allocation has {sum(counts)}."
+            )
+            return False
+        if message := self._check_tp_size_divisibility(layout.tp):
+            self._add_message(message)
+            return False
+        # DP and prefill-CP duplicate dense weights. Expert placement can
+        # shard the weights differently, so the dense bound does not apply.
+        if layout.dp * layout.pcp > 1 and not self._model_params.is_moe:
+            reserved = candidate_per_gpu_reserved_vram(candidate)
+            if reserved and min(reserved) * layout.weight_shards < self._vram_claim:
+                self._add_message(
+                    f"Each model copy needs approximately {byte_to_gib(self._vram_claim)} GiB "
+                    f"across {layout.weight_shards} GPUs (TP={layout.tp}, PP={layout.pp}, "
+                    f"DP={layout.dp}, PCP={layout.pcp})."
+                )
+                return False
+        candidate.parallelism = {"tp": layout.tp, "pp": layout.pp, "dp": layout.dp}
+        if layout.pcp > 1:
+            candidate.parallelism["pcp"] = layout.pcp
+        if layout.attention_dp > 1:
+            candidate.parallelism["attention_dp"] = layout.attention_dp
+        return True
 
     def get_worker_allocatable_resource(
         self, worker: Worker, gpu_type: Optional[str] = None
@@ -560,7 +637,7 @@ class ScheduleCandidatesSelector(ABC):
     ) -> Optional[int]:
         return get_computed_ram_claim(self._model, vram_claim, static_ram)
 
-    def _finalize_candidate_ram(
+    def _finalize_candidate_ram(  # noqa: B027
         self, candidate: ModelInstanceScheduleCandidate
     ) -> None:
         """Allow backends to refine RAM claims using the complete candidate layout."""

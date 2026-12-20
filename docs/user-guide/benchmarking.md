@@ -53,6 +53,10 @@ no prompts, the run fails before sending benchmark requests.
 2. Find the benchmark you want to view.
 3. Click the benchmark name to view the results and configurations snapshot.
 
+If a Prefill or Decode engine logs HTTP 403 for `/v1/chat/completions/render`
+during a PD benchmark, check the original `/v1/chat/completions` result
+separately. See [HTTP 403 on render requests](pd-disaggregation.md#http-403-on-render-requests).
+
 ## Saved monitoring
 
 GPUStack saves monitoring for new benchmarks in its server database. This is the embedded PostgreSQL database by default, or the database configured with `--database-url`. The **Stages and Monitoring** view can replay the available curves for the full benchmark and individual measured phases after deployment resources are gone. An archive can be partial if source metrics were incomplete. Viewers authorized to access the archived hardware details can see the compressed size alongside the save status. Benchmark results remain available without an archive.
@@ -66,6 +70,22 @@ Platform administrators can set a global byte limit in **Archive Storage** on th
 Each save writes the compressed archive in one database statement. For a MySQL-compatible database, check the effective `max_allowed_packet` and set `--benchmark-archive-max-run-bytes` below that limit, leaving room for SQL encoding and metadata. [MySQL packet limits](https://dev.mysql.com/doc/refman/8.0/en/packet-too-large.html) · [OceanBase packet limits](https://en.oceanbase.com/docs/common-oceanbase-database-10000000003681766)
 
 A repeat repair of a sealed archive starts at least one archive flush interval after the previous attempt ends (60 seconds by default).
+
+## Reuse a benchmark configuration
+
+Send a JSON array of up to 20 benchmark IDs (for example, `[12, 13]`) to
+`POST /v2/benchmarks/export-config`. The response is a JSON array of workload
+configurations. Each `source` records the original target names for reference.
+Review `env` before sharing or running the file. Export filters sensitive keys
+and masks credentials in URLs. Restore any required credentials on the destination.
+
+Give each configuration a unique `name` and add a `target` such as
+`{"model_name": "new-model", "cluster_id": 3}` using the destination cluster ID.
+You can specify a local `model_id` instead of a name, select a specific
+`model_instance_name`, or add `route_name` in route mode. Send one configuration
+or an array of up to 20 to `POST /v2/benchmarks/import-config`. GPUStack validates the
+whole batch before creating any runs. Synthetic datasets keep pinned seeds and
+draw fresh seeds when `dataset_seed_random` is `true`.
 
 ## Export Benchmark Results
 

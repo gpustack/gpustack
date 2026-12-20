@@ -179,11 +179,11 @@ GPUStack は Worker が報告する CPU 容量から他の PD Router の予約�
 
 | モード | キャッシュなし | プロセス内キャッシュ | キャッシュサービス |
 | --- | --- | --- | --- |
-| `vllm-nixl`（NVIDIA の既定） | `NixlConnector` | `NixlConnector` + `LMCacheConnectorV1` | Prefill のみ：`NixlConnector` + LMCache。LMCache のみ |
-| `vllm-mooncake`（NVIDIA） | `MooncakeConnector` | `MooncakeConnector` + `LMCacheConnectorV1` | `MooncakeConnector` + `MooncakeStoreConnector`。Mooncake のみ |
+| `vllm-nixl`（NVIDIA の既定） | `NixlConnector` | `NixlConnector` + `SimpleCPUOffloadConnector` | Prefill のみ：`NixlConnector` + LMCache。LMCache のみ |
+| `vllm-mooncake`（NVIDIA） | `MooncakeConnector` | `MooncakeConnector` + `SimpleCPUOffloadConnector` | `MooncakeConnector` + `MooncakeStoreConnector`。Mooncake のみ |
 | `vllm-ascend-mooncake` | モデルに応じて選択する Mooncake PD コネクター | PD コネクター + `SimpleCPUOffloadConnector` | PD コネクター + `AscendStoreConnector`。Mooncake のみ |
 
-プロセス内 LMCache の子コネクターは、両方のロールで `kv_both` を使用します。NIXL で共有 LMCache を使用できるのは Prefill だけです。MP コネクターは、MultiConnector がリクエストの読み込みを NIXL に割り当てた場合でも、キャッシュ済みプレフィックスを読み込むことがあり、2 回目の非同期完了で Decode がクラッシュする可能性があります（[vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)）。NVIDIA Mooncake Store は Prefill で `kv_both`、Decode で `kv_consumer` を使用します。Ascend Store は Prefill で `kv_producer`、Decode で `kv_consumer` を使用します。これらの構成は、[vLLM 0.29 Mooncake Store](https://docs.vllm.ai/en/v0.29.0/features/mooncake_store_connector_usage/#disaggregated-prefill-decode-xpyd) と [vLLM-Ascend 0.23 KV pool](https://docs.vllm.ai/projects/ascend/en/v0.23.0/user_guide/feature_guide/kv_pool.html) に従います。
+プロセス内の `SimpleCPUOffloadConnector` 子コネクターは、両方のロールで `kv_both` を使用します。NIXL で共有 LMCache を使用できるのは Prefill だけです。MP コネクターは、MultiConnector がリクエストの読み込みを NIXL に割り当てた場合でも、キャッシュ済みプレフィックスを読み込むことがあり、2 回目の非同期完了で Decode がクラッシュする可能性があります（[vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)）。NVIDIA Mooncake Store は Prefill で `kv_both`、Decode で `kv_consumer` を使用します。Ascend Store は Prefill で `kv_producer`、Decode で `kv_consumer` を使用します。これらの構成は、[vLLM 0.29 Mooncake Store](https://docs.vllm.ai/en/v0.29.0/features/mooncake_store_connector_usage/#disaggregated-prefill-decode-xpyd) と [vLLM-Ascend 0.23 KV pool](https://docs.vllm.ai/projects/ascend/en/v0.23.0/user_guide/feature_guide/kv_pool.html) に従います。
 
 Ascend は、Qwen3、GLM-5、DeepSeek V3.1 などの標準 KV レイアウトでは `MooncakeConnectorV1`、DeepSeek V4、V4 Flash、V4 Pro などのハイブリッドレイアウトでは `MooncakeHybridConnector` を選択します。選択はデプロイ名ではなく、圧縮 Attention や再帰層を含む事前学習構成を参照します。両ロールは保存された同じ選択を使用します。レイアウトメタデータを取得できない場合は、ハイブリッドコネクターが標準レイアウトへのフォールバックを処理します。GPUStack は、デプロイのモデル入力に対する選択を保持するため、あるメンバーの起動後にメタデータが利用可能になっても、別のメンバーが異なるコネクターを使用することはありません。
 
@@ -268,6 +268,8 @@ PD では、この設定でアクセラレータ種別の事前確認と、プ�
 - **`custom` モードの分離デプロイでは、拡張 KV キャッシュを併用できません。** 他のすべてのモードは両者を組み合わせます（[共有 KV キャッシュとの併用](#using-a-shared-kv-cache-with-it)を参照）。`custom` はコネクター構成を注入しないため、キャッシュを組み合わせる先がありません。組み合わせた構成を自分で記述してください。
 - **スケジュールに基づくスケーリングと分離は併用できません。**
 
+`vllm-nixl` で再帰状態と Attention を組み合わせたハイブリッドモデルを使う場合、または `vllm-mooncake` で Qwen3 Gated DeltaNet モデルを使う場合、Prefill と Decode の片方だけでマルチトークン予測（MTP）を有効にすると、モデル評価で警告が表示されます。キャッシュのレイアウトが異なると、起動に成功しても最初の KV 転送で失敗することがあります。両方のロールで互換性のある MTP を設定するか、両方で無効にしてください。使用するランタイムがこの組み合わせに対応していれば、そのままデプロイを続行できます。起動構成をカスタマイズする場合は、ランタイムのコネクター要件を確認してください。
+
 `vllm-nixl` の互換性チェックには、ロール固有の環境変数も含まれます。`VLLM_KV_CACHE_LAYOUT` は、同等の別名（`NHD`/`LBNHC`、`HND`/`LBHNC`）を受け入れます。MLA モデルでは、`VLLM_MLA_DISABLE` によって互換性のある潜在 KV 表現が得られる必要があります。NIXL の再帰状態転送は、対応ランタイムで `VLLM_SSM_CONV_STATE_LAYOUT=DS` を必要とします。チャンク化ローカル Attention では、`VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE` と HMA フラグを合わせて確認します。明示的な Attention バックエンドの選択も比較します。
 
 これらのチェックには、各ロールのモードで決まる有効な環境変数を使用します。モデル依存のチェックでは、ソース構成も使用します。不明な構成、ランタイムバージョン、転送レイアウトは `pairing_unverified` で報告します。ネットワークアドレス、ポート、デバイス名、性能設定は、ロール間で異なっていて構いません。実験的なレイアウトの置換には、エンジンの方向と HMA の制限が引き続き適用されます。
@@ -282,3 +284,14 @@ PD では、この設定でアクセラレータ種別の事前確認と、プ�
 - グループのすべてのメンバーは、同じ GPU タイプを使用する必要があります。カードの種類が混在するグループは、アトミックに受け入れられません。
 - ロールは Prefill、Decode、Router に限られます。
 - **ルーティングポリシー。** `vllm-nixl` と `vllm-ascend-mooncake` では、`--enable-igw` が有効な場合、Prefill と Decode は同じグローバルポリシーを使用します。既定値は `cache_aware` です。変更するには Router ロールで `--policy` を指定します。静的な `vllm-mooncake` や SGLang など、段階別ポリシーに対応するモードでは、`--prefill-policy` と `--decode-policy` で個別に設定できます。
+
+### レンダリングリクエストの HTTP 403 { #http-403-on-render-requests }
+
+`cache_aware` を使用すると、vLLM Router は `/v1/chat/completions` リクエストの転送先を決める前に、Prefill と Decode の両方のエンジンにプロンプトのレンダリングを依頼することがあります。vLLM エンジンを `--enable-scale-out` なしで起動すると、Router からの `POST /v1/chat/completions/render` に対する HTTP 403 がそのエンジンのアクセスログに記録されることがあります。エンジンの起動ログに `Scale-out endpoints are disabled` とあれば、スケールアウト用のエンドポイントが無効になっています。
+
+Router はこの 403 を `preparation_rejected` に分類し、`/tokenize` へのフォールバックを行いません。プレフィックスの一致度を評価するためのプロンプトトークンが得られないため、該当する段階では Router が最も負荷の低いワーカーを選択することがあります。元のチャットリクエストはその場合でも成功することがあります。
+
+両方の段階で `cache_aware` を使用する場合、Router の Prometheus カウンター `vllm_router_kv_routing_inputs_total{transport="pd_decode",result="preparation_rejected"}` は Decode 側の準備リクエストが拒否された回数だけを記録します。このカウンターでは HTTP ステータスコードを判別できず、Prefill 側の拒否やチャットの失敗もカウントされません。
+
+- キャッシュを考慮したルーティングが不要で、Router がグローバルポリシーを使用している場合は、Router ロールに `--policy round_robin` を設定します。
+- キャッシュを考慮したルーティングを維持するには、該当する vLLM エンジンで `--enable-scale-out` の使用を検討してください。このフラグは他のエンドポイントも有効にするため、事前にアクセス制御を確認してください。

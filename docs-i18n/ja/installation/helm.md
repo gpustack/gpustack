@@ -105,7 +105,7 @@ helm repo add higress.io https://higress.io/helm-charts
 # Install higress-core (match the version pinned by the GPUStack chart)
 helm install higress higress.io/higress-core \
   --namespace higress-system --create-namespace \
-  --version 2.1.9
+  --version 2.2.8
 ```
 
 IngressClass が使用可能で、名前が `gateway.ingressClassname` と一致することを確認します。
@@ -302,7 +302,7 @@ worker:
 
 ### プライベートレジストリからのイメージ取得 { #pulling-images-from-a-private-registry }
 
-すべてのイメージ（GPUStack サーバー・ワーカー、higress-plugins、同梱の higress-core の gateway/controller/pilot）をプライベートミラーレジストリから取得するには、`global.hub` を上書きします。Helm のグローバル値の伝播により、1 つの設定ですべてのイメージに適用されます。
+GPUStack サーバー・ワーカー、higress-plugins、同梱の higress-core の gateway/controller/pilot のイメージをミラーリングされたプライベートレジストリから取得するには、`global.hub` を上書きします。
 
 ```bash
 helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
@@ -312,7 +312,9 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
 
 `global.hub` は `GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY` としてサーバーにも渡され、推論エンジンのイメージ（vLLM、llama.cpp など）も同じレジストリから取得されます。
 
-取得用の認証情報を指定すると、チャートは `gpustack-image-pull-secret` という `docker-registry` Secret を作成してすべての Pod に設定できます。
+Promtail または Higress 内蔵の Plugin Server を有効にする場合は、[それらのプライベートイメージリポジトリを個別に設定](./air-gapped.md#optional-higress-images-for-helm)してください。
+
+GPUStack のワークロードの取得用認証情報を指定すると、チャートは `gpustack-image-pull-secret` という `docker-registry` Secret を作成できます。
 
 ```bash
 helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \

@@ -1,6 +1,4 @@
 # YAML Variables
-.vllm_omni_ascend_stable_version: &vllm_omni_ascend_stable_version "0.20.2"
-.vllm_omni_stable_version: &vllm_omni_stable_version "0.22.1"
 # Pin for encoder (BERT/XLM-RoBERTa) embedding & reranker models on Ascend whose
 # encoder FlashAttention crashes on vLLM 0.20.2rc1 / CANN 9.0 (vllm-project/vllm-ascend#10094).
 # Also reused as the Ascend fallback for other 0.20.2rc1 regressions (e.g. JinaVL weight load).
@@ -1557,8 +1555,8 @@ model_sets:
         - --reasoning-parser=deepseek_v4
         - --tool-call-parser=deepseek_v4
         - --enable-auto-tool-choice
-- name: DeepSeek-V4.1-Flash-1017
-  description: DeepSeek-V4.1-Flash-1017 is a vision-language MoE model with a 552B-parameter backbone and 196B of Engram memory, activating 8B parameters per prompt token and 16B per output token. It supports a 1M-token context window and tool calling.
+- name: DeepSeek-V4.1-Flash-1214
+  description: DeepSeek-V4.1-Flash-1214 is a vision-language MoE model with a 552B-parameter backbone and 196B of Engram memory, activating 8B parameters per prompt token and 16B per output token. It supports a 1M-token context window and tool calling.
   home: https://www.deepseek.com
   icon: /static/catalog_icons/deepseek.png
   size: 552
@@ -1571,7 +1569,7 @@ model_sets:
     - tools
   licenses:
     - mit
-  release_date: "2026-10-17"
+  release_date: "2026-12-14"
   specs:
     - mode: standard
       quantization: MXFP4
@@ -1579,7 +1577,7 @@ model_sets:
         vendor: nvidia
         compute_capability: ">=9.0" # Hopper or later
       source: huggingface
-      huggingface_repo_id: deepseek-ai/DeepSeek-V4.1-Flash-1017
+      huggingface_repo_id: deepseek-ai/DeepSeek-V4.1-Flash-1214
       backend: vLLM
       backend_parameters:
         - --max-model-len=65536
@@ -3054,7 +3052,6 @@ model_sets:
         vendor: nvidia
       quantization: BF16
       backend: vLLM
-      backend_version: *vllm_omni_stable_version
       backend_parameters:
         - --omni
         - --trust-remote-code
@@ -3070,22 +3067,14 @@ model_sets:
   licenses:
     - apache-2.0
   release_date: "2026-01-15"
-  .base_spec: &flux_2_klein_4b_base_spec
-    mode: standard
-    quantization: "BF16"
-    source: huggingface
-    huggingface_repo_id: black-forest-labs/FLUX.2-klein-4B
-    backend: vLLM
-    backend_parameters:
-      - --omni
   specs:
-    - <<: *flux_2_klein_4b_base_spec
-      gpu_filters:
-        vendor: ascend
-      # Pinned to 0.18.0: 0.20.2 breaks FLUX.2 RoPE on Ascend (issue #5647)
-      backend_version: "0.18.0"
-    - <<: *flux_2_klein_4b_base_spec
-      backend_version: *vllm_omni_stable_version
+    - mode: standard
+      quantization: "BF16"
+      source: huggingface
+      huggingface_repo_id: black-forest-labs/FLUX.2-klein-4B
+      backend: vLLM
+      backend_parameters:
+        - --omni
 - name: FLUX.2-klein-9B
   description: FLUX.2-klein-9B is a 9 billion parameter image generation model from Black Forest Labs.
   home: https://blackforestlabs.ai
@@ -3096,22 +3085,14 @@ model_sets:
   licenses:
     - apache-2.0
   release_date: "2026-01-15"
-  .base_spec: &flux_2_klein_9b_base_spec
-    mode: standard
-    quantization: "BF16"
-    source: huggingface
-    huggingface_repo_id: black-forest-labs/FLUX.2-klein-9B
-    backend: vLLM
-    backend_parameters:
-      - --omni
   specs:
-    - <<: *flux_2_klein_9b_base_spec
-      gpu_filters:
-        vendor: ascend
-      # Pinned to 0.18.0: 0.20.2 breaks FLUX.2 RoPE on Ascend (issue #5647)
-      backend_version: "0.18.0"
-    - <<: *flux_2_klein_9b_base_spec
-      backend_version: *vllm_omni_stable_version
+    - mode: standard
+      quantization: "BF16"
+      source: huggingface
+      huggingface_repo_id: black-forest-labs/FLUX.2-klein-9B
+      backend: vLLM
+      backend_parameters:
+        - --omni
 - name: Qwen-Image
   description: Qwen-Image is an image generation foundation model in the Qwen series that achieves significant advances in complex text rendering and precise image editing.
   home: https://qwen.ai
@@ -3122,21 +3103,14 @@ model_sets:
   licenses:
     - apache-2.0
   release_date: "2025-08-04"
-  .base_spec: &qwen_image_base_spec
-    mode: standard
-    quantization: "BF16"
-    source: huggingface
-    huggingface_repo_id: Qwen/Qwen-Image
-    backend: vLLM
-    backend_parameters:
-      - --omni
   specs:
-    - <<: *qwen_image_base_spec
-      gpu_filters:
-        vendor: ascend
-      backend_version: *vllm_omni_ascend_stable_version
-    - <<: *qwen_image_base_spec
-      backend_version: *vllm_omni_stable_version
+    - mode: standard
+      quantization: "BF16"
+      source: huggingface
+      huggingface_repo_id: Qwen/Qwen-Image
+      backend: vLLM
+      backend_parameters:
+        - --omni
 - name: Qwen-Image-Edit
   description: Built upon the 20B Qwen-Image model, Qwen-Image-Edit successfully extends Qwen-Image's unique text rendering capabilities to image editing tasks, enabling precise text editing.
   home: https://qwen.ai
@@ -3148,6 +3122,15 @@ model_sets:
     - apache-2.0
   release_date: "2025-08-19"
   specs:
+    - mode: standard
+      quantization: "BF16"
+      gpu_filters:
+        vendor: ascend
+      source: huggingface
+      huggingface_repo_id: Qwen/Qwen-Image-Edit
+      backend: vLLM
+      backend_parameters:
+        - --omni
     - mode: standard
       quantization: "BF16"
       gpu_filters:
@@ -3166,21 +3149,14 @@ model_sets:
   licenses:
     - apache-2.0
   release_date: "2025-12-30"
-  .base_spec: &qwen_image_2512_base_spec
-    mode: standard
-    quantization: "BF16"
-    source: huggingface
-    huggingface_repo_id: Qwen/Qwen-Image-2512
-    backend: vLLM
-    backend_parameters:
-      - --omni
   specs:
-    - <<: *qwen_image_2512_base_spec
-      gpu_filters:
-        vendor: ascend
-      backend_version: *vllm_omni_ascend_stable_version
-    - <<: *qwen_image_2512_base_spec
-      backend_version: *vllm_omni_stable_version
+    - mode: standard
+      quantization: "BF16"
+      source: huggingface
+      huggingface_repo_id: Qwen/Qwen-Image-2512
+      backend: vLLM
+      backend_parameters:
+        - --omni
 - name: Z-Image
   description: Z-Image is the foundation model of the Z-Image family, engineered for good quality, robust generative diversity, broad stylistic coverage, and precise prompt adherence.
   home: https://qwen.ai
@@ -3203,9 +3179,10 @@ model_sets:
     - <<: *z_image_base_spec
       gpu_filters:
         vendor: ascend
-      backend_version: *vllm_omni_ascend_stable_version
+      # Pinned to 0.30.0: 0.34.0 hits aclnnRotaryPositionEmbeddingV2 shape error (561103)
+      # and 0.32.0 fails vllm-omni startup on Ascend.
+      backend_version: "0.30.0"
     - <<: *z_image_base_spec
-      backend_version: *vllm_omni_stable_version
 - name: Z-Image-Turbo
   description: Z-Image is a powerful and highly efficient image generation model with 6B parameters.
   home: https://qwen.ai
@@ -3230,9 +3207,10 @@ model_sets:
     - <<: *z_image_turbo_base_spec
       gpu_filters:
         vendor: ascend
-      backend_version: *vllm_omni_ascend_stable_version
+      # Pinned to 0.30.0: 0.34.0 hits aclnnRotaryPositionEmbeddingV2 shape error (561103)
+      # and 0.32.0 fails vllm-omni startup on Ascend.
+      backend_version: "0.30.0"
     - <<: *z_image_turbo_base_spec
-      backend_version: *vllm_omni_stable_version
 - name: BAGEL-7B-MoT
   description: BAGEL-7B-MoT (Mixture of Transformers) is ByteDance's 7B any-to-any multimodal model finetuned from Qwen2.5-7B-Instruct.
   home: https://github.com/bytedance-seed/BAGEL
@@ -3275,7 +3253,6 @@ model_sets:
       source: huggingface
       huggingface_repo_id: Wan-AI/Wan2.2-TI2V-5B-Diffusers
       backend: vLLM
-      backend_version: "0.33.0"
       gpu_filters:
         vendor: nvidia
       backend_parameters:
@@ -3322,7 +3299,6 @@ model_sets:
       source: huggingface
       huggingface_repo_id: MiniMaxAI/MiniMax-H3
       backend: vLLM
-      backend_version: "0.33.0"
       gpu_filters:
         vendor: nvidia
       backend_parameters:
@@ -3367,7 +3343,6 @@ model_sets:
       source: huggingface
       huggingface_repo_id: zai-org/GLM-Image
       backend: vLLM
-      backend_version: *vllm_omni_stable_version
       backend_parameters:
         - --omni
         - --trust-remote-code
@@ -3402,24 +3377,19 @@ model_sets:
   licenses:
     - apache-2.0
   release_date: "2026-04-07"
-  .base_spec: &ernie_image_base_spec
-    mode: standard
-    quantization: BF16
-    source: huggingface
-    huggingface_repo_id: baidu/ERNIE-Image
-    backend: vLLM
-    backend_parameters:
-      - --omni
-      - --trust-remote-code
   specs:
-    - <<: *ernie_image_base_spec
+    - mode: standard
+      quantization: BF16
       gpu_filters:
-        vendor: ascend
-      backend_version: *vllm_omni_ascend_stable_version
-    - <<: *ernie_image_base_spec
-      gpu_filters:
-        vendor: nvidia
-      backend_version: *vllm_omni_stable_version
+        vendor:
+          - ascend
+          - nvidia
+      source: huggingface
+      huggingface_repo_id: baidu/ERNIE-Image
+      backend: vLLM
+      backend_parameters:
+        - --omni
+        - --trust-remote-code
 - name: Qwen3-VL-8B-Instruct
   description: Qwen3-VL-8B-Instruct is a vision-language model that delivers comprehensive upgrades across text understanding, visual perception, and reasoning capabilities, supporting image/video/text unified understanding.
   home: https://qwen.ai
@@ -4129,21 +4099,14 @@ model_sets:
   licenses:
     - apache-2.0
   release_date: "2026-01-22"
-  .base_spec: &qwen3_tts_12hz_1_7b_base_base_spec
-    mode: standard
-    quantization: "BF16"
-    source: huggingface
-    huggingface_repo_id: Qwen/Qwen3-TTS-12Hz-1.7B-Base
-    backend: vLLM
-    backend_parameters:
-      - --omni
   specs:
-    - <<: *qwen3_tts_12hz_1_7b_base_base_spec
-      gpu_filters:
-        vendor: ascend
-      backend_version: *vllm_omni_ascend_stable_version
-    - <<: *qwen3_tts_12hz_1_7b_base_base_spec
-      backend_version: *vllm_omni_stable_version
+    - mode: standard
+      quantization: "BF16"
+      source: huggingface
+      huggingface_repo_id: Qwen/Qwen3-TTS-12Hz-1.7B-Base
+      backend: vLLM
+      backend_parameters:
+        - --omni
 - name: Qwen3-TTS-12Hz-1.7B-CustomVoice
   description: Qwen3-TTS-12Hz-1.7B-CustomVoice is a text-to-speech model from the Qwen3-TTS series with 1.7B parameters, supporting custom voice cloning and 12kHz audio generation.
   home: https://qwen.ai
@@ -4154,21 +4117,14 @@ model_sets:
   licenses:
     - apache-2.0
   release_date: "2026-01-22"
-  .base_spec: &qwen3_tts_12hz_1_7b_customvoice_base_spec
-    mode: standard
-    quantization: "BF16"
-    source: huggingface
-    huggingface_repo_id: Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
-    backend: vLLM
-    backend_parameters:
-      - --omni
   specs:
-    - <<: *qwen3_tts_12hz_1_7b_customvoice_base_spec
-      gpu_filters:
-        vendor: ascend
-      backend_version: *vllm_omni_ascend_stable_version
-    - <<: *qwen3_tts_12hz_1_7b_customvoice_base_spec
-      backend_version: *vllm_omni_stable_version
+    - mode: standard
+      quantization: "BF16"
+      source: huggingface
+      huggingface_repo_id: Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice
+      backend: vLLM
+      backend_parameters:
+        - --omni
 - name: Qwen3-TTS-12Hz-1.7B-VoiceDesign
   description: Qwen3-TTS-12Hz-1.7B-VoiceDesign is a text-to-speech model from the Qwen3-TTS series with 1.7B parameters, supporting voice design and 12kHz audio generation.
   home: https://qwen.ai
@@ -4179,21 +4135,14 @@ model_sets:
   licenses:
     - apache-2.0
   release_date: "2026-01-22"
-  .base_spec: &qwen3_tts_12hz_1_7b_voicedesign_base_spec
-    mode: standard
-    quantization: "BF16"
-    source: huggingface
-    huggingface_repo_id: Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign
-    backend: vLLM
-    backend_parameters:
-      - --omni
   specs:
-    - <<: *qwen3_tts_12hz_1_7b_voicedesign_base_spec
-      gpu_filters:
-        vendor: ascend
-      backend_version: *vllm_omni_ascend_stable_version
-    - <<: *qwen3_tts_12hz_1_7b_voicedesign_base_spec
-      backend_version: *vllm_omni_stable_version
+    - mode: standard
+      quantization: "BF16"
+      source: huggingface
+      huggingface_repo_id: Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign
+      backend: vLLM
+      backend_parameters:
+        - --omni
 - name: Qwen3-TTS-12Hz-0.6B-Base
   description: Qwen3-TTS-12Hz-0.6B-Base is a text-to-speech model from the Qwen3-TTS series with 0.6B parameters, supporting 12kHz audio generation.
   home: https://qwen.ai
@@ -4204,21 +4153,14 @@ model_sets:
   licenses:
     - apache-2.0
   release_date: "2026-01-22"
-  .base_spec: &qwen3_tts_12hz_0_6b_base_base_spec
-    mode: standard
-    quantization: "BF16"
-    source: huggingface
-    huggingface_repo_id: Qwen/Qwen3-TTS-12Hz-0.6B-Base
-    backend: vLLM
-    backend_parameters:
-      - --omni
   specs:
-    - <<: *qwen3_tts_12hz_0_6b_base_base_spec
-      gpu_filters:
-        vendor: ascend
-      backend_version: *vllm_omni_ascend_stable_version
-    - <<: *qwen3_tts_12hz_0_6b_base_base_spec
-      backend_version: *vllm_omni_stable_version
+    - mode: standard
+      quantization: "BF16"
+      source: huggingface
+      huggingface_repo_id: Qwen/Qwen3-TTS-12Hz-0.6B-Base
+      backend: vLLM
+      backend_parameters:
+        - --omni
 - name: Qwen3-TTS-12Hz-0.6B-CustomVoice
   description: Qwen3-TTS-12Hz-0.6B-CustomVoice is a text-to-speech model from the Qwen3-TTS series with 0.6B parameters, supporting custom voice cloning and 12kHz audio generation.
   home: https://qwen.ai
@@ -4229,21 +4171,14 @@ model_sets:
   licenses:
     - apache-2.0
   release_date: "2026-01-22"
-  .base_spec: &qwen3_tts_12hz_0_6b_customvoice_base_spec
-    mode: standard
-    quantization: "BF16"
-    source: huggingface
-    huggingface_repo_id: Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice
-    backend: vLLM
-    backend_parameters:
-      - --omni
   specs:
-    - <<: *qwen3_tts_12hz_0_6b_customvoice_base_spec
-      gpu_filters:
-        vendor: ascend
-      backend_version: *vllm_omni_ascend_stable_version
-    - <<: *qwen3_tts_12hz_0_6b_customvoice_base_spec
-      backend_version: *vllm_omni_stable_version
+    - mode: standard
+      quantization: "BF16"
+      source: huggingface
+      huggingface_repo_id: Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice
+      backend: vLLM
+      backend_parameters:
+        - --omni
 - name: SenseVoice-Small
   description: SenseVoice is a speech foundation model with multiple speech understanding capabilities, including automatic speech recognition (ASR), spoken language identification (LID), speech emotion recognition (SER), and audio event detection (AED).
   home: https://github.com/FunAudioLLM

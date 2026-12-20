@@ -18,28 +18,41 @@ from gpustack.schemas.model_evaluations import ModelSpec
 from gpustack.schemas.models import BackendEnum, ExtendedKVCacheConfig, KVCacheModeEnum
 
 
-def _worker(*gpus, name="worker-1"):
+def _worker(*gpus, name="worker-1", labels=None):
+    def _make_gpu(index, spec):
+        vendor, arch_family = spec[0], spec[1]
+        runtime_version = spec[2] if len(spec) > 2 else None
+        gpu_type = (
+            "cann" if vendor == "ascend" else "rocm" if vendor == "amd" else "cuda"
+        )
+        return types.SimpleNamespace(
+            vendor=vendor,
+            arch_family=arch_family,
+            runtime_version=runtime_version,
+            type=gpu_type,
+            index=index,
+        )
+
     return types.SimpleNamespace(
         name=name,
+        labels=labels,
         status=types.SimpleNamespace(
-            gpu_devices=[
-                types.SimpleNamespace(
-                    vendor=vendor,
-                    arch_family=arch_family,
-                    type="cann" if vendor == "ascend" else "cuda",
-                    index=index,
-                )
-                for index, (vendor, arch_family) in enumerate(gpus)
-            ]
+            gpu_devices=[_make_gpu(index, spec) for index, spec in enumerate(gpus)]
         ),
     )
 
 
-def _model(extended_kv_cache, backend_version=None, gpu_ids=None):
+def _model(
+    extended_kv_cache,
+    backend_version=None,
+    gpu_ids=None,
+    backend_parameters=None,
+):
     return types.SimpleNamespace(
         backend=BackendEnum.VLLM,
         extended_kv_cache=extended_kv_cache,
         backend_version=backend_version,
+        backend_parameters=backend_parameters,
         gpu_selector=(
             types.SimpleNamespace(gpu_ids=gpu_ids) if gpu_ids is not None else None
         ),
@@ -54,7 +67,13 @@ def _local():
     "gpus, backend_version",
     [
         ((("nvidia", None),), None),
+        ((("nvidia", None),), "0.29.0"),
+        ((("nvidia", None),), "0.30.0"),
+        ((("nvidia", None),), "0.34.0"),
         ((("amd", None),), None),
+        ((("amd", None),), "0.29.0"),
+        ((("amd", None),), "0.30.0"),
+        ((("amd", None),), "0.34.0"),
         ((("ascend", "Ascend910B3"),), None),
         ((("ascend", "Ascend910B3"),), "0.23.0"),
         # One capable NPU in the cluster is enough: the deployment can land
@@ -77,8 +96,97 @@ def test_ascend_backend_version_below_floor_is_reported():
     )
 
     assert message is not None
-    assert "0.21.0" in message
+    assert "vLLM Ascend 0.21.0" in message
     assert "0.20.2" in message
+
+
+@pytest.mark.parametrize(
+    "gpu, backend_version",
+    [
+        (("ascend", "Ascend910B3"), "V0.32.0-custom"),
+        (("ascend", "Ascend910B3"), "0.33.0"),
+        (("ascend", "Ascend910B3"), "0.34.0"),
+        (("ascend", "Ascend910B3"), "0.34.0-rc1-custom"),
+        (("ascend", "Ascend910B3"), "0.35.0-custom"),
+        (("ascend", "Ascend910B3"), "nightly-custom"),
+        (("ascend", "Ascend910B3"), None),
+        (("nvidia", None), "0.33.0"),
+        (("nvidia", None), "0.34.0"),
+        (("amd", None), "0.33.0"),
+        (("nvidia", None), "0.32.0"),
+        (("amd", None), "0.32.0"),
+    ],
+)
+@pytest.mark.parametrize("pp_args", [["--pipeline-parallel-size", "2"], ["-pp", "2"]])
+def test_pipeline_parallel_does_not_block_deployment(gpu, backend_version, pp_args):
+    model = _model(_local(), backend_version, backend_parameters=pp_args)
+    if backend_version is None:
+        model.image_name = "custom/ascend:latest"
+    assert evaluate_local_extended_kv_cache(model, [_worker(gpu)]) is None
+
+
+@pytest.mark.parametrize(
+    "gpu, backend_version, params, blocked",
+    [
+        (("nvidia", None), "0.34.0", ["--no-enable-prefix-caching"], True),
+        (("nvidia", None), "0.34.0", ["--enable-prefix-caching=false"], True),
+        (("amd", None), "0.33.0", ["--no-enable-prefix-caching"], True),
+        (("ascend", "Ascend910B3"), "0.23.0", ["--no-enable-prefix-caching"], True),
+        # Last-wins override re-enabling prefix caching is allowed.
+        (
+            ("nvidia", None),
+            "0.34.0",
+            ["--no-enable-prefix-caching", "--enable-prefix-caching"],
+            False,
+        ),
+        # Legacy LMCacheConnectorV1 (< 0.33.0) is not gated by this rule.
+        (("nvidia", None), "0.32.0", ["--no-enable-prefix-caching"], False),
+    ],
+)
+def test_prefix_caching_disabled_conflict_is_reported(
+    gpu, backend_version, params, blocked
+):
+    message = evaluate_local_extended_kv_cache(
+        _model(_local(), backend_version, backend_parameters=params), [_worker(gpu)]
+    )
+
+    if blocked:
+        assert message is not None
+        assert "prefix caching" in message
+    else:
+        assert message is None
+
+
+@pytest.mark.parametrize(
+    "gpu, params, expected_substring",
+    [
+        # Auto on CANN 9.0 resolves to vLLM 0.20.2, below Ascend's 0.21.0 floor.
+        (("ascend", "Ascend910B3", "9.0"), None, "0.21.0"),
+        # Auto on CANN 9.3 resolves to vLLM 0.34.0, which meets the floor.
+        (("ascend", "Ascend910B3", "9.3"), None, None),
+        (("ascend", "Ascend910B3", "9.3"), ["--pp=3"], None),
+        # Auto on CUDA 12.9 resolves to vLLM 0.32.0 (legacy LMCacheConnectorV1).
+        (("nvidia", None, "12.9"), None, None),
+        (("nvidia", None, "12.9"), ["--pipeline-parallel-size", "2"], None),
+        # Auto on CUDA 13.0 resolves to vLLM 0.34.0: OK with PP, blocks disabled prefix caching.
+        (("nvidia", None, "13.0"), ["--pipeline-parallel-size", "2"], None),
+        (("nvidia", None, "13.0"), ["--no-enable-prefix-caching"], "prefix caching"),
+        (("ascend", "Ascend910B3", "9.2"), ["--pipeline-parallel-size", "2"], None),
+    ],
+)
+def test_auto_selected_runner_version_enforces_the_same_floor(
+    gpu, params, expected_substring
+):
+    worker = _worker(gpu, labels={"os": "linux", "arch": "amd64"})
+    message = evaluate_local_extended_kv_cache(
+        _model(_local(), backend_version=None, backend_parameters=params), [worker]
+    )
+
+    if expected_substring is None:
+        assert message is None
+    else:
+        assert message is not None
+        assert expected_substring in message
 
 
 def test_ascend_310p_is_reported():
@@ -178,16 +286,21 @@ def test_cache_not_locally_enabled_reports_nothing(extended_kv_cache):
     )
 
 
+@pytest.mark.parametrize(
+    "mode, gpu",
+    [
+        ("vllm-nixl", ("nvidia", None)),
+        ("vllm-nixl", ("amd", None)),
+        ("vllm-ascend-mooncake", ("ascend", "Ascend910B3")),
+    ],
+)
 @pytest.mark.parametrize("version", ["0.20.2", "0.20.2-custom", None])
-def test_pd_explicit_engine_range_is_advisory_for_local_cache(version):
+def test_pd_explicit_engine_range_is_advisory_for_local_cache(mode, gpu, version):
     from gpustack.schemas.models import DisaggregationSpec
 
     model = _model(_local(), version)
-    model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
-    assert (
-        evaluate_local_extended_kv_cache(model, [_worker(("ascend", "Ascend910B3"))])
-        is None
-    )
+    model.disaggregation = DisaggregationSpec(mode=mode)
+    assert evaluate_local_extended_kv_cache(model, [_worker(gpu)]) is None
 
 
 def test_pd_advisory_engine_range_keeps_accelerator_incompatibility():
@@ -200,6 +313,77 @@ def test_pd_advisory_engine_range_keeps_accelerator_incompatibility():
     )
     assert "310P" in message
     assert "0.21.0" not in message
+
+
+@pytest.mark.parametrize("version", ["0.32.0", "0.33.0", "0.34.0", "nightly-custom"])
+def test_ascend_pd_allows_pipeline_parallelism(version):
+    from gpustack.schemas.models import DisaggregationSpec
+
+    model = _model(_local(), version, backend_parameters=["--pp=3"])
+    model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
+    assert (
+        evaluate_local_extended_kv_cache(model, [_worker(("ascend", "Ascend910B3"))])
+        is None
+    )
+
+
+def test_auto_runner_resolution_falls_back_when_runtime_version_is_missing(
+    monkeypatch,
+):
+    """When a worker does not report runtime_version, Auto still resolves the
+    available runner the same way InferenceServer._resolve_image does."""
+    from types import SimpleNamespace
+    import gpustack.schemas.runner_source as runner_source
+    from gpustack.utils.vllm_kv_cache import resolve_auto_vllm_version
+
+    single_runner = SimpleNamespace(
+        versions=[
+            SimpleNamespace(
+                version="12.9",
+                variants=[
+                    SimpleNamespace(
+                        services=[
+                            SimpleNamespace(
+                                versions=[SimpleNamespace(version="0.32.0")]
+                            )
+                        ]
+                    )
+                ],
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        runner_source, "merged_backend_runners", lambda *_, **__: [single_runner]
+    )
+
+    assert (
+        resolve_auto_vllm_version("nvidia", None, None, platform_arch="linux/amd64")
+        == "0.32.0"
+    )
+
+
+@pytest.mark.asyncio
+async def test_blank_backend_version_loads_runner_overrides_as_auto(monkeypatch):
+    """An empty-string backend_version is equivalent to Auto (None) and must
+    load RunnerOverrideEntry rows during evaluation."""
+    from unittest.mock import AsyncMock, MagicMock
+    from gpustack.scheduler.evaluator import _load_vllm_local_cache_runner_overrides
+    from gpustack.schemas.runner_source import RunnerOverrideEntry
+
+    sentinel = [object()]
+    fetch = AsyncMock(return_value=sentinel)
+    monkeypatch.setattr(RunnerOverrideEntry, "all", fetch)
+
+    model = ModelSpec(
+        source="huggingface",
+        huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct",
+        backend=BackendEnum.VLLM,
+        backend_version="",
+        extended_kv_cache=_local(),
+    )
+    result = await _load_vllm_local_cache_runner_overrides(MagicMock(), model)
+    assert result == sentinel
+    fetch.assert_awaited_once()
 
 
 @pytest.mark.asyncio

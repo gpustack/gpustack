@@ -84,10 +84,13 @@ async def _run_sync(monkeypatch, model, targets, destinations_by_override=None):
         captured["name"] = name
         captured["kwargs"] = dict(spec_diff.keywords)
 
-    async def fake_destinations(session, model, overridden_model_name=None):
-        if destinations_by_override is not None:
-            return destinations_by_override.get(overridden_model_name, [])
-        return _destinations("model-5-1.static")
+    async def fake_services(session, model):
+        destinations = (
+            destinations_by_override.get(None, [])
+            if destinations_by_override is not None
+            else _destinations("model-5-1.static")
+        )
+        return {registry.get_service_name() for _, _, registry in destinations}
 
     with (
         patch(
@@ -99,8 +102,8 @@ async def _run_sync(monkeypatch, model, targets, destinations_by_override=None):
             AsyncMock(return_value=targets),
         ),
         patch(
-            "gpustack.server.controllers.calculate_model_destinations",
-            fake_destinations,
+            "gpustack.server.controllers.calculate_model_ai_proxy_services",
+            fake_services,
         ),
         patch(
             "gpustack.server.controllers.Cluster.one_by_id",
@@ -182,7 +185,19 @@ async def test_native_anthropic_api_comes_from_the_deployment(monkeypatch):
     captured = await _run_sync(monkeypatch, model, [_target(1)])
 
     (provider,) = captured["kwargs"]["expected_providers"]
-    assert "anthropic/v1/messages" in provider["capabilities"]
+    assert provider["type"] == "gpustack-model"
+    assert provider["upstreamProtocols"] == ["openai", "anthropic"]
+
+
+@pytest.mark.asyncio
+async def test_engine_comes_from_the_deployment_backend(monkeypatch):
+    model = _model()
+    model.backend = "SGLang"
+
+    captured = await _run_sync(monkeypatch, model, [_target(1)])
+
+    (provider,) = captured["kwargs"]["expected_providers"]
+    assert provider["engine"] == "sglang"
 
 
 @pytest.mark.asyncio
@@ -572,3 +587,328 @@ async def test_missing_cluster_token_warns_without_exposing_credentials(
     )
     assert await cluster_registration_tokens(MagicMock(), 1) == []
     assert 'has no registration token' in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_sync_model_ai_proxy_retains_rule_during_worker_to_tunnel_switch():
+    """Switching a worker into TUNNEL mode sets proxy_mode before the tunnel
+    connects and populates proxy_address. Routing must still wait for the
+    tunnel, while ai-proxy must retain the deployment's static service rule
+    so upstream requests carry cluster credentials as soon as tunnel routing
+    activates."""
+    from gpustack.server.controllers import calculate_model_destinations
+
+    model = _model()
+    instance = _running_instance(1)
+    worker = Worker(
+        id=1,
+        name="worker-b",
+        state=WorkerStateEnum.READY,
+        hostname="worker-b",
+        ip="10.0.0.2",
+        ifname="eth0",
+        port=10150,
+        worker_uuid="uuid-b",
+        status=WorkerStatus.get_default_status(),
+        proxy_mode=ModelInstanceProxyModeEnum.TUNNEL,
+        proxy_address=None,
+    )
+    captured = {}
+
+    async def fake_ensure(api, name, namespace, spec_diff, extra_labels=None):
+        captured["kwargs"] = dict(spec_diff.keywords)
+
+    with (
+        patch(
+            "gpustack.server.controllers.Model.one_by_id",
+            AsyncMock(return_value=model),
+        ),
+        patch(
+            "gpustack.server.controllers.ModelRouteTarget.all_by_field",
+            AsyncMock(return_value=[_target(1)]),
+        ),
+        patch(
+            "gpustack.server.controllers.get_cluster_registry",
+            AsyncMock(return_value=None),
+        ),
+        patch(
+            "gpustack.server.controllers.ModelInstance.all_by_field",
+            AsyncMock(return_value=[instance]),
+        ),
+        patch(
+            "gpustack.server.controllers.Worker.all_by_fields",
+            AsyncMock(return_value=[worker]),
+        ),
+        patch(
+            "gpustack.server.controllers.Cluster.one_by_id",
+            AsyncMock(return_value=_cluster()),
+        ),
+        patch(
+            "gpustack.server.controllers.mcp_handler.ensure_wasm_plugin",
+            side_effect=fake_ensure,
+        ),
+    ):
+        assert await calculate_model_destinations(None, model) == []
+        await sync_model_ai_proxy(
+            cfg=_Cfg(), session=None, extensions_api=object(), model_id=model.id
+        )
+
+    (provider,) = captured["kwargs"]["expected_providers"]
+    (rule,) = captured["kwargs"]["expected_match_rules"]
+    assert provider["apiTokens"] == ["cluster-token"]
+    assert rule.service == [f"model-{MODEL_ID}-1.static"]
+
+
+@pytest.mark.asyncio
+async def test_pending_tunnel_ai_proxy_skips_maintenance_and_stopped_instances():
+    """Maintenance-drained workers and non-running instances must not keep an
+    ai-proxy rule alive while waiting for a tunnel address."""
+    from gpustack.schemas.workers import Maintenance
+    from gpustack.server.controllers import calculate_model_ai_proxy_services
+
+    model = _model()
+    running = _running_instance(1)
+    starting = _running_instance(2)
+    starting.state = ModelInstanceStateEnum.STARTING
+    maint_worker = Worker(
+        id=1,
+        name="worker-maint",
+        state=WorkerStateEnum.MAINTENANCE,
+        hostname="worker-maint",
+        ip="10.0.0.2",
+        ifname="eth0",
+        port=10150,
+        worker_uuid="uuid-m",
+        status=WorkerStatus.get_default_status(),
+        proxy_mode=ModelInstanceProxyModeEnum.TUNNEL,
+        proxy_address=None,
+        maintenance=Maintenance(enabled=True, message="draining"),
+    )
+    starting_worker = Worker(
+        id=2,
+        name="worker-starting",
+        state=WorkerStateEnum.READY,
+        hostname="worker-starting",
+        ip="10.0.0.3",
+        ifname="eth0",
+        port=10150,
+        worker_uuid="uuid-s",
+        status=WorkerStatus.get_default_status(),
+        proxy_mode=ModelInstanceProxyModeEnum.TUNNEL,
+        proxy_address=None,
+    )
+
+    with (
+        patch(
+            "gpustack.server.controllers.get_cluster_registry",
+            AsyncMock(return_value=None),
+        ),
+        patch(
+            "gpustack.server.controllers.ModelInstance.all_by_field",
+            AsyncMock(return_value=[running, starting]),
+        ),
+        patch(
+            "gpustack.server.controllers.Worker.all_by_fields",
+            AsyncMock(return_value=[maint_worker, starting_worker]),
+        ),
+    ):
+        assert await calculate_model_ai_proxy_services(None, model) == set()
+
+
+def test_pending_tunnel_service_names_preserves_multi_workload_endpoints():
+    """When one endpoint of a multi-workload instance is on a pending TUNNEL
+    worker, ai-proxy keeps both that endpoint's static service and sibling
+    ready endpoints."""
+    from gpustack.gateway.utils import pending_tunnel_service_names
+    from tests.routes.test_worker_proxy import hybrid_instance, rank_instance
+
+    instance = hybrid_instance.__wrapped__(rank_instance.__wrapped__())
+    workers = {
+        1: Worker(
+            id=1,
+            name="worker-a",
+            cluster_id=instance.cluster_id,
+            state=WorkerStateEnum.READY,
+            hostname="worker-a",
+            ip="10.0.0.1",
+            ifname="eth0",
+            port=10150,
+            worker_uuid="uuid-a",
+            status=WorkerStatus.get_default_status(),
+            proxy_mode=ModelInstanceProxyModeEnum.DIRECT,
+        ),
+        2: Worker(
+            id=2,
+            name="worker-b",
+            cluster_id=instance.cluster_id,
+            state=WorkerStateEnum.READY,
+            hostname="worker-b",
+            ip="10.0.0.2",
+            ifname="eth0",
+            port=10150,
+            worker_uuid="uuid-b",
+            status=WorkerStatus.get_default_status(),
+            proxy_mode=ModelInstanceProxyModeEnum.TUNNEL,
+            proxy_address=None,
+        ),
+    }
+    services = pending_tunnel_service_names([instance], workers)
+    assert services == {"model-1-7-w1.static", "model-1-7-w2.static"}
+
+
+@pytest.mark.asyncio
+async def test_a_versioned_pd_target_is_read_from_the_frozen_plan(monkeypatch):
+    """The engines of a versioned PD deployment run on the plan saved at
+    commit, not on the backend definitions as they stand: the gateway reads
+    its priority target off the execution model, and composes no seed from
+    the live definitions -- a default changed after the commit (SGLang's
+    direction among them) must not move the translation out from under the
+    running engines."""
+    from gpustack.schemas.models import RequestPriorityModeEnum
+    from gpustack.server import controllers
+
+    model = _model()
+    model.request_priority_mode = RequestPriorityModeEnum.AUTO
+    model.roles = [RoleSpec(name="prefill"), RoleSpec(name="decode")]
+    model.pd_revision_state = object()
+    frozen = _model()
+    frozen.roles = [
+        RoleSpec(name="prefill", backend_parameters=["--enable-priority-scheduling"]),
+        RoleSpec(name="decode", backend_parameters=["--enable-priority-scheduling"]),
+    ]
+
+    captured = {}
+
+    def fake_target(priority_model, families, seeds):
+        captured["model"] = priority_model
+        captured["seeds"] = seeds
+        return "sglang"
+
+    async def seeds_never_loaded(*args, **kwargs):  # pragma: no cover
+        raise AssertionError("a frozen PD plan needs no live seed")
+
+    async def fake_families(session, m, *args, **kwargs):
+        return {}
+
+    async def fake_execution(session, m, revision_id):
+        return frozen
+
+    async def noop_warnings(*args, **kwargs):
+        return None
+
+    with (
+        patch(
+            "gpustack.server.controllers.Model.one_by_id",
+            AsyncMock(return_value=model),
+        ),
+        patch(
+            "gpustack.server.controllers.ModelRouteTarget.all_by_field",
+            AsyncMock(return_value=[_target(1)]),
+        ),
+        patch(
+            "gpustack.server.controllers.calculate_model_ai_proxy_services",
+            AsyncMock(return_value={"model-5-1.static"}),
+        ),
+        patch(
+            "gpustack.server.controllers.Cluster.one_by_id",
+            AsyncMock(return_value=_cluster()),
+        ),
+        patch(
+            "gpustack.server.controllers.ModelInstance.all_by_field",
+            AsyncMock(return_value=[_running_instance(1)]),
+        ),
+        patch(
+            "gpustack.server.controllers.execution_revision_id",
+            return_value=42,
+        ),
+        patch(
+            "gpustack.server.controllers.load_pd_execution_model",
+            AsyncMock(side_effect=fake_execution),
+        ),
+        patch(
+            "gpustack.server.controllers.load_model_backend_families",
+            AsyncMock(side_effect=fake_families),
+        ),
+        patch(
+            "gpustack.server.controllers.load_model_backend_seeds",
+            AsyncMock(side_effect=seeds_never_loaded),
+        ),
+        patch.object(
+            controllers.mcp_handler, "log_request_priority_warnings", noop_warnings
+        ),
+        patch.object(
+            controllers.mcp_handler, "model_ai_proxy_engine", lambda m: "sglang"
+        ),
+        patch.object(controllers.mcp_handler, "request_priority_target", fake_target),
+        patch.object(controllers.mcp_handler, "ensure_wasm_plugin", AsyncMock()),
+    ):
+        await sync_model_ai_proxy(
+            cfg=_Cfg(), session=None, extensions_api=object(), model_id=model.id
+        )
+
+    assert captured["model"] is frozen
+    assert captured["seeds"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_plain_priority_target_still_reads_the_live_seed(monkeypatch):
+    """The frozen-plan read is a PD-deployment concern only: a deployment with
+    no bound execution keeps composing its seed from the live definitions."""
+    from gpustack.schemas.models import RequestPriorityModeEnum
+    from gpustack.utils.command import BackendSeed
+    from gpustack.server import controllers
+
+    model = _model()
+    model.request_priority_mode = RequestPriorityModeEnum.AUTO
+    model.pd_revision_state = None
+    seeds = {("vLLM", None): BackendSeed(parameters=["--scheduling-policy", "fcfs"])}
+    captured = {}
+
+    def fake_target(priority_model, families, seed_arg):
+        captured["model"] = priority_model
+        captured["seeds"] = seed_arg
+        return None
+
+    async def noop_warnings(*args, **kwargs):
+        return None
+
+    with (
+        patch(
+            "gpustack.server.controllers.Model.one_by_id",
+            AsyncMock(return_value=model),
+        ),
+        patch(
+            "gpustack.server.controllers.ModelRouteTarget.all_by_field",
+            AsyncMock(return_value=[_target(1)]),
+        ),
+        patch(
+            "gpustack.server.controllers.calculate_model_ai_proxy_services",
+            AsyncMock(return_value={"model-5-1.static"}),
+        ),
+        patch(
+            "gpustack.server.controllers.Cluster.one_by_id",
+            AsyncMock(return_value=_cluster()),
+        ),
+        patch(
+            "gpustack.server.controllers.load_model_backend_families",
+            AsyncMock(return_value={}),
+        ),
+        patch(
+            "gpustack.server.controllers.load_model_backend_seeds",
+            AsyncMock(return_value=seeds),
+        ),
+        patch.object(
+            controllers.mcp_handler, "log_request_priority_warnings", noop_warnings
+        ),
+        patch.object(
+            controllers.mcp_handler, "model_ai_proxy_engine", lambda m: "vllm"
+        ),
+        patch.object(controllers.mcp_handler, "request_priority_target", fake_target),
+        patch.object(controllers.mcp_handler, "ensure_wasm_plugin", AsyncMock()),
+    ):
+        await sync_model_ai_proxy(
+            cfg=_Cfg(), session=None, extensions_api=object(), model_id=model.id
+        )
+
+    assert captured["model"] is model
+    assert captured["seeds"] == seeds

@@ -52,6 +52,15 @@ GPUStack は、設定用のさまざまな環境変数をサポートします�
 | --- | --- | --- | --- |
 | `GPUSTACK_DEBUG_ENABLE_TRACEMALLOC` | 起動時に Python のメモリ割り当て追跡を有効にします。`--debug` とは独立しています。追跡には CPU とメモリの追加負荷がかかります。変更後は GPUStack の再起動が必要です。 | `false` | Server と Worker |
 
+### 組み込み Prometheus { #built-in-prometheus }
+
+| 変数 | 説明 | デフォルト | 適用先 |
+| --- | --- | --- | --- |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_TIME` | メトリクスの最大保持期間。例：`90d`（`--storage.tsdb.retention.time`）。 | （空） | サーバー |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_SIZE` | メトリクスの保存容量の上限。例：`80GB`（`--storage.tsdb.retention.size`）。 | （空） | サーバー |
+
+サーバーコンテナに設定して再起動します。空の場合、対応するフラグは渡されません。両方を設定した場合、Prometheus は先に達した上限を適用します。先行書き込みログと一時ファイル用のディスク容量も確保してください。
+
 ### データベース設定 { #database-configuration }
 
 | 変数 | 説明 | デフォルト | 適用先 |
@@ -71,8 +80,9 @@ GPUStack は、設定用のさまざまな環境変数をサポートします�
 | `GPUSTACK_PROXY_TIMEOUT_SECONDS`               | プロキシする推論リクエストの絶対的な時間上限（秒）。 | `1800`  | サーバーとワーカー |
 | `GPUSTACK_LOG_STREAM_TIMEOUT_SECONDS` | Worker へのリアルタイムログリクエストの合計時間上限（秒）。モデルインスタンス、ベンチマーク、KV Cache に適用されます。`0` を指定すると合計時間の上限が無効になりますが、出力のないアイドルストリームは引き続き `GPUSTACK_PROXY_TIMEOUT_SECONDS`（デフォルトは `1800`）でタイムアウトします。 | `GPUSTACK_PROXY_TIMEOUT_SECONDS` (デフォルトは `1800`) | サーバー |
 | `GPUSTACK_PROXY_TTFT_TIMEOUT_SECONDS`          | ストリーミング応答の最初のチャンクを待つ時間の上限（秒）。キュー待ちとプリフィルを含むため、余裕のある値にします。 | `300`   | サーバーとワーカー |
-| `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | ストリーミング応答開始後のチャンク間の最大間隔（秒）。本文が最後にまとめて届く非ストリーミング応答には適用しません。 | `60`    | サーバーとワーカー |
+| `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | ストリーミング応答開始後のチャンク間の最大間隔（秒）。本文が最後にまとめて届く非ストリーミング応答には適用しません。長いツール呼び出しの引数を生成している間は何も送信しないバックエンドがあるため、小さすぎない値にしてください。`0` にするとこのチェックを無効化し、`GPUSTACK_PROXY_TIMEOUT_SECONDS` のみが適用されます。 | `300`    | サーバーとワーカー |
 | `GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS` | Higress のアップストリーム接続プールのアイドルタイムアウト（秒）。アイドル接続を回収する設定で、リクエストの継続時間を制限するものではありません。 | `3`     | サーバー |
+| `GPUSTACK_TUNNEL_COALESCE_MS` | ワーカーがトンネルセッションの応答を転送してから次のチャンクを読み取るまでの待機時間（ミリ秒）。連続して届くチャンクを 1 つのトンネルメッセージにまとめます。ストリーミング応答にはバッチごとに最大でこの時間の遅延が加わりますが、無通信の後の最初のチャンクは遅延しません。トンネルプロキシモードのワーカーにのみ適用されます。`0` で無効になります。 | `5` | ワーカー |
 | `GPUSTACK_TCP_CONNECTOR_LIMIT`                 | HTTP クライアントの TCP コネクター上限。 | `1000`  | サーバーとワーカー |
 | `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | 起動時に GPUStack の設定済みポート範囲を `/proc/sys/net/ipv4/ip_local_reserved_ports` に書き込む処理をスキップします。ホスト側で予約を管理している場合や、予約によりエフェメラルポートが不足する場合に使用します。 | `false` | ワーカー |
 
@@ -132,6 +142,9 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | 新しく生成するワーカー登録コマンドに含める外部 OTLP/gRPC レシーバーの `host:port`。組み込み Tempo を使用する場合など、サーバーのトレース取り込み API が有効なときは、GPUStack はこの設定を無視します。 | — | サーバー |
 | `GPUSTACK_TRACE_QUERY_URL` | デプロイの詳細画面でトレースを検索するための Tempo の HTTP(S) ベース URL。 | — | サーバー |
 | `GPUSTACK_LOG_OTLP_ENDPOINT` | OTLP/HTTP の完全なログ取り込み URL。例は `http://<collector-host>:4318/v1/logs` です。設定すると構造化ログのエクスポートが有効になります。 | — | サーバー & ワーカー |
+| `GPUSTACK_LOG_QUERY_URL` | `GET /v2/system/logs` およびアシスタント/MCP の `query_system_logs` ツールでエクスポート済みプラットフォームログを検索するための Loki の HTTP(S) ベース URL。[システムヘルスとエクスポートログの検索](user-guide/observability.md#system-health-and-exported-log-queries)を参照してください。 | — | サーバー |
+| `GPUSTACK_LOG_QUERY_AUTHORIZATION` | HTTPS の Loki ログ検索に使用する `Authorization` ヘッダー値。`GPUSTACK_LOG_QUERY_URL` に `https://` を使用している必要があります。 | — | サーバー |
+| `GPUSTACK_LOG_QUERY_CA_FILE` | HTTPS の Loki ログ検索を検証するためのカスタム CA バンドルのパス。`GPUSTACK_LOG_QUERY_URL` に `https://` を使用している必要があります。 | — | サーバー |
 | `GPUSTACK_LOG_REDACT_PATTERNS` | エクスポートするログの一致箇所をマスクするための、空でない RE2 正規表現の JSON 配列です。[エクスポートするログのマスキング](user-guide/observability.md#redact-exported-logs)を参照してください。 | `[]` | サーバー & ワーカー |
 
 ### トレースストレージの設定 { #trace-storage-configuration }
@@ -189,6 +202,7 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 
 | 変数 | 説明 | デフォルト | 適用先 |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | ---------- |
+| `GPUSTACK_MODEL_CATALOG_SOURCE` | 同梱カタログと公式 OTA カタログのモデル取得元を指定します。`modelscope` または `huggingface` を指定すると接続確認を省略します。`auto` では、サーバーから ModelScope に接続でき、Hugging Face に接続できない場合のみ ModelScope を使用します。`--model-catalog-file` の指定は同梱カタログより優先されます。 | `auto` | サーバー |
 | `GPUSTACK_BOOTSTRAP_WITH_EMBEDDED_SOURCES` | すべての種類のコンテンツ（モデルカタログ、コミュニティバックエンド、組み込みバックエンドバージョン、キャッシュプロバイダー）を、公開ドキュメントではなく組み込みコンテンツで開始し、OTA サーバーから取得しないようにします。開始時点だけを決める設定で、後から有効にしたソースは維持されます。OTA サーバーに接続できない場合や、インストールしたバージョンにコンテンツを固定する場合に便利です。 | `false`（開発ビルドは `true`。空の値は未設定として扱う） | サーバー |
 
 ### スケジューラー設定 { #scheduler-configuration }
@@ -273,7 +287,7 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | `GPUSTACK_MODEL_HEALTH_CHECK_PATH`                        | モデルが公開する HTTP ヘルスチェックパスを指定。 | （空） | モデル |
 | `GPUSTACK_MODEL_RUNTIME_UID`                              | コンテナー内で動くプロセスのユーザー権限を制御。 | （空） | モデル |
 | `GPUSTACK_MODEL_RUNTIME_GID`                              | コンテナー内で動くプロセスのグループ権限を制御。 | （空） | モデル |
-| `GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB`                     | コンテナーの共有メモリーサイズ（GiB）。 | `10.0`  | モデル |
+| `GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB`                     | コンテナーの共有メモリー（`/dev/shm`）サイズ（GiB）。デフォルトはワーカーの割り当て可能 RAM の 50% です（コンテナーにメモリー制限がある場合はその 50% を上限とし、ワーカーのメモリー情報を取得できない場合は `10.0` GiB にフォールバックします）。host IPC が有効な場合（`GPUSTACK_HOST_IPC=true` またはキャッシュサービスに接続されている場合）は無視されます。 | `50% RAM` | モデル |
 | `GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED`           | このモデルの推論ヘルスチェックを有効化。有効時は、GPUStack が最小限の推論要求を定期的に送り、正常な応答を確認します。 | `false` | モデル |
 | `GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_INTERVAL`          | 推論ヘルスチェック間隔（秒、最小 `60`）。この期間内に成功した推論トラフィックがあれば、能動的なチェックを省略します。 | `300`   | モデル |
 | `GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_TIMEOUT`           | 各定期推論ヘルスチェック要求のタイムアウト（秒）。デフォルトは SGLang PD エンジンロールで 25、それ以外で 15 です。明示した値を優先します。 | `15/25` | モデル |

@@ -4,8 +4,20 @@ from sqlalchemy import true
 from sqlalchemy.orm import selectinload
 from sqlmodel import and_, col, func, or_, select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from typing import Any, Awaitable, Callable, List, Optional, Set, Tuple, Union, Dict
-from fastapi import APIRouter, Depends, Query
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from gpustack.schemas.model_routes import (
     AccessPolicyEnum,
@@ -16,6 +28,7 @@ from gpustack.schemas.model_routes import (
     ModelRoutesPublic,
     ModelRouteListParams,
     ModelRouteTarget,
+    ModelRouteTargetUpdate,
     ModelRouteTargetUpdateItem,
     ModelRouteTargetUpdateWithPlugins,
     ModelRouteTargetPublic,
@@ -48,6 +61,7 @@ from gpustack.api.tenant import (
     tenant_stream_filter,
 )
 from gpustack.schemas.users import User
+from gpustack.api.management_audit import ManagementAudit
 from gpustack.api.exceptions import (
     AlreadyExistsException,
     InternalServerErrorException,
@@ -512,6 +526,21 @@ def _merge_meta_update(
     return {**cleaned, **preserved}
 
 
+def _route_section_error(route_name: Optional[str], reason: Any) -> InvalidException:
+    """The error for a route write whose plugins section fails validation.
+
+    Args:
+        route_name: Name of the written route.
+        reason: Why the section is rejected.
+
+    Returns:
+        The exception to raise.
+    """
+    return InvalidException(
+        f"Invalid plugins section for ModelRoute '{route_name}': {reason}"
+    )
+
+
 async def _dispatch_route_hooks_or_400(
     session: AsyncSession, action: str, route: ModelRoute, sections: Any
 ) -> None:
@@ -523,10 +552,12 @@ async def _dispatch_route_hooks_or_400(
     try:
         await dispatch_route_hooks(action, route, sections, session)
     except ValueError as e:
+        # Read the name before the rollback: it expires the instance, and
+        # the refresh a later attribute read would trigger cannot run its
+        # IO from this sync context.
+        route_name = route.name
         await session.rollback()
-        raise InvalidException(
-            f"Invalid plugins section for ModelRoute '{route.name}': {e}"
-        )
+        raise _route_section_error(route_name, e)
 
 
 async def _dispatch_target_hooks_or_400(
@@ -540,9 +571,10 @@ async def _dispatch_target_hooks_or_400(
     try:
         await dispatch_target_hooks(action, target, sections, session)
     except ValueError as e:
+        target_name = target.name
         await session.rollback()
         raise InvalidException(
-            f"Invalid plugins section for target '{target.name}': {e}"
+            f"Invalid plugins section for target '{target_name}': {e}"
         )
 
 
@@ -642,21 +674,22 @@ async def _assert_single_decision_image_contract(
 
 
 async def _refresh_route_lb_mode(session: AsyncSession, route_id: int) -> None:
-    """Synchronously re-derive ``meta["lb_mode"]`` (and the decision image
-    contract, ``meta["decision_image_input"]``) after a write
-    commits. The API write path is the primary refresh point — the
-    response of the save and the watch events it emits should carry the
-    mode the edit produced, not the previous one. The reconcile-side
-    refresh covers the writes that have no API path (target state
-    transitions); both writers derive the same value and skip the write
-    when nothing moved, so neither can fight the other. A failure here
-    degrades to the async path rather than failing the committed
-    save."""
+    """Synchronously re-derive ``meta["lb_mode"]``, the decision image
+    contract (``meta["decision_image_input"]``), and the deployment-derived
+    context length (``meta["max_model_len"]``) after a write commits. The API
+    write path is the primary refresh point — the response of the save and the
+    watch events it emits should carry the derived metadata the edit produced,
+    not the previous one. The reconcile-side refresh covers the writes that
+    have no API path (target state transitions and model metadata updates);
+    both writers derive the same value and skip the write when nothing moved,
+    so neither can fight the other. A failure here degrades to the async path
+    rather than failing the committed save."""
     from gpustack.routes.plugins.lb.plugin import lb_plugin
 
     from gpustack.routes.plugins.decision_service.providers import (
         refresh_decision_image_input,
     )
+    from gpustack.server.route_context_length import refresh_route_context_length
 
     try:
         route = await ModelRoute.one_by_id(session=session, id=route_id)
@@ -668,6 +701,7 @@ async def _refresh_route_lb_mode(session: AsyncSession, route_id: int) -> None:
             # with images are spelled, or Playground clients compose them
             # against the wrong contract.
             await refresh_decision_image_input(session, route.id)
+            await refresh_route_context_length(session, route.id)
     except Exception:
         # A DB error mid-refresh leaves the session in a failed state;
         # without the rollback every subsequent use of the same session
@@ -683,8 +717,8 @@ async def _refresh_route_lb_mode(session: AsyncSession, route_id: int) -> None:
                 route_id,
             )
         logger.exception(
-            "Failed to refresh route meta (lb_mode / decision_image_input) "
-            "for route %s after write; the reconcile will retry",
+            "Failed to refresh route meta (lb_mode / decision_image_input / "
+            "max_model_len) for route %s after write; the reconcile will retry",
             route_id,
         )
 
@@ -859,107 +893,307 @@ async def _get_model_route(
     response_model_exclude_none=True,
 )
 async def create_model_route(
-    session: SessionDep, ctx: TenantContextDep, input: ModelRouteCreate
+    session: SessionDep,
+    ctx: TenantContextDep,
+    input: ModelRouteCreate,
+    request: Request = None,
 ):
-    # Names are unique within their owning Org. The gateway emits an
-    # owner-name prefix as the effective model name for non-platform
-    # Orgs, so two Orgs can each have a route called "qwen3-0.6b"
-    # without colliding in the AI proxy match rules.
-    #
-    # Resolve owner from the current Org context, falling back to the
-    # platform Org for admin "All" mode. Routes are an Org-owned
-    # resource — using the admin's USER-principal here would misalign
-    # the route from its targets, since Models default to the platform
-    # Org and trip the cross-Org check in ``_assert_target_tenant_aligned``.
-    target_org_id = ctx.current_principal_id or platform_principal_id()
-    existing = await ModelRoute.one_by_fields(
-        session,
-        {
-            'deleted_at': None,
-            "name": input.name,
-            "owner_principal_id": target_org_id,
-        },
-    )
-    if existing:
-        raise AlreadyExistsException(
-            message=f"Model route with name '{input.name}' already exists."
+    with ManagementAudit(ctx, "model_route.create", request) as audit:
+        # Names are unique within their owning Org. The gateway emits an
+        # owner-name prefix as the effective model name for non-platform
+        # Orgs, so two Orgs can each have a route called "qwen3-0.6b"
+        # without colliding in the AI proxy match rules.
+        #
+        # Resolve owner from the current Org context, falling back to the
+        # platform Org for admin "All" mode. Routes are an Org-owned
+        # resource — using the admin's USER-principal here would misalign
+        # the route from its targets, since Models default to the platform
+        # Org and trip the cross-Org check in ``_assert_target_tenant_aligned``.
+        target_org_id = ctx.current_principal_id or platform_principal_id()
+        audit.bind_tenant(target_org_id)
+        existing = await ModelRoute.one_by_fields(
+            session,
+            {
+                'deleted_at': None,
+                "name": input.name,
+                "owner_principal_id": target_org_id,
+            },
         )
-    source = input.model_dump(exclude={"targets", "plugins"})
-    # Same contract as an update: plugin-owned meta keys never come from
-    # a client (``plugins.*`` is their only entrance), and the derived
-    # lb_mode is server-side. On create nothing is carried over, so the
-    # client's copy of either is simply dropped.
-    source["meta"] = _merge_meta_update(None, source.get("meta")) or None
-    targets = input.targets or []
-    await validate_targets(session, targets, route_owner_principal_id=target_org_id)
-    source["owner_principal_id"] = target_org_id
+        if existing:
+            raise AlreadyExistsException(
+                message=f"Model route with name '{input.name}' already exists."
+            )
+        source = input.model_dump(exclude={"targets", "plugins"})
+        # Same contract as an update: plugin-owned meta keys never come from
+        # a client (``plugins.*`` is their only entrance), and the derived
+        # lb_mode is server-side. On create nothing is carried over, so the
+        # client's copy of either is simply dropped.
+        source["meta"] = _merge_meta_update(None, source.get("meta")) or None
+        targets = input.targets or []
+        provider_ids = await _route_write_provider_ids(
+            session, target_org_id, targets, input.plugins, route_name=input.name
+        )
+        # A new route has no row to lock yet; the providers are still locked
+        # first, as on ``_lock_route``, before the targets are validated
+        # against them. The commit ends the transaction of the name check
+        # and the ownership read so the locks start a new one.
+        await session.commit()
+        await _lock_providers(session, provider_ids)
+        await validate_targets(session, targets, route_owner_principal_id=target_org_id)
+        source["owner_principal_id"] = target_org_id
 
-    # Multi-tenant default: a non-platform Org's new route is scoped to
-    # that Org via ALLOWED_PRINCIPALS with the owning Org auto-granted
-    # below — `non_admin_user_models` matches it through the Org grant
-    # in `model_route_principals`. The Default (platform) Org keeps
-    # AUTHED — admin's shared catalog stays visible to every
-    # authenticated user, and existing routes migrated to the platform
-    # Org must keep working. Caller's explicit `access_policy` always
-    # wins (and then manages its own principal grants via /principals).
-    owner_org_id = source.get("owner_principal_id")
-    is_platform_org = owner_org_id == platform_principal_id()
-    org_scoped_default = (
-        not is_platform_org
-        and owner_org_id is not None
-        and "access_policy" not in input.model_fields_set
-    )
-    if org_scoped_default:
-        source["access_policy"] = AccessPolicyEnum.ALLOWED_PRINCIPALS
-
-    try:
-        route: ModelRoute = await ModelRoute.create(
-            session=session, source=source, auto_commit=False
+        # Multi-tenant default: a non-platform Org's new route is scoped to
+        # that Org via ALLOWED_PRINCIPALS with the owning Org auto-granted
+        # below — `non_admin_user_models` matches it through the Org grant
+        # in `model_route_principals`. The Default (platform) Org keeps
+        # AUTHED — admin's shared catalog stays visible to every
+        # authenticated user, and existing routes migrated to the platform
+        # Org must keep working. Caller's explicit `access_policy` always
+        # wins (and then manages its own principal grants via /principals).
+        owner_org_id = source.get("owner_principal_id")
+        is_platform_org = owner_org_id == platform_principal_id()
+        org_scoped_default = (
+            not is_platform_org
+            and owner_org_id is not None
+            and "access_policy" not in input.model_fields_set
         )
-        await create_model_route_targets(
-            session=session,
-            route_id=route.id,
-            route_name=route.name,
-            targets=targets,
-            auto_commit=False,
-        )
-        await _recount_route_targets(session, route)
-        await _assert_consistent_lb_weights(session, route.id)
-        # Auto-grant the owning Org so the defaulted ALLOWED_PRINCIPALS
-        # route is visible to its members out of the box. Users can add
-        # or remove principals afterward via /principals — the Org grant
-        # is an ordinary row, not special-cased.
         if org_scoped_default:
-            session.add(
-                ModelRoutePrincipalLink(
-                    route_id=route.id,
-                    principal_id=owner_org_id,
+            source["access_policy"] = AccessPolicyEnum.ALLOWED_PRINCIPALS
+
+        try:
+            route: ModelRoute = await ModelRoute.create(
+                session=session, source=source, auto_commit=False
+            )
+            created_targets = await create_model_route_targets(
+                session=session,
+                route_id=route.id,
+                route_name=route.name,
+                targets=targets,
+                auto_commit=False,
+            )
+            await _recount_route_targets(session, route)
+            await _assert_consistent_lb_weights(session, route.id)
+            # Auto-grant the owning Org so the defaulted ALLOWED_PRINCIPALS
+            # route is visible to its members out of the box. Users can add
+            # or remove principals afterward via /principals — the Org grant
+            # is an ordinary row, not special-cased.
+            if org_scoped_default:
+                session.add(
+                    ModelRoutePrincipalLink(
+                        route_id=route.id,
+                        principal_id=owner_org_id,
+                    )
+                )
+            await _dispatch_route_hooks_or_400(session, "create", route, input.plugins)
+            await session.commit()
+            audit.record("committed", resource=route, related_targets=created_targets)
+            # Target creation is the one write path with no UPDATED event of
+            # its own (_notify_parents returns early on CREATED), so enqueue
+            # the ai-proxy reconcile for the created model targets here.
+            created_model_ids = {t.model_id for t in targets if t.model_id is not None}
+            await _notify_ai_proxy_models(session, created_model_ids)
+            await _refresh_route_lb_mode(session, route.id)
+            await session.refresh(route)
+            # Same response shape as the read path: plugin sections added,
+            # plugin-owned meta keys hidden.
+            await _apply_route_plugin_sections(session, [route])
+            _strip_plugin_meta_keys([route])
+            await revoke_model_access_cache(session=session)
+            return route
+        except InvalidException:
+            # the plugin-section 400 from _dispatch_route_hooks_or_400,
+            # already rolled back there
+            raise
+        except Exception as e:
+            await session.rollback()
+            raise InternalServerErrorException(
+                f"Failed to create ModelAccess '{input.name}': {e}"
+            )
+
+
+def _provider_not_found(provider_id: int) -> NotFoundException:
+    """The error for a target whose ModelProvider is not found.
+
+    Args:
+        provider_id: The target's provider_id.
+
+    Returns:
+        The exception to raise.
+    """
+    return NotFoundException(f"ModelProvider with id '{provider_id}' not found.")
+
+
+def _decision_section_provider_id(plugins: Any) -> Optional[int]:
+    """The providerId a write's decision-service section pins.
+
+    Args:
+        plugins: The write's ``plugins`` payload.
+
+    Returns:
+        The providerId, or None when the section does not pin one or fails
+        validation; the plugin hook rejects an invalid section before it
+        locks anything.
+    """
+    from gpustack.routes.plugins.decision_service.config import (
+        DecisionServiceRouteConfig,
+    )
+
+    section = plugins.get("decision-service") if isinstance(plugins, dict) else None
+    if not isinstance(section, dict):
+        return None
+    try:
+        return DecisionServiceRouteConfig.model_validate(section).providerId
+    except ValueError:
+        return None
+
+
+async def _route_write_provider_ids(
+    session: AsyncSession,
+    route_owner_principal_id: Optional[int],
+    targets: Optional[Sequence[ModelRouteTargetUpdate]],
+    plugins: Any = None,
+    route_name: Optional[str] = None,
+) -> Set[int]:
+    """Providers a route write must lock before the route row.
+
+    These are the providers of the written targets, which target validation
+    checks the model name against, and the provider the decision-service
+    section pins, which the decision plugin locks while validating it. Only
+    providers the route's owner may target (``_target_tenant_aligned``) are
+    returned: validation rejects any other provider, and the write must not
+    hold another Org's provider row lock while it waits for its own route.
+
+    A requested provider this read does not find is rejected here, with the
+    error validation reports for it, before the write locks or writes
+    anything. Validation after the route lock therefore only accepts
+    providers this read found, so a provider created since is never locked
+    after the route row.
+
+    Ownership is read without a lock, and callers read it before the commit
+    that starts their locking transaction. A locking read filtered by owner
+    would still lock every row it scans on MySQL's REPEATABLE READ. A
+    provider's owner is only set when the provider is created.
+
+    Args:
+        session: Database session of the caller's transaction.
+        route_owner_principal_id: Owner of the written route.
+        targets: Target items of the write.
+        plugins: The write's ``plugins`` payload.
+        route_name: Name the write gives the route, reported when the
+            decision-service section's provider is not found.
+
+    Returns:
+        The provider ids, unordered.
+
+    Raises:
+        NotFoundException: A target's provider is not found.
+        InvalidException: The decision-service section's provider is not
+            found.
+    """
+    from gpustack.routes.plugins.decision_service.plugin import (
+        invalid_provider_id_reason,
+    )
+
+    provider_ids = {
+        target.provider_id for target in targets or [] if target.provider_id is not None
+    }
+    decision_provider_id = _decision_section_provider_id(plugins)
+    if decision_provider_id is not None:
+        provider_ids.add(decision_provider_id)
+    if not provider_ids:
+        return set()
+    owners: Dict[int, Optional[int]] = dict(
+        (
+            await session.exec(
+                select(ModelProvider.id, ModelProvider.owner_principal_id).where(
+                    col(ModelProvider.id).in_(sorted(provider_ids))
                 )
             )
-        await _dispatch_route_hooks_or_400(session, "create", route, input.plugins)
-        await session.commit()
-        # Target creation is the one write path with no UPDATED event of
-        # its own (_notify_parents returns early on CREATED), so enqueue
-        # the ai-proxy reconcile for the created model targets here.
-        created_model_ids = {t.model_id for t in targets if t.model_id is not None}
-        await _notify_ai_proxy_models(session, created_model_ids)
-        await _refresh_route_lb_mode(session, route.id)
-        await session.refresh(route)
-        # Same response shape as the read path: plugin sections added,
-        # plugin-owned meta keys hidden.
-        await _apply_route_plugin_sections(session, [route])
-        _strip_plugin_meta_keys([route])
-        await revoke_model_access_cache(session=session)
-        return route
-    except InvalidException:
-        # the plugin-section 400 from _dispatch_route_hooks_or_400,
-        # already rolled back there
-        raise
-    except Exception as e:
-        await session.rollback()
-        raise InternalServerErrorException(
-            f"Failed to create ModelAccess '{input.name}': {e}"
+        ).all()
+    )
+    for target in targets or []:
+        if target.provider_id is not None and target.provider_id not in owners:
+            raise _provider_not_found(target.provider_id)
+    if decision_provider_id is not None and decision_provider_id not in owners:
+        raise _route_section_error(
+            route_name, invalid_provider_id_reason(decision_provider_id)
         )
+    return {
+        provider_id
+        for provider_id, owner_principal_id in owners.items()
+        if _target_tenant_aligned(route_owner_principal_id, owner_principal_id)
+    }
+
+
+async def _lock_providers(session: AsyncSession, provider_ids: Iterable[int]) -> None:
+    """Lock provider rows in id order before targets are validated against them.
+
+    A provider update locks the provider before it deletes the targets of
+    the models it removes. A target written under this lock therefore
+    either commits before that scan or validates against the provider's new
+    model list. Route writes pass every provider they validate that their
+    owner may target; ``_route_write_provider_ids`` rejects one it does not
+    find before this runs. Rows deleted since that read are skipped;
+    validation reports them.
+
+    Args:
+        session: Database session of the caller's transaction.
+        provider_ids: The providers to lock.
+    """
+    await ModelProvider.all_by_ids(session, provider_ids, for_update=True, refresh=True)
+
+
+async def _lock_route(
+    session: AsyncSession,
+    route_id: int,
+    not_found_message: str,
+    options: Optional[List] = None,
+    provider_ids: Iterable[int] = (),
+) -> ModelRoute:
+    """Lock a route row before any of its targets are locked or written.
+
+    Writers of providers, routes and route targets take row locks in one
+    order: providers in id order, then the route, then its targets in id
+    order. A route write locks the providers it validates targets against
+    or pins in its decision-service section, through ``provider_ids``; only
+    those its owner may target, read by ``_route_write_provider_ids`` before
+    this is called. That read rejects a provider it does not find, so every
+    provider row the write locks is locked here, before the route row. The
+    provider update and delete paths lock the provider row before its
+    targets. Any other order lets two concurrent writers deadlock.
+
+    Callers check visibility on an unlocked read first, so a caller never
+    locks a row it cannot see, and call this before they write anything.
+    The caller's transaction then holds only reads, and this commits it, so
+    the locks are the first statements of a new transaction. On MySQL's
+    REPEATABLE READ a transaction reads one snapshot, taken at its first
+    plain read. Taken after the locks, it includes every target write that
+    committed while the caller waited for them, so the plain reads that
+    follow (the route's target counters, the targets a route delete
+    notifies about) see the route's current targets.
+
+    Args:
+        session: Database session of the caller's transaction.
+        route_id: The route to lock.
+        not_found_message: Message of the 404 when the route is gone.
+        options: Loader options for the locked read.
+        provider_ids: Providers to lock before the route.
+
+    Returns:
+        The route, reloaded under the row lock.
+    """
+    await session.commit()
+    await _lock_providers(session, provider_ids)
+    route = await ModelRoute.one_by_id(
+        session=session,
+        id=route_id,
+        for_update=True,
+        options=options,
+        refresh=True,
+    )
+    if route is None or route.deleted_at is not None:
+        raise NotFoundException(not_found_message)
+    return route
 
 
 @router.put(
@@ -972,81 +1206,104 @@ async def update_model_route(
     session: SessionDep,
     ctx: TenantContextDep,
     input: ModelRouteUpdate,
+    request: Request = None,
 ):
-    existing = await ModelRoute.one_by_id(
-        session=session,
-        id=id,
-    )
-    if not existing or existing.deleted_at is not None:
-        raise NotFoundException(f"ModelRoute with id '{id}' not found.")
-    assert_resource_visible(
-        ctx,
-        existing,
-        not_found_message=f"ModelRoute with id '{id}' not found.",
-    )
-    # Names are unique within their owning Org (effective name on the
-    # gateway side carries the owner-name prefix for non-platform
-    # Orgs).
-    duplicated_name = await ModelRoute.one_by_fields(
-        session,
-        {
-            'deleted_at': None,
-            "name": input.name,
-            "owner_principal_id": existing.owner_principal_id,
-        },
-    )
-    if duplicated_name and duplicated_name.id != id:
-        raise AlreadyExistsException(
-            message=f"Model route with name '{input.name}' already exists."
+    with ManagementAudit(ctx, "model_route.update", request, id) as audit:
+        existing = await ModelRoute.one_by_id(
+            session=session,
+            id=id,
         )
-    existing_name = existing.name
-    input_name = input.name
-    input_data = input.model_dump(
-        exclude={"targets", "plugins"}, include=input.model_fields_set
-    )
-    if "meta" in input_data:
-        input_data["meta"] = _merge_meta_update(existing.meta, input_data["meta"])
-    try:
-        if input.targets is not None or input.name != existing.name:
-            await batch_handle_targets(
-                session=session,
-                route_id=existing.id,
-                route_name=existing.name,
-                targets=input.targets,
-                auto_commit=False,
-                new_route_name=input.name if input.name != existing.name else None,
-                route_owner_principal_id=existing.owner_principal_id,
+        if not existing or existing.deleted_at is not None:
+            raise NotFoundException(f"ModelRoute with id '{id}' not found.")
+        assert_resource_visible(
+            ctx,
+            existing,
+            not_found_message=f"ModelRoute with id '{id}' not found.",
+        )
+        audit.bind_owner(existing)
+        existing = await _lock_route(
+            session,
+            id,
+            f"ModelRoute with id '{id}' not found.",
+            provider_ids=await _route_write_provider_ids(
+                session,
+                existing.owner_principal_id,
+                input.targets,
+                input.plugins,
+                route_name=input.name,
+            ),
+        )
+        # Names are unique within their owning Org (effective name on the
+        # gateway side carries the owner-name prefix for non-platform
+        # Orgs).
+        duplicated_name = await ModelRoute.one_by_fields(
+            session,
+            {
+                'deleted_at': None,
+                "name": input.name,
+                "owner_principal_id": existing.owner_principal_id,
+            },
+        )
+        if duplicated_name and duplicated_name.id != id:
+            raise AlreadyExistsException(
+                message=f"Model route with name '{input.name}' already exists."
             )
-            await _recount_route_targets(session, existing)
-        await ModelRouteService(session).update(
-            existing, source=input_data, auto_commit=False
+        existing_name = existing.name
+        input_name = input.name
+        input_data = input.model_dump(
+            exclude={"targets", "plugins"}, include=input.model_fields_set
         )
-        await _dispatch_route_hooks_or_400(session, "update", existing, input.plugins)
-        await session.commit()
-        # batch_handle_targets creates new targets here too, and target
-        # creation carries no UPDATED event of its own — same notify as
-        # the create and add-targets paths (entries with no id are the
-        # creates in this batch).
-        if input.targets is not None:
-            created_model_ids = {
-                t.model_id
-                for t in input.targets
-                if t.id is None and t.model_id is not None
-            }
-            await _notify_ai_proxy_models(session, created_model_ids)
-        if existing_name != input_name:
-            await revoke_model_access_cache(session=session)
-    except InvalidException:
-        # the plugin-section 400 from _dispatch_route_hooks_or_400,
-        # already rolled back there
-        raise
-    except Exception as e:
-        # mirror the create path: plugin hooks and the commit can leave
-        # the session dirty, and the rollback keeps a retried request
-        # from inheriting a failed transaction
-        await session.rollback()
-        raise InternalServerErrorException(f"Failed to update ModelRoute '{id}': {e}")
-    return await _route_with_fresh_lb_mode(session, id)
+        if "meta" in input_data:
+            input_data["meta"] = _merge_meta_update(existing.meta, input_data["meta"])
+        touched_targets = []
+        try:
+            if input.targets is not None or input.name != existing.name:
+                _, touched_targets = await batch_handle_targets(
+                    session=session,
+                    route_id=existing.id,
+                    route_name=existing.name,
+                    targets=input.targets,
+                    auto_commit=False,
+                    new_route_name=input.name if input.name != existing.name else None,
+                    route_owner_principal_id=existing.owner_principal_id,
+                )
+                await _recount_route_targets(session, existing)
+            await ModelRouteService(session).update(
+                existing, source=input_data, auto_commit=False
+            )
+            await _dispatch_route_hooks_or_400(
+                session, "update", existing, input.plugins
+            )
+            await session.commit()
+            audit.record(
+                "committed", resource=existing, related_targets=touched_targets
+            )
+            # batch_handle_targets creates new targets here too, and target
+            # creation carries no UPDATED event of its own — same notify as
+            # the create and add-targets paths (entries with no id are the
+            # creates in this batch).
+            if input.targets is not None:
+                created_model_ids = {
+                    t.model_id
+                    for t in input.targets
+                    if t.id is None and t.model_id is not None
+                }
+                await _notify_ai_proxy_models(session, created_model_ids)
+            if existing_name != input_name:
+                await revoke_model_access_cache(session=session)
+        except InvalidException:
+            # the plugin-section 400 from _dispatch_route_hooks_or_400,
+            # already rolled back there
+            raise
+        except Exception as e:
+            # mirror the create path: plugin hooks and the commit can leave
+            # the session dirty, and the rollback keeps a retried request
+            # from inheriting a failed transaction
+            await session.rollback()
+            raise InternalServerErrorException(
+                f"Failed to update ModelRoute '{id}': {e}"
+            )
+        return await _route_with_fresh_lb_mode(session, id)
 
 
 @router.delete(
@@ -1056,39 +1313,49 @@ async def delete_model_route(
     id: int,
     session: SessionDep,
     ctx: TenantContextDep,
+    request: Request = None,
 ):
-    existing = await ModelRoute.one_by_id(
-        session=session,
-        id=id,
-        options=[selectinload(ModelRoute.route_targets)],
-    )
-    if not existing or existing.deleted_at is not None:
-        raise NotFoundException(f"ModelRoute with id '{id}' not found.")
-    assert_resource_visible(
-        ctx,
-        existing,
-        not_found_message=f"ModelRoute with id '{id}' not found.",
-    )
-    try:
-        await dispatch_route_hooks("delete", existing, None, session)
-        await revoke_model_access_cache(session=session, model=existing)
-        # The ORM cascade removes the targets without per-target events,
-        # so the ai-proxy reference loss is enqueued here — the Model
-        # controller owns the ai-proxy CR and rebuilds each affected
-        # deployment's entry from its remaining references.
-        deleted_model_ids = {
-            target.model_id
-            for target in existing.route_targets
-            if target.model_id is not None
-        }
-        await ModelRouteService(session).delete(existing)
-        await _notify_ai_proxy_models(session, deleted_model_ids)
-    except Exception as e:
-        # the plugin hook and the pre-delete reads can leave the session
-        # dirty; the rollback keeps a later use of the request session
-        # from failing with PendingRollbackError
-        await session.rollback()
-        raise InternalServerErrorException(f"Failed to delete ModelRoute '{id}': {e}")
+    with ManagementAudit(ctx, "model_route.delete", request, id) as audit:
+        existing = await ModelRoute.one_by_id(session=session, id=id)
+        if not existing or existing.deleted_at is not None:
+            raise NotFoundException(f"ModelRoute with id '{id}' not found.")
+        assert_resource_visible(
+            ctx,
+            existing,
+            not_found_message=f"ModelRoute with id '{id}' not found.",
+        )
+        audit.bind_owner(existing)
+        # The cascade below writes the route row before its targets; the
+        # route lock comes first so the targets are read after it.
+        existing = await _lock_route(
+            session,
+            id,
+            f"ModelRoute with id '{id}' not found.",
+            options=[selectinload(ModelRoute.route_targets)],
+        )
+        try:
+            await dispatch_route_hooks("delete", existing, None, session)
+            await revoke_model_access_cache(session=session, model=existing)
+            # The ORM cascade removes the targets without per-target events,
+            # so the ai-proxy reference loss is enqueued here — the Model
+            # controller owns the ai-proxy CR and rebuilds each affected
+            # deployment's entry from its remaining references.
+            deleted_model_ids = {
+                target.model_id
+                for target in existing.route_targets
+                if target.model_id is not None
+            }
+            await ModelRouteService(session).delete(existing)
+            audit.record("committed")
+            await _notify_ai_proxy_models(session, deleted_model_ids)
+        except Exception as e:
+            # the plugin hook and the pre-delete reads can leave the session
+            # dirty; the rollback keeps a later use of the request session
+            # from failing with PendingRollbackError
+            await session.rollback()
+            raise InternalServerErrorException(
+                f"Failed to delete ModelRoute '{id}': {e}"
+            )
 
 
 async def unset_fallback_target(
@@ -1118,44 +1385,56 @@ async def add_model_route_targets(
     session: SessionDep,
     ctx: TenantContextDep,
     targets: List[ModelRouteTargetUpdateItem],
+    request: Request = None,
 ):
-    route = await ModelRoute.one_by_id(session=session, id=id)
-    if not route or route.deleted_at is not None:
-        raise NotFoundException(f"ModelRoute with id '{id}' not found.")
-    assert_resource_visible(
-        ctx,
-        route,
-        not_found_message=f"ModelRoute with id '{id}' not found.",
-    )
-    _, touched_targets = await batch_handle_targets(
-        session=session,
-        route_id=route.id,
-        route_name=route.name,
-        new_route_name=None,
-        route_owner_principal_id=route.owner_principal_id,
-        targets=targets,
-        auto_commit=False,
-    )
-    try:
-        await _recount_route_targets(session, route)
-        await ModelRouteService(session=session).update(route, auto_commit=True)
-        await session.commit()
-        # New targets carry no UPDATED event of their own; enqueue the
-        # ai-proxy reconcile for the created model targets (entries with
-        # no id are the creates in this batch).
-        created_model_ids = {
-            t.model_id for t in targets if t.id is None and t.model_id is not None
-        }
-        await _notify_ai_proxy_models(session, created_model_ids)
-        await _refresh_route_lb_mode(session, id)
-        for target in touched_targets:
-            await session.refresh(target)
-        await _apply_target_plugin_sections(session, touched_targets)
-        return touched_targets
-    except Exception as e:
-        raise InternalServerErrorException(
-            f"Failed to add targets to ModelRoute '{id}': {e}"
+    with ManagementAudit(ctx, "model_route.add_targets", request, id) as audit:
+        route = await ModelRoute.one_by_id(session=session, id=id)
+        if not route or route.deleted_at is not None:
+            raise NotFoundException(f"ModelRoute with id '{id}' not found.")
+        assert_resource_visible(
+            ctx,
+            route,
+            not_found_message=f"ModelRoute with id '{id}' not found.",
         )
+        audit.bind_owner(route)
+        route = await _lock_route(
+            session,
+            id,
+            f"ModelRoute with id '{id}' not found.",
+            provider_ids=await _route_write_provider_ids(
+                session, route.owner_principal_id, targets
+            ),
+        )
+        _, touched_targets = await batch_handle_targets(
+            session=session,
+            route_id=route.id,
+            route_name=route.name,
+            new_route_name=None,
+            route_owner_principal_id=route.owner_principal_id,
+            targets=targets,
+            auto_commit=False,
+        )
+        try:
+            await _recount_route_targets(session, route)
+            await ModelRouteService(session=session).update(route, auto_commit=True)
+            audit.record("committed", resource=route, related_targets=touched_targets)
+            await session.commit()
+            # New targets carry no UPDATED event of their own; enqueue the
+            # ai-proxy reconcile for the created model targets (entries with
+            # no id are the creates in this batch).
+            created_model_ids = {
+                t.model_id for t in targets if t.id is None and t.model_id is not None
+            }
+            await _notify_ai_proxy_models(session, created_model_ids)
+            await _refresh_route_lb_mode(session, id)
+            for target in touched_targets:
+                await session.refresh(target)
+            await _apply_target_plugin_sections(session, touched_targets)
+            return touched_targets
+        except Exception as e:
+            raise InternalServerErrorException(
+                f"Failed to add targets to ModelRoute '{id}': {e}"
+            )
 
 
 async def _assert_consistent_lb_weights(session: AsyncSession, route_id: int) -> None:
@@ -1314,6 +1593,7 @@ async def update_model_route_targets(
             "provider_id",
             "fallback_status_codes",
             "max_running_requests",
+            "groups",
         }
         # Dump every compare field with its real value (including None) so the
         # before/after dicts compare symmetrically; ``exclude_none`` would hide
@@ -1426,6 +1706,29 @@ async def create_model_route_targets(
     return created_targets
 
 
+def _target_tenant_aligned(
+    route_owner_principal_id: Optional[int],
+    target_owner_principal_id: Optional[int],
+) -> bool:
+    """Whether a route may target a resource; the rule
+    ``_assert_target_tenant_aligned`` enforces.
+
+    Args:
+        route_owner_principal_id: Owner of the route, None for a route
+            with no owner.
+        target_owner_principal_id: Owner of the Model or ModelProvider,
+            None for a resource with no owner.
+
+    Returns:
+        True when either has no owner or both have the same owner.
+    """
+    return (
+        route_owner_principal_id is None
+        or target_owner_principal_id is None
+        or target_owner_principal_id == route_owner_principal_id
+    )
+
+
 def _assert_target_tenant_aligned(
     route_owner_principal_id: Optional[int],
     target_owner_principal_id: Optional[int],
@@ -1447,11 +1750,7 @@ def _assert_target_tenant_aligned(
     owner. A route with no owner (also legacy / platform fallback) is
     similarly skipped.
     """
-    if route_owner_principal_id is None:
-        return
-    if target_owner_principal_id is None:
-        return
-    if target_owner_principal_id == route_owner_principal_id:
+    if _target_tenant_aligned(route_owner_principal_id, target_owner_principal_id):
         return
     raise InvalidException(
         f"{target_kind} {target_id} belongs to principal "
@@ -1487,17 +1786,17 @@ async def validate_targets(
                 )
             fallback_index = index
         if target.provider_id is not None:
-            # Read unlocked, deliberately: the provider PUT holds its own
-            # row while it cascades target deletions, so a provider lock
-            # here (taken after the route's target-row lock) would invert
-            # the order and deadlock against it.
+            # Write paths lock the providers their route's owner may target
+            # before they validate, the order documented on ``_lock_route``,
+            # and reject a provider their ownership read did not find. This
+            # read therefore returns a locked row from the identity map,
+            # unless the provider was deleted since or belongs to another
+            # Org; both are rejected below.
             provider = await ModelProvider.one_by_id(
                 session=session, id=target.provider_id
             )
             if provider is None or provider.deleted_at is not None:
-                raise NotFoundException(
-                    f"ModelProvider with id '{target.provider_id}' not found."
-                )
+                raise _provider_not_found(target.provider_id)
             # A gpustack-lb-typesafe (Jev decision service) provider may be
             # a route target too: the decision contract is served through
             # the route as a passthrough provider, so the target validates
@@ -1646,84 +1945,111 @@ async def update_model_route_target(
     session: SessionDep,
     ctx: TenantContextDep,
     input: ModelRouteTargetUpdateWithPlugins,
+    request: Request = None,
 ):
-    existing = await ModelRouteTarget.one_by_id(
-        session=session,
-        id=id,
-    )
-    if not existing or existing.deleted_at is not None:
-        raise NotFoundException(f"ModelRouteTarget with id '{id}' not found.")
-    # Resolve the owning route's tenant so validate_targets can enforce
-    # tenant alignment — a target swap (e.g. pointing at a different
-    # model) must still satisfy "route and target share an Org".
-    # ``assert_resource_visible`` collapses missing-row and not-visible
-    # into a single ``ModelRouteTarget not found`` 404, so the caller
-    # can't distinguish "parent route doesn't exist" from "parent route
-    # belongs to another Org".
-    parent_route = await ModelRoute.one_by_id(session=session, id=existing.route_id)
-    assert_resource_visible(
-        ctx,
-        parent_route,
-        not_found_message=f"ModelRouteTarget with id '{id}' not found.",
-    )
-    route_owner_principal_id = parent_route.owner_principal_id
-    # don't need to update fallback_status_codes here, handled in set-fallback target
-    targets = [
-        ModelRouteTargetUpdateItem.model_validate(
-            {
-                **input.model_dump(),
-                "id": id,
-                "fallback_status_codes": existing.fallback_status_codes,
-            }
-        )
-    ]
-    # The single target is validated against the route it joins, not in
-    # isolation: a contract check that only saw this one item would let a
-    # typesafe provider slip next to a vLLM decision deployment. The
-    # sibling rows are read under the route's target lock, the batch
-    # path's discipline, so two target writes cannot both validate
-    # against the pre-mix set.
-    siblings = [
-        target
-        for target in await ModelRouteTarget.all_by_field(
-            session, "route_id", existing.route_id, for_update=True
-        )
-        if target.id != id
-    ]
-    await validate_targets(
-        session,
-        targets,
-        route_owner_principal_id=route_owner_principal_id,
-        sibling_targets=siblings,
-    )
-    try:
-        await update_model_route_targets(
+    with ManagementAudit(ctx, "model_route_target.update", request, id) as audit:
+        existing = await ModelRouteTarget.one_by_id(
             session=session,
-            targets=targets,
-            existing_target_map={id: existing},
-            auto_commit=False,
+            id=id,
         )
-        # Any field change rewrites the target's state (UNAVAILABLE for a
-        # model target pending re-validation, ACTIVE for a provider one),
-        # so the route's derived counters must follow in this same commit —
-        # the after-commit event publishes the row as committed.
-        await _recount_route_targets(session, parent_route)
-        await ModelRouteService(session=session).update(parent_route, auto_commit=False)
-        await _assert_consistent_lb_weights(session, existing.route_id)
-        await session.commit()
-    except InvalidException:
-        await session.rollback()
-        raise
-    except Exception as e:
-        await session.rollback()
-        raise InternalServerErrorException(
-            f"Failed to update ModelRouteTarget '{id}': {e}"
+        if not existing or existing.deleted_at is not None:
+            raise NotFoundException(f"ModelRouteTarget with id '{id}' not found.")
+        # Resolve the owning route's tenant so validate_targets can enforce
+        # tenant alignment — a target swap (e.g. pointing at a different
+        # model) must still satisfy "route and target share an Org".
+        # ``assert_resource_visible`` collapses missing-row and not-visible
+        # into a single ``ModelRouteTarget not found`` 404, so the caller
+        # can't distinguish "parent route doesn't exist" from "parent route
+        # belongs to another Org".
+        parent_route = await ModelRoute.one_by_id(session=session, id=existing.route_id)
+        assert_resource_visible(
+            ctx,
+            parent_route,
+            not_found_message=f"ModelRouteTarget with id '{id}' not found.",
         )
-    await _refresh_route_lb_mode(session, existing.route_id)
-    result = await ModelRouteTarget.one_by_id(session=session, id=id)
-    if result is not None:
-        await _apply_target_plugin_sections(session, [result])
-    return result
+        route_owner_principal_id = parent_route.owner_principal_id
+        audit.bind_tenant(route_owner_principal_id)
+        parent_route = await _lock_route(
+            session,
+            existing.route_id,
+            f"ModelRouteTarget with id '{id}' not found.",
+            provider_ids=await _route_write_provider_ids(
+                session, route_owner_principal_id, [input]
+            ),
+        )
+        # The route's targets, this one included, are locked and reloaded in
+        # id order under the route lock: a provider write may have deleted
+        # this target, or another write changed it, since the unlocked read.
+        # The single target is validated against the route it joins, not in
+        # isolation: a contract check that only saw this one item would let a
+        # typesafe provider slip next to a vLLM decision deployment. Reading
+        # the siblings under the same lock, the batch path's discipline, means
+        # two target writes cannot both validate against the pre-mix set.
+        route_targets = await ModelRouteTarget.all_by_field(
+            session, "route_id", existing.route_id, for_update=True, refresh=True
+        )
+        existing = next((target for target in route_targets if target.id == id), None)
+        if existing is None or existing.deleted_at is not None:
+            raise NotFoundException(f"ModelRouteTarget with id '{id}' not found.")
+        siblings = [target for target in route_targets if target.id != id]
+        # don't need to update fallback_status_codes here, handled in set-fallback target
+        targets = [
+            ModelRouteTargetUpdateItem.model_validate(
+                {
+                    **input.model_dump(),
+                    "id": id,
+                    "fallback_status_codes": existing.fallback_status_codes,
+                    # PUT replaces the target, but a client written before
+                    # ``groups`` existed sends the whole target without it. Keep
+                    # the stored membership unless the request sets the field: a
+                    # group's last member gone removes its matcher, and the
+                    # requests it narrowed reach the rest of the pool. An
+                    # explicit null or [] still clears it.
+                    "groups": (
+                        existing.groups
+                        if "groups" not in input.model_fields_set
+                        else input.groups
+                    ),
+                }
+            )
+        ]
+        await validate_targets(
+            session,
+            targets,
+            route_owner_principal_id=route_owner_principal_id,
+            sibling_targets=siblings,
+        )
+        try:
+            await update_model_route_targets(
+                session=session,
+                targets=targets,
+                existing_target_map={id: existing},
+                auto_commit=False,
+            )
+            # Any field change rewrites the target's state (UNAVAILABLE for a
+            # model target pending re-validation, ACTIVE for a provider one),
+            # so the route's derived counters must follow in this same commit —
+            # the after-commit event publishes the row as committed.
+            await _recount_route_targets(session, parent_route)
+            await ModelRouteService(session=session).update(
+                parent_route, auto_commit=False
+            )
+            await _assert_consistent_lb_weights(session, existing.route_id)
+            await session.commit()
+            audit.record("committed", resource=existing)
+        except InvalidException:
+            await session.rollback()
+            raise
+        except Exception as e:
+            await session.rollback()
+            raise InternalServerErrorException(
+                f"Failed to update ModelRouteTarget '{id}': {e}"
+            )
+        await _refresh_route_lb_mode(session, existing.route_id)
+        result = await ModelRouteTarget.one_by_id(session=session, id=id)
+        if result is not None:
+            await _apply_target_plugin_sections(session, [result])
+        return result
 
 
 @target_router.delete(
@@ -1733,31 +2059,46 @@ async def delete_model_route_target(
     id: int,
     session: SessionDep,
     ctx: TenantContextDep,
+    request: Request = None,
 ):
-    existing = await ModelRouteTarget.one_by_id(
-        session=session, id=id, options=[selectinload(ModelRouteTarget.model_route)]
-    )
-    if not existing or existing.deleted_at is not None:
-        raise NotFoundException(f"ModelRouteTarget with id '{id}' not found.")
-    route = existing.model_route
-    assert_resource_visible(
-        ctx,
-        route,
-        not_found_message=f"ModelRouteTarget with id '{id}' not found.",
-    )
-    try:
-        await dispatch_target_hooks("delete", existing, None, session)
-        await existing.delete(session=session, auto_commit=False)
-        if route:
+    with ManagementAudit(ctx, "model_route_target.delete", request, id) as audit:
+        existing = await ModelRouteTarget.one_by_id(
+            session=session, id=id, options=[selectinload(ModelRouteTarget.model_route)]
+        )
+        if not existing or existing.deleted_at is not None:
+            raise NotFoundException(f"ModelRouteTarget with id '{id}' not found.")
+        route = existing.model_route
+        assert_resource_visible(
+            ctx,
+            route,
+            not_found_message=f"ModelRouteTarget with id '{id}' not found.",
+        )
+        audit.bind_owner(route)
+        route = await _lock_route(
+            session,
+            existing.route_id,
+            f"ModelRouteTarget with id '{id}' not found.",
+        )
+        # Locked and reloaded after the route: a provider write may have
+        # deleted this target since the unlocked read.
+        existing = await ModelRouteTarget.one_by_id(
+            session=session, id=id, for_update=True, refresh=True
+        )
+        if existing is None or existing.deleted_at is not None:
+            raise NotFoundException(f"ModelRouteTarget with id '{id}' not found.")
+        try:
+            await dispatch_target_hooks("delete", existing, None, session)
+            await existing.delete(session=session, auto_commit=False)
             await _recount_route_targets(session, route)
             await ModelRouteService(session=session).update(route, auto_commit=False)
-        await session.commit()
-        await _refresh_route_lb_mode(session, existing.route_id)
-    except Exception as e:
-        await session.rollback()
-        raise InternalServerErrorException(
-            f"Failed to delete ModelRouteTarget '{id}': {e}"
-        )
+            await session.commit()
+            audit.record("committed", resource=existing)
+            await _refresh_route_lb_mode(session, existing.route_id)
+        except Exception as e:
+            await session.rollback()
+            raise InternalServerErrorException(
+                f"Failed to delete ModelRouteTarget '{id}': {e}"
+            )
 
 
 @target_router.post(
@@ -1770,64 +2111,71 @@ async def set_fallback_target(
     session: SessionDep,
     ctx: TenantContextDep,
     input: SetFallbackTargetInput,
+    request: Request = None,
 ):
-    existing = await ModelRouteTarget.one_by_id(
-        session=session,
-        id=id,
-        options=[selectinload(ModelRouteTarget.model_route)],
-    )
-    if not existing or existing.deleted_at is not None:
-        raise NotFoundException(f"ModelRouteTarget with id '{id}' not found.")
-    assert_resource_visible(
-        ctx,
-        existing.model_route,
-        not_found_message=f"ModelRouteTarget with id '{id}' not found.",
-    )
-    if existing.fallback_status_codes == input.fallback_status_codes:
-        return existing
-    try:
-        if input.fallback_status_codes is not None:
-            await unset_fallback_target(session, existing.route_id, auto_commit=False)
-        existing.fallback_status_codes = input.fallback_status_codes
-        if input.fallback_status_codes is None and not (existing.weight or 0):
-            # Clearing the codes turns the row back into an LB candidate.
-            # A fallback-only row typically carries weight 0 (meaningless
-            # on the fallback path); kept as-is it would leave the route
-            # with a weighted/unweighted mix that LB cannot render, and
-            # the weight-consistency check below would reject the very
-            # update that turns the fallback off. Restore the default
-            # weight instead so the candidate classifies.
-            others = await ModelRouteTarget.all_by_field(
-                session, "route_id", existing.route_id
-            )
-            if any(
-                target.deleted_at is None
-                and target.id != existing.id
-                and not target.fallback_status_codes
-                and (target.weight or 0) > 0
-                for target in others
-            ):
-                existing.weight = 100
-        await existing.update(session=session, auto_commit=False)
-        # clearing the codes turns the target back into an LB candidate
-        # — the post-write shape must still classify
-        await _assert_consistent_lb_weights(session, existing.route_id)
-        await session.commit()
-        await _refresh_route_lb_mode(session, existing.route_id)
-    except InvalidException:
-        await session.rollback()
-        raise
-    except Exception as e:
-        await session.rollback()
-        raise InternalServerErrorException(
-            f"Failed to set fallback status codes for ModelRouteTarget '{id}': {e}"
+    with ManagementAudit(ctx, "model_route_target.set_fallback", request, id) as audit:
+        existing = await ModelRouteTarget.one_by_id(
+            session=session,
+            id=id,
+            options=[selectinload(ModelRouteTarget.model_route)],
         )
-    target = await ModelRouteTarget.one_by_id(session=session, id=id)
-    # Same response shape as the other target endpoints: any plugin
-    # owning a target section is represented in the response.
-    if target is not None:
-        await _apply_target_plugin_sections(session, [target])
-    return target
+        if not existing or existing.deleted_at is not None:
+            raise NotFoundException(f"ModelRouteTarget with id '{id}' not found.")
+        assert_resource_visible(
+            ctx,
+            existing.model_route,
+            not_found_message=f"ModelRouteTarget with id '{id}' not found.",
+        )
+        audit.bind_owner(existing.model_route)
+        if existing.fallback_status_codes == input.fallback_status_codes:
+            audit.record("no_op", resource=existing)
+            return existing
+        try:
+            if input.fallback_status_codes is not None:
+                await unset_fallback_target(
+                    session, existing.route_id, auto_commit=False
+                )
+            existing.fallback_status_codes = input.fallback_status_codes
+            if input.fallback_status_codes is None and not (existing.weight or 0):
+                # Clearing the codes turns the row back into an LB candidate.
+                # A fallback-only row typically carries weight 0 (meaningless
+                # on the fallback path); kept as-is it would leave the route
+                # with a weighted/unweighted mix that LB cannot render, and
+                # the weight-consistency check below would reject the very
+                # update that turns the fallback off. Restore the default
+                # weight instead so the candidate classifies.
+                others = await ModelRouteTarget.all_by_field(
+                    session, "route_id", existing.route_id
+                )
+                if any(
+                    target.deleted_at is None
+                    and target.id != existing.id
+                    and not target.fallback_status_codes
+                    and (target.weight or 0) > 0
+                    for target in others
+                ):
+                    existing.weight = 100
+            await existing.update(session=session, auto_commit=False)
+            # clearing the codes turns the target back into an LB candidate
+            # — the post-write shape must still classify
+            await _assert_consistent_lb_weights(session, existing.route_id)
+            await session.commit()
+            audit.record("committed", resource=existing)
+            await _refresh_route_lb_mode(session, existing.route_id)
+        except InvalidException:
+            await session.rollback()
+            raise
+        except Exception as e:
+            await session.rollback()
+            raise InternalServerErrorException(
+                f"Failed to set fallback status codes for ModelRouteTarget '{id}': {e}"
+            )
+        target = await ModelRouteTarget.one_by_id(session=session, id=id)
+        # Same response shape as the other target endpoints: any plugin
+        # owning a target section is represented in the response.
+        if target is not None:
+            await _apply_target_plugin_sections(session, [target])
+        return target
 
 
 async def _list_route_users(session, route_id: int) -> List[ModelUserAccessExtended]:
@@ -2008,77 +2356,83 @@ async def add_model_authorization(
     ctx: TenantContextDep,
     id: int,
     access_request: ModelAuthorizationUpdate,
+    request: Request = None,
 ):
-    model = await ModelRoute.one_by_id(session, id)
-    assert_resource_visible(ctx, model, not_found_message="Model not found")
+    with ManagementAudit(ctx, "model_route.set_access", request, id) as audit:
+        model = await ModelRoute.one_by_id(session, id)
+        assert_resource_visible(ctx, model, not_found_message="Model not found")
+        audit.bind_owner(model)
 
-    # Two mutually exclusive grant surfaces (else = "don't touch grants",
-    # e.g. a plain policy switch):
-    #   * ``principals`` (preferred) replaces the FULL grant set, any
-    #     kind. An empty list clears all grants.
-    #   * ``users`` (deprecated) replaces only USER-kind grants.
-    replace_principals = access_request.principals is not None
-    replace_users = not replace_principals and access_request.users is not None
+        # Two mutually exclusive grant surfaces (else = "don't touch grants",
+        # e.g. a plain policy switch):
+        #   * ``principals`` (preferred) replaces the FULL grant set, any
+        #     kind. An empty list clears all grants.
+        #   * ``users`` (deprecated) replaces only USER-kind grants.
+        replace_principals = access_request.principals is not None
+        replace_users = not replace_principals and access_request.users is not None
 
-    # Validate up front so bad refs surface as 4xx, not the 500 wrapper
-    # around the mutation block below.
-    requested_user_ids = [u.id for u in (access_request.users or [])]
-    if replace_principals:
-        await _validate_principals(session, access_request.principals)
-    elif replace_users and requested_user_ids:
-        users = await User.all_by_fields(
-            session=session,
-            fields={},
-            extra_conditions=[col(User.id).in_(requested_user_ids)],
-        )
-        existing_user_ids = {u.id for u in users}
-        for req_id in requested_user_ids:
-            if req_id not in existing_user_ids:
-                raise NotFoundException(message=f"User ID {req_id} not found")
-
-    # Cache invalidation. The USER-list path can scope to the affected
-    # users (previously + newly granted). Replacing arbitrary principals
-    # (org / group) widens visibility unpredictably, so invalidate
-    # broadly — as does any access_policy change.
-    affected_user_ids: Optional[Set[int]] = None
-    cache_model: Optional[ModelRoute] = None
-    if replace_users:
-        previous_users = await _list_route_users(session, id)
-        affected_user_ids = {item.id for item in previous_users} | set(
-            requested_user_ids
-        )
-        cache_model = model
-
-    if (
-        access_request.access_policy is not None
-        and access_request.access_policy != model.access_policy
-    ):
-        model.access_policy = access_request.access_policy
-        affected_user_ids = None
-        cache_model = None
-
-    try:
+        # Validate up front so bad refs surface as 4xx, not the 500 wrapper
+        # around the mutation block below.
+        requested_user_ids = [u.id for u in (access_request.users or [])]
         if replace_principals:
-            await _replace_route_principals(
-                session, id, [p.principal_id for p in access_request.principals]
+            await _validate_principals(session, access_request.principals)
+        elif replace_users and requested_user_ids:
+            users = await User.all_by_fields(
+                session=session,
+                fields={},
+                extra_conditions=[col(User.id).in_(requested_user_ids)],
             )
-        elif replace_users:
-            await _replace_route_user_principals(session, id, requested_user_ids)
-        await revoke_model_access_cache(
-            session=session,
-            model=cache_model,
-            extra_user_ids=affected_user_ids,
-        )
-        await ModelRouteService(session).update(model)
-    except Exception as e:
-        await session.rollback()
-        raise InternalServerErrorException(message=f"Failed to add model access: {e}")
+            existing_user_ids = {u.id for u in users}
+            for req_id in requested_user_ids:
+                if req_id not in existing_user_ids:
+                    raise NotFoundException(message=f"User ID {req_id} not found")
 
-    return ModelAuthorizationList(
-        items=await _list_route_users(session, id),
-        principals=await _list_route_principals(session, id),
-        access_policy=model.access_policy,
-    )
+        # Cache invalidation. The USER-list path can scope to the affected
+        # users (previously + newly granted). Replacing arbitrary principals
+        # (org / group) widens visibility unpredictably, so invalidate
+        # broadly — as does any access_policy change.
+        affected_user_ids: Optional[Set[int]] = None
+        cache_model: Optional[ModelRoute] = None
+        if replace_users:
+            previous_users = await _list_route_users(session, id)
+            affected_user_ids = {item.id for item in previous_users} | set(
+                requested_user_ids
+            )
+            cache_model = model
+
+        if (
+            access_request.access_policy is not None
+            and access_request.access_policy != model.access_policy
+        ):
+            model.access_policy = access_request.access_policy
+            affected_user_ids = None
+            cache_model = None
+
+        try:
+            if replace_principals:
+                await _replace_route_principals(
+                    session, id, [p.principal_id for p in access_request.principals]
+                )
+            elif replace_users:
+                await _replace_route_user_principals(session, id, requested_user_ids)
+            await revoke_model_access_cache(
+                session=session,
+                model=cache_model,
+                extra_user_ids=affected_user_ids,
+            )
+            await ModelRouteService(session).update(model)
+            audit.record("committed", resource=model)
+        except Exception as e:
+            await session.rollback()
+            raise InternalServerErrorException(
+                message=f"Failed to add model access: {e}"
+            )
+
+        return ModelAuthorizationList(
+            items=await _list_route_users(session, id),
+            principals=await _list_route_principals(session, id),
+            access_policy=model.access_policy,
+        )
 
 
 @my_models_router.get("", response_model=ModelRoutesPublic)

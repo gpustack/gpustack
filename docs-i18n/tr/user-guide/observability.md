@@ -126,6 +126,8 @@ Saklanan blokların kaplayacağı alanı hesaplamak için saniyede alınan iz sa
 
 Dağıtım ayrıntılarındaki `Request Tracing` sekmesi başlangıçta son 24 saati arar. İzleri görüntülemek için kuruluş sahibi rolü veya platform yöneticisi yetkisi gerekir. GPUStack, dağıtım metrikleriyle aynı model görünürlüğü kurallarını uygular. Sonuçlar arasında gezinin veya İstek Kimliğini ya da İz Kimliğini GPUStack veya Tempo'da göründüğü biçimde yapıştırın. Yerel modda (ağ geçidi devre dışıyken), tüm hedefleri aynı modeli gösteren bir rotadan gelen 503 yanıtı burada motor metrikleri olmadan hata olarak görünür. Günlük aktarımı yapılandırılmışsa istek ayrıntılarındaki İstek Kimliğini kopyalayıp günlük arka ucunuzda arayın. Harici Tempo için sorgu uç noktasını `GPUSTACK_TRACE_QUERY_URL` veya `tracing.queryURL` ile ayarlayın.
 
+Varsayılan **Platform istekleri** kapsamında her satır bir modele gelen bir isteği gösterir. Yedek modele geçildiğinde her iki modelde de bir kayıt görünebilir. Ayrı Prefill ve Decode işlemleri dahil her çağrıyı incelemek için **Yönlendirici çağrıları** veya **Motor çağrıları** seçeneğini kullanın. Platform ve yönlendirici isteklerini HTTP durumuna göre filtreleyebilirsiniz. HTTP 200 alındıktan sonra akış kesilirse istek hem 2xx hem de bağlantısı kesilen istekler filtresiyle eşleşir. Nihai sonucu, yeniden denemeleri ve motor sürelerini görmek için satırı açın.
+
 Harici Tempo kullanırken her GPUStack kurulumu için ayrı bir Tempo kiracısı veya ayrı bir Tempo örneği gerekir. Bir kuruluma ait tüm iz yazma ve sorgulama işlemlerini aynı kiracıya yönlendirin. Model kimlikleri yalnızca ilgili GPUStack kurulumu içinde benzersizdir. Kiracı paylaşılırsa kullanıcılar başka bir kurulumda aynı model kimliğine ait istekleri görebilir.
 
 Günlük aktarımı etkin olduğunda Sunucu ve Worker'lar kapsayıcı konsoluna tek bir JSON akışı yazar. Alloy bu akışı desteklenen motor günlüğü biçimleriyle birlikte okur. Atılan kayıtları kontrol etmek için Alloy'un `otelcol_processor_filter_logs_filtered_total` metriğine `engine_format` veya `higress_format` bileşeniyle bakın. Motor filtresi, tanınan bir günlük öneki olmayan bağımsız düz metin satırlarını eler.
@@ -194,7 +196,9 @@ logging:
     - '\b1[3-9][0-9]{9}\b'
 ```
 
-Kuralları uygulamak için Docker konteynerlerini yeniden oluşturun veya Helm sürümünü yükseltin. Günlük sisteminizde aktarılan kayıtları `request_id` ile kontrol edin. Kurallar GPUStack tarafından yönetilen Alloy'un yeni aktardığı kayıtlara uygulanır. Özgün kayıtlara `docker logs`, `kubectl logs` veya çalışma zamanının günlük dosyalarından erişebilirsiniz. Daha önce aktarılmış kayıtlar ve izler bu kuralların kapsamı dışındadır. Geçersiz kurallar Alloy'un günlük aktarımını durdurabilir. Bu durumda GPUStack isteklere hizmet vermeyi sürdürür.
+Kuralları uygulamak için Docker konteynerlerini yeniden oluşturun veya Helm sürümünü yükseltin. Günlük sisteminizde aktarılan kayıtları `request_id` ile kontrol edin. Kurallar GPUStack tarafından yönetilen Alloy'un yeni aktardığı kayıtlara uygulanır. Özgün kayıtlara `docker logs`, `kubectl logs` veya çalışma zamanının günlük dosyalarından erişebilirsiniz. Daha önce aktarılmış kayıtlar ve izler bu kuralların kapsamı dışındadır.
+
+Docker günlük aktarımında hatalı biçimlendirilmiş `GPUSTACK_LOG_REDACT_PATTERNS`, GPUStack hizmetleri başlamadan önce ön çalıştırma adımının çıkmasına neden olur; bu nedenle konteyner başlatmayı tamamlayamaz. Değer, her girdisi boş olmayan bir dize olan geçerli bir JSON dizisi olmalıdır. Konteyner günlüğü `Failed to pre-check the configuration: GPUSTACK_LOG_REDACT_PATTERNS must be a JSON array of strings` hatasını bildirir veya sorunlu girdiyi `GPUSTACK_LOG_REDACT_PATTERNS[<index>] must be a non-empty RE2 expression` olarak tanımlar. JSON'u veya belirtilen girdiyi düzeltin ve ardından konteyneri yeniden oluşturun. Bu ön çalıştırma denetimi boş olmayan RE2 ifadelerini derlemez; Alloy'un derleyemediği bir ifade, GPUStack isteklere hizmet vermeye devam ederken günlük aktarımını yine de durdurabilir.
 
 ### Bir İsteği Bulma { #look-up-a-request }
 
@@ -231,6 +235,23 @@ Veri saklama ve erişim ayarlarını harici platformda yönetin. Kiracı kullan�
 !!! tip "PD motor günlüklerini bulma"
 
     SGLang Mooncake için her iki motorun günlüklerini `request_id` ile bulun ve gönderim denemelerini `pd_attempt_id` ile ayırt edin. vLLM NIXL için giriş kaydını `request_id` ile bulun, ardından buradaki `pd_coordinator_id` değerini iki motorun günlüklerinde arayın. Giriş kaydında bu alan yoksa isteğin zamanı ve model örneğiyle Prefill günlüklerini daraltın ve doğruladığınız kayıttaki `pd_coordinator_id` değerini kopyalayın.
+
+### Sistem Sağlığı ve Aktarılan Günlük Sorguları { #system-health-and-exported-log-queries }
+
+Platform yöneticileri, GPUStack'in REST API'si, yerleşik [Asistan](assistant.md) veya [MCP Sunucusu](../integrations/mcp-server.md) aracılığıyla kontrol düzlemi sağlığını inceleyebilir ve aktarılan Loki günlüklerini doğrudan sorgulayabilir:
+
+- **Kontrol düzlemi sağlığı** (`GET /v2/system/health`, `inspect_system_health` aracı): Veritabanı yoklama gecikmesini, Event Bus abone kuyruğu doygunluğunu, sağlıksız worker'ları ve model örneklerini ve günlük aktarımı, günlük sorgulama, izleme ve iz sorgulamanın yapılandırılıp yapılandırılmadığını döndürür. Günlük sorgu arka ucu olmadan da çalışır.
+- **Aktarılan sistem günlükleri** (`GET /v2/system/logs`, `query_system_logs` aracı): Sınırlı yapılandırılmış filtrelerle Loki'den aktarılan günlükleri sorgular (`service`: `all`, `gpustack.server`, `gpustack.worker`, `higress` veya `gpustack.engine`; en düşük önem düzeyi `severity` (`ERROR`, `WARNING` veya `INFO`); `request_id`; `trace_id`; `worker_id`; `model_id`; `model_instance_id`; `keyword`; en fazla 24 saatlik zaman penceresi, varsayılan `15m`; `limit` en fazla 100). Döndürülen tanılama metninde bulunan kimlik bilgileri maskelenir.
+
+`/v2/system/logs` ve `query_system_logs` özelliklerini etkinleştirmek için GPUStack Sunucusunda Loki temel URL'sini yapılandırın:
+
+- `--log-query-url` / `GPUSTACK_LOG_QUERY_URL`: Loki HTTP(S) temel URL'si (örneğin `https://loki.example.com:3100`).
+- `GPUSTACK_LOG_QUERY_AUTHORIZATION`: Kimlik doğrulamalı HTTPS Loki uç noktaları için isteğe bağlı `Authorization` başlık değeri.
+- `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE`: HTTPS Loki uç noktaları için isteğe bağlı özel CA paketi yolu.
+
+Hem `GPUSTACK_LOG_QUERY_AUTHORIZATION` hem de `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE`, `https://` şemalı bir `GPUSTACK_LOG_QUERY_URL` gerektirir.
+
+Komut satırı seçenekleri ortam değişkenlerinden, ortam değişkenleri de YAML ayarlarından önceliklidir. Loki adresinin şemasını, ana makinesini veya bağlantı noktasını değiştirirken devralınan yetkilendirme başlığını ve CA dosyası yolunu aynı yapılandırma kaynağında yeniden ayarlayın veya açıkça boş bırakın. Aksi hâlde sunucu başlamaz. Kimlik doğrulaması gerektiren bir adrese geçerken URL ile kimlik bilgilerini ortam değişkenlerinde birlikte ayarlayın.
 
 ## Eski Oluşturma Kurulumlarından Geçiş { #migration-from-older-compose-setups }
 

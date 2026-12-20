@@ -2,12 +2,14 @@
 """Build and preview documentation languages from shared English sources."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import importlib.util
 import os
 import re
 import shutil
 import subprocess
+import sys
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from html import escape
@@ -142,6 +144,19 @@ def language_site_url(base: str, language: str, offline: bool) -> str:
     return base.rstrip("/") + "/" + language_prefix(language)
 
 
+def _configure_privacy_cache(root: Path, stage: Path, copy_privacy_cache: bool) -> None:
+    cache = root / ".cache/plugin/privacy"
+    cache.mkdir(parents=True, exist_ok=True)
+    link = stage / ".cache/plugin/privacy"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if copy_privacy_cache:
+        if link.is_symlink():
+            link.unlink()
+        shutil.copytree(cache, link, dirs_exist_ok=True)
+    elif not link.exists():
+        link.symlink_to(cache, target_is_directory=True)
+
+
 def prepare_language(
     root: Path,
     stage: Path,
@@ -150,6 +165,7 @@ def prepare_language(
     stamp: Optional[str] = None,
     site_url: Optional[str] = None,
     strict: Optional[bool] = None,
+    copy_privacy_cache: bool = False,
 ) -> Path:
     """Assemble one language without editing source files or shared configuration."""
     if language not in LANGUAGES:
@@ -227,12 +243,7 @@ def prepare_language(
         yaml.safe_dump(child, sort_keys=False, allow_unicode=True), encoding="utf-8"
     )
     if offline:
-        cache = root / ".cache/plugin/privacy"
-        cache.mkdir(parents=True, exist_ok=True)
-        link = stage / ".cache/plugin/privacy"
-        link.parent.mkdir(parents=True, exist_ok=True)
-        if not link.exists():
-            link.symlink_to(cache, target_is_directory=True)
+        _configure_privacy_cache(root, stage, copy_privacy_cache)
     return config_path
 
 
@@ -258,6 +269,9 @@ def build_language(config_path: Path, output: Path) -> None:
             build(config)
         finally:
             config.plugins.on_shutdown()
+
+
+_DEFAULT_BUILD_LANGUAGE = build_language
 
 
 def documentation_stamp(root: Path) -> str:
@@ -295,6 +309,48 @@ def check_offline_site(root: Path, output: Path) -> None:
         raise ValueError(f"offline documentation contains external assets: {output}")
 
 
+_DEFAULT_CHECK_OFFLINE_SITE = check_offline_site
+
+
+def _build_prepared_language(
+    root: Path, config: Path, output: Path, offline: bool
+) -> None:
+    build_language(config, output)
+    if offline:
+        check_offline_site(root, output)
+
+
+def _run_staged_subprocess(
+    root: Path, config: Path, output: Path, offline: bool
+) -> None:
+    command = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--build-staged",
+        str(root),
+        str(config),
+        str(output),
+    ]
+    if offline:
+        command.append("--offline")
+    subprocess.run(command, check=True)
+
+
+def _docs_build_workers(max_workers: Optional[int], count: int) -> int:
+    if max_workers is None:
+        raw = os.environ.get("DOCS_BUILD_WORKERS", "")
+        max_workers = int(raw) if raw else (os.cpu_count() or 1)
+    return max(1, min(max_workers, count))
+
+
+def _can_parallel_build(workers: int) -> bool:
+    return (
+        workers > 1
+        and build_language is _DEFAULT_BUILD_LANGUAGE
+        and check_offline_site is _DEFAULT_CHECK_OFFLINE_SITE
+    )
+
+
 def publish_site(source: Path, destination: Path, backup: Path) -> None:
     """Replace a complete site, restoring its previous contents if publication fails."""
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -330,6 +386,7 @@ def build_docs(
     destination: Optional[Path] = None,
     site_url: Optional[str] = None,
     strict: Optional[bool] = None,
+    max_workers: Optional[int] = 1,
 ) -> Path:
     """Publish the combined site only after every language passes its build."""
     root = root.resolve()
@@ -338,21 +395,60 @@ def build_docs(
     validate_destination(root, destination)
     if offline and not stamp:
         stamp = documentation_stamp(root)
+    languages = list(LANGUAGES)
     with TemporaryDirectory(prefix=".docs-build-", dir=root) as temporary:
         workspace = Path(temporary)
         combined = workspace / "combined"
         combined.mkdir()
-        for language in LANGUAGES:
-            stage = workspace / language
-            config = prepare_language(
-                root, stage, language, offline, stamp, site_url, strict
-            )
-            output = stage / "output"
-            build_language(config, output)
-            if offline:
-                check_offline_site(root, output)
-            target = combined / language_prefix(language)
-            shutil.copytree(output, target, dirs_exist_ok=True)
+
+        # Build the primary language first so offline builds seed the shared
+        # privacy asset cache before parallel translation builds run.
+        primary, remaining = languages[0], languages[1:]
+        primary_stage = workspace / primary
+        primary_config = prepare_language(
+            root, primary_stage, primary, offline, stamp, site_url, strict
+        )
+        primary_output = primary_stage / "output"
+        _build_prepared_language(root, primary_config, primary_output, offline)
+        shutil.copytree(
+            primary_output, combined / language_prefix(primary), dirs_exist_ok=True
+        )
+
+        if remaining:
+            workers = _docs_build_workers(max_workers, len(remaining))
+            parallel = _can_parallel_build(workers)
+            prepared = []
+            for language in remaining:
+                stage = workspace / language
+                config = prepare_language(
+                    root,
+                    stage,
+                    language,
+                    offline,
+                    stamp,
+                    site_url,
+                    strict,
+                    copy_privacy_cache=parallel and offline,
+                )
+                prepared.append((language, config, stage / "output"))
+
+            if parallel:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [
+                        pool.submit(_run_staged_subprocess, root, cfg, out, offline)
+                        for _, cfg, out in prepared
+                    ]
+                    for future in futures:
+                        future.result()
+            else:
+                for _, cfg, out in prepared:
+                    _build_prepared_language(root, cfg, out, offline)
+
+            for language, _, output in prepared:
+                shutil.copytree(
+                    output, combined / language_prefix(language), dirs_exist_ok=True
+                )
+
         publish_site(combined, destination, workspace / "previous")
     return destination
 
@@ -395,11 +491,16 @@ def main() -> None:
     modes.add_argument("--offline", action="store_true")
     modes.add_argument("--serve", action="store_true")
     parser.add_argument("--stamp")
+    parser.add_argument("--build-staged", nargs=3, metavar=("ROOT", "CONFIG", "OUTPUT"))
     args = parser.parse_args()
+    if args.build_staged:
+        root, config, output = (Path(item) for item in args.build_staged)
+        _build_prepared_language(root, config, output, args.offline)
+        return
     if args.serve:
         serve_docs(ROOT, os.environ.get("DOCS_DEV_ADDR", "127.0.0.1:8000"))
     else:
-        output = build_docs(ROOT, args.offline, args.stamp)
+        output = build_docs(ROOT, args.offline, args.stamp, max_workers=None)
         print(f"Multilingual documentation built to {output}")
 
 

@@ -21,14 +21,21 @@ from gpustack.observability.tracing import (
     set_http_status,
     worker_request_span,
 )
+from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker
-from gpustack.utils.network import use_proxy_env_for_url
+from gpustack.utils.network import format_url_host, use_proxy_env_for_url
 
 logger = logging.getLogger(__name__)
 
 _TIMEOUT = 15
+_HEALTHZ_ATTEMPT_TIMEOUT = 5
 _LOG_READ_IDLE_TIMEOUT = 120
 _DEFAULT_LOG_STREAM_IDLE_TIMEOUT = 1800
+
+
+def _format_exception(exc: Exception) -> str:
+    message = str(exc)
+    return f"{type(exc).__name__}: {message}" if message else type(exc).__name__
 
 
 def log_stream_idle_timeout_seconds() -> int:
@@ -86,6 +93,27 @@ def format_log_stream_exception(
     return f"\x1b[999;1H{msg}\n", status.HTTP_500_INTERNAL_SERVER_ERROR
 
 
+class WorkerTunnelDisconnected(aiohttp.ClientConnectionError):
+    """A tunnel-mode worker whose tunnel is not connected right now."""
+
+
+def _ensure_dialable(worker: Worker) -> None:
+    """Refuse a request a tunnel-mode worker cannot receive.
+
+    A tunnel-mode worker is reached only through its tunnel; it sits where the
+    server cannot route to it. Without a connected tunnel, dialing its address
+    directly does not fail fast -- the connection attempt hangs until the TCP
+    stack gives up, minutes later -- so the request fails here instead.
+    """
+    if (
+        getattr(worker, "proxy_mode", None) == ModelInstanceProxyModeEnum.TUNNEL
+        and not worker.get_proxy_address()
+    ):
+        raise WorkerTunnelDisconnected(
+            f"Worker {worker.id} is in tunnel mode and its tunnel is not connected"
+        )
+
+
 async def is_worker_reachable(
     worker: Worker,
     proxy_client: Optional[aiohttp.ClientSession] = None,
@@ -106,8 +134,12 @@ async def is_worker_reachable(
     Returns:
         True if worker responds with status < 500, False otherwise.
     """
-    end_time = time.time() + timeout_in_second
-    while time.time() < end_time:
+    end_time = time.monotonic() + timeout_in_second
+    while True:
+        remaining = end_time - time.monotonic()
+        if remaining <= 0:
+            return False
+        attempt_timeout = min(_HEALTHZ_ATTEMPT_TIMEOUT, remaining)
         try:
             async with _request_to_worker(
                 worker=worker,
@@ -115,15 +147,23 @@ async def is_worker_reachable(
                 path="healthz",
                 proxy_client=proxy_client,
                 no_proxy_client=no_proxy_client,
-                timeout=aiohttp.ClientTimeout(total=2),
+                # Disable aiohttp's 5s whole-second ceiling rounding so an
+                # attempt at _HEALTHZ_ATTEMPT_TIMEOUT cannot overshoot the
+                # total reachability deadline.
+                timeout=aiohttp.ClientTimeout(
+                    total=attempt_timeout,
+                    ceil_threshold=float("inf"),
+                ),
                 raise_on_error=False,
             ) as resp:
                 if resp.status == 200:
                     return True
         except Exception:
             pass
-        await asyncio.sleep(retry_interval_in_second)
-    return False
+        retry_delay = max(retry_interval_in_second, 0)
+        if end_time - time.monotonic() <= retry_delay:
+            return False
+        await asyncio.sleep(retry_delay)
 
 
 def _build_url(worker: Worker, path: str) -> str:
@@ -133,7 +173,7 @@ def _build_url(worker: Worker, path: str) -> str:
         if worker.advertise_address and not worker.get_proxy_address()
         else worker.ip
     )
-    return f"http://{hostname}:{worker.port}/{path.lstrip('/')}"
+    return f"http://{format_url_host(hostname)}:{worker.port}/{path.lstrip('/')}"
 
 
 def _convert_params(params: Optional[Dict]) -> Optional[Dict]:
@@ -164,6 +204,7 @@ async def _request_to_worker(
     Raises:
         aiohttp.ClientError: If raise_on_error=True and response is non-2xx.
     """
+    _ensure_dialable(worker)
     url = _build_url(worker, path)
     params = _convert_params(params)
 
@@ -209,7 +250,10 @@ async def _request_to_worker(
         except aiohttp.ClientError:
             raise
         except Exception as e:
-            logger.error(f"Worker request failed: {worker.id} {method} {url}: {e}")
+            logger.error(
+                f"Worker request failed: {worker.id} {method} {url}: "
+                f"{_format_exception(e)}"
+            )
             raise
         finally:
             if resp is not None:
@@ -354,7 +398,9 @@ async def stream_to_worker(
                     yield chunk, dict(resp.headers), resp.status
     except Exception as e:
         logger.error(
-            f"Worker stream failed: {worker.id} {method} {path}: {e}", exc_info=True
+            f"Worker stream failed: {worker.id} {method} {path}: "
+            f"{_format_exception(e)}",
+            exc_info=True,
         )
         if on_exception is not None:
             error_msg, status_code = on_exception(e, timeout)

@@ -154,3 +154,36 @@ def test_upgrade_can_resume_with_some_legacy_columns_gone(connection, migration)
     assert set(first) == {'id', 'dependencies', 'artifact'}
     assert first['artifact'] == artifact
     assert second['artifact'] == {'router_entrypoints': []}
+
+
+def test_upgrade_relaxes_router_override_variant_for_opengauss(connection, migration):
+    migration.upgrade()
+    migration.upgrade()
+
+    inspector = sa.inspect(connection)
+    router_cols = {
+        col['name']: col for col in inspector.get_columns('router_override_entries')
+    }
+    assert router_cols['variant']['nullable'] is True
+
+    # Pre-existing table with NOT NULL variant (e.g. earlier v2.4 dev DB) is also relaxed.
+    connection.execute(sa.text('DROP TABLE router_override_entries'))
+    connection.execute(
+        sa.text(
+            'CREATE TABLE router_override_entries ('
+            'id INTEGER PRIMARY KEY, '
+            'service VARCHAR NOT NULL, '
+            'service_version VARCHAR NOT NULL, '
+            'variant VARCHAR NOT NULL, '
+            'platform VARCHAR NOT NULL, '
+            'docker_image TEXT NOT NULL, '
+            'deprecated BOOLEAN NOT NULL)'
+        )
+    )
+
+    migration.upgrade()
+    inspector = sa.inspect(connection)
+    router_cols = {
+        col['name']: col for col in inspector.get_columns('router_override_entries')
+    }
+    assert router_cols['variant']['nullable'] is True

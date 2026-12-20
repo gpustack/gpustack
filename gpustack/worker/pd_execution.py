@@ -54,6 +54,57 @@ def _freeze_managed_router(router: PDRouter, role: PDResolvedRole) -> None:
     router.env = {**router.env, **role.env}
 
 
+def _synthesize_managed_router(roles: list[RoleSpec], plan) -> None:
+    if (
+        RoleNameEnum.ROUTER.value not in plan.roles
+        or plan.mode_spec.router is None
+        or plan.mode_spec.router.protocol == PDRouterProtocolEnum.USER_PROVIDED
+        or any(role.name == RoleNameEnum.ROUTER.value for role in roles)
+    ):
+        return
+    roles.append(
+        RoleSpec(
+            name=RoleNameEnum.ROUTER.value,
+            replicas=1,
+            resources=plan.roles[RoleNameEnum.ROUTER.value].resources,
+        )
+    )
+
+
+def _synthesize_kv_conductor(
+    projected: ModelPublic, roles: list[RoleSpec], plan
+) -> None:
+    if KV_CONDUCTOR_ROLE not in plan.roles:
+        return
+    conductor = next((role for role in roles if role.name == KV_CONDUCTOR_ROLE), None)
+    managed_motor_events = (
+        plan.mode_spec.router is not None
+        and plan.mode_spec.router.adapter == 'motor_v1'
+        and 'kv_event_routing' in plan.features
+    )
+    custom_motor = (
+        plan.mode == 'custom'
+        and 'router' in plan.roles
+        and plan.roles['router'].backend == 'MindIE-Motor'
+    )
+    if not (managed_motor_events or custom_motor):
+        raise ValueError('KV Conductor requires a bound Motor KV Events plan')
+    projected._configured_kv_conductor = conductor is not None
+    if conductor is None:
+        conductor = RoleSpec(name=KV_CONDUCTOR_ROLE, replicas=1, dependencies=[])
+        roles.append(conductor)
+    elif conductor.replicas != 1 or conductor.dependencies:
+        raise ValueError('The bound KV Conductor must be one independent role')
+    conductor.resources = plan.roles[KV_CONDUCTOR_ROLE].resources or RoleResources(
+        cpu=KV_CONDUCTOR_CPU, memory=KV_CONDUCTOR_MEMORY
+    )
+    for role in roles:
+        if role.name in (RoleNameEnum.PREFILL, RoleNameEnum.DECODE):
+            role.dependencies = list(
+                dict.fromkeys([*(role.dependencies or []), KV_CONDUCTOR_ROLE])
+            )
+
+
 def project_pd_execution_model(
     model: ModelPublic, config: PDExecutionConfig
 ) -> ModelPublic:
@@ -66,36 +117,10 @@ def project_pd_execution_model(
         or plan.mode_spec.name != plan.mode
     ):
         raise ValueError("The bound PD recipe differs from the saved deployment mode")
-    roles = projected.roles or []
-    conductor = next((role for role in roles if role.name == KV_CONDUCTOR_ROLE), None)
-    if KV_CONDUCTOR_ROLE in plan.roles:
-        managed_motor_events = (
-            plan.mode_spec.router is not None
-            and plan.mode_spec.router.adapter == 'motor_v1'
-            and 'kv_event_routing' in plan.features
-        )
-        custom_motor = (
-            plan.mode == 'custom'
-            and 'router' in plan.roles
-            and plan.roles['router'].backend == 'MindIE-Motor'
-        )
-        if not (managed_motor_events or custom_motor):
-            raise ValueError('KV Conductor requires a bound Motor KV Events plan')
-        projected._configured_kv_conductor = conductor is not None
-        if conductor is None:
-            conductor = RoleSpec(name=KV_CONDUCTOR_ROLE, replicas=1, dependencies=[])
-            roles.append(conductor)
-        elif conductor.replicas != 1 or conductor.dependencies:
-            raise ValueError('The bound KV Conductor must be one independent role')
-        conductor.resources = plan.roles[KV_CONDUCTOR_ROLE].resources or RoleResources(
-            cpu=KV_CONDUCTOR_CPU, memory=KV_CONDUCTOR_MEMORY
-        )
-        for role in roles:
-            if role.name in (RoleNameEnum.PREFILL, RoleNameEnum.DECODE):
-                role.dependencies = list(
-                    dict.fromkeys([*(role.dependencies or []), KV_CONDUCTOR_ROLE])
-                )
-        projected.roles = roles
+    roles = list(projected.roles or [])
+    _synthesize_managed_router(roles, plan)
+    _synthesize_kv_conductor(projected, roles, plan)
+    projected.roles = roles
     if {role.name for role in roles} != set(plan.roles):
         raise ValueError(
             "The bound PD recipe does not cover the saved deployment roles"

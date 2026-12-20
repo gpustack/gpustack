@@ -122,6 +122,8 @@ Estimate the space for retained blocks by multiplying the ingested trace rate by
 
 The `Request Tracing` tab in deployment details initially searches the last 24 hours. Viewing traces requires the organization Owner role or platform administrator access. GPUStack applies the same model visibility rules as deployment metrics. Page through the results or paste the Request ID or Trace ID as it appears in GPUStack or Tempo. In native mode (gateway disabled), a 503 response from a single-model route, where every target points to the same model, appears here as an error without engine metrics. When log export is configured, copy the Request ID from the request detail and search for it in your log backend. For external Tempo, set the query endpoint using `GPUSTACK_TRACE_QUERY_URL` or `tracing.queryURL`.
 
+The default **Platform requests** scope shows one row per model entry. A fallback can appear under both models. Choose **Router calls** or **Engine calls** to inspect individual downstream calls, including separate prefill and decode executions. HTTP status filters apply to platform and Router requests. A stream that disconnects after receiving HTTP 200 can match both **2xx** and **Disconnected**. Open the row to check the final outcome, retries and engine timings.
+
 When using external Tempo, give each GPUStack installation its own Tempo instance or tenant. If multiple installations use one Tempo cluster, configure their ingest and query endpoints to select the tenant assigned to each installation. Model IDs are local to GPUStack, so sharing a tenant can expose requests from another installation with the same model ID.
 
 When log export is enabled, the Server and Workers write one JSON stream to the container console. Alloy reads that stream alongside supported engine log formats. To check for discarded records, use Alloy's `otelcol_processor_filter_logs_filtered_total` metric with the `engine_format` or `higress_format` component. The engine filter rejects standalone plain-text lines without a recognized log prefix.
@@ -190,7 +192,9 @@ logging:
     - '\b1[3-9][0-9]{9}\b'
 ```
 
-Recreate the Docker containers or upgrade the Helm release to apply the rules. Check the exported records in your log backend by `request_id`. The rules affect new exports from the GPUStack-managed Alloy. Original records remain available through `docker logs`, `kubectl logs`, or the runtime's log files. Previously exported records and traces are outside these rules. Invalid rules can prevent Alloy from exporting logs while GPUStack continues serving requests.
+Recreate the Docker containers or upgrade the Helm release to apply the rules. Check the exported records in your log backend by `request_id`. The rules affect new exports from the GPUStack-managed Alloy. Original records remain available through `docker logs`, `kubectl logs`, or the runtime's log files. Previously exported records and traces are outside these rules.
+
+For Docker log export, malformed `GPUSTACK_LOG_REDACT_PATTERNS` makes the prerun step exit before GPUStack services start, so the container does not finish starting. The value must be a valid JSON array whose entries are non-empty strings. The container log reports `Failed to pre-check the configuration: GPUSTACK_LOG_REDACT_PATTERNS must be a JSON array of strings` or identifies an entry as `GPUSTACK_LOG_REDACT_PATTERNS[<index>] must be a non-empty RE2 expression`. Correct the JSON or the identified entry, then recreate the container. This prerun check does not compile non-empty RE2 expressions; an expression that Alloy cannot compile can still stop log export while GPUStack serves requests.
 
 ### Look Up a Request
 
@@ -227,6 +231,23 @@ Manage retention and access in the external platform. If tenant users can query 
 !!! tip "Find PD engine logs"
 
     For SGLang Mooncake, use `request_id` to find both engine logs and `pd_attempt_id` to distinguish dispatch attempts. For vLLM NIXL, find the entry log by `request_id`, then search for its `pd_coordinator_id` across both engine logs. If the entry log lacks that field, narrow the Prefill logs by request time and instance, and copy `pd_coordinator_id` from a confirmed match.
+
+### System Health and Exported Log Queries
+
+Platform administrators can inspect control-plane health and query exported Loki logs directly through GPUStack's REST API, the built-in [Assistant](assistant.md), or the [MCP Server](../integrations/mcp-server.md):
+
+- **Control-plane health** (`GET /v2/system/health`, `inspect_system_health` tool): Returns database probe latency, Event Bus subscriber queue saturation, unhealthy workers and model instances, and whether log export, log querying, tracing, and trace querying are configured. Works without a log query backend.
+- **Exported system logs** (`GET /v2/system/logs`, `query_system_logs` tool): Queries exported logs from Loki with bounded structured filters (`service`: `all`, `gpustack.server`, `gpustack.worker`, `higress`, or `gpustack.engine`; minimum `severity` (`ERROR`, `WARNING` or `INFO`); `request_id`; `trace_id`; `worker_id`; `model_id`; `model_instance_id`; `keyword`; time window up to 24 hours, default `15m`; `limit` up to 100). Credentials found in returned diagnostic text are redacted.
+
+To enable `/v2/system/logs` and `query_system_logs`, configure the Loki base URL on the GPUStack Server:
+
+- `--log-query-url` / `GPUSTACK_LOG_QUERY_URL`: Loki HTTP(S) base URL (for example `https://loki.example.com:3100`).
+- `GPUSTACK_LOG_QUERY_AUTHORIZATION`: Optional `Authorization` header value for authenticated HTTPS Loki endpoints.
+- `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE`: Optional custom CA bundle path for HTTPS Loki endpoints.
+
+Both `GPUSTACK_LOG_QUERY_AUTHORIZATION` and `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE` require an `https://` `GPUSTACK_LOG_QUERY_URL`.
+
+CLI flags override environment variables, which override YAML. If an override changes the Loki scheme, host, or port, set or explicitly clear any inherited authorization header and CA file in the same configuration source. Otherwise the server refuses to start. For authenticated switches, set the URL and credentials together in the environment.
 
 ## Migration from Older Compose Setups
 

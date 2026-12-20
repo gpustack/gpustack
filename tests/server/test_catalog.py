@@ -119,7 +119,7 @@ def test_packaged_catalog_model_release_dates(catalog_file):
     # Dates identify the open-weight releases of these specific checkpoints.
     release_dates = {
         "Kimi-K3": "2026-07-27",
-        "DeepSeek-V4.1-Flash-1017": "2026-10-17",
+        "DeepSeek-V4.1-Flash-1214": "2026-12-14",
         "GLM-5.3": "2026-08-28",
         "GLM-5.3-Flash": "2026-08-26",
         "Muse-Glimmer-30B": "2026-08-10",
@@ -161,7 +161,7 @@ def test_packaged_agentic_model_specs(catalog_file, source, repo_field, organiza
     model_sets = _packaged_model_sets(str(catalog_path))
     models = [
         ("Kimi-K3", "kimi_k3", "MXFP4"),
-        ("DeepSeek-V4.1-Flash-1017", "deepseek_v41", "MXFP4"),
+        ("DeepSeek-V4.1-Flash-1214", "deepseek_v41", "MXFP4"),
         ("GLM-5.3", "glm47", "FP8"),
         ("Muse-Glimmer-30B", "muse_glimmer", "BF16"),
     ]
@@ -187,7 +187,7 @@ def test_packaged_agentic_model_specs(catalog_file, source, repo_field, organiza
             elif name == "GLM-5.3":
                 assert "--kv-cache-dtype=fp8" in spec.backend_parameters
 
-    deepseek = model_sets["DeepSeek-V4.1-Flash-1017"]
+    deepseek = model_sets["DeepSeek-V4.1-Flash-1214"]
     assert "vision" in deepseek.capabilities
     assert deepseek.size == 552
     assert deepseek.activated_size == 16
@@ -404,31 +404,88 @@ def test_packaged_glm53_ascend_spec(arch_family):
 
 
 @pytest.mark.parametrize(
-    "name,repo_id,reasoning",
+    "vendor,backend,version,omni",
+    [
+        ("ascend", "vLLM", None, True),
+        ("nvidia", "SGLang", "0.5.6.post2", False),
+    ],
+)
+@pytest.mark.parametrize(
+    "catalog_file", ["model-catalog.yaml", "model-catalog-modelscope.yaml"]
+)
+def test_packaged_qwen_image_edit_covers_ascend_and_nvidia(
+    catalog_file, vendor, backend, version, omni
+):
+    """Ascend resolves to the omni vLLM spec; NVIDIA keeps its SGLang spec.
+
+    Adding Ascend support must not migrate existing NVIDIA users off SGLang.
+    """
+    catalog_path = pkg_resources.files("gpustack.assets").joinpath(catalog_file)
+    model_set = _packaged_model_sets(str(catalog_path))["Qwen-Image-Edit"]
+    specs = filter_specs_by_gpu([GPUDevice(vendor=vendor)], model_set.specs)
+
+    assert len(specs) == 1
+    spec = specs[0]
+    assert spec.backend == backend
+    assert spec.backend_version == version
+    assert ("--omni" in (spec.backend_parameters or [])) is omni
+    assert spec.gpu_filters.vendor == [vendor]
+
+
+@pytest.mark.parametrize(
+    "catalog_file", ["model-catalog.yaml", "model-catalog-modelscope.yaml"]
+)
+def test_packaged_vllm_omni_specs_version_pins(catalog_file):
+    """vLLM omni specs use automatic runner selection except Ascend Z-Image pins."""
+    catalog_path = pkg_resources.files("gpustack.assets").joinpath(catalog_file)
+    pinned = {}
+    for name, model_set in _packaged_model_sets(str(catalog_path)).items():
+        for spec in model_set.specs:
+            if spec.backend != "vLLM":
+                continue
+            if "--omni" not in (spec.backend_parameters or []):
+                continue
+            if spec.backend_version is not None:
+                vendors = tuple(
+                    (spec.gpu_filters.vendor if spec.gpu_filters else None) or ()
+                )
+                pinned[(name, vendors)] = spec.backend_version
+    assert pinned == {
+        ("Z-Image", ("ascend",)): "0.30.0",
+        ("Z-Image-Turbo", ("ascend",)): "0.30.0",
+    }
+
+
+@pytest.mark.parametrize(
+    "name,repo_id,quantization,reasoning",
     [
         (
             "Qwen3.8-27B",
             "Qwen3.8-27B-w8a8",
+            "W8A8",
             "qwen3",
         ),
         (
             "GLM-5.3-Flash",
             "GLM-5.3-Flash-w8a8",
+            "W8A8",
             "glm45",
         ),
         (
             "GLM-5.3",
             "GLM-5.3-w8a8c8",
+            "W8A8",
             "glm47",
         ),
         (
-            "DeepSeek-V4.1-Flash-1017",
-            "DeepSeek-V4.1-Flash-1017-w8a8",
+            "DeepSeek-V4.1-Flash-1214",
+            "DeepSeek-V4.1-Flash-1214-w4a8",
+            "W4A8",
             "deepseek_v41",
         ),
     ],
 )
-def test_packaged_a2_quantized_deployment(name, repo_id, reasoning):
+def test_packaged_a2_quantized_deployment(name, repo_id, quantization, reasoning):
     catalog_path = pkg_resources.files("gpustack.assets").joinpath(
         "model-catalog-modelscope.yaml"
     )
@@ -439,7 +496,7 @@ def test_packaged_a2_quantized_deployment(name, repo_id, reasoning):
     assert len(specs) == 1
     spec = specs[0]
     assert not spec.gpu_filters.vendor_variant
-    assert spec.quantization == "W8A8"
+    assert spec.quantization == quantization
 
     # The deployment preserves quantized weights and uses automatic runner selection.
     model = ModelCreate(**{**spec.model_dump(), "name": "a2-model"})
@@ -456,9 +513,10 @@ def test_packaged_a2_quantized_deployment(name, repo_id, reasoning):
     assert not any("parallel-size" in arg for arg in parameters)
     assert not any("fp8" in arg or "flashinfer" in arg for arg in parameters)
     assert not any(arg.startswith("--speculative-config") for arg in parameters)
-    if name in ("GLM-5.3-Flash", "DeepSeek-V4.1-Flash-1017"):
+    if name == "GLM-5.3-Flash":
         assert model.env["VLLM_USE_V2_MODEL_RUNNER"] == "0"
-    if name == "DeepSeek-V4.1-Flash-1017":
+    if name == "DeepSeek-V4.1-Flash-1214":
+        assert "VLLM_USE_V2_MODEL_RUNNER" not in (model.env or {})
         # Engram storage and offload use the image defaults.
         additional_config = json.loads(
             find_parameter(parameters, ["additional-config"])
@@ -512,6 +570,47 @@ def test_packaged_models_without_a2_recipe(catalog_file):
             [GPUDevice(vendor="ascend", arch_family="Ascend910B3")],
             model_sets[name].specs,
         )
+
+
+# Publisher namespaces ModelScope serves under a dedicated mirror org instead of the
+# upstream one. An id under the upstream namespace resolves to
+# `{"Code": 10010205001, "Message": "... record not found"}`. Confirm with
+# `GET https://modelscope.cn/api/v1/models/<org>/<repo>/repo/files?Revision=master`.
+MODELSCOPE_MIRROR_ORGS = {
+    "openai": "openai-mirror",
+}
+
+
+def test_packaged_modelscope_catalog_ids_match_the_hub():
+    catalog_path = pkg_resources.files("gpustack.assets").joinpath(
+        "model-catalog-modelscope.yaml"
+    )
+    model_set_specs = _packaged_model_set_specs(str(catalog_path))
+    assert model_set_specs
+
+    wrong_org = []
+    for model_set_name, model_specs in model_set_specs.items():
+        assert model_specs, f"{model_set_name}: no specs"
+        for model_spec in model_specs:
+            assert (
+                model_spec.source == SourceEnum.MODEL_SCOPE
+            ), f"{model_set_name}: {model_spec.source} in the ModelScope catalog"
+            assert not model_spec.huggingface_repo_id, (
+                f"{model_set_name}: Hugging Face repo id "
+                f"{model_spec.huggingface_repo_id} in the ModelScope catalog"
+            )
+            repo_id = model_spec.model_scope_model_id
+            assert repo_id, f"{model_set_name}: model_scope source without an id"
+            org, _, repo_name = repo_id.partition("/")
+            mirror_org = MODELSCOPE_MIRROR_ORGS.get(org)
+            if mirror_org is not None:
+                wrong_org.append(
+                    f"{model_set_name}: {repo_id} -> {mirror_org}/{repo_name}"
+                )
+
+    if wrong_org:
+        detail = "\n".join(wrong_org)
+        pytest.fail(f"ModelScope ids must use the org ModelScope serves:\n{detail}")
 
 
 @pytest.mark.skipif(

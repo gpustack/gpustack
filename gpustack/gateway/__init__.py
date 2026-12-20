@@ -21,9 +21,12 @@ from gpustack.api.auth import (
     GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
+    GATEWAY_REQUEST_PRIORITY_HEADER,
 )
 from gpustack.config.config import Config
 from gpustack.schemas.config import GatewayModeEnum
+from gpustack.utils.network import is_ipaddress
+from urllib.parse import urlsplit
 from gpustack import envs
 from gpustack.gateway import client as gw_client
 from gpustack.gateway.client import (
@@ -161,6 +164,46 @@ def get_gpustack_higress_registry(cfg: Config) -> McpBridgeRegistry:
     return registry
 
 
+USAGE_INGEST_REGISTRY_NAME = "gpustack-usage"
+
+
+def get_usage_ingest_registry(cfg: Config) -> McpBridgeRegistry:
+    """The usage-ingest service as an Higress registry.
+
+    Typed by the shape of the address, the same rule as the redis registry
+    (:func:`_redis_registry_from_parsed`) and the ``gpustack`` one: an IP
+    host is ``static`` -- Higress resolves it without DNS and the cluster
+    listens on 80, the real address being the domain's ``host:port`` -- and
+    a hostname is ``dns``, with the real port as the registry's port. A
+    hostname in a static registry is rejected and every report fails to
+    dispatch, so the mode is not what decides this.
+    """
+    endpoint = cfg.usage_ingest_endpoint()
+    parsed = urlsplit("//" + endpoint)
+    host = parsed.hostname or endpoint
+    port = parsed.port or cfg.usage_ingest_port
+    if is_ipaddress(host):
+        if ":" in host:
+            # An IPv6 literal: urlsplit strips the brackets, but the
+            # host:port domain needs them back to tell the literal apart
+            # from the port.
+            host = f"[{host}]"
+        return McpBridgeRegistry(
+            type="static",
+            name=USAGE_INGEST_REGISTRY_NAME,
+            port=mcp_registry_port,
+            protocol="http",
+            domain=f"{host}:{port}",
+        )
+    return McpBridgeRegistry(
+        type="dns",
+        name=USAGE_INGEST_REGISTRY_NAME,
+        port=port,
+        protocol="http",
+        domain=host,
+    )
+
+
 def _redis_registry_from_config(
     cfg: Config, gateway_namespace: Optional[str]
 ) -> Optional[McpBridgeRegistry]:
@@ -204,7 +247,15 @@ async def ensure_mcp_resources(cfg: Config, api_client: k8s_client.ApiClient):
     # WasmPlugin config (a service name, not a raw host) always has a
     # cluster behind it.
     redis_registry = _redis_registry_from_config(cfg, gateway_namespace)
-    registries_to_upsert = [r for r in (target_registry, redis_registry) if r]
+    # Registered alongside the higress registry so the
+    # WasmPlugin config (a service name, not a raw host) always has a
+    # cluster behind it.
+    usage_ingest_registry = (
+        get_usage_ingest_registry(cfg) if cfg.usage_ingest_enabled() else None
+    )
+    registries_to_upsert = [
+        r for r in (target_registry, redis_registry, usage_ingest_registry) if r
+    ]
     try:
         if not default_bridge:
             bridge = McpBridge(
@@ -238,22 +289,32 @@ async def ensure_mcp_resources(cfg: Config, api_client: k8s_client.ApiClient):
                     existing.port = upsert.port
                     existing.protocol = upsert.protocol
                     should_update = True
+            # A registry whose feature was unset or became unusable must not
+            # stay behind: nothing references it, and the stale gateway
+            # config outlives the feature.
+            stale_names = []
             if redis_registry is None:
-                # A redis_url that was unset or became unusable must not
-                # leave its registry behind: nothing references it, and
-                # the stale gateway config outlives the feature.
                 from gpustack.routes.plugins.lb.gateway import REDIS_REGISTRY_NAME
 
-                remaining = [r for r in registries if r.name != REDIS_REGISTRY_NAME]
-                if len(remaining) != len(registries):
-                    default_bridge.spec.registries = remaining
-                    should_update = True
+                stale_names.append(REDIS_REGISTRY_NAME)
+            if usage_ingest_registry is None:
+                stale_names.append(USAGE_INGEST_REGISTRY_NAME)
+            remaining = _without_registries(registries, stale_names)
+            if len(remaining) != len(registries):
+                default_bridge.spec.registries = remaining
+                should_update = True
             if should_update:
                 await api.edit_mcpbridge(
                     namespace=gateway_namespace, name='default', body=default_bridge
                 )
     except ApiException as e:
         raise RuntimeError("Failed to ensure ingress resources") from e
+
+
+def _without_registries(
+    registries: List[McpBridgeRegistry], names: List[str]
+) -> List[McpBridgeRegistry]:
+    return [r for r in registries if r.name not in names]
 
 
 async def ensure_ingress_resources(cfg: Config, api_client: k8s_client.ApiClient):
@@ -510,6 +571,13 @@ def transformer_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
                     HeaderRule(
                         key=GATEWAY_ASSERTED_KEY_REF_HEADER,
                     ),
+                    # The request priority is the server's to publish, on
+                    # ``/token-auth``, and the gateway's to turn into the
+                    # engine's scheduling input: a client-supplied copy would
+                    # let a caller schedule itself ahead of everyone.
+                    HeaderRule(
+                        key=GATEWAY_REQUEST_PRIORITY_HEADER,
+                    ),
                     HeaderRule(
                         key=consumer_header,
                     ),
@@ -564,6 +632,98 @@ def transformer_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
         **plugin_spec_overrides("transformer", cfg=cfg),
     )
     return resource_name, expected_spec
+
+
+class TokenEstimationOverride(BaseModel):
+    """The router's ``tokenEstimation`` block as an operator may set it.
+
+    Shaped like the plugin's own key (``extensions/gpustack-generic-proxy-router``,
+    ``parseTokenEstimation``), field for field; an unknown key fails
+    validation here rather than being ignored by the plugin. ``None`` leaves
+    a key out of the CR so the plugin's default governs -- except an explicit
+    ``encoding: null``, which the plugin reads as its off switch and which
+    ``token_estimation_config`` therefore renders as a null rather than
+    dropping.
+    """
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    # The only vocabulary the plugin ships; anything else is a startup
+    # error in the wasm VM rather than a fallback.
+    encoding: Optional[Literal["o200k_base"]] = None
+    # Calibration against the served model's own tokenizer: a positive
+    # multiplier on the o200k_base count. Finite only: YAML's ``.inf`` is a
+    # float to pydantic, and a non-finite number has no place in the CR.
+    ratio: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    # Bodies above this size are not examined at all. Unset = no gate.
+    max_body_bytes: Optional[int] = Field(default=None, ge=1, alias="maxBodyBytes")
+    # Path-driven requests are not read by default; on, they are buffered
+    # so the ``contextTokens`` / ``hasImage`` group conditions can match
+    # them. Model routes are body-driven, so they are measured either way.
+    # Strict: lax mode reads "yes" / "on" as True, and the plugin would reject
+    # the same text at startup.
+    buffer_path_driven: Optional[bool] = Field(
+        default=None, alias="bufferPathDriven", strict=True
+    )
+
+
+class GenericProxyRouterOverride(BaseModel):
+    """``gateway_plugin.gpustack-generic-proxy-router.config``: the keys an
+    operator may set on the router's deployment-level ``defaultConfig``."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    token_estimation: Optional[TokenEstimationOverride] = Field(
+        default=None, alias="tokenEstimation"
+    )
+
+
+def generic_proxy_router_override(cfg: Optional[Config]) -> GenericProxyRouterOverride:
+    entry = plugin_entry("gpustack-generic-proxy-router", cfg)
+    if entry is None or not entry.config:
+        return GenericProxyRouterOverride()
+    try:
+        return GenericProxyRouterOverride.model_validate(entry.config)
+    except ValidationError as e:
+        # Field locations only: the error text embeds the rejected values,
+        # and startup logs the exception with its chain -- so the pydantic
+        # error is not attached as the cause either.
+        locations = ", ".join(
+            ".".join(str(part) for part in error["loc"]) for error in e.errors()
+        )
+        raise ValueError(
+            "Invalid gateway_plugin.gpustack-generic-proxy-router.config: "
+            f"unsupported or misspelled field(s): {locations}"
+        ) from None
+
+
+def token_estimation_config(cfg: Optional[Config]) -> Dict[str, Any]:
+    """The ``tokenEstimation`` defaultConfig keys, or nothing when unset.
+
+    The plugin measures by default (on, o200k_base, ratio 1.0), so a route
+    with a ``contextTokens`` / ``hasImage`` group needs nothing here; this
+    block is how an operator tunes the estimate or turns measurement off.
+    Its shape must reach the plugin exactly: ``tokenEstimation: null`` and
+    ``encoding: null`` are the plugin's off switch and are rendered as
+    explicit nulls rather than dropped, while an unset key stays out so the
+    plugin's default governs. Rendered when the router CR is written
+    (``generic_proxy_router_plugin``, at startup): the reconcile path only
+    touches ``aliasNameMapping``, so a change to config.yaml applies after
+    a restart.
+    """
+    override = generic_proxy_router_override(cfg)
+    if "token_estimation" not in override.model_fields_set:
+        return {}
+    token_estimation = override.token_estimation
+    if token_estimation is None:
+        return {"tokenEstimation": None}
+    block = token_estimation.model_dump(exclude_none=True, by_alias=True)
+    if (
+        "encoding" in token_estimation.model_fields_set
+        and token_estimation.encoding is None
+    ):
+        block["encoding"] = None
+    return {"tokenEstimation": block}
 
 
 def generic_proxy_router_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
@@ -655,6 +815,11 @@ def generic_proxy_router_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
             "videoRegexes": [dict(rule) for rule in async_video_regexes],
             "videoIdRewriteOnRouteNamePrefix": [model_route_ingress_prefix],
             "aliasNameMapping": {},
+            # The measurement behind the LB plugin's contextTokens / hasImage
+            # group conditions; absent when the operator set nothing, which
+            # leaves the plugin's defaults (and path-driven requests
+            # unmeasured).
+            **token_estimation_config(cfg),
         },
         defaultConfigDisable=False,
         failStrategy="FAIL_OPEN",
@@ -669,13 +834,22 @@ def generic_proxy_router_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
 
 def token_usage_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
     registry = get_gpustack_higress_registry(cfg=cfg)
+    if cfg.usage_ingest_enabled():
+        # Reports go to the usage-ingest process, off the server's event
+        # loop; the registry carries both the suffix the service name takes
+        # (static or dns) and the port the plugin must send to.
+        ingest_registry = get_usage_ingest_registry(cfg)
+        service_name = ingest_registry.get_service_name()
+        service_port = ingest_registry.port
+    else:
+        service_name, service_port = registry.get_service_name(), registry.port
     resource_name = "gpustack-token-usage"
     expected_spec = WasmPluginSpec(
         defaultConfig={
             'endpoint': {
                 "path": "/v2/usage/gateway-metrics",
-                "service_name": registry.get_service_name(),
-                "service_port": registry.port,
+                "service_name": service_name,
+                "service_port": service_port,
             },
             'header_add': {
                 GATEWAY_AUTH_TOKEN_HEADER: cfg.get_derived_gateway_token(),

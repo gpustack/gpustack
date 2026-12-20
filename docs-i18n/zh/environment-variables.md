@@ -52,6 +52,15 @@ GPUStack 支持通过多种环境变量进行配置。
 | --- | --- | --- | --- |
 | `GPUSTACK_DEBUG_ENABLE_TRACEMALLOC` | 启动时启用 Python 内存分配追踪。独立于 `--debug`；追踪会增加 CPU 和内存开销。修改后需要重启 GPUStack。 | `false` | Server 和 Worker |
 
+### 内置 Prometheus { #built-in-prometheus }
+
+| 变量 | 说明 | 默认值 | 适用对象 |
+| --- | --- | --- | --- |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_TIME` | 指标最长保留时间，例如 `90d`（`--storage.tsdb.retention.time`）。 | (empty) | Server |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_SIZE` | 指标存储空间上限，例如 `80GB`（`--storage.tsdb.retention.size`）。 | (empty) | Server |
+
+在 Server 容器上设置这些变量后重启容器。留空时不传递对应参数。如果同时设置两个上限，Prometheus 会按先达到的上限清理数据。请为预写日志和临时文件预留磁盘空间。
+
 ### 数据库配置 { #database-configuration }
 
 | 变量                   | 说明                                  | 默认值 | 适用对象 |
@@ -71,8 +80,9 @@ GPUStack 支持通过多种环境变量进行配置。
 | `GPUSTACK_PROXY_TIMEOUT_SECONDS`               | 代理推理请求的绝对最长时限，单位为秒。                                                                                                 | `1800`  | Server & Worker |
 | `GPUSTACK_LOG_STREAM_TIMEOUT_SECONDS` | 实时日志请求到 Worker 的总时长上限（秒），适用于模型实例、Benchmark 和 KV Cache。设为 `0` 可取消总时长上限；长时间无输出的空闲日志流仍受 `GPUSTACK_PROXY_TIMEOUT_SECONDS`（默认 `1800`）空闲超时限制。 | `GPUSTACK_PROXY_TIMEOUT_SECONDS` (默认为 `1800`) | Server |
 | `GPUSTACK_PROXY_TTFT_TIMEOUT_SECONDS`          | 等待流式响应首个数据块的兜底超时时间，单位为秒。由于包含排队和预填充阶段，应设置得足够宽裕。                             | `300`   | Server & Worker |
-| `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | 流式响应开始后，数据块之间允许的最长间隔，单位为秒。不适用于非流式响应，因为其响应体仅在结束时返回。 | `60`    | Server & Worker |
+| `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | 流式响应开始后，数据块之间允许的最长间隔，单位为秒。不适用于非流式响应，因为其响应体仅在结束时返回。部分后端在生成长工具调用参数期间不会输出任何数据，因此该值不宜过小；设为 `0` 可关闭此检查，仅保留 `GPUSTACK_PROXY_TIMEOUT_SECONDS` 总超时。 | `300`  | Server & Worker |
 | `GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS` | Higress 上游连接池的空闲超时时间，单位为秒。与请求持续时间无关：它回收空闲连接，不限制单个请求的时长。        | `3`     | Server          |
+| `GPUSTACK_TUNNEL_COALESCE_MS` | Worker 转发隧道会话的响应后、读取下一个数据块前的等待时间，单位为毫秒，使连续到达的数据块合并为一条隧道消息。流式响应每批最多增加相应的延迟；空闲之后的首个数据块不会被延迟。仅适用于隧道代理模式的 Worker。设为 `0` 可禁用。 | `5` | Worker |
 | `GPUSTACK_TCP_CONNECTOR_LIMIT`                 | HTTP 客户端 TCP 连接器的连接数限制。                                                                                                                             | `1000`  | Server & Worker |
 | `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | 启动时不再将 GPUStack 配置的端口范围写入 `/proc/sys/net/ipv4/ip_local_reserved_ports`。适用于主机已自行管理端口保留，或保留这些范围会耗尽临时端口池的情况。 | `false` | Worker |
 
@@ -122,6 +132,9 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | 新生成的 Worker 注册命令中使用的外部 OTLP/gRPC 接收端地址，格式为 `host:port`。启用 Server 追踪写入 API 时（包括使用内置 Tempo 时），GPUStack 会忽略此设置。 | — | Server |
 | `GPUSTACK_TRACE_QUERY_URL` | 部署详情查询 Trace 使用的 Tempo HTTP(S) 基础 URL。 | — | Server |
 | `GPUSTACK_LOG_OTLP_ENDPOINT` | 完整的 OTLP/HTTP 日志写入 URL，例如 `http://<collector-host>:4318/v1/logs`。设置后启用结构化日志上报。 | — | Server & Worker |
+| `GPUSTACK_LOG_QUERY_URL` | 通过 `GET /v2/system/logs` 与 `query_system_logs` 助手/MCP 工具查询已导出平台日志所使用的 Loki HTTP(S) 基础 URL。参见[系统健康与导出日志查询](user-guide/observability.md#system-health-and-exported-log-queries)。 | — | Server |
+| `GPUSTACK_LOG_QUERY_AUTHORIZATION` | HTTPS Loki 日志查询使用的 `Authorization` 请求头值。要求 `GPUSTACK_LOG_QUERY_URL` 使用 `https://`。 | — | Server |
+| `GPUSTACK_LOG_QUERY_CA_FILE` | 验证 HTTPS Loki 日志查询所使用的自定义 CA 证书包路径。要求 `GPUSTACK_LOG_QUERY_URL` 使用 `https://`。 | — | Server |
 | `GPUSTACK_LOG_REDACT_PATTERNS` | 由非空 RE2 正则表达式组成的 JSON 数组，用于掩码上报日志中的匹配内容。参见[对上报日志脱敏](user-guide/observability.md#redact-exported-logs)。 | `[]` | Server & Worker |
 
 ### 追踪存储配置 { #trace-storage-configuration }
@@ -174,6 +187,7 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 
 | 变量                                   | 说明                                                                                                                                                                                                                                                                                                                 | 默认值 | 适用对象 |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | ---------- |
+| `GPUSTACK_MODEL_CATALOG_SOURCE` | 指定内置目录和 OTA 官方目录使用的模型源。设为 `modelscope` 或 `huggingface` 可跳过连通性检查。设为 `auto` 时，仅当 Server 能访问 ModelScope 且无法访问 Hugging Face 时才使用 ModelScope。显式指定的 `--model-catalog-file` 优先于内置目录。 | `auto` | Server |
 | `GPUSTACK_BOOTSTRAP_WITH_EMBEDDED_SOURCES` | 使用内置内容启动所有内容类型（模型目录、社区后端、内置后端版本、缓存提供方），而不是使用已发布文档，因此不会从 OTA Server 获取任何内容。此设置仅决定初始状态：之后投入使用的内容类型仍保留其当前来源。适用于无法访问 OTA Server 的环境，或需要将内容固定为已安装版本的情况。 | `false` (`true` on a development build; an empty value counts as unset) | Server     |
 
 ### 调度器配置 { #scheduler-configuration }
@@ -258,7 +272,7 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_MODEL_HEALTH_CHECK_PATH`                        | 指定模型暴露的 HTTP 健康检查路径。                                                                                                                                                                                                                                                                  | (empty) | 模型          |
 | `GPUSTACK_MODEL_RUNTIME_UID`                              | 控制容器内运行进程的用户权限。                                                                                                                                                                                                                                                     | (empty) | 模型          |
 | `GPUSTACK_MODEL_RUNTIME_GID`                              | 控制容器内运行进程的用户组权限。                                                                                                                                                                                                                                                    | (empty) | 模型          |
-| `GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB`                     | 容器共享内存大小，单位为 GiB。                                                                                                                                                                                                                                                                                | `10.0`  | 模型          |
+| `GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB`                     | 容器共享内存（`/dev/shm`）大小，单位为 GiB。默认为 Worker 可分配内存的 50%（若容器设置了内存限制则同时不超过该限制的 50%，无法获取 Worker 内存时回退为 `10.0` GiB）。启用 host IPC 时（`GPUSTACK_HOST_IPC=true` 或挂载共享缓存服务时）此设置无效。 | `50% RAM` | 模型          |
 | `GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED`           | 为此模型启用推理健康检查。启用后，GPUStack 定期发送最小推理请求，验证模型是否正确响应。                                                                                                                                                             | `false` | 模型          |
 | `GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_INTERVAL`          | 推理健康检查间隔，单位为秒（最小值 `60`）。如果在此间隔内观察到近期成功的推理流量，则跳过主动检查。                                                                                                                                                            | `300`   | 模型          |
 | `GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_TIMEOUT`           | 每次定期推理健康检查请求的超时时间，单位为秒。SGLang PD 引擎角色默认为 25，其他情况默认为 15；显式设置的值优先。                                                                                                                                                        | `15/25` | 模型          |

@@ -100,6 +100,9 @@ trace_storage_services = S6Services(
         ],
     )
 )
+usage_ingest_services = S6Services(
+    S6Service("usage-ingest", ["usage_ingest_port"]),
+)
 
 
 def all_services() -> List[str]:
@@ -110,6 +113,7 @@ def all_services() -> List[str]:
         *observability_services.all_services(),
         *log_collection_services.all_services(),
         *trace_storage_services.all_services(),
+        *usage_ingest_services.all_services(),
     ]
 
 

@@ -1,0 +1,15 @@
+# Where a Hugging Face repository is on ModelScope, for clusters that reach
+# ModelScope only. hack/import_recipes.py finds most on its own: a model keeps
+# its name on ModelScope, so the same id is taken where it exists, and otherwise
+# the repository of that name an organization below aliases, else the most
+# downloaded one. What it cannot find (written by --modelscope-unresolved) is
+# mapped by hand, or by an agent, under `models`.
+
+# Hugging Face organization -> the ModelScope organization(s) its models are
+# published under.
+organizations:
+  zai-org: ZhipuAI
+
+# Hugging Face repository -> its ModelScope id, or null where ModelScope has no
+# copy.
+models: {}

@@ -197,6 +197,7 @@ class BenchmarkManager:
         # on re-enqueue so re-running the same
         # row arms it again.
         self._torn_down_ids = OrderedDict()
+        self._starting_benchmark_ids: Set[int] = set()
         self._worker_task = None
         self._active_benchmark_id = None
         self._active_benchmark_started_at = None
@@ -690,14 +691,19 @@ class BenchmarkManager:
             # an id — `_reap_deleted_active_benchmark` — can still name the
             # workload they have to delete. Dropped by `_stop_benchmark`.
             self._benchmark_by_id[benchmark.id] = benchmark
-            self._set_active_benchmark(benchmark.id)
-            patch_dict = {
-                "state": BenchmarkStateEnum.RUNNING,
-                "pid": process.pid,
-            }
-            if not await self._update_benchmark_state(
-                benchmark.id, **_execution_token(benchmark), **patch_dict
-            ):
+            self._mark_starting_benchmark(benchmark.id)
+            try:
+                self._set_active_benchmark(benchmark.id)
+                patch_dict = {
+                    "state": BenchmarkStateEnum.RUNNING,
+                    "pid": process.pid,
+                }
+                accepted = await self._update_benchmark_state(
+                    benchmark.id, **_execution_token(benchmark), **patch_dict
+                )
+            finally:
+                self._clear_starting_benchmark(benchmark.id)
+            if not accepted:
                 # A deleted or terminal run may be absent from the next poll.
                 # Tear it down here to release the worker's active run.
                 logger.info(
@@ -751,15 +757,17 @@ class BenchmarkManager:
             return False
 
         self._benchmark_by_id[benchmark.id] = benchmark
-        self._set_active_benchmark(benchmark.id)
+        self._mark_starting_benchmark(benchmark.id)
         accepted = False
         try:
+            self._set_active_benchmark(benchmark.id)
             accepted = await self._update_benchmark_state(
                 benchmark.id,
                 **_execution_token(benchmark),
                 state=BenchmarkStateEnum.RUNNING,
             )
         finally:
+            self._clear_starting_benchmark(benchmark.id)
             if not accepted and self._benchmark_by_id.get(benchmark.id) is benchmark:
                 self._stop_benchmark(benchmark)
         return True
@@ -961,6 +969,7 @@ class BenchmarkManager:
         self, benchmark_id: int, benchmark: Optional[Benchmark]
     ) -> Tuple[bool, Optional[dict]]:
         """Query the server to confirm whether the active execution ended."""
+        was_starting = self._is_starting_benchmark(benchmark_id)
         client = self._clientset.http_client.get_httpx_client()
         try:
             resp = client.get(f"/benchmarks/{benchmark_id}")
@@ -975,15 +984,25 @@ class BenchmarkManager:
 
         if not isinstance(result, dict) or "state" not in result:
             return False, None
-        still_running = (
-            result.get("state") == BenchmarkStateEnum.RUNNING
+        is_starting = was_starting or self._is_starting_benchmark(benchmark_id)
+        active_states = (
+            (
+                BenchmarkStateEnum.PENDING,
+                BenchmarkStateEnum.QUEUED,
+                BenchmarkStateEnum.RUNNING,
+            )
+            if is_starting
+            else (BenchmarkStateEnum.RUNNING,)
+        )
+        still_active = (
+            result.get("state") in active_states
             and result.get("worker_id") == self._worker_id
             and (
                 benchmark is None
                 or result.get("run_id") == getattr(benchmark, "run_id", None)
             )
         )
-        return (not still_running), result
+        return (not still_active), result
 
     def _finalize_reaped_benchmark(
         self, benchmark: Benchmark, result: Optional[dict]
@@ -2300,6 +2319,25 @@ class BenchmarkManager:
     def _is_torn_down(self, benchmark_id: int) -> bool:
         torn_down = getattr(self, "_torn_down_ids", None)
         return bool(torn_down and benchmark_id in torn_down)
+
+    def _mark_starting_benchmark(self, benchmark_id: int) -> None:
+        with self._get_teardown_lock():
+            starting = getattr(self, "_starting_benchmark_ids", None)
+            if starting is None:
+                starting = set()
+                self._starting_benchmark_ids = starting
+            starting.add(benchmark_id)
+
+    def _clear_starting_benchmark(self, benchmark_id: int) -> None:
+        with self._get_teardown_lock():
+            starting = getattr(self, "_starting_benchmark_ids", None)
+            if starting is not None:
+                starting.discard(benchmark_id)
+
+    def _is_starting_benchmark(self, benchmark_id: int) -> bool:
+        with self._get_teardown_lock():
+            starting = getattr(self, "_starting_benchmark_ids", None)
+            return bool(starting and benchmark_id in starting)
 
     def _clear_active_benchmark(self, benchmark_id: int):
         if self._active_benchmark_id == benchmark_id:

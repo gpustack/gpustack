@@ -101,7 +101,7 @@ helm repo add higress.io https://higress.io/helm-charts
 # Install higress-core (match the version pinned by the GPUStack chart)
 helm install higress higress.io/higress-core \
   --namespace higress-system --create-namespace \
-  --version 2.1.9
+  --version 2.2.8
 ```
 
 确认 IngressClass 可用，并且名称与 `gateway.ingressClassname` 一致：
@@ -298,7 +298,7 @@ worker:
 
 ### 从私有镜像仓库拉取镜像 { #pulling-images-from-a-private-registry }
 
-如需从私有镜像仓库拉取所有镜像，包括 GPUStack Server/Worker、higress-plugins 和内置 higress-core gateway/controller/pilot，请覆盖 `global.hub`。Helm 的全局值传播机制可让一个设置应用于所有镜像：
+如需从镜像同步的私有仓库拉取 GPUStack Server/Worker、higress-plugins 和内置 higress-core gateway/controller/pilot 镜像，请覆盖 `global.hub`：
 
 ```bash
 helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
@@ -308,7 +308,9 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
 
 `global.hub` 还会作为 `GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY` 传入 GPUStack Server，确保 vLLM、llama.cpp 等推理引擎镜像从相同仓库拉取。
 
-为提供拉取凭据，Chart 可以创建名为 `gpustack-image-pull-secret` 的 `docker-registry` Secret，并关联到所有 Pod：
+如果启用了 Promtail 或 Higress 内置的 Plugin Server，请[单独配置它们的私有镜像仓库](./air-gapped.md#optional-higress-images-for-helm)。
+
+为 GPUStack 工作负载提供拉取凭据时，Chart 可以创建名为 `gpustack-image-pull-secret` 的 `docker-registry` Secret：
 
 ```bash
 helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \

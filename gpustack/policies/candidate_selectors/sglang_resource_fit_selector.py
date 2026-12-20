@@ -2,12 +2,15 @@ import logging
 from collections import defaultdict
 from dataclasses import replace
 from typing import Dict, List, Optional, Tuple
-from transformers.utils import strtobool
 
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.base import ModelInstanceScheduleCandidate
 from gpustack.policies.resource_view import ResourceView
-from gpustack.policies.lookup_table import estimate_offloaded_lookup_bytes
+from gpustack.policies.lookup_table import (
+    LookupTableEstimate,
+    estimate_offloaded_lookup_tables,
+    format_lookup_table_message,
+)
 from gpustack.policies.candidate_selectors.base_candidate_selector import (
     EVENT_ACTION_AUTO_MULTI_WORKER_MULTI_GPU,
     EVENT_ACTION_AUTO_SINGLE_GPU,
@@ -18,7 +21,11 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
     RequestEstimateUsage,
     ScheduleCandidatesSelector,
 )
-from gpustack.policies.event_recorder.recorder import EventCollector, EventLevelEnum
+from gpustack.policies.event_recorder.recorder import (
+    EventCollector,
+    EventLevelEnum,
+    log_selector_info,
+)
 from gpustack.policies.utils import (
     get_computed_ram_claim,
     ListMessageBuilder,
@@ -48,7 +55,10 @@ from gpustack.utils.command import (
     find_int_parameter,
 )
 from gpustack.utils.unit import byte_to_gib, byte_to_mib
-from gpustack.utils.model_instance_workers import sglang_parallelism
+from gpustack.utils.model_instance_workers import (
+    sglang_parallelism,
+    sglang_speculative_algorithm,
+)
 
 
 def reserve_sglang_smg_ram(
@@ -167,11 +177,17 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         )
         ranks, _, dp_attention = sglang_parallelism(model.backend_parameters)
         if dp is not None:
-            dp = ranks
-        if dp_attention:
-            # For DP attention, it's using the TP group GPUs for data parallelism.
-            # So we don't need to consider DP size for GPU count calculation.
-            dp = None
+            # Legacy DPA reuses the TP group. With --attn-dp-size, --dp
+            # still describes independent groups of model weights.
+            attention_dp = find_int_parameter(
+                model.backend_parameters,
+                ["attn-dp-size", "attention-data-parallel-size"],
+            )
+            dp = (
+                None
+                if dp_attention and not attention_dp
+                else ranks // (attention_dp or 1)
+            )
 
         if tp or pp or dp:
             world_size = 1
@@ -228,40 +244,17 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             model.backend_parameters
         )
 
-        enable_mixed_chunk_param = find_parameter(
-            model.backend_parameters, ["enable-mixed-chunk"]
-        )
-        enable_mixed_chunk = (
-            strtobool(enable_mixed_chunk_param)
-            if enable_mixed_chunk_param is not None
-            else False
-        )
-
         nnodes = self._get_nnodes()
         if self._tp_size or self._pp_size:
             world_size = int(self._tp_size or 1) * int(self._pp_size or 1)
             if world_size % nnodes != 0:
                 raise ValueError(f"tp-size {world_size} must be divisible by nnodes")
 
-        _speculative_algorithm = find_parameter(
-            model.backend_parameters, ["speculative-algorithm"]
-        )
-        if self._pp_size and int(self._pp_size) > 1:
-            if _speculative_algorithm is not None or enable_mixed_chunk:
-                # We don't need to check overlap schedule. SGLang ignore this conflict and proceed.
-                # Ref: https://github.com/sgl-project/sglang/blob/64480ec7124b8c23d9560746ca20415bfaf97a8e/python/sglang/srt/server_args.py#L1548-L1553
-                raise ValueError(
-                    "Pipeline parallelism is not compatible with overlap schedule, speculative decoding, mixed chunked prefill."
-                )
-
         if self._dp_size and int(self._dp_size) > 1 and nnodes != 1:
             if not _enable_dp_attention:
                 raise ValueError(
                     "multi-node data parallel is not supported unless dp attention!"
                 )
-
-        if _speculative_algorithm is not None and enable_mixed_chunk:
-            raise ValueError("enable_mixed_chunk is required for speculative decoding")
 
         if message := self._check_tp_size_divisibility(self._tp_size):
             raise ValueError(message + " Consider adjusting your tp-size value.")
@@ -332,20 +325,24 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         # Initialize model parameters.
         await self._init_model_parameters(workers)
 
+        lookup_estimate = LookupTableEstimate()
         if self._is_diffusion:
             self._vram_claim = await estimate_diffusion_model_vram(
                 self._model, self._config.huggingface_token, workers
             )
         else:
             self.cal_mem_fraction_static(workers)
-            self._offloaded_ram = estimate_offloaded_lookup_bytes(
+            lookup_estimate = await estimate_offloaded_lookup_tables(
                 self._model,
                 self._pretrained_config,
+                self._config.huggingface_token,
+                workers,
                 backend_family=self._backend_family,
             )
+            self._offloaded_ram = lookup_estimate.ram_bytes
             estimate_kwargs = (
-                {"offloaded_weights": self._offloaded_ram}
-                if self._offloaded_ram
+                {"offloaded_weights": lookup_estimate.vram_bytes}
+                if lookup_estimate.vram_bytes
                 else {}
             )
             self._vram_claim = await estimate_model_vram(
@@ -357,15 +354,20 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         # are not modeled. Users can override the RAM claim if needed.
         self._ram_claim = get_model_ram_claim(self._model, self._offloaded_ram)
 
-        logger.info(
-            f"Calculated SGLang resource claim for model {self._model.readable_source}, "
-            f"VRAM claim: {self._vram_claim}, RAM claim: {self._ram_claim}"
+        log_selector_info(
+            logger,
+            "Calculated SGLang resource claim for model %s, VRAM claim: %s, RAM claim: %s",
+            self._model.readable_source,
+            self._vram_claim,
+            self._ram_claim,
         )
 
         default_msg_list = ListMessageBuilder(
             f"The model requires approximately {byte_to_gib(self._vram_claim)} GiB of VRAM"
             f"{f' and {byte_to_gib(self._ram_claim)} GiB of RAM' if self._ram_claim > 0 else ''}."
         )
+        if lookup_message := format_lookup_table_message(lookup_estimate, self._model):
+            default_msg_list.append(lookup_message)
         max_mem_fraction_static = (
             max(self._mem_fraction_static_by_gpu_type.values())
             if self._mem_fraction_static_by_gpu_type
@@ -402,6 +404,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             )
 
             candidates = candidate_func(workers)
+            if not self._is_diffusion:
+                candidates = [c for c in candidates if self._fits_parallelism(c)]
             if self._managed_sglang and candidates:
                 candidates = reserve_sglang_smg_ram(candidates, self)
                 if not candidates:
@@ -651,6 +655,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         Find single worker multi GPU candidates for SGLang.
         This function only handles automatic GPU selection.
         """
+        if self._gpu_count == 1:
+            return []
         candidates = []
 
         workers_by_gpu_type = group_workers_by_gpu_type(workers)
@@ -734,17 +740,14 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 gpu_sum += 1
                 vram_sum += vram_claim[gpu.index]
 
-                if not self._is_tp_size_divisible(gpu_sum):
+                if self._gpu_count and gpu_sum < self._gpu_count:
                     continue
-
-                if self._gpu_count and gpu_sum >= self._gpu_count:
-                    if vram_sum >= self._vram_claim:
-                        found_candidate = True
-                    # if self._gpu_count is set, cannot return more than gpu_count
-                    break
-
-                if (not self._gpu_count) and vram_sum >= self._vram_claim:
+                if vram_sum >= self._vram_claim and self._is_tp_size_divisible(
+                    self._tp_size if self._explicit_parallelism else gpu_sum
+                ):
                     found_candidate = True
+                    break
+                if self._gpu_count:
                     break
 
             if found_candidate:
@@ -909,7 +912,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
         # Loop through worker groups with the same number of GPUs.
         for gpu_count, worker_group in workers_by_gpu_count_dict.items():
-            if len(worker_group) < 2:
+            if len(worker_group) < 2 or not self._can_span_workers(gpu_count):
                 continue
 
             selected_workers: List[Worker] = []
@@ -950,8 +953,10 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                     for gpu in worker.status.gpu_devices
                 )
 
-                if not self._is_tp_size_divisible(gpu_count):
+                if len(selected_workers) < 2 or gpu_sum < self._gpu_count:
                     continue
+                if self._gpu_count and gpu_sum > self._gpu_count:
+                    break
 
                 if vram_sum >= self._vram_claim:
                     return [
@@ -1108,9 +1113,7 @@ class MemFractionStaticCalculator:
         self._dp_size, _, self._enable_dp_attention = sglang_parallelism(
             model.backend_parameters
         )
-        self._speculative_algorithm = find_parameter(
-            model.backend_parameters, ["speculative-algorithm"]
-        )
+        self._speculative_algorithm = sglang_speculative_algorithm(model)
         self._tp_size = (
             find_int_parameter(
                 model.backend_parameters, ["tp-size", "tensor-parallel-size", "tp"]
@@ -1394,7 +1397,7 @@ class MemFractionStaticCalculator:
         """
         Get the min GPU memory of input workers
         """
-        use_manual = bool(self._model.gpu_selector and self._model.gpu_selector.gpu_ids)
+        use_manual = bool(self._selected_gpu_indexes_by_gpu_type_and_worker)
         totals: List[int] = []
         for worker in workers:
             if not worker.status or not worker.status.gpu_devices:
@@ -1406,7 +1409,7 @@ class MemFractionStaticCalculator:
                 # Pre-selected GPU indexes for this worker when manual selection is used
                 selected = self._selected_gpu_indexes_by_gpu_type_and_worker.get(
                     self._gpu_type, {}
-                ).get(worker.name)
+                ).get(worker.name, [])
 
                 if selected and self._model.gpu_selector.gpus_per_replica:
                     allocatable = self._resource_view.allocatable(
@@ -1436,7 +1439,10 @@ class MemFractionStaticCalculator:
         cmp_list = [self._tp_size, self._select_tp_size]
         if (
             self._model.gpu_selector
-            and self._model.gpu_selector.gpu_ids
+            and (
+                self._model.gpu_selector.gpu_ids
+                or self._model.gpu_selector.label_selector
+            )
             and self._model.gpu_selector.gpus_per_replica
         ):
             cmp_list.append(self._model.gpu_selector.gpus_per_replica)

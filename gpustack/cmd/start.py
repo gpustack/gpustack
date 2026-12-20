@@ -6,14 +6,17 @@ import multiprocessing
 import os
 import sys
 from typing import Any, Dict
+from urllib.parse import urlsplit
 
 import yaml
+from pydantic_settings import EnvSettingsSource
 
 from gpustack.config.config import set_global_config
 from gpustack import envs
 from gpustack.extension import Plugin, iter_plugin_classes, resolve_version_info
 from gpustack.logging import setup_application_logging
 from gpustack.utils.envs import get_gpustack_env, get_gpustack_env_bool
+from gpustack.utils.task import run_asyncio
 from gpustack.worker.worker import Worker
 from gpustack.config import Config
 from gpustack.server.server import Server
@@ -246,6 +249,32 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         ),
     )
     server_group.add_argument(
+        "--usage-ingest-port",
+        type=int,
+        help="Port to bind the gateway usage-ingest service to.",
+        default=get_gpustack_env("USAGE_INGEST_PORT"),
+    )
+    server_group.add_argument(
+        "--usage-ingest-address",
+        type=str,
+        help=(
+            "host:port the gateway sends usage reports to when the ingest "
+            "service runs outside this host, e.g. a Kubernetes Service. Set "
+            "together with --gateway-mode incluster or external; the embedded "
+            "gateway uses the loopback service."
+        ),
+        default=get_gpustack_env("USAGE_INGEST_ADDRESS"),
+    )
+    server_group.add_argument(
+        "--disable-usage-ingest",
+        action=OptionalBoolAction,
+        help=(
+            "Serve gateway usage reports from the API server instead of the "
+            "dedicated usage-ingest service."
+        ),
+        default=get_gpustack_env_bool("DISABLE_USAGE_INGEST"),
+    )
+    server_group.add_argument(
         "--bootstrap-password",
         type=str,
         help="Initial password for the default admin user. Random by default.",
@@ -387,6 +416,17 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         default=get_gpustack_env("TRACE_QUERY_URL"),
     )
     server_group.add_argument(
+        "--log-query-url",
+        help=(
+            "Loki HTTP base URL for querying exported system logs. "
+            "Set GPUSTACK_LOG_QUERY_AUTHORIZATION for HTTPS authentication."
+        ),
+    )
+    server_group.add_argument(
+        "--log-query-ca-file",
+        help="Custom CA bundle for HTTPS Loki queries.",
+    )
+    server_group.add_argument(
         "--disable-builtin-observability",
         action=OptionalBoolAction,
         help="Disable embedded Grafana and Prometheus services.",
@@ -494,6 +534,12 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         type=str,
         help="The redirect URI configured in your OIDC application. This must be set to `<server-url>/auth/oidc/callback`.",
         default=get_gpustack_env("OIDC_REDIRECT_URI"),
+    )
+    server_group.add_argument(
+        "--oidc-pkce",
+        action=OptionalBoolAction,
+        help="Enable PKCE with S256 for OIDC login. Disabled by default.",
+        default=get_gpustack_env_bool("OIDC_PKCE"),
     )
     server_group.add_argument(
         "--oidc-skip-userinfo",
@@ -920,7 +966,7 @@ def run_server(cfg: Config):
     )
 
     try:
-        asyncio.run(server.start())
+        run_asyncio(server.start())
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     except Exception:
@@ -945,7 +991,7 @@ def load_config_from_yaml(yaml_file: str) -> Dict[str, Any]:
         return yaml.safe_load(file)
 
 
-def parse_args(args: argparse.Namespace) -> Config:
+def parse_args(args: argparse.Namespace, for_usage_ingest: bool = False) -> Config:
     config_data = {}
     if args.config_file:
         config_data.update(load_config_from_yaml(args.config_file))
@@ -955,6 +1001,24 @@ def parse_args(args: argparse.Namespace) -> Config:
     set_server_options(args, config_data)
     set_worker_options(args, config_data)
     _contribute_plugin_config(args, config_data)
+    if for_usage_ingest:
+        # Config.__init__ resolves the external-auth provider, which for OIDC
+        # fetches the discovery document over the network, and validates the
+        # TLS file settings. The ingest service authenticates reports with the
+        # derived gateway token over plain HTTP: it neither needs the
+        # provider nor should its startup depend on the IdP, and the TLS
+        # files the server mounts are not mounted in its pod.
+        for option in (
+            "oidc_issuer",
+            "saml_idp_server_url",
+            "cas_server_url",
+            "ssl_keyfile",
+            "ssl_certfile",
+            "ssl_ca_certfile",
+        ):
+            # None rather than absent, so an environment-provided value is
+            # overridden too.
+            config_data[option] = None
 
     try:
         cfg = Config(**config_data)
@@ -1006,7 +1070,57 @@ def set_common_options(args, config_data: dict):
         set_config_option(args, config_data, option)
 
 
+def _log_query_origin(url: str) -> tuple:
+    try:
+        parsed = urlsplit(url.strip())
+        default_port = 443 if parsed.scheme == "https" else 80
+        return parsed.scheme, parsed.hostname, parsed.port or default_port
+    except (AttributeError, ValueError):
+        raise ValueError("Invalid log_query_url") from None
+
+
+def _set_log_query_options(args: argparse.Namespace, config_data: dict) -> None:
+    # Keep each credential bound to the origin that supplied it. Explicit
+    # empty values override lower-priority settings, including BaseSettings.
+    security = ("log_query_authorization", "log_query_ca_file")
+    fields = ("log_query_url", *security)
+    settings = EnvSettingsSource(Config)
+    env = {
+        key: settings.get_field_value(Config.model_fields[key], key)[0]
+        for key in fields
+    }
+    cli = {key: getattr(args, key, None) for key in fields}
+    resolved = {}
+    credential_urls = {}
+    for source in (config_data, env, cli):
+        url = source.get("log_query_url")
+        if isinstance(url, str) and not url.strip():
+            resolved.update(dict.fromkeys(fields))
+            credential_urls.clear()
+            continue
+        if url is not None:
+            resolved["log_query_url"] = url
+        for key in security:
+            value = source.get(key)
+            if value is not None:
+                resolved[key] = None if value == "" else value
+                credential_urls[key] = resolved.get("log_query_url")
+
+    url = resolved.get("log_query_url")
+    for key, bound_url in credential_urls.items():
+        if (
+            url
+            and bound_url
+            and resolved[key]
+            and url != bound_url
+            and _log_query_origin(url) != _log_query_origin(bound_url)
+        ):
+            raise ValueError(f"Set or clear {key} when changing the Loki origin")
+    config_data.update(resolved)
+
+
 def set_server_options(args, config_data: dict):
+    _set_log_query_options(args, config_data)
     for option in Config.model_fields:
         if option.startswith('benchmark_archive_'):
             set_config_option(args, config_data, option)
@@ -1014,6 +1128,9 @@ def set_server_options(args, config_data: dict):
         "metrics_port",
         "database_port",
         "disable_metrics",
+        "usage_ingest_port",
+        "usage_ingest_address",
+        "disable_usage_ingest",
         "database_url",
         "redis_url",
         "disable_worker",
@@ -1046,6 +1163,7 @@ def set_server_options(args, config_data: dict):
         "oidc_client_id",
         "oidc_client_secret",
         "oidc_redirect_uri",
+        "oidc_pkce",
         "external_auth_post_logout_redirect_key",
         "oidc_skip_userinfo",
         "oidc_use_userinfo",

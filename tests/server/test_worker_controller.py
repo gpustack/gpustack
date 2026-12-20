@@ -1358,7 +1358,7 @@ async def test_worker_sync_locks_and_changes_whole_batch_before_single_save(
     async def probe(worker):
         worker.unreachable = False
 
-    async def save(service_workers):
+    async def save(service_workers, **_kwargs):
         assert service_workers == current
         assert all(
             not w.unreachable and w.state == WorkerStateEnum.READY for w in current
@@ -1831,3 +1831,119 @@ async def test_hybrid_worker_loss_withdraws_four_node_group_without_confirming_s
         if w.worker_id != worker_id
     ] == other
     assert updated.computed_resource_claim == instance.computed_resource_claim
+
+
+def test_managed_worker_unavailable_ignores_the_servers_own_downtime(monkeypatch):
+    """A stale heartbeat from before the server started is not a worker outage."""
+    from gpustack.utils import observation
+
+    worker = linux_nvidia_1_4090_24gx1()
+    worker.state = WorkerStateEnum.READY
+    worker.unreachable = False
+    worker.heartbeat_time = datetime.now(timezone.utc) - timedelta(seconds=600)
+    monkeypatch.setattr(
+        observation,
+        "_observation_started_at",
+        datetime.now(timezone.utc) - timedelta(seconds=30),
+    )
+
+    assert WorkerController._managed_worker_unavailable(worker) is False
+
+    monkeypatch.setattr(
+        observation,
+        "_observation_started_at",
+        datetime.now(timezone.utc) - timedelta(seconds=600),
+    )
+
+    assert WorkerController._managed_worker_unavailable(worker) is True
+
+
+@pytest.mark.parametrize(
+    "raw_status,expected",
+    [
+        (None, 0),
+        ("null", 0),
+        ("{bad json", 0),
+        ('{"gpu_devices": [{"index": 0}, {"index": 1}]}', 2),
+        ({"gpu_devices": [{"index": 0}]}, 1),
+        (SimpleNamespace(gpu_devices=[object(), object(), object()]), 3),
+    ],
+)
+def test_raw_gpu_device_count(raw_status, expected):
+    from gpustack.server.controllers import _raw_gpu_device_count
+
+    assert _raw_gpu_device_count(raw_status) == expected
+
+
+@pytest.mark.asyncio
+async def test_load_worker_pool_and_cluster_summary_counts():
+    from gpustack.server.controllers import (
+        _load_cluster_summary_counts,
+        _load_worker_pool_counts,
+    )
+
+    pool_res = MagicMock()
+    pool_res.all.return_value = [
+        WorkerStateEnum.READY,
+        WorkerStateEnum.NOT_READY,
+        WorkerStateEnum.READY,
+    ]
+    pool_session = AsyncMock()
+    pool_session.exec.return_value = pool_res
+    assert await _load_worker_pool_counts(pool_session, 1) == (3, 2)
+
+    worker_res = MagicMock()
+    worker_res.all.return_value = [
+        (WorkerStateEnum.READY, '{"gpu_devices": [{}, {}]}'),
+        (WorkerStateEnum.DELETING, "null"),
+    ]
+    model_res = MagicMock()
+    model_res.one.return_value = 4
+    cluster_session = AsyncMock()
+    cluster_session.exec.side_effect = [worker_res, model_res]
+    assert await _load_cluster_summary_counts(cluster_session, 1) == (2, 1, 2, 4)
+
+
+@pytest.mark.asyncio
+async def test_cluster_controller_sync_cluster_state_skips_docker_and_counts_cloud():
+    from gpustack.schemas.clusters import Cluster, ClusterProvider, ClusterStateEnum
+    from gpustack.server.controllers import ClusterController
+
+    controller = ClusterController.__new__(ClusterController)
+
+    # Docker / Kubernetes clusters return immediately without opening a DB session.
+    docker_cluster = Cluster(
+        id=1, name="d", provider=ClusterProvider.Docker, state=ClusterStateEnum.READY
+    )
+    with patch("gpustack.server.controllers.async_session") as mock_session:
+        await controller._sync_cluster_state(
+            Event(type=EventType.UPDATED, data=docker_cluster)
+        )
+        mock_session.assert_not_called()
+
+    # Cloud cluster with zero workers transitions to PENDING via COUNT(*).
+    cloud_cluster = Cluster(
+        id=2,
+        name="c",
+        provider=ClusterProvider.DigitalOcean,
+        state=ClusterStateEnum.READY,
+    )
+    count_res = MagicMock()
+    count_res.one.return_value = 0
+    session = AsyncMock()
+    session.exec.return_value = count_res
+    cm = AsyncMock()
+    cm.__aenter__.return_value = session
+    cm.__aexit__.return_value = False
+    update_mock = AsyncMock()
+
+    with (
+        patch("gpustack.server.controllers.async_session", return_value=cm),
+        patch.object(Cluster, "one_by_id", AsyncMock(return_value=cloud_cluster)),
+        patch.object(Cluster, "update", update_mock),
+    ):
+        await controller._sync_cluster_state(
+            Event(type=EventType.UPDATED, data=cloud_cluster)
+        )
+    assert cloud_cluster.state == ClusterStateEnum.PENDING
+    update_mock.assert_awaited_once_with(session=session, auto_commit=True)

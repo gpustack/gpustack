@@ -886,7 +886,7 @@ class TestProxyLatency:
     """Test proxy latency characteristics."""
 
     @pytest.mark.asyncio
-    async def test_latency_distribution(self):
+    async def test_latency_distribution(self) -> None:
         """Test distribution of request latencies."""
         # Setup WebSocket server
         message_handler = MessageServerHandler(
@@ -899,16 +899,12 @@ class TestProxyLatency:
         )
 
         # Setup HTTP proxy server
+        get_manager = message_handler.get_connection_manager_by_ip_in_cidr
         proxy_server = HTTPSProxyServer(
             host="127.0.0.1",
             port=0,
-            connection_manager_getter=message_handler.get_connection_manager_by_ip_in_cidr,
+            connection_manager_getter=get_manager,
         )
-        proxy_task = asyncio.create_task(proxy_server.start())
-        await asyncio.sleep(0.5)
-
-        proxy_addr = proxy_server.server.sockets[0].getsockname()
-        proxy_host, proxy_port = proxy_addr[0], proxy_addr[1]
 
         # Start test HTTP server
         async def handle_request(reader, writer):
@@ -933,58 +929,53 @@ class TestProxyLatency:
             client_id=uuid.uuid4(),
             cidrs=["127.0.0.1/32"],
         )
-        client_task = asyncio.create_task(client.run())
-
-        await asyncio.sleep(0.5)
-
-        # Measure latencies
         url = f"http://127.0.0.1:{test_port}/"
-        connector = aiohttp.TCPConnector(limit=10)
-        num_requests = 50
 
-        async with aiohttp.ClientSession(
-            proxy=f"http://{proxy_host}:{proxy_port}", connector=connector
-        ) as session:
+        async def make_request(session: aiohttp.ClientSession) -> float:
+            start = time.perf_counter()
+            async with session.get(url) as resp:
+                assert resp.status == 200
+                await resp.read()
+            return time.perf_counter() - start
 
-            async def make_request():
-                req_start = time.time()
-                async with session.get(
-                    url, timeout=aiohttp.ClientTimeout(total=10)
-                ) as resp:
-                    await resp.text()
-                return time.time() - req_start
-
-            tasks = [make_request() for _ in range(num_requests)]
-            latencies = await asyncio.gather(*tasks)
-
-        # Cleanup
-        client_task.cancel()
+        # Match each batch to the connector limit so pool wait time is excluded.
+        # With 25 batches, a single event loop pause affects at most 4% of samples.
+        concurrency = 10
+        num_batches = 25
+        latencies = []
+        proxy_task = asyncio.create_task(proxy_server.start())
+        client_task = asyncio.create_task(client.run())
         try:
-            await client_task
-        except asyncio.CancelledError:
-            pass
+            async with asyncio.timeout(10):
+                while proxy_server.server is None or get_manager("127.0.0.1") is None:
+                    await asyncio.sleep(0.01)
 
-        proxy_task.cancel()
-        try:
-            await proxy_task
-        except asyncio.CancelledError:
-            pass
-
-        await proxy_server.stop()
-        test_server.close()
-        await test_server.wait_closed()
-
-        ws_task.cancel()
-        try:
+            proxy_host, proxy_port = proxy_server.server.sockets[0].getsockname()
+            async with aiohttp.ClientSession(
+                proxy=f"http://{proxy_host}:{proxy_port}",
+                connector=aiohttp.TCPConnector(limit=concurrency, force_close=True),
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as session:
+                for _ in range(num_batches):
+                    batch = [make_request(session) for _ in range(concurrency)]
+                    latencies.extend(await asyncio.gather(*batch))
+        finally:
+            client_task.cancel()
+            proxy_task.cancel()
+            await asyncio.gather(client_task, proxy_task, return_exceptions=True)
+            await proxy_server.stop()
+            test_server.close()
+            await test_server.wait_closed()
+            ws_server.should_exit = True
             await ws_task
-        except asyncio.CancelledError:
-            pass
 
         # Calculate statistics
-        avg_latency = sum(latencies) / len(latencies) * 1000
-        p50_latency = sorted(latencies)[int(len(latencies) * 0.5)] * 1000
-        p95_latency = sorted(latencies)[int(len(latencies) * 0.95)] * 1000
-        max_latency = max(latencies) * 1000
+        latencies.sort()
+        num_requests = len(latencies)
+        avg_latency = sum(latencies) / num_requests * 1000
+        p50_latency = latencies[int(num_requests * 0.5)] * 1000
+        p95_latency = latencies[int(num_requests * 0.95)] * 1000
+        max_latency = latencies[-1] * 1000
 
         print(f"\n[Test] Latency Statistics ({num_requests} requests):")
         print(f"[Test] Average: {avg_latency:.2f}ms")

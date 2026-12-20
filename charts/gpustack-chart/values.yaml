@@ -173,6 +173,36 @@ server:
     size: 100Gi
   apiPort: 30080
   metricsPort: 10161
+  usageIngest:
+    # Run the gateway's usage-report ingest service (`gpustack serve-usage`)
+    # as its own Deployment. Usage accounting then runs on its own core
+    # instead of the server pod's event loop, which under high request rates
+    # is what makes the server's probes time out and the pod restart (the
+    # gpustack/gpustack#6979 failure mode on Kubernetes). The server points
+    # the gateway's token-usage plugin at this Service instead of its own API
+    # port; the API server keeps the endpoint as a fallback.
+    #
+    # Off by default: the existing behaviour, where reports go to the API
+    # port, is unchanged unless this is set.
+    enabled: false
+    replicas: 1
+    port: 30081
+    # Files the ingest pod may need that the image does not carry, e.g. a CA
+    # bundle for an external database: `extraVolumes` as for the server pod,
+    # `extraVolumeMounts` where to mount them. The server's TLS settings do
+    # not reach this pod -- it serves plain HTTP -- so its own mounts are not
+    # needed here.
+    extraVolumes: []
+    extraVolumeMounts: []
+    # The service parses reports and writes them to the database every few
+    # seconds; it carries no request path. Sized for that, not for inference.
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1024Mi
   # Shared initial admin password across server replicas. Creates a Secret so
   # every replica bootstraps the same admin password behind the load balancer.
   # Only needed for multi-replica (HA) setups; single-node installs generate a
@@ -307,6 +337,12 @@ higress-core:
     ingressClass: higress
     # GPUStack manages its own plugin server; disable the built-in one
     enablePluginServer: false
+    # GPUStack configures routes through Ingress resources.
+    enableGatewayAPI: false
+    o11y:
+      promtail:
+        image:
+          repository: higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/promtail
     # `hub` is inherited from the top-level `global.hub` via Helm's
     # global-values propagation. Override here only when higress images
     # live in a different registry than the rest of GPUStack.
@@ -349,6 +385,8 @@ higress-core:
   pilot:
     hub: ""
     image: gpustack/mirrored-higress-pilot
+  pluginServer:
+    hub: higress-registry.cn-hangzhou.cr.aliyuncs.com
 higressPlugins:
   # Number of higress-plugins deployment replicas.
   replicas: 1

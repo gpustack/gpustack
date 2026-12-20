@@ -645,3 +645,136 @@ def test_frozen_run_command_falls_back_to_pd_template_variables_without_injectio
     ]
     server._pd_injection.assert_called_once_with(port=8080)
     server._pd_template_variables.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("mode_name", "router_backend"),
+    [
+        ("sglang-mooncake", "SGLang Router"),
+        ("vllm-nixl", "vLLM Router"),
+    ],
+)
+def test_project_pd_execution_synthesizes_managed_router_when_omitted_from_spec(
+    mode_name, router_backend
+):
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+    from gpustack.worker.pd_execution import project_pd_execution_model
+
+    spec = {
+        "name": "pd-no-router",
+        "source": "local_path",
+        "local_path": "/models/qwen",
+        "backend": "SGLang" if mode_name.startswith("sglang") else "vLLM",
+        "replicas": 1,
+        "disaggregation": {"mode": mode_name},
+        "roles": [
+            {"name": "prefill", "replicas": 1},
+            {"name": "decode", "replicas": 1},
+        ],
+    }
+    live = ModelPublic.model_validate(
+        {
+            **spec,
+            "id": 10,
+            "created_at": "2026-11-01T00:00:00Z",
+            "updated_at": "2026-11-01T00:00:00Z",
+        }
+    )
+    config = PDExecutionConfig(
+        revision=1,
+        spec=spec,
+        plan={
+            "mode": mode_name,
+            "topology": "pd",
+            "router": router_backend,
+            "recipe_revision": 1,
+            "catalog_digest": "sha256:test",
+            "mode_spec": get_pd_mode(mode_name).model_dump(mode="json"),
+            "roles": {
+                "prefill": {
+                    "backend": spec["backend"],
+                    "image_name": "example/engine:1",
+                    "command_source": "recipe",
+                },
+                "decode": {
+                    "backend": spec["backend"],
+                    "image_name": "example/engine:1",
+                    "command_source": "recipe",
+                },
+                "router": {
+                    "backend": router_backend,
+                    "image_name": "example/router:1",
+                    "command_source": "recipe",
+                    "entrypoint": ["python3", "-m", "router"],
+                    "required_args": ["--port", "{{port}}"],
+                    "env": {"ROUTER_MODE": mode_name},
+                },
+            },
+        },
+    )
+
+    projected = project_pd_execution_model(live, config)
+
+    roles = {role.name: role for role in projected.roles}
+    assert set(roles) == {"prefill", "decode", "router"}
+    assert roles["router"].replicas == 1
+    assert roles["router"].backend == router_backend
+    assert roles["router"].image_name == "example/router:1"
+    assert projected._frozen_pd_mode.router.image == "example/router:1"
+    assert projected._frozen_pd_mode.router.command == [
+        "python3",
+        "-m",
+        "router",
+        "--port",
+        "{{port}}",
+    ]
+    assert [role.name for role in live.roles] == ["prefill", "decode"]
+
+
+def test_project_pd_execution_still_rejects_omitted_user_provided_router():
+    from gpustack.worker.pd_execution import project_pd_execution_model
+
+    spec = {
+        "name": "custom-no-router",
+        "source": "local_path",
+        "local_path": "/models/qwen",
+        "backend": "Custom",
+        "replicas": 1,
+        "disaggregation": {"mode": "custom"},
+        "roles": [
+            {"name": "prefill", "replicas": 1},
+            {"name": "decode", "replicas": 1},
+        ],
+    }
+    live = ModelPublic.model_validate(
+        {
+            **spec,
+            "id": 11,
+            "created_at": "2026-11-01T00:00:00Z",
+            "updated_at": "2026-11-01T00:00:00Z",
+        }
+    )
+    config = PDExecutionConfig(
+        revision=1,
+        spec=spec,
+        plan={
+            "mode": "custom",
+            "topology": "pd",
+            "router": "Custom",
+            "recipe_revision": 1,
+            "catalog_digest": "sha256:test",
+            "mode_spec": {
+                "name": "custom",
+                "roles": {"prefill": {}, "decode": {}},
+                "router": {"protocol": "user_provided"},
+            },
+            "roles": {
+                "prefill": {"backend": "Custom", "command_source": "role"},
+                "decode": {"backend": "Custom", "command_source": "role"},
+                "router": {"backend": "Custom", "command_source": "role"},
+            },
+        },
+    )
+
+    with pytest.raises(ValueError, match="does not cover the saved deployment roles"):
+        project_pd_execution_model(live, config)

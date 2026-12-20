@@ -376,7 +376,7 @@ async def test_create_or_update_accumulates_image_units(monkeypatch):
 
     existing = usage(4, 4 * 1024 * 1024)
 
-    async def fake_one_by_fields(session, fields):
+    async def fake_one_by_fields(session, fields, **kwargs):
         return existing
 
     monkeypatch.setattr(ModelUsage, "one_by_fields", fake_one_by_fields)
@@ -389,6 +389,296 @@ async def test_create_or_update_accumulates_image_units(monkeypatch):
     assert existing.image_count == 5
     assert existing.image_pixel_count == 4 * 1024 * 1024 + 512 * 512
     assert existing.request_count == 2
+
+
+@pytest.mark.asyncio
+async def test_create_or_update_locks_rollup_row_before_incrementing(monkeypatch):
+    """The API server and the usage-ingest service each flush their own buffer
+    into the same rollup row, so the read that precedes the increment must
+    hold the row lock for the transaction."""
+    existing = ModelUsage(
+        model_id=7,
+        model_name="qwen3-0.6b",
+        user_id=2,
+        model_route_id=21,
+        date=date(2023, 11, 14),
+        prompt_token_count=1,
+        completion_token_count=1,
+        prompt_cached_token_count=0,
+        request_count=1,
+    )
+    calls = []
+
+    async def fake_one_by_fields(session, fields, **kwargs):
+        calls.append(kwargs)
+        return existing
+
+    monkeypatch.setattr(ModelUsage, "one_by_fields", fake_one_by_fields)
+    monkeypatch.setattr(ModelUsage, "save", AsyncMock())
+
+    incoming = ModelUsage(
+        model_id=7,
+        model_name="qwen3-0.6b",
+        user_id=2,
+        model_route_id=21,
+        date=date(2023, 11, 14),
+        prompt_token_count=10,
+        completion_token_count=5,
+        prompt_cached_token_count=0,
+        request_count=1,
+    )
+    await create_or_update_model_usage(MagicMock(), incoming, auto_commit=False)
+
+    assert calls == [{"for_update": True}]
+    assert existing.prompt_token_count == 11
+    assert existing.request_count == 2
+
+
+def _lock_session(dialect: str) -> MagicMock:
+    session = MagicMock()
+    session.get_bind.return_value.dialect.name = dialect
+    session.execute = AsyncMock()
+    # A real Result is sync after the awaited execute(); an AsyncMock child
+    # would be a coroutine.
+    session.execute.return_value = MagicMock()
+    session.execute.return_value.scalar.return_value = 1
+    session.rollback = AsyncMock()
+    return session
+
+
+def _engine(dialect: str, acquired: int = 1) -> SimpleNamespace:
+    connection = MagicMock()
+    connection.execute = AsyncMock()
+    connection.execute.return_value = MagicMock()
+    connection.execute.return_value.scalar.return_value = acquired
+    connection.commit = AsyncMock()
+    connection.close = AsyncMock()
+    connection.invalidate = AsyncMock()
+    engine = MagicMock()
+    engine.dialect.name = dialect
+    engine.connect = AsyncMock(return_value=connection)
+    return SimpleNamespace(engine=engine, connection=connection)
+
+
+def _db_error(errno=None, sqlstate=None, message="db error") -> Exception:
+    error = RuntimeError(message)
+    error.errno = errno
+    error.sqlstate = sqlstate
+    return error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dialect", ["mysql", "postgresql", "sqlite"])
+async def test_mysql_rollup_lock_needs_a_dedicated_connection(dialect, monkeypatch):
+    """MySQL's named lock belongs to a connection, so it is taken on one the
+    caller keeps; other dialects never open a second connection."""
+    from gpustack.server import metrics_collector as mc
+
+    fake = _engine(dialect)
+    monkeypatch.setattr(mc.db, "engine", fake.engine)
+
+    assert await mc.acquire_mysql_rollup_lock(False) is None
+    fake.engine.connect.assert_not_awaited()
+
+    lock_connection = await mc.acquire_mysql_rollup_lock(True)
+    await mc.release_rollup_lock(lock_connection)
+
+    if dialect == "mysql":
+        # Taken on that one connection, its transaction committed before the
+        # session is bound so the session owns the one its commit ends, then
+        # released cleanly and returned to the pool.
+        assert lock_connection is fake.connection
+        lock_sql = [
+            str(call.args[0]) for call in fake.connection.execute.await_args_list
+        ]
+        assert [s.split("(")[0].strip() for s in lock_sql] == [
+            "SELECT GET_LOCK",
+            "SELECT RELEASE_LOCK",
+        ]
+        assert fake.connection.commit.await_count == 2
+        fake.connection.close.assert_awaited_once()
+        fake.connection.invalidate.assert_not_awaited()
+    else:
+        assert lock_connection is None
+        fake.engine.connect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_release_retires_the_connection_when_the_lock_is_not_released(
+    monkeypatch,
+):
+    """A connection that may still hold the named lock must never go back to
+    the pool; closing it ends the lock."""
+    from gpustack.server import metrics_collector as mc
+
+    fake = _engine("mysql")
+    monkeypatch.setattr(mc.db, "engine", fake.engine)
+    lock_connection = await mc.acquire_mysql_rollup_lock(True)
+    # RELEASE_LOCK on this connection now reports the lock as not held.
+    fake.connection.execute.return_value.scalar.return_value = 0
+
+    await mc.release_rollup_lock(lock_connection)
+
+    fake.connection.invalidate.assert_awaited_once()
+    fake.connection.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_release_retires_the_connection_when_cancellation_hits_mid_release(
+    monkeypatch,
+):
+    """A cancellation during RELEASE_LOCK or its commit bypasses ``except
+    Exception``; the lock-owning connection must still be retired."""
+    from gpustack.server import metrics_collector as mc
+
+    fake = _engine("mysql")
+    fake.connection.execute.side_effect = asyncio.CancelledError()
+    monkeypatch.setattr(mc.db, "engine", fake.engine)
+
+    with pytest.raises(asyncio.CancelledError):
+        await mc.release_rollup_lock(fake.connection)
+    fake.connection.invalidate.assert_awaited_once()
+    fake.connection.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_session_rollup_lock_follows_the_dialect():
+    """The transaction-scoped advisory lock runs on the flush session for
+    PostgreSQL and openGauss, and nowhere else."""
+    from gpustack.server import metrics_collector as mc
+
+    postgres = _lock_session("postgresql")
+    await mc.acquire_session_rollup_lock(postgres)
+    sql = [str(call.args[0]) for call in postgres.execute.await_args_list]
+    assert len(sql) == 1 and "pg_advisory_xact_lock" in sql[0]
+
+    for dialect in ("mysql", "sqlite"):
+        session = _lock_session(dialect)
+        await mc.acquire_session_rollup_lock(session)
+        session.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_contended_rollup_lock_fails_the_flush_instead_of_skipping_it(
+    monkeypatch,
+):
+    """Writing without the lock is exactly the double-insert window the lock
+    closes, so a timeout must surface to the caller, which re-buffers."""
+    from gpustack.server import metrics_collector as mc
+
+    fake = _engine("mysql", acquired=0)
+    monkeypatch.setattr(mc.db, "engine", fake.engine)
+
+    with pytest.raises(mc.RollupLockContendedError, match="timed out"):
+        await mc.acquire_mysql_rollup_lock(True)
+    fake.connection.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dialect", ["mysql", "postgresql"])
+async def test_rollup_lock_missing_function_degrades_to_a_warning(
+    dialect, caplog, monkeypatch
+):
+    """A database without the named-lock function must keep metering with the
+    row lock alone rather than fail every flush."""
+    from gpustack.server import metrics_collector as mc
+
+    with caplog.at_level("WARNING", logger="gpustack.server.metrics_collector"):
+        if dialect == "mysql":
+            fake = _engine("mysql")
+            fake.connection.execute.side_effect = _db_error(
+                errno=1305, message="FUNCTION does not exist"
+            )
+            monkeypatch.setattr(mc.db, "engine", fake.engine)
+            assert await mc.acquire_mysql_rollup_lock(True) is None
+            fake.connection.close.assert_awaited_once()
+        else:
+            session = _lock_session("postgresql")
+            session.execute.side_effect = _db_error(
+                sqlstate="42883", message="unrecognized function"
+            )
+            await mc.acquire_session_rollup_lock(session)
+            # The rejected statement aborted the transaction; the flush that
+            # follows cannot run inside it.
+            session.rollback.assert_awaited_once()
+
+    assert "flushing without it" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dialect", ["mysql", "postgresql"])
+async def test_rollup_lock_errors_other_than_a_missing_function_propagate(
+    dialect, monkeypatch
+):
+    """A lock timeout, a deadlock or a lost connection must fail the flush so
+    it is retried; only the absence of the function may downgrade it."""
+    from gpustack.server import metrics_collector as mc
+
+    if dialect == "mysql":
+        fake = _engine("mysql")
+        fake.connection.execute.side_effect = _db_error(
+            errno=1205, message="lock wait timeout"
+        )
+        monkeypatch.setattr(mc.db, "engine", fake.engine)
+        with pytest.raises(RuntimeError):
+            await mc.acquire_mysql_rollup_lock(True)
+        fake.connection.close.assert_awaited_once()
+    else:
+        session = _lock_session("postgresql")
+        session.execute.side_effect = _db_error(
+            sqlstate="55P03", message="lock not available"
+        )
+        with pytest.raises(RuntimeError):
+            await mc.acquire_session_rollup_lock(session)
+        session.rollback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_lock_connection_is_retired_when_cancellation_hits_after_get_lock(
+    monkeypatch,
+):
+    """Cancellation is a BaseException: it must not leak a connection that
+    holds the named lock into the pool."""
+    from gpustack.server import metrics_collector as mc
+
+    fake = _engine("mysql")
+    fake.connection.commit.side_effect = asyncio.CancelledError()
+    monkeypatch.setattr(mc.db, "engine", fake.engine)
+
+    with pytest.raises(asyncio.CancelledError):
+        await mc.acquire_mysql_rollup_lock(True)
+    fake.connection.invalidate.assert_awaited_once()
+    fake.connection.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_flush_puts_the_drained_batch_back(monkeypatch, caplog):
+    """The flush drains the buffers before writing. A cancellation at shutdown
+    does not go through ``except Exception``, so without re-buffering there
+    the batch would be gone before the shutdown accounting counts it."""
+    from gpustack.server import metrics_collector as mc
+
+    async def cancelled_store(rollups, details):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(mc, "store_usage_metrics", cancelled_store)
+    metric = ModelUsageMetrics(model="qwen3-0.6b", model_id=1, user_id=2, input_token=1)
+    async with mc.gateway_buffers_lock:
+        mc.gateway_details_buffer.clear()
+        mc.gateway_metrics_buffer.clear()
+    try:
+        await mc.accumulate_gateway_metrics([metric])
+        with caplog.at_level("WARNING", logger="gpustack.server.metrics_collector"):
+            with pytest.raises(asyncio.CancelledError):
+                await mc.flush_gateway_metrics()
+        async with mc.gateway_buffers_lock:
+            assert len(mc.gateway_details_buffer) == 1
+            assert len(mc.gateway_metrics_buffer) == 1
+    finally:
+        async with mc.gateway_buffers_lock:
+            mc.gateway_details_buffer.clear()
+            mc.gateway_metrics_buffer.clear()
+    assert "re-buffering" in caplog.text
 
 
 def test_accumulate_different_keys():
@@ -647,7 +937,7 @@ async def test_create_or_update_refreshes_route_name_on_rename(monkeypatch):
         request_count=1,
     )
 
-    async def fake_one_by_fields(session, fields):
+    async def fake_one_by_fields(session, fields, **kwargs):
         return existing
 
     monkeypatch.setattr(ModelUsage, "one_by_fields", fake_one_by_fields)
@@ -699,7 +989,7 @@ async def test_create_or_update_preserves_route_name_when_incoming_is_null(
         request_count=1,
     )
 
-    async def fake_one_by_fields(session, fields):
+    async def fake_one_by_fields(session, fields, **kwargs):
         return existing
 
     monkeypatch.setattr(ModelUsage, "one_by_fields", fake_one_by_fields)
@@ -826,6 +1116,9 @@ def test_store_usage_metrics_loads_lora_base_model_by_id(monkeypatch):
         async def __aexit__(self, *exc):
             return False
 
+        def get_bind(self):
+            return SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
+
         async def commit(self):
             pass
 
@@ -837,7 +1130,7 @@ def test_store_usage_metrics_loads_lora_base_model_by_id(monkeypatch):
 
     monkeypatch.setattr(
         "gpustack.server.metrics_collector.async_session",
-        lambda: _FakeSession(),
+        lambda bind=None: _FakeSession(),
     )
 
     model_query = AsyncMock(return_value=[])

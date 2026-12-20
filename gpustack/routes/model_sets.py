@@ -2,7 +2,9 @@ import math
 from typing import List, Optional
 from fastapi import APIRouter, Query
 from gpustack.api.exceptions import NotFoundException
-from gpustack.schemas.common import PaginatedList, Pagination
+from gpustack.api.tenant import assert_cluster_visible, tenant_list_conditions
+from gpustack.schemas.clusters import Cluster
+from gpustack.schemas.common import DatabaseId, PaginatedList, Pagination
 from gpustack.schemas.gpu_devices import GPUDevice
 from gpustack.server.catalog import (
     ModelSetPublic,
@@ -15,7 +17,10 @@ from gpustack.schemas.catalog_source import (
     CatalogSource,
     normalize_catalog_yaml,
 )
-from gpustack.server.deps import ListParamsDep, SessionDep
+from gpustack.routes.recipes import viewing_org
+from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
+from gpustack.server.catalog_recipes import inline_recipe_fields
+from gpustack.server.recipes import catalog_with_recipes
 from gpustack.server.sources.routes import SourceConfigSpec
 from gpustack.utils.search import rank_matches
 from gpustack.schemas.model_sets import ModelSpec
@@ -30,17 +35,23 @@ CATALOG_SOURCE_SPEC = SourceConfigSpec(
     normalize=normalize_catalog_yaml,
     builtin_name=BUILTIN_CATALOG_SOURCE_NAME,
     custom_name=CUSTOM_CATALOG_SOURCE_NAME,
+    derived_fields=inline_recipe_fields,
 )
 
 
 @router.get("", response_model=PaginatedList[ModelSetPublic])
 async def get_model_sets(
     session: SessionDep,
+    ctx: TenantContextDep,
     params: ListParamsDep,
     search: str = None,
+    include_recipes: bool = False,
     categories: Optional[List[str]] = Query(None, description="Filter by categories."),
 ):
+    # Clients deploying by numeric set ID cannot deploy recipe-only cards.
     model_sets = await list_catalog_model_sets(session)
+    if include_recipes:
+        model_sets = await catalog_with_recipes(session, model_sets, viewing_org(ctx))
 
     if search:
         # Matching ignores separators, which admits loose matches; ranking by
@@ -90,9 +101,10 @@ async def get_model_sets(
 @router.get("/{id}/specs", response_model=PaginatedList[ModelSpec])
 async def get_model_specs(
     session: SessionDep,
+    ctx: TenantContextDep,
     id: int,
     params: ListParamsDep,
-    cluster_id: Optional[int] = Query(
+    cluster_id: Optional[DatabaseId] = Query(
         None, description="Filter specs compatible with the given cluster ID."
     ),
 ):
@@ -101,9 +113,15 @@ async def get_model_specs(
         raise NotFoundException(message="Model set not found")
 
     fields = {}
-    if cluster_id:
+    if cluster_id is not None:
+        cluster = await Cluster.one_by_id(session, cluster_id)
+        assert_cluster_visible(ctx, cluster)
+        if cluster.deleted_at is not None:
+            raise NotFoundException(message="Cluster not found")
         fields["cluster_id"] = cluster_id
-    gpus = await GPUDevice.all_by_fields(session, fields)
+    gpus = await GPUDevice.all_by_fields(
+        session, fields, extra_conditions=tenant_list_conditions(ctx, GPUDevice)
+    )
     specs = filter_specs_by_gpu(gpus or [], specs)
 
     count = len(specs)

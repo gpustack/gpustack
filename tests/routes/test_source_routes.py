@@ -26,6 +26,7 @@ from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.auth import get_admin_user
+from gpustack.api.tenant import get_tenant_context
 from gpustack.api.exceptions import (
     BadRequestException,
     NotFoundException,
@@ -288,7 +289,11 @@ async def _catalog_materialized(session) -> dict:
 class TestCatalogSourceConfig:
     @pytest_asyncio.fixture
     async def session(self):
-        async with _make_source_session(CatalogSource, CatalogModelEntry) as session:
+        # The model-set list joins deployment recipes, which read the backend
+        # versions GPUStack runs.
+        async with _make_source_session(
+            CatalogSource, CatalogModelEntry, InferenceBackend, RunnerOverrideEntry
+        ) as session:
             yield session
 
     @pytest.mark.asyncio
@@ -307,6 +312,10 @@ class TestCatalogSourceConfig:
         app = FastAPI()
         app.include_router(model_sets.router, prefix="/v2/model-sets")
         app.dependency_overrides[get_session] = lambda: session
+        # The catalog as an admin acting in no Org reads it.
+        app.dependency_overrides[get_tenant_context] = lambda: SimpleNamespace(
+            current_principal_id=None, user=None
+        )
         if source_type == SourceTypeEnum.URL:
             _install_fake_url_fetch(monkeypatch)
 
@@ -315,9 +324,10 @@ class TestCatalogSourceConfig:
         ) as client:
 
             async def assert_marker(expected):
-                response = await client.get("/v2/model-sets")
+                response = await client.get("/v2/model-sets", params={"page": -1})
                 assert response.status_code == 200
-                (item,) = response.json()["items"]
+                # Models only upstream recipes cover are listed with no id.
+                (item,) = [i for i in response.json()["items"] if i["id"] is not None]
                 assert item["id"] == entry_id
                 assert item["experimental"] is expected
 

@@ -145,7 +145,7 @@ def _gpu_vendors(config: TemplateConfig) -> List[str]:
         {
             runtime.value
             for runtime in config.runtimes or []
-            if runtime != ManufacturerEnum.UNKNOWN
+            if runtime.value in CANONICAL_GPU_VENDORS
         }
     )
 
@@ -323,8 +323,13 @@ def build_chart_values(config: TemplateConfig) -> Dict[str, Any]:
 # worker — see `gpustack.canonicalVendorOrder` in the chart's `_helper.tpl`,
 # which `tests/k8s/test_chart_values.py` checks this against rather than
 # trusting the two copies to stay in step.
+#
+# Exclude `UNKNOWN` (no-GPU sentinel) and `INTEL` (the chart has no DaemonSet
+# template for Intel GPUs; its PCI vendor ID is shared with non-GPU devices).
 CANONICAL_GPU_VENDORS = frozenset(
-    runtime.value for runtime in ManufacturerEnum if runtime != ManufacturerEnum.UNKNOWN
+    runtime.value
+    for runtime in ManufacturerEnum
+    if runtime not in (ManufacturerEnum.UNKNOWN, ManufacturerEnum.INTEL)
 )
 
 

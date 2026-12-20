@@ -1,0 +1,63 @@
+# Upstream hardware id -> how GPUStack recognizes that card.
+#
+# The ids are vLLM recipes' `hardware_profiles` keys; the SGLang cookbook's ids
+# are the same, but for the few hack/import_recipes.py maps (SGLANG_HARDWARE). A
+# card not listed here is not imported: it is either a vendor GPUStack does not
+# run on (TPU, Intel, Apple) or one nobody has mapped yet.
+#
+# Matching, all conditions ANDed:
+#   vendor              GPUDeviceInfo.vendor (gpustack_runtime ManufacturerEnum)
+#   vendor_variant      Ascend CANN variant (get_ascend_cann_variant)
+#   gpu_names           globs over GPUDeviceInfo.name, case-insensitive, any one,
+#                       matched after a leading "NVIDIA", "GeForce", "AMD",
+#                       "Instinct" or "Ascend" is dropped (drivers differ on it)
+#
+# memory_gb is one card's memory, as the recipe picker shows it (upstream's
+# node memory over its card count); left out where the card comes in sizes.
+#
+# Entries marked `unverified` have device names nobody has checked against a
+# real card yet.
+
+h100: {label: H100, vendor: nvidia, gpu_names: ["H100*"], memory_gb: 80}
+h200: {label: H200, vendor: nvidia, gpu_names: ["H200*"], memory_gb: 141}
+h800: {label: H800, vendor: nvidia, gpu_names: ["H800*"], memory_gb: 80}
+# unverified: the 141 GB H20, as its device name is expected to read. Not "H20*",
+# which would take an H200 for one.
+h20-3e: {label: H20-3e, vendor: nvidia, gpu_names: ["H20-3e*", "H20 3e*"], memory_gb: 141}
+b200: {label: B200, vendor: nvidia, gpu_names: ["B200*"], memory_gb: 180}
+gb200: {label: GB200, vendor: nvidia, gpu_names: ["GB200*"], memory_gb: 192}
+b300: {label: B300, vendor: nvidia, gpu_names: ["B300*"], memory_gb: 268}
+gb300: {label: GB300, vendor: nvidia, gpu_names: ["GB300*"], memory_gb: 288}
+dgx_station_gb300: {label: DGX Station GB300, vendor: nvidia, gpu_names: ["GB300*"], memory_gb: 252}
+dgx_spark_gb10: {label: DGX Spark GB10, vendor: nvidia, gpu_names: ["GB10*"], memory_gb: 128}
+a100: {label: A100, vendor: nvidia, gpu_names: ["A100*"]}
+l40s: {label: L40S, vendor: nvidia, gpu_names: ["L40S*"], memory_gb: 48}
+l20: {label: L20, vendor: nvidia, gpu_names: ["L20", "L20 *"], memory_gb: 48}
+rtx_pro_6000: {label: RTX PRO 6000, vendor: nvidia, gpu_names: ["RTX PRO 6000*"], memory_gb: 96}
+rtx_pro_6000_2x: {label: 2x RTX PRO 6000, vendor: nvidia, gpu_names: ["RTX PRO 6000*"], memory_gb: 96}
+rtx_pro_6000_4x: {label: 4x RTX PRO 6000, vendor: nvidia, gpu_names: ["RTX PRO 6000*"], memory_gb: 96}
+rtx_pro_6000_8x: {label: 8x RTX PRO 6000, vendor: nvidia, gpu_names: ["RTX PRO 6000*"], memory_gb: 96}
+rtx_pro_5000: {label: RTX PRO 5000, vendor: nvidia, gpu_names: ["RTX PRO 5000*"], memory_gb: 72}
+rtx_pro_5000_4x: {label: 4x RTX PRO 5000, vendor: nvidia, gpu_names: ["RTX PRO 5000*"], memory_gb: 72}
+rtx_5090: {label: RTX 5090, vendor: nvidia, gpu_names: ["RTX 5090*"], memory_gb: 32}
+rtx_5090_2x: {label: 2x RTX 5090, vendor: nvidia, gpu_names: ["RTX 5090*"], memory_gb: 32}
+rtx_4090: {label: RTX 4090, vendor: nvidia, gpu_names: ["RTX 4090*"], memory_gb: 24}
+rtx_4090_2x: {label: 2x RTX 4090, vendor: nvidia, gpu_names: ["RTX 4090*"], memory_gb: 24}
+rtx_3090_2x: {label: 2x RTX 3090, vendor: nvidia, gpu_names: ["RTX 3090*"], memory_gb: 24}
+
+mi300x: {label: MI300X, vendor: amd, gpu_names: ["MI300X*"], memory_gb: 192}
+mi325x: {label: MI325X, vendor: amd, gpu_names: ["MI325X*"], memory_gb: 256}
+mi350x: {label: MI350X, vendor: amd, gpu_names: ["MI350X*"], memory_gb: 288}
+mi355x: {label: MI355X, vendor: amd, gpu_names: ["MI355X*"], memory_gb: 288}
+
+ascend_910b: {label: Ascend 910B, vendor: ascend, vendor_variant: 910b, memory_gb: 64}
+ascend_910c: {label: Ascend 910C, vendor: ascend, vendor_variant: a3, memory_gb: 64}
+# unverified: 950PR and 950DT share a CANN variant; the names tell them apart.
+ascend_950pr: {label: Ascend 950PR, vendor: ascend, vendor_variant: "950", gpu_names: ["*950PR*"], memory_gb: 128}
+ascend_950pr_8x: {label: 8x Ascend 950PR, vendor: ascend, vendor_variant: "950", gpu_names: ["*950PR*"], memory_gb: 128}
+ascend_950dt: {label: Ascend 950DT, vendor: ascend, vendor_variant: "950", gpu_names: ["*950DT*"], memory_gb: 96}
+ascend_950dt_8x: {label: 8x Ascend 950DT, vendor: ascend, vendor_variant: "950", gpu_names: ["*950DT*"], memory_gb: 96}
+
+# unverified: T-Head PPU names reported by hgmlDeviceGetName.
+810e: {label: PPU 810E, vendor: thead, gpu_names: ["*810E*"], memory_gb: 96}
+m890: {label: PPU M890, vendor: thead, gpu_names: ["*M890*"], memory_gb: 144}

@@ -22,6 +22,7 @@ from gpustack.api.auth import (
     GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
+    GATEWAY_REQUEST_PRIORITY_HEADER,
 )
 from gpustack.gateway import (
     ai_statistics_override,
@@ -29,7 +30,9 @@ from gpustack.gateway import (
     ext_auth_plugin,
     generic_proxy_router_plugin,
     generic_proxy_router_spec_diff,
+    generic_proxy_router_override,
     model_pre_route_plugin,
+    token_estimation_config,
     transformer_plugin,
 )
 from gpustack.gateway.ext_auth import ext_auth_override
@@ -445,6 +448,7 @@ class TestTransformerPlugin:
             GATEWAY_AUTH_TOKEN_HEADER,
             GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
             GATEWAY_ASSERTED_KEY_REF_HEADER,
+            GATEWAY_REQUEST_PRIORITY_HEADER,
         } <= removed
 
     def test_runs_before_ext_auth(self):
@@ -736,6 +740,123 @@ class TestGenericProxyRouterVideo:
         assert result.defaultConfig["videoIdRewriteOnRouteNamePrefix"] == [
             model_route_ingress_prefix
         ]
+
+
+class TestGenericProxyRouterOverride:
+    """``gateway_plugin.gpustack-generic-proxy-router.config``: the one block
+    an operator may set on the router's deployment-level defaultConfig, the
+    token measurement behind the LB plugin's contextTokens / hasImage group
+    conditions."""
+
+    ROUTER = "gpustack-generic-proxy-router"
+
+    def _default_config(self, config):
+        cfg = make_cfg("http://127.0.0.1:30080", {self.ROUTER: {"config": config}})
+        return generic_proxy_router_plugin(cfg=cfg)[1].defaultConfig
+
+    def test_no_config_renders_no_block(self):
+        # Absent leaves the plugin's defaults, which is measurement ON: a
+        # route's contextTokens / hasImage group works with nothing set here.
+        # The block is only for tuning or turning it off.
+        assert "tokenEstimation" not in self._default_config({})
+
+    def test_an_empty_block_is_the_plugin_default_spelt_out(self):
+        # Renders as {}, which the plugin reads the same as absent: on with
+        # its defaults. Kept distinct from "not configured" so a reconcile
+        # never flips an operator's explicit block.
+        block = self._default_config({"tokenEstimation": {}})["tokenEstimation"]
+        assert block == {}
+
+    @pytest.mark.parametrize(
+        "config, rendered",
+        [
+            ({"tokenEstimation": None}, None),
+            ({"tokenEstimation": {"encoding": None}}, {"encoding": None}),
+        ],
+    )
+    def test_the_off_switch_reaches_the_plugin_as_a_null(self, config, rendered):
+        # Both spellings are the plugin's off switch. A null must survive the
+        # render: dropped, it would read as "unset", which is measurement on.
+        assert self._default_config(config)["tokenEstimation"] == rendered
+
+    def test_encoding_set_leaves_no_null_behind(self):
+        # Unset keys stay out of the block; only an explicit null is one.
+        block = self._default_config({"tokenEstimation": {"ratio": 1.2}})[
+            "tokenEstimation"
+        ]
+        assert block == {"ratio": 1.2}
+
+    def test_the_block_rides_into_default_config_under_the_plugin_key(self):
+        # Operator YAML writes the plugin's own camelCase names; the snake_case
+        # aliases are accepted too. None keys stay out so the plugin default
+        # governs rather than an explicit null.
+        default_config = self._default_config(
+            {
+                "tokenEstimation": {
+                    "bufferPathDriven": True,
+                    "ratio": 1.1,
+                    "maxBodyBytes": 2097152,
+                }
+            }
+        )
+        assert default_config["tokenEstimation"] == {
+            "bufferPathDriven": True,
+            "ratio": 1.1,
+            "maxBodyBytes": 2097152,
+        }
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            {"enableOnPathSuffix": ["/v1/x"]},
+            {"tokenEstimation": {"ratio": 0}},
+            {"tokenEstimation": {"ratio": -1}},
+            # YAML's ``.inf`` parses as a float; a non-finite ratio must not
+            # reach the CR.
+            {"tokenEstimation": {"ratio": float("inf")}},
+            {"tokenEstimation": {"encoding": "cl100k_base"}},
+            {"tokenEstimation": {"maxBodyBytes": 0}},
+            {"tokenEstimation": {"bufferPathDriven": "yes"}},
+            {"tokenEstimation": {"unknownKnob": 1}},
+        ],
+    )
+    def test_unknown_or_invalid_fields_fail_loudly(self, bad):
+        # Mirrors the plugin's own parse errors; a typo'd knob must not be
+        # ignored into "measurement off".
+        with pytest.raises(ValueError):
+            self._default_config(bad)
+
+    def test_invalid_fields_error_carries_no_rejected_values(self):
+        # Startup logs the exception with its chain, and the pydantic error
+        # embeds the rejected input: only the field locations survive into
+        # the raised error, and the pydantic error is not its cause.
+        with pytest.raises(ValueError) as excinfo:
+            generic_proxy_router_override(
+                make_cfg(
+                    "http://127.0.0.1:30080",
+                    {
+                        self.ROUTER: {
+                            "config": {"tokenEstimation": {"encoding": "cl100k_base"}}
+                        }
+                    },
+                )
+            )
+        assert excinfo.value.__cause__ is None
+        assert "cl100k_base" not in str(excinfo.value)
+        assert "tokenEstimation.encoding" in str(excinfo.value)
+
+    def test_a_none_cfg_and_a_cfg_without_the_entry_agree(self):
+        # Both are "unset": nothing rendered, and the plugin's default (on)
+        # governs -- not an explicit null, which would turn it off.
+        assert token_estimation_config(None) == {}
+        assert token_estimation_config(make_cfg("http://127.0.0.1:30080")) == {}
+        assert generic_proxy_router_override(None).token_estimation is None
+        assert token_estimation_config(
+            make_cfg(
+                "http://127.0.0.1:30080",
+                {self.ROUTER: {"config": {"tokenEstimation": None}}},
+            )
+        ) == {"tokenEstimation": None}
 
 
 class TestDeprecatedGatewayEnvs:
