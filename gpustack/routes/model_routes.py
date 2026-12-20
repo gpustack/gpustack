@@ -12,6 +12,7 @@ from typing import (
     Iterable,
     List,
     Optional,
+    Sequence,
     Set,
     Tuple,
     Union,
@@ -27,6 +28,7 @@ from gpustack.schemas.model_routes import (
     ModelRoutesPublic,
     ModelRouteListParams,
     ModelRouteTarget,
+    ModelRouteTargetUpdate,
     ModelRouteTargetUpdateItem,
     ModelRouteTargetUpdateWithPlugins,
     ModelRouteTargetPublic,
@@ -915,14 +917,15 @@ async def create_model_route(
         # client's copy of either is simply dropped.
         source["meta"] = _merge_meta_update(None, source.get("meta")) or None
         targets = input.targets or []
+        provider_ids = await _route_write_provider_ids(
+            session, target_org_id, targets, input.plugins
+        )
         # A new route has no row to lock yet; the providers are still locked
         # first, as on ``_lock_route``, before the targets are validated
-        # against them. The commit ends the name check's transaction so the
-        # locks start a new one.
+        # against them. The commit ends the transaction of the name check
+        # and the ownership read so the locks start a new one.
         await session.commit()
-        await _lock_providers(
-            session, _route_write_provider_ids(targets, input.plugins)
-        )
+        await _lock_providers(session, provider_ids)
         await validate_targets(session, targets, route_owner_principal_id=target_org_id)
         source["owner_principal_id"] = target_org_id
 
@@ -995,16 +998,29 @@ async def create_model_route(
             )
 
 
-def _route_write_provider_ids(
-    targets: Optional[List[ModelRouteTargetUpdateItem]], plugins: Any = None
+async def _route_write_provider_ids(
+    session: AsyncSession,
+    route_owner_principal_id: Optional[int],
+    targets: Optional[Sequence[ModelRouteTargetUpdate]],
+    plugins: Any = None,
 ) -> Set[int]:
     """Providers a route write must lock before the route row.
 
     These are the providers of the written targets, which target validation
     checks the model name against, and the provider the decision-service
-    section pins, which the decision plugin locks while validating it.
+    section pins, which the decision plugin locks while validating it. Only
+    providers the route's owner may target (``_target_tenant_aligned``) are
+    returned: validation rejects any other provider, and the write must not
+    hold another Org's provider row lock while it waits for its own route.
+
+    Ownership is read without a lock, and callers read it before the commit
+    that starts their locking transaction. A locking read filtered by owner
+    would still lock every row it scans on MySQL's REPEATABLE READ. A
+    provider's owner is only set when the provider is created.
 
     Args:
+        session: Database session of the caller's transaction.
+        route_owner_principal_id: Owner of the written route.
         targets: Target items of the write.
         plugins: The write's ``plugins`` payload.
 
@@ -1028,7 +1044,18 @@ def _route_write_provider_ids(
             config = None
         if config is not None and config.providerId is not None:
             provider_ids.add(config.providerId)
-    return provider_ids
+    if not provider_ids:
+        return set()
+    owners = await session.exec(
+        select(ModelProvider.id, ModelProvider.owner_principal_id).where(
+            col(ModelProvider.id).in_(sorted(provider_ids))
+        )
+    )
+    return {
+        provider_id
+        for provider_id, owner_principal_id in owners.all()
+        if _target_tenant_aligned(route_owner_principal_id, owner_principal_id)
+    }
 
 
 async def _lock_providers(session: AsyncSession, provider_ids: Iterable[int]) -> None:
@@ -1058,9 +1085,11 @@ async def _lock_route(
     Writers of providers, routes and route targets take row locks in one
     order: providers in id order, then the route, then its targets in id
     order. A route write locks the providers it validates targets against
-    or pins in its decision-service section, through ``provider_ids``. The
-    provider update and delete paths lock the provider row before its
-    targets. Any other order lets two concurrent writers deadlock.
+    or pins in its decision-service section, through ``provider_ids``; only
+    those its owner may target, read by ``_route_write_provider_ids`` before
+    this is called. The provider update and delete paths lock the provider
+    row before its targets. Any other order lets two concurrent writers
+    deadlock.
 
     Callers check visibility on an unlocked read first, so a caller never
     locks a row it cannot see, and call this before they write anything.
@@ -1125,7 +1154,9 @@ async def update_model_route(
             session,
             id,
             f"ModelRoute with id '{id}' not found.",
-            provider_ids=_route_write_provider_ids(input.targets, input.plugins),
+            provider_ids=await _route_write_provider_ids(
+                session, existing.owner_principal_id, input.targets, input.plugins
+            ),
         )
         # Names are unique within their owning Org (effective name on the
         # gateway side carries the owner-name prefix for non-platform
@@ -1295,7 +1326,9 @@ async def add_model_route_targets(
             session,
             id,
             f"ModelRoute with id '{id}' not found.",
-            provider_ids=_route_write_provider_ids(targets),
+            provider_ids=await _route_write_provider_ids(
+                session, route.owner_principal_id, targets
+            ),
         )
         _, touched_targets = await batch_handle_targets(
             session=session,
@@ -1598,6 +1631,29 @@ async def create_model_route_targets(
     return created_targets
 
 
+def _target_tenant_aligned(
+    route_owner_principal_id: Optional[int],
+    target_owner_principal_id: Optional[int],
+) -> bool:
+    """Whether a route may target a resource; the rule
+    ``_assert_target_tenant_aligned`` enforces.
+
+    Args:
+        route_owner_principal_id: Owner of the route, None for a route
+            with no owner.
+        target_owner_principal_id: Owner of the Model or ModelProvider,
+            None for a resource with no owner.
+
+    Returns:
+        True when either has no owner or both have the same owner.
+    """
+    return (
+        route_owner_principal_id is None
+        or target_owner_principal_id is None
+        or target_owner_principal_id == route_owner_principal_id
+    )
+
+
 def _assert_target_tenant_aligned(
     route_owner_principal_id: Optional[int],
     target_owner_principal_id: Optional[int],
@@ -1619,11 +1675,7 @@ def _assert_target_tenant_aligned(
     owner. A route with no owner (also legacy / platform fallback) is
     similarly skipped.
     """
-    if route_owner_principal_id is None:
-        return
-    if target_owner_principal_id is None:
-        return
-    if target_owner_principal_id == route_owner_principal_id:
+    if _target_tenant_aligned(route_owner_principal_id, target_owner_principal_id):
         return
     raise InvalidException(
         f"{target_kind} {target_id} belongs to principal "
@@ -1845,7 +1897,9 @@ async def update_model_route_target(
             session,
             existing.route_id,
             f"ModelRouteTarget with id '{id}' not found.",
-            provider_ids=[input.provider_id] if input.provider_id is not None else [],
+            provider_ids=await _route_write_provider_ids(
+                session, route_owner_principal_id, [input]
+            ),
         )
         # The route's targets, this one included, are locked and reloaded in
         # id order under the route lock: a provider write may have deleted

@@ -313,6 +313,46 @@ async def test_route_writers_lock_their_providers_first(db, write):
     assert any(name in (ROUTES, TARGETS) for _, name in events[1:]), events
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "write",
+    [
+        _create_route,
+        _update_route,
+        _update_decision_route,
+        _add_targets,
+        _update_target,
+    ],
+)
+async def test_route_writers_do_not_lock_another_orgs_provider(db, write):
+    """A write naming another Org's provider is rejected, and never locks
+    that provider's row: a lock held while the write waits for its own route
+    would block the other Org's provider update or delete."""
+    engine, seeded = db
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        org_b = Principal(name="org-b", kind=PrincipalType.ORG)
+        session.add(org_b)
+        await session.flush()
+        provider_b = ModelProvider(
+            name="decision-b",
+            owner_principal_id=org_b.id,
+            config=_decision_config(),
+            models=[ProviderModel(name="dec-1"), ProviderModel(name="dec-2")],
+        )
+        session.add(provider_b)
+        await session.commit()
+        foreign = {**seeded, "provider_id": provider_b.id}
+
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        with pytest.raises(InvalidException, match="same Org"):
+            await write(session, foreign)
+
+    transactions = seeded["recorder"].transactions
+    assert all(
+        ("lock", PROVIDERS) not in events for events in transactions
+    ), transactions
+
+
 async def _remove_provider_model(session, seeded):
     await provider_routes.update_model_provider(
         session,
