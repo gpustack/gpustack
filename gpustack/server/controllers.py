@@ -409,6 +409,8 @@ class ModelController:
         self._config = cfg
         self._k8s_config = get_async_k8s_config(cfg=cfg)
         self._disable_gateway = cfg.gateway_mode == GatewayModeEnum.disabled
+        self._higress_network_api: Optional[NetworkingHigressIoV1Api] = None
+        self._higress_extension_api: Optional[ExtensionsHigressIoV1Api] = None
         # Keyed by model id, so different models still reconcile concurrently
         # while one model's events serialise.
         self._queue: WorkQueue = WorkQueue(coalesce=self._merge_events)
@@ -497,7 +499,8 @@ class ModelController:
         """
         Start the controller.
         """
-        if not self._disable_gateway:
+        # The API client owns an HTTP session, so a restarted start reuses it.
+        if not self._disable_gateway and self._higress_network_api is None:
             base_client = k8s_client.ApiClient(configuration=self._k8s_config)
             self._higress_network_api = NetworkingHigressIoV1Api(base_client)
             self._higress_extension_api = ExtensionsHigressIoV1Api(base_client)
@@ -1175,13 +1178,15 @@ class CacheServiceController:
     async def start(self):
         """
         Start the controller.
+
+        A task group, so one driver that raises stops the others instead of
+        leaving them running beside the ones a restart creates.
         """
-        await asyncio.gather(
-            self._watch_cache_services(),
-            self._watch_workers(),
-            self._watch_instances(),
-            self._resync_loop(),
-        )
+        async with asyncio.TaskGroup() as group:
+            group.create_task(self._watch_cache_services())
+            group.create_task(self._watch_workers())
+            group.create_task(self._watch_instances())
+            group.create_task(self._resync_loop())
 
     async def _watch_cache_services(self):
         async for event in CacheService.subscribe(source="cache_service_controller"):
@@ -8317,13 +8322,17 @@ class ClusterController:
         self._cfg = cfg
         self._disable_gateway = cfg.gateway_mode == GatewayModeEnum.disabled
         self._k8s_config = get_async_k8s_config(cfg=cfg)
-        pass
+        self._higress_network_api: Optional[NetworkingHigressIoV1Api] = None
 
     async def start(self):
         """
         Start the controller.
         """
-        if self._cfg.gateway_mode != GatewayModeEnum.disabled:
+        # The API client owns an HTTP session, so a restarted start reuses it.
+        if (
+            self._cfg.gateway_mode != GatewayModeEnum.disabled
+            and self._higress_network_api is None
+        ):
             base_client = k8s_client.ApiClient(configuration=self._k8s_config)
             self._higress_network_api = NetworkingHigressIoV1Api(base_client)
 
@@ -8635,6 +8644,8 @@ class ModelProviderController:
         self._config = cfg
         self._disable_gateway = cfg.gateway_mode == GatewayModeEnum.disabled
         self._k8s_config = get_async_k8s_config(cfg=cfg)
+        self._higress_network_api: Optional[NetworkingHigressIoV1Api] = None
+        self._higress_extension_api: Optional[ExtensionsHigressIoV1Api] = None
         # Provider ids whose decision entry changed but whose route
         # re-notification failed: the next reconcile re-runs the entry sync
         # (a no-op once written) and must still notify.
@@ -8643,7 +8654,8 @@ class ModelProviderController:
     async def start(self):
         if self._disable_gateway:
             return
-        if not self._disable_gateway:
+        # The API client owns an HTTP session, so a restarted start reuses it.
+        if self._higress_network_api is None:
             base_client = k8s_client.ApiClient(configuration=self._k8s_config)
             self._higress_network_api = NetworkingHigressIoV1Api(base_client)
             self._higress_extension_api = ExtensionsHigressIoV1Api(base_client)
@@ -9240,6 +9252,9 @@ class ModelRouteController:
         self._gateway_namespace = cfg.gateway_namespace
         self._k8s_config = get_async_k8s_config(cfg=cfg)
         self._disable_gateway = cfg.gateway_mode == GatewayModeEnum.disabled
+        self._networking_api: Optional[k8s_client.NetworkingV1Api] = None
+        self._higress_extension_api: Optional[ExtensionsHigressIoV1Api] = None
+        self._networking_istio_api: Optional[NetworkingIstioIoV1Alpha3Api] = None
         self._resync_task: Optional[asyncio.Task] = None
         # One reconcile at a time: the resync task and the subscription
         # loop below both drive ``_reconcile``, whose diff-gated writes
@@ -9249,10 +9264,13 @@ class ModelRouteController:
 
     async def start(self):
         if not self._disable_gateway:
-            base_client = k8s_client.ApiClient(configuration=self._k8s_config)
-            self._networking_api = k8s_client.NetworkingV1Api(base_client)
-            self._higress_extension_api = ExtensionsHigressIoV1Api(base_client)
-            self._networking_istio_api = NetworkingIstioIoV1Alpha3Api(base_client)
+            # The API client owns an HTTP session, so a restarted start
+            # reuses it.
+            if self._networking_api is None:
+                base_client = k8s_client.ApiClient(configuration=self._k8s_config)
+                self._networking_api = k8s_client.NetworkingV1Api(base_client)
+                self._higress_extension_api = ExtensionsHigressIoV1Api(base_client)
+                self._networking_istio_api = NetworkingIstioIoV1Alpha3Api(base_client)
             # No synchronous first pass: the subscription below replays a
             # CREATED event per existing route, and the server's startup
             # cleanup retires orphaned artifacts -- only the periodic

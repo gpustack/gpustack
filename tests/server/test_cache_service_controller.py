@@ -2028,3 +2028,33 @@ async def test_worker_without_cluster_wakes_resync_only_on_delete(monkeypatch, k
     await controller._watch_workers()
     assert controller._resync_requested.is_set() == (kind == EventType.DELETED)
     reconcile.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failing_driver_stops_the_other_drivers():
+    controller = CacheServiceController(MagicMock())
+    stopped = []
+
+    def runs_until_cancelled(name):
+        async def driver():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.append(name)
+
+        return driver
+
+    async def fails():
+        await asyncio.sleep(0)
+        raise OSError("database unavailable")
+
+    controller._watch_cache_services = fails
+    controller._watch_workers = runs_until_cancelled("workers")
+    controller._watch_instances = runs_until_cancelled("instances")
+    controller._resync_loop = runs_until_cancelled("resync")
+
+    with pytest.raises(ExceptionGroup) as raised:
+        await asyncio.wait_for(controller.start(), timeout=2)
+
+    assert raised.group_contains(OSError)
+    assert sorted(stopped) == ["instances", "resync", "workers"]

@@ -14,6 +14,7 @@ because both fail silently rather than loudly:
   route the flag is what removes that check.
 """
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -1159,6 +1160,42 @@ async def test_a_failed_write_leaves_the_applied_set_alone(stub_reconcile_inputs
         await reconciler.reconcile()
 
     assert reconciler._applied_route_policies is None
+
+
+@pytest.mark.asyncio
+async def test_a_failing_child_stops_the_other_children(monkeypatch):
+    reconciler = _live_reconciler()
+    reconciler._disabled = False
+    reconciler._flush_now = asyncio.Event()
+    monkeypatch.setattr(
+        "gpustack.server.gateway_auth_reconciler.get_gpustack_higress_registry",
+        lambda cfg: MagicMock(),
+    )
+    stopped = []
+
+    async def watch(resource, label, relevant=None):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.append(label)
+
+    async def flush_loop():
+        await asyncio.sleep(0)
+        raise OSError("database unavailable")
+
+    reconciler._watch = watch
+    reconciler._flush_loop = flush_loop
+
+    with pytest.raises(ExceptionGroup) as raised:
+        await asyncio.wait_for(reconciler.start(), timeout=2)
+
+    assert raised.group_contains(OSError)
+    assert sorted(stopped) == [
+        "api_key",
+        "model_route",
+        "principal",
+        "request_priority_class",
+    ]
 
 
 # --- The shared byte budget --------------------------------------------------

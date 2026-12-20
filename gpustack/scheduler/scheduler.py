@@ -206,6 +206,8 @@ class Scheduler:
             WeakValueDictionary()
         )
         self._cache_dir = None
+        self._schedule_cycle_task: Optional[asyncio.Task] = None
+        self._periodic_scheduler: Optional[AsyncIOScheduler] = None
 
         if self._config.cache_dir is not None:
             self._cache_dir = os.path.join(self._config.cache_dir, "gguf-parser")
@@ -214,13 +216,22 @@ class Scheduler:
     async def start(self):
         """
         Start the scheduler.
+
+        Safe to call again after it raised: the schedule cycle and the periodic
+        job are each started once per scheduler, a periodic job that failed to
+        start is started by the next call, and a repeated call otherwise only
+        redoes the bootstrap scan and the event subscription.
         """
 
-        try:
+        if self._schedule_cycle_task is None:
             # scheduler queue.
-            asyncio.create_task(self._schedule_cycle())
+            self._schedule_cycle_task = asyncio.create_task(self._schedule_cycle())
 
-            # scheduler job trigger by time interval.
+        if self._periodic_scheduler is None:
+            # scheduler job trigger by time interval. A setup failure is raised
+            # so the caller retries it, and the scheduler is kept only once it
+            # runs: a retry neither skips the full-scan fallback nor starts it
+            # twice.
             trigger = IntervalTrigger(
                 seconds=self._check_interval, timezone=timezone.utc
             )
@@ -232,10 +243,8 @@ class Scheduler:
                 max_instances=1,
             )
             scheduler.start()
-        except Exception as e:
-            logger.error(f"Failed to start scheduler: {e}")
-
-        logger.info("Scheduler started.")
+            self._periodic_scheduler = scheduler
+            logger.info("Scheduler started.")
 
         # Bootstrap pending state once at startup; replaces the bus replay
         # of every existing instance which would flood the queue (#4794).
