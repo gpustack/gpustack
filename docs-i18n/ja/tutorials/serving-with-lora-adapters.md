@@ -101,6 +101,10 @@ curl http://<your-gpustack-server>/v1/chat/completions \
 
 `<your-gpustack-server>` をサーバーアドレス、`<your-api-key>` を `API Keys` ページで作ったキーに置き換えます。`"model": "qwen3-8b"` を指定すると、アダプターなしの基盤モデルを使います。
 
+!!! note "以前のバージョンからアップグレードする場合"
+
+    アップグレード後、`default` 以外の組織のデプロイにある既存の LoRA ルートはそのデプロイの組織に属し、`<organization-name>/<base-model-name>:<adapter-name>` の形式で呼び出します（例：`team-a/qwen3-8b:devops`）。接頭辞のない `<base-model-name>:<adapter-name>` では、これらのルートに到達しなくなります。クライアントの設定を更新し、組織の接頭辞付きの名前を送信してください。アップグレードは API キーを変更しません。`Allowed models` に制限され、その一覧に接頭辞のない名前を含むキーを確認し、その名前を組織の接頭辞付きの名前に置き換えてください。置き換えないと、それらのキーはアダプターにアクセスできなくなります。
+
 ## 手順 3：LoRA アダプターの管理 { #step-3-manage-lora-adapters }
 
 デプロイ後にも LoRA の設定を調整できます。

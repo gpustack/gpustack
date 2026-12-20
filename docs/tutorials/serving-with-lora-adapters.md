@@ -97,6 +97,10 @@ curl http://<your-gpustack-server>/v1/chat/completions \
 
 Replace `<your-gpustack-server>` with your server address and `<your-api-key>` with an API key created on the `API Keys` page. Sending `"model": "qwen3-8b"` instead targets the base model with no adapter applied.
 
+!!! note "Upgrading from an earlier version"
+
+    After the upgrade, existing LoRA routes of deployments outside the `default` organization belong to the deployment's organization and are addressed as `<organization-name>/<base-model-name>:<adapter-name>` (for example, `team-a/qwen3-8b:devops`); the bare `<base-model-name>:<adapter-name>` no longer reaches them. Update client configuration to send the organization-prefixed name. The upgrade does not change API keys: review keys limited to `Allowed models` whose list contains the bare name, and replace it with the organization-prefixed name; otherwise those keys lose access to the adapter.
+
 ## Step 3: Manage LoRA Adapters
 
 You can adjust the LoRA configuration after the deployment is created:

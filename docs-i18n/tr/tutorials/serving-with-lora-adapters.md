@@ -101,6 +101,10 @@ curl http://<your-gpustack-server>/v1/chat/completions \
 
 `<your-gpustack-server>`'i sunucu adresinizle ve `<your-api-key>`'i `API Keys` sayfasında oluşturulan API anahtarıyla değiştirin. `"model": "qwen3-8b"` gönderilmesi bunun yerine adaptör uygulanmayan temel modeli hedefler.
 
+!!! note "Önceki bir sürümden yükseltme"
+
+    Yükseltmeden sonra, `default` dışındaki kuruluşlarda bulunan dağıtımların mevcut LoRA rotaları dağıtımın kuruluşuna aittir ve `<organization-name>/<base-model-name>:<adapter-name>` biçiminde çağrılır (örneğin `team-a/qwen3-8b:devops`); öneksiz `<base-model-name>:<adapter-name>` adı artık bu rotalara ulaşmaz. İstemci yapılandırmasını kuruluş önekli adı gönderecek şekilde güncelleyin. Yükseltme API anahtarlarını değiştirmez: `Allowed models` ile sınırlandırılmış ve listesinde öneksiz adı içeren anahtarları gözden geçirin ve bu adı kuruluş önekli adla değiştirin; aksi takdirde bu anahtarlar adaptöre erişimi kaybeder.
+
 ## 3. Adım: LoRA Adaptörlerini Yönetin { #step-3-manage-lora-adapters }
 
 Dağıtım oluşturulduktan sonra LoRA yapılandırmasını ayarlayabilirsiniz:

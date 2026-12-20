@@ -932,6 +932,16 @@ def _upgrade_lora_route_owners() -> None:
     it, owned by another principal than the deployment, and whose every live
     target is that deployment. A row whose name the deployment's Org already
     holds stays where it is, since route names are unique per Org.
+
+    API key allowlists (``api_keys.allowed_model_names``) are deliberately
+    left untouched. A moved route is published as
+    ``<org>/<deployment>:<adapter>``, and allowlists compare model IDs as
+    exact strings, so an entry naming the bare ``<deployment>:<adapter>`` no
+    longer admits it. The column decides what a key may call, and a bare
+    entry cannot be attributed to the moved route with certainty: the key's
+    user may belong to several Orgs, and the bare name now resolves in the
+    ``default`` Org. Operators update both the model IDs their clients send
+    and the allowlists of affected keys.
     """
     if not (
         table_exists('model_routes')
