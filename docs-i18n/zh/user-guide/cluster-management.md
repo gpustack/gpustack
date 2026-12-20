@@ -264,6 +264,17 @@ kubectl patch <kind>/<name> -n gpustack-default \
 
 Shuihua 实例位于 NAT 后，仅映射端口 22 和 80，因此集群默认使用 `tunnel` 代理模式，Worker 通过 GPUStack Server 的 WebSocket 隧道提供推理服务。列表中的 IP 是实例私有地址；请在 Worker 上使用 `View SSH Access` 获取实际可访问的端点。完整步骤参见[使用 Shuihua 添加 GPU 集群](../tutorials/adding-gpucluster-using-shuihua.md)。
 
+### 创建 Fluence 集群 { #creating-fluence-cluster }
+
+1. 在 `Basic Configuration` 步骤中，`Name` 为必填字段，`Description` 为可选字段。创建或选择用于访问 Fluence API 的云凭据。Fluence 没有区域可选，位置由报价决定。还必须配置新建实例可以访问的 `GPUStack Server URL`。
+2. 点击 `Next`。
+3. 添加一个或多个 `Worker Pools`。每个 Worker Pool 可指定 `Name`、`Instance Type`、`OS Image`、`Replicas`、`Batch Size` 和 `Labels`。`Instance Type` 是 Fluence 公开目录中的报价 ID。暂不支持卷。
+4. 配置 Worker Pool 后点击 `Save`。
+
+集群创建后，可以按照与 DigitalOcean 集群相同的方式添加更多 Worker Pool。
+
+集群默认使用 `tunnel` 代理模式。完整步骤参见[使用 Fluence 添加 GPU 集群](../tutorials/adding-gpucluster-using-fluence.md)。
+
 ### 管理 Worker Pool { #operating-worker-pools }
 
 可以在 `Clusters` 页面管理云提供商集群的 Worker Pool：
