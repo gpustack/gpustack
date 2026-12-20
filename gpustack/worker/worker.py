@@ -719,17 +719,41 @@ class Worker:
         run nor a retry deletes instances scheduled after the change. The
         complete list is read from the server, because the watch cache can
         still hold an instance's address from before it was rescheduled.
+
+        Each deletion applies only while the instance keeps the placement it
+        was listed with, so an instance the scheduler places again in the
+        meantime, on another worker or with the current address, is kept.
+        A deletion the server rejects does not hold up the others; the
+        failures are raised after all instances were tried, so the cleanup
+        is retried. Errors reaching the server end the run immediately.
         """
         current_address = (self.worker_ip(), self.worker_ifname())
+        failures = []
         for instance in self._clientset.model_instances.list(
             params={"worker_id": str(self._worker_id), "page": -1},
             use_cache=False,
         ).items:
             if (instance.worker_ip, instance.worker_ifname) == current_address:
                 continue
-            # An instance removed in the meantime needs no cleanup.
-            with suppress(exceptions.NotFoundException):
-                self._clientset.model_instances.delete(instance.id)
+            try:
+                self._clientset.model_instances.delete_if_placed(
+                    instance.id,
+                    worker_id=instance.worker_id,
+                    worker_ip=instance.worker_ip,
+                    worker_ifname=instance.worker_ifname,
+                )
+            except (
+                exceptions.NotFoundException,
+                exceptions.PreconditionFailedException,
+            ):
+                # Removed or placed again in the meantime: nothing to clean up.
+                continue
+            except exceptions.HTTPException as e:
+                failures.append(f"{instance.name}: {e.message}")
+        if failures:
+            raise RuntimeError(
+                f"Failed to delete legacy model instances: {'; '.join(failures)}"
+            )
 
     def _heartbeat(self):
         """

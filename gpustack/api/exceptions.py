@@ -98,6 +98,9 @@ ConflictException = http_exception_factory(
 NotFoundException = http_exception_factory(
     status.HTTP_404_NOT_FOUND, "NotFound", "Not found"
 )
+PreconditionFailedException = http_exception_factory(
+    status.HTTP_412_PRECONDITION_FAILED, "PreconditionFailed", "Precondition failed"
+)
 UnauthorizedException = http_exception_factory(
     status.HTTP_401_UNAUTHORIZED, "Unauthorized", "Unauthorized"
 )
@@ -157,6 +160,9 @@ def raise_errors(response: httpx.Response):
 
     if response.status_code == status.HTTP_404_NOT_FOUND:
         raise NotFoundException(error.message)
+
+    if response.status_code == status.HTTP_412_PRECONDITION_FAILED:
+        raise PreconditionFailedException(error.message)
 
     if (
         response.status_code == status.HTTP_409_CONFLICT
