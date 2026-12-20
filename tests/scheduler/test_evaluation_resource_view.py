@@ -473,15 +473,20 @@ async def test_modelscope_auth_cache(monkeypatch, config, tmp_path, status):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fallback", ["missing", "wrapped", "empty", "readable"])
+@pytest.mark.parametrize(
+    "fallback", ["missing", "wrapped", "empty", "malformed", "readable"]
+)
 async def test_diffusers_timeout_only_retries_when_fallback_fails(
-    monkeypatch, config, fallback
+    monkeypatch, config, caplog, fallback
 ):
-    model = ModelSpec(source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/model")
+    caplog.set_level("DEBUG", logger=evaluator.scheduler.__name__)
+    model = ModelSpec(
+        source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/model", backend="vLLM"
+    )
     check = _cached_metadata_check(monkeypatch, config, model, cached=True)
-    error = TimeoutError("index timeout")
+    error = TimeoutError()
     if fallback == "wrapped":
-        error = RuntimeError("wrapped index timeout")
+        error = RuntimeError("index timeout at https://192.0.2.1/model_index.json")
         error.__context__ = TimeoutError()
     index = Mock(side_effect=[error, True])
     monkeypatch.setattr("gpustack.utils.hub.HfApi.file_exists", index)
@@ -497,6 +502,7 @@ async def test_diffusers_timeout_only_retries_when_fallback_fails(
         "missing": FileNotFoundError("missing config.json"),
         "wrapped": FileNotFoundError("missing config.json"),
         "empty": ({}, {}),
+        "malformed": ValueError("malformed content at https://192.0.2.2/config.json"),
         "readable": ({"architectures": ["LlamaForCausalLM"]}, {}),
     }
     root_config = Mock(side_effect=[configs[fallback]])
@@ -507,7 +513,12 @@ async def test_diffusers_timeout_only_retries_when_fallback_fails(
     verdict = await check()
     if fallback != "readable":
         assert verdict.error and not evaluator.evaluate_cache
-        assert "index timeout" in verdict.error_message
+        assert verdict.error_message == "Unable to fetch model metadata. Please retry."
+        assert "192.0.2." not in caplog.text
+        if isinstance(configs[fallback], Exception):
+            assert (
+                f"fallback failed ({type(configs[fallback]).__name__})" in caplog.text
+            )
         verdict = await check()
     assert verdict.compatibility_messages == ["No GPU"]
     assert await check() is verdict
@@ -608,7 +619,12 @@ async def test_unavailable_hub_retries_then_caches_compatibility(
         (b"failed to parse GGUF file: read magic: 503 Backend unavailable", True),
         (b"failed to parse GGUF file: read magic: 524 A Timeout Occurred", True),
         (b"failed to parse GGUF file: read magic: 503 bytes", False),
-        (b"failed to parse GGUF file: read metadata: 503", False),
+        (b"failed to parse GGUF file: read metadata: 503", True),
+        (b"failed to parse GGUF file: read magic: 503\n", True),
+        (b"failed to parse GGUF file: read magic: 429 \n", True),
+        (b"failed to parse GGUF file: read magic: 408\r\n", True),
+        (b"failed to parse GGUF file: read magic: 404\n", False),
+        (b"failed to parse GGUF file: read metadata: 503 bytes missing", False),
         (b"failed to parse GGUF file: read version: 408 Request Timeout", True),
         (
             b"failed to parse GGUF file: read key: read uint64: 429 Too Many Requests",

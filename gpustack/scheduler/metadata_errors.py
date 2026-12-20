@@ -17,9 +17,10 @@ def _retryable_http_status(status: int) -> bool:
 def _gguf_transport_failure(detail: str) -> bool:
     # Range GETs happen after the file is open. The parser wraps the raw
     # HTTP status in a read error (e.g. "read magic: 503 Service Unavailable").
-    # Servers choose the reason phrase. A byte count is not a response.
+    # Servers may omit the reason phrase. A byte count is not a response.
     if match := re.search(
-        r"\bread [^:\r\n]+: ([0-9]{3}) (?!bytes?\b)[a-z][^:\r\n]*\r?$", detail
+        r"\bread [^:\r\n]+: ([0-9]{3})(?: (?!bytes?\b)[a-z][^:\r\n]*)?$",
+        detail.rstrip(),
     ):
         return _retryable_http_status(int(match.group(1)))
     if "open http file" not in detail and not re.search(

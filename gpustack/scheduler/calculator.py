@@ -941,20 +941,20 @@ async def get_diffusers_model_index_with_workers(
                 timeout=_DIFFUSERS_INDEX_TIMEOUT_SECONDS,
             )
         return normalize_diffusers_model_index(data)
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as e:
         logger.warning(
-            "Timed out inspecting Diffusers metadata for model %s (%s)",
+            "Timed out inspecting Diffusers metadata for model %s (%s): %s",
             getattr(model, "id", None),
             model.readable_source,
-            exc_info=True,
+            type(e).__name__,
         )
         raise
-    except Exception:
+    except Exception as e:
         logger.warning(
-            "Could not inspect Diffusers metadata for model %s (%s)",
+            "Could not inspect Diffusers metadata for model %s (%s): %s",
             getattr(model, "id", None),
             model.readable_source,
-            exc_info=True,
+            type(e).__name__,
         )
         raise
 
