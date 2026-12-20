@@ -377,25 +377,29 @@ async def proxy(path: str, request: Request):  # noqa: C901
             return Response(status_code=499)
         resp, streaming, body_iter, first_chunk = upstream
 
-        # Heuristic: treat a started response body as a successful inference
-        # signal so the active health-check loop can skip this instance.
-        # Recorded here rather than off the status code alone because an SSE 200
-        # arrives before prefill, which would let a wedged instance report
-        # itself healthy.
-        target_instance_id = getattr(request.state, "x_target_instance_id", None)
-        if resp.status < 400 and target_instance_id:
-            record_fn = getattr(request.app.state, "record_successful_inference", None)
-            if record_fn:
-                record_fn(int(target_instance_id))
+        try:
+            # SSE headers can arrive before prefill finishes. Wait for the first
+            # read before letting the health checker skip this instance.
+            target_instance_id = getattr(request.state, "x_target_instance_id", None)
+            if resp.status < 400 and target_instance_id:
+                record_fn = getattr(
+                    request.app.state, "record_successful_inference", None
+                )
+                if record_fn:
+                    record_fn(int(target_instance_id))
 
-        return _ProxyStreamingResponse(
-            resp,
-            _stream_body(
-                body_iter,
-                first_chunk,
-                envs.PROXY_STREAM_IDLE_TIMEOUT if streaming else None,
-            ),
-        )
+            return _ProxyStreamingResponse(
+                resp,
+                _stream_body(
+                    body_iter,
+                    first_chunk,
+                    envs.PROXY_STREAM_IDLE_TIMEOUT if streaming else None,
+                ),
+            )
+        except BaseException:
+            # Until construction succeeds, the route owns the open connection.
+            resp.close()
+            raise
 
     except GatewayTimeoutException:
         # Already carries the right status code and message; keep the catch-all

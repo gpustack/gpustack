@@ -14,7 +14,7 @@ import threading
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import AsyncIterator, List, Optional, Tuple, Union
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from aiohttp import ClientSession, web
@@ -23,7 +23,7 @@ from httpx import ASGITransport, AsyncClient
 
 from gpustack import envs
 from gpustack.api.auth import worker_proxy_auth
-from gpustack.api.exceptions import register_handlers
+from gpustack.api.exceptions import ServiceUnavailableException, register_handlers
 from gpustack.routes.worker import proxy as worker_proxy
 from gpustack.utils.stall import stall_error_sse
 
@@ -771,7 +771,7 @@ class TestCancelOnClientDisconnect:
         assert received == []
 
 
-async def _proxy_stream(body: ScriptedBody):
+def _proxy_request(body: ScriptedBody):
     close_threads = []
     upstream = SimpleNamespace(
         status=200,
@@ -802,8 +802,32 @@ async def _proxy_stream(body: ScriptedBody):
         receive,
     )
     request.state.x_target_port = "12345"
+    return request, close_threads
+
+
+async def _proxy_stream(body: ScriptedBody):
+    request, close_threads = _proxy_request(body)
     response = await worker_proxy.proxy("v1/chat/completions", request)
     return response, close_threads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["record", "headers"])
+async def test_response_setup_failure_closes_upstream_on_event_loop(
+    monkeypatch, failure
+):
+    request, close_threads = _proxy_request(ScriptedBody([(0, b"data: first\n\n")]))
+    request.state.x_target_instance_id = 7
+    fail = Mock(side_effect=RuntimeError("setup failed"))
+    if failure == "record":
+        request.app.state.record_successful_inference = fail
+    else:
+        monkeypatch.setattr(worker_proxy, "_filter_response_headers", fail)
+
+    with pytest.raises(ServiceUnavailableException):
+        await worker_proxy.proxy("v1/chat/completions", request)
+    fail.assert_called_once()
+    assert close_threads == [threading.get_ident()]
 
 
 @pytest.mark.asyncio
