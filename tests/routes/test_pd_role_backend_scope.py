@@ -93,7 +93,7 @@ async def test_pd_model_routes_validate_router_configuration(
     monkeypatch.setattr(InferenceBackend, 'one_by_fields', lookup)
     session = MagicMock(commit=AsyncMock(), rollback=AsyncMock())
     ctx = SimpleNamespace(
-        current_principal_id=42, user=SimpleNamespace(id=99, kind=PrincipalType.SYSTEM)
+        current_principal_id=42, user=SimpleNamespace(id=99, kind=PrincipalType.USER)
     )
     monkeypatch.setattr(
         models, '_resolve_target_org', AsyncMock(return_value=(42, None))
@@ -105,6 +105,9 @@ async def test_pd_model_routes_validate_router_configuration(
     persist = AsyncMock(return_value=stored)
     monkeypatch.setattr(models, '_persist_model_create', persist)
     monkeypatch.setattr(models, 'lock_model', AsyncMock(return_value=stored))
+    revision = SimpleNamespace(plan=None)
+    monkeypatch.setattr(models, 'ensure_baseline', AsyncMock(return_value=revision))
+    monkeypatch.setattr(models, 'record_update', AsyncMock(return_value=revision))
     save = AsyncMock()
     monkeypatch.setattr(
         models, 'ModelService', lambda session: SimpleNamespace(update=save)

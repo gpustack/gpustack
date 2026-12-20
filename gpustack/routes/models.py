@@ -3719,6 +3719,10 @@ async def _save_worker_metadata(
             message="A bound Worker in the model's cluster must report metadata."
         )
 
+    # Reject ownership changes before reducing the snapshot to runtime fields.
+    model._assert_immutable_update(
+        {name: getattr(update, name) for name in update.model_fields_set}
+    )
     if not _worker_update_matches_backend(model, update):
         await session.commit()
         return model
