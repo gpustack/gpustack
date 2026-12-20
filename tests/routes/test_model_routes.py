@@ -1232,8 +1232,9 @@ async def test_update_route_rename_without_targets_keeps_targets(monkeypatch):
         input=ModelRouteUpdate(name="r2"),
     )
     assert result is route
-    # The old and new names are evicted after the rename commits.
-    assert events == ["commit", ("evict", ("r1",))]
+    # The old and new names are evicted after the commit that writes the
+    # rename (taking the route lock commits earlier reads first).
+    assert events[-2:] == ["commit", ("evict", ("r1",))]
     assert target.route_name == "r2"
     assert target.model_id == 5
     # A name-only update leaves the target's configuration as it is, so a
