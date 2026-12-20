@@ -10,8 +10,11 @@ non-streaming generation.
 
 import asyncio
 import json
+import threading
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import AsyncIterator, List, Optional, Tuple, Union
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import ClientSession, web
@@ -766,6 +769,86 @@ class TestCancelOnClientDisconnect:
         )
         assert result == "upstream"
         assert received == []
+
+
+async def _proxy_stream(body: ScriptedBody):
+    close_threads = []
+    upstream = SimpleNamespace(
+        status=200,
+        headers={"content-type": "text/event-stream"},
+        content=SimpleNamespace(iter_chunked=lambda size: body),
+        close=lambda: close_threads.append(threading.get_ident()),
+    )
+    client = SimpleNamespace(request=AsyncMock(return_value=upstream))
+    app = _build_worker_app(12345)
+    app.state.http_client = client
+    app.state.http_client_no_proxy = client
+    messages = [{"type": "http.request", "body": b"{}", "more_body": False}]
+
+    async def receive():
+        if messages:
+            return messages.pop(0)
+        await asyncio.Event().wait()
+
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/proxy/v1/chat/completions",
+            "query_string": b"",
+            "headers": [],
+            "app": app,
+        },
+        receive,
+    )
+    request.state.x_target_port = "12345"
+    response = await worker_proxy.proxy("v1/chat/completions", request)
+    return response, close_threads
+
+
+@pytest.mark.asyncio
+async def test_stream_read_failure_closes_upstream_response():
+    body = ScriptedBody([(0, b"data: first\n\n"), (0, ConnectionResetError("reset"))])
+    response, close_threads = await _proxy_stream(body)
+    with pytest.raises(ConnectionResetError, match="reset"):
+        await response({"type": "http"}, asyncio.Event().wait, AsyncMock())
+    assert close_threads == [threading.get_ident()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect_at", ["http.response.start", "http.response.body"])
+async def test_disconnect_closes_upstream_on_event_loop(disconnect_at):
+    response, close_threads = await _proxy_stream(
+        ScriptedBody([(0, b"data: first\n\n")])
+    )
+    sending = asyncio.Event()
+
+    async def send(message):
+        if message["type"] == disconnect_at:
+            sending.set()
+            await asyncio.Event().wait()
+
+    async def receive():
+        await sending.wait()
+        return {"type": "http.disconnect"}
+
+    async with asyncio.timeout(2):
+        await response({"type": "http"}, receive, send)
+    assert sending.is_set()
+    assert close_threads == [threading.get_ident()]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_send_closes_upstream_before_body_iteration():
+    response, close_threads = await _proxy_stream(
+        ScriptedBody([(0, b"data: first\n\n")])
+    )
+    scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
+    with pytest.raises(asyncio.CancelledError):
+        await response(
+            scope, AsyncMock(), AsyncMock(side_effect=asyncio.CancelledError)
+        )
+    assert close_threads == [threading.get_ident()]
 
 
 @pytest.fixture
