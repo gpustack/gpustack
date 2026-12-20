@@ -349,7 +349,10 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
         if is_gguf_model(self._model):
             return await self._estimate_gguf_resource_claims(matching_workers)
         vram_claim = await estimate_model_vram(
-            self._model, self._config.huggingface_token, workers
+            self._model,
+            self._config.huggingface_token,
+            workers,
+            backend_family=self._backend_family,
         )
         ram_claim = get_model_ram_claim(self._model)
         return vram_claim, ram_claim

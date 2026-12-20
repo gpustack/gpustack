@@ -385,7 +385,11 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 else {}
             )
             self._vram_claim = await estimate_model_vram(
-                self._model, self._config.huggingface_token, workers, **estimate_kwargs
+                self._model,
+                self._config.huggingface_token,
+                workers,
+                backend_family=self._backend_family,
+                **estimate_kwargs,
             )
         # Reserve one full table set per worker, assuming local DP sharing.
         # Pinned and file-backed storage use the same budget. File-backed tables

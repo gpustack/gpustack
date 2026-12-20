@@ -671,7 +671,10 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         await self._load_omni_metadata(workers)
 
         self._vram_claim = await estimate_model_vram(
-            self._model, self._config.huggingface_token, workers
+            self._model,
+            self._config.huggingface_token,
+            workers,
+            backend_family=self._backend_family,
         )
         self._ram_claim = max(int(self._vram_claim * 0.1), 2 * 1024**3)
         declared_ram = get_ram_claim_from_model_env(self._model)

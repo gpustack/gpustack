@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 import logging
 import os
@@ -16,6 +16,7 @@ from gpustack.schemas.model_files import ModelFileStateEnum
 from gpustack.schemas.models import (
     ModelInstance,
     Model,
+    ModelSource,
     CategoryEnum,
     RoleEffectiveModel,
     role_takes_no_accelerator,
@@ -29,13 +30,17 @@ from gpustack.schemas.models import (
 from gpustack.schemas.workers import Worker, GPUDevicesStatus, GPUDeviceStatus
 from pydantic import BaseModel
 
+from gpustack.server.db import async_session
 from gpustack.server.services import ModelFileService
+from gpustack.utils.command import find_last_parameter, flatten_to_argv
 from gpustack.utils.hub import get_model_weight_size, get_diffusion_model_weight_size
 from gpustack.utils.lora_model_source import (
     lora_entry_to_model_source,
     normalized_lora_list,
 )
 from gpustack.utils.math import largest_power_of_2_leq
+from gpustack.utils.model_source import get_draft_model_source
+from gpustack.utils.recipes import split_speculative
 from gpustack.utils.vllm_topology import manual_dp_enabled
 
 logger = logging.getLogger(__name__)
@@ -482,12 +487,71 @@ def _normalize_weight_size(value: Any) -> int:
     return value
 
 
+def _draft_model_override(model: Model, family: str) -> Optional[str]:
+    """Read the draft the engine's parameters set over the deployment's."""
+    if family == BackendEnum.SGLANG:
+        return find_last_parameter(
+            model.backend_parameters,
+            ["speculative-draft-model", "speculative-draft-model-path"],
+        )
+    _, config = split_speculative(family, flatten_to_argv(model.backend_parameters))
+    return config.get("draft_model") if config else None
+
+
+async def _estimate_draft_weights_bytes(
+    model: Model,
+    token: Optional[str],
+    workers: Optional[List[Worker]],
+    session: Optional[AsyncSession],
+    backend_family: Optional[str],
+) -> int:
+    config = model.speculative_config
+    if not config or not config.enabled or not config.draft_model:
+        return 0
+
+    # Only vLLM can infer the algorithm from the draft checkpoint.
+    family = require_backend_family(get_backend(model), backend_family)
+    if family != BackendEnum.VLLM and not (
+        family == BackendEnum.SGLANG and config.algorithm
+    ):
+        return 0
+
+    try:
+        override = _draft_model_override(model, family)
+        # Release an estimator-owned session before waiting on a worker or hub.
+        async with (
+            nullcontext(session) if session is not None else async_session()
+        ) as db:
+            source = await get_draft_model_source(
+                db, model, draft_model_override=override
+            )
+
+        if source is None:
+            return 0
+        if source.source == SourceEnum.LOCAL_PATH:
+            # A ModelFile records the whole directory, possibly on another worker.
+            return await get_local_model_weight_size(source.local_path, workers)
+
+        draft = Model(
+            name=override or config.draft_model,
+            **source.model_dump(include=set(ModelSource.model_fields)),
+        )
+        return await _get_remote_model_weight_size(draft, token, 15)
+    except Exception as e:
+        logger.warning(
+            "Cannot estimate draft weight size for model %s: %s", model.name, e
+        )
+        return 0
+
+
 async def estimate_model_vram(
     model: Model,
     token: Optional[str] = None,
     workers: Optional[List[Worker]] = None,
     session: Optional[AsyncSession] = None,
     offloaded_weights: int = 0,
+    *,
+    backend_family: Optional[str] = None,
 ) -> int:
     """
     Estimate the vram requirement in bytes heuristically.
@@ -500,7 +564,7 @@ async def estimate_model_vram(
 
     Formula for LLM models:
 
-        VRAM = WEIGHT_SIZE * 1.2 + RESERVED_FOOTPRINT
+        VRAM = (RESIDENT_BASE_WEIGHTS + DRAFT_WEIGHTS + LORA_WEIGHTS) * 1.2 + RESERVED_FOOTPRINT
 
     Reference for the 20% overhead: https://blog.eleuther.ai/transformer-math/#total-inference-memory
 
@@ -582,10 +646,11 @@ async def estimate_model_vram(
                 "LoRA VRAM estimation skipped for model %s: %s", model.name, e
             )
 
-    return (
-        int((weight_size - offloaded_weights + lora_extra) * activation_overhead_factor)
-        + framework_overhead
+    draft_extra = await _estimate_draft_weights_bytes(
+        model, token, workers, session, backend_family
     )
+    resident_weights = weight_size - offloaded_weights + lora_extra + draft_extra
+    return int(resident_weights * activation_overhead_factor) + framework_overhead
 
 
 async def _estimate_local_diffusion_weight_size(
