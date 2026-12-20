@@ -60,6 +60,21 @@ WSCallback: TypeAlias = Callable[
 # ==================== Helper Functions ====================
 
 
+def _peer_proxy_host(host: str) -> Optional[str]:
+    """Match equivalent peer hosts without resolving names or folding zone IDs."""
+    bracketed = host.startswith("[") and host.endswith("]")
+    if bracketed:
+        host = host[1:-1]
+    if not host or "[" in host or "]" in host:
+        return None
+    if not bracketed and ":" not in host:
+        return host.lower() if host.isascii() else host
+    try:
+        return str(ipaddress.IPv6Address(host))
+    except ValueError:
+        return None
+
+
 def default_server_info_getter(websocket: WebSocket) -> Optional['ServerInfo']:
     """Extract server info from headers if this is a server connection"""
     return ServerInfo.from_headers(websocket.headers)
@@ -192,9 +207,15 @@ class MessageServerHandler:
         self._peer_proxies: Optional[Dict[PeerEndpoint, RemoteConnectionManager]] = None
         if peer_proxy_tokens is not None:
             self._peer_proxies = {}
-            for endpoint, token in peer_proxy_tokens.items():
+            for (host, port), token in peer_proxy_tokens.items():
                 if not token:
                     raise ValueError("Missing peer proxy token")
+                normalized = _peer_proxy_host(host)
+                if normalized is None:
+                    raise ValueError("Invalid peer proxy host")
+                endpoint = (normalized, port)
+                if endpoint in self._peer_proxies:
+                    raise ValueError("Duplicate peer proxy endpoint")
                 self._peer_proxies[endpoint] = RemoteConnectionManager(
                     *endpoint, proxy_token=token
                 )
@@ -356,7 +377,10 @@ class MessageServerHandler:
         # The handshake advertises the address and port. A peer ID alone
         # must never authorize sending a credential to that destination.
         if self._peer_proxies is not None:
-            return self._peer_proxies.get((peer.listen_address, peer.proxy_port))
+            host = _peer_proxy_host(peer.listen_address)
+            if host is None:
+                return None
+            return self._peer_proxies.get((host, peer.proxy_port))
         return RemoteConnectionManager(peer.listen_address, peer.proxy_port)
 
     def get_connection_manager(self, target_ip: str) -> Optional[BaseConnectionManager]:
