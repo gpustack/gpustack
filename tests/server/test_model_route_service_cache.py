@@ -18,7 +18,10 @@ async def test_rename_clears_route_caches_under_old_and_new_names(monkeypatch):
 
     route.update = fake_update
 
+    collected_after_update = []
+
     async def fake_collect(session, route_id, route_name):
+        collected_after_update.append(route.name == "new")
         return {route_name, f"acme/{route_name}"}
 
     deleted = set()
@@ -31,6 +34,8 @@ async def test_rename_clears_route_caches_under_old_and_new_names(monkeypatch):
 
     await ModelRouteService(session=None).update(route, {"name": "new"})
 
+    # Names are resolved only after the update, never before it.
+    assert collected_after_update and all(collected_after_update)
     for func in ("get_model_auth_info_by_name", "resolve_route_targets", "get_by_name"):
         for name in ("old", "acme/old", "new", "acme/new"):
             assert (func, name) in deleted

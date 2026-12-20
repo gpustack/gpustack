@@ -1215,14 +1215,25 @@ async def test_update_route_rename_without_targets_keeps_targets(monkeypatch):
     monkeypatch.setattr(
         model_routes, "_route_with_fresh_lb_mode", AsyncMock(return_value=route)
     )
+    events = []
+    session = MagicMock(commit=AsyncMock(side_effect=lambda: events.append("commit")))
+
+    async def fake_evict(self, route_, *old_names):
+        events.append(("evict", old_names))
+
+    monkeypatch.setattr(
+        model_routes.ModelRouteService, "evict_route_caches", fake_evict
+    )
 
     result = await model_routes.update_model_route(
         id=1,
-        session=MagicMock(commit=AsyncMock()),
+        session=session,
         ctx=MagicMock(),
         input=ModelRouteUpdate(name="r2"),
     )
     assert result is route
+    # The old and new names are evicted after the rename commits.
+    assert events == ["commit", ("evict", ("r1",))]
     assert target.route_name == "r2"
     assert target.model_id == 5
     # A name-only update leaves the target's configuration as it is, so a

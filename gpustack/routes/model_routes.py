@@ -1308,6 +1308,11 @@ async def update_model_route(
                 }
                 await _notify_ai_proxy_models(session, created_model_ids)
             if existing_name != input_name:
+                # After the commit, so a lookup made during the update cannot
+                # leave the old or new name cached with the pre-rename result.
+                await ModelRouteService(session).evict_route_caches(
+                    existing, existing_name
+                )
                 await revoke_model_access_cache(session=session)
         except InvalidException:
             # the plugin-section 400 from _dispatch_route_hooks_or_400,

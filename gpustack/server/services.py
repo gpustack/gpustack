@@ -1034,20 +1034,30 @@ class ModelRouteService:
         source: Union[dict, SQLModel, None] = None,
         auto_commit: bool = True,
     ):
-        # A rename changes the cache keys: clear the entries under the old
-        # name (and its Org-prefixed form) as well as the new ones.
+        # Read the old name without a query: a query here could autoflush a
+        # route the caller already changed and drop its change history.
+        old_name = model_route.name
+        result = await model_route.update(self.session, source, auto_commit=auto_commit)
+        await self.evict_route_caches(model_route, old_name)
+        return result
+
+    async def evict_route_caches(self, model_route: ModelRoute, *old_names: str):
+        """Clear the route caches under the route's name and any former names,
+        raw and Org-prefixed. A caller that commits later (``auto_commit=False``)
+        calls this again after its commit, so a lookup made before the commit
+        cannot leave a stale entry behind."""
         names = await collect_route_cache_names(
             self.session, model_route.id, model_route.name
         )
-        result = await model_route.update(self.session, source, auto_commit=auto_commit)
-        names |= await collect_route_cache_names(
-            self.session, model_route.id, model_route.name
-        )
+        for old_name in old_names:
+            if old_name and old_name != model_route.name:
+                names |= await collect_route_cache_names(
+                    self.session, model_route.id, old_name
+                )
         for name in names:
             await delete_cache_by_key(self.get_model_auth_info_by_name, name)
             await delete_cache_by_key(self.resolve_route_targets, name)
             await delete_cache_by_key(self.get_by_name, name)
-        return result
 
     async def delete(self, model_route: ModelRoute, auto_commit: bool = True):
         # Owner principal must be resolved before the cascade removes the route.
