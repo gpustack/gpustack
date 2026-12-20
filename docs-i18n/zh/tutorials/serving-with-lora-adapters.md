@@ -103,7 +103,7 @@ curl http://<your-gpustack-server>/v1/chat/completions \
 
 !!! note "从早期版本升级"
 
-    升级后，`default` 以外组织中的部署已有的 LoRA 路由将归属于该部署所在的组织，并以 `<organization-name>/<base-model-name>:<adapter-name>` 的形式调用（例如 `team-a/qwen3-8b:devops`）；不带前缀的 `<base-model-name>:<adapter-name>` 不再指向这些路由。请更新客户端配置，改为发送带组织前缀的名称。升级不会修改 API 密钥：请检查限制为 `Allowed models` 且列表中包含不带前缀名称的密钥，将该名称替换为带组织前缀的名称，否则这些密钥将无法再访问该适配器。
+    升级后，`default` 以外组织中部署的每条已有 LoRA 路由将移入该部署所在的组织，并以 `<organization-name>/<base-model-name>:<adapter-name>` 的形式调用（例如 `team-a/qwen3-8b:devops`）；不带前缀的 `<base-model-name>:<adapter-name>` 不再指向该路由。如果路由还有该部署以外的目标，或部署所在的组织已有同名的模型路由，升级会将该路由保留在原处，仍可通过不带前缀的名称调用；对于后一种情况，升级会记录警告 `LoRA model route <id> ('<route-name>') keeps its current owner`。修改任何客户端之前，请先在升级日志中检查该警告，并确认该路由已列在部署所在组织的 `Model Routes` 页面中。仅对已移动的路由，更新客户端配置以发送带组织前缀的名称，并检查限制为 `Allowed models` 且列表中包含不带前缀名称的 API 密钥：升级不会修改 API 密钥，请将该名称替换为带组织前缀的名称，否则这些密钥将无法再访问该适配器。
 
 ## 步骤 3：管理 LoRA 适配器 { #step-3-manage-lora-adapters }
 
