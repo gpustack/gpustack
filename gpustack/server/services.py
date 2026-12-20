@@ -1034,8 +1034,13 @@ class ModelRouteService:
         source: Union[dict, SQLModel, None] = None,
         auto_commit: bool = True,
     ):
-        result = await model_route.update(self.session, source, auto_commit=auto_commit)
+        # A rename changes the cache keys: clear the entries under the old
+        # name (and its Org-prefixed form) as well as the new ones.
         names = await collect_route_cache_names(
+            self.session, model_route.id, model_route.name
+        )
+        result = await model_route.update(self.session, source, auto_commit=auto_commit)
+        names |= await collect_route_cache_names(
             self.session, model_route.id, model_route.name
         )
         for name in names:

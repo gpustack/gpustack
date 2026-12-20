@@ -1225,10 +1225,10 @@ async def test_update_route_rename_without_targets_keeps_targets(monkeypatch):
     assert result is route
     assert target.route_name == "r2"
     assert target.model_id == 5
-    # The renamed model target waits for re-validation, and the committed
-    # counters describe that target set.
-    assert target.state == TargetStateEnum.UNAVAILABLE
-    assert (route.targets, route.ready_targets) == (1, 0)
+    # A name-only update leaves the target's configuration as it is, so a
+    # ready target stays ACTIVE and the route stays ready under its new name.
+    assert target.state == TargetStateEnum.ACTIVE
+    assert (route.targets, route.ready_targets) == (1, 1)
 
 
 @pytest.mark.asyncio

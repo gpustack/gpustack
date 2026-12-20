@@ -1269,20 +1269,22 @@ async def update_model_route(
                 )
                 await _recount_route_targets(session, existing)
             elif input.name != existing.name:
-                # Rename only: keep every target and carry the new route name.
+                # Rename only: the targets' configuration is unchanged, so carry
+                # the new route name and keep their state; a ready target stays
+                # routable under the new name without waiting for reconciliation.
                 existing_targets = await ModelRouteTarget.all_by_field(
                     session=session,
                     field="route_id",
                     value=existing.id,
                     for_update=True,
                 )
-                touched_targets = await update_model_route_targets(
-                    session=session,
-                    targets=[],
-                    existing_target_map={t.id: t for t in existing_targets},
-                    new_route_name=input.name,
-                    auto_commit=False,
-                )
+                for target in existing_targets:
+                    if target.deleted_at is not None:
+                        continue
+                    await target.update(
+                        session, {"route_name": input.name}, auto_commit=False
+                    )
+                    touched_targets.append(target)
                 await _recount_route_targets(session, existing)
             await ModelRouteService(session).update(
                 existing, source=input_data, auto_commit=False
