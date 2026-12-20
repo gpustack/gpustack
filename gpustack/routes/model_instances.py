@@ -39,6 +39,7 @@ from gpustack.api.exceptions import (
     InternalServerErrorException,
     InvalidException,
     NotFoundException,
+    PreconditionFailedException,
 )
 from gpustack.schemas.workers import PD_CONFIGURED_KV_CONDUCTOR, Worker
 from gpustack.schemas.model_revisions import PDExecutionConfig
@@ -3246,20 +3247,63 @@ async def _managed_report_fields(
     return source
 
 
+def _placement_changed(
+    model_instance: ModelInstance,
+    worker_id: Optional[int],
+    worker_ip: Optional[str],
+    worker_ifname: Optional[str],
+) -> bool:
+    """Whether the instance's placement differs from the one a conditional
+    delete expects. Only the given fields are compared; an empty value
+    expects the field to be unset."""
+    return (
+        (worker_id is not None and model_instance.worker_id != worker_id)
+        or (worker_ip is not None and (model_instance.worker_ip or "") != worker_ip)
+        or (
+            worker_ifname is not None
+            and (model_instance.worker_ifname or "") != worker_ifname
+        )
+    )
+
+
 @router.delete(
     "/{id}",
     response_model=None,
-    responses={202: {"description": "Cleanup is pending"}},
+    responses={
+        202: {"description": "Cleanup is pending"},
+        412: {"description": "The instance no longer has the expected placement"},
+    },
 )
 async def delete_model_instance(
-    session: SessionDep, ctx: TenantContextDep, id: int, response: Response = None
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    response: Response = None,
+    worker_id: Optional[int] = None,
+    worker_ip: Optional[str] = None,
+    worker_ifname: Optional[str] = None,
 ) -> None:
+    """Delete a model instance.
+
+    When ``worker_id``, ``worker_ip`` or ``worker_ifname`` is given, the
+    instance is deleted only while its placement still matches them, and a
+    412 leaves it in place otherwise. A worker uses this to delete instances
+    it listed with an outdated address without deleting one the scheduler
+    has placed again since.
+    """
     model_instance = await ModelInstance.one_by_id(session, id, for_update=True)
     assert_resource_visible(
         ctx,
         model_instance,
         not_found_message="Model instance not found",
     )
+    # Compared with the row locked above: a placement committed after the
+    # caller listed the instance is seen here, and no new one can be
+    # committed before the delete.
+    if _placement_changed(model_instance, worker_id, worker_ip, worker_ifname):
+        raise PreconditionFailedException(
+            message="Model instance placement has changed"
+        )
 
     if (
         model_instance.group_id

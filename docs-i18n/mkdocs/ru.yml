@@ -96,6 +96,7 @@ nav_translations:
   API Reference: Справочник по API
   CLI Reference: Справочник по интерфейсу командной строки
   Start: Старт
+  Environment Info: Сведения об окружении
   Download Tools: Загрузка инструментов
   Reload Config: Перезагрузка конфигурации
   List Images: Список образов

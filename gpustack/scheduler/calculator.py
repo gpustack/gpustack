@@ -18,6 +18,7 @@ from gpustack.config.config import get_global_config
 from gpustack.policies.worker_filters.gpu_matching_filter import GPUMatchingFilter
 from gpustack.policies.worker_filters.label_matching_filter import LabelMatchingFilter
 from gpustack.policies.worker_filters.local_path_filter import LocalPathFilter
+from gpustack.scheduler.metadata_errors import gguf_parser_error
 from gpustack.schemas.models import (
     BackendEnum,
     Model,
@@ -940,20 +941,20 @@ async def get_diffusers_model_index_with_workers(
                 timeout=_DIFFUSERS_INDEX_TIMEOUT_SECONDS,
             )
         return normalize_diffusers_model_index(data)
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as e:
         logger.warning(
-            "Timed out inspecting Diffusers metadata for model %s (%s)",
+            "Timed out inspecting Diffusers metadata for model %s (%s): %s",
             getattr(model, "id", None),
             model.readable_source,
-            exc_info=True,
+            type(e).__name__,
         )
         raise
-    except Exception:
+    except Exception as e:
         logger.warning(
-            "Could not inspect Diffusers metadata for model %s (%s)",
+            "Could not inspect Diffusers metadata for model %s (%s): %s",
             getattr(model, "id", None),
             model.readable_source,
-            exc_info=True,
+            type(e).__name__,
         )
         raise
 
@@ -1250,9 +1251,7 @@ async def calculate_gguf_model_resource_claim(
     env = _gguf_parser_env(model)
     try:
         start_time = time.time()
-        logger.trace(
-            f"Running parser for model {model.name} with command: {' '.join(map(str, command))}"
-        )
+        logger.trace("Running GGUF parser for model %s", model.name)
 
         process = await asyncio.create_subprocess_exec(
             *command,
@@ -1295,15 +1294,12 @@ async def calculate_gguf_model_resource_claim(
             resource_architecture=claim.architecture,
         )
     except subprocess.CalledProcessError as e:
-        logger.error(
-            f"Failed to execute {command}, error: {e}, "
-            + f"stderr: {e.stderr.decode()}, "
-            + f"stdout: {e.stdout.decode()}"
-        )
-        raise Exception(e.stderr.decode() if stderr else e.stdout.decode()) from e
+        # Parser output can contain signed URLs and private network addresses.
+        logger.error("GGUF parser exited with status %s", e.returncode)
+        raise gguf_parser_error(e.stderr or e.stdout or b"") from None
     except Exception as e:
         raise Exception(
-            f"Failed to parse the output of {command}, error: {e}",
+            f"Failed to parse the output of the GGUF parser, error: {e}",
         )
 
 
@@ -1363,13 +1359,14 @@ async def _gguf_parser_command_args_from_source(model: Model, **kwargs) -> List[
                     model.source,
                     global_config.huggingface_token,
                     cache_expiration,
+                    required_filename=file_name,
                 ),
                 timeout=fetch_file_timeout_in_seconds,
             )
             repo_files = [file.get("name", "") for file in repo_file_infos]
             model_filename = filter_filename(file_name, repo_files)
             if len(model_filename) == 0:
-                raise ValueError(f"File {model_filename} not found in {repo_id}")
+                raise ValueError(f"File {file_name} not found in {repo_id}")
 
             args.extend([file_arg, model_filename[0]])
 

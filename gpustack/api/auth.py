@@ -40,6 +40,7 @@ from gpustack.api.exceptions import (
 )
 from gpustack.schemas.api_keys import ApiKey, PermissionScope
 from gpustack.schemas.users import User
+from gpustack.schemas.workers import Worker
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.security import (
     JWTManager,
@@ -1186,10 +1187,22 @@ class BearerTokenAuthenticator(WebsocketAuthenticator):
                 f"Authenticated user {user.id} with bearer token but it is not associated with any worker"
             )
             return False
-        if websocket.headers.get("x-client-id") != user.worker.worker_uuid:
+        # The principal and its worker come from a cache that outlives a
+        # change of the worker's address, so the worker row bound to the
+        # principal is read again: the tunnel may only claim the addresses
+        # the worker has now.
+        async with async_session() as session:
+            worker = await Worker.one_by_field(session, "system_principal_id", user.id)
+        if worker is None:
             logger.debug(
-                f"Authenticated worker {user.worker.id} with bearer token but client_id {websocket.headers.get('x-client-id')} does not match worker_uuid {user.worker.worker_uuid}"
+                f"Authenticated user {user.id} with bearer token but it is no longer bound to a worker"
+            )
+            return False
+        if websocket.headers.get("x-client-id") != worker.worker_uuid:
+            logger.debug(
+                f"Authenticated worker {worker.id} with bearer token but client_id {websocket.headers.get('x-client-id')} does not match worker_uuid {worker.worker_uuid}"
             )
             return False
         websocket.scope["user"] = user
+        websocket.scope["worker"] = worker
         return True

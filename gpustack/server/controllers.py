@@ -1236,44 +1236,53 @@ class CacheServiceController:
                     self._resync_requested.set()
                 continue
             try:
-                async with async_session() as session:
-                    service = await CacheService.one_by_id(session, service_id)
-                    if service is None or service.deleted_at is not None:
-                        continue
-                    if event.type == EventType.DELETED:
-                        # A deleted instance whose worker is still in the
-                        # desired set gets a fresh PENDING replacement row
-                        # right away instead of on the next resync pass, so
-                        # instance deletion doubles as a relaunch from
-                        # scratch.
-                        await self._reconcile_service(session, service)
-                        # Deletion also invalidates engines attached to the
-                        # instance (e.g. a narrowed worker_selector).
-                        await self._refresh_attached_snapshots(session, service)
-                    else:
+                if event.type == EventType.DELETED:
+                    # A deleted instance whose worker is still in the
+                    # desired set gets a fresh PENDING replacement row
+                    # right away instead of on the next resync pass, so
+                    # instance deletion doubles as a relaunch from
+                    # scratch.
+                    reconcile = True
+                else:
+                    async with async_session() as session:
+                        service = await CacheService.one_by_id(session, service_id)
+                        if service is None or service.deleted_at is not None:
+                            continue
                         provider = await get_cache_provider(
                             session, service.provider_name
                         )
                         await self._sync_service_aggregate(session, service, provider)
-                        # A component turning RUNNING may unblock a
-                        # dependent component's creation (the stores
-                        # wait for the master's address), so state flips
-                        # re-run the reconcile for multi-component
-                        # providers.
-                        if event_changed(event, "state"):
-                            if provider and provider.components:
-                                # through the id, which is where the
-                                # per-service turn is taken: reconciling
-                                # here directly is one of the four
-                                # drivers the lock exists for
-                                await self._reconcile_service_by_id(service.id)
-                        # Both directions matter: turning RUNNING attaches
-                        # waiting engines, leaving RUNNING (or moving
-                        # ports) invalidates attached ones.
-                        if event.type == EventType.CREATED or event_changed(
-                            event, "state", "port"
-                        ):
-                            await self._refresh_attached_snapshots(session, service)
+                    # A component turning RUNNING may unblock a dependent
+                    # component's creation (the stores wait for the
+                    # master's address), so state flips re-run the
+                    # reconcile for multi-component providers.
+                    reconcile = bool(
+                        event_changed(event, "state")
+                        and provider
+                        and provider.components
+                    )
+                if reconcile:
+                    # Through the id, which is where the per-service turn
+                    # is taken: reconciling here directly is one of the
+                    # four drivers the lock exists for. The pass commits
+                    # in its own session while none is open here, so the
+                    # refresh session below begins after it and reads its
+                    # result even under REPEATABLE READ (MySQL/OceanBase).
+                    await self._reconcile_service_by_id(service_id)
+                # Deletion invalidates engines attached to the instance
+                # (e.g. a narrowed worker_selector). Otherwise both
+                # directions matter: turning RUNNING attaches waiting
+                # engines, leaving RUNNING (or moving ports) invalidates
+                # attached ones.
+                if event.type == EventType.UPDATED and not event_changed(
+                    event, "state", "port"
+                ):
+                    continue
+                async with async_session() as session:
+                    service = await CacheService.one_by_id(session, service_id)
+                    if service is None or service.deleted_at is not None:
+                        continue
+                    await self._refresh_attached_snapshots(session, service)
             except Exception as e:
                 logger.error(
                     f"Failed to reconcile cache service "

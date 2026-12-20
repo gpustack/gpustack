@@ -56,5 +56,29 @@ def safe_b64decode(data):
     return base64.b64decode(cleaned + padding)
 
 
-def inflate_data(compressed):
-    return zlib.decompress(compressed, -15)
+def inflate_data(compressed: bytes, max_size: int) -> bytes:
+    """
+    Inflate a raw DEFLATE stream (RFC 1951, no zlib header) with a bounded
+    output size, so a small "decompression bomb" input cannot expand into
+    gigabytes of memory.
+
+    Args:
+        compressed: The raw DEFLATE stream.
+        max_size: Maximum number of inflated bytes to accept.
+
+    Returns:
+        The inflated bytes.
+
+    Raises:
+        ValueError: The inflated output would exceed ``max_size`` bytes.
+        zlib.error: The input is not a complete, valid DEFLATE stream.
+    """
+    decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+    # Producing one byte beyond the limit is enough to tell an oversized
+    # stream apart without materialising the rest of it.
+    data = decompressor.decompress(compressed, max_size + 1)
+    if len(data) > max_size:
+        raise ValueError(f"Inflated data exceeds {max_size} bytes")
+    if not decompressor.eof:
+        raise zlib.error("Incomplete or truncated DEFLATE stream")
+    return data

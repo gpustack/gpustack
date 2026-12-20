@@ -1639,6 +1639,7 @@ async def test_add_targets_commits_recounted_route_counters(monkeypatch):
     monkeypatch.setattr(model_routes, "_refresh_route_lb_mode", AsyncMock())
     monkeypatch.setattr(model_routes, "_apply_target_plugin_sections", AsyncMock())
     monkeypatch.setattr(ModelRoute, "one_by_id", AsyncMock(return_value=route))
+    monkeypatch.setattr(model_routes, "_lock_providers", AsyncMock())
     monkeypatch.setattr(model_routes, "assert_resource_visible", lambda *a, **k: None)
 
     await model_routes.add_model_route_targets(
@@ -1759,6 +1760,7 @@ async def test_update_target_keeps_groups_the_request_does_not_set(monkeypatch):
 
     monkeypatch.setattr(ModelRouteTarget, "one_by_id", AsyncMock(return_value=existing))
     monkeypatch.setattr(ModelRoute, "one_by_id", AsyncMock(return_value=route))
+    monkeypatch.setattr(model_routes, "_lock_providers", AsyncMock())
     monkeypatch.setattr(ModelRouteTarget, "all_by_field", fake_all_by_field)
     monkeypatch.setattr(model_routes, "validate_targets", AsyncMock(return_value=None))
     monkeypatch.setattr(model_routes.ModelRouteService, "update", fake_service_update)
@@ -1846,6 +1848,9 @@ async def test_delete_target_recounts_route_counters(monkeypatch):
         committed["ready_targets"] = model_route.ready_targets
 
     monkeypatch.setattr(ModelRouteTarget, "one_by_id", AsyncMock(return_value=deleted))
+    monkeypatch.setattr(
+        ModelRoute, "one_by_id", AsyncMock(return_value=deleted.model_route)
+    )
     monkeypatch.setattr(ModelRouteTarget, "all_by_field", fake_all_by_field)
     monkeypatch.setattr(ModelRouteTarget, "delete", AsyncMock())
     monkeypatch.setattr(model_routes, "dispatch_target_hooks", AsyncMock())

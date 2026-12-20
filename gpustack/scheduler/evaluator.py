@@ -57,6 +57,7 @@ from gpustack import envs
 from gpustack.routes.models import validate_model_in
 from gpustack.policies.utils import _CACHED_ESTIMATE_VRAM
 from gpustack.scheduler import port_budget, scheduler
+from gpustack.scheduler.metadata_errors import transient_metadata_error
 from gpustack.scheduler.group_schedule import (
     end_read_transaction,
     hold_read_transaction,
@@ -670,7 +671,7 @@ async def evaluate_model_with_cache(
             error=True,
             error_message=(
                 "Failed to evaluate model compatibility."
-                if private_worker_ids
+                if private_worker_ids or not error_message
                 else error_message
             ),
         )
@@ -2316,18 +2317,19 @@ async def evaluate_model_metadata(
                 model, workers=workers, backend_families=backend_families
             )
     except Exception as e:
+        unavailable = transient_metadata_error(e)
         if should_skip_model_evaluation(model.env):
             secrets = _evaluation_secrets(config, model)
             logger.warning(
                 "Ignore model evaluation error for model %s: %s",
                 redact_text(model.name or model.readable_source, secrets),
-                redact_text(str(e), secrets),
+                redact_text(str(unavailable or e), secrets),
             )
             return True, []
 
-        if isinstance(e, WorkerPathCheckError):
+        if unavailable is not None:
             # Unavailable checks must not become cached compatibility results.
-            raise
+            raise unavailable from None
 
         return False, [str(e)]
 

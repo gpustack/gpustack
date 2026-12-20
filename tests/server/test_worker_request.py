@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from yarl import URL
 
 from gpustack.server import worker_request
 
@@ -201,3 +202,40 @@ async def test_worker_request_logs_exception_type_even_when_message_is_empty(
             )
 
     assert expected_fragment in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("ip", "advertise_address", "proxy_address", "expected"),
+    [
+        ("10.0.0.5", None, None, "http://10.0.0.5:10150/healthz"),
+        ("fd00::10", None, None, "http://[fd00::10]:10150/healthz"),
+        ("10.0.0.5", "2001:db8::5", None, "http://[2001:db8::5]:10150/healthz"),
+        (
+            "10.0.0.5",
+            "worker.example.com",
+            None,
+            "http://worker.example.com:10150/healthz",
+        ),
+        # A tunneled worker is dialed at its own ip, behind the server's proxy.
+        (
+            "fd00::10",
+            "2001:db8::5",
+            "http://10.0.0.1:30079",
+            "http://[fd00::10]:10150/healthz",
+        ),
+    ],
+)
+def test_build_url_brackets_ipv6_worker_address(
+    ip, advertise_address, proxy_address, expected
+):
+    worker = SimpleNamespace(
+        ip=ip,
+        advertise_address=advertise_address,
+        port=10150,
+        get_proxy_address=lambda: proxy_address,
+    )
+
+    url = worker_request._build_url(worker, "/healthz")
+
+    assert url == expected
+    assert URL(url).port == 10150

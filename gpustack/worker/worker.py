@@ -41,6 +41,7 @@ from gpustack.server import catalog
 from gpustack.utils.network import (
     get_first_non_loopback_ip,
     get_ifname_by_ip_hostname,
+    host_cidr,
 )
 from gpustack.client import ClientSet
 from gpustack.logging import set_worker_log_identity, setup_logging, uvicorn_log_config
@@ -78,6 +79,8 @@ from gpustack.api.auth import BearerTokenAuthenticator
 logger = logging.getLogger(__name__)
 
 _TRACE_PROXY_RETRY_SECONDS = 15
+# Covers the websocket close handshake update_cidrs() waits for.
+_TUNNEL_CIDRS_UPDATE_TIMEOUT_SECONDS = 30
 
 
 class Worker:
@@ -98,6 +101,13 @@ class Worker:
     _worker_name: Optional[str] = None
     _worker_uuid: Optional[str] = None
     _cluster_id: Optional[int] = None
+    _loop: Optional[asyncio.AbstractEventLoop] = None
+    _message_client: Optional[MessageClient] = None
+    # Work left over from the last worker IP change, retried in this order by
+    # every _check_worker_ip_change run until it succeeds.
+    _worker_status_pending = False
+    _tunnel_cidrs_pending = False
+    _legacy_instances_pending = False
 
     def worker_ip(self) -> str:
         return self._config.worker_ip or self._worker_ip
@@ -322,6 +332,8 @@ class Worker:
 
         logger.info("Starting GPUStack worker.")
 
+        # Periodic threads use this loop to run coroutines, e.g. tunnel updates.
+        self._loop = asyncio.get_running_loop()
         add_signal_handlers_in_loop()
 
         # Check version compatibility with server before registration
@@ -415,7 +427,7 @@ class Worker:
                 self._message_client = MessageClient(
                     server_endpoint=self._config.get_server_url(),
                     client_id=uuid.UUID(self.worker_uuid()),
-                    cidrs=[f"{self.worker_ip()}/32"] if self.worker_ip() else [],
+                    cidrs=[host_cidr(self.worker_ip())] if self.worker_ip() else [],
                     unix_sockets=sockets,
                     authenticator=BearerTokenAuthenticator(
                         headers=self._clientset.headers
@@ -623,32 +635,124 @@ class Worker:
 
     def _check_worker_ip_change(self):
         """
-        Detect if the worker IP has changed. If so, delete legacy model
-        instances so they can be recreated with the new worker IP.
+        Detect if the worker IP has changed. If so, wait until the server has
+        stored it, then move the tunnel route to the new IP and delete legacy
+        model instances so they can be recreated with the new worker IP.
+
+        Each follow-up step stays pending until it succeeds and runs only
+        after the previous ones have, so a step that fails (e.g. while the
+        network is still settling) is retried on the next run rather than
+        lost once the new IP has been recorded.
         """
 
         new_ip, new_ifname = self._detect_worker_ip_and_ifname()
         old_ip, old_ifname = self._worker_ip, self._worker_ifname
-        if new_ip == old_ip and new_ifname == old_ifname:
-            return
+        if new_ip != old_ip or new_ifname != old_ifname:
+            logger.info(
+                f"Worker IP changed from {old_ip}({old_ifname}) to {new_ip}({new_ifname})"
+            )
+            old_worker_ip = self.worker_ip()
+            self._worker_ip = new_ip
+            self._worker_ifname = new_ifname
+            self._worker_status_pending = True
+            # A statically configured IP keeps its route when only the ifname moves.
+            if self.worker_ip() != old_worker_ip:
+                self._tunnel_cidrs_pending = True
+            self._legacy_instances_pending = True
 
-        logger.info(
-            f"Worker IP changed from {old_ip}({old_ifname}) to {new_ip}({new_ifname})"
+        if self._worker_status_pending:
+            # The server accepts a tunnel route only for the worker's
+            # registered IP and schedules replacement instances with the IP in
+            # its database, so the other steps wait until it has stored the
+            # new one. Status reports are buffered and written every few
+            # seconds, so a report is confirmed on the next run and sent again
+            # while the stored address is outdated.
+            if not self._server_has_current_address():
+                self._worker_manager.sync_worker_status()
+                return
+            self._worker_status_pending = False
+
+        if self._tunnel_cidrs_pending:
+            self._update_tunnel_cidrs()
+            self._tunnel_cidrs_pending = False
+
+        if self._legacy_instances_pending:
+            self._delete_legacy_model_instances()
+            self._legacy_instances_pending = False
+
+    def _server_has_current_address(self) -> bool:
+        """
+        Whether the worker record in the server's database has the current
+        worker IP and interface. The list API reads the database directly,
+        unlike the client's watch cache and the server's per-worker cache.
+        """
+        current_address = (self.worker_ip(), self.worker_ifname())
+        workers = self._clientset.workers.list(params={"me": "true"}, use_cache=False)
+        return any(
+            (worker.ip, worker.ifname) == current_address for worker in workers.items
         )
-        self._worker_ip = new_ip
-        self._worker_ifname = new_ifname
-        self._worker_manager.sync_worker_status()
 
+    def _update_tunnel_cidrs(self):
+        """
+        Advertise the current worker IP over the tunnel. The message client
+        runs on the worker's event loop while this runs in a periodic thread,
+        so the update is submitted to that loop and awaited to surface errors.
+        """
+        if self._message_client is None:
+            return
+        cidrs = [host_cidr(self.worker_ip())] if self.worker_ip() else []
+        future = asyncio.run_coroutine_threadsafe(
+            self._message_client.update_cidrs(cidrs), self._loop
+        )
+        try:
+            future.result(timeout=_TUNNEL_CIDRS_UPDATE_TIMEOUT_SECONDS)
+        except TimeoutError:
+            # Stop the stale update so the retry does not run alongside it.
+            future.cancel()
+            raise TimeoutError(f"Timed out updating tunnel CIDRs to {cidrs}") from None
+
+    def _delete_legacy_model_instances(self):
+        """
+        Delete the model instances placed on this worker with an outdated IP
+        or interface so they are recreated with the current ones. Instances
+        already placed with the current address are kept, so neither a late
+        run nor a retry deletes instances scheduled after the change. The
+        complete list is read from the server, because the watch cache can
+        still hold an instance's address from before it was rescheduled.
+
+        Each deletion applies only while the instance keeps the placement it
+        was listed with, so an instance the scheduler places again in the
+        meantime, on another worker or with the current address, is kept.
+        A deletion the server rejects does not hold up the others; the
+        failures are raised after all instances were tried, so the cleanup
+        is retried. Errors reaching the server end the run immediately.
+        """
+        current_address = (self.worker_ip(), self.worker_ifname())
+        failures = []
         for instance in self._clientset.model_instances.list(
-            params={"worker_id": str(self._worker_id)}
+            params={"worker_id": str(self._worker_id), "page": -1},
+            use_cache=False,
         ).items:
-            self._clientset.model_instances.delete(instance.id)
-
-        if self._message_client:
-            loop = asyncio.get_event_loop()
-            asyncio.run_coroutine_threadsafe(
-                self._message_client.update_cidrs([f"{self._worker_ip}/32"]),
-                loop,
+            if (instance.worker_ip, instance.worker_ifname) == current_address:
+                continue
+            try:
+                self._clientset.model_instances.delete_if_placed(
+                    instance.id,
+                    worker_id=instance.worker_id,
+                    worker_ip=instance.worker_ip,
+                    worker_ifname=instance.worker_ifname,
+                )
+            except (
+                exceptions.NotFoundException,
+                exceptions.PreconditionFailedException,
+            ):
+                # Removed or placed again in the meantime: nothing to clean up.
+                continue
+            except exceptions.HTTPException as e:
+                failures.append(f"{instance.name}: {e.message}")
+        if failures:
+            raise RuntimeError(
+                f"Failed to delete legacy model instances: {'; '.join(failures)}"
             )
 
     def _heartbeat(self):

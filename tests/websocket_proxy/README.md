@@ -52,9 +52,9 @@ Tests the proxy over WebSocket tunnel functionality with pytest:
   - Target: >= 0.5 MB/s
 
 #### TestProxyLatency
-- `test_request_latency_distribution`: Measures latency distribution
-  - 50 requests
-  - Targets: Average < 100ms, P95 < 200ms
+- `test_latency_distribution` measures latency through the WebSocket tunnel.
+  - 25 batches of 10 concurrent requests keep client-side queuing out of the samples.
+  - Average and P95 latency must both stay below 1000 ms.
 
 ## Performance Expectations
 

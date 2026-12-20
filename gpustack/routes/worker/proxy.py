@@ -13,7 +13,6 @@ from typing import (
 )
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse, JSONResponse
-from starlette.background import BackgroundTask
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -35,7 +34,7 @@ from gpustack.observability.tracing import (
     trace_log_fields,
 )
 from gpustack.utils.asgi import get_route_path
-from gpustack.utils.network import use_proxy_env_for_url
+from gpustack.utils.network import format_url_host, use_proxy_env_for_url
 from gpustack.utils.stall import stall_error_sse
 from gpustack.gateway.utils import router_header_key
 from gpustack.utils.model_instance_workers import parse_model_instance_target
@@ -288,6 +287,25 @@ def _filter_response_headers(resp_headers) -> List[Tuple[str, str]]:
     ]
 
 
+class _ProxyStreamingResponse(StreamingResponse):
+    def __init__(
+        self, upstream: aiohttp.ClientResponse, content: AsyncIterator[bytes]
+    ) -> None:
+        super().__init__(content, status_code=upstream.status)
+        self._upstream = upstream
+        # Append each occurrence to preserve duplicate headers such as Set-Cookie.
+        for k, v in _filter_response_headers(upstream.headers):
+            self.headers.append(k, v)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # close() touches the transport and must run on its event loop.
+            # A disconnect can interrupt send() before the body iterator starts.
+            self._upstream.close()
+
+
 @router.api_route(
     "/proxy/{path:path}",
     methods=["GET", "POST", "DELETE", "OPTIONS", "HEAD"],
@@ -307,7 +325,9 @@ async def proxy(path: str, request: Request):  # noqa: C901
         logger.debug(
             f"Proxying request to worker at port {target_service_port} for path: {path}"
         )
-        url = f"http://{worker_ip_getter()}:{target_service_port}/{path}"
+        url = (
+            f"http://{format_url_host(worker_ip_getter())}:{target_service_port}/{path}"
+        )
         if request.url.query:
             url = f"{url}?{request.url.query}"
         headers = dict(request.headers)
@@ -397,9 +417,7 @@ async def proxy(path: str, request: Request):  # noqa: C901
                     is_openai_exception=True,
                 )
             except Exception:
-                # Any other read failure happens before the StreamingResponse (and
-                # its background close) exists, so the connection must be closed
-                # here or it leaks out of the pool.
+                # The streaming response only takes ownership after the first read.
                 resp.close()
                 raise
             except asyncio.CancelledError:
@@ -427,41 +445,29 @@ async def proxy(path: str, request: Request):  # noqa: C901
             return Response(status_code=499)
         resp, streaming, body_iter, first_chunk = upstream
 
-        # Heuristic: treat a started response body as a successful inference
-        # signal so the active health-check loop can skip this instance.
-        # Recorded here rather than off the status code alone because an SSE 200
-        # arrives before prefill, which would let a wedged instance report
-        # itself healthy.
-        if resp.status < 400 and target_instance_id:
-            record_fn = getattr(request.app.state, "record_successful_inference", None)
-            if record_fn:
-                record_fn(int(target_instance_id))
+        try:
+            # SSE headers can arrive before prefill finishes. Wait for the first
+            # read before letting the health checker skip this instance.
+            if resp.status < 400 and target_instance_id:
+                record_fn = getattr(
+                    request.app.state, "record_successful_inference", None
+                )
+                if record_fn:
+                    record_fn(int(target_instance_id))
 
-        async def stream_response():
-            try:
-                async for chunk in _stream_body(
+            return _ProxyStreamingResponse(
+                resp,
+                _stream_body(
                     body_iter,
                     first_chunk,
                     envs.PROXY_STREAM_IDLE_TIMEOUT if streaming else None,
                     log_context=log_context,
-                ):
-                    yield chunk
-            finally:
-                # A failed or cancelled stream may never run the background task.
-                resp.close()
-
-        response = StreamingResponse(
-            stream_response(),
-            status_code=resp.status,
-            # Also close when disconnect handling prevents iteration from starting.
-            background=BackgroundTask(resp.close),
-        )
-        # Use append (not the headers= constructor kwarg) so duplicate header
-        # names like Set-Cookie survive instead of being overwritten by
-        # Starlette's MutableHeaders.update.
-        for k, v in _filter_response_headers(resp.headers):
-            response.headers.append(k, v)
-        return response
+                ),
+            )
+        except BaseException:
+            # Until construction succeeds, the route owns the open connection.
+            resp.close()
+            raise
 
     except GatewayTimeoutException:
         # Already carries the right status code and message; keep the catch-all

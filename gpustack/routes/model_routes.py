@@ -4,7 +4,18 @@ from sqlalchemy import true
 from sqlalchemy.orm import selectinload
 from sqlmodel import and_, col, func, or_, select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from typing import Any, Awaitable, Callable, List, Optional, Set, Tuple, Union, Dict
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
 from gpustack.schemas.model_routes import (
@@ -904,6 +915,14 @@ async def create_model_route(
         # client's copy of either is simply dropped.
         source["meta"] = _merge_meta_update(None, source.get("meta")) or None
         targets = input.targets or []
+        # A new route has no row to lock yet; the providers are still locked
+        # first, as on ``_lock_route``, before the targets are validated
+        # against them. The commit ends the name check's transaction so the
+        # locks start a new one.
+        await session.commit()
+        await _lock_providers(
+            session, _route_write_provider_ids(targets, input.plugins)
+        )
         await validate_targets(session, targets, route_owner_principal_id=target_org_id)
         source["owner_principal_id"] = target_org_id
 
@@ -976,6 +995,107 @@ async def create_model_route(
             )
 
 
+def _route_write_provider_ids(
+    targets: Optional[List[ModelRouteTargetUpdateItem]], plugins: Any = None
+) -> Set[int]:
+    """Providers a route write must lock before the route row.
+
+    These are the providers of the written targets, which target validation
+    checks the model name against, and the provider the decision-service
+    section pins, which the decision plugin locks while validating it.
+
+    Args:
+        targets: Target items of the write.
+        plugins: The write's ``plugins`` payload.
+
+    Returns:
+        The provider ids, unordered.
+    """
+    from gpustack.routes.plugins.decision_service.config import (
+        DecisionServiceRouteConfig,
+    )
+
+    provider_ids = {
+        target.provider_id for target in targets or [] if target.provider_id is not None
+    }
+    section = plugins.get("decision-service") if isinstance(plugins, dict) else None
+    if isinstance(section, dict):
+        try:
+            config = DecisionServiceRouteConfig.model_validate(section)
+        except ValueError:
+            # The plugin hook rejects the section with a 400 before it
+            # locks anything.
+            config = None
+        if config is not None and config.providerId is not None:
+            provider_ids.add(config.providerId)
+    return provider_ids
+
+
+async def _lock_providers(session: AsyncSession, provider_ids: Iterable[int]) -> None:
+    """Lock provider rows in id order before targets are validated against them.
+
+    A provider update locks the provider before it deletes the targets of
+    the models it removes. A target written under this lock therefore
+    either commits before that scan or validates against the provider's new
+    model list. Missing rows are skipped; target validation reports them.
+
+    Args:
+        session: Database session of the caller's transaction.
+        provider_ids: The providers to lock.
+    """
+    await ModelProvider.all_by_ids(session, provider_ids, for_update=True, refresh=True)
+
+
+async def _lock_route(
+    session: AsyncSession,
+    route_id: int,
+    not_found_message: str,
+    options: Optional[List] = None,
+    provider_ids: Iterable[int] = (),
+) -> ModelRoute:
+    """Lock a route row before any of its targets are locked or written.
+
+    Writers of providers, routes and route targets take row locks in one
+    order: providers in id order, then the route, then its targets in id
+    order. A route write locks the providers it validates targets against
+    or pins in its decision-service section, through ``provider_ids``. The
+    provider update and delete paths lock the provider row before its
+    targets. Any other order lets two concurrent writers deadlock.
+
+    Callers check visibility on an unlocked read first, so a caller never
+    locks a row it cannot see, and call this before they write anything.
+    The caller's transaction then holds only reads, and this commits it, so
+    the locks are the first statements of a new transaction. On MySQL's
+    REPEATABLE READ a transaction reads one snapshot, taken at its first
+    plain read. Taken after the locks, it includes every target write that
+    committed while the caller waited for them, so the plain reads that
+    follow (the route's target counters, the targets a route delete
+    notifies about) see the route's current targets.
+
+    Args:
+        session: Database session of the caller's transaction.
+        route_id: The route to lock.
+        not_found_message: Message of the 404 when the route is gone.
+        options: Loader options for the locked read.
+        provider_ids: Providers to lock before the route.
+
+    Returns:
+        The route, reloaded under the row lock.
+    """
+    await session.commit()
+    await _lock_providers(session, provider_ids)
+    route = await ModelRoute.one_by_id(
+        session=session,
+        id=route_id,
+        for_update=True,
+        options=options,
+        refresh=True,
+    )
+    if route is None or route.deleted_at is not None:
+        raise NotFoundException(not_found_message)
+    return route
+
+
 @router.put(
     "/{id}",
     response_model=ModelRoutePublic,
@@ -1001,6 +1121,12 @@ async def update_model_route(
             not_found_message=f"ModelRoute with id '{id}' not found.",
         )
         audit.bind_owner(existing)
+        existing = await _lock_route(
+            session,
+            id,
+            f"ModelRoute with id '{id}' not found.",
+            provider_ids=_route_write_provider_ids(input.targets, input.plugins),
+        )
         # Names are unique within their owning Org (effective name on the
         # gateway side carries the owner-name prefix for non-platform
         # Orgs).
@@ -1084,11 +1210,7 @@ async def delete_model_route(
     request: Request = None,
 ):
     with ManagementAudit(ctx, "model_route.delete", request, id) as audit:
-        existing = await ModelRoute.one_by_id(
-            session=session,
-            id=id,
-            options=[selectinload(ModelRoute.route_targets)],
-        )
+        existing = await ModelRoute.one_by_id(session=session, id=id)
         if not existing or existing.deleted_at is not None:
             raise NotFoundException(f"ModelRoute with id '{id}' not found.")
         assert_resource_visible(
@@ -1097,6 +1219,14 @@ async def delete_model_route(
             not_found_message=f"ModelRoute with id '{id}' not found.",
         )
         audit.bind_owner(existing)
+        # The cascade below writes the route row before its targets; the
+        # route lock comes first so the targets are read after it.
+        existing = await _lock_route(
+            session,
+            id,
+            f"ModelRoute with id '{id}' not found.",
+            options=[selectinload(ModelRoute.route_targets)],
+        )
         try:
             await dispatch_route_hooks("delete", existing, None, session)
             await revoke_model_access_cache(session=session, model=existing)
@@ -1161,6 +1291,12 @@ async def add_model_route_targets(
             not_found_message=f"ModelRoute with id '{id}' not found.",
         )
         audit.bind_owner(route)
+        route = await _lock_route(
+            session,
+            id,
+            f"ModelRoute with id '{id}' not found.",
+            provider_ids=_route_write_provider_ids(targets),
+        )
         _, touched_targets = await batch_handle_targets(
             session=session,
             route_id=route.id,
@@ -1523,10 +1659,9 @@ async def validate_targets(
                 )
             fallback_index = index
         if target.provider_id is not None:
-            # Read unlocked, deliberately: the provider PUT holds its own
-            # row while it cascades target deletions, so a provider lock
-            # here (taken after the route's target-row lock) would invert
-            # the order and deadlock against it.
+            # Write paths lock the provider before they validate, the order
+            # documented on ``_lock_route``, so this read returns the locked
+            # row from the identity map.
             provider = await ModelProvider.one_by_id(
                 session=session, id=target.provider_id
             )
@@ -1706,6 +1841,27 @@ async def update_model_route_target(
         )
         route_owner_principal_id = parent_route.owner_principal_id
         audit.bind_tenant(route_owner_principal_id)
+        parent_route = await _lock_route(
+            session,
+            existing.route_id,
+            f"ModelRouteTarget with id '{id}' not found.",
+            provider_ids=[input.provider_id] if input.provider_id is not None else [],
+        )
+        # The route's targets, this one included, are locked and reloaded in
+        # id order under the route lock: a provider write may have deleted
+        # this target, or another write changed it, since the unlocked read.
+        # The single target is validated against the route it joins, not in
+        # isolation: a contract check that only saw this one item would let a
+        # typesafe provider slip next to a vLLM decision deployment. Reading
+        # the siblings under the same lock, the batch path's discipline, means
+        # two target writes cannot both validate against the pre-mix set.
+        route_targets = await ModelRouteTarget.all_by_field(
+            session, "route_id", existing.route_id, for_update=True, refresh=True
+        )
+        existing = next((target for target in route_targets if target.id == id), None)
+        if existing is None or existing.deleted_at is not None:
+            raise NotFoundException(f"ModelRouteTarget with id '{id}' not found.")
+        siblings = [target for target in route_targets if target.id != id]
         # don't need to update fallback_status_codes here, handled in set-fallback target
         targets = [
             ModelRouteTargetUpdateItem.model_validate(
@@ -1726,19 +1882,6 @@ async def update_model_route_target(
                     ),
                 }
             )
-        ]
-        # The single target is validated against the route it joins, not in
-        # isolation: a contract check that only saw this one item would let a
-        # typesafe provider slip next to a vLLM decision deployment. The
-        # sibling rows are read under the route's target lock, the batch
-        # path's discipline, so two target writes cannot both validate
-        # against the pre-mix set.
-        siblings = [
-            target
-            for target in await ModelRouteTarget.all_by_field(
-                session, "route_id", existing.route_id, for_update=True
-            )
-            if target.id != id
         ]
         await validate_targets(
             session,
@@ -1801,14 +1944,23 @@ async def delete_model_route_target(
             not_found_message=f"ModelRouteTarget with id '{id}' not found.",
         )
         audit.bind_owner(route)
+        route = await _lock_route(
+            session,
+            existing.route_id,
+            f"ModelRouteTarget with id '{id}' not found.",
+        )
+        # Locked and reloaded after the route: a provider write may have
+        # deleted this target since the unlocked read.
+        existing = await ModelRouteTarget.one_by_id(
+            session=session, id=id, for_update=True, refresh=True
+        )
+        if existing is None or existing.deleted_at is not None:
+            raise NotFoundException(f"ModelRouteTarget with id '{id}' not found.")
         try:
             await dispatch_target_hooks("delete", existing, None, session)
             await existing.delete(session=session, auto_commit=False)
-            if route:
-                await _recount_route_targets(session, route)
-                await ModelRouteService(session=session).update(
-                    route, auto_commit=False
-                )
+            await _recount_route_targets(session, route)
+            await ModelRouteService(session=session).update(route, auto_commit=False)
             await session.commit()
             audit.record("committed", resource=existing)
             await _refresh_route_lb_mode(session, existing.route_id)

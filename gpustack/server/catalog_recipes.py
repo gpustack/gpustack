@@ -14,7 +14,7 @@ including the platform's entries, joins them; ``catalog_source_contents`` and
 
 import asyncio
 import logging
-from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import yaml
 from sqlalchemy.exc import IntegrityError
@@ -25,12 +25,15 @@ from gpustack.schemas.catalog_source import (
     KIND_RECIPE,
     CatalogModelEntry,
     CatalogSource,
+    catalog_hubs,
     layers_on_platform,
     payload_digest,
 )
 from gpustack.schemas.custom_recipes import CustomRecipe, model_key
+from gpustack.schemas.models import SourceEnum
 from gpustack.schemas.recipes import Recipe, RecipeDocument, RecipeVerificationEnum
 from gpustack.schemas.source import SourceContent, SourceTypeEnum
+from gpustack.server.catalog import configured_catalog_hub
 from gpustack.server.custom_recipes import (
     custom_recipe_digest,
     custom_recipes_of,
@@ -166,6 +169,25 @@ async def _layered(custom: List[CatalogSource]) -> bool:
     return False
 
 
+_hubs_by_content: Dict[str, Set[SourceEnum]] = {}
+
+
+async def _matches_hub(source: CatalogSource, hub: SourceEnum) -> bool:
+    """Check the official catalog once per content, off the event loop."""
+    if source.source_type != SourceTypeEnum.OFFICIAL or not source.content:
+        return True
+    digest = source.content_hash or sha256_of(source.content)
+    if digest not in _hubs_by_content:
+        try:
+            _hubs_by_content[digest] = await asyncio.to_thread(
+                catalog_hubs, source.content
+            )
+        except ValueError as e:
+            logger.warning("Skipping unreadable official catalog: %s", e)
+            return False
+    return _hubs_by_content[digest] <= {hub}
+
+
 async def catalog_source_contents(
     sources: Iterable[CatalogSource],
 ) -> List[SourceContent]:
@@ -176,6 +198,11 @@ async def catalog_source_contents(
     admin's join it by name and win where both name the same.
     """
     sources = list(sources)
+    hub = configured_catalog_hub()
+    if hub is not None:
+        # A restart can change hubs while the mirror is unavailable. Exclude
+        # the stale row from both merge paths, leaving it in place to refresh.
+        sources = [s for s in sources if await _matches_hub(s, hub)]
     contents = order_source_contents(s for s in sources if s.enabled)
     custom = _custom_sources(sources)
     if not await _layered(custom):

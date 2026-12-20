@@ -28,12 +28,11 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, Coroutine, Dict, Generator, List, Optional, Tuple, TYPE_CHECKING
 
-from fastapi import FastAPI, Request
-
-from gpustack.config.config import Config
-
 if TYPE_CHECKING:
+    from fastapi import FastAPI, Request
+
     from gpustack.api.exceptions import HTTPException
+    from gpustack.config.config import Config
     from gpustack.server.coordinator import Coordinator
     from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -136,8 +135,8 @@ class PluginContext:
     name: str
     """Entry-point name of the owning plugin."""
 
-    app: FastAPI
-    cfg: Config
+    app: "FastAPI"
+    cfg: "Config"
 
     plugin_cls: Optional[type] = None
     """The plugin class this context was created for. Core plumbing —
@@ -200,7 +199,7 @@ class Plugin:
     # Legacy shape only — the preferred shape overrides build_coordinator.
     coordinator: Optional["Coordinator"] = None
 
-    def __init__(self, app: FastAPI, cfg: Config) -> None:
+    def __init__(self, app: "FastAPI", cfg: "Config") -> None:
         pass
 
     def async_tasks(self) -> List[Coroutine[Any, Any, Any]]:

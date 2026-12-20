@@ -8,9 +8,9 @@
 <p align="center">
     <a href="https://docs.gpustack.ai" target="_blank">
         <img alt="Documentation" src="https://img.shields.io/badge/文档-GPUStack-blue?logo=readthedocs&logoColor=white"></a>
-    <a href="./LICENSE" target="_blank">
+    <a href="https://github.com/gpustack/gpustack/blob/main/LICENSE" target="_blank">
         <img alt="License" src="https://img.shields.io/github/license/gpustack/gpustack?logo=github&logoColor=white&label=License&color=blue"></a>
-    <a href="./docs/assets/wechat-group-qrcode.jpg" target="_blank">
+    <a href="https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/wechat-group-qrcode.jpg" target="_blank">
         <img alt="WeChat" src="https://img.shields.io/badge/微信群-GPUStack-blue?logo=wechat&logoColor=white"></a>
     <a href="https://discord.gg/VXYJzuaqwD" target="_blank">
         <img alt="Discord" src="https://img.shields.io/badge/Discord-GPUStack-blue?logo=discord&logoColor=white"></a>
@@ -20,9 +20,9 @@
 <br>
 
 <p align="center">
-  <a href="./README.md">English</a> |
-  <a href="./README_CN.md">简体中文</a> |
-  <a href="./README_JP.md">日本語</a>
+  <a href="https://github.com/gpustack/gpustack/blob/main/README.md">English</a> |
+  <a href="https://github.com/gpustack/gpustack/blob/main/README_CN.md">简体中文</a> |
+  <a href="https://github.com/gpustack/gpustack/blob/main/README_JP.md">日本語</a>
 </p>
 
 <br>
@@ -45,25 +45,25 @@ GPUStack 使开发团队、IT 组织和服务提供商能够大规模地提供�
 
 下图展示了单个 GPUStack 服务器如何管理跨本地和云环境的多个 GPU 集群。GPUStack 调度器分配 GPU 以最大化资源利用率，并选择合适的推理引擎以实现最佳性能。管理员还可以通过集成的 Grafana 和 Prometheus 仪表板全面了解系统运行状况和指标。
 
-![gpustack-v2-architecture](docs/assets/gpustack-v2-architecture.png)
+![gpustack-v2-architecture](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/gpustack-v2-architecture.png)
 
 ## 集群全景视图
 
 [GPUStack 企业版](https://gpustack.ai/enterprise/)的 GPU 集群拓扑视图提供整个集群的实时全景：所有 Worker、GPU 和模型部署尽收眼底，并实时展示利用率、分配情况和健康状态。
 
-![gpustack-cluster-topology](docs/assets/cluster-topology.png)
+![gpustack-cluster-topology](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/cluster-topology.png)
 
 ## 优化的推理性能
 
 GPUStack 的自动化引擎选择和参数优化可开箱即用地提供强大的推理性能。下图展示了相较于默认 vLLM 配置的吞吐量提升：
 
-![h200-throughput-comparison](docs/assets/h200-throughput-comparison.png)
+![h200-throughput-comparison](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/h200-throughput-comparison.png)
 
 有关详细的基准测试方法和结果，请访问我们的 [推理性能实验室](https://docs.gpustack.ai/latest/performance-lab/overview/)。
 
 通过 GPUStack 的内置性能评估，探索模型部署的承载能力。**Auto Tune** 自适应调整负载，自动探测吞吐量上限或满足服务等级目标（SLO）的最大并发数，并通过详细的吞吐量与延迟图表为容量规划提供依据。
 
-![gpustack-benchmark](docs/assets/benchmark.png)
+![gpustack-benchmark](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/benchmark.png)
 
 ## 支持的加速器
 
@@ -159,17 +159,17 @@ sudo docker exec gpustack cat /var/lib/gpustack/initial_admin_password
 1.  在 GPUStack 用户界面中导航到 `Catalog` 页面。
 2.  从可用模型列表中选择 `Qwen3.5-0.8B` 模型。
 
-![从目录部署 qwen3](docs/assets/quick-start/quick-start-qwen3.png)
+![从目录部署 qwen3](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/quick-start/quick-start-qwen3.png)
 
 3.  部署兼容性检查通过后，点击 `Save` 按钮部署模型。
 
 4.  GPUStack 将开始下载模型文件并部署模型。当部署状态显示为 `Running` 时，表示模型已成功部署。
 
-![模型运行中](docs/assets/quick-start/model-running.png)
+![模型运行中](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/quick-start/model-running.png)
 
 5.  点击导航菜单中的 `Playground - Chat`，检查右上角 `Model` 下拉菜单中是否选中了 `qwen3.5-0.8b` 模型。现在您可以在 UI  playground 中与模型聊天了。
 
-![快速聊天](docs/assets/quick-start/quick-chat.png)
+![快速聊天](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/quick-start/quick-chat.png)
 
 ### 通过 API 使用模型
 
@@ -215,12 +215,12 @@ curl http://your_gpustack_server_url/v1/chat/completions \
 扫码加入社区群：
 
 <p align="left">
-    <img alt="Wechat-group" src="./docs/assets/wechat-group-qrcode.jpg" width="300px"/>
+    <img alt="Wechat-group" src="https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/wechat-group-qrcode.jpg" width="300px"/>
 </p>
 
 ## 贡献
 
-如果您有兴趣为 GPUStack 做贡献，请阅读 [贡献指南](./docs/contributing.md)。
+如果您有兴趣为 GPUStack 做贡献，请阅读 [贡献指南](https://github.com/gpustack/gpustack/blob/main/docs/contributing.md)。
 
 感谢所有为 GPUStack 做出贡献的开发者！
 
@@ -234,7 +234,7 @@ curl http://your_gpustack_server_url/v1/chat/completions \
 
 根据 Apache License, Version 2.0（"许可证"）授权；
 除非符合许可证，否则您不得使用此文件。
-您可以在 [LICENSE](./LICENSE) 文件中获取许可证副本。
+您可以在 [LICENSE](https://github.com/gpustack/gpustack/blob/main/LICENSE) 文件中获取许可证副本。
 
 除非适用法律要求或书面同意，根据许可证分发的软件按"原样"分发，无任何明示或暗示的担保或条件。
 请参阅许可证中规定的特定语言管理权限及许可证下的限制。
