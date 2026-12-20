@@ -1249,8 +1249,10 @@ def test_host_files_generate_read_only_kubernetes_file_volumes(monkeypatch, mirr
     pod_container = k8s.V1Container(name="engine")
     pod = k8s.V1Pod(spec=k8s.V1PodSpec(containers=[pod_container]))
     plan = WorkloadPlan(name="test", containers=[container])
-    KubernetesDeployer._append_pod_volumes(pod, plan, {})
-    KubernetesDeployer._append_container_volume_mounts(pod_container, container, 0, {})
+    volume_names = KubernetesDeployer._append_pod_volumes(pod, plan, {})
+    KubernetesDeployer._append_container_volume_mounts(
+        pod_container, container, 0, {}, *volume_names
+    )
 
     volume = next(v for v in pod.spec.volumes if v.host_path.path == "/etc/hccn.conf")
     mount = next(m for m in pod_container.volume_mounts if m.name == volume.name)
