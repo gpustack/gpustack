@@ -1,9 +1,10 @@
 """User claims read from OIDC tokens when ``oidc_skip_userinfo`` is enabled.
 
 Tokens are verified against the signing keys in the provider's JWKS. The ID
-token must also be issued by the configured issuer and addressed to this
-client. Claims of a signed access token are used alone; otherwise the ID
-token claims are used, and only then must the ID token pass validation.
+token must also carry an expiry, be issued by the configured issuer and be
+addressed to this client. Claims of a signed access token are used alone;
+otherwise the ID token claims are used, and only then must the ID token pass
+validation.
 """
 
 import time
@@ -192,6 +193,7 @@ async def test_id_token_is_not_validated_when_access_token_claims_are_used(
         pytest.param(
             {"iss": "idp.example.com/realms/gpustack"}, id="issuer-without-scheme"
         ),
+        pytest.param({"exp": None}, id="missing-expiry"),
     ],
 )
 async def test_id_token_for_another_client_or_issuer_is_rejected(keys, claims):
