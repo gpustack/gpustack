@@ -105,7 +105,11 @@ _KeySelector = Callable[[Dict, Optional[str]], List[Dict]]
 
 
 class _UnverifiedTokenError(jwt.InvalidTokenError):
-    """No candidate key in the JWKS verified the token's signature."""
+    """
+    No candidate key in the JWKS verified the token's signature, or the token
+    failed before its signature was checked, for example because it is
+    malformed or not signed with RS256.
+    """
 
 
 def _verify_token(
@@ -130,11 +134,15 @@ def _verify_token(
     Returns:
         The verified claims and the JWK that verified the signature
     Raises:
-        _UnverifiedTokenError: No candidate key verified the signature
-        jwt.InvalidTokenError: The token is malformed, or its signature
-            verified but one of its claims is invalid
+        _UnverifiedTokenError: The token is malformed, or no candidate key
+            verified its RS256 signature
+        jwt.InvalidTokenError: The signature verified but the payload or one
+            of its claims is invalid
     """
-    kid = jwt.get_unverified_header(token).get("kid")
+    try:
+        kid = jwt.get_unverified_header(token).get("kid")
+    except jwt.InvalidTokenError as e:
+        raise _UnverifiedTokenError(f"Token is malformed: {e}") from e
     # Without a ``kid`` any of the provider's signing keys may have been used,
     # so a malformed key must not stop the others from being tried.
     error = None
@@ -146,26 +154,36 @@ def _verify_token(
                 f"Skipping JWKS key {key.get('kid')!r} that cannot be loaded: {e}"
             )
             continue
+        # The signature is verified on its own first, because a failure before
+        # it verifies, such as an algorithm other than RS256, says nothing
+        # about whether the provider issued the token.
         try:
-            claims = jwt.decode(
-                token,
-                public_key,
-                algorithms=['RS256'],
-                audience=audience,
-                options={
-                    "verify_aud": audience is not None,
-                    "verify_iss": False,
-                    "require": required_claims or [],
-                },
-            )
-        except jwt.InvalidSignatureError as e:
+            jwt.PyJWS().decode(token, public_key, algorithms=['RS256'])
+        except jwt.PyJWTError as e:
             error = e
             continue
+        claims = jwt.decode(
+            token,
+            public_key,
+            algorithms=['RS256'],
+            audience=audience,
+            options={
+                "verify_aud": audience is not None,
+                "verify_iss": False,
+                "require": required_claims or [],
+            },
+        )
         return claims, key
+    if error is None:
+        raise _UnverifiedTokenError(
+            f"JWKS has no loadable RSA signing key with kid {kid!r}"
+            if kid
+            else "JWKS has no loadable RSA signing key"
+        )
     raise _UnverifiedTokenError(
-        f"No JWKS key with kid {kid!r} verified the token"
+        f"No JWKS key with kid {kid!r} verified the token: {error}"
         if kid
-        else "No JWKS key verified the token"
+        else f"No JWKS key verified the token: {error}"
     ) from error
 
 
@@ -230,8 +248,10 @@ def _decode_id_token(
     Returns:
         Dictionary containing the verified claims
     Raises:
-        _UnverifiedTokenError: No candidate key verified the signature
-        jwt.InvalidTokenError: The token is malformed or fails validation
+        _UnverifiedTokenError: The token is malformed, or no candidate key
+            verified its RS256 signature
+        jwt.InvalidTokenError: The signature verified but the token fails
+            validation, or the issuer or client ID is not configured
     """
     issuer = config.openid_configuration.get("issuer") or config.oidc_issuer
     if not issuer or not config.oidc_client_id:
@@ -287,14 +307,15 @@ async def _get_user_data_from_tokens(
                 if access_claims:
                     return access_claims
             except Exception as e:
-                logger.debug(f"OIDC access token did not verify: {e}")
+                logger.debug("OIDC access token did not verify: %s", e)
         if id_token:
             try:
                 return _decode_id_token(id_token, jwks, select_keys, config)
             except _UnverifiedTokenError as e:
                 id_token_error = e
             except Exception as e:
-                # The ID token is malformed, or it verified and is invalid.
+                # The ID token is signed by the provider but invalid, or the
+                # issuer or client ID needed to validate it is not configured.
                 id_token_error = e
                 break
 

@@ -115,13 +115,24 @@ async def test_id_token_is_verified_with_its_signing_key(keys, token_kid, jwks_k
 
 
 @pytest.mark.asyncio
-async def test_token_is_rejected_when_no_signing_key_can_be_loaded(keys):
-    jwks = {"keys": [_jwk(keys["signer"], kid="k1", n=None)]}
+@pytest.mark.parametrize(
+    "jwk_fields",
+    [
+        pytest.param({"kid": "k1", "n": None}, id="key-cannot-be-loaded"),
+        pytest.param({"kid": "k2"}, id="no-key-with-token-kid"),
+    ],
+)
+async def test_token_is_rejected_when_no_signing_key_can_be_loaded(
+    keys, caplog, jwk_fields
+):
+    jwks = {"keys": [_jwk(keys["signer"], **jwk_fields)]}
 
     with pytest.raises(UnauthorizedException):
         await get_oidc_user_data(
             _client(jwks), {"id_token": _token(keys["signer"])}, _config()
         )
+
+    assert "no loadable RSA signing key with kid 'k1'" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -195,6 +206,40 @@ async def test_invalid_id_token_is_rejected_when_it_verifies_with_its_first_choi
 
     with pytest.raises(UnauthorizedException):
         await get_oidc_user_data(_client(jwks), token_res, _config())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "id_token_args",
+    [
+        pytest.param({"kid": None, "algorithm": "HS256"}, id="hs256-id-token"),
+        pytest.param({"kid": "current", "algorithm": "PS256"}, id="ps256-id-token"),
+        pytest.param(None, id="malformed-id-token"),
+    ],
+)
+async def test_id_token_rejected_before_its_signature_is_checked_keeps_key_search(
+    keys, id_token_args
+):
+    # The kid-less access token verifies only with the second JWKS key. An ID
+    # token that fails before any signature check says nothing about the
+    # provider, so the wider search still verifies the access token.
+    signer = keys["signer"]
+    jwks = {"keys": [_jwk(keys["other"], kid="old"), _jwk(signer, kid="current")]}
+    if id_token_args is None:
+        id_token = "not-a-jwt"
+    else:
+        id_key = CLIENT_SECRET if id_token_args["algorithm"] == "HS256" else signer
+        id_token = _token(id_key, **id_token_args)
+    token_res = {
+        "access_token": _token(
+            signer, kid=None, aud="api://resource", sub="alice-login"
+        ),
+        "id_token": id_token,
+    }
+
+    user_data = await get_oidc_user_data(_client(jwks), token_res, _config())
+
+    assert user_data["sub"] == "alice-login"
 
 
 @pytest.mark.asyncio
