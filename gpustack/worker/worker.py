@@ -716,11 +716,14 @@ class Worker:
         Delete the model instances placed on this worker with an outdated IP
         or interface so they are recreated with the current ones. Instances
         already placed with the current address are kept, so neither a late
-        run nor a retry deletes instances scheduled after the change.
+        run nor a retry deletes instances scheduled after the change. The
+        complete list is read from the server, because the watch cache can
+        still hold an instance's address from before it was rescheduled.
         """
         current_address = (self.worker_ip(), self.worker_ifname())
         for instance in self._clientset.model_instances.list(
-            params={"worker_id": str(self._worker_id)}
+            params={"worker_id": str(self._worker_id), "page": -1},
+            use_cache=False,
         ).items:
             if (instance.worker_ip, instance.worker_ifname) == current_address:
                 continue

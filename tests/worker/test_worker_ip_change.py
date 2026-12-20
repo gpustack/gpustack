@@ -111,6 +111,11 @@ async def test_ip_change_moves_tunnel_route_and_deletes_legacy_instances(
     assert worker._message_client._client_info.cidrs == [f"{current_address[0]}/32"]
     worker._worker_manager.sync_worker_status.assert_called_once()
     assert _deleted_ids(worker) == [11, 12]
+    # The address guard compares against the server's complete current list,
+    # not the watch cache.
+    worker._clientset.model_instances.list.assert_called_once_with(
+        params={"worker_id": "1", "page": -1}, use_cache=False
+    )
 
 
 @pytest.mark.asyncio
