@@ -1,3 +1,5 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -157,6 +159,51 @@ def test_confirmed_miss_only_suppresses_same_pattern_and_listing(config, other_d
         )
         assert files == [{"name": f"{quant}-new.gguf", "size": 1}]
         assert listing.call_count == 2
+
+
+@pytest.mark.parametrize("found", [True, False])
+def test_concurrent_lookups_share_refresh_only_for_the_same_listing(config, found):
+    repo = f"org/concurrent-{found}"
+    source = SourceEnum.HUGGING_FACE
+    _list_repo(repo, False)
+    started, waiting, release = Event(), Event(), Event()
+    load = hub.load_cache
+
+    def read_cache(*args):
+        result = load(*args)
+        if started.is_set():
+            waiting.set()
+        return result
+
+    def fetch(path, **kwargs):
+        if path == repo:
+            started.set()
+            assert release.wait(10)
+        return [{"name": f"{path}/new.gguf", "size": 1}] if found else []
+
+    def lookup(path, pattern="new.gguf"):
+        return list_repo(path, source, required_filename=pattern)
+
+    with (
+        patch.object(hub, "load_cache", read_cache),
+        patch.object(hub, "HfFileSystem") as fs,
+        ThreadPoolExecutor(max_workers=3) as pool,
+    ):
+        fs.return_value.ls.side_effect = fetch
+        first = pool.submit(lookup, repo)
+        try:
+            assert started.wait(10)
+            # A successful listing can satisfy a different pattern too.
+            second = pool.submit(lookup, repo, "new*.gguf" if found else "new.gguf")
+            assert waiting.wait(10)
+            other = pool.submit(lookup, f"{repo}-other")
+            expected = [{"name": "new.gguf", "size": 1}] if found else []
+            assert other.result(timeout=10) == expected
+        finally:
+            release.set()
+
+        assert first.result(timeout=10) == second.result(timeout=10) == expected
+        assert fs.return_value.ls.call_count == 2
 
 
 def test_failed_refresh_can_be_retried_immediately(config):

@@ -10,6 +10,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Any, Tuple
 from pathlib import Path
 import fnmatch
 from threading import Lock, local
+from weakref import WeakValueDictionary
 from functools import cache
 from cachetools import TTLCache
 from huggingface_hub import HfFileSystem
@@ -45,7 +46,9 @@ LIST_REPO_CACHE_DIR = "repo-skeleton"
 # Only a successful hub listing can confirm a miss. Limit retries for that
 # pattern while allowing other uploads in the same repo to be discovered.
 _repo_listing_misses = TTLCache(maxsize=1024, ttl=120)
-_repo_listing_misses_lock = Lock()
+_repo_listing_state_lock = Lock()
+# Keep locks alive only while callers are refreshing or waiting for a listing.
+_repo_listing_locks: WeakValueDictionary[str, Lock] = WeakValueDictionary()
 SAFETENSORS_TENSORS_CACHE_DIR = "safetensors-tensors"
 SAFETENSORS_INDEX = "model.safetensors.index.json"
 # The first range covers most headers, as huggingface_hub does.
@@ -222,6 +225,24 @@ def _listing_matches(files: List[Dict[str, Any]], pattern: Optional[str]) -> boo
     )
 
 
+def _cached_repo_listing(
+    cache_key: str, cache_expiration: Optional[int], required_filename: Optional[str]
+) -> Optional[List[Dict[str, Any]]]:
+    cached, ok = load_cache(LIST_REPO_CACHE_DIR, cache_key, cache_expiration)
+    if not ok:
+        return None
+
+    files = json.loads(cached)
+    if not isinstance(files, list):
+        return None
+    if _listing_matches(files, required_filename):
+        return files
+    with _repo_listing_state_lock:
+        if (cache_key, required_filename) in _repo_listing_misses:
+            return files
+    return None
+
+
 def list_repo(
     repo_id: str,
     source: str,
@@ -230,23 +251,39 @@ def list_repo(
     root_dir_only: bool = False,
     *,
     required_filename: Optional[str] = None,
-) -> List[Dict[str, any]]:
+) -> List[Dict[str, Any]]:
     cache_key = _list_repo_cache_key(repo_id, source, root_dir_only)
-    miss_key = (cache_key, required_filename)
-    cached_result, is_succ = load_cache(
-        LIST_REPO_CACHE_DIR, cache_key, cache_expiration
-    )
-    if is_succ:
-        result = json.loads(cached_result)
-        # A new quantization can appear after the listing was cached. Refresh
-        # only when the requested pattern is absent, keeping offline hits usable.
-        if isinstance(result, list):
-            if _listing_matches(result, required_filename):
-                return result
-            with _repo_listing_misses_lock:
-                if miss_key in _repo_listing_misses:
-                    return result
+    cached = _cached_repo_listing(cache_key, cache_expiration, required_filename)
+    if cached is not None:
+        return cached
 
+    with _repo_listing_state_lock:
+        refresh_lock = _repo_listing_locks.setdefault(cache_key, Lock())
+    with refresh_lock:
+        # Another caller may have refreshed the listing or confirmed a miss.
+        cached = _cached_repo_listing(cache_key, cache_expiration, required_filename)
+        if cached is not None:
+            return cached
+
+        files = _fetch_repo_listing(
+            repo_id, source, token, root_dir_only, required_filename
+        )
+        if not save_cache(LIST_REPO_CACHE_DIR, cache_key, json.dumps(files)):
+            logger.info(f"Saved cache {LIST_REPO_CACHE_DIR} {cache_key} fail")
+
+        if not _listing_matches(files, required_filename):
+            with _repo_listing_state_lock:
+                _repo_listing_misses[(cache_key, required_filename)] = True
+        return files
+
+
+def _fetch_repo_listing(
+    repo_id: str,
+    source: str,
+    token: Optional[str],
+    root_dir_only: bool,
+    required_filename: Optional[str],
+) -> List[Dict[str, Any]]:
     if source == SourceEnum.HUGGING_FACE:
         validate_repo_id(repo_id)
         hffs = HfFileSystem(token=token)
@@ -285,13 +322,6 @@ def list_repo(
             )
     else:
         raise ValueError(f"Invalid source: {source}")
-
-    if not save_cache(LIST_REPO_CACHE_DIR, cache_key, json.dumps(file_info)):
-        logger.info(f"Saved cache {LIST_REPO_CACHE_DIR} {cache_key} fail")
-
-    if not _listing_matches(file_info, required_filename):
-        with _repo_listing_misses_lock:
-            _repo_listing_misses[miss_key] = True
 
     return file_info
 
