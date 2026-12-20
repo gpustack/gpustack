@@ -1094,7 +1094,11 @@ async def _proxy_to_local_target(target_port):
     """Proxy whose tunnel for any address leads to ``127.0.0.1:target_port``.
 
     Yields the proxy port plus the addresses looked up and the tunnel targets
-    dialed, so a test can check how a worker address travels through.
+    dialed, so a test can check how a worker address is formatted, parsed and
+    routed on its way through the proxy. Every tunnel dials ``127.0.0.1``
+    whatever its target, so a passing test does not show that a worker
+    listening on that address accepts the connection. The proxy has no
+    authenticator.
     """
     from types import SimpleNamespace
     from gpustack.websocket_proxy.connection import AsyncIOConnection
@@ -1157,6 +1161,12 @@ async def test_http_request_reaches_worker_address_through_tunnel(address, url_h
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('address', 'url_host'), _WORKER_ADDRESSES)
 async def test_peer_forwarding_reaches_worker_address(address, url_host):
+    """The peer CONNECT carries the worker address to the peer's route lookup.
+
+    This covers address formatting and routing with proxy authentication
+    disabled. ``RemoteConnectionManager.connect`` sends no proxy credential,
+    so a peer proxy that requires one answers 401 before the route lookup.
+    """
     from gpustack.websocket_proxy.connection_manager import RemoteConnectionManager
 
     async def echo(reader, writer):

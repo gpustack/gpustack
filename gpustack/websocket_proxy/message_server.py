@@ -119,6 +119,11 @@ def _authorized_host_route(cidr: str, authorized_addresses: List[str]) -> bool:
     overlapped traffic. Subnet claims stay legal in the generic protocol
     module (no authorized addresses); only the production wiring passes
     them in.
+
+    Addresses are compared as parsed IPs, so any spelling of the worker's
+    address (``FD00::10``, ``fd00:0:0:0:0:0:0:10``) matches its host route.
+    An authorized entry that is not an IP address, such as a hostname
+    advertise address, matches nothing.
     """
     try:
         network = ipaddress.ip_network(cidr, strict=False)
@@ -126,7 +131,13 @@ def _authorized_host_route(cidr: str, authorized_addresses: List[str]) -> bool:
         return False
     if network.prefixlen != network.max_prefixlen:
         return False
-    return str(network.network_address) in authorized_addresses
+    for address in authorized_addresses:
+        try:
+            if ipaddress.ip_address(address) == network.network_address:
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def _invalid_client_claims(client_info: 'RegisteredClientInfo') -> List[str]:

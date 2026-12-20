@@ -202,8 +202,8 @@ class _WorkerAuthenticator:
     worker that reported no address.
     """
 
-    def __init__(self, ip=None):
-        self.worker = SimpleNamespace(ip=ip or "", advertise_address=None)
+    def __init__(self, ip=None, advertise_address=None):
+        self.worker = SimpleNamespace(ip=ip or "", advertise_address=advertise_address)
 
     async def authenticate(self, websocket) -> bool:
         websocket.scope["user"] = SimpleNamespace(worker=self.worker)
@@ -270,15 +270,25 @@ class TestRouteOwnership:
             await victim_task
 
     @pytest.mark.asyncio
-    async def test_worker_claim_outside_its_addresses_is_rejected(self):
+    @pytest.mark.parametrize(
+        ("ip", "cidr"),
+        [
+            ("10.0.0.9", "10.0.0.99/32"),
+            ("FD00::10", "fd00::11/128"),
+            ("FD00::10", "fd00::10/127"),
+            # The IPv4-mapped IPv6 address is a different route.
+            ("10.0.0.9", "::ffff:10.0.0.9/128"),
+        ],
+    )
+    async def test_worker_claim_outside_its_addresses_is_rejected(self, ip, cidr):
         handler = _handler()
         handler._server_info_getter = lambda websocket: None
 
         attacker_id = uuid.uuid4()
         attacker_ws = await _register_through_endpoint(
             handler,
-            _WorkerAuthenticator(ip="10.0.0.9"),
-            {"x-client-id": str(attacker_id), "x-cidrs": "10.0.0.99/32"},
+            _WorkerAuthenticator(ip=ip),
+            {"x-client-id": str(attacker_id), "x-cidrs": cidr},
         )
 
         assert handler.client_registry == {}
@@ -358,10 +368,13 @@ class TestRouteOwnership:
         worker_ws.close.assert_awaited()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("ip", ["10.0.0.9", "fd00::10"])
+    @pytest.mark.parametrize(
+        "ip", ["10.0.0.9", "fd00::10", "FD00::10", "fd00:0:0:0:0:0:0:10"]
+    )
     async def test_worker_own_address_claim_is_accepted(self, ip):
         # The worker claims its address with host_cidr; the claim must be the
-        # host route the server authorizes for either address family.
+        # host route the server authorizes for either address family and for
+        # any spelling of an IPv6 address.
         handler = _handler()
         handler._server_info_getter = lambda websocket: None
 
@@ -375,6 +388,26 @@ class TestRouteOwnership:
         # The registration passed every claim check: the connection was
         # accepted and never closed with a policy violation. (The mocked
         # receive then disconnects, so the registry cannot be asserted.)
+        worker_ws.accept.assert_awaited_once()
+        worker_ws.close.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_claim_is_checked_past_an_address_that_is_not_an_ip(self):
+        # A worker address that is not an IP, such as a hostname, matches no
+        # claim; the claim is still checked against the worker's other
+        # addresses, here an expanded spelling of the claimed address.
+        handler = _handler()
+        handler._server_info_getter = lambda websocket: None
+
+        worker_id = uuid.uuid4()
+        worker_ws = await _register_through_endpoint(
+            handler,
+            _WorkerAuthenticator(
+                ip="worker-1.example", advertise_address="fd00:0:0:0:0:0:0:10"
+            ),
+            {"x-client-id": str(worker_id), "x-cidrs": "fd00::10/128"},
+        )
+
         worker_ws.accept.assert_awaited_once()
         worker_ws.close.assert_not_awaited()
 
