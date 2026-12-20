@@ -14,6 +14,7 @@ because both fail silently rather than loudly:
   route the flag is what removes that check.
 """
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -102,6 +103,12 @@ def _key(**overrides):
         "scope": [PermissionScope.ALL],
         "allowed_model_names": None,
         "principal_kind": PrincipalType.USER,
+        # The values of the key's class and its owner's, read through the left
+        # joins, and the owner's policy: what the entry's priority resolves
+        # from.
+        "key_class_value": None,
+        "user_class_value": None,
+        "user_policy": None,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -130,6 +137,9 @@ def _row(**overrides):
         k.is_custom,
         k.scope,
         k.allowed_model_names,
+        k.key_class_value,
+        k.user_class_value,
+        k.user_policy,
         k.principal_kind,
     )
 
@@ -369,6 +379,93 @@ async def test_keys_carry_the_user_id_for_local_consumer_rebuilding():
         "user_id": 7,
         "unrestricted": True,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "policy, key_priority, user_priority, expected",
+    [
+        # Decrease only: a value on the key wins over its owner's, 0 included
+        # -- within the owner's, which is the bound at run time too: a key
+        # left above it by an earlier grant runs at the owner's.
+        ("DECREASE_ONLY", 50, 10, 10),
+        ("DECREASE_ONLY", 50, 60, 50),
+        ("DECREASE_ONLY", 0, 10, 0),
+        # No value on the key: the owner's is inherited.
+        ("DECREASE_ONLY", None, 10, 10),
+        # Fixed ignores the key; ceiling starts a key at the baseline.
+        ("FIXED", 50, 10, 10),
+        ("CEILING", None, 10, 0),
+        # Nothing configured anywhere: absent, which the plugin reads as "no
+        # priority". Written as absent rather than 0 -- 0 is a configured
+        # value that overrides an inherited default.
+        ("DECREASE_ONLY", None, None, None),
+    ],
+)
+async def test_an_entry_carries_the_priority_resolved_under_the_users_policy(
+    policy, key_priority, user_priority, expected
+):
+    """The plugin reads one number off the entry and never sees the user, so
+    the policy's decision over the key's class and the user's has to be folded
+    in before it is published."""
+    rows = [
+        _row(
+            key_class_value=key_priority,
+            user_class_value=user_priority,
+            user_policy=policy,
+        ),
+    ]
+
+    keys, _ = await build_local_auth_tables(_FakeSession(rows))
+
+    entry = keys["3192253c1f4a9b7e"]
+    assert entry.get("priority") == expected
+    assert ("priority" in entry) == (expected is not None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allow_custom", [False, True])
+async def test_a_priority_is_published_to_whichever_table_holds_the_key(
+    monkeypatch, allow_custom
+):
+    """A custom key moves between ``refs`` and ``keys`` as the switch is
+    turned, and its priority has to move with it: a caller resolved through
+    either table must be schedulable by the priority configured for it."""
+    monkeypatch.setattr(envs, "GATEWAY_AUTH_ALLOW_CUSTOM_KEYS", allow_custom)
+    rows = [
+        _row(
+            id=2,
+            access_key="ak-custom",
+            is_custom=True,
+            user_class_value=7,
+            user_policy="DECREASE_ONLY",
+        )
+    ]
+
+    keys, refs = await build_local_auth_tables(_FakeSession(rows))
+
+    if allow_custom:
+        assert [entry["priority"] for entry in keys.values()] == [7]
+        assert refs == {}
+    else:
+        assert [entry["priority"] for entry in refs.values()] == [7]
+        assert keys == {}
+
+
+@pytest.mark.asyncio
+async def test_the_classes_are_read_through_left_joins(monkeypatch):
+    """A key or a user with no class, or naming one that is gone, stays in the
+    tables: the join is a left one, so the missing side reads as NULL and the
+    entry simply carries no priority."""
+    session = _FakeSession([_row()])
+    await build_local_auth_tables(session)
+
+    rendered = str(session.statement)
+    assert "api_keys.request_priority_class_id" in rendered
+    assert "principals.request_priority_class_id" in rendered
+    assert "principals.request_priority_policy" in rendered
+    assert rendered.count("LEFT OUTER JOIN") == 2
+    assert "api_key_request_priorities" not in rendered
 
 
 @pytest.mark.asyncio
@@ -1065,6 +1162,42 @@ async def test_a_failed_write_leaves_the_applied_set_alone(stub_reconcile_inputs
     assert reconciler._applied_route_policies is None
 
 
+@pytest.mark.asyncio
+async def test_a_failing_child_stops_the_other_children(monkeypatch):
+    reconciler = _live_reconciler()
+    reconciler._disabled = False
+    reconciler._flush_now = asyncio.Event()
+    monkeypatch.setattr(
+        "gpustack.server.gateway_auth_reconciler.get_gpustack_higress_registry",
+        lambda cfg: MagicMock(),
+    )
+    stopped = []
+
+    async def watch(resource, label, relevant=None):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.append(label)
+
+    async def flush_loop():
+        await asyncio.sleep(0)
+        raise OSError("database unavailable")
+
+    reconciler._watch = watch
+    reconciler._flush_loop = flush_loop
+
+    with pytest.raises(ExceptionGroup) as raised:
+        await asyncio.wait_for(reconciler.start(), timeout=2)
+
+    assert raised.group_contains(OSError)
+    assert sorted(stopped) == [
+        "api_key",
+        "model_route",
+        "principal",
+        "request_priority_class",
+    ]
+
+
 # --- The shared byte budget --------------------------------------------------
 #
 # Keys and match rules live in one CR and therefore under one etcd object limit.
@@ -1113,7 +1246,9 @@ def test_keys_are_served_before_authed_rules():
     # Every key the cap admits is published, and only then do AUTHED rules get
     # a look in.
     assert authed_rules_budget(1_100_000, public_rules, entries) == 0
-    assert entries > 7_000
+    # Thousands of keys: the budget over one entry, an entry being sized to
+    # carry a digest, the unrestricted flag and a request priority.
+    assert entries > 6_000
 
 
 def test_authed_rules_get_what_the_keys_did_not_use():

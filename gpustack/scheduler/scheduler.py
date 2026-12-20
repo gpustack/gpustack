@@ -85,6 +85,7 @@ from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
 from gpustack.policies.worker_filters.gather_floor_filter import GatherFloorFilter
 from gpustack.scheduler.model_registry import detect_model_type
 from gpustack.scheduler.meta_registry import get_model_meta
+from gpustack.scheduler.metadata_errors import transient_metadata_error
 from gpustack.scheduler.queue import AsyncUniqueQueue
 from gpustack.scheduler.pd_artifact_platform import (
     filter_pd_artifact_workers,
@@ -205,6 +206,8 @@ class Scheduler:
             WeakValueDictionary()
         )
         self._cache_dir = None
+        self._schedule_cycle_task: Optional[asyncio.Task] = None
+        self._periodic_scheduler: Optional[AsyncIOScheduler] = None
 
         if self._config.cache_dir is not None:
             self._cache_dir = os.path.join(self._config.cache_dir, "gguf-parser")
@@ -213,13 +216,22 @@ class Scheduler:
     async def start(self):
         """
         Start the scheduler.
+
+        Safe to call again after it raised: the schedule cycle and the periodic
+        job are each started once per scheduler, a periodic job that failed to
+        start is started by the next call, and a repeated call otherwise only
+        redoes the bootstrap scan and the event subscription.
         """
 
-        try:
+        if self._schedule_cycle_task is None:
             # scheduler queue.
-            asyncio.create_task(self._schedule_cycle())
+            self._schedule_cycle_task = asyncio.create_task(self._schedule_cycle())
 
-            # scheduler job trigger by time interval.
+        if self._periodic_scheduler is None:
+            # scheduler job trigger by time interval. A setup failure is raised
+            # so the caller retries it, and the scheduler is kept only once it
+            # runs: a retry neither skips the full-scan fallback nor starts it
+            # twice.
             trigger = IntervalTrigger(
                 seconds=self._check_interval, timezone=timezone.utc
             )
@@ -231,10 +243,8 @@ class Scheduler:
                 max_instances=1,
             )
             scheduler.start()
-        except Exception as e:
-            logger.error(f"Failed to start scheduler: {e}")
-
-        logger.info("Scheduler started.")
+            self._periodic_scheduler = scheduler
+            logger.info("Scheduler started.")
 
         # Bootstrap pending state once at startup; replaces the bus replay
         # of every existing instance which would flood the queue (#4794).
@@ -1303,8 +1313,15 @@ def _vram_reservations_fit(
     current: Sequence[ModelInstance],
     replaced: Mapping[int, object],
     *,
+    resource_view: Optional[ResourceView] = None,
     reasons: Optional[List[str]] = None,
 ) -> bool:
+    """Check requested VRAM against the locked model rows.
+
+    ``resource_view`` supplies non-model reservations, such as cache-service
+    RAM that shares unified memory; its model bindings are replaced by the
+    active ``current`` rows.
+    """
     active = [
         row
         for row in current
@@ -1312,7 +1329,11 @@ def _vram_reservations_fit(
         and getattr(row, "deleted_at", None) is None
     ]
 
-    view = ResourceView(active)
+    view = (
+        resource_view.with_model_instances(active)
+        if resource_view is not None
+        else ResourceView(active)
+    )
     for worker_id in sorted(requested_vram):
         worker = workers.get(worker_id)
         if not _worker_has_vram_capacity_info(worker):
@@ -1450,6 +1471,27 @@ def _reject_admission(reasons: Optional[List[str]], reason: str) -> None:
         reasons.append(reason)
 
 
+async def _load_vram_reservations(
+    session: AsyncSession,
+    model: Model,
+    workers: Mapping[int, Worker],
+    worker_ids: Set[int],
+) -> ResourceView:
+    """Read the non-model reservations that bound VRAM on the locked Workers.
+
+    Cache services reserve only host RAM, which limits VRAM solely on unified
+    memory, so discrete-GPU Workers need no read.
+    """
+    unified = sorted(
+        worker_id
+        for worker_id in worker_ids
+        if workers[worker_id].status.memory.is_unified_memory
+    )
+    return await load_resource_view(
+        session, [], cluster_id=model.cluster_id, worker_ids=unified
+    )
+
+
 async def _lock_scheduling_admission(
     session, model, expected, candidates, instances=None, *, reasons=None
 ):
@@ -1514,15 +1556,22 @@ async def _lock_scheduling_admission(
         )
         await session.rollback()
         return None
-    if vram_worker_ids and not _vram_reservations_fit(
-        indexed,
-        requested_vram,
-        locked,
-        candidates,
-        reasons=reasons,
-    ):
-        await session.rollback()
-        return None
+    if vram_worker_ids:
+        # Read after the Worker locks so cache reservations committed since
+        # candidate selection count against the shared memory they consume.
+        reservations = await _load_vram_reservations(
+            session, model, indexed, vram_worker_ids
+        )
+        if not _vram_reservations_fit(
+            indexed,
+            requested_vram,
+            locked,
+            candidates,
+            resource_view=reservations,
+            reasons=reasons,
+        ):
+            await session.rollback()
+            return None
     required = model_requires_managed_worker_binding(current, model.id)
     rows = {row.id: row for row in current}
     if reason := _describe_post_lock_failure(
@@ -2881,6 +2930,26 @@ async def evaluate_pretrained_config(
     return apply_decision_image_input_meta(model) or modified
 
 
+def _unavailable_diffusers_metadata(fallback_reason: str) -> ConnectionError:
+    # Neither the index nor the config exception is safe to echo verbatim.
+    logger.debug(
+        "Diffusers index unavailable, config fallback failed (%s)", fallback_reason
+    )
+    return ConnectionError("Unable to fetch model metadata. Please retry.")
+
+
+def _pretrained_config_error(
+    model: Union[Model, ModelSpec], error: Exception
+) -> Exception:
+    name = model.name or model.readable_source
+    if isinstance(error, ValueError):
+        logger.debug("Failed to get config for model %s (ValueError)", name)
+        return simplify_auto_config_value_error(error)
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+        return Exception(f"Timeout while getting config for model {name}: {error}.")
+    return Exception(f"Failed to get config for model {name}: {error}")
+
+
 async def _evaluate_pretrained_config_core(
     model: Union[Model, ModelSpec],
     workers: Optional[List[Worker]] = None,
@@ -2893,16 +2962,22 @@ async def _evaluate_pretrained_config_core(
     prefill_family = get_backend_family(
         model, backend_families, find_role(model, "prefill")
     )
-    # 1) try to evaluate as diffusion model
+    # A valid root config can still establish compatibility when the optional
+    # Diffusers index is unavailable. Keep the outage if neither source works.
+    index_unavailable = False
     try:
-        is_diffusion = await evaluate_diffusion_model(
+        if await evaluate_diffusion_model(
             model, workers=workers, backend_family=family
-        )
-        if is_diffusion:
+        ):
             return True
-    except Exception:
-        pass
-    # 2) Check overrided architectures if specified in backend parameters.
+    except Exception as e:
+        index_unavailable = (
+            not raise_raw
+            and not should_skip_model_evaluation(model.env)
+            and transient_metadata_error(e) is not None
+        )
+
+    # Prefer explicit architecture overrides over the root config.
     effective = pairing_metadata_model(model)
     pretrained_config = None
     architectures = get_vllm_override_architectures(
@@ -2915,29 +2990,19 @@ async def _evaluate_pretrained_config_core(
                 workers=workers,
                 backend_family=prefill_family,
             )
-        except ValueError as e:
-            # Skip value error exceptions and defaults to LLM catagory for certain cases.
-            if should_skip_architecture_check(effective):
+        except Exception as e:
+            if index_unavailable:
+                raise _unavailable_diffusers_metadata(type(e).__name__) from None
+            if isinstance(e, ValueError) and should_skip_architecture_check(effective):
                 model.categories = model.categories or [CategoryEnum.LLM]
                 return True
-
-            if raise_raw:
+            if raise_raw and isinstance(e, ValueError):
                 raise
-
-            logger.debug(
-                f"Failed to get config for model {model.name or model.readable_source}, ValueError: {e}"
-            )
-            raise simplify_auto_config_value_error(e)
-        except (TimeoutError, asyncio.TimeoutError) as e:
-            raise Exception(
-                f"Timeout while getting config for model {model.name or model.readable_source}: {e}."
-            )
-        except Exception as e:
-            raise Exception(
-                f"Failed to get config for model {model.name or model.readable_source}: {e}"
-            )
+            raise _pretrained_config_error(model, e)
 
         architectures = getattr(pretrained_config, "architectures", []) or []
+        if not architectures and index_unavailable:
+            raise _unavailable_diffusers_metadata("missing architecture")
         if (
             not architectures
             and not effective.backend_version

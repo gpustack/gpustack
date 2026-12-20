@@ -110,6 +110,7 @@ class MessageClient:
             connection_manager = None
             async with self._lock:
                 headers = self._client_info.to_headers()
+                advertised_cidrs = list(self._client_info.cidrs)
             self._authenticator.inject_headers(headers)
             try:
                 self._websocket = await connect(
@@ -126,6 +127,16 @@ class MessageClient:
                     f"[Client] Connected to {self.server_uri} "
                     f"with client_id: {self._client_info.client_id}"
                 )
+                async with self._lock:
+                    cidrs_changed = self._client_info.cidrs != advertised_cidrs
+                if cidrs_changed:
+                    # update_cidrs() ran while this connection was being
+                    # established, so it could not close it; replace it right
+                    # away so the server registers the current CIDRs instead
+                    # of stale ones.
+                    await self._websocket.close(code=1008, reason="CIDRs updated")
+                    reconnect_delay = INITIAL_RECONNECT_DELAY
+                    continue
                 connection_manager = ClientConnectionManager(self._websocket)
                 heartbeat_task = asyncio.create_task(
                     self._send_heartbeats(self._websocket)

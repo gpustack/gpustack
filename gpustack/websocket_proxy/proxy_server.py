@@ -14,8 +14,10 @@ Test:
     curl --proxy http://localhost:8080 https://example.com
 """
 
+import ipaddress
 import logging
 import asyncio
+import re
 from dataclasses import dataclass
 from functools import partial
 from fastapi import HTTPException
@@ -68,6 +70,50 @@ HeaderRouter: TypeAlias = Callable[
 ]
 
 
+# A CONNECT target: a host and an optional port, with an IPv6 host in brackets.
+# User info, a path, a query or a fragment do not match.
+_CONNECT_AUTHORITY = re.compile(
+    r"(?:\[(?P<ipv6>[0-9A-Fa-f:.]+)\]|(?P<host>[A-Za-z0-9._~%!$&'()*+,;=-]+))"
+    r"(?::(?P<port>[0-9]{1,5}))?"
+)
+
+
+def _url_host(host: str) -> str:
+    """Bracket an IPv6 literal so it can be followed by ``:port``.
+
+    This is the rule of ``gpustack.utils.network.format_url_host``, kept here
+    so this module does not import gpustack utilities.
+    """
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return f"[{host}]" if address.version == 6 else host
+
+
+def _split_authority(authority: str) -> Tuple[str, Optional[int]]:
+    """Split a CONNECT ``host[:port]`` target, where an IPv6 host is bracketed.
+
+    The port is ``None`` when absent.
+
+    Raises:
+        ValueError: If the target holds anything besides a host and a port,
+            a bracketed host is not an IPv6 address, or the port is out of
+            range.
+    """
+    match = _CONNECT_AUTHORITY.fullmatch(authority)
+    if match is None:
+        raise ValueError(f"Invalid CONNECT target: {authority!r}")
+    host = match["ipv6"] or match["host"]
+    if match["ipv6"] is not None:
+        # Raises ValueError unless the bracketed host is an IPv6 address.
+        ipaddress.IPv6Address(host)
+    port = None if match["port"] is None else int(match["port"])
+    if port is not None and port > 65535:
+        raise ValueError(f"Invalid CONNECT port: {port}")
+    return host, port
+
+
 async def _read_line(reader: asyncio.StreamReader) -> Optional[str]:
     """Read a line from the client"""
     try:
@@ -103,20 +149,16 @@ async def _handle_connect(
     """Handle CONNECT request for HTTPS tunnel"""
     logger.debug(f"[Proxy] CONNECT target: {target}")
 
-    # Parse host and port
-    if ":" in target:
-        host, port_str = target.rsplit(":", 1)
-        try:
-            port = int(port_str)
-        except ValueError:
-            await client_connection.send_error(400, "Invalid port")
-            return
-    else:
-        host = target
+    try:
+        host, port = _split_authority(target)
+    except ValueError:
+        await client_connection.send_error(400, "Invalid CONNECT target")
+        return
+    if port is None:
         port = 443
 
     try:
-        target_url = f"tcp://{host}:{port}"
+        target_url = f"tcp://{_url_host(host)}:{port}"
         logger.debug(
             f"[Proxy] Connecting to {target_url} with manager: {connection_manager}"
         )
@@ -252,11 +294,12 @@ async def _handle_http(
 
     # Filter hop-by-hop headers
     filtered_headers: list[tuple[str, str]] = _filter_headers(headers)
-    host_value = f"{host}:{port}" if port != 80 else host
+    url_host = _url_host(host)
+    host_value = f"{url_host}:{port}" if port != 80 else url_host
     filtered_headers.append(('host', host_value))
 
     try:
-        target_url = f"tcp://{host}:{port}"
+        target_url = f"tcp://{url_host}:{port}"
         connection = await asyncio.wait_for(
             connection_manager.connect(target_url), timeout=30
         )
@@ -666,8 +709,12 @@ class HTTPSProxyServer:
     ) -> Optional[str]:
         """Extract target IP/hostname from request"""
         if method == "CONNECT":
-            # CONNECT target is the host:port (e.g., "example.com:443")
-            return uri.split(":")[0] if ":" in uri else uri
+            # CONNECT target is the host:port (e.g., "example.com:443" or
+            # "[2001:db8::1]:443")
+            try:
+                return _split_authority(uri)[0]
+            except ValueError:
+                return None
         elif self.header_router:
             target_ip, _ = (
                 resolved_target

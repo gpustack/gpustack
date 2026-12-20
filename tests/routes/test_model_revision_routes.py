@@ -23,6 +23,7 @@ from gpustack.schemas.models import (
     DisaggregationSpec,
     Model,
     ModelCreate,
+    RequestPriorityModeEnum,
     ModelUpdate,
     PDRevisionState,
     PDRevisionStatus,
@@ -894,3 +895,154 @@ async def test_update_model_rolls_back_pre_lock_probe_snapshot_before_locking(
     without_commit = ModelUpdate.model_validate(setup.model.model_dump())
     await model_routes.update_model(setup.session, setup.ctx, 1, without_commit)
     assert events == ["probe", "lock_model", "save_model_update"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "before_mode, after_mode, restarts",
+    [
+        (RequestPriorityModeEnum.OFF, RequestPriorityModeEnum.AUTO, True),
+        (RequestPriorityModeEnum.AUTO, RequestPriorityModeEnum.OFF, True),
+        # Not named by the edit, or named as it stands: nothing to restart for.
+        (RequestPriorityModeEnum.OFF, None, False),
+        (RequestPriorityModeEnum.AUTO, RequestPriorityModeEnum.AUTO, False),
+    ],
+)
+async def test_a_changed_request_priority_mode_restarts_the_deployment(
+    setup, save_boundary, monkeypatch, before_mode, after_mode, restarts
+):
+    """The mode reaches the engine's command. An instance started under the
+    old mode and a gateway translating under the new one disagree in a way
+    that fails requests, so the change restarts rather than waiting for the
+    stale members to be retired in turn."""
+    setup.model.replicas = 1
+    setup.model.request_priority_mode = before_mode
+    if after_mode is not None:
+        save_boundary.request_priority_mode = after_mode
+    restart_after_save = AsyncMock()
+    monkeypatch.setattr(model_routes, "_restart_after_save", restart_after_save)
+
+    await model_routes.save_model_update(
+        setup.session, setup.ctx, setup.model, save_boundary
+    )
+
+    assert restart_after_save.await_count == (1 if restarts else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode, edit, restarts",
+    [
+        # With the mode on, an edit to the engine's command may turn
+        # priority scheduling on or off while the gateway begins translating
+        # from the saved words.
+        (RequestPriorityModeEnum.AUTO, ["--scheduling-policy", "priority"], True),
+        # Off, the gateway translates nothing, so the edit is an ordinary one.
+        (RequestPriorityModeEnum.OFF, ["--scheduling-policy", "priority"], False),
+        # Named as it stands: nothing changed in the command.
+        (RequestPriorityModeEnum.AUTO, None, False),
+    ],
+)
+async def test_an_edit_to_the_engine_command_restarts_with_the_mode_on(
+    setup, save_boundary, monkeypatch, mode, edit, restarts
+):
+    setup.model.replicas = 1
+    setup.model.request_priority_mode = mode
+    save_boundary.request_priority_mode = mode
+    setup.model.backend_parameters = ["--scheduling-policy", "fcfs"].copy()
+    save_boundary.backend_parameters = (
+        edit if edit is not None else list(setup.model.backend_parameters)
+    )
+    restart_after_save = AsyncMock()
+    monkeypatch.setattr(model_routes, "_restart_after_save", restart_after_save)
+
+    await model_routes.save_model_update(
+        setup.session, setup.ctx, setup.model, save_boundary
+    )
+
+    assert restart_after_save.await_count == (1 if restarts else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode, edit, restarts",
+    [
+        # A disaggregated deployment is entered through its router, which
+        # only forwards, so a role's own words start its own engine: an edit
+        # to them is an edit to the engine's command.
+        (RequestPriorityModeEnum.AUTO, ["--scheduling-policy", "priority"], True),
+        # An override removed by the wholesale rewrite changes the engine's
+        # command too -- the role falls back to the deployment's words.
+        (RequestPriorityModeEnum.AUTO, [], True),
+        # Off, the gateway translates nothing, so the edit is an ordinary one.
+        (RequestPriorityModeEnum.OFF, ["--scheduling-policy", "priority"], False),
+        # Named as it stands: nothing changed in any role's command.
+        (RequestPriorityModeEnum.AUTO, None, False),
+    ],
+)
+async def test_an_edit_to_a_roles_engine_command_restarts_with_the_mode_on(
+    setup, save_boundary, monkeypatch, mode, edit, restarts
+):
+    from gpustack.schemas.models import RoleSpec
+
+    setup.model.replicas = 1
+    setup.model.request_priority_mode = mode
+    save_boundary.request_priority_mode = mode
+    setup.model.roles = [
+        RoleSpec(name="prefill", backend_parameters=["--scheduling-policy", "fcfs"]),
+        RoleSpec(name="decode", backend_parameters=["--scheduling-policy", "fcfs"]),
+    ]
+    roles = [role.model_copy(deep=True) for role in setup.model.roles]
+    if edit is not None:
+        for role in roles:
+            role.backend_parameters = list(edit)
+    save_boundary.roles = roles
+    restart_after_save = AsyncMock()
+    monkeypatch.setattr(model_routes, "_restart_after_save", restart_after_save)
+
+    await model_routes.save_model_update(
+        setup.session, setup.ctx, setup.model, save_boundary
+    )
+
+    assert restart_after_save.await_count == (1 if restarts else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parameters, restarts",
+    [
+        # A role that never wrote parameters inherits the deployment's own,
+        # the FCFS policy included. An empty list does not inherit: it
+        # clears, the engine loses fcfs, GPUStack's injection takes over,
+        # and the gateway follows -- the command changed, so restart.
+        ([], True),
+        # Naming the absence as it stands keeps the inheritance.
+        (None, False),
+    ],
+)
+async def test_a_role_clearing_its_inherited_parameters_restarts(
+    setup, save_boundary, monkeypatch, parameters, restarts
+):
+    """The two spellings of nothing on a role differ where the deployment
+    says something: unset inherits the deployment's parameters and an empty
+    list opts out of them, which is an edit to the engine's command."""
+    from gpustack.schemas.models import RoleSpec
+
+    setup.model.replicas = 1
+    setup.model.request_priority_mode = RequestPriorityModeEnum.AUTO
+    setup.model.backend_parameters = ["--scheduling-policy", "fcfs"]
+    setup.model.roles = [RoleSpec(name="prefill"), RoleSpec(name="decode")]
+    save_boundary.request_priority_mode = RequestPriorityModeEnum.AUTO
+    save_boundary.backend_parameters = list(setup.model.backend_parameters)
+    save_boundary.roles = [
+        RoleSpec(name="prefill", backend_parameters=parameters),
+        RoleSpec(name="decode", backend_parameters=parameters),
+    ]
+    restart_after_save = AsyncMock()
+    monkeypatch.setattr(model_routes, "_restart_after_save", restart_after_save)
+
+    await model_routes.save_model_update(
+        setup.session, setup.ctx, setup.model, save_boundary
+    )
+
+    assert restart_after_save.await_count == (1 if restarts else 0)

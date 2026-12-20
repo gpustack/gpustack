@@ -11,6 +11,7 @@ import math
 from copy import deepcopy
 from typing import Any, Callable, Dict, Optional
 
+from huggingface_hub.errors import StrictDataclassError
 from transformers import PretrainedConfig
 from transformers.integrations.heterogeneity.configuration_utils import (
     AmbiguousGlobalPerLayerAttributeError,
@@ -64,6 +65,21 @@ _NESTED_CONFIG_KEYS = tuple(
 )
 
 
+# Transformers 5 writes non-finite floats to config.json as {"__float__": "Infinity"}.
+_SPECIAL_FLOAT_TAGS = {"Infinity": math.inf, "-Infinity": -math.inf, "NaN": math.nan}
+
+
+def _decode_special_floats(value: Any) -> Any:
+    if isinstance(value, dict):
+        tag = value.get("__float__")
+        if len(value) == 1 and isinstance(tag, str) and tag in _SPECIAL_FLOAT_TAGS:
+            return _SPECIAL_FLOAT_TAGS[tag]
+        return {key: _decode_special_floats(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_decode_special_floats(item) for item in value]
+    return value
+
+
 def safe_pretrained_config_from_dict(config_dict: Dict) -> PretrainedConfig:
     """Interpret JSON with installed config classes or a data-only fallback.
 
@@ -77,7 +93,7 @@ def safe_pretrained_config_from_dict(config_dict: Dict) -> PretrainedConfig:
     if not isinstance(config_dict, dict):
         raise ValueError("Model config.json must contain a JSON object.")
 
-    config_dict = deepcopy(config_dict)
+    config_dict = _decode_special_floats(deepcopy(config_dict))
     model_type = config_dict.get("model_type")
     if isinstance(model_type, str) and model_type in _CONFIG_ADAPTERS:
         _CONFIG_ADAPTERS[model_type](config_dict)
@@ -107,6 +123,7 @@ def _installed_config_from_dict(
         KeyError,
         AttributeError,
         AmbiguousGlobalPerLayerAttributeError,
+        StrictDataclassError,
     ) as error:
         # Exception messages can contain checkpoint content; log the error type only.
         logger.warning(

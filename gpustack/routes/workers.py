@@ -75,6 +75,7 @@ from gpustack.schemas.clusters import (
     Credential,
     ClusterStateEnum,
 )
+from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.config import (
@@ -255,7 +256,7 @@ async def get_workers(
     search: str = None,
     uuid: str = None,
     me: Optional[bool] = None,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
     label: Annotated[
         Optional[
             List[Annotated[str, StringConstraints(pattern=r"^$|^[^=]+=[\s\S]*$")]]
@@ -352,7 +353,7 @@ async def get_workers(
 async def get_worker_label_options(
     ctx: TenantContextDep,
     session: SessionDep,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
 ) -> List[WorkerLabelOption]:
     """Return existing label keys and values for the worker filter dropdown.
 

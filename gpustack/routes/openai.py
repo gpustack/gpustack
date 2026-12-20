@@ -10,6 +10,7 @@ import logging
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from openai.types import Model as OAIModel
 from openai.pagination import SyncPage
+from pydantic import TypeAdapter
 from sqlmodel import or_, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from starlette.datastructures import UploadFile
@@ -68,6 +69,8 @@ from gpustack.gateway.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+_STREAM_BOOL = TypeAdapter(bool)
 
 
 # A worker that is down or unroutable fails the connect quickly; the total
@@ -563,6 +566,12 @@ async def parse_json_body(request: Request):
         body_json = await request.json()
         model_name = body_json.get("model")
         stream = body_json.get("stream", False)
+        if stream is None:
+            # OpenAI clients can send null, but some engines require a boolean.
+            stream = body_json["stream"] = False
+        elif isinstance(stream, str):
+            # Match the engine's boolean aliases when choosing the SSE relay.
+            stream = body_json["stream"] = _STREAM_BOOL.validate_python(stream)
         return body_json, model_name, stream
     except Exception as e:
         raise BadRequestException(

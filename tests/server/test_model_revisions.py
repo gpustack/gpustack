@@ -24,6 +24,7 @@ from gpustack.schemas.models import (
     RoleSpec,
     ScalingSchedule,
     ScalingScheduleRule,
+    RequestPriorityModeEnum,
     LoraListEntry,
 )
 from gpustack.server import model_revisions
@@ -32,6 +33,7 @@ from gpustack.server.model_revisions import (
     append_revision,
     deployment_spec,
     ensure_baseline,
+    execution_spec,
     latest_revision,
     pd_revision_status,
     lock_model,
@@ -460,6 +462,30 @@ async def test_generic_proxy_change_creates_revision():
     current.generic_proxy = True
     await record_update(session, current, before, latest, 99)
     assert [row.spec["generic_proxy"] for row in session.rows] == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_request_priority_mode_change_is_recorded_and_restarts():
+    """Recorded, and an execution field: with the mode on, the worker starts
+    the engine on priority scheduling, so a change has to reach the
+    instances rather than leave the gateway translating a priority into an
+    engine started without it."""
+    session = HistorySession()
+    current = model(request_priority_mode=RequestPriorityModeEnum.AUTO)
+    latest = await ensure_baseline(session, current)
+    before = deployment_spec(current)
+    current.request_priority_mode = RequestPriorityModeEnum.DECREASE
+    await record_update(session, current, before, latest, 99)
+
+    modes = [row.spec["request_priority_mode"] for row in session.rows]
+    assert modes == [
+        RequestPriorityModeEnum.AUTO.value,
+        RequestPriorityModeEnum.DECREASE.value,
+    ]
+
+    turned = dict(deployment_spec(current))
+    turned["request_priority_mode"] = RequestPriorityModeEnum.OFF.value
+    assert execution_spec(turned) != execution_spec(deployment_spec(current))
 
 
 @pytest.mark.asyncio

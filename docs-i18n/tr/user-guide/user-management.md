@@ -45,6 +45,20 @@ Hem kullanıcı arayüzü hem de API, şifrelerin en az 6 karakter uzunluğunda 
 4. Nitelikleri gerektiği gibi güncelleyin.
 5. `Save` düğmesine tıklayın.
 
+## İstek Önceliği { #request-priority }
+
+Bir platform yöneticisi, `Users` sayfasında veya API üzerinden (`request_priority_class_id` ve `request_priority_policy`) bir kullanıcıya bir **istek öncelik sınıfı** ve kullanıcının kendi API anahtarlarının bunun içinde neler seçebileceğine dair bir **ilke** atar. Sınıf, kuyruktaki adlandırılmış bir yerdir — `urgent (40)`, `elevated (20)`, `baseline (0)`, `deferred (-20)` veya yöneticinin **Ayarlar > Öncelik Sınıfları** altında eklediği bir sınıf —; büyük değer daha acil demektir ve 0 temel düzeydir. Aynı modeli bekleyen istekler arasında kullanıcının isteklerinin sırasını belirler. Yeni kullanıcıya varsayılan sınıf verilir; yönetici **Ayarlar > Öncelik Sınıfları** altında başka birini varsayılan yapana kadar bu `baseline`'dir.
+
+İlke, o kullanıcının API anahtarlarının hangi sınıfla çalışabileceğini belirler:
+
+| İlke | Kendi sınıfı olmayan anahtar | Anahtarın adlayabileceği sınıf |
+| --- | --- | --- |
+| `DECREASE_ONLY` (varsayılan) | kullanıcının sınıfı | kullanıcının sınıfı veya altı |
+| `CEILING` | `baseline`, temel düzey | kullanıcının sınıfı veya altı; sınıf bu durumda bir tavan |
+| `FIXED` | kullanıcının sınıfı | hiçbir zaman |
+
+Önceliğin nasıl çözüldüğü ve nerede geçerli olduğu için bkz. [API Anahtarı Yönetimi](api-key-management.md#request-priority).
+
 ## Kullanıcıyı Devre Dışı Bırak { #deactivate-user }
 
 1. `Users` sayfasına gidin.

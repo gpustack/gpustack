@@ -185,6 +185,13 @@ from gpustack.schemas.organizations import (
     OrganizationsPublic,
     OrganizationMembershipPublic,
 )
+from gpustack.schemas.request_priority_classes import (
+    RequestPriorityClass,
+    RequestPriorityClassListParams,
+    RequestPriorityClassPublic,
+    RequestPriorityClassUpdate,
+    RequestPriorityClassesPublic,
+)
 from gpustack.schemas.user_groups import (
     UserGroupCreate,
     UserGroupUpdate,
@@ -403,6 +410,11 @@ __all__ = [
     "UserGroupPublic",
     "UserGroupsPublic",
     "UserGroupMembershipPublic",
+    "RequestPriorityClass",
+    "RequestPriorityClassListParams",
+    "RequestPriorityClassPublic",
+    "RequestPriorityClassUpdate",
+    "RequestPriorityClassesPublic",
     "ClusterAccess",
     "ClusterAccessPublic",
     "GPUInstancePersistentVolumeType",

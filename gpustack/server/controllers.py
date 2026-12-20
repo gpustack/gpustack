@@ -81,6 +81,7 @@ from gpustack.schemas.models import (
     LoraListEntry,
     ModelSource,
     Model,
+    RequestPriorityModeEnum,
     ROLE_BACKEND_FIELDS,
     ModelInstance,
     ModelInstanceCreate,
@@ -120,6 +121,7 @@ from gpustack.utils.model_instance_workers import (
 )
 from gpustack.utils.inference_backend import (
     load_model_backend_families,
+    load_model_backend_seeds,
     resolve_backend_family_name,
 )
 from gpustack.server.workqueue import WorkEvent, WorkEventType, WorkQueue
@@ -407,6 +409,8 @@ class ModelController:
         self._config = cfg
         self._k8s_config = get_async_k8s_config(cfg=cfg)
         self._disable_gateway = cfg.gateway_mode == GatewayModeEnum.disabled
+        self._higress_network_api: Optional[NetworkingHigressIoV1Api] = None
+        self._higress_extension_api: Optional[ExtensionsHigressIoV1Api] = None
         # Keyed by model id, so different models still reconcile concurrently
         # while one model's events serialise.
         self._queue: WorkQueue = WorkQueue(coalesce=self._merge_events)
@@ -495,7 +499,8 @@ class ModelController:
         """
         Start the controller.
         """
-        if not self._disable_gateway:
+        # The API client owns an HTTP session, so a restarted start reuses it.
+        if not self._disable_gateway and self._higress_network_api is None:
             base_client = k8s_client.ApiClient(configuration=self._k8s_config)
             self._higress_network_api = NetworkingHigressIoV1Api(base_client)
             self._higress_extension_api = ExtensionsHigressIoV1Api(base_client)
@@ -1173,13 +1178,15 @@ class CacheServiceController:
     async def start(self):
         """
         Start the controller.
+
+        A task group, so one driver that raises stops the others instead of
+        leaving them running beside the ones a restart creates.
         """
-        await asyncio.gather(
-            self._watch_cache_services(),
-            self._watch_workers(),
-            self._watch_instances(),
-            self._resync_loop(),
-        )
+        async with asyncio.TaskGroup() as group:
+            group.create_task(self._watch_cache_services())
+            group.create_task(self._watch_workers())
+            group.create_task(self._watch_instances())
+            group.create_task(self._resync_loop())
 
     async def _watch_cache_services(self):
         async for event in CacheService.subscribe(source="cache_service_controller"):
@@ -1234,44 +1241,53 @@ class CacheServiceController:
                     self._resync_requested.set()
                 continue
             try:
-                async with async_session() as session:
-                    service = await CacheService.one_by_id(session, service_id)
-                    if service is None or service.deleted_at is not None:
-                        continue
-                    if event.type == EventType.DELETED:
-                        # A deleted instance whose worker is still in the
-                        # desired set gets a fresh PENDING replacement row
-                        # right away instead of on the next resync pass, so
-                        # instance deletion doubles as a relaunch from
-                        # scratch.
-                        await self._reconcile_service(session, service)
-                        # Deletion also invalidates engines attached to the
-                        # instance (e.g. a narrowed worker_selector).
-                        await self._refresh_attached_snapshots(session, service)
-                    else:
+                if event.type == EventType.DELETED:
+                    # A deleted instance whose worker is still in the
+                    # desired set gets a fresh PENDING replacement row
+                    # right away instead of on the next resync pass, so
+                    # instance deletion doubles as a relaunch from
+                    # scratch.
+                    reconcile = True
+                else:
+                    async with async_session() as session:
+                        service = await CacheService.one_by_id(session, service_id)
+                        if service is None or service.deleted_at is not None:
+                            continue
                         provider = await get_cache_provider(
                             session, service.provider_name
                         )
                         await self._sync_service_aggregate(session, service, provider)
-                        # A component turning RUNNING may unblock a
-                        # dependent component's creation (the stores
-                        # wait for the master's address), so state flips
-                        # re-run the reconcile for multi-component
-                        # providers.
-                        if event_changed(event, "state"):
-                            if provider and provider.components:
-                                # through the id, which is where the
-                                # per-service turn is taken: reconciling
-                                # here directly is one of the four
-                                # drivers the lock exists for
-                                await self._reconcile_service_by_id(service.id)
-                        # Both directions matter: turning RUNNING attaches
-                        # waiting engines, leaving RUNNING (or moving
-                        # ports) invalidates attached ones.
-                        if event.type == EventType.CREATED or event_changed(
-                            event, "state", "port"
-                        ):
-                            await self._refresh_attached_snapshots(session, service)
+                    # A component turning RUNNING may unblock a dependent
+                    # component's creation (the stores wait for the
+                    # master's address), so state flips re-run the
+                    # reconcile for multi-component providers.
+                    reconcile = bool(
+                        event_changed(event, "state")
+                        and provider
+                        and provider.components
+                    )
+                if reconcile:
+                    # Through the id, which is where the per-service turn
+                    # is taken: reconciling here directly is one of the
+                    # four drivers the lock exists for. The pass commits
+                    # in its own session while none is open here, so the
+                    # refresh session below begins after it and reads its
+                    # result even under REPEATABLE READ (MySQL/OceanBase).
+                    await self._reconcile_service_by_id(service_id)
+                # Deletion invalidates engines attached to the instance
+                # (e.g. a narrowed worker_selector). Otherwise both
+                # directions matter: turning RUNNING attaches waiting
+                # engines, leaving RUNNING (or moving ports) invalidates
+                # attached ones.
+                if event.type == EventType.UPDATED and not event_changed(
+                    event, "state", "port"
+                ):
+                    continue
+                async with async_session() as session:
+                    service = await CacheService.one_by_id(session, service_id)
+                    if service is None or service.deleted_at is not None:
+                        continue
+                    await self._refresh_attached_snapshots(session, service)
             except Exception as e:
                 logger.error(
                     f"Failed to reconcile cache service "
@@ -2464,6 +2480,16 @@ async def model_spec_digest(
         if independent_backends and field in ROLE_BACKEND_FIELDS:
             continue
         value = getattr(model, field, None)
+        if field == "request_priority_mode" and value in (
+            None,
+            RequestPriorityModeEnum.OFF,
+        ):
+            # v2.4 added the mode, default OFF. A deployment left on OFF is
+            # what every pre-v2.4 model is, so the field is left out there
+            # to keep its spec_digest identical on upgrade. Any other value
+            # reaches the engine's command -- the worker starts it on
+            # priority scheduling -- and belongs in the digest.
+            continue
         if field == "backend_version" and backend_version is not _UNSET:
             value = backend_version
         if field == "roles":
@@ -5826,6 +5852,47 @@ async def sync_model_ai_proxy(
         if live_targets:
             service_names = await calculate_model_ai_proxy_services(session, model)
             if service_names:
+                backend_families = await load_model_backend_families(session, model)
+                # Read only where the gateway translates: a deployment on
+                # OFF is left alone, and nothing is loaded for it.
+                translates = model.request_priority_mode != RequestPriorityModeEnum.OFF
+                # A versioned PD deployment's engines run on its frozen plan,
+                # not on the backend definitions as they stand. Reading the
+                # live defaults here would move the gateway's translation --
+                # SGLang's direction among them -- without moving the running
+                # engines, so the target is read off the execution the worker
+                # actually started, whose roles already carry the plan's
+                # resolved commands and parameters and need no seed composed
+                # from the definitions. A plain or unversioned deployment has
+                # no such plan and is read from the live words as before.
+                priority_model = model
+                if translates and model.pd_revision_state is not None:
+                    instances = await ModelInstance.all_by_field(
+                        session, "model_id", model_id
+                    )
+                    members = [
+                        instance
+                        for instance in instances
+                        if getattr(instance, "group_id", None)
+                    ]
+                    try:
+                        priority_model = await load_pd_execution_model(
+                            session, model, execution_revision_id(model, members)
+                        )
+                    except ConflictException:
+                        priority_model = model
+                backend_seeds = (
+                    None
+                    if priority_model is not model
+                    else (
+                        await load_model_backend_seeds(session, model)
+                        if translates
+                        else None
+                    )
+                )
+                mcp_handler.log_request_priority_warnings(
+                    priority_model, backend_families, backend_seeds
+                )
                 group = mcp_handler.ModelAIProxyGroup(
                     model_id=model.id,
                     api_tokens=await cluster_registration_tokens(
@@ -5833,6 +5900,9 @@ async def sync_model_ai_proxy(
                     ),
                     native_anthropic_api=model.native_anthropic_api,
                     engine=mcp_handler.model_ai_proxy_engine(model),
+                    request_priority_target=mcp_handler.request_priority_target(
+                        priority_model, backend_families, backend_seeds
+                    ),
                 )
                 group.service_names.update(service_names)
 
@@ -8252,13 +8322,17 @@ class ClusterController:
         self._cfg = cfg
         self._disable_gateway = cfg.gateway_mode == GatewayModeEnum.disabled
         self._k8s_config = get_async_k8s_config(cfg=cfg)
-        pass
+        self._higress_network_api: Optional[NetworkingHigressIoV1Api] = None
 
     async def start(self):
         """
         Start the controller.
         """
-        if self._cfg.gateway_mode != GatewayModeEnum.disabled:
+        # The API client owns an HTTP session, so a restarted start reuses it.
+        if (
+            self._cfg.gateway_mode != GatewayModeEnum.disabled
+            and self._higress_network_api is None
+        ):
             base_client = k8s_client.ApiClient(configuration=self._k8s_config)
             self._higress_network_api = NetworkingHigressIoV1Api(base_client)
 
@@ -8570,6 +8644,8 @@ class ModelProviderController:
         self._config = cfg
         self._disable_gateway = cfg.gateway_mode == GatewayModeEnum.disabled
         self._k8s_config = get_async_k8s_config(cfg=cfg)
+        self._higress_network_api: Optional[NetworkingHigressIoV1Api] = None
+        self._higress_extension_api: Optional[ExtensionsHigressIoV1Api] = None
         # Provider ids whose decision entry changed but whose route
         # re-notification failed: the next reconcile re-runs the entry sync
         # (a no-op once written) and must still notify.
@@ -8578,7 +8654,8 @@ class ModelProviderController:
     async def start(self):
         if self._disable_gateway:
             return
-        if not self._disable_gateway:
+        # The API client owns an HTTP session, so a restarted start reuses it.
+        if self._higress_network_api is None:
             base_client = k8s_client.ApiClient(configuration=self._k8s_config)
             self._higress_network_api = NetworkingHigressIoV1Api(base_client)
             self._higress_extension_api = ExtensionsHigressIoV1Api(base_client)
@@ -9175,6 +9252,9 @@ class ModelRouteController:
         self._gateway_namespace = cfg.gateway_namespace
         self._k8s_config = get_async_k8s_config(cfg=cfg)
         self._disable_gateway = cfg.gateway_mode == GatewayModeEnum.disabled
+        self._networking_api: Optional[k8s_client.NetworkingV1Api] = None
+        self._higress_extension_api: Optional[ExtensionsHigressIoV1Api] = None
+        self._networking_istio_api: Optional[NetworkingIstioIoV1Alpha3Api] = None
         self._resync_task: Optional[asyncio.Task] = None
         # One reconcile at a time: the resync task and the subscription
         # loop below both drive ``_reconcile``, whose diff-gated writes
@@ -9184,10 +9264,13 @@ class ModelRouteController:
 
     async def start(self):
         if not self._disable_gateway:
-            base_client = k8s_client.ApiClient(configuration=self._k8s_config)
-            self._networking_api = k8s_client.NetworkingV1Api(base_client)
-            self._higress_extension_api = ExtensionsHigressIoV1Api(base_client)
-            self._networking_istio_api = NetworkingIstioIoV1Alpha3Api(base_client)
+            # The API client owns an HTTP session, so a restarted start
+            # reuses it.
+            if self._networking_api is None:
+                base_client = k8s_client.ApiClient(configuration=self._k8s_config)
+                self._networking_api = k8s_client.NetworkingV1Api(base_client)
+                self._higress_extension_api = ExtensionsHigressIoV1Api(base_client)
+                self._networking_istio_api = NetworkingIstioIoV1Alpha3Api(base_client)
             # No synchronous first pass: the subscription below replays a
             # CREATED event per existing route, and the server's startup
             # cleanup retires orphaned artifacts -- only the periodic
