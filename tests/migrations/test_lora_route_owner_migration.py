@@ -69,7 +69,10 @@ def connection(tmp_path, monkeypatch):
             )
         )
         conn.execute(
-            sa.text("INSERT INTO models VALUES (:id, :name, :owner)"),
+            sa.text(
+                "INSERT INTO models (id, name, owner_principal_id) "
+                "VALUES (:id, :name, :owner)"
+            ),
             [
                 {"id": 1, "name": "qwen3", "owner": ORG_A},
                 {"id": 2, "name": "llama", "owner": PLATFORM},
@@ -78,8 +81,9 @@ def connection(tmp_path, monkeypatch):
         )
         conn.execute(
             sa.text(
-                "INSERT INTO model_routes VALUES "
-                "(:id, :name, :created_model_id, :owner, :deleted_at)"
+                "INSERT INTO model_routes "
+                "(id, name, created_model_id, owner_principal_id, deleted_at) "
+                "VALUES (:id, :name, :created_model_id, :owner, :deleted_at)"
             ),
             [
                 dict(zip(("id", "name", "created_model_id", "owner", "deleted_at"), r))
