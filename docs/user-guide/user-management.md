@@ -24,7 +24,7 @@ A password set through the UI or the API must contain at least one uppercase let
 ! @ # $ % ^ & * _ + .
 ```
 
-The UI additionally limits passwords to 6–64 characters.
+Both the UI and the API require passwords to be at least 6 characters long. The UI additionally limits passwords to at most 64 characters.
 
 ## Create User
 
