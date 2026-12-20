@@ -880,37 +880,37 @@ class ModelRouteService:
         """Resolve a request model name to the route it addresses.
 
         Names follow ``effective_route_name``, the scheme the gateway's
-        ingress matcher dispatches on: ``<owner-name>/<route>`` addresses a
-        route of that Org, and an unprefixed name addresses a route of the
-        platform Org. A same-named route of any other Org never answers for
-        the name. Route names cannot contain ``/``, so a prefix that is not a
-        live Org addresses no route.
+        ingress matcher dispatches on, and resolve exactly as
+        ``resolve_route_targets`` does: ``<owner-name>/<route>`` whose prefix
+        is a live Org addresses that Org's route only. Any other name,
+        including one whose prefix is not a live Org, is a literal name in
+        the platform Org, which is how a platform route whose own name
+        contains ``/`` (a migrated model name such as ``vendor/model``)
+        resolves. A same-named route of any other Org never answers for the
+        name.
         """
-        if "/" not in name:
-            return await ModelRoute.one_by_fields(
-                self.session,
-                {"name": name, "owner_principal_id": platform_principal_id()},
-            )
         owner_name, _, route_name = name.partition("/")
-        if not route_name:
-            return None
-        # Route owners are always ORG principals — USER / SYSTEM / GROUP
-        # never own routes. Scope the lookup accordingly so a same-named
-        # non-ORG principal can't be mis-resolved as the prefix owner.
-        owner = (
-            await self.session.exec(
-                select(Principal).where(
-                    Principal.name == owner_name,
-                    Principal.kind == PrincipalType.ORG,
-                    Principal.deleted_at.is_(None),
+        if route_name:
+            # Route owners are always ORG principals — USER / SYSTEM / GROUP
+            # never own routes. Scope the lookup accordingly so a same-named
+            # non-ORG principal can't be mis-resolved as the prefix owner.
+            owner = (
+                await self.session.exec(
+                    select(Principal).where(
+                        Principal.name == owner_name,
+                        Principal.kind == PrincipalType.ORG,
+                        Principal.deleted_at.is_(None),
+                    )
                 )
-            )
-        ).first()
-        if owner is None:
-            return None
+            ).first()
+            if owner is not None:
+                return await ModelRoute.one_by_fields(
+                    self.session,
+                    {"name": route_name, "owner_principal_id": owner.id},
+                )
         return await ModelRoute.one_by_fields(
             self.session,
-            {"name": route_name, "owner_principal_id": owner.id},
+            {"name": name, "owner_principal_id": platform_principal_id()},
         )
 
     @locked_cached()

@@ -1,9 +1,10 @@
 """Inference authorization resolves a model name to the route it is routed to.
 
 The gateway dispatches on ``effective_route_name``: ``<org>/<route>`` reaches
-that Org's route and an unprefixed name reaches the platform Org's route of
-that name. ``/token-auth`` must take the access policy and the caller's grants
-from that same route, never from a same-named route of another Org.
+that Org's route, and any other name, including one whose prefix is no Org,
+reaches the platform Org's route of that literal name. ``/token-auth`` must
+take the access policy and the caller's grants from that same route, never
+from a same-named route of another Org.
 """
 
 from types import SimpleNamespace
@@ -47,6 +48,7 @@ PLATFORM = platform_principal_id()
 ORG_B = 50
 ORG_B_MEMBER = 100
 PLATFORM_GRANTEE = 101
+VENDOR_ORG = 60
 
 
 @pytest_asyncio.fixture
@@ -274,3 +276,71 @@ async def test_auth_info_resolves_within_the_addressed_org(
     info = await ModelRouteService(session).get_model_auth_info_by_name(name)
 
     assert (info[0] if info else None) == expected_policy
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "routes, expected_route_id",
+    [
+        # A platform route whose own name contains ``/`` is addressed by that
+        # literal name while no Org owns the prefix.
+        ([(20, "vendor/model", PLATFORM)], 20),
+        # Once an Org owns the prefix, the name addresses that Org's route,
+        # whichever Org holds a route literally named ``vendor/model``.
+        ([(21, "model", VENDOR_ORG), (22, "vendor/model", PLATFORM)], 21),
+        ([(21, "model", VENDOR_ORG), (22, "vendor/model", ORG_B)], 21),
+        # A literal ``vendor/model`` outside the platform Org is never
+        # addressed by that name.
+        ([(23, "vendor/model", ORG_B)], None),
+    ],
+)
+async def test_slash_names_resolve_to_the_routed_route(
+    session, routes, expected_route_id
+):
+    if any(owner == VENDOR_ORG for _, _, owner in routes):
+        session.add(Principal(id=VENDOR_ORG, name="vendor", kind=PrincipalType.ORG))
+        await session.commit()
+    for route_id, route_name, owner in routes:
+        policy = (
+            AccessPolicyEnum.PUBLIC
+            if route_id == expected_route_id
+            else AccessPolicyEnum.AUTHED
+        )
+        await _add_route(session, route_id, route_name, owner, policy)
+    service = ModelRouteService(session)
+
+    route = await service.get_by_name("vendor/model")
+    info = await service.get_model_auth_info_by_name("vendor/model")
+    targets = await service.resolve_route_targets("vendor/model")
+
+    assert (route.id if route else None) == expected_route_id
+    # Each route's only target serves the model sharing the route's id.
+    assert [t.model_id for t in targets] == (
+        [expected_route_id] if expected_route_id else []
+    )
+    assert (info[0] if info else None) == (
+        AccessPolicyEnum.PUBLIC if expected_route_id else None
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "user_id, allowed", [(PLATFORM_GRANTEE, True), (ORG_B_MEMBER, False)]
+)
+async def test_slash_named_platform_route_authorizes_its_grantees(
+    session, caller, user_id, allowed
+):
+    await _add_route(
+        session,
+        30,
+        "vendor/model",
+        PLATFORM,
+        AccessPolicyEnum.ALLOWED_PRINCIPALS,
+        grants=[PLATFORM_GRANTEE],
+    )
+    if allowed:
+        response = await _token_auth(session, caller, user_id, "vendor/model")
+        assert response.status_code == 200
+    else:
+        with pytest.raises(ForbiddenException):
+            await _token_auth(session, caller, user_id, "vendor/model")
