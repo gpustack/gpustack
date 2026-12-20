@@ -7,7 +7,7 @@ from gpustack.server.catalog import catalog_on_modelscope, get_catalog_draft_mod
 
 
 async def get_draft_model_source(
-    session: AsyncSession, model: Model
+    session: AsyncSession, model: Model, *, draft_model_override: Optional[str] = None
 ) -> Optional[ModelSource]:
     """
     Get the model source for the draft model.
@@ -16,15 +16,18 @@ async def get_draft_model_source(
     a path is a local path, and a repository comes from the main model's hub, or
     for a main model from a local path, which has none, from the hub the catalog
     deploys from (ModelScope where Hugging Face is out of reach).
-    """
-    if model.speculative_config is None or not model.speculative_config.draft_model:
-        return None
 
-    draft_model = model.speculative_config.draft_model
-    catalog_draft_models = await get_catalog_draft_models(session)
-    for catalog_draft_model in catalog_draft_models:
-        if catalog_draft_model.name == draft_model:
-            return catalog_draft_model
+    A backend parameter overriding the deployment's draft goes straight to
+    the engine, so it names a path or repository, not a catalog entry.
+    """
+    draft_model = draft_model_override
+    if not draft_model:
+        if model.speculative_config is None or not model.speculative_config.draft_model:
+            return None
+        draft_model = model.speculative_config.draft_model
+        for entry in await get_catalog_draft_models(session):
+            if entry.name == draft_model:
+                return entry
 
     # If draft_model looks like a path, assume it's a local path.
     if draft_model.startswith("/"):
