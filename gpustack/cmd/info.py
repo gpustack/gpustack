@@ -15,6 +15,20 @@ def setup_info_cmd(subparsers: argparse._SubParsersAction) -> None:
     parser.set_defaults(func=run)
 
 
+def _detect_accelerators():
+    from gpustack_runtime.detector import supported_list
+
+    # The runtime's aggregate probe suppresses individual failures in Auto mode.
+    devices = []
+    errors = set()
+    for probe in supported_list():
+        try:
+            devices.extend(probe.detect(usage=False) or [])
+        except Exception as exc:
+            errors.add(type(exc).__name__)
+    return devices, errors
+
+
 def run(args: argparse.Namespace) -> None:
     import psutil
 
@@ -30,7 +44,7 @@ def run(args: argparse.Namespace) -> None:
         "memory_bytes": psutil.virtual_memory().total,
     }
     try:
-        from gpustack_runtime.detector import detect_devices
+        devices, errors = _detect_accelerators()
 
         # Keep UUIDs and vendor-specific details such as network addresses
         # out of reports that operators may attach to a public issue.
@@ -42,8 +56,10 @@ def run(args: argparse.Namespace) -> None:
                 "driver_version": device.driver_version,
                 "runtime_version": device.runtime_version,
             }
-            for device in detect_devices(fast=False, usage=False) or []
+            for device in devices
         ]
+        if errors:
+            report["accelerator_detection_error"] = ", ".join(sorted(errors))
     except Exception as exc:
         # A missing driver must not prevent collecting the other diagnostics.
         report["accelerator_detection_error"] = type(exc).__name__
