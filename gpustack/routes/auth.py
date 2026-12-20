@@ -10,7 +10,7 @@ import logging
 import jwt
 from jwt.algorithms import RSAAlgorithm
 from gpustack.config.config import Config
-from typing import Annotated, Dict, List, Optional
+from typing import Annotated, Callable, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Depends, Form, Request, Response
 from gpustack.api.exceptions import (
     ConflictException,
@@ -49,6 +49,32 @@ timeout = httpx.Timeout(connect=15.0, read=60.0, write=60.0, pool=10.0)
 logger = logging.getLogger(__name__)
 
 
+def _first_choice_key(jwks: Dict, kid: Optional[str]) -> List[Dict]:
+    """
+    Select the one key a token is verified with before any wider search.
+
+    That is the first JWKS key when the token has no ``kid``, and otherwise
+    the first key with the token's ``kid``, searched only up to the first key
+    without a ``kid``. Existing deployments depend on this choice: trying it
+    before ``_rsa_signing_keys`` keeps each login whose tokens verify this way
+    reading its claims from the same token, so the key's ``use`` is not
+    checked. Only an RSA key can verify an RS256 signature, so any other key
+    type yields no candidate.
+
+    Args:
+        jwks: The provider's JSON Web Key Set
+        kid: Key ID from the token header, if any
+    Returns:
+        A list with the selected key, or an empty list if there is none
+    """
+    for key in jwks.get("keys", []):
+        if not isinstance(key, dict) or (kid and "kid" not in key):
+            break
+        if not kid or key["kid"] == kid:
+            return [key] if key.get("kty") == "RSA" else []
+    return []
+
+
 def _rsa_signing_keys(jwks: Dict, kid: Optional[str]) -> List[Dict]:
     """
     Select the JWKS keys that may have signed a token.
@@ -75,12 +101,20 @@ def _rsa_signing_keys(jwks: Dict, kid: Optional[str]) -> List[Dict]:
     return keys
 
 
-def decode_and_validate_token(
+_KeySelector = Callable[[Dict, Optional[str]], List[Dict]]
+
+
+class _UnverifiedTokenError(jwt.InvalidTokenError):
+    """No candidate key in the JWKS verified the token's signature."""
+
+
+def _verify_token(
     token: str,
     jwks: Dict,
+    select_keys: _KeySelector,
     audience: Optional[str] = None,
     required_claims: Optional[List[str]] = None,
-) -> Dict:
+) -> Tuple[Dict, Dict]:
     """
     Verify the RS256 signature and time claims of a JWT from the OIDC provider.
 
@@ -90,24 +124,21 @@ def decode_and_validate_token(
     Args:
         token: JWT from the OIDC token response
         jwks: The provider's JSON Web Key Set
+        select_keys: Selects the candidate keys for the token's ``kid``
         audience: Client ID the ``aud`` claim must contain; unchecked when unset
         required_claims: Claims the token must contain
     Returns:
-        Dictionary containing the verified claims
+        The verified claims and the JWK that verified the signature
+    Raises:
+        _UnverifiedTokenError: No candidate key verified the signature
+        jwt.InvalidTokenError: The token is malformed, or its signature
+            verified but one of its claims is invalid
     """
     kid = jwt.get_unverified_header(token).get("kid")
-    keys = _rsa_signing_keys(jwks, kid)
-    if not keys:
-        raise jwt.InvalidTokenError(
-            f"No RSA signing key with kid {kid!r} found in JWKS"
-            if kid
-            else "No RSA signing key found in JWKS"
-        )
-
     # Without a ``kid`` any of the provider's signing keys may have been used,
     # so a malformed key must not stop the others from being tried.
     error = None
-    for key in keys:
+    for key in select_keys(jwks, kid):
         try:
             public_key = RSAAlgorithm.from_jwk(json.dumps(key))
         except (jwt.InvalidKeyError, TypeError, ValueError) as e:
@@ -116,7 +147,7 @@ def decode_and_validate_token(
             )
             continue
         try:
-            return jwt.decode(
+            claims = jwt.decode(
                 token,
                 public_key,
                 algorithms=['RS256'],
@@ -129,7 +160,13 @@ def decode_and_validate_token(
             )
         except jwt.InvalidSignatureError as e:
             error = e
-    raise error or jwt.InvalidTokenError("No RSA signing key in JWKS could be loaded")
+            continue
+        return claims, key
+    raise _UnverifiedTokenError(
+        f"No JWKS key with kid {kid!r} verified the token"
+        if kid
+        else "No JWKS key verified the token"
+    ) from error
 
 
 # Google documents both its issuer URL and the bare host as the ``iss`` of its
@@ -138,22 +175,47 @@ _GOOGLE_ISSUER = "https://accounts.google.com"
 _GOOGLE_ISSUER_HOST = "accounts.google.com"
 
 
-def _validate_issuer(claims: Dict, issuer: str) -> None:
-    # Microsoft Entra ID multi-tenant metadata advertises a templated issuer;
-    # the token names the tenant that issued it in ``tid``.
+def _validate_issuer(claims: Dict, issuer: str, key: Dict) -> None:
+    """
+    Check that ``iss`` equals the expected issuer exactly, as OpenID Connect
+    Core 1.0 section 3.1.3.7 requires, apart from two provider exceptions:
+
+    - Microsoft Entra ID tenant-independent metadata advertises a templated
+      issuer, and the token names its tenant in ``tid``, which replaces
+      ``{tenantid}``. When the signing key names an ``issuer`` of its own,
+      templated or for one tenant, ``iss`` must match it the same way.
+    - Google's bare host ``accounts.google.com`` is accepted for its issuer
+      URL.
+
+    Args:
+        claims: Verified claims of the ID token
+        issuer: Issuer from the provider's discovery document
+        key: The JWK that verified the token's signature
+    Raises:
+        jwt.InvalidIssuerError: ``iss`` does not match
+    """
+    iss = claims.get("iss")
     tenant_id = claims.get("tid")
     if "{tenantid}" in issuer and isinstance(tenant_id, str):
         issuer = issuer.replace("{tenantid}", tenant_id)
-    expected = issuer.rstrip("/")
-    accepted = {expected}
-    if expected == _GOOGLE_ISSUER:
+        key_issuer = key.get("issuer")
+        if (
+            isinstance(key_issuer, str)
+            and key_issuer.replace("{tenantid}", tenant_id) != iss
+        ):
+            raise jwt.InvalidIssuerError(
+                f"Issuer {iss!r} does not match {key_issuer!r} of its signing key"
+            )
+    accepted = {issuer}
+    if issuer == _GOOGLE_ISSUER:
         accepted.add(_GOOGLE_ISSUER_HOST)
-    iss = claims.get("iss")
-    if not isinstance(iss, str) or iss.rstrip("/") not in accepted:
+    if not isinstance(iss, str) or iss not in accepted:
         raise jwt.InvalidIssuerError(f"Issuer {iss!r} does not match {issuer!r}")
 
 
-def _decode_id_token(token: str, jwks: Dict, config: Config) -> Dict:
+def _decode_id_token(
+    token: str, jwks: Dict, select_keys: _KeySelector, config: Config
+) -> Dict:
     """
     Validate an ID token as OpenID Connect Core 1.0 section 3.1.3.7 requires:
     signed by the provider, unexpired, issued by the configured issuer and for
@@ -163,19 +225,27 @@ def _decode_id_token(token: str, jwks: Dict, config: Config) -> Dict:
     Args:
         token: ID token from the OIDC token response
         jwks: The provider's JSON Web Key Set
+        select_keys: Selects the candidate keys for the token's ``kid``
         config: Application configuration
     Returns:
         Dictionary containing the verified claims
+    Raises:
+        _UnverifiedTokenError: No candidate key verified the signature
+        jwt.InvalidTokenError: The token is malformed or fails validation
     """
     issuer = config.openid_configuration.get("issuer") or config.oidc_issuer
     if not issuer or not config.oidc_client_id:
         raise jwt.InvalidTokenError(
             "OIDC issuer and client ID are required to validate the ID token"
         )
-    claims = decode_and_validate_token(
-        token, jwks, audience=config.oidc_client_id, required_claims=["exp"]
+    claims, key = _verify_token(
+        token,
+        jwks,
+        select_keys,
+        audience=config.oidc_client_id,
+        required_claims=["exp"],
     )
-    _validate_issuer(claims, issuer)
+    _validate_issuer(claims, issuer, key)
     return claims
 
 
@@ -192,6 +262,11 @@ async def _get_user_data_from_tokens(
     than this client. Otherwise the ID token claims are used, and the ID token
     must then pass OIDC validation or the login is rejected.
 
+    Both tokens are first verified with the key from ``_first_choice_key``.
+    Only if neither verifies that way are they verified with every RSA signing
+    key, so a wider search cannot move a login from the ID token's claims to
+    the access token's.
+
     Args:
         client: HTTP client for making requests
         token_res: The token response from OIDC provider
@@ -201,22 +276,31 @@ async def _get_user_data_from_tokens(
     """
     jwks_res = await client.get(config.openid_configuration["jwks_uri"])
     jwks = jwks_res.json()
+    access_token = token_res.get("access_token")
+    id_token = token_res.get("id_token")
 
-    if access_token := token_res.get("access_token"):
-        try:
-            access_claims = decode_and_validate_token(access_token, jwks)
-            if access_claims:
-                return access_claims
-        except Exception as e:
-            logger.debug(f"OIDC access token claims are not used: {e}")
+    id_token_error = None
+    for select_keys in (_first_choice_key, _rsa_signing_keys):
+        if access_token:
+            try:
+                access_claims, _ = _verify_token(access_token, jwks, select_keys)
+                if access_claims:
+                    return access_claims
+            except Exception as e:
+                logger.debug(f"OIDC access token did not verify: {e}")
+        if id_token:
+            try:
+                return _decode_id_token(id_token, jwks, select_keys, config)
+            except _UnverifiedTokenError as e:
+                id_token_error = e
+            except Exception as e:
+                # The ID token is malformed, or it verified and is invalid.
+                id_token_error = e
+                break
 
-    if id_token := token_res.get("id_token"):
-        try:
-            return _decode_id_token(id_token, jwks, config)
-        except Exception as e:
-            logger.warning(f"OIDC ID token validation failed: {e}")
-            raise UnauthorizedException(message="Invalid OIDC ID token") from e
-
+    if id_token_error is not None:
+        logger.warning(f"OIDC ID token validation failed: {id_token_error}")
+        raise UnauthorizedException(message="Invalid OIDC ID token") from id_token_error
     return None
 
 
