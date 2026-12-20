@@ -8,7 +8,11 @@ from starlette.datastructures import State
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
-from gpustack.api.exceptions import NotFoundException, ServiceUnavailableException
+from gpustack.api.exceptions import (
+    BadRequestException,
+    NotFoundException,
+    ServiceUnavailableException,
+)
 from gpustack.routes import openai as openai_route
 from tests.utils.mock import mock_async_session
 
@@ -290,6 +294,8 @@ async def test_server_proxy_sends_component_specific_payload(
         ("False", False),
         ("0", False),
         ("true", True),
+        ("t", True),
+        ("y", True),
         (None, False),
         (False, False),
         (True, True),
@@ -308,6 +314,19 @@ async def test_json_stream_matches_forwarded_body(value, expected):
     assert stream is expected
     assert forwarded["stream"] is expected
     assert ("stream_options" in forwarded) is expected
+
+
+@pytest.mark.asyncio
+async def test_invalid_json_stream_is_rejected_before_routing(monkeypatch):
+    _stub_resolution(monkeypatch, route=None)
+    request = _request()
+    request.json = AsyncMock(return_value={"model": "qwen3", "stream": "treu"})
+
+    with pytest.raises(BadRequestException) as exc:
+        await openai_route.proxy_request_by_model(request, SimpleNamespace(id=1))
+
+    assert exc.value.status_code == 400
+    openai_route.ModelRouteService.resolve_route_targets.assert_not_awaited()
 
 
 @pytest.mark.asyncio
