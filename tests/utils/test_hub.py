@@ -78,9 +78,10 @@ def weight_metadata(request):
 def test_get_hub_model_weight_size(monkeypatch, weight_metadata, source):
     repo_id = f"fixtures/{weight_metadata['name']}"
 
-    def hf_files(self, path, recursive=False):
+    def hf_files(self, path, recursive=False, refresh=False):
         assert path == repo_id
         assert recursive is False
+        assert refresh is False
         return [
             {"name": f"{repo_id}/{file['path']}", "size": file["size"], "type": "file"}
             for file in weight_metadata["files"]

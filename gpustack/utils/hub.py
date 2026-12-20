@@ -251,7 +251,11 @@ def list_repo(
         validate_repo_id(repo_id)
         hffs = HfFileSystem(token=token)
         file_info = []
-        for file in hffs.ls(repo_id, recursive=not root_dir_only):
+        # HfFileSystem can reuse its own directory cache across lookups. A
+        # required filename must be checked against a fresh listing on a miss.
+        for file in hffs.ls(
+            repo_id, recursive=not root_dir_only, refresh=bool(required_filename)
+        ):
             if not isinstance(file, dict):
                 continue
             relative_path = Path(file["name"]).relative_to(repo_id).as_posix()
