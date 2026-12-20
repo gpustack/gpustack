@@ -85,6 +85,7 @@ nav_translations:
   Using Custom Inference Backend: Özel Çıkarım Arka Uçunu Kullanma
   Adding a GPU Cluster Using DigitalOcean: DigitalOcean Kullanarak GPU Kümesi Ekleme
   Adding a GPU Cluster Using Shuihua: Shuihua Kullanarak GPU Kümesi Ekleme
+  Adding a GPU Cluster Using Fluence: Fluence Kullanarak GPU Kümesi Ekleme
   Adding a GPU Cluster Using Kubernetes: Kubernetes Kullanarak GPU Kümesi Ekleme
   Managing Model Routes: Model Rotaları Yönetme
   Routing with LB Policies: LB Politikalarıyla Yönlendirme
