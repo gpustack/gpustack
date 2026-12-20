@@ -359,11 +359,17 @@ async def test_overcommit_candidate_skips_vram_capacity_rejection(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "unified_memory,requested_gib,admitted",
-    [(True, 20, False), (True, 8, True), (False, 20, True)],
+    "unified_memory,requested_gib,ram_gib,admitted",
+    [
+        (True, 20, 0, False),
+        (True, 8, 0, True),
+        (False, 20, 0, True),
+        (False, 0, 9, False),
+        (False, 0, 8, True),
+    ],
 )
 async def test_vram_admission_counts_cache_reservations_on_unified_memory(
-    monkeypatch, unified_memory, requested_gib, admitted
+    monkeypatch, unified_memory, requested_gib, ram_gib, admitted
 ):
     from gpustack.schemas.cache_services import CacheServiceInstance
 
@@ -378,7 +384,9 @@ async def test_vram_admission_counts_cache_reservations_on_unified_memory(
         gpu_type="cuda",
         gpu_indexes=[0],
         overcommit=False,
-        computed_resource_claim=ComputedResourceClaim(vram={0: requested_gib * gib}),
+        computed_resource_claim=ComputedResourceClaim(
+            ram=ram_gib * gib, vram={0: requested_gib * gib}
+        ),
         subordinate_workers=[],
     )
     # A cache service committed after candidate selection holds shared memory.
@@ -388,15 +396,18 @@ async def test_vram_admission_counts_cache_reservations_on_unified_memory(
         cache_service_id=5,
         computed_resource_claim={"ram": 24 * gib},
     )
-    read_cache = AsyncMock(return_value=[cache])
-    monkeypatch.setattr(CacheServiceInstance, "all_by_fields", read_cache)
     monkeypatch.setattr(
         scheduler.Worker, "all_by_ids", AsyncMock(return_value=[worker])
     )
     monkeypatch.setattr(ModelInstance, "all_by_field", AsyncMock(return_value=[target]))
     session = SimpleNamespace(
         rollback=AsyncMock(),
-        exec=AsyncMock(return_value=SimpleNamespace(all=lambda: [target])),
+        exec=AsyncMock(
+            side_effect=[
+                SimpleNamespace(all=lambda: [target]),
+                SimpleNamespace(all=lambda: [cache]),
+            ]
+        ),
     )
 
     reasons = []
@@ -415,19 +426,18 @@ async def test_vram_admission_counts_cache_reservations_on_unified_memory(
     else:
         assert admission is None
         session.rollback.assert_awaited_once()
-        assert any("gpu 0 VRAM insufficient" in r for r in reasons)
-    if not unified_memory:
-        # Cache RAM cannot limit discrete VRAM, so no reservation is read.
-        read_cache.assert_not_awaited()
+        reason = "RAM insufficient" if ram_gib else "gpu 0 VRAM insufficient"
+        assert any(reason in r for r in reasons)
+    if not unified_memory and not ram_gib:
+        session.exec.assert_awaited_once()
         return
-    read_cache.assert_awaited_once()
-    assert read_cache.await_args.args[1] == {"cluster_id": 1}
-    (condition,) = read_cache.await_args.kwargs["extra_conditions"]
-    assert "worker_id IN (3)" in str(
-        condition.compile(
-            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
-        )
-    )
+    assert session.exec.await_count == 2
+    stmt = session.exec.await_args.args[0]
+    assert stmt.get_execution_options()["populate_existing"]
+    for dialect in (mysql.dialect(), postgresql.dialect()):
+        sql = str(stmt.compile(dialect=dialect, compile_kwargs={"literal_binds": True}))
+        assert "cache_service_instances.worker_id IN (3)" in sql
+        assert "cluster_id = 1" in sql and "FOR UPDATE" in sql
 
 
 @pytest.mark.asyncio
@@ -481,15 +491,17 @@ async def test_unified_memory_admission_counts_vram_of_every_gpu_type(
         computed_resource_claim={"ram": 4 * gib},
     )
     monkeypatch.setattr(
-        CacheServiceInstance, "all_by_fields", AsyncMock(return_value=[cache])
-    )
-    monkeypatch.setattr(
         scheduler.Worker, "all_by_ids", AsyncMock(return_value=[worker])
     )
     monkeypatch.setattr(ModelInstance, "all_by_field", AsyncMock(return_value=[target]))
     session = SimpleNamespace(
         rollback=AsyncMock(),
-        exec=AsyncMock(return_value=SimpleNamespace(all=lambda: [target, rocm])),
+        exec=AsyncMock(
+            side_effect=[
+                SimpleNamespace(all=lambda: [target, rocm]),
+                SimpleNamespace(all=lambda: [cache]),
+            ]
+        ),
     )
 
     reasons = []
@@ -1477,3 +1489,20 @@ async def test_duplicate_bound_retry_skipped_after_same_worker_commit(
 
     find.assert_not_awaited()
     update.assert_not_awaited()
+
+
+def test_ram_admission_sums_subordinates_and_skips_overcommit():
+    def candidate(worker_id, overcommit=False):
+        return SimpleNamespace(
+            worker=SimpleNamespace(id=worker_id),
+            overcommit=overcommit,
+            computed_resource_claim=ComputedResourceClaim(ram=8),
+            subordinate_workers=[
+                SimpleNamespace(
+                    worker_id=3, computed_resource_claim=ComputedResourceClaim(ram=4)
+                )
+            ],
+        )
+
+    candidates = {1: candidate(1), 2: candidate(4), 3: candidate(2, overcommit=True)}
+    assert scheduler._collect_requested_ram(candidates) == {1: 8, 4: 8, 3: 8}

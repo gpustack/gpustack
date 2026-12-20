@@ -31,7 +31,10 @@ from sqlalchemy import func, inspect as sa_inspect, literal_column
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
-from gpustack.server.cache_service_resources import load_resource_view
+from gpustack.server.cache_service_resources import (
+    load_resource_view,
+    lock_cache_placement,
+)
 from gpustack.schemas.models import DistributedServers
 from gpustack.utils.vllm_topology import vllm_lb_mode, manual_dp_enabled
 from gpustack.config.config import (
@@ -1256,12 +1259,15 @@ class CacheServiceController:
                         provider = await get_cache_provider(
                             session, service.provider_name
                         )
-                        await self._sync_service_aggregate(session, service, provider)
-                    # A component turning RUNNING may unblock a dependent
-                    # component's creation (the stores wait for the
-                    # master's address), so state flips re-run the
-                    # reconcile for multi-component providers.
-                    reconcile = bool(
+                        # An aggregate sees only existing rows. It cannot clear a
+                        # placement error until the missing rows have been retried.
+                        reconcile = service.state == CacheServiceStateEnum.ERROR
+                        if not reconcile:
+                            await self._sync_service_aggregate(
+                                session, service, provider
+                            )
+                    # A RUNNING instance may unblock a dependent component.
+                    reconcile = reconcile or bool(
                         event_changed(event, "state")
                         and provider
                         and provider.components
@@ -1504,19 +1510,7 @@ class CacheServiceController:
         # Current worker rows let periodic reconciliation repair missed events
         # before component addresses and service availability use instance state.
         await _sync_cache_instances_worker_states(session, instances, workers)
-        if provider is not None:
-            for instance in instances:
-                if (
-                    instance.computed_resource_claim is None
-                    and instance.spec_digest == cache_service_spec_digest(service)
-                ):
-                    claim = cache_service_resource_claim(
-                        service, provider, instance.component
-                    )
-                    if claim is not None:
-                        await CacheServiceInstanceService(session).update(
-                            instance, {"computed_resource_claim": claim}
-                        )
+        admission_error = None
         desired_by_component, error_message, reconcile = (
             await self._desired_component_workers(
                 session, service, instances, workers, provider
@@ -1592,6 +1586,23 @@ class CacheServiceController:
             else:
                 surviving.append(instance)
                 room[key] -= 1
+                if (
+                    provider
+                    and instance.computed_resource_claim is None
+                    and instance.spec_digest == cache_service_spec_digest(service)
+                ):
+                    claim = cache_service_resource_claim(service, provider, component)
+                    if claim is not None:
+                        error = await lock_cache_placement(
+                            session, service.cluster_id, instance.worker_id, claim
+                        )
+                        if error:
+                            await session.commit()
+                            admission_error = error
+                            continue
+                        await CacheServiceInstanceService(session).update(
+                            instance, {"computed_resource_claim": claim}
+                        )
 
         for component, layout in desired_by_component.items():
             spec = provider.get_component(component) if provider else None
@@ -1617,6 +1628,19 @@ class CacheServiceController:
                 for _ in range(room.get((component, worker_id), 0))
             ]
             for worker_id in missing:
+                claim = (
+                    cache_service_resource_claim(service, provider, component)
+                    if provider
+                    else None
+                )
+                error = await lock_cache_placement(
+                    session, service.cluster_id, worker_id, claim
+                )
+                if error:
+                    # No write to release the row locks on a rejected placement.
+                    await session.commit()
+                    admission_error = error
+                    continue
                 # Same display-name convention as model instances: the
                 # parent's name (as of instance creation; a later service
                 # rename does not rename instances), the component role
@@ -1632,11 +1656,7 @@ class CacheServiceController:
                         component_addresses=instance_addresses,
                         state=CacheServiceStateEnum.PENDING,
                         spec_digest=cache_service_spec_digest(service),
-                        computed_resource_claim=(
-                            cache_service_resource_claim(service, provider, component)
-                            if provider
-                            else None
-                        ),
+                        computed_resource_claim=claim,
                     ),
                 )
                 logger.info(
@@ -1644,6 +1664,7 @@ class CacheServiceController:
                     f"{name_role} on worker {worker_id}"
                 )
 
+        error_message = error_message or admission_error
         if error_message is not None:
             await self._set_service_state(
                 session,

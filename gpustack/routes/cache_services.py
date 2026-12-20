@@ -55,12 +55,16 @@ from gpustack.schemas.models import (
     shared_cache_service_ids_by_role,
 )
 from gpustack.schemas.principals import PrincipalType, platform_principal_id
-from gpustack.schemas.workers import SystemReserved, Worker
+from gpustack.schemas.workers import Worker
 from gpustack.server.cache_provider_catalog import (
     get_cache_provider,
     get_cache_providers,
 )
-from gpustack.server.cache_service_resources import load_resource_view
+from gpustack.server.cache_service_resources import (
+    cache_resource_reservations,
+    cache_ram_error,
+)
+from gpustack.policies.resource_view import ResourceView
 from gpustack.server.services import CacheServiceInstanceService, CacheServiceService
 from gpustack.server.bus import EventType, is_id_only
 from gpustack.server.db import async_session
@@ -76,7 +80,6 @@ from gpustack.server.worker_request import (
     stream_to_worker,
 )
 from gpustack.utils.grafana import resolve_grafana_base_url
-from gpustack.utils.unit import byte_to_gib
 from gpustack.worker.logs import LogOptionsDep
 
 logger = logging.getLogger(__name__)
@@ -766,84 +769,90 @@ def _validate_resource_claims(service, provider) -> None:
         raise BadRequestException(message=str(e))
 
 
+def _memory_layout(service, provider):
+    fields = service.config.fields if service.config else None
+    layout = {}
+    for component, topology in provider.component_layouts().items():
+        if not provider.component_enabled(component, fields):
+            continue
+        claim = cache_service_resource_claim(service, provider, component)
+        if claim and claim["ram"]:
+            count = (
+                None
+                if topology == "per_node"
+                else provider.component_replica_count(component, fields)
+            )
+            layout[component] = (claim["ram"], count)
+    return layout
+
+
 async def _validate_cache_service_memory(
     session: SessionDep,
-    service: CacheServiceCreate,
+    service: CacheServiceBase,
     provider: Optional[CacheProvider],
+    stored: Optional[CacheService] = None,
 ) -> None:
-    """Check initial placement against the current RAM reservation snapshot.
-
-    This preflight does not reserve memory. Replica targets follow the
-    controller's initial placement order: the pinned worker, then worker ID.
-    """
+    """Preview placement. The controller admits each actual write under lock."""
     if provider is None:
         return
-    fields = service.config.fields if service.config else None
-    claims = {
-        component: cache_service_resource_claim(service, provider, component)
-        for component in provider.component_layouts()
-        if provider.component_enabled(component, fields)
-    }
-    if not any(claim and claim.get("ram") for claim in claims.values()):
+    layout = _memory_layout(service, provider)
+    if not layout:
         return
+    if stored is not None and (service.worker_id, service.worker_selector) == (
+        stored.worker_id,
+        stored.worker_selector,
+    ):
+        try:
+            if _memory_layout(stored, provider) == layout:
+                return
+        except ValueError:
+            # An edit can repair an unresolvable old declaration.
+            pass
 
     workers = await Worker.all_by_fields(
         session,
         {"cluster_id": service.cluster_id},
         extra_conditions=[Worker.deleted_at.is_(None)],
     )
-    workers = sorted(
-        (
-            worker
-            for worker in workers
-            if label_matching(service.worker_selector or {}, worker.labels or {})
-        ),
-        key=lambda worker: (worker.id != service.worker_id, worker.id),
-    )
+    workers = [
+        worker
+        for worker in workers
+        if label_matching(service.worker_selector or {}, worker.labels or {})
+    ]
     if not workers:
         raise BadRequestException(message="No workers available to validate cache RAM")
 
+    instances = await CacheServiceInstance.all_by_fields(
+        session, {"cluster_id": service.cluster_id}
+    )
+    own = []
+    others = []
+    for row in instances:
+        if stored is not None and row.cache_service_id == stored.id:
+            own.append(row)
+        else:
+            others.append(row)
+
     required = {worker.id: 0 for worker in workers}
-    for component, topology in provider.component_layouts().items():
-        ram = (claims.get(component) or {}).get("ram", 0)
-        targets = (
-            workers
-            if topology == "per_node"
-            else workers[: provider.component_replica_count(component, fields)]
+    for component, (ram, count) in layout.items():
+        # Match the controller's pinned, sticky, then worker ID order.
+        current = {row.worker_id for row in own if (row.component or "") == component}
+        targets = sorted(
+            workers,
+            key=lambda w: (w.id != service.worker_id, w.id not in current, w.id),
         )
-        for worker in targets:
+        for worker in targets[:count]:
             required[worker.id] += ram
 
     models = await ModelInstance.all_by_fields(
         session, {"cluster_id": service.cluster_id}
     )
-    resources = await load_resource_view(session, models, cluster_id=service.cluster_id)
+    resources = ResourceView(models, cache_resource_reservations(others))
     for worker in workers:
-        if not required[worker.id]:
-            continue
-        memory = worker.status.memory if worker.status else None
-        if memory is None or memory.total is None:
-            raise BadRequestException(
-                message=f"Memory capacity unavailable for worker '{worker.name}'"
-            )
-        reserved = worker.system_reserved or SystemReserved()
-        # Match config defaults without changing the persisted worker snapshot.
-        capacity_worker = worker.model_copy(
-            update={
-                "system_reserved": SystemReserved(
-                    ram=reserved.ram or 0, vram=reserved.vram or 0
-                )
-            }
-        )
-        available = resources.allocatable(capacity_worker).ram
-        if required[worker.id] > available:
-            raise BadRequestException(
-                message=(
-                    f"Insufficient RAM on worker '{worker.name}': the cache service "
-                    f"requires {byte_to_gib(required[worker.id])} GiB, but only "
-                    f"{byte_to_gib(available)} GiB is available for allocation."
-                )
-            )
+        if required[worker.id]:
+            error = cache_ram_error(worker, resources, required[worker.id])
+            if error:
+                raise BadRequestException(message=error)
 
 
 def _validate_cache_service_provider(
@@ -1539,6 +1548,10 @@ async def update_cache_service(
     _reject_placeholder_secrets(cache_service_in, provider)
     if provider is not None:
         await _validate_cache_service_placement(session, cache_service_in, provider)
+        if not is_system:
+            await _validate_cache_service_memory(
+                session, effective, provider, cache_service
+            )
 
     try:
         await cache_service.update(session, cache_service_in)

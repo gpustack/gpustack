@@ -193,7 +193,6 @@ async def test_commit_rechecks_other_models_under_the_worker_lock(
         return [row for row in (first, second) if row.model_id == value]
 
     async def current(statement):
-        assert events[-1] == 'worker-lock'
         for dialect in (mysql.dialect(), postgresql.dialect()):
             sql = str(
                 statement.compile(
@@ -202,6 +201,11 @@ async def test_commit_rechecks_other_models_under_the_worker_lock(
             )
             assert 'FOR UPDATE' in sql and 'worker_id IN (1)' in sql
         assert statement.get_execution_options()['populate_existing']
+        if 'cache_service_instances' in sql:
+            assert events[-1] == 'current-claims'
+            events.append('cache-claims')
+            return SimpleNamespace(all=lambda: [])
+        assert events[-1] == 'worker-lock'
         events.append('current-claims')
         return SimpleNamespace(all=lambda: [first, second])
 
@@ -241,7 +245,9 @@ async def test_commit_rechecks_other_models_under_the_worker_lock(
     assert await scheduler.apply_candidate_to_instance(
         session, models[1], second, candidates[1]
     )
-    assert events == ['worker-lock', 'current-claims'] * 3
+    # The second attempt runs out of CPU before the RAM check.
+    locks = ['worker-lock', 'current-claims']
+    assert events == locks + ['cache-claims'] + locks * 2 + ['cache-claims']
 
 
 @pytest.mark.asyncio
