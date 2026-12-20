@@ -1161,12 +1161,7 @@ async def test_http_request_reaches_worker_address_through_tunnel(address, url_h
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('address', 'url_host'), _WORKER_ADDRESSES)
 async def test_peer_forwarding_reaches_worker_address(address, url_host):
-    """The peer CONNECT carries the worker address to the peer's route lookup.
-
-    This covers address formatting and routing with proxy authentication
-    disabled. ``RemoteConnectionManager.connect`` sends no proxy credential,
-    so a peer proxy that requires one answers 401 before the route lookup.
-    """
+    """A peer without authentication still routes the worker address."""
     from gpustack.websocket_proxy.connection_manager import RemoteConnectionManager
 
     async def echo(reader, writer):
@@ -1190,6 +1185,127 @@ async def test_peer_forwarding_reaches_worker_address(address, url_host):
     assert echoed == b'ping'
     assert lookups == [address]
     assert targets == [f'tcp://{url_host}:10150']
+
+
+async def _peer_route(address, tokens):
+    from gpustack.websocket_proxy.message import (
+        ClientUpdateInfo,
+        ClientUpdateMessage,
+        ServerPeer,
+    )
+
+    handler = MessageServerHandler('local', 0, 0, peer_proxy_tokens=tokens)
+    peer = ServerPeer(uuid.uuid4(), listen_address='peer', proxy_port=8080)
+    handler.peers[peer.server_id] = peer
+    cidr = f'{address}/128' if ':' in address else f'{address}/32'
+    update = ClientUpdateInfo(uuid.uuid4(), cidrs=[cidr], action='add')
+    await handler.handle_peer_client_update(
+        ClientUpdateMessage(peer.server_id, [update])
+    )
+    return handler.get_connection_manager_by_ip_in_cidr(address)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('address', 'url_host'), _WORKER_ADDRESSES)
+@pytest.mark.parametrize('credential', ['valid', 'wrong', 'missing'])
+async def test_peer_proxy_auth_before_worker_lookup(
+    config, monkeypatch, address, url_host, credential
+):
+    """Pass the actual CONNECT bytes through the peer proxy in memory."""
+    from unittest.mock import AsyncMock, MagicMock
+    from gpustack.api import auth
+    from gpustack.websocket_proxy import proxy_server
+
+    token = config.get_derived_gateway_token()
+    tokens = None
+    if credential != 'missing':
+        tokens = {
+            ('other', 8080): 'other-token',
+            ('peer', 8080): token if credential == 'valid' else 'wrong-token',
+        }
+    manager = await _peer_route(address, tokens)
+    monkeypatch.setattr(
+        auth, 'authenticate_worker_by_request_headers', AsyncMock(return_value=None)
+    )
+    worker = MagicMock(connect=AsyncMock())
+    lookup = MagicMock(return_value=worker)
+    proxy = HTTPSProxyServer(
+        'peer', 8080, lookup, authenticator=auth.authenticate_proxy_request_headers
+    )
+    monkeypatch.setattr(proxy_server, 'tunnel', AsyncMock())
+
+    request, response = asyncio.StreamReader(), asyncio.StreamReader()
+    peer = MagicMock(drain=AsyncMock(), wait_closed=AsyncMock())
+    peer.write.side_effect = response.feed_data
+    client = MagicMock(wait_closed=AsyncMock())
+    client.write.side_effect = request.feed_data
+
+    async def handshake():
+        request.feed_eof()
+        await proxy._handle_client(request, peer)
+        response.feed_eof()
+
+    client.drain = handshake
+    dial = AsyncMock(return_value=(response, client))
+    monkeypatch.setattr(asyncio, 'open_connection', dial)
+
+    target = f'tcp://{url_host}:10150'
+    if credential == 'valid':
+        connection = await manager.connect(target)
+        await connection.close()
+        lookup.assert_called_once_with(address)
+        worker.connect.assert_awaited_once_with(target)
+        sent = client.write.call_args.args[0]
+        assert f'\r\nProxy-Authorization: Bearer {token}\r\n'.encode() in sent
+        assert b'\r\nauthorization:' not in sent.lower()
+        assert b'other-token' not in sent
+    else:
+        with pytest.raises(ConnectionError, match='401'):
+            await manager.connect(target)
+        lookup.assert_not_called()
+    dial.assert_awaited_once_with('peer', 8080)
+    client.close.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('endpoint', [('other', 8080), ('peer', 8081)])
+async def test_unconfigured_peer_cannot_receive_proxy_token(endpoint):
+    assert await _peer_route('10.0.0.5', {endpoint: 'secret'}) is None
+
+
+@pytest.mark.parametrize('token', ['', 'one\r\ntwo', 'one two'])
+def test_invalid_peer_token_rejected_at_startup(token):
+    with pytest.raises(ValueError, match='peer proxy token'):
+        MessageServerHandler('local', 0, 0, peer_proxy_tokens={('peer', 8080): token})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('accepted', [True, False])
+async def test_peer_proxy_response_boundary(monkeypatch, caplog, accepted):
+    """Preserve the first tunnel bytes and never relay a reflected credential."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    manager = await _peer_route('10.0.0.5', {('peer', 8080): 'access:secret'})
+    reader = asyncio.StreamReader()
+    status = b'200 OK' if accepted else b'403 access:secret'
+    reader.feed_data(b'HTTP/1.1 ' + status + b'\r\nX-Info: access:secret\r\n\r\nping')
+    reader.feed_eof()
+    writer = MagicMock(drain=AsyncMock(), wait_closed=AsyncMock())
+    monkeypatch.setattr(
+        asyncio, 'open_connection', AsyncMock(return_value=(reader, writer))
+    )
+
+    target = 'tcp://10.0.0.5:10150'
+    if accepted:
+        connection = await manager.connect(target)
+        assert await connection.read(4) == b'ping'
+        await connection.close()
+    else:
+        with pytest.raises(ConnectionError, match='403') as exc:
+            await manager.connect(target)
+        assert 'access:secret' not in str(exc.value)
+    assert 'access:secret' not in caplog.text
+    writer.close.assert_called_once()
 
 
 _MALFORMED_CONNECT_TARGETS = [
