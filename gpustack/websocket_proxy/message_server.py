@@ -1584,9 +1584,10 @@ def authenticator_getter(websocket: WebSocket) -> Authenticator:
 def _authenticated_worker_addresses(websocket: WebSocket) -> Optional[List[str]]:
     """Addresses the authenticated worker may register routes for.
 
-    ``BearerTokenAuthenticator`` stores the resolved user on the websocket
-    scope; the worker on it is the identity the bearer token was checked
-    against, so its own addresses are the only routes it may claim.
+    ``BearerTokenAuthenticator`` stores the worker the bearer token is bound
+    to on the websocket scope, read from the database when the connection
+    is authenticated, so its current addresses are the only routes it may
+    claim.
 
     Returns ``None`` only when the connection carries no authenticated
     worker (standalone deployment). An authenticated worker with no
@@ -1594,8 +1595,7 @@ def _authenticated_worker_addresses(websocket: WebSocket) -> Optional[List[str]]
     ``None`` would disable the address check entirely and re-open the
     generic protocol policy (subnet claims) to it.
     """
-    user = websocket.scope.get("user")
-    worker = getattr(user, "worker", None)
+    worker = websocket.scope.get("worker")
     if worker is None:
         return None
     return [

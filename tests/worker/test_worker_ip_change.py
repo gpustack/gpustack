@@ -5,7 +5,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from gpustack.api.exceptions import NotFoundException
+from gpustack.api.exceptions import (
+    BadRequestException,
+    NotFoundException,
+    PreconditionFailedException,
+)
 from gpustack.websocket_proxy.message_client import MessageClient
 from gpustack.worker import worker as worker_module
 
@@ -13,7 +17,13 @@ OLD_IP, NEW_IP = "192.0.2.4", "192.0.2.5"
 
 
 def _instance(instance_id, ip=OLD_IP, ifname="eth0"):
-    return SimpleNamespace(id=instance_id, worker_ip=ip, worker_ifname=ifname)
+    return SimpleNamespace(
+        id=instance_id,
+        name=f"instance-{instance_id}",
+        worker_id=1,
+        worker_ip=ip,
+        worker_ifname=ifname,
+    )
 
 
 def _instances(*instances):
@@ -67,7 +77,7 @@ def _tunnel_worker(detected, static_ip=None):
 
 
 def _deleted_ids(worker):
-    delete = worker._clientset.model_instances.delete
+    delete = worker._clientset.model_instances.delete_if_placed
     return [call.args[0] for call in delete.call_args_list]
 
 
@@ -111,6 +121,10 @@ async def test_ip_change_moves_tunnel_route_and_deletes_legacy_instances(
     assert worker._message_client._client_info.cidrs == [f"{current_address[0]}/32"]
     worker._worker_manager.sync_worker_status.assert_called_once()
     assert _deleted_ids(worker) == [11, 12]
+    # Each deletion applies only while the instance keeps the listed placement.
+    worker._clientset.model_instances.delete_if_placed.assert_called_with(
+        12, worker_id=1, worker_ip=OLD_IP, worker_ifname="eth0"
+    )
     # The address guard compares against the server's complete current list,
     # not the watch cache.
     worker._clientset.model_instances.list.assert_called_once_with(
@@ -175,7 +189,7 @@ async def test_failed_tunnel_update_is_retried_on_next_check():
 async def test_partial_instance_cleanup_is_resumed_on_next_check(retry_result):
     worker = _tunnel_worker((NEW_IP, "eth0"))
     model_instances = worker._clientset.model_instances
-    model_instances.delete.side_effect = [
+    model_instances.delete_if_placed.side_effect = [
         None,
         ConnectionError("unreachable"),
         retry_result,
@@ -193,6 +207,51 @@ async def test_partial_instance_cleanup_is_resumed_on_next_check(retry_result):
 
 
 @pytest.mark.asyncio
+async def test_instance_placed_again_before_deletion_completes_the_cleanup():
+    worker = _tunnel_worker((NEW_IP, "eth0"))
+    model_instances = worker._clientset.model_instances
+    # The server keeps instance 11, which the scheduler placed again after
+    # the list was read.
+    model_instances.delete_if_placed.side_effect = [
+        PreconditionFailedException("Model instance placement has changed"),
+        None,
+    ]
+
+    await _report_ip_change(worker)
+    await _check_from_thread(worker)
+    assert _deleted_ids(worker) == [11, 12]
+    model_instances.reset_mock()
+    await _check_from_thread(worker)
+
+    model_instances.list.assert_not_called()
+    model_instances.delete_if_placed.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_rejected_deletion_does_not_stop_the_others_and_is_retried():
+    worker = _tunnel_worker((NEW_IP, "eth0"))
+    model_instances = worker._clientset.model_instances
+    model_instances.delete_if_placed.side_effect = [
+        BadRequestException("stale PD instance"),
+        None,
+        None,
+    ]
+
+    await _report_ip_change(worker)
+    with pytest.raises(RuntimeError, match="instance-11: stale PD instance"):
+        await _check_from_thread(worker)
+    assert _deleted_ids(worker) == [11, 12]
+
+    model_instances.list.return_value = _instances(_instance(11))
+    await _check_from_thread(worker)
+
+    assert _deleted_ids(worker) == [11, 12, 11]
+    model_instances.reset_mock()
+    await _check_from_thread(worker)
+    model_instances.list.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_checks_without_a_new_ip_change_nothing():
     worker = _tunnel_worker((NEW_IP, "eth0"))
     await _report_ip_change(worker)
@@ -206,5 +265,5 @@ async def test_checks_without_a_new_ip_change_nothing():
     worker._worker_manager.sync_worker_status.assert_not_called()
     worker._clientset.workers.list.assert_not_called()
     worker._clientset.model_instances.list.assert_not_called()
-    worker._clientset.model_instances.delete.assert_not_called()
+    worker._clientset.model_instances.delete_if_placed.assert_not_called()
     worker._message_client.update_cidrs.assert_not_called()
