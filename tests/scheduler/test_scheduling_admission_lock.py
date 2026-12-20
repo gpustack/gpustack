@@ -431,6 +431,92 @@ async def test_vram_admission_counts_cache_reservations_on_unified_memory(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("requested_gib,admitted", [(16, False), (8, True)])
+async def test_unified_memory_admission_counts_vram_of_every_gpu_type(
+    monkeypatch, requested_gib, admitted
+):
+    from gpustack.schemas.cache_services import CacheServiceInstance
+
+    gib = 1024**3
+    worker = _vram_worker(worker_id=3)
+    worker.status = WorkerStatus(
+        memory=MemoryInfo(total=32 * gib, is_unified_memory=True),
+        gpu_devices=[
+            GPUDeviceStatus(
+                index=index,
+                name=type_,
+                vendor=vendor,
+                type=type_,
+                memory=MemoryInfo(total=32 * gib),
+            )
+            for index, type_, vendor in [(0, "rocm", "AMD"), (1, "cuda", "NVIDIA")]
+        ],
+    )
+    model = new_model(1, "m", replicas=1, cluster_id=1, huggingface_repo_id="org/m")
+    target = new_model_instance(7, "m-0", 1, state=ModelInstanceStateEnum.PENDING)
+    target.cluster_id = 1
+    rocm = new_model_instance(
+        99,
+        "other",
+        2,
+        worker_id=3,
+        state=ModelInstanceStateEnum.RUNNING,
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 20 * gib}),
+    )
+    rocm.gpu_type = "rocm"
+    rocm.cluster_id = 1
+    candidate = SimpleNamespace(
+        worker=worker,
+        gpu_type="cuda",
+        gpu_indexes=[1],
+        overcommit=False,
+        computed_resource_claim=ComputedResourceClaim(vram={1: requested_gib * gib}),
+        subordinate_workers=[],
+    )
+    cache = CacheServiceInstance(
+        worker_id=3,
+        cluster_id=1,
+        cache_service_id=5,
+        computed_resource_claim={"ram": 4 * gib},
+    )
+    monkeypatch.setattr(
+        CacheServiceInstance, "all_by_fields", AsyncMock(return_value=[cache])
+    )
+    monkeypatch.setattr(
+        scheduler.Worker, "all_by_ids", AsyncMock(return_value=[worker])
+    )
+    monkeypatch.setattr(ModelInstance, "all_by_field", AsyncMock(return_value=[target]))
+    session = SimpleNamespace(
+        rollback=AsyncMock(),
+        exec=AsyncMock(return_value=SimpleNamespace(all=lambda: [target, rocm])),
+    )
+
+    reasons = []
+    admission = await scheduler._lock_scheduling_admission(
+        session,
+        model,
+        [target],
+        {target.id: candidate},
+        instances=[target],
+        reasons=reasons,
+    )
+
+    # 32 GiB of shared memory less 20 GiB on the ROCm GPU and 4 GiB of cache
+    # leaves 8 GiB for the CUDA GPU.
+    if admitted:
+        assert admission == {target.id: target}
+        session.rollback.assert_not_awaited()
+    else:
+        assert admission is None
+        session.rollback.assert_awaited_once()
+        assert (
+            f"gpu 1 VRAM insufficient (requested={requested_gib * gib}, "
+            f"available={8 * gib})"
+        ) in reasons[-1]
+
+
+@pytest.mark.asyncio
 async def test_try_schedule_group_logs_info_with_specific_field_diff(
     monkeypatch, caplog
 ):
