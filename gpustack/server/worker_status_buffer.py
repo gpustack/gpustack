@@ -4,6 +4,7 @@ import logging
 from typing import Dict, List, Optional, Set
 
 from sqlalchemy import or_, update
+from sqlalchemy.exc import StatementError
 from sqlmodel import select
 
 from gpustack.schemas.workers import Worker
@@ -99,29 +100,32 @@ def _is_older(
     return time is not None and than is not None and time < than
 
 
-async def flush_worker_status():
+class _ReportsRejected(Exception):
+    """Writing status reports failed after their worker rows were locked.
+
+    The failure may come from a report's values, such as one the database
+    rejects, rather than from the database being unavailable.
     """
-    Flush worker status updates to the database periodically.
-    Uses batch_update to update multiple workers with different status data.
+
+
+async def _write_worker_status(reports: Dict[int, dict]) -> None:
+    """Write status reports to their workers in one transaction.
+
+    Args:
+        reports: The reports to write, by worker id.
+
+    Raises:
+        _ReportsRejected: Applying or writing the reports failed after the
+            worker rows were locked.
     """
-    if not worker_status_flush_buffer:
-        return
-
-    async with worker_status_flush_buffer_lock:
-        to_update_worker_ids = list(worker_status_flush_buffer.keys())
-        to_update_worker_status = dict(worker_status_flush_buffer)
-        worker_status_flush_buffer.clear()
-
-    try:
-        async with async_session() as session:
-            # Query workers by ids
-            workers = await Worker.all_by_ids(
-                session, to_update_worker_ids, for_update=True, refresh=True
-            )
-
+    async with async_session() as session:
+        workers = await Worker.all_by_ids(
+            session, list(reports), for_update=True, refresh=True
+        )
+        try:
             workers = [worker for worker in workers if worker.deleted_at is None]
             for worker in workers:
-                for key, value in to_update_worker_status.get(worker.id, {}).items():
+                for key, value in reports[worker.id].items():
                     # A report carries the time it was received; a heartbeat
                     # flushed after that is newer and is kept.
                     if key == "heartbeat_time" and _is_older(
@@ -134,13 +138,98 @@ async def flush_worker_status():
             # Status flushes run every 5s across the fleet; skip cross-replica
             # broadcast and rely on WorkerService.get_by_id's 15s TTL in HA.
             await WorkerService(session).batch_update(workers, sync_coordinator=False)
-    except Exception as e:
+        except Exception as e:
+            if isinstance(e, StatementError):
+                # The bound parameters are whole status reports; keep them
+                # out of the logs.
+                e.hide_parameters = True
+            raise _ReportsRejected(str(e)) from e
+
+
+async def _retry_heartbeats(reports: Dict[int, dict]) -> None:
+    """Queue the receive times of unwritten status reports as heartbeats.
+
+    The next heartbeat flush writes them, never moving a heartbeat back.
+    """
+    async with heartbeat_flush_buffer_lock:
+        for worker_id, report in reports.items():
+            time = report.get("heartbeat_time")
+            retried = heartbeat_retry_buffer.get(worker_id)
+            if time is not None and (retried is None or retried < time):
+                heartbeat_retry_buffer[worker_id] = time
+
+
+async def flush_worker_status():
+    """
+    Flush worker status updates to the database periodically.
+
+    The reports received since the last flush are written in one batch. If
+    the batch fails after its rows are locked, each report is written on its
+    own, so a report that keeps failing does not hold back the other
+    workers' reports. A report that cannot be written is dropped: it carries
+    no version, so a later retry could overwrite a newer report that another
+    server replica wrote meanwhile, and the worker's next report replaces
+    it. Its receive time is retried as a heartbeat, which never moves a
+    worker's heartbeat time back.
+    """
+    if not worker_status_flush_buffer:
+        return
+
+    async with worker_status_flush_buffer_lock:
+        reports = dict(worker_status_flush_buffer)
+        worker_status_flush_buffer.clear()
+
+    try:
+        await _write_worker_status(reports)
+        return
+    except _ReportsRejected as e:
         logger.error(f"Error flushing worker status to DB: {e}")
-        # Requeued so the next flush retries them, except where a newer
-        # report from the same worker arrived meanwhile and replaces it.
-        async with worker_status_flush_buffer_lock:
-            for worker_id, status in to_update_worker_status.items():
-                worker_status_flush_buffer.setdefault(worker_id, status)
+        failed = (
+            reports
+            if len(reports) == 1
+            else await _write_worker_status_one_by_one(reports)
+        )
+    except Exception as e:
+        # Raised before any report was applied, so writing the reports one
+        # by one would fail the same way.
+        logger.error(f"Error flushing worker status to DB: {e}")
+        failed = reports
+    if failed:
+        logger.warning(
+            f"Dropped the status reports of workers {sorted(failed)}; "
+            "their next reports replace them"
+        )
+        await _retry_heartbeats(failed)
+
+
+async def _write_worker_status_one_by_one(
+    reports: Dict[int, dict],
+) -> Dict[int, dict]:
+    """Write status reports in a transaction each.
+
+    Args:
+        reports: The reports to write, by worker id.
+
+    Returns:
+        The reports that were not written, by worker id.
+    """
+    failed: Dict[int, dict] = {}
+    items = list(reports.items())
+    for index, (worker_id, report) in enumerate(items):
+        try:
+            await _write_worker_status({worker_id: report})
+        except _ReportsRejected as e:
+            logger.warning(
+                f"Failed to write the status report of worker {worker_id}: {e}"
+            )
+            failed[worker_id] = report
+        except Exception as e:
+            # The rows could not be read and locked, so the remaining
+            # reports would fail the same way.
+            logger.error(f"Error flushing worker status to DB: {e}")
+            failed.update(items[index:])
+            break
+    return failed
 
 
 async def flush_worker_status_to_db():

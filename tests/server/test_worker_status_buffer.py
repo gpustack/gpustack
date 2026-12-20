@@ -1,11 +1,13 @@
 """Buffered worker updates survive a failed flush without aging a worker.
 
 Heartbeats and status reports are buffered and written in periodic batches.
-A batch whose write fails is retried by the next flush: a heartbeat keeps
-the time it was first stamped with, and a status report that arrives while
-the write runs replaces the failed one for its worker. Neither a heartbeat
-nor a status report moves a worker's heartbeat time back past a newer one
-already written.
+A heartbeat batch whose write fails is retried by the next flush with the
+time it was first stamped with. A status report that cannot be written is
+dropped, since it could overwrite a newer report written meanwhile, and its
+receive time is retried as a heartbeat. A status batch the database rejects
+is written report by report, so one failing report does not hold back the
+others. Neither a heartbeat nor a status report moves a worker's heartbeat
+time back past a newer one already written.
 
 A heartbeat batch written in several statements holds the row locks of each
 until it commits, so it locks all its rows first in primary-key order, the
@@ -23,6 +25,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from sqlalchemy import Select, Update, event, update
+from sqlalchemy.exc import DataError
 from sqlalchemy.dialects import mysql, postgresql
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import select
@@ -221,24 +224,135 @@ async def test_heartbeat_batch_locks_its_rows_in_primary_key_order(
     assert await _stored(engine) == {1: T1, 2: T0 if retried else T1}
 
 
+async def _write_status(engine, worker_id: int, ip: str, heartbeat_time):
+    async with AsyncSession(engine) as session:
+        await session.exec(
+            update(Worker)
+            .where(Worker.id == worker_id)
+            .values(ip=ip, heartbeat_time=heartbeat_time)
+        )
+        await session.commit()
+
+
+async def _stored_status(engine) -> Dict[int, Tuple[str, datetime.datetime]]:
+    async with AsyncSession(engine) as session:
+        rows = (
+            await session.exec(select(Worker.id, Worker.ip, Worker.heartbeat_time))
+        ).all()
+    return {worker_id: (ip, time) for worker_id, ip, time in rows}
+
+
+def _report(ip: str, heartbeat_time: datetime.datetime) -> dict:
+    return {"ip": ip, "heartbeat_time": heartbeat_time}
+
+
+def _recent_times(count: int) -> List[datetime.datetime]:
+    """Receive times 5s apart, recent enough that a worker reporting them is
+    not marked unreachable."""
+    now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    return [now - datetime.timedelta(seconds=5 * (count - i)) for i in range(count)]
+
+
 @pytest.mark.asyncio
-async def test_failed_status_flush_requeues_reports_not_superseded(monkeypatch):
-    old_7 = {"state_message": "old report of 7"}
-    old_8 = {"state_message": "old report of 8"}
-    new_7 = {"state_message": "new report of 7"}
-    buffer.worker_status_flush_buffer.update({7: old_7, 8: old_8})
+async def test_failed_status_flush_retries_only_the_heartbeat_time(monkeypatch, engine):
+    """A failed status report is not written later: it could overwrite a
+    newer report that another server replica wrote meanwhile. Its receive
+    time is still written as a heartbeat."""
+    received, newer, flushed = _recent_times(3)
+    await _add_workers(engine, 1, 2)
+    monkeypatch.setattr(observation, "_observation_started_at", None)
+    buffer.worker_status_flush_buffer.update(
+        {1: _report("10.0.1.1", received), 2: _report("10.0.1.2", received)}
+    )
+    attempts = []
 
-    async def failing_all_by_ids(session, ids, **kwargs):
-        # A newer report from worker 7 arrives while the batch is written.
-        buffer.worker_status_flush_buffer[7] = new_7
-        raise RuntimeError("database unavailable")
-
-    monkeypatch.setattr(buffer, "async_session", _session_factory())
-    monkeypatch.setattr(Worker, "all_by_ids", failing_all_by_ids)
-
+    _fail_flush(monkeypatch, lambda: attempts.append(1))
+    await buffer.flush_worker_status()
+    # Another replica writes a newer report of worker 1.
+    await _write_status(engine, 1, "10.0.2.1", newer)
+    _flush_to(monkeypatch, engine)
+    _clock(monkeypatch, flushed)
+    await buffer.flush_heartbeats()
     await buffer.flush_worker_status()
 
-    assert buffer.worker_status_flush_buffer == {7: new_7, 8: old_8}
+    # The database was unavailable, so the reports were not retried one by one.
+    assert len(attempts) == 1
+    stored = await _stored_status(engine)
+    assert stored[1] == ("10.0.2.1", newer)
+    assert stored[2] == ("10.0.0.2", received)
+    assert not buffer.worker_status_flush_buffer and not buffer.heartbeat_retry_buffer
+
+
+class _RejectWorkerUpdates:
+    """Makes the database reject every UPDATE of the given workers' rows."""
+
+    def __init__(self, engine, *worker_ids: int):
+        self.worker_ids = set(worker_ids)
+        event.listen(engine.sync_engine, "before_cursor_execute", self._reject)
+
+    def _reject(self, conn, cursor, statement, parameters, context, executemany):
+        if not statement.startswith("UPDATE workers"):
+            return
+        rows = parameters if executemany else [parameters]
+        if any(row[-1] in self.worker_ids for row in rows):
+            raise DataError(statement, parameters, Exception("value rejected"))
+
+
+@pytest.mark.asyncio
+async def test_status_report_that_keeps_failing_does_not_hold_back_others(
+    monkeypatch, engine, caplog
+):
+    first, second = _recent_times(2)
+    await _add_workers(engine, 1, 2)
+    monkeypatch.setattr(observation, "_observation_started_at", None)
+    _RejectWorkerUpdates(engine, 1)
+    _flush_to(monkeypatch, engine)
+
+    buffer.worker_status_flush_buffer.update(
+        {1: _report("10.0.1.1", first), 2: _report("10.0.1.2", first)}
+    )
+    await buffer.flush_worker_status()
+    stored = await _stored_status(engine)
+    assert stored[1] == ("10.0.0.1", None)
+    assert stored[2] == ("10.0.1.2", first)
+    # The rejected report is dropped; its receive time is retried as a
+    # heartbeat, an UPDATE of the heartbeat time alone.
+    assert not buffer.worker_status_flush_buffer
+    assert buffer.heartbeat_retry_buffer == {1: first}
+    assert "status report of worker 1" in caplog.text
+    assert "10.0.1.1" not in caplog.text
+
+    # Worker 1 sends no further report.
+    buffer.worker_status_flush_buffer[2] = _report("10.0.2.2", second)
+    await buffer.flush_worker_status()
+    assert (await _stored_status(engine))[2] == ("10.0.2.2", second)
+
+
+@pytest.mark.asyncio
+async def test_rejected_status_batch_stops_writing_one_by_one_once_the_database_is_down(
+    monkeypatch, engine
+):
+    (received,) = _recent_times(1)
+    await _add_workers(engine, 1, 2, 3)
+    monkeypatch.setattr(observation, "_observation_started_at", None)
+    _RejectWorkerUpdates(engine, 2)
+    sessions = []
+
+    def session_until_the_database_goes_down():
+        sessions.append(1)
+        if len(sessions) > 1:
+            raise RuntimeError("database unavailable")
+        return AsyncSession(engine, expire_on_commit=False)
+
+    monkeypatch.setattr(buffer, "async_session", session_until_the_database_goes_down)
+    buffer.worker_status_flush_buffer.update(
+        {worker_id: _report("10.0.1.1", received) for worker_id in (1, 2, 3)}
+    )
+    await buffer.flush_worker_status()
+
+    # The rejected batch, then the first report on its own.
+    assert len(sessions) == 2
+    assert buffer.heartbeat_retry_buffer == dict.fromkeys((1, 2, 3), received)
 
 
 @pytest.mark.asyncio
