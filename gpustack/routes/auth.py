@@ -78,15 +78,22 @@ def _rsa_signing_keys(jwks: Dict, kid: Optional[str]) -> List[Dict]:
 
 
 def decode_and_validate_token(
-    token: str, jwks: Dict, audience: Optional[str] = None
+    token: str,
+    jwks: Dict,
+    audience: Optional[str] = None,
+    required_claims: Optional[List[str]] = None,
 ) -> Dict:
     """
     Verify the RS256 signature and time claims of a JWT from the OIDC provider.
+
+    Time claims such as ``exp`` are checked only when present, unless they are
+    listed in ``required_claims``.
 
     Args:
         token: JWT from the OIDC token response
         jwks: The provider's JSON Web Key Set
         audience: Client ID the ``aud`` claim must contain; unchecked when unset
+        required_claims: Claims the token must contain
     Returns:
         Dictionary containing the verified claims
     """
@@ -116,7 +123,11 @@ def decode_and_validate_token(
                 public_key,
                 algorithms=['RS256'],
                 audience=audience,
-                options={"verify_aud": audience is not None, "verify_iss": False},
+                options={
+                    "verify_aud": audience is not None,
+                    "verify_iss": False,
+                    "require": required_claims or [],
+                },
             )
         except jwt.InvalidSignatureError as e:
             error = e
@@ -147,7 +158,9 @@ def _validate_issuer(claims: Dict, issuer: str) -> None:
 def _decode_id_token(token: str, jwks: Dict, config: Config) -> Dict:
     """
     Validate an ID token as OpenID Connect Core 1.0 section 3.1.3.7 requires:
-    signed by the provider, issued by the configured issuer and for this client.
+    signed by the provider, unexpired, issued by the configured issuer and for
+    this client. An ID token without ``exp`` is rejected, because OIDC
+    requires the claim.
 
     Args:
         token: ID token from the OIDC token response
@@ -161,7 +174,9 @@ def _decode_id_token(token: str, jwks: Dict, config: Config) -> Dict:
         raise jwt.InvalidTokenError(
             "OIDC issuer and client ID are required to validate the ID token"
         )
-    claims = decode_and_validate_token(token, jwks, audience=config.oidc_client_id)
+    claims = decode_and_validate_token(
+        token, jwks, audience=config.oidc_client_id, required_claims=["exp"]
+    )
     _validate_issuer(claims, issuer)
     return claims
 
