@@ -191,6 +191,11 @@ async def _yield(session):
     yield session
 
 
+async def _warmup(logger_):
+    await logger_._warmup_instances()
+    await logger_._warmup_volumes()
+
+
 @pytest_asyncio.fixture
 async def events_session():
     engine = create_async_engine("sqlite+aiosqlite://")
@@ -241,7 +246,7 @@ async def test_warmup_no_duplicate_metered_after_restart(events_session):
 
     logger_ = ResourceEventLogger()
     with patch.object(rel, "async_session", lambda: _yield(events_session)):
-        await logger_._warmup_state()
+        await _warmup(logger_)
     assert logger_._instance_metered.get(1) is True
     assert 1 in logger_._instance_created
 
@@ -276,7 +281,7 @@ async def test_warmup_recovers_archived_active_resources(events_session):
 
     logger_ = ResourceEventLogger()
     with patch.object(rel, "async_session", lambda: _yield(events_session)):
-        await logger_._warmup_state()
+        await _warmup(logger_)
 
     assert logger_._instance_metered == {1: True}
     assert logger_._instance_created == {1}
@@ -306,7 +311,7 @@ async def test_warmup_uses_latest_event_across_archive_and_instance_types(
 
     logger_ = ResourceEventLogger()
     with patch.object(rel, "async_session", lambda: _yield(events_session)):
-        await logger_._warmup_state()
+        await _warmup(logger_)
 
     assert logger_._instance_metered == {1: False}
     assert logger_._instance_metadata[1]["resource_type"] == RESOURCE_TYPE_CPU_INSTANCE
@@ -329,7 +334,7 @@ async def test_warmup_skips_deleted_resource(events_session):
 
     logger_ = ResourceEventLogger()
     with patch.object(rel, "async_session", lambda: _yield(events_session)):
-        await logger_._warmup_state()
+        await _warmup(logger_)
     assert 1 not in logger_._instance_metered
     assert 1 not in logger_._instance_created
 
@@ -401,7 +406,7 @@ async def test_warmup_rehydrates_metadata_for_id_only_delete(events_session):
 
     logger_ = ResourceEventLogger()
     with patch.object(rel, "async_session", lambda: _yield(events_session)):
-        await logger_._warmup_state()
+        await _warmup(logger_)
 
     with patch.object(logger_, "_write_event", new=AsyncMock()) as write_event:
         await logger_._handle_instance(
@@ -623,108 +628,150 @@ async def test_unseen_id_only_delete_is_skipped(events_session):
     write_event.assert_not_awaited()
 
 
+def _volume_evt(event_type, rid=88):
+    volume = SimpleNamespace(
+        id=rid, name="pv-data", owner_principal_id=6, creator_id=10
+    )
+    return SimpleNamespace(type=event_type, data=volume, id=rid, changed_fields={})
+
+
 @pytest.mark.asyncio
-async def test_failing_subscription_lets_the_in_flight_delete_commit():
-    """When one subscription fails, the task group cancels the other. A deleted
-    volume is not replayed on resubscribe, so the cancellation waits for the
-    ``deleted`` write in progress to commit."""
+@pytest.mark.parametrize(
+    "volume,events,failing,expected",
+    [
+        (
+            False,
+            [_evt(EventType.CREATED, None), _evt(EventType.CREATED, None)],
+            EVENT_TYPE_CREATED,
+            [EVENT_TYPE_CREATED],
+        ),
+        (
+            False,
+            [_evt(EventType.UPDATED, "Ready"), _evt(EventType.UPDATED, "Ready")],
+            EVENT_TYPE_PHASE_TO_METERED,
+            [EVENT_TYPE_PHASE_TO_METERED],
+        ),
+        (
+            False,
+            [
+                _evt(EventType.UPDATED, "Ready"),
+                _evt(EventType.UPDATED, "Stopped"),
+                _evt(EventType.UPDATED, "Stopped"),
+            ],
+            EVENT_TYPE_PHASE_LEFT_METERED,
+            [EVENT_TYPE_PHASE_TO_METERED, EVENT_TYPE_PHASE_LEFT_METERED],
+        ),
+        (
+            True,
+            [_volume_evt(EventType.CREATED), _volume_evt(EventType.UPDATED)],
+            EVENT_TYPE_CREATED,
+            [EVENT_TYPE_CREATED],
+        ),
+    ],
+    ids=[
+        "instance-created",
+        "phase-to-metered",
+        "phase-left-metered",
+        "volume-created",
+    ],
+)
+async def test_next_event_writes_a_transition_whose_write_failed(
+    volume, events, failing, expected
+):
+    """A guard changes only once its row is written, so after a write that
+    raised, the subscription's next event for the resource writes it."""
     logger_ = ResourceEventLogger()
-    volume = SimpleNamespace(id=88, name="pv-data", owner_principal_id=6, creator_id=10)
-    volume_task = None
-    writing = asyncio.Event()
+    failed = []
     written = []
 
     async def write_event(**kwargs):
-        writing.set()
-        # Keep writing until the task group has cancelled the volume subscription.
-        while not volume_task.cancelling():
-            await asyncio.sleep(0)
-        written.append((kwargs["resource_id"], kwargs["event_type"]))
+        if kwargs["event_type"] == failing and not failed:
+            failed.append(failing)
+            raise OSError("database unavailable")
+        written.append(kwargs["event_type"])
 
-    async def subscribe_instances(**kwargs):
-        await writing.wait()
-        raise OSError("database unavailable")
-        yield  # pragma: no cover
+    async def subscribe(**kwargs):
+        for event in events:
+            yield event
 
-    async def subscribe_volumes(**kwargs):
-        nonlocal volume_task
-        volume_task = asyncio.current_task()
-        yield SimpleNamespace(
-            type=EventType.DELETED, data=volume, id=88, changed_fields={}
-        )
-        await asyncio.Event().wait()
-
+    model = rel.GPUInstancePersistentVolume if volume else rel.GPUInstance
+    run = logger_._run_persistent_volumes if volume else logger_._run_instances
     with (
-        patch.object(logger_, "_warmup_state", new=AsyncMock()),
-        patch.object(rel.GPUInstance, "subscribe", side_effect=subscribe_instances),
-        patch.object(
-            rel.GPUInstancePersistentVolume, "subscribe", side_effect=subscribe_volumes
-        ),
+        patch.object(model, "subscribe", side_effect=subscribe),
         patch.object(logger_, "_write_event", side_effect=write_event),
     ):
-        with pytest.raises(ExceptionGroup) as raised:
-            await asyncio.wait_for(logger_.start(), timeout=2)
+        await run()
 
-    assert [type(e) for e in raised.value.exceptions] == [OSError]
-    assert written == [(88, EVENT_TYPE_DELETED)]
+    assert failed == [failing]
+    assert written == expected
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failed_warmups", [0, 1], ids=["warmup-ok", "warmup-retried"])
-async def test_restart_writes_a_transition_whose_write_failed(
-    events_session, failed_warmups
-):
-    """A restarted ``start`` reuses the logger, so it subscribes only with
-    guards rebuilt from the event log: a ``created`` whose write failed is
-    written by the replay, also when the first warmup read after the failure
-    fails and supervision has to retry it."""
+@pytest.mark.parametrize("restarted", ["instances", "volumes"])
+async def test_warmup_keeps_the_other_subscriptions_guards(events_session, restarted):
+    """A subscription restarts while the other one keeps writing, so its warmup
+    read can miss rows the other one has just written. Each warmup therefore
+    rebuilds only its own guards: the empty event log here stands for such a
+    read, and the other subscription does not write its transitions again."""
     logger_ = ResourceEventLogger()
-    volume = SimpleNamespace(id=88, name="pv-data", owner_principal_id=6, creator_id=10)
-    write_failed = asyncio.Event()
+    with patch.object(logger_, "_write_event", new=AsyncMock()) as write_event:
+        await logger_._handle_instance(_evt(EventType.CREATED, "Ready"))
+        await logger_._handle_volume(_volume_evt(EventType.CREATED))
+        with patch.object(rel, "async_session", lambda: _yield(events_session)):
+            await getattr(logger_, f"_warmup_{restarted}")()
+        write_event.reset_mock()
+
+        if restarted == "instances":
+            await logger_._handle_volume(_volume_evt(EventType.UPDATED))
+        else:
+            await logger_._handle_instance(_evt(EventType.UPDATED, "Ready"))
+
+    write_event.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failed_warmup_read_is_retried_before_subscribing(events_session):
+    """A failed warmup read propagates, so supervision retries it and the
+    subscription replays only once the guards hold what the event log holds."""
+    events_session.add(
+        _row(
+            datetime(2026, 5, 26, 10),
+            EVENT_TYPE_CREATED,
+            rid=88,
+            resource_type=RESOURCE_TYPE_PERSISTENT_VOLUME,
+        )
+    )
+    await events_session.commit()
+    logger_ = ResourceEventLogger()
     replayed = asyncio.Event()
-    written = []
-    warmups = 0
-    instance_subscriptions = 0
+    reads = 0
+    subscriptions = 0
 
     def session():
-        nonlocal warmups
-        warmups += 1
-        if 1 < warmups <= 1 + failed_warmups:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
             raise OSError("database unavailable")
         return _yield(events_session)
 
-    async def write_event(**kwargs):
-        if not write_failed.is_set():
-            write_failed.set()
-            raise OSError("database unavailable")
-        written.append((kwargs["resource_id"], kwargs["event_type"]))
-        replayed.set()
-
-    async def subscribe_instances(**kwargs):
-        nonlocal instance_subscriptions
-        instance_subscriptions += 1
-        if instance_subscriptions == 1:
-            await write_failed.wait()
-            raise OSError("database unavailable")
-        await asyncio.Event().wait()
-        yield  # pragma: no cover
-
     async def subscribe_volumes(**kwargs):
-        yield SimpleNamespace(
-            type=EventType.CREATED, data=volume, id=88, changed_fields={}
-        )
+        nonlocal subscriptions
+        subscriptions += 1
+        yield _volume_evt(EventType.CREATED)
+        replayed.set()
         await asyncio.Event().wait()
 
     with (
         patch.object(rel, "async_session", session),
-        patch.object(rel.GPUInstance, "subscribe", side_effect=subscribe_instances),
         patch.object(
             rel.GPUInstancePersistentVolume, "subscribe", side_effect=subscribe_volumes
         ),
-        patch.object(logger_, "_write_event", side_effect=write_event),
+        patch.object(logger_, "_write_event", new=AsyncMock()) as write_event,
     ):
         task = asyncio.create_task(
-            run_supervised("ResourceEventLogger", logger_.start, initial_delay=0)
+            run_supervised(
+                "ResourceEventLogger(volumes)", logger_.start_volumes, initial_delay=0
+            )
         )
         try:
             await asyncio.wait_for(replayed.wait(), timeout=2)
@@ -733,5 +780,5 @@ async def test_restart_writes_a_transition_whose_write_failed(
             with suppress(asyncio.CancelledError):
                 await task
 
-    assert written == [(88, EVENT_TYPE_CREATED)]
-    assert warmups == 2 + failed_warmups
+    write_event.assert_not_awaited()
+    assert (reads, subscriptions) == (2, 1)

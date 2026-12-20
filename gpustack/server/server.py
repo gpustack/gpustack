@@ -644,11 +644,17 @@ class Server:
         surface that and skip just the archiver, keeping the logger + collectors
         (and the rest of the leader tasks) running.
         """
-        for collector in (
-            ResourceEventLogger(),
-            ResourceUsageCollector(),
-            StorageUsageCollector(),
-        ):
+        # The logger's two subscriptions are supervised apart, so one that fails
+        # is restarted alone and never cancels the other, which would drop the
+        # events still queued for it.
+        event_logger = ResourceEventLogger()
+        self._create_supervised_task(
+            "ResourceEventLogger(instances)", event_logger.start_instances
+        )
+        self._create_supervised_task(
+            "ResourceEventLogger(volumes)", event_logger.start_volumes
+        )
+        for collector in (ResourceUsageCollector(), StorageUsageCollector()):
             self._create_supervised_task(type(collector).__name__, collector.start)
 
         # Hot/cold archivers for metered_usage + resource_events. Construction can

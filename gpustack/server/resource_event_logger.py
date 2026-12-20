@@ -12,22 +12,21 @@ This is the *source of truth* for downstream collectors:
 Only **metering-relevant transitions** are recorded — an in-memory per-resource
 state guard dedups the storm of status updates the reconciler emits while a
 phase stays the same, so we don't append a ``phase_to_metered`` row on every
-heartbeat. The guard is per-process, so on startup ``_warmup_state`` rehydrates
-it from ``resource_events`` (latest event per resource): without that, a restart
-would re-emit a spurious ``phase_to_metered`` for an already-metered instance
-— a duplicate "Metering Started" in the audit log AND a window-start reset that
-drops the pre-restart / downtime tail from the rollup.
+heartbeat. The guard is per-process, so on startup ``_warmup_instances`` /
+``_warmup_volumes`` rehydrate it from ``resource_events`` (latest event per
+resource): without that, a restart would re-emit a spurious
+``phase_to_metered`` for an already-metered instance — a duplicate "Metering
+Started" in the audit log AND a window-start reset that drops the pre-restart /
+downtime tail from the rollup.
 
 Leader-only: one logger across the cluster, else each transition is written
 twice. Events are written via ``ResourceEvent.create`` (NOT raw ``session.add``)
 so the row publishes onto the event bus the collectors subscribe to.
 """
 
-import asyncio
 import logging
-from contextlib import suppress
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Dict, Optional, Set, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
 from gpustack.schemas.gpu_instance_persistent_volumes import GPUInstancePersistentVolume
 from gpustack.schemas.gpu_instances import GPUInstance
@@ -191,22 +190,28 @@ class ResourceEventLogger:
         self._instance_created: Set[int] = set()
         self._volume_created: Set[int] = set()
 
-    async def start(self) -> None:
-        # Rebuild the dedup guards from the event log BEFORE subscribing, so a
-        # restart doesn't re-emit transitions for resources that were already
-        # metered / created.
-        await self._warmup_state()
-        # A task group, so a subscription that raises stops the other one
-        # instead of leaving it running beside the one a restart creates. The
-        # other one stops between events: ``_handle_to_completion`` lets the
-        # event in progress finish its writes first.
-        async with asyncio.TaskGroup() as group:
-            group.create_task(self._run_instances())
-            group.create_task(self._run_persistent_volumes())
+    async def start_instances(self) -> None:
+        """Record GPU / CPU instance transitions until cancelled.
 
-    async def _warmup_state(self) -> None:
-        """Seed ``_instance_metered`` / ``_instance_created`` / ``_volume_created``
-        from live and archived lifecycle events on startup.
+        The instance and volume subscriptions run as separately supervised
+        tasks, so one that fails is restarted on its own. The other one keeps
+        running: cancelling it would drop the events still queued for it, and
+        a resubscribe does not replay the ``deleted`` events among them. Each
+        warmup therefore rebuilds only its own subscription's guards.
+        """
+        await self._warmup_instances()
+        await self._run_instances()
+
+    async def start_volumes(self) -> None:
+        """Record persistent volume lifecycle events until cancelled. Runs
+        apart from ``start_instances``, for the reason given there."""
+        await self._warmup_volumes()
+        await self._run_persistent_volumes()
+
+    async def _warmup_instances(self) -> None:
+        """Seed ``_instance_metered`` / ``_instance_created`` /
+        ``_instance_metadata`` from live and archived lifecycle events before
+        the instance subscription starts.
 
         The dedup guards are per-process in-memory state. Without rehydrating
         them, a restart sees ``prev_metered=False`` for an instance that is in
@@ -219,61 +224,63 @@ class ResourceEventLogger:
         collector keeps the window it reconciled from the original
         ``phase_to_metered``.
 
-        A failed read propagates, so supervision restarts ``start`` and the
-        subscriptions begin only once the guards match the event log. Guards
-        left over from before a restart would skip a transition whose write
-        failed, and empty ones would re-emit transitions already written. No
-        transition can be written while the database is unreachable anyway.
+        A failed read propagates, so supervision retries it before the
+        subscription starts: empty guards would re-emit every transition the
+        event log already holds. No transition can be written while the
+        database is unreachable anyway.
         """
         async with async_session() as session:
-            # CPU and GPU events share instance IDs. Volumes use a separate ID
-            # space and only open or close once.
+            # CPU and GPU events share instance IDs.
             events = await latest_lifecycle_events(
                 session,
                 _INSTANCE_RESOURCE_TYPES,
                 _INSTANCE_LIFECYCLE_TYPES,
             )
-            events.extend(
-                await latest_lifecycle_events(
-                    session,
-                    (RESOURCE_TYPE_PERSISTENT_VOLUME,),
-                    _VOLUME_LIFECYCLE_TYPES,
-                )
-            )
 
-        # Replaced rather than merged: a restarted ``start`` reuses this
-        # logger, and a guard set for a write that then failed would otherwise
-        # make the replay skip that transition for good. The rebuilt guards
-        # hold only what the event log holds.
+        # Replaced rather than merged, so a restarted subscription, which
+        # reuses this logger, starts from exactly what the event log holds.
         self._instance_metered.clear()
         self._instance_created.clear()
         self._instance_metadata.clear()
-        self._volume_created.clear()
-        self._volume_metadata.clear()
         for e in events:
             # A deleted resource is gone (ids aren't reused) — nothing to dedup.
             if e.resource_id is None or e.event_type == EVENT_TYPE_DELETED:
                 continue
             rid = e.resource_id
-            if e.resource_type == RESOURCE_TYPE_PERSISTENT_VOLUME:
-                self._volume_created.add(rid)
-                self._volume_metadata[rid] = {
-                    "name": e.resource_name,
-                    "owner_principal_id": e.consumer_principal_id,
-                    "creator_id": e.creator_id,
-                }
-            else:
-                self._instance_created.add(rid)
-                self._instance_metadata[rid] = {
-                    "resource_type": e.resource_type,
-                    "name": e.resource_name,
-                    "owner_principal_id": e.consumer_principal_id,
-                    "creator_id": e.creator_id,
-                    "cluster_id": e.cluster_id,
-                }
-                self._instance_metered[rid] = (
-                    e.event_type == EVENT_TYPE_PHASE_TO_METERED
-                )
+            self._instance_created.add(rid)
+            self._instance_metadata[rid] = {
+                "resource_type": e.resource_type,
+                "name": e.resource_name,
+                "owner_principal_id": e.consumer_principal_id,
+                "creator_id": e.creator_id,
+                "cluster_id": e.cluster_id,
+            }
+            self._instance_metered[rid] = e.event_type == EVENT_TYPE_PHASE_TO_METERED
+
+    async def _warmup_volumes(self) -> None:
+        """Seed ``_volume_created`` / ``_volume_metadata`` from live and
+        archived lifecycle events before the volume subscription starts, like
+        ``_warmup_instances``. Volumes use a separate ID space and only open or
+        close once."""
+        async with async_session() as session:
+            events = await latest_lifecycle_events(
+                session,
+                (RESOURCE_TYPE_PERSISTENT_VOLUME,),
+                _VOLUME_LIFECYCLE_TYPES,
+            )
+
+        self._volume_created.clear()
+        self._volume_metadata.clear()
+        for e in events:
+            if e.resource_id is None or e.event_type == EVENT_TYPE_DELETED:
+                continue
+            rid = e.resource_id
+            self._volume_created.add(rid)
+            self._volume_metadata[rid] = {
+                "name": e.resource_name,
+                "owner_principal_id": e.consumer_principal_id,
+                "creator_id": e.creator_id,
+            }
 
     async def _recover_instance_metadata(
         self, rid: int
@@ -336,42 +343,6 @@ class ResourceEventLogger:
             "creator_id": latest.creator_id,
         }
 
-    async def _handle_to_completion(
-        self,
-        handler: Callable[[Any], Awaitable[None]],
-        event: Any,
-        kind: str,
-    ) -> None:
-        """Handle one event in a task that cancelling the subscription does
-        not interrupt.
-
-        The task group in ``start`` cancels one subscription when the other
-        fails. A deleted resource is not replayed when they resubscribe, so a
-        ``deleted`` write cancelled before it committed would be lost and the
-        resource would stay metered. A cancellation therefore takes effect once
-        this event's writes are done, so it waits for one event at most.
-        """
-
-        async def handle() -> None:
-            try:
-                await handler(event)
-            except Exception:
-                logger.exception(
-                    "resource_event_logger: failed to handle %s event type=%s id=%s",
-                    kind,
-                    event.type,
-                    event.id,
-                )
-
-        task = asyncio.create_task(handle())
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            while not task.done():
-                with suppress(asyncio.CancelledError):
-                    await asyncio.wait((task,))
-            raise
-
     # ------------------------------------------------------------------
     # GPU / CPU instances — state-gated time-based (Pending/Ready/...)
     # ------------------------------------------------------------------
@@ -382,9 +353,15 @@ class ResourceEventLogger:
                 continue
             if event.data is None:
                 continue
-            await self._handle_to_completion(
-                self._handle_instance, event, "GPUInstance"
-            )
+            try:
+                await self._handle_instance(event)
+            except Exception:
+                logger.exception(
+                    "resource_event_logger: failed to handle GPUInstance event "
+                    "type=%s id=%s",
+                    event.type,
+                    event.id,
+                )
 
     async def _handle_instance(self, event) -> None:
         instance = event.data
@@ -450,18 +427,21 @@ class ResourceEventLogger:
             return
 
         # CREATED / UPDATED — write ``created`` once, then only on metered flips.
+        # A guard changes only once its row is written: a write that raises is
+        # logged by ``_run_instances``, and the next event for this instance
+        # retries the transition instead of the guard skipping it for good.
         if event.type == EventType.CREATED and rid not in self._instance_created:
-            self._instance_created.add(rid)
             await emit(EVENT_TYPE_CREATED, "instance created")
+            self._instance_created.add(rid)
 
         now_metered = is_metered_phase(new_phase)
         prev_metered = self._instance_metered.get(rid, False)
         if now_metered and not prev_metered:
-            self._instance_metered[rid] = True
             await emit(EVENT_TYPE_PHASE_TO_METERED)
+            self._instance_metered[rid] = True
         elif not now_metered and prev_metered:
-            self._instance_metered[rid] = False
             await emit(EVENT_TYPE_PHASE_LEFT_METERED)
+            self._instance_metered[rid] = False
 
     # ------------------------------------------------------------------
     # Persistent volumes — lifecycle-gated (created → ... → deleted)
@@ -473,7 +453,14 @@ class ResourceEventLogger:
                 continue
             if event.data is None:
                 continue
-            await self._handle_to_completion(self._handle_volume, event, "PV")
+            try:
+                await self._handle_volume(event)
+            except Exception:
+                logger.exception(
+                    "resource_event_logger: failed to handle PV event type=%s id=%s",
+                    event.type,
+                    event.id,
+                )
 
     async def _handle_volume(self, event) -> None:
         volume = event.data
@@ -526,9 +513,11 @@ class ResourceEventLogger:
         # PV meters from creation regardless of attach; only ``created`` matters
         # to the collector. ``updated`` (attach/detach/resize) is intentionally
         # not recorded — it would add audit noise without affecting metering.
+        # The guard is set once the row is written, so the next event for this
+        # volume retries a ``created`` whose write raised.
         if rid not in self._volume_created:
-            self._volume_created.add(rid)
             await emit(EVENT_TYPE_CREATED, "persistent volume created")
+            self._volume_created.add(rid)
 
     # ------------------------------------------------------------------
     # Persistence
