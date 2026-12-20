@@ -13,7 +13,6 @@ from typing import (
 )
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse, JSONResponse
-from starlette.background import BackgroundTask
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -288,6 +287,25 @@ def _filter_response_headers(resp_headers) -> List[Tuple[str, str]]:
     ]
 
 
+class _ProxyStreamingResponse(StreamingResponse):
+    def __init__(
+        self, upstream: aiohttp.ClientResponse, content: AsyncIterator[bytes]
+    ) -> None:
+        super().__init__(content, status_code=upstream.status)
+        self._upstream = upstream
+        # Append each occurrence to preserve duplicate headers such as Set-Cookie.
+        for k, v in _filter_response_headers(upstream.headers):
+            self.headers.append(k, v)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # close() touches the transport and must run on its event loop.
+            # A disconnect can interrupt send() before the body iterator starts.
+            self._upstream.close()
+
+
 @router.api_route(
     "/proxy/{path:path}",
     methods=["GET", "POST", "DELETE", "OPTIONS", "HEAD"],
@@ -397,9 +415,7 @@ async def proxy(path: str, request: Request):  # noqa: C901
                     is_openai_exception=True,
                 )
             except Exception:
-                # Any other read failure happens before the StreamingResponse (and
-                # its background close) exists, so the connection must be closed
-                # here or it leaks out of the pool.
+                # The streaming response only takes ownership after the first read.
                 resp.close()
                 raise
             except asyncio.CancelledError:
@@ -437,31 +453,15 @@ async def proxy(path: str, request: Request):  # noqa: C901
             if record_fn:
                 record_fn(int(target_instance_id))
 
-        async def stream_response():
-            try:
-                async for chunk in _stream_body(
-                    body_iter,
-                    first_chunk,
-                    envs.PROXY_STREAM_IDLE_TIMEOUT if streaming else None,
-                    log_context=log_context,
-                ):
-                    yield chunk
-            finally:
-                # A failed or cancelled stream may never run the background task.
-                resp.close()
-
-        response = StreamingResponse(
-            stream_response(),
-            status_code=resp.status,
-            # Also close when disconnect handling prevents iteration from starting.
-            background=BackgroundTask(resp.close),
+        return _ProxyStreamingResponse(
+            resp,
+            _stream_body(
+                body_iter,
+                first_chunk,
+                envs.PROXY_STREAM_IDLE_TIMEOUT if streaming else None,
+                log_context=log_context,
+            ),
         )
-        # Use append (not the headers= constructor kwarg) so duplicate header
-        # names like Set-Cookie survive instead of being overwritten by
-        # Starlette's MutableHeaders.update.
-        for k, v in _filter_response_headers(resp.headers):
-            response.headers.append(k, v)
-        return response
 
     except GatewayTimeoutException:
         # Already carries the right status code and message; keep the catch-all
