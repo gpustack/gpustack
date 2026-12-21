@@ -25,6 +25,8 @@ from gpustack.schemas.workers import (
     Worker,
     WorkerStatus,
 )
+from gpustack.server.catalog_recipes import load_recipe_document, read_packaged_recipes
+from gpustack.server.recipes import render_variant
 
 GiB = 1024**3
 MiB = 1024**2
@@ -724,6 +726,41 @@ async def test_explicit_tp_flag_derives_gpu_count_for_omni_selector(config):
     _, c2 = await _run_omni_selector(config, model, [worker_2g], weight_vram=24 * GiB)
     assert len(c2) == 1
     assert c2[0].gpu_indexes == [0, 1]
+
+
+@pytest.fixture(scope="module")
+def wan_recipe():
+    document = load_recipe_document(read_packaged_recipes())
+    return next(
+        r for r in document.recipes if r.name == "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card", ["810e", "m890"])
+async def test_wan_ppu_recipe_schedules_both_tp_ranks(config, wan_recipe, card):
+    variant = next(
+        v for v in wan_recipe.variants if v.hardware and v.hardware.id == card
+    )
+    rendered = render_variant(wan_recipe, variant, {})
+    assert "--tensor-parallel-size=2" in rendered.backend_parameters
+    model = _make_model(
+        variant.repo_id,
+        [CategoryEnum.VIDEO],
+        backend_parameters=rendered.backend_parameters,
+    )
+    # The weights fit on one card, so only the stage topology requires both.
+    worker = _make_worker(
+        1, card, [variant.hardware.memory_gb * GiB] * 2, vendor="thead", gpu_type="hggc"
+    )
+    _, candidates = await _run_omni_selector(
+        config,
+        model,
+        [worker],
+        weight_vram=60 * GiB,
+        model_index={"_class_name": "WanPipeline"},
+    )
+    assert [candidate.gpu_indexes for candidate in candidates] == [[0, 1]]
 
 
 @pytest.mark.asyncio

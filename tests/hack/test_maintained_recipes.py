@@ -170,6 +170,22 @@ def test_misplaced_profile_fails_the_build(tmp_path, name):
         list(importer._profile_files(tmp_path))
 
 
+@pytest.mark.parametrize("size", ["27b", "122b-a10b", "397b-a17b"])
+def test_qwen35_gptq_ppu_chat_defaults(size):
+    path = importer.MAINTAINED_DIR / "qwen" / f"qwen3.5-{size}-gptq-int4.yaml"
+    launches = {
+        card: profile["backend_parameters"]
+        for profile in yaml.safe_load(path.read_text())
+        if profile["backend"] == "vLLM"
+        for card in profile["hardware"]
+    }
+    for card in ("810e", "m890"):
+        args = launches[card]
+        assert args.count("--enable-auto-tool-choice") == 1
+        assert args.count("--tool-call-parser=qwen3_coder") == 1
+        assert args.count("--reasoning-parser=qwen3") == 1
+
+
 def test_packaged_profiles_rebuild_and_render_on_both_hubs():
     loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
     packaged = yaml.load(importer.DEFAULT_OUTPUT.read_bytes(), Loader=loader)
