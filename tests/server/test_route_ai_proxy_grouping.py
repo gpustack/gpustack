@@ -837,7 +837,9 @@ async def test_a_versioned_pd_target_is_read_from_the_frozen_plan(monkeypatch):
             controllers.mcp_handler, "log_request_priority_warnings", noop_warnings
         ),
         patch.object(
-            controllers.mcp_handler, "model_ai_proxy_engine", lambda m: "sglang"
+            controllers.mcp_handler,
+            "model_ai_proxy_engine",
+            lambda m, backend_families: "sglang",
         ),
         patch.object(controllers.mcp_handler, "request_priority_target", fake_target),
         patch.object(controllers.mcp_handler, "ensure_wasm_plugin", AsyncMock()),
@@ -901,7 +903,9 @@ async def test_a_plain_priority_target_still_reads_the_live_seed(monkeypatch):
             controllers.mcp_handler, "log_request_priority_warnings", noop_warnings
         ),
         patch.object(
-            controllers.mcp_handler, "model_ai_proxy_engine", lambda m: "vllm"
+            controllers.mcp_handler,
+            "model_ai_proxy_engine",
+            lambda m, backend_families: "vllm",
         ),
         patch.object(controllers.mcp_handler, "request_priority_target", fake_target),
         patch.object(controllers.mcp_handler, "ensure_wasm_plugin", AsyncMock()),
