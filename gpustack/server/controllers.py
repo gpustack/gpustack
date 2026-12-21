@@ -5899,7 +5899,7 @@ async def sync_model_ai_proxy(
                         session, model.cluster_id
                     ),
                     native_anthropic_api=model.native_anthropic_api,
-                    engine=mcp_handler.model_ai_proxy_engine(model),
+                    engine=mcp_handler.model_ai_proxy_engine(model, backend_families),
                     request_priority_target=mcp_handler.request_priority_target(
                         priority_model, backend_families, backend_seeds
                     ),

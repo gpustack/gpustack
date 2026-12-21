@@ -112,3 +112,40 @@ server 日志每隔几秒会在 `gpustack.websocket_proxy.message_server` logger
 前两种是 worker 宣告了它无权提供服务的地址或 socket 路径，通常指向错误的 `--worker-ip` 或被修改过的客户端。第三种是记录已被删除的 worker：它的进程会不断重连并被拒绝，直到重新注册。
 
 早于这些消息的版本把以上所有情况都记录为 `Rejecting client <worker-uuid> with out-of-policy claims: [...]`，且不指明持有者。在这种情况下，重启 server 以清除过期声明，或使用不同的 `--worker-ip` 重新注册 worker。
+
+## 无法保存 Kubernetes 集群设置 { #kubernetes-cluster-settings-cannot-be-saved }
+
+编辑 `Kubernetes` 集群的任何字段都会失败，并提示：
+
+```text
+The first k8s_options.volumeMounts entry is reserved for the gpustack data dir (/var/lib/gpustack) and is required. Send back the entry the cluster already carries, or omit k8s_options entirely to leave the stored options unchanged.
+```
+
+Kubernetes 集群的第一个 `volumeMounts` 条目是保留的 gpustack 数据目录，提交的每个 `k8s_options` 都必须携带它——参见 [Volume Mounts](user-guide/cluster-management.md#kubernetes-cluster-options)。该集群没有保存这样的条目，因此没有可回传的内容：`GET /v2/clusters/<id>` 要么在响应中完全省略 `k8s_options`，要么返回不含 `volumeMounts` 的 `k8s_options`。设置表单每次保存都会附带一个 `k8s_options` 对象，因此任何编辑都会被拒绝；只有完全不带 `k8s_options` 的 `PUT` 才会被接受。
+
+受影响的是默认集群由服务端自身创建为 Kubernetes 集群（Helm chart 会设置 `GPUSTACK_DEFAULT_CLUSTER_KUBERNETES=true`）、且早于在启动时写入该条目的版本的安装。修复旧集群的回填在默认集群创建之前运行，因此从未见过这一行，而且一旦被标记就不会再次运行——空选项在升级后依然存在。服务本身不受影响：Worker 清单仍会渲染出数据目录，由 chart 管理的 Worker 则从 chart 获取卷。被阻塞的只是保存设置。
+
+通过 API 修复已保存的行。请先读取集群：`PUT` 会整体替换 `k8s_options`，因此它携带的其他键（`namespace`、`gpuInstanceOptions` 等）必须先合并进请求体，并且 `name` 必须与集群当前名称一致。
+
+```bash
+# Read the cluster.
+curl -s http://<server>/v2/clusters/<id> \
+  -H "Authorization: Bearer <YOUR_API_KEY>"
+
+# Send it back with the reserved entry in the first slot.
+curl -X PUT http://<server>/v2/clusters/<id> \
+  -H "Authorization: Bearer <YOUR_API_KEY>" -H "Content-Type: application/json" \
+  -d '{
+    "name": "<current cluster name>",
+    "k8s_options": {
+      "volumeMounts": [{
+        "name": "gpustack-data-dir",
+        "mountPath": "/var/lib/gpustack",
+        "readOnly": false,
+        "volumeSource": {"hostPath": {"path": "/var/lib/gpustack", "type": "DirectoryOrCreate"}}
+      }]
+    }
+  }'
+```
+
+校验拒绝的是*空的* `volumeMounts`；它并不要求该条目已存在于存储中，因此该请求会把它写入。此后 `GET` 会返回该条目，设置表单的往返可以通过校验，保存恢复正常——无需重启。由写入该条目的版本创建的集群不会出现这种状态。

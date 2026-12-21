@@ -76,6 +76,7 @@ GPUStack supports a wide range of accelerators for AI inference:
 - **MetaX GPU**
 - **Cambricon MLU**
 - **T-Head PPU**
+- **Intel GPU**
 
 For detailed requirements and setup instructions, see the [Installation Requirements](https://docs.gpustack.ai/latest/installation/requirements/) documentation.
 
@@ -227,6 +228,8 @@ Any issues or have suggestions, feel free to join our [Community](https://discor
 ## Contributing
 
 Please read the [Contributing Guide](https://github.com/gpustack/gpustack/blob/main/docs/contributing.md) if you're interested in contributing to GPUStack.
+
+To add hardware support for a model, [contribute a deployment recipe](https://github.com/gpustack/gpustack/blob/main/recipes/CONTRIBUTING.md).
 
 Thanks to all of our contributors!
 

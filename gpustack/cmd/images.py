@@ -49,8 +49,8 @@ append_images(
     f"gpustack/mirrored-higress-higress:{higress_version}",
     f"gpustack/mirrored-higress-pilot:{higress_version}",
     f"gpustack/mirrored-higress-gateway:{higress_version}",
-    f"grafana/alloy:{alloy_version}",
-    f"grafana/tempo:{tempo_version}",
+    f"gpustack/mirrored-alloy:{alloy_version}",
+    f"gpustack/mirrored-tempo:{tempo_version}",
     # GPUStack Operator and its workload dependencies.
     # Includes SSH instances, Kueue, node discovery, and CSI storage.
     # Optional workloads use Topograph, Mooncake, model delivery, routers,

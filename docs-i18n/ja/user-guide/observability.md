@@ -163,7 +163,7 @@ Docker は GPUStack コンテナー内で Tempo と Alloy を実行します。T
 
 組み込み Higress ゲートウェイは、デフォルトで JSON 形式のアクセスログを書き込みます。形式を変えるには、Helm values の `higress-core.meshConfig.accessLogEncoding` と `higress-core.meshConfig.accessLogFormat` を設定します。
 
-Tempo と Alloy のイメージは `global.hub` を使用します。デフォルトは `docker.io` です。プライベートレジストリーへミラーリングする場合は、`grafana/tempo` と `grafana/alloy` のリポジトリーパスを維持してください。
+Tempo と Alloy のイメージは `global.hub` を使用します。デフォルトは `docker.io` です。プライベートレジストリーへミラーリングする場合は、`gpustack/mirrored-tempo` と `gpustack/mirrored-alloy` のリポジトリーパスを維持してください。
 
 チャートはサーバー Pod から独立して Tempo を実行し、デフォルトで `/var/tempo` に `emptyDir` をマウントします。Tempo Pod を置き換えると、このボリュームに保存したトレースは失われます。Pod の置き換え後もトレースを保持するには、リリースと同じ名前空間にある既存の PVC を `tracing.tempo.existingClaim` に指定します。ボリュームへの書き込みを UID またはグループ `10001` に許可してください。ブロックの保持期間を変更するには、`tracing.tempo.retention` を設定してリリースをアップグレードします。 保持期間が空または無効な場合は `168h` が使われます。
 

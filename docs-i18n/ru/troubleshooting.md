@@ -120,3 +120,40 @@ Please verify the port requirements in the documentation
 Первые два означают, что воркер объявляет адрес или путь сокета, который не вправе обслуживать, и указывают на неверный `--worker-ip` или изменённый клиент. Третье — воркер, запись которого удалена: его процесс переподключается и получает отказ, пока не будет зарегистрирован заново.
 
 Релизы, предшествующие этим сообщениям, записывают всё перечисленное как `Rejecting client <worker-uuid> with out-of-policy claims: [...]`, не называя владельца. В этом случае перезапустите сервер, чтобы очистить устаревшую заявку, или зарегистрируйте воркер заново с другим `--worker-ip`.
+
+## Не удаётся сохранить настройки кластера Kubernetes { #kubernetes-cluster-settings-cannot-be-saved }
+
+Редактирование любого поля кластера `Kubernetes` завершается ошибкой:
+
+```text
+The first k8s_options.volumeMounts entry is reserved for the gpustack data dir (/var/lib/gpustack) and is required. Send back the entry the cluster already carries, or omit k8s_options entirely to leave the stored options unchanged.
+```
+
+Первая запись `volumeMounts` кластера Kubernetes — это зарезервированный каталог данных gpustack, и каждый отправляемый `k8s_options` должен её содержать — см. [Volume Mounts](user-guide/cluster-management.md#kubernetes-cluster-options). В этом кластере такой записи нет, поэтому отправить обратно нечего: `GET /v2/clusters/<id>` либо вообще не возвращает `k8s_options`, либо возвращает его без `volumeMounts`. Форма настроек при каждом сохранении прикладывает объект `k8s_options`, поэтому любое изменение отклоняется; принимается только `PUT`, который вообще не содержит `k8s_options`.
+
+Это затрагивает установки, в которых кластер по умолчанию был создан самим сервером как кластер Kubernetes (Helm-чарт задаёт `GPUSTACK_DEFAULT_CLUSTER_KUBERNETES=true`) до релиза, который создаёт эту запись при инициализации. Бэкфилл, исправляющий старые кластеры, выполняется до создания кластера по умолчанию, поэтому он не видел эту строку, а будучи один раз применённым, больше не запускается — пустые параметры переживают обновления. Обслуживание не страдает: манифесты воркеров по-прежнему рендерятся с каталогом данных, а воркеры, управляемые чартом, берут тома из чарта. Заблокировано только сохранение настроек.
+
+Исправьте сохранённую строку через API. Сначала прочитайте кластер: `PUT` заменяет `k8s_options` целиком, поэтому любые другие ключи, которые в нём есть (`namespace`, `gpuInstanceOptions`, …), нужно добавить в тело запроса, а `name` должен совпадать с текущим именем кластера.
+
+```bash
+# Read the cluster.
+curl -s http://<server>/v2/clusters/<id> \
+  -H "Authorization: Bearer <YOUR_API_KEY>"
+
+# Send it back with the reserved entry in the first slot.
+curl -X PUT http://<server>/v2/clusters/<id> \
+  -H "Authorization: Bearer <YOUR_API_KEY>" -H "Content-Type: application/json" \
+  -d '{
+    "name": "<current cluster name>",
+    "k8s_options": {
+      "volumeMounts": [{
+        "name": "gpustack-data-dir",
+        "mountPath": "/var/lib/gpustack",
+        "readOnly": false,
+        "volumeSource": {"hostPath": {"path": "/var/lib/gpustack", "type": "DirectoryOrCreate"}}
+      }]
+    }
+  }'
+```
+
+Проверка отклоняет *пустой* `volumeMounts`; она не требует, чтобы запись уже существовала в хранилище, поэтому этот запрос её записывает. После этого `GET` возвращает запись, форма настроек проходит проверку, и сохранение снова работает — перезапуск не нужен. Кластеры, созданные релизом, который добавляет эту запись, в таком состоянии не оказываются.

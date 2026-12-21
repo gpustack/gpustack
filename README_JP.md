@@ -76,6 +76,7 @@ GPUStack は AI 推論用の幅広いアクセラレータをサポートして�
 - **MetaX GPU**
 - **Cambricon MLU**
 - **T-Head PPU**
+- **Intel GPU**
 
 詳細な要件とセットアップ手順については、[インストール要件](https://docs.gpustack.ai/latest/installation/requirements/)ドキュメントを参照してください。
 
@@ -220,6 +221,8 @@ curl http://your_gpustack_server_url/v1/chat/completions \
 ## 貢献
 
 GPUStackへの貢献に興味がある場合は、[貢献ガイド](https://github.com/gpustack/gpustack/blob/main/docs/contributing.md)をお読みください。
+
+モデルの対応ハードウェアを追加するには、[デプロイレシピの貢献ガイド](https://github.com/gpustack/gpustack/blob/main/recipes/CONTRIBUTING.md)をご覧ください。
 
 GPUStack に貢献してくださったすべての皆様に感謝します！
 

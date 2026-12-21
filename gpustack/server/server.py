@@ -38,7 +38,13 @@ from gpustack.schemas.principals import (
 from gpustack.schemas.models import Model, ModelInstance
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.workers import Worker
-from gpustack.schemas.clusters import Cluster, ClusterProvider, ClusterStateEnum
+from gpustack.schemas.clusters import (
+    Cluster,
+    ClusterProvider,
+    ClusterStateEnum,
+    K8sOptions,
+    build_data_dir_mount,
+)
 from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget
 from gpustack.schemas.model_provider import ModelProvider
 from gpustack.security import (
@@ -1354,8 +1360,16 @@ class Server:
         set_default = user_defined_default_cluster is None
         logger.info("Creating default cluster...")
         provider = ClusterProvider.Docker
+        k8s_options = None
         if DEFAULT_CLUSTER_KUBERNETES:
             provider = ClusterProvider.Kubernetes
+            # The data-dir mount is reserved and server-owned: every write of
+            # k8s_options has to carry it at index 0, so a cluster created
+            # without it can never be edited through the settings form. The
+            # backfill migration cannot seed it here — it runs before this
+            # bootstrap, against a table that is still empty on a fresh
+            # install — so the row is created with the canonical mount.
+            k8s_options = K8sOptions(volume_mounts=[build_data_dir_mount()])
         hashed_suffix = secrets.token_hex(6)
         default_cluster = Cluster(
             name="Default Cluster",
@@ -1366,6 +1380,7 @@ class Server:
             registration_token="",
             is_default=set_default,
             owner_principal_id=platform_principal_id(),
+            k8s_options=k8s_options,
         )
         default_cluster = await Cluster.create(
             session, default_cluster, auto_commit=False

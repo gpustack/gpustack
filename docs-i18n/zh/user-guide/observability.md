@@ -167,7 +167,7 @@ Docker 在同一个 GPUStack 容器中启动 Tempo 和 Alloy。Tempo 将 WAL 和
 
 内置 Higress 网关默认写入 JSON 访问日志。若要更改日志格式，请在 Helm values 中设置 `higress-core.meshConfig.accessLogEncoding` 和 `higress-core.meshConfig.accessLogFormat`。
 
-Tempo 和 Alloy 镜像使用 `global.hub`，默认值为 `docker.io`。将镜像同步到私有仓库时，请保留 `grafana/tempo` 和 `grafana/alloy` 仓库路径。
+Tempo 和 Alloy 镜像使用 `global.hub`，默认值为 `docker.io`。将镜像同步到私有仓库时，请保留 `gpustack/mirrored-tempo` 和 `gpustack/mirrored-alloy` 仓库路径。
 
 Chart 将 Tempo 与 Server Pod 独立部署，默认在 `/var/tempo` 挂载 `emptyDir`。替换 Tempo Pod 时，此卷中的历史 Trace 会丢失。若要在 Pod 替换后保留 Trace，请将 `tracing.tempo.existingClaim` 设为 release 所在命名空间中已有的 PVC。存储卷必须允许 UID 或组 `10001` 写入。若要调整块保留时间，请设置 `tracing.tempo.retention` 并升级 release。 保留时间为空或无效时使用 `168h`。
 

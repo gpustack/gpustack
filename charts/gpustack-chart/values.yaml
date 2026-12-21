@@ -438,6 +438,8 @@ worker:
   #   hygon     - Hygon DCU; mounts /opt/hyhal, /opt/dtk and /etc/dmi_mig_config
   #   metax     - MetaX GPU; mounts /opt/mxdriver and /opt/maca
   #   iluvatar  - Iluvatar GPU; mounts /usr/local/corex
+  #   intel     - Intel XPU (Arc / Battlemage); uses operator device plugin by
+  #               default (Auto), falling back to ZE_AFFINITY_MASK (see `intel`)
   #   cambricon - Cambricon MLU; mounts /usr/bin/cnmon and /usr/local/neuware
   #   thead     - T-Head PPU; mounts /usr/local/PPU_SDK
   #
@@ -461,6 +463,21 @@ worker:
   # schedule onto GPU nodes.
   gpuVendors:
     - nvidia
+  # Settings of the `intel` vendor DaemonSet.
+  intel:
+    # Replaces the class-scoped NFD GPU label (`feature.node.kubernetes.io/pci-03_8086.present`)
+    # and suppresses the bundled Intel NodeFeatureRule (for clusters using their
+    # own NFD labels such as `intel.feature.node.kubernetes.io/gpu: "true"`).
+    nodeSelector: {}
+    # How model Pods get their Intel cards (`GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY`).
+    #   "" (empty, default) - leave the choice to the runtime (`Auto`): uses the
+    #          operator's device plugin (KDP) when the cluster advertises Intel
+    #          `.shared` resources (operator >= 0.13.0), and falls back to `Env`
+    #          otherwise.
+    #   Auto, KDP - let the runtime inject through the device plugin.
+    #   Env  - privileged Pods that pick cards with ZE_AFFINITY_MASK. Use only when
+    #          no operator/device plugin manages Intel cards on the node.
+    injectionPolicy: ""
   # Render the CPU worker DaemonSet (`<release>-worker`), which uses the
   # nodeSelector `feature.gpustack.ai/acceleratable: "false"` to schedule onto
   # non-acceleratable (CPU-only) nodes and carries no vendor-specific volume

@@ -209,29 +209,40 @@ _ai_proxy_engine_fronting_roles = frozenset(
 )
 
 
-def model_ai_proxy_engine(model: Model) -> Optional[str]:
+def model_ai_proxy_engine(
+    model: Model,
+    backend_families: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
     """The ai-proxy ``engine`` of a deployment.
 
     Read from the backend each member *effectively* runs: the deployment's
     own backend for a role-less deployment, and ``get_backend(model, role)``
     per non-fronting role otherwise -- a role that names no backend inherits
     the deployment's, and an unset one is the vLLM default the scheduler
-    places it with. The provider entry is per Model, so the answer has to
-    hold for every instance of it: members that end up on different engines
-    render nothing, as does anything the plugin does not know. The plugin
-    then applies nothing that needs the engine, where a guessed value would
-    normalise payloads to a dialect the engine does not speak.
+    places it with. An independent backend answers by the family it declares
+    (``backend_family``), the same resolution the request-priority
+    translation reads, so one that declares itself vLLM or SGLang is
+    translated for like the built-in engine; one whose family cannot be
+    named is no engine the plugin knows. The provider entry is per Model, so
+    the answer has to hold for every instance of it: members that end up on
+    different engines render nothing, as does anything the plugin does not
+    know. The plugin then applies nothing that needs the engine, where a
+    guessed value would normalise payloads to a dialect the engine does not
+    speak.
 
     Fronting roles (router, KV conductor) are skipped: they carry a backend
     of their own that says nothing about the engine they front.
     """
-    backends = set()
+    families = set()
     for role in model.roles or []:
         if role.name not in _ai_proxy_engine_fronting_roles:
-            backends.add(get_backend(model, role))
-    if not backends:
-        backends.add(get_backend(model))
-    engines = {_ai_proxy_engines.get(backend.strip().lower()) for backend in backends}
+            families.add(_known_backend_family(model, backend_families, role))
+    if not families:
+        families.add(_known_backend_family(model, backend_families))
+    engines = {
+        _ai_proxy_engines.get(family.strip().lower()) if family else None
+        for family in families
+    }
     if len(engines) != 1:
         return None
     (engine,) = engines
@@ -849,8 +860,8 @@ def _known_backend_family(
     """The role's engine family, or ``None`` when it cannot be named.
 
     An independent backend whose definition was not resolved has no family to
-    answer for. That is one more engine a priority cannot be translated for,
-    not an error: the caller treats it like any other unaware engine.
+    answer for. That is one more engine the gateway cannot name, not an
+    error: the caller treats it like any other engine it does not know.
     """
     try:
         return get_backend_family(model, backend_families, role)

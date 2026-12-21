@@ -61,3 +61,8 @@ ascend_950dt_8x: {label: 8x Ascend 950DT, vendor: ascend, vendor_variant: "950",
 # unverified: T-Head PPU names reported by hgmlDeviceGetName.
 810e: {label: PPU 810E, vendor: thead, gpu_names: ["*810E*"], memory_gb: 96}
 m890: {label: PPU M890, vendor: thead, gpu_names: ["*M890*"], memory_gb: 144}
+
+# Hygon DCU device names. K100_AI is also reported with a space or hyphen.
+k100_ai: {label: K100 AI, vendor: hygon, gpu_names: ["K100", "K100_AI", "K100 AI", "K100-AI", "K100AI"]}
+bw: {label: BW, vendor: hygon, gpu_names: ["BW", "BW[0-9]*", "BW_[0-9]*", "BW-[0-9]*", "BW [0-9]*"]}
+z100: {label: Z100, vendor: hygon, gpu_names: ["Z100"]}
