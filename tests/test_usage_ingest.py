@@ -237,6 +237,19 @@ async def test_log_level_api_needs_the_gateway_token(ingest):
         root.setLevel(original)
 
 
+@pytest.mark.asyncio
+async def test_the_memory_dump_is_out_of_reach_of_the_gateway_token(ingest):
+    """The gateway token is a weaker tier than the admin session the server
+    mounts its debug router at, and the tracemalloc snapshot is not something
+    that tier is meant to reach."""
+    token = ingest.app.state.server_config.get_derived_gateway_token()
+    async with ingest.client() as client:
+        response = await client.get(
+            "/debug/memory", headers={GATEWAY_AUTH_TOKEN_HEADER: token}
+        )
+        assert response.status_code == 404
+
+
 @pytest.mark.parametrize("status", [200, 204, 400, 422, 499, 500])
 def test_the_access_log_keeps_failed_requests_and_drops_the_rest(status):
     """A report that never reached the handler -- a body truncated by a
@@ -257,6 +270,28 @@ def test_the_access_log_keeps_failed_requests_and_drops_the_rest(status):
         root.setLevel(logging.INFO)
         assert FailedRequestAccessFilter().filter(record) is (status >= 400)
         root.setLevel(logging.DEBUG)
+        assert FailedRequestAccessFilter().filter(record) is True
+    finally:
+        root.setLevel(original)
+
+
+@pytest.mark.parametrize("args", [(), None, ("127.0.0.1:1234",)])
+def test_the_access_log_keeps_a_record_whose_status_it_cannot_read(args):
+    """A record that carries no status is not a successful request, so it is
+    kept: dropping it would hide exactly the line this filter exists for."""
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        1,
+        "%s",
+        args,
+        None,
+    )
+    root = logging.getLogger()
+    original = root.level
+    try:
+        root.setLevel(logging.INFO)
         assert FailedRequestAccessFilter().filter(record) is True
     finally:
         root.setLevel(original)
