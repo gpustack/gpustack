@@ -376,7 +376,7 @@ These metrics are mapped from various runtime engines (vLLM, SGLang, MindIE) as 
 
 On large clusters, frequent full collections can delay API requests. With server metrics enabled, use `100 * rate(gpustack:server_gc_full_duration_seconds_sum[15m])` to estimate the percentage of time each server spends in full collections. Compare it with request latency and process RSS.
 
-By default, the server keeps Python's GC thresholds. To test less frequent full collections, set `GPUSTACK_SERVER_GC_THRESHOLD2=500` on the server and restart it. The `2` in `threshold2` refers to Python's oldest generation. Python checks how many generation 1 collections have run since the last full collection, along with other [GC conditions](https://docs.python.org/3.11/library/gc.html#gc.set_threshold). Workers keep their own thresholds. A higher value can retain unreachable objects longer and increase memory use. It does not limit the duration of a single collection. Remove the variable and restart the server to revert.
+By default, the server keeps Python's GC thresholds. To test less frequent full collections, set [`GPUSTACK_SERVER_GC_THRESHOLD2=500`](../environment-variables.md#server-garbage-collection) on the server and restart it. The `2` in `threshold2` refers to Python's oldest generation. Python checks how many generation 1 collections have run since the last full collection, along with other [GC conditions](https://docs.python.org/3.11/library/gc.html#gc.set_threshold). Workers keep their own thresholds. A higher value can retain unreachable objects longer and increase memory use. It does not limit the duration of a single collection. Remove the variable and restart the server to revert.
 
 ### Event Bus Metrics
 

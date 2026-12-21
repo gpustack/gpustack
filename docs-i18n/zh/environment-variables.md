@@ -52,6 +52,14 @@ GPUStack 支持通过多种环境变量进行配置。
 | --- | --- | --- | --- |
 | `GPUSTACK_DEBUG_ENABLE_TRACEMALLOC` | 启动时启用 Python 内存分配追踪。独立于 `--debug`；追踪会增加 CPU 和内存开销。修改后需要重启 GPUStack。 | `false` | Server 和 Worker |
 
+### 服务端垃圾回收 { #server-garbage-collection }
+
+| 变量 | 说明 | 默认值 | 适用范围 |
+| --- | --- | --- | --- |
+| `GPUSTACK_SERVER_GC_THRESHOLD2` | 服务端调用 `gc.set_threshold()` 设置 Python 第 2 代垃圾回收阈值，取值为正整数。值无效时，服务端记录警告并保留原有阈值。 | 未设置（沿用 Python 当前阈值） | Server |
+
+调高阈值（例如设为 `500`）可以降低完整垃圾回收的频率，但可能增加内存占用。设置或移除变量后，请重启服务端，并通过[服务端指标](user-guide/observability.md#server-metrics)观察完整回收的停顿和内存占用。
+
 ### 内置 Prometheus { #built-in-prometheus }
 
 | 变量 | 说明 | 默认值 | 适用对象 |

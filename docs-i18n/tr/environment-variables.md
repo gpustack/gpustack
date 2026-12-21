@@ -52,6 +52,14 @@ Bu ortam değişkenleri genellikle üçüncü taraf hizmet entegrasyonları içi
 | --- | --- | --- | --- |
 | `GPUSTACK_DEBUG_ENABLE_TRACEMALLOC` | Başlangıçta Python bellek ayırma izlemeyi etkinleştirir. `--debug` seçeneğinden bağımsızdır; izleme CPU ve bellek yükünü artırır. Değişiklikten sonra GPUStack yeniden başlatılmalıdır. | `false` | Server ve Worker |
 
+### Sunucuda Çöp Toplama { #server-garbage-collection }
+
+| Değişken | Açıklama | Varsayılan | Geçerli olduğu yer |
+| --- | --- | --- | --- |
+| `GPUSTACK_SERVER_GC_THRESHOLD2` | Sunucu `gc.set_threshold()` ile Python'un 2. nesil çöp toplama eşiğini ayarlar. Pozitif bir tam sayı kullanın. Değer geçersizse sunucu bir uyarı kaydeder ve mevcut eşikleri korur. | Ayarlanmamış (Python'un mevcut eşiği) | Sunucu |
+
+Eşiği yükseltmek (örneğin `500` değerine ayarlamak) tam çöp toplama sıklığını azaltabilir ve bellek kullanımını artırabilir. Değişkeni ayarladıktan veya kaldırdıktan sonra sunucuyu yeniden başlatın. Tam çöp toplama duraklamalarını ve bellek kullanımını [sunucu metriklerinden](user-guide/observability.md#server-metrics) izleyin.
+
 ### Yerleşik Prometheus { #built-in-prometheus }
 
 | Değişken | Açıklama | Varsayılan | Uygulandığı yer |

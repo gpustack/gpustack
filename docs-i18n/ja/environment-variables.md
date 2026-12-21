@@ -52,6 +52,14 @@ GPUStack は、設定用のさまざまな環境変数をサポートします�
 | --- | --- | --- | --- |
 | `GPUSTACK_DEBUG_ENABLE_TRACEMALLOC` | 起動時に Python のメモリ割り当て追跡を有効にします。`--debug` とは独立しています。追跡には CPU とメモリの追加負荷がかかります。変更後は GPUStack の再起動が必要です。 | `false` | Server と Worker |
 
+### サーバーのガベージコレクション { #server-garbage-collection }
+
+| 変数 | 説明 | 既定値 | 適用対象 |
+| --- | --- | --- | --- |
+| `GPUSTACK_SERVER_GC_THRESHOLD2` | サーバーは `gc.set_threshold()` で Python の第 2 世代のガベージコレクションのしきい値を設定します。正の整数を指定してください。値が無効な場合、サーバーは警告を記録し、現在のしきい値を維持します。 | 未設定（Python の現在のしきい値） | サーバー |
+
+しきい値を高くすると（例 `500`）、フル GC の頻度が下がる一方で、メモリ使用量が増えることがあります。変数の設定または削除後にサーバーを再起動し、[サーバーのメトリクス](user-guide/observability.md#server-metrics)でフル GC の停止時間とメモリ使用量を確認してください。
+
 ### 組み込み Prometheus { #built-in-prometheus }
 
 | 変数 | 説明 | デフォルト | 適用先 |

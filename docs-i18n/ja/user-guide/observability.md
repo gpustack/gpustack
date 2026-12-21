@@ -376,7 +376,7 @@ curl http://<gpustack_server_host>:<gpustack_server_port>/v2/metrics/default-con
 
 大規模なクラスターでは、フル GC の頻発により API リクエストが遅延することがあります。サーバーのメトリクスを有効にすると、`100 * rate(gpustack:server_gc_full_duration_seconds_sum[15m])` で各サーバーがフル GC に費やす時間の割合（%）を推定できます。リクエストの遅延やプロセスの常駐メモリ使用量（RSS）と比較してください。
 
-デフォルトでは、サーバーは Python の GC しきい値を維持します。フル GC の頻度を下げた場合の効果を確認するには、サーバーで `GPUSTACK_SERVER_GC_THRESHOLD2=500` を設定し、再起動します。`threshold2` の末尾の `2` は Python で最も古い世代を示します。しきい値の単位は第 1 世代の GC の回数です。フル GC を実行するかどうかは、[Python の他の条件](https://docs.python.org/3.11/library/gc.html#gc.set_threshold)にも左右されます。ワーカーの設定は変わりません。しきい値を高くすると、到達不能なオブジェクトが長く残り、メモリ使用量が増えることがあります。1 回の GC の所要時間に上限は設けられません。元に戻すには環境変数を削除し、サーバーを再起動します。
+デフォルトでは、サーバーは Python の GC しきい値を維持します。フル GC の頻度を下げた場合の効果を確認するには、サーバーで [`GPUSTACK_SERVER_GC_THRESHOLD2=500`](../environment-variables.md#server-garbage-collection) を設定し、再起動します。`threshold2` の末尾の `2` は Python で最も古い世代を示します。しきい値の単位は第 1 世代の GC の回数です。フル GC を実行するかどうかは、[Python の他の条件](https://docs.python.org/3.11/library/gc.html#gc.set_threshold)にも左右されます。ワーカーの設定は変わりません。しきい値を高くすると、到達不能なオブジェクトが長く残り、メモリ使用量が増えることがあります。1 回の GC の所要時間に上限は設けられません。元に戻すには環境変数を削除し、サーバーを再起動します。
 
 ### イベントバスのメトリクス { #event-bus-metrics }
 
