@@ -105,7 +105,13 @@ async def stop_websocket_server(
         await asyncio.wait_for(server_task, timeout=timeout)
     except asyncio.TimeoutError:
         server_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
+        try:
             await server_task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is None or current.cancelling() or not server_task.cancelled():
+                raise
     except asyncio.CancelledError:
-        pass
+        current = asyncio.current_task()
+        if current is None or current.cancelling() or not server_task.cancelled():
+            raise

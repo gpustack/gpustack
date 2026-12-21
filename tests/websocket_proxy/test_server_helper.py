@@ -63,3 +63,47 @@ async def test_start_websocket_server_fails_fast_and_closes_socket(monkeypatch):
     assert len(bound_sockets) == 1
     assert isinstance(bound_sockets[0], socket.socket)
     assert bound_sockets[0].fileno() == -1
+
+
+@pytest.mark.asyncio
+async def test_stop_websocket_server_propagates_caller_cancellation():
+    """Cancelling the caller of `stop_websocket_server` must propagate CancelledError."""
+
+    class DummyServer:
+        should_exit = False
+
+    started = asyncio.Event()
+
+    async def slow_server():
+        started.set()
+        await asyncio.sleep(10)
+
+    server = DummyServer()
+    server_task = asyncio.create_task(slow_server())
+    await started.wait()
+
+    stopper_task = asyncio.create_task(
+        stop_websocket_server(server, server_task, timeout=5.0)
+    )
+    await asyncio.sleep(0)
+    stopper_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await stopper_task
+
+    assert server.should_exit is True
+    assert server_task.cancelled() is True
+
+
+@pytest.mark.asyncio
+async def test_stop_websocket_server_ignores_already_cancelled_server_task():
+    """Suppress CancelledError when only `server_task` itself was cancelled."""
+
+    class DummyServer:
+        should_exit = False
+
+    server_task = asyncio.create_task(asyncio.sleep(10))
+    server_task.cancel()
+
+    await stop_websocket_server(DummyServer(), server_task, timeout=5.0)
+    assert server_task.cancelled() is True
