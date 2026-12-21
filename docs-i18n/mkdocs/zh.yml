@@ -38,6 +38,7 @@ nav_translations:
   Model Deployment Management: 模型部署管理
   PD Disaggregation: 预填充与解码分离
   Model Route Management: 模型路由管理
+  MCP Server Management: MCP 服务管理
   Model Provider Management: 模型提供商管理
   Inference Backend Management: 推理后端管理
   Built-in Inference Backends: 内置推理后端

@@ -342,7 +342,8 @@ class TestExtAuthPlugin:
         _, spec = self._build(namespace="default", gateway_namespace="higress-system")
         assert spec.defaultConfigDisable is False
         assert spec.defaultConfig["route_match_regexes"] == [
-            r"^default/ai\-route\-route\-"
+            r"^default/ai\-route\-route\-",
+            r"^default/mcp\-server\-",
         ]
         # No hand-written _rules_ anywhere: it cannot coexist with matchRules,
         # which the controller overwrites it with as soon as they are non-empty.
@@ -352,7 +353,10 @@ class TestExtAuthPlugin:
         _, spec = self._build(
             namespace="higress-system", gateway_namespace="higress-system"
         )
-        assert spec.defaultConfig["route_match_regexes"] == [r"^ai\-route\-route\-"]
+        assert spec.defaultConfig["route_match_regexes"] == [
+            r"^ai\-route\-route\-",
+            r"^mcp\-server\-",
+        ]
 
     def test_access_policy_never_appears_globally(self):
         """In defaultConfig it would declare every route public -- the exact

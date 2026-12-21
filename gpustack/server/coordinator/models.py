@@ -67,6 +67,10 @@ class _ModelRegistry:
         'modelroutetarget': lambda: _import_model(
             'gpustack.schemas.model_routes', 'ModelRouteTarget'
         ),
+        # An MCP server's gateway resources are reconciled on the leader,
+        # while the write that changes one lands on whichever server served
+        # the request -- the same reason model routes are registered.
+        'mcpserver': lambda: _import_model('gpustack.schemas.mcp_servers', 'McpServer'),
         'cluster': lambda: _import_model('gpustack.schemas.clusters', 'Cluster'),
         'workerpool': lambda: _import_model('gpustack.schemas.clusters', 'WorkerPool'),
         'cloudcredential': lambda: _import_model(

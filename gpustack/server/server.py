@@ -46,6 +46,7 @@ from gpustack.schemas.clusters import (
     build_data_dir_mount,
 )
 from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget
+from gpustack.schemas.mcp_servers import McpServer
 from gpustack.schemas.model_provider import ModelProvider
 from gpustack.security import (
     generate_access_key,
@@ -91,6 +92,7 @@ from gpustack.gpu_instances.controllers import (
 from gpustack.schemas.catalog_source import normalize_catalog_yaml
 from gpustack.server.catalog import read_builtin_catalog_text
 from gpustack.server.db import async_session
+from gpustack.server.mcp_server_controller import McpServerController
 from gpustack.server.gateway_auth_reconciler import GatewayAuthReconciler
 from gpustack.server.video_model_categories import VideoCategoryReconciler
 from gpustack.server.lora_model_routes import (
@@ -134,6 +136,7 @@ from gpustack.gateway.utils import (
     cleanup_ai_proxy_config,
     cleanup_generic_proxy_router,
     cleanup_mcpbridge_registry,
+    cleanup_mcp_server_gateway_artifacts,
     resolve_instance_address_from_model_header,
 )
 from gpustack.gateway import get_async_k8s_config
@@ -535,6 +538,7 @@ class Server:
             # Publishes the key tables the gateway authenticates against. Runs
             # regardless of proxy mode, but no-ops when the gateway is disabled.
             GatewayAuthReconciler(self._config),
+            McpServerController(self._config),
             CacheServiceController(self._config),
             VideoCategoryReconciler(),
         ]
@@ -1217,6 +1221,10 @@ class Server:
             session=session,
             fields={"deleted_at": None},
         )
+        mcp_servers = await McpServer.all_by_fields(
+            session=session,
+            fields={"deleted_at": None},
+        )
         model_instances = await ModelInstance.all_by_fields(
             session=session,
             fields={"deleted_at": None},
@@ -1296,6 +1304,12 @@ class Server:
             model_instances=model_instances,
             workers=workers,
             k8s_config=k8s_config,
+        )
+        await cleanup_mcp_server_gateway_artifacts(
+            servers=mcp_servers,
+            namespace=self.config.get_namespace(),
+            gateway_namespace=self.config.gateway_namespace,
+            config=k8s_config,
         )
 
     async def _cleanup_ai_proxy_config(self):

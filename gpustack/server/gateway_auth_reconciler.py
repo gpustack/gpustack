@@ -46,7 +46,7 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from kubernetes_asyncio import client as k8s_client
 from sqlalchemy import or_
@@ -64,10 +64,15 @@ from gpustack.gateway.ext_auth import (
     ext_auth_reconcile_spec_diff,
     ext_auth_resource_name,
 )
-from gpustack.gateway.utils import ensure_wasm_plugin, route_ingress_names_for_plugins
+from gpustack.gateway.utils import (
+    ensure_wasm_plugin,
+    mcp_server_ingress_names_for_plugins,
+    route_ingress_names_for_plugins,
+)
 from gpustack.schemas.api_keys import ApiKey, PermissionScope
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.schemas.model_routes import AccessPolicyEnum, ModelRoute
+from gpustack.schemas.mcp_servers import McpServer
 from gpustack.schemas.request_priority_classes import RequestPriorityClass
 from gpustack.schemas.principals import (
     Principal,
@@ -99,15 +104,38 @@ MATCH_RULE_BYTES = 170
 # PUBLIC first: the order is the order the budget serves them in, and the two
 # are not worth the same -- see :func:`split_cr_budget`.
 #
-# ``ALLOWED_PRINCIPALS`` is deliberately absent. Its verdict turns on
-# per-principal grants that are published nowhere near the edge, so it is
-# authorization proper and stays on the server.
+# ``ALLOWED_PRINCIPALS`` is deliberately absent *for model routes*. Its
+# verdict turns on per-principal grants that are published nowhere near the
+# edge, so it is authorization proper and stays on the server. An MCP server
+# with that policy is the exception, and only because its plugin default is
+# the prefix-supplied ``authed_mcp``: without an explicit rule the prefix would
+# locally allow any unrestricted key and skip the grants entirely.
 SKIPPABLE_ROUTE_POLICIES = (AccessPolicyEnum.PUBLIC, AccessPolicyEnum.AUTHED)
 
 # The same order, as the wire values a rule carries, for sorting by.
 _POLICY_RANK = {
     policy.value: rank for rank, policy in enumerate(SKIPPABLE_ROUTE_POLICIES)
 }
+_POLICY_RANK[AccessPolicyEnum.ALLOWED_PRINCIPALS.value] = _POLICY_RANK[
+    AccessPolicyEnum.AUTHED.value
+]
+
+_MODEL_ROUTE_KIND = "model_route"
+_MCP_SERVER_KIND = "mcp_server"
+
+
+class RouteRule(NamedTuple):
+    """One route the gateway may act on, and the policy its rule carries.
+
+    ``kind`` is what tells the ingress-name renderer which shape to produce:
+    a model route has a main and a ``.fallback`` ingress, an MCP server has
+    one and no fallback.
+    """
+
+    kind: str
+    route_id: int
+    policy: str
+
 
 # Bounds on how fast a dropped event watch reconnects.
 _WATCH_RETRY_MIN_SECONDS = 1
@@ -535,15 +563,15 @@ async def build_local_auth_tables(
     return keys, refs
 
 
-async def build_skippable_routes(session: AsyncSession) -> List[Tuple[int, str]]:
-    """``(id, policy)`` for every route the gateway may act on by itself.
+async def build_skippable_routes(session: AsyncSession) -> List[RouteRule]:
+    """Every route the gateway may act on by itself, with its rule's policy.
 
     Ids rather than names because the names are derived from them
-    (``ai-route-route-<id>.internal``), which is why renaming a route, changing
-    its weight or adding a target cannot move this value -- only its policy
-    crossing into or out of :data:`SKIPPABLE_ROUTE_POLICIES` can. That is what
-    keeps the rules stable across the high-frequency churn ``ModelRoute`` rows
-    see.
+    (``ai-route-route-<id>.internal`` for a model route, ``mcp-server-<id>``
+    for an MCP server), which is why renaming a route, changing its weight or
+    adding a target cannot move this value -- only its policy crossing into or
+    out of the rule-bearing set can. That is what keeps the rules stable across
+    the high-frequency churn ``ModelRoute`` rows see.
 
     The policy travels with the id because the rule carries it verbatim: the
     two are different standing authorizations, and the plugin decides what it
@@ -551,12 +579,17 @@ async def build_skippable_routes(session: AsyncSession) -> List[Tuple[int, str]]
     such authorization, which is why *losing* a skippable policy has to
     propagate immediately while gaining one can wait.
 
-    PUBLIC routes are ordered ahead of AUTHED ones, then by id within each,
-    because the budget serves the two groups on either side of the key table --
-    see :func:`split_cr_budget`. Keeping them in one ordered list means the
-    caller splits rather than re-sorts.
+    An MCP server contributes a rule only for ``public`` and
+    ``allowed_principals``. Its ``authed`` servers are covered by the plugin's
+    ``route_policy_prefixes`` default, so writing a rule for each would spend
+    the shared budget for no behavioural gain.
+
+    PUBLIC routes are ordered ahead of the rest, then by kind and id, because
+    the budget serves the two groups on either side of the key table -- see
+    :func:`split_cr_budget`. Keeping them in one ordered list means the caller
+    splits rather than re-sorts.
     """
-    statement = (
+    model_route_statement = (
         # Only the id and the policy are read; the names are derived from the
         # id.
         select(ModelRoute.id, ModelRoute.access_policy)
@@ -566,7 +599,21 @@ async def build_skippable_routes(session: AsyncSession) -> List[Tuple[int, str]]
         )
         .order_by(ModelRoute.id)
     )
-    rows = (await session.exec(statement)).all()
+    model_route_rows = (await session.exec(model_route_statement)).all()
+    mcp_server_statement = (
+        select(McpServer.id, McpServer.access_policy)
+        .where(
+            McpServer.deleted_at.is_(None),
+            # Every live server, enabled or not: a disabled one has no
+            # ingress, but its rule costs one slot and keeps the CR
+            # fail-closed for the window in which removal is still landing.
+            McpServer.access_policy.in_(
+                (AccessPolicyEnum.PUBLIC, AccessPolicyEnum.ALLOWED_PRINCIPALS)
+            ),
+        )
+        .order_by(McpServer.id)
+    )
+    mcp_server_rows = (await session.exec(mcp_server_statement)).all()
     # Through the same normaliser the event filter uses, rather than
     # ``AccessPolicyEnum(policy)``. A typed column select hands back the enum
     # member on every dialect we support, but stating the mapping twice is what
@@ -575,40 +622,73 @@ async def build_skippable_routes(session: AsyncSession) -> List[Tuple[int, str]]
     # route the gateway cannot place is one it should authorize at the server,
     # which is what no rule already means.
     routes = [
-        (route_id, rule_value)
+        RouteRule(kind=_MODEL_ROUTE_KIND, route_id=route_id, policy=rule_value)
         for route_id, rule_value in (
-            (route_id, _policy_rule_value(policy)) for route_id, policy in rows
+            (route_id, _policy_rule_value(policy))
+            for route_id, policy in model_route_rows
+        )
+        if route_id is not None and rule_value is not None
+    ] + [
+        RouteRule(kind=_MCP_SERVER_KIND, route_id=route_id, policy=rule_value)
+        for route_id, rule_value in (
+            (route_id, _mcp_server_rule_value(policy))
+            for route_id, policy in mcp_server_rows
         )
         if route_id is not None and rule_value is not None
     ]
     # Stable, so ids stay ascending inside each policy group and the rules
     # array is byte-identical between two passes that read the same rows.
-    routes.sort(key=lambda route: _POLICY_RANK[route[1]])
+    routes.sort(key=lambda rule: (_POLICY_RANK[rule.policy], rule.kind, rule.route_id))
     return routes
 
 
 def route_rule_ingresses(
-    routes: List[Tuple[int, str]], cfg: Config
+    routes: List[RouteRule], cfg: Config
 ) -> List[Tuple[List[str], str]]:
-    """``(ingress names, policy)`` per route, main and fallback together.
+    """``(ingress names, policy)`` per route.
 
-    Both names, always: the fallback trip re-runs the filter chain under the
-    fallback route's name, and listing only the main one would drop it to the
-    catch-all rule at the exact moment its credential is gone.
+    A model route lists both its names, always: the fallback trip re-runs the
+    filter chain under the fallback route's name, and listing only the main one
+    would drop it to the catch-all rule at the exact moment its credential is
+    gone. An MCP server has no fallback ingress, so it lists one.
     """
-    return [
-        (
-            list(
-                route_ingress_names_for_plugins(
-                    model_route_id=route_id,
+    rules: List[Tuple[List[str], str]] = []
+    for rule in routes:
+        if rule.kind == _MCP_SERVER_KIND:
+            names = [
+                mcp_server_ingress_names_for_plugins(
+                    server_id=rule.route_id,
                     resource_namespace=cfg.get_namespace(),
                     gateway_namespace=cfg.gateway_namespace,
                 )
-            ),
-            policy,
-        )
-        for route_id, policy in routes
-    ]
+            ]
+        else:
+            names = list(
+                route_ingress_names_for_plugins(
+                    model_route_id=rule.route_id,
+                    resource_namespace=cfg.get_namespace(),
+                    gateway_namespace=cfg.gateway_namespace,
+                )
+            )
+        rules.append((names, rule.policy))
+    return rules
+
+
+def _mcp_server_rule_value(policy: Any) -> Optional[str]:
+    """The rule value an MCP server's policy renders as.
+
+    ``public`` and ``allowed_principals`` both need an explicit rule: the
+    first to be locally allowed, the second to *override* the prefix default.
+    An ``authed`` server gets ``None`` and rides the prefix default instead,
+    which is what keeps the rule budget flat in the server count.
+    """
+    for rule_policy in (
+        AccessPolicyEnum.PUBLIC,
+        AccessPolicyEnum.ALLOWED_PRINCIPALS,
+    ):
+        if policy is rule_policy or policy in (rule_policy.value, rule_policy.name):
+            return rule_policy.value
+    return None
 
 
 def _policy_rule_value(policy: Any) -> Optional[str]:
@@ -664,14 +744,14 @@ class GatewayAuthReconciler:
         # what was written would leave those routes matching nothing, so each of
         # their churn events would reconcile -- the suppression would fail
         # exactly where the deployment is already large enough to need it.
-        self._applied_route_policies: Optional[Dict[int, str]] = None
+        self._applied_route_policies: Optional[Dict[Tuple[str, int], str]] = None
         # The same thing the tuple above records, kept whole so a pass can tell
         # whether it changed anything. Compared rather than hashed: the tables
         # are already in hand, equality short-circuits on the first difference,
         # and serializing them again to fingerprint them would cost more than
         # the comparison saves.
         self._applied_state: Optional[
-            Tuple[Dict[str, Any], Dict[str, Any], List[Tuple[int, str]]]
+            Tuple[Dict[str, Any], Dict[str, Any], List[RouteRule]]
         ] = None
 
     async def start(self):
@@ -714,6 +794,13 @@ class GatewayAuthReconciler:
                     ModelRoute,
                     "model_route",
                     relevant=self._model_route_may_change_rules,
+                )
+            )
+            group.create_task(
+                self._watch(
+                    McpServer,
+                    "mcp_server",
+                    relevant=self._mcp_server_may_change_rules,
                 )
             )
             group.create_task(self._flush_loop())
@@ -762,7 +849,31 @@ class GatewayAuthReconciler:
         policy = event_field(event.data, "access_policy")
         if policy is None:
             return True
-        return _policy_rule_value(policy) != applied.get(route_id)
+        return _policy_rule_value(policy) != applied.get((_MODEL_ROUTE_KIND, route_id))
+
+    def _mcp_server_may_change_rules(self, event) -> bool:
+        """Whether this MCP server event could change the rules array.
+
+        Same test as the model-route filter, against the MCP server's own rule
+        mapping: an ``authed`` server renders no rule, so its churn -- a state
+        change from a reconcile, a display-name edit -- reconciles nothing,
+        while a policy switch to or from ``public`` / ``allowed_principals``
+        does.
+        """
+        if event.type is EventType.DELETED:
+            return True
+        applied = self._applied_route_policies
+        if applied is None:
+            return True
+        server_id = event_field(event.data, "id")
+        if server_id is None:
+            return True
+        policy = event_field(event.data, "access_policy")
+        if policy is None:
+            return True
+        return _mcp_server_rule_value(policy) != applied.get(
+            (_MCP_SERVER_KIND, server_id)
+        )
 
     async def _watch(self, resource, label: str, relevant=None):
         """Turn events into flush urgency -- never into incremental state.
@@ -854,7 +965,7 @@ class GatewayAuthReconciler:
             # PUBLIC-first, so the split is a partition, not a re-sort.
             skippable = await build_skippable_routes(session)
             public_routes = [
-                r for r in skippable if r[1] == AccessPolicyEnum.PUBLIC.value
+                r for r in skippable if r.policy == AccessPolicyEnum.PUBLIC.value
             ]
             authed_routes = skippable[len(public_routes) :]
             public_kept, max_entries = split_cr_budget(self._budget, len(public_routes))
@@ -910,7 +1021,7 @@ class GatewayAuthReconciler:
         # comes from the exception logs in the flush loop and the watches.
         if (keys, refs, routes) != self._applied_state:
             public = sum(
-                1 for _, policy in routes if policy == AccessPolicyEnum.PUBLIC.value
+                1 for rule in routes if rule.policy == AccessPolicyEnum.PUBLIC.value
             )
             logger.debug(
                 f"Gateway auth: {len(keys)} locally verifiable keys, "
@@ -920,4 +1031,6 @@ class GatewayAuthReconciler:
         self._applied_state = (keys, refs, routes)
         # Every skippable route, not just the ones that fit -- see the field's
         # own comment for why the budget must not narrow this.
-        self._applied_route_policies = dict(skippable)
+        self._applied_route_policies = {
+            (rule.kind, rule.route_id): rule.policy for rule in skippable
+        }

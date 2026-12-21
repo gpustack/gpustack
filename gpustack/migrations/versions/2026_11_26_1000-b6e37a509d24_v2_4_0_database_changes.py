@@ -360,6 +360,121 @@ def _downgrade_dashboard_usage() -> None:
         op.drop_column('model_usages', 'cluster_id')
 
 
+_MCP_SERVERS = 'mcp_servers'
+_MCP_SERVER_PRINCIPALS = 'mcp_server_principals'
+
+
+def _upgrade_mcp_server_tables() -> None:
+    """MCP server registration and its per-principal grants.
+
+    Two tables because the grants are evaluated on the server: they are not
+    published to the edge, so they have nowhere else to live.
+    """
+    if not table_exists(_MCP_SERVERS):
+        op.create_table(
+            _MCP_SERVERS,
+            sa.Column(
+                'created_at', gpustack.schemas.common.UTCDateTime(), nullable=False
+            ),
+            sa.Column(
+                'updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False
+            ),
+            sa.Column(
+                'deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True
+            ),
+            sa.Column('name', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=False),
+            sa.Column(
+                'display_name', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=True
+            ),
+            sa.Column('transport', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column(
+                'upstream_path', sqlmodel.sql.sqltypes.AutoString(length=255), nullable=True
+            ),
+            sa.Column('description', sa.Text(), nullable=True),
+            sa.Column('endpoint_url', sa.Text(), nullable=False),
+            sa.Column('auth', sa.JSON(), nullable=True),
+            sa.Column('enabled', sa.Boolean(), nullable=False),
+            sa.Column(
+                'access_policy', sqlmodel.sql.sqltypes.AutoString(), nullable=False
+            ),
+            sa.Column('owner_principal_id', sa.Integer(), nullable=False),
+            sa.Column('state', sqlmodel.sql.sqltypes.AutoString(), nullable=False),
+            sa.Column('state_message', sa.Text(), nullable=True),
+            sa.Column('last_checked_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+            sa.Column('id', sa.Integer(), nullable=False),
+            sa.Column('slug', sqlmodel.sql.sqltypes.AutoString(length=63), nullable=False),
+            sa.PrimaryKeyConstraint('id'),
+            sa.ForeignKeyConstraint(
+                ['owner_principal_id'], ['principals.id'], ondelete='CASCADE'
+            ),
+            sa.UniqueConstraint(
+                'owner_principal_id', 'slug', name='uix_mcp_server_owner_slug'
+            ),
+        )
+        op.create_index(
+            op.f('ix_mcp_servers_slug'), _MCP_SERVERS, ['slug'], unique=False
+        )
+        op.create_index(
+            op.f('ix_mcp_servers_owner_principal_id'),
+            _MCP_SERVERS,
+            ['owner_principal_id'],
+            unique=False,
+        )
+        op.create_index(
+            op.f('ix_mcp_servers_enabled'), _MCP_SERVERS, ['enabled'], unique=False
+        )
+
+    if not table_exists(_MCP_SERVER_PRINCIPALS):
+        op.create_table(
+            _MCP_SERVER_PRINCIPALS,
+            sa.Column(
+                'created_at', gpustack.schemas.common.UTCDateTime(), nullable=False
+            ),
+            sa.Column(
+                'updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False
+            ),
+            sa.Column(
+                'deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True
+            ),
+            sa.Column('mcp_server_id', sa.Integer(), nullable=False),
+            sa.Column('principal_id', sa.Integer(), nullable=False),
+            sa.Column('id', sa.Integer(), nullable=False),
+            sa.PrimaryKeyConstraint('id'),
+            sa.ForeignKeyConstraint(
+                ['mcp_server_id'], ['mcp_servers.id'], ondelete='CASCADE'
+            ),
+            sa.ForeignKeyConstraint(
+                ['principal_id'], ['principals.id'], ondelete='CASCADE'
+            ),
+            sa.UniqueConstraint(
+                'mcp_server_id', 'principal_id', name='uix_mcp_server_principal'
+            ),
+        )
+        op.create_index(
+            op.f('ix_mcp_server_principals_mcp_server_id'),
+            _MCP_SERVER_PRINCIPALS,
+            ['mcp_server_id'],
+            unique=False,
+        )
+
+
+def _downgrade_mcp_server_tables() -> None:
+    # Grants first: their rows reference the server table.
+    if table_exists(_MCP_SERVER_PRINCIPALS):
+        op.drop_index(
+            op.f('ix_mcp_server_principals_mcp_server_id'),
+            table_name=_MCP_SERVER_PRINCIPALS,
+        )
+        op.drop_table(_MCP_SERVER_PRINCIPALS)
+    if table_exists(_MCP_SERVERS):
+        op.drop_index(op.f('ix_mcp_servers_enabled'), table_name=_MCP_SERVERS)
+        op.drop_index(
+            op.f('ix_mcp_servers_owner_principal_id'), table_name=_MCP_SERVERS
+        )
+        op.drop_index(op.f('ix_mcp_servers_slug'), table_name=_MCP_SERVERS)
+        op.drop_table(_MCP_SERVERS)
+
+
 def upgrade() -> None:
     """Every step checks for its own objects first.
 
@@ -440,6 +555,8 @@ def upgrade() -> None:
             CATALOG_MODEL_ENTRIES,
             sa.Column(PAYLOAD_HASH, sqlmodel.sql.sqltypes.AutoString(), nullable=True),
         )
+
+    _upgrade_mcp_server_tables()
 
 
 def _upgrade_request_priority_classes_on_callers() -> None:
@@ -683,6 +800,8 @@ def _downgrade_request_priority_mode() -> None:
 
 
 def downgrade() -> None:
+    _downgrade_mcp_server_tables()
+
     if table_exists(CATALOG_MODEL_ENTRIES) and column_exists(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH):
         op.drop_column(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH)
 

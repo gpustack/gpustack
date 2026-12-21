@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from gpustack import envs
+from gpustack.api.auth import GATEWAY_MCP_SERVER_HEADER
 from gpustack.api.auth import GATEWAY_AUTH_TOKEN_HEADER
 from gpustack.config.config import Config
 from gpustack.gateway.client import (
@@ -37,7 +38,10 @@ from gpustack.gateway.client import (
     WasmPluginSpec,
 )
 from gpustack.gateway.plugins import plugin_entry, plugin_spec_overrides
-from gpustack.gateway.utils import model_route_ingress_prefix
+from gpustack.gateway.utils import (
+    mcp_server_ingress_prefix,
+    model_route_ingress_prefix,
+)
 from gpustack.security import AUTH_CACHE_HEADER
 
 logger = logging.getLogger(__name__)
@@ -206,6 +210,22 @@ def model_route_prefix(cfg: Config) -> str:
     return f"{service_namespace_prefix}{model_route_ingress_prefix}"
 
 
+def mcp_server_prefix(cfg: Config) -> str:
+    """Route-name prefix covering every gpustack MCP server ingress.
+
+
+    Same namespace qualification as the model-route prefix, and the same
+    reason it matters: an unqualified pattern matches nothing when the
+    ingresses live outside the gateway namespace, and under FAIL_OPEN that
+    serves the MCP routes unauthenticated.
+    """
+    namespace = cfg.get_namespace()
+    service_namespace_prefix = (
+        f"{namespace}/" if namespace and namespace != cfg.gateway_namespace else ""
+    )
+    return f"{service_namespace_prefix}{mcp_server_ingress_prefix}"
+
+
 def route_match_regexes(cfg: Config) -> List[str]:
     """Which route names this plugin owns, as the plugin's own safety gate.
 
@@ -221,7 +241,28 @@ def route_match_regexes(cfg: Config) -> List[str]:
     plugin -- but under ``FAIL_OPEN`` that means the inference routes are
     served unauthenticated, not that they are refused.
     """
-    return [f"^{re.escape(model_route_prefix(cfg))}"]
+    return [
+        f"^{re.escape(model_route_prefix(cfg))}",
+        f"^{re.escape(mcp_server_prefix(cfg))}",
+    ]
+
+
+def route_policy_prefixes(cfg: Config) -> List[Dict[str, str]]:
+    """The plugin-level default policy for routes that carry no match rule.
+
+
+    MCP servers default to ``authed_mcp`` here rather than through one rule
+    each: the rule array shares its budget with the key table, and one rule
+    per server would grow it linearly with the server count. Only the two
+    policies that must override the default -- ``public`` and
+    ``allowed_principals`` -- get an explicit rule from the reconciler.
+    """
+    return [
+        {
+            "prefix": f"^{re.escape(mcp_server_prefix(cfg))}",
+            "access_policy": "authed_mcp",
+        }
+    ]
 
 
 def route_match_rules(
@@ -288,6 +329,8 @@ def ext_auth_default_config(
     return {
         # The gate, checked before anything else below is allowed to apply.
         "route_match_regexes": route_match_regexes(cfg),
+        # The default policy for routes in the gate that carry no rule.
+        "route_policy_prefixes": route_policy_prefixes(cfg),
         "local_auth": {
             # Kill switch. Turning it off drops the plugin back to forwarding
             # every credential to the server, i.e. exactly today's behavior.
@@ -333,6 +376,13 @@ def ext_auth_default_config(
                     # nothing and does not depend on plugin behavior.
                     {"exact": AUTH_CACHE_HEADER},
                     {"exact": GATEWAY_AUTH_TOKEN_HEADER},
+                    # MCP: /token-auth resolves the server by this id rather
+                    # than by parsing the request path. Written at the route
+                    # layer, so it is authoritative by the time it is read.
+                    {"exact": GATEWAY_MCP_SERVER_HEADER},
+                    # MCP: lets the authorization call resolve the caller's
+                    # acting Org the way the management API does.
+                    {"exact": "X-Organization-Id"},
                 ],
                 # The asserted-identity headers are absent on purpose: their
                 # values are computed per request from what the plugin resolved,
@@ -641,6 +691,10 @@ def ext_auth_reconcile_spec_diff(
     # policy rules for routes the plugin then ignores entirely. Deriving it
     # from cfg makes writing it here idempotent.
     default_config["route_match_regexes"] = route_match_regexes(cfg)
+    # Same reasoning: the prefix default and the gate have to agree, and a CR
+    # whose prefixes went missing would treat every authed MCP server as
+    # having no policy and authorize it per request.
+    default_config["route_policy_prefixes"] = route_policy_prefixes(cfg)
     current_spec.defaultConfig = default_config
     current_spec.matchRules = route_match_rules(route_rules)
     return current_spec
