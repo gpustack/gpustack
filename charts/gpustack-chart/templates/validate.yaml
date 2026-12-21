@@ -44,9 +44,11 @@ accepts only these three values. A typo (`env`, `CDI`) would otherwise install
 and only show up when the first model Pod is scheduled.
 */}}
 {{- if and .Values.worker.enabled (has "intel" (include "gpustack.sortedVendors" . | fromJsonArray)) }}
-{{- with .Values.worker.intel.injectionPolicy }}
-{{- if not (has (toString .) (list "Env" "Auto" "KDP")) }}
-{{- fail (printf "worker.intel.injectionPolicy must be one of Env, Auto or KDP (or empty to leave the choice to the runtime), got %v." .) }}
+{{- $intel := .Values.worker.intel | default dict }}
+{{- $policy := index $intel "injectionPolicy" }}
+{{- if and (not (kindIs "invalid" $policy)) (ne (toString $policy) "") }}
+{{- if or (not (kindIs "string" $policy)) (not (has $policy (list "Env" "Auto" "KDP"))) }}
+{{- fail (printf "worker.intel.injectionPolicy must be one of Env, Auto or KDP (or empty to leave the choice to the runtime), got %v." $policy) }}
 {{- end }}
 {{- end }}
 {{- end }}

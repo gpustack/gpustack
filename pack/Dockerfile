@@ -21,10 +21,12 @@
 # - GPUSTACK_RUNTIME_DOCKER_MIRRORED_NAME_FILTER_LABELS: Semicolon-separated list of labels to filter mirrored images when deploying mirrored deployment.
 # - HIGRESS_VERSION: Version of Higress to use.
 # - HIGRESS_APISERVER_VERSION: Version of Higress API server to use.
+# - INCLUDE_INTEL_LIBS: Whether to bundle Intel Level Zero libraries on linux/amd64 (set to false to omit ~65 MB).
 ARG PYTHON_VERSION=3.11
 ARG GPUSTACK_BASE_IMAGE=base
 ARG GPUSTACK_OPERATOR_VERSION=v0.13.0
 ARG GPUSTACK_RUNTIME_ROCM_VERSION=7.0.2
+ARG INCLUDE_INTEL_LIBS=true
 ARG GPUSTACK_RUNTIME_DOCKER_MIRRORED_NAME_FILTER_LABELS
 ARG HIGRESS_VERSION=2.2.8
 ARG HIGRESS_APISERVER_VERSION=0.1.0
@@ -303,18 +305,20 @@ FROM --platform=linux/amd64 rocm/dev-ubuntu-22.04:${GPUSTACK_RUNTIME_ROCM_VERSIO
 # Vendor Intel Level Zero libraries from a throwaway stage.
 # Level Zero Sysman (used by gpustack-runtime's Intel detector via `pyzes`) needs only
 # the loader (libze_loader), the Intel GPU user-mode driver (libze_intel_gpu) and
-# libigdgmm, about 62 MB. The packages are unpacked, not installed: the driver package
+# libigdgmm, about 65 MB. The packages are unpacked, not installed: the driver package
 # depends on the Intel graphics compiler (~100 MB installed), which is only used to
 # compile compute kernels, never for monitoring.
 # The Ubuntu 24.04 archive packages (driver 23.43) are too old for Battlemage
 # (`zesInit` fails with 0x78000001), so use the pinned upstream release packages from
 # Intel's GitHub (intel/compute-runtime, oneapi-src/level-zero), verified by sha256
-# (compute-runtime ones match its ww*.sum).
+# (compute-runtime ones match its ww*.sum). Note: these three pins mirror the
+# operator repo's vendor-libs auto-sync domain and should be bumped together.
 # Intel GPUs are supported on linux/amd64 only. The stage runs on the build platform and
 # only unpacks archives, so it needs no emulation, and it stays empty for any other
-# target.
+# target or when INCLUDE_INTEL_LIBS != true.
 FROM --platform=${BUILDPLATFORM} ubuntu:24.04 AS intel-libs
 ARG TARGETARCH
+ARG INCLUDE_INTEL_LIBS
 ENV DEBIAN_FRONTEND=noninteractive
 ARG INTEL_COMPUTE_RUNTIME_VERSION=26.40.40196.8
 ARG INTEL_GMMLIB_VERSION=22.10.2
@@ -322,7 +326,7 @@ ARG INTEL_LEVEL_ZERO_VERSION=1.35.0
 RUN <<EOF
     set -eu
     mkdir -p /out/usr/lib/x86_64-linux-gnu
-    if [ "${TARGETARCH}" != "amd64" ]; then
+    if [ "${TARGETARCH}" != "amd64" ] || [ "${INCLUDE_INTEL_LIBS}" != "true" ]; then
         exit 0
     fi
     apt-get update -y
@@ -788,14 +792,26 @@ ENV IX_VISIBLE_DEVICES="all" \
 ##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --privileged ...
 ## - Disallowing privileged (the CDI spec of the device(s) must exist), try with:
 ##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --device intel.com/gpu=<uuid> --cap-add PERFMON ...
+ARG INCLUDE_INTEL_LIBS
 RUN --mount=type=bind,from=intel-libs,source=/out/usr/lib/x86_64-linux-gnu,target=/mnt/intel-libs <<EOF
-    if [[ "${TARGETARCH}" == "amd64" ]]; then
+    set -eu
+    if [[ "${TARGETARCH}" == "amd64" && "${INCLUDE_INTEL_LIBS}" == "true" ]]; then
         # Copy as symlinks (cp -a) to keep the soname links intact.
         cp -a /mnt/intel-libs/libze_loader.so* \
             /mnt/intel-libs/libze_intel_gpu.so* \
             /mnt/intel-libs/libigdgmm.so* \
             /usr/lib/x86_64-linux-gnu/
         ldconfig
+        missing="$(ldd \
+            /usr/lib/x86_64-linux-gnu/libze_loader.so.1 \
+            /usr/lib/x86_64-linux-gnu/libze_intel_gpu.so.1 \
+            /usr/lib/x86_64-linux-gnu/libigdgmm.so.12 \
+            | grep 'not found' || true)"
+        if [[ -n "${missing}" ]]; then
+            echo "Missing shared library dependencies for Intel Level Zero:" >&2
+            echo "${missing}" >&2
+            exit 1
+        fi
     fi
 EOF
 

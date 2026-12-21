@@ -1,6 +1,7 @@
 {{- if .Values.worker.enabled }}
 {{- $vendors := include "gpustack.sortedVendors" . | fromJsonArray }}
-{{- if and (has "intel" $vendors) (not .Values.worker.intel.nodeSelector) }}
+{{- $intel := .Values.worker.intel | default dict }}
+{{- if and (has "intel" $vendors) (not $intel.nodeSelector) }}
 {{- /*
   Intel's PCI vendor ID (8086) is shared by far more than GPUs: the bundled NFD
   labels PCI classes 02/03/0b/12 by vendor only, so pci-8086.present also matches

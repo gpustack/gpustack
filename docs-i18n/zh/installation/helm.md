@@ -157,7 +157,7 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
 
     每个 GPU DaemonSet 都会自动获得 Node Feature Discovery 上报的 PCI 设备存在性 `nodeSelector` 标签，例如 NVIDIA 对应 `feature.node.kubernetes.io/pci-10de.present: "true"`。集群中**必须安装 NFD**，否则没有节点包含所需标签，所有 Worker Pod 都会停留在 `Pending`。
 
-    `intel` 厂商是个例外：Intel 的 PCI 厂商 ID（`8086`）与网卡和集成显卡共用，因此 Chart 会安装一条 NFD `NodeFeatureRule`，为 Intel 显示类设备发布 `feature.node.kubernetes.io/pci-03_8086.present` 标签并据此调度，CPU Worker 会避开这些节点。这需要集群已安装 NFD `NodeFeatureRule` CRD。如需改用自定义标签（同时跳过内置规则），可设置 `worker.intel.nodeSelector`，例如 `--set-string 'worker.intel.nodeSelector.intel\.feature\.node\.kubernetes\.io/gpu=true'`。仅配备集成显卡的节点也会匹配默认规则，但 Worker 会忽略集成显卡且不会将其上报为加速器。模型 Pod 通过 `worker.intel.injectionPolicy` 获取 Intel 显卡（默认 `Env`，即以特权 Pod 运行且不由 Kubernetes 调度器记账）；详见 [Intel GPU 要求](requirements.md#intel-gpu)。
+    `intel` 厂商是个例外：Intel 的 PCI 厂商 ID（`8086`）与网卡和集成显卡共用，因此 Chart 会安装一条 NFD `NodeFeatureRule`，为 Intel 显示类设备发布 `feature.node.kubernetes.io/pci-03_8086.present` 标签并据此调度。这需要集群已安装 NFD `NodeFeatureRule` CRD。如需改用自定义标签（同时跳过内置规则），可设置 `worker.intel.nodeSelector`，例如 `--set-string 'worker.intel.nodeSelector.intel\.feature\.node\.kubernetes\.io/gpu=true'`。仅配备集成显卡的节点也会匹配默认规则，但 Worker 会忽略集成显卡且不会将其上报为加速器；同样，同时带有 Intel 集成显卡和其他厂商独立显卡（例如 NVIDIA）的工作站节点在启用多厂商模式（如 `worker.gpuVendors={nvidia,intel}`）时会同时匹配两个厂商的 DaemonSet 并在主机名反亲和性下发生竞态，此时请设置 `worker.intel.nodeSelector` 将 Intel Worker 固定到 Intel 独立显卡节点。模型 Pod 通过 `worker.intel.injectionPolicy` 获取 Intel 显卡（默认留空，由运行时按 `Auto` 自动选择：当 Operator 管理 Intel 显卡时使用 KDP，否则回退到 `Env`）；详见 [Intel GPU 要求](requirements.md#intel-gpu)。
 
 只要列出了至少一个 GPU 厂商，即 `worker.gpuVendors` 非空，每个 Worker Pod 还会获得必需的 `podAntiAffinity`（topologyKey=hostname），防止两个 Worker 运行在同一节点上，避免 `hostNetwork: true` 导致端口冲突。
 

@@ -284,11 +284,11 @@ sudo ppu-smi
 
 - 暴露 `/dev/dri/card*` 和 `/dev/dri/renderD*` 的 [Intel GPU 内核驱动](https://dgpu-docs.intel.com/driver/installation.html)（`i915` 或 `xe`）。
 - **Docker**：已启用 [CDI](https://docs.docker.com/reference/cli/dockerd/#enable-cdi-devices) 的 Docker（Docker < 28 需在 `/etc/docker/daemon.json` 中配置 `"features": {"cdi": true}`）。Intel 不提供专用容器运行时，设备通过 CDI（`intel.com/gpu`）注入。请传递 `-e GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY=CDI`，并将 CDI 规范目录绑定挂载到 Worker 容器中（默认 `/var/run/cdi:/var/run/cdi`）。Worker 使用与 Intel 官方 `intel-cdi-specs-generator` 相同的设备命名方式（`0000-2b-00-0-0xe211`）并写入同名文件（`intel.com-gpu.yaml`），因此二者会相互覆盖而不会冲突。
-- **Kubernetes**：无需容器 `RuntimeClass`。Worker 通过按类别限定的 NFD `NodeFeatureRule`（`feature.node.kubernetes.io/pci-03_8086.present=true`）调度到 Intel GPU 节点，CPU Worker 会避开这些节点。如果集群已经发布 Intel 自身的 NFD 标签（例如 `intel.feature.node.kubernetes.io/gpu=true`），可通过 `worker.intel.nodeSelector` 固定调度目标。
+- **Kubernetes**：无需容器 `RuntimeClass`。Worker 通过按类别限定的 NFD `NodeFeatureRule`（`feature.node.kubernetes.io/pci-03_8086.present=true`）调度到 Intel GPU 节点。如果集群已经发布 Intel 自身的 NFD 标签（例如 `intel.feature.node.kubernetes.io/gpu=true`），可通过 `worker.intel.nodeSelector` 固定调度目标。
 
 !!! note "Kubernetes 隔离说明"
 
-    默认情况下，Chart 以 `GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY=Env` 运行 Intel Worker：模型 Pod 以特权模式运行，并通过 `ZE_AFFINITY_MASK` 和 `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1` 选择显卡。这不需要 Operator 支持，但 Kubernetes 调度器并不知道 Pod 使用了哪张卡，因此不要与通过设备插件或 DRA 申请显卡的工作负载共享这些卡。当集群的 Operator 支持管理 Intel 显卡后，可将 `worker.intel.injectionPolicy` 设为 `Auto` 或 `KDP`。
+    默认情况下 `worker.intel.injectionPolicy` 留空，由运行时按 `Auto` 自动选择：当集群的 Operator 管理 Intel 显卡（v0.13.0+）时通过设备插件（`KDP`）注入显卡，否则回退到 `Env`。在 `Env` 模式下，模型 Pod 以特权模式运行，并通过 `ZE_AFFINITY_MASK` 和 `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1` 选择显卡，Kubernetes 调度器并不知道 Pod 使用了哪张卡，因此不要与通过设备插件或 DRA 申请显卡的工作负载共享这些卡。如需覆盖默认行为，可将 `worker.intel.injectionPolicy` 显式设为 `Auto`、`KDP` 或 `Env`。
 
 Level Zero 加载器和 Intel GPU 用户态驱动已内置在 GPUStack Worker 镜像中，因此宿主机无需安装用户态驱动即可完成设备检测；推理后端镜像自带各自的用户态驱动副本。
 

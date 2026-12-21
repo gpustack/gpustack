@@ -288,11 +288,11 @@ Intel Arc Pro B60（Battlemage）上の Docker および Kubernetes デプロイ
 
 - `/dev/dri/card*` と `/dev/dri/renderD*` を公開する [Intel GPU カーネルドライバー](https://dgpu-docs.intel.com/driver/installation.html)（`i915` または `xe`）。
 - **Docker**：[CDI](https://docs.docker.com/reference/cli/dockerd/#enable-cdi-devices) が有効な Docker（Docker < 28 では `/etc/docker/daemon.json` に `"features": {"cdi": true}` を設定）。Intel はコンテナランタイムを提供しないため、デバイスは CDI（`intel.com/gpu`）経由で注入されます。`-e GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY=CDI` を渡し、CDI 仕様ディレクトリをワーカーコンテナにバインドマウントしてください（デフォルト `/var/run/cdi:/var/run/cdi`）。ワーカーは Intel の `intel-cdi-specs-generator` と同じ命名規則（`0000-2b-00-0-0xe211`）でデバイスを命名し、同じファイル名（`intel.com-gpu.yaml`）を書き出すため、競合せず互いに置き換わります。
-- **Kubernetes**：コンテナ `RuntimeClass` は不要です。ワーカーはクラス指定の NFD `NodeFeatureRule`（`feature.node.kubernetes.io/pci-03_8086.present=true`）によって Intel GPU ノードにスケジュールされ、CPU ワーカーはそれらのノードを避けます。すでに Intel 独自の NFD ラベル（例：`intel.feature.node.kubernetes.io/gpu=true`）を公開しているクラスターでは、`worker.intel.nodeSelector` でワーカーを固定できます。
+- **Kubernetes**：コンテナ `RuntimeClass` は不要です。ワーカーはクラス指定の NFD `NodeFeatureRule`（`feature.node.kubernetes.io/pci-03_8086.present=true`）によって Intel GPU ノードにスケジュールされます。すでに Intel 独自の NFD ラベル（例：`intel.feature.node.kubernetes.io/gpu=true`）を公開しているクラスターでは、`worker.intel.nodeSelector` でワーカーを固定できます。
 
 !!! note "Kubernetes の分離"
 
-    デフォルトでは、チャートは `GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY=Env` で Intel ワーカーを実行します。モデル Pod は特権モードで動作し、`ZE_AFFINITY_MASK` と `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1` でカードを選択します。これにはオペレーターのサポートは不要ですが、Kubernetes スケジューラーは Pod がどのカードを使用しているかを把握しないため、デバイスプラグインや DRA 経由でカードを要求するワークロードと共有しないでください。クラスターのオペレーターが Intel カードを管理できるようになったら、`worker.intel.injectionPolicy` を `Auto` または `KDP` に設定してください。
+    デフォルトでは `worker.intel.injectionPolicy` は空で、ランタイムの `Auto` に委任されます。クラスターのオペレーターが Intel カードを管理している場合（v0.13.0+）はデバイスプラグイン（`KDP`）経由でカードを注入し、それ以外の場合は `Env` にフォールバックします。`Env` モードではモデル Pod は特権モードで動作し、`ZE_AFFINITY_MASK` と `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1` でカードを選択するため、Kubernetes スケジューラーは Pod がどのカードを使用しているかを把握しません。デバイスプラグインや DRA 経由でカードを要求するワークロードと共有しないでください。動作を上書きする場合は `worker.intel.injectionPolicy` を `Auto`、`KDP`、または `Env` に明示的に設定します。
 
 Level Zero ローダーと Intel GPU ユーザーモードドライバーは GPUStack ワーカーイメージに同梱されているため、デバイス検出のためにホストにユーザー空間ドライバーをインストールする必要はありません。推論バックエンドイメージにはそれぞれ独自のコピーが含まれています。
 

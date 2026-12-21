@@ -1448,8 +1448,8 @@ class TestWorkerEnvironment:
         )
         pod = vendor["spec"]["template"]["spec"]
         env = {e["name"]: e.get("value") for e in pod["containers"][0]["env"]}
-        assert env["GPUSTACK_RUNTIME_DETECT"] == "Intel"
-        assert env["GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY"] == "Env"
+        assert env["GPUSTACK_RUNTIME_DETECT"] == "INTEL"
+        assert "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY" not in env
         assert (
             pod["nodeSelector"]["feature.node.kubernetes.io/pci-03_8086.present"]
             == "true"
@@ -1468,7 +1468,7 @@ class TestWorkerEnvironment:
         assert match["vendor"]["value"] == ["8086"]
         assert set(match["class"]["value"]) == {"0300", "0380"}
 
-    def test_the_intel_worker_uses_env_injection_and_the_override_selector(self):
+    def test_the_intel_worker_uses_the_override_selector(self):
         # A cluster with its own Intel NFD labels can override nodeSelector,
         # which also suppresses the bundled Intel NodeFeatureRule.
         docs = render(
@@ -1487,8 +1487,8 @@ class TestWorkerEnvironment:
         )
         pod = vendor["spec"]["template"]["spec"]
         env = {e["name"]: e.get("value") for e in pod["containers"][0]["env"]}
-        assert env["GPUSTACK_RUNTIME_DETECT"] == "Intel"
-        assert env["GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY"] == "Env"
+        assert env["GPUSTACK_RUNTIME_DETECT"] == "INTEL"
+        assert "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY" not in env
         assert pod["nodeSelector"]["intel.feature.node.kubernetes.io/gpu"] == "true"
         assert not any("8086" in k for k in pod["nodeSelector"])
         assert not any(
@@ -1498,8 +1498,8 @@ class TestWorkerEnvironment:
         )
 
     def test_the_intel_injection_policy_is_a_value(self):
-        # The Env policy is the interim choice for an operator that does not
-        # manage Intel cards, so it must be switchable without editing templates.
+        # Default is empty so the runtime chooses Auto (KDP with operator >= 0.13.0,
+        # falling back to Env otherwise), while still allowing explicit overrides.
         def policy(*extra: str):
             docs = render(
                 "--set",
@@ -1510,8 +1510,12 @@ class TestWorkerEnvironment:
             )
             return container_env(docs, "DaemonSet", "gpustack-worker-intel")
 
+        assert "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY" not in policy()
         assert (
-            policy()["GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY"] == "Env"
+            policy("--set", "worker.intel.injectionPolicy=Env")[
+                "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY"
+            ]
+            == "Env"
         )
         assert (
             policy("--set", "worker.intel.injectionPolicy=Auto")[
@@ -1519,59 +1523,58 @@ class TestWorkerEnvironment:
             ]
             == "Auto"
         )
-        # Empty leaves the choice to the runtime.
-        assert "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY" not in policy(
-            "--set", "worker.intel.injectionPolicy="
+        assert (
+            policy("--set", "worker.intel.injectionPolicy=KDP")[
+                "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY"
+            ]
+            == "KDP"
         )
 
-    @staticmethod
-    def _cpu_worker_avoided_labels(*extra: str) -> list[tuple[str, str]]:
-        docs = render("--set", "worker.enabled=true", *extra)
+    def test_null_worker_intel_falls_back_to_defaults(self):
+        # Passing worker.intel: null drops the sub-map during Helm value coalescing;
+        # templates must not dereference nil.
+        docs = render(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={intel}",
+            "--set",
+            "worker.intel=null",
+        )
+        vendor = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker-intel"
+        )
+        pod = vendor["spec"]["template"]["spec"]
+        env = {e["name"]: e.get("value") for e in pod["containers"][0]["env"]}
+        assert env["GPUSTACK_RUNTIME_DETECT"] == "INTEL"
+        assert "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY" not in env
+        assert (
+            pod["nodeSelector"]["feature.node.kubernetes.io/pci-03_8086.present"]
+            == "true"
+        )
+        assert any(
+            doc["kind"] == "NodeFeatureRule"
+            and doc["metadata"]["name"] == "gpustack-intel-gpu"
+            for doc in docs
+        )
+
+    def test_the_cpu_worker_relies_on_acceleratable_label_with_intel(self):
+        # Operator >= 0.13.0 manages Intel acceleratable labels (including marking
+        # iGPU-only nodes acceleratable=false via ConfirmedEmpty), so the CPU worker
+        # must not add a static Intel nodeAffinity exclusion.
+        docs = render(
+            "--set", "worker.enabled=true", "--set", "worker.gpuVendors={intel}"
+        )
         cpu = next(
             doc
             for doc in docs
             if doc["kind"] == "DaemonSet"
             and doc["metadata"]["name"] == "gpustack-worker"
         )
-        affinity = cpu["spec"]["template"]["spec"]["affinity"].get("nodeAffinity")
-        if affinity is None:
-            return []
-        terms = affinity["requiredDuringSchedulingIgnoredDuringExecution"][
-            "nodeSelectorTerms"
-        ]
-        # Every term is one NotIn expression: terms are alternatives.
-        assert all(len(t["matchExpressions"]) == 1 for t in terms)
-        exprs = [t["matchExpressions"][0] for t in terms]
-        assert all(e["operator"] == "NotIn" for e in exprs)
-        return [(e["key"], e["values"][0]) for e in exprs]
-
-    def test_the_cpu_worker_keeps_off_the_intel_nodes(self):
-        # The operator may not label an Intel node acceleratable, in which case
-        # the CPU worker would also select it and fight the Intel worker.
-        assert self._cpu_worker_avoided_labels(
-            "--set", "worker.gpuVendors={intel}"
-        ) == [("feature.node.kubernetes.io/pci-03_8086.present", "true")]
-
-    def test_the_cpu_worker_keeps_off_the_nodes_of_a_custom_intel_selector(self):
-        # A node is kept off only if it matches every label: one term per key.
-        assert sorted(
-            self._cpu_worker_avoided_labels(
-                "--set",
-                "worker.gpuVendors={intel}",
-                "--set-string",
-                r"worker.intel.nodeSelector.intel\.feature\.node\.kubernetes\.io/gpu=true",
-                "--set-string",
-                "worker.intel.nodeSelector.zone=a",
-            )
-        ) == [
-            ("intel.feature.node.kubernetes.io/gpu", "true"),
-            ("zone", "a"),
-        ]
-
-    def test_the_cpu_worker_is_not_restricted_without_intel(self):
-        assert (
-            self._cpu_worker_avoided_labels("--set", "worker.gpuVendors={nvidia}") == []
-        )
+        assert "nodeAffinity" not in cpu["spec"]["template"]["spec"]["affinity"]
 
     def test_non_intel_vendors_do_not_render_intel_nfd_rule(self):
         docs = render(
@@ -1616,6 +1619,17 @@ class TestGuards:
             "worker.gpuVendors={intel}",
             "--set-string",
             f"worker.intel.injectionPolicy={policy}",
+        )
+        assert "worker.intel.injectionPolicy must be one of Env, Auto or KDP" in error
+
+    def test_refuses_a_falsy_non_string_intel_injection_policy(self):
+        error = render_error(
+            "--set",
+            "worker.enabled=true",
+            "--set",
+            "worker.gpuVendors={intel}",
+            "--set",
+            "worker.intel.injectionPolicy=false",
         )
         assert "worker.intel.injectionPolicy must be one of Env, Auto or KDP" in error
 
