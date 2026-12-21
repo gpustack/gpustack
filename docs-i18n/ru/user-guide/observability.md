@@ -371,8 +371,9 @@ curl http://<gpustack_server_host>:<gpustack_server_port>/v2/metrics/default-con
 | gpustack:cluster                            | Info  | Информация о кластере (идентификатор, имя, поставщик).                     |
 | gpustack:cluster_status                     | Gauge | Статус кластера (с меткой состояния).                            |
 | gpustack:model                              | Info  | Информация о модели (идентификатор, имя, время выполнения, источник, категория).      |
-| gpustack:model_desired_instances            | Gauge | Желаемое количество экземпляров модели.                            |
-| gpustack:model_running_instances            | Gauge | Количество запущенных экземпляров модели.                            |
+| gpustack:model_desired_instances            | Gauge | Суммарное целевое число экземпляров всех ролей. При остановке равно нулю. |
+| gpustack:model_running_instances            | Gauge | Число работающих экземпляров, включая маршрутизаторы и экземпляры, завершающие обработку запросов. |
+| gpustack:model_unready_instances            | Gauge | Сумма недостающих готовых экземпляров по всем ролям. |
 | gpustack:model_instance_status              | Gauge | Статус каждого экземпляра модели (с меткой состояния).             |
 | gpustack:model_instance_restart_count       | Gauge | Счётчик перезапуска экземпляра модели.                                 |
 | gpustack:model_instance_latest_restart_time | Gauge | Моделируйте время последнего перезапуска экземпляра в секундах с меткой времени Unix. |

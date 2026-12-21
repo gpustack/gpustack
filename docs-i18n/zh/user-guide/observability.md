@@ -371,8 +371,9 @@ curl http://<gpustack_server_host>:<gpustack_server_port>/v2/metrics/default-con
 | gpustack:cluster | Info | 集群信息（ID、名称、提供商）。 |
 | gpustack:cluster_status | Gauge | 集群状态（包含 state 标签）。 |
 | gpustack:model | Info | 模型信息（ID、名称、运行时、来源、类别）。 |
-| gpustack:model_desired_instances | Gauge | 期望的模型实例数量。 |
-| gpustack:model_running_instances | Gauge | 运行中的模型实例数量。 |
+| gpustack:model_desired_instances | Gauge | 各角色的期望实例数之和，部署停止时为 0。 |
+| gpustack:model_running_instances | Gauge | 运行中的实例数，包括路由实例和正在排空请求的实例。 |
+| gpustack:model_unready_instances | Gauge | 各角色的就绪实例缺口之和。某一角色多出的实例不会抵消其他角色的缺口。 |
 | gpustack:model_instance_status | Gauge | 每个模型实例的状态（包含 state 标签）。 |
 | gpustack:model_instance_restart_count | Gauge | 模型实例重启次数。 |
 | gpustack:model_instance_latest_restart_time | Gauge | 模型实例最近重启时间，以 Unix 时间戳秒数表示。 |

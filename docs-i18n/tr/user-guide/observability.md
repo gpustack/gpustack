@@ -371,8 +371,9 @@ Bu ölçümler, metrics_config.yaml'da tanımlandığı gibi çeşitli çalışm
 | gpustack:cluster                            | Info  | Küme bilgisi (kimlik, ad, sağlayıcı).                     |
 | gpustack:cluster_status                     | Gauge | Küme durumu (durum etiketiyle).                            |
 | gpustack:model                              | Info  | Model bilgisi (kimlik, ad, çalışma zamanı, kaynak, kategori).      |
-| gpustack:model_desired_instances            | Gauge | İstenilen model örneği sayısı.                            |
-| gpustack:model_running_instances            | Gauge | Çalışan model örneklerinin sayısı.                            |
+| gpustack:model_desired_instances            | Gauge | Tüm rollerin toplam hedef örnek sayısı. Dağıtım durdurulduğunda sıfırdır. |
+| gpustack:model_running_instances            | Gauge | Yönlendiriciler ve mevcut isteklerini tamamlayan örnekler dahil çalışan örnek sayısı. |
+| gpustack:model_unready_instances            | Gauge | Her rol için hesaplanan hazır örnek açığının toplamı. |
 | gpustack:model_instance_status              | Gauge | Her model örneğinin durumu (durum etiketiyle).             |
 | gpustack:model_instance_restart_count       | Gauge | Model örneği yeniden başlatma sayısı.                                 |
 | gpustack:model_instance_latest_restart_time | Gauge | Unix zaman damgası saniyesi olarak model örneği en son yeniden başlatma süresi. |

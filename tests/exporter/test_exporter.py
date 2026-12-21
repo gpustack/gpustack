@@ -18,7 +18,12 @@ from gpustack.schemas.cache_services import (
     CacheServiceStateEnum,
 )
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
-from gpustack.schemas.models import ModelInstanceStateEnum, PDModeEnum
+from gpustack.schemas.models import (
+    ModelInstanceStateEnum,
+    PDModeEnum,
+    RoleSpec,
+    RoleStatus,
+)
 from gpustack.schemas.workers import WorkerStateEnum
 
 
@@ -751,6 +756,59 @@ def _pd_model(mode, **overrides):
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "replicas, running, targets, ready, expected",
+    [
+        # Replica counts on ordinary deployments are already instance counts.
+        (3, 2, (), (), (3, 1)),
+        (1, 2, (), (), (1, 0)),
+        (0, 1, (), (), (0, 0)),
+        (1, 3, (1, 1, 1), (1, 1, 1), (3, 0)),
+        (1, 5, (3, 1, 1), (3, 1, 1), (5, 0)),
+        # Extra or draining prefill members cannot cover a missing decoder.
+        (1, 3, (1, 1, 1), (2, 0, 1), (3, 1)),
+        (1, 3, (1, 1, 1), (1, 0, 1), (3, 1)),
+        # The spec is authoritative before status arrives and during a resize.
+        (1, 0, (1, 1, 1), (), (3, 3)),
+        (1, 3, (2, 1, 1), (1, 1, 1), (4, 1)),
+        (0, 2, (2, 1, 1), (1, 1, 0), (0, 0)),
+    ],
+)
+async def test_model_instance_counts(replicas, running, targets, ready, expected):
+    names = ("prefill", "decode", "router")
+    model = _pd_model(
+        PDModeEnum.VLLM_NIXL,
+        replicas=replicas,
+        ready_replicas=running,
+        roles=[RoleSpec(name=k, replicas=v) for k, v in zip(names, targets)],
+        role_status={k: RoleStatus(desired=1, ready=v) for k, v in zip(names, ready)}
+        or None,
+    )
+    if not targets:
+        model.disaggregation = None
+    exporter = MetricExporter(SimpleNamespace(metrics_port=10161))
+    with (
+        patch(
+            "gpustack.exporter.exporter.Cluster.all",
+            return_value=[_cluster_with_model(model)],
+        ),
+        patch("gpustack.exporter.exporter.CacheService.all_by_fields", return_value=[]),
+    ):
+        metrics = await exporter._collect_metrics(session=SimpleNamespace())
+
+    desired, unready = expected
+    assert _sample_value(metrics, "gpustack:model_desired_instances") == desired
+    assert _sample_value(metrics, "gpustack:model_running_instances") == running
+    assert _sample_value(metrics, "gpustack:model_unready_instances") == unready
+    role_counts = next(
+        m for m in metrics if m.name == "gpustack:model_role_desired_instances"
+    )
+    assert {s.labels["role"]: s.value for s in role_counts.samples} == {
+        k: v if replicas else 0 for k, v in zip(names, targets)
+    }
 
 
 @pytest.mark.asyncio

@@ -367,8 +367,9 @@ curl http://<gpustack_server_host>:<gpustack_server_port>/v2/metrics/default-con
 | gpustack:cluster | Info | クラスター情報（ID、名前、プロバイダー）。 |
 | gpustack:cluster_status | Gauge | クラスターの状態（state ラベル付き）。 |
 | gpustack:model | Info | モデル情報（ID、名前、ランタイム、ソース、カテゴリー）。 |
-| gpustack:model_desired_instances | Gauge | モデルインスタンスの希望数。 |
-| gpustack:model_running_instances | Gauge | 実行中のモデルインスタンス数。 |
+| gpustack:model_desired_instances | Gauge | 全ロールの目標インスタンス数の合計。停止時は 0。 |
+| gpustack:model_running_instances | Gauge | ルーターとドレイン中のインスタンスを含む実行中のインスタンス数。 |
+| gpustack:model_unready_instances | Gauge | ロールごとに算出した準備完了インスタンスの不足数の合計。 |
 | gpustack:model_instance_status | Gauge | 各モデルインスタンスの状態（state ラベル付き）。 |
 | gpustack:model_instance_restart_count | Gauge | モデルインスタンスの再起動回数。 |
 | gpustack:model_instance_latest_restart_time | Gauge | モデルインスタンスの最終再起動時刻（Unix タイムスタンプ、秒）。 |

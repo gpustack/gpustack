@@ -1,7 +1,7 @@
 import asyncio
 import re
 from time import monotonic
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, generate_latest
@@ -63,6 +63,21 @@ def _runtime_source_labels(source) -> dict:
     if source.attempt is not None:
         labels["component_attempt"] = str(source.attempt)
     return labels
+
+
+def _role_instance_counts(model: Model) -> Dict[str, Tuple[int, int]]:
+    """Return effective desired and ready counts for each configured role."""
+    # For role-based deployments replicas switches the whole group on or off.
+    # Role status can lag a resize or be absent until the first reconciliation.
+    statuses = getattr(model, "role_status", None) or {}
+    counts = {}
+    for role in getattr(model, "roles", None) or []:
+        status = statuses.get(role.name)
+        counts[role.name] = (
+            role.replicas if model.replicas else 0,
+            status.ready if status else 0,
+        )
+    return counts
 
 
 class MetricExporter(Collector):
@@ -133,6 +148,11 @@ class MetricExporter(Collector):
         model_running_instances = GaugeMetricFamily(
             metric_name("model_running_instances"),
             "Running instances of the model",
+            labels=model_labels,
+        )
+        model_unready_instances = GaugeMetricFamily(
+            metric_name("model_unready_instances"),
+            "Missing ready instances of the model, summed across roles",
             labels=model_labels,
         )
         model_instance_status = GaugeMetricFamily(
@@ -214,6 +234,7 @@ class MetricExporter(Collector):
             model_info,
             model_desired_instances,
             model_running_instances,
+            model_unready_instances,
             model_instance_status,
             model_instance_restart_count,
             model_instance_latest_restart_time,
@@ -345,25 +366,21 @@ class MetricExporter(Collector):
                     },
                 )
 
-                model_desired_instances.add_metric(
-                    model_label_values,
-                    model.replicas,
-                )
-
+                roles = _role_instance_counts(model)
+                counts = roles.values() or [(model.replicas, model.ready_replicas)]
+                # Surplus instances cannot serve a different role or deployment.
+                desired = sum(target for target, _ in counts)
+                unready = sum(max(target - ready, 0) for target, ready in counts)
+                model_desired_instances.add_metric(model_label_values, desired)
                 model_running_instances.add_metric(
-                    model_label_values,
-                    model.ready_replicas,
+                    model_label_values, model.ready_replicas
                 )
+                model_unready_instances.add_metric(model_label_values, unready)
 
-                for role_name, status in (
-                    getattr(model, "role_status", None) or {}
-                ).items():
-                    model_role_desired.add_metric(
-                        model_label_values + [role_name], status.desired
-                    )
-                    model_role_ready.add_metric(
-                        model_label_values + [role_name], status.ready
-                    )
+                for role_name, (target, ready) in roles.items():
+                    role_labels = model_label_values + [role_name]
+                    model_role_desired.add_metric(role_labels, target)
+                    model_role_ready.add_metric(role_labels, ready)
 
                 disaggregation = getattr(model, "disaggregation", None)
                 if disaggregation:
