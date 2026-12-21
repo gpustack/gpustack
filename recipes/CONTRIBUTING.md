@@ -1,0 +1,143 @@
+# Contribute a deployment recipe
+
+Use one file per weight repository under `recipes/<publisher>/<checkpoint>.yaml`.
+Use lowercase for the path and preserve the repository ID's original spelling
+in model metadata. Run the commands below from the GPUStack repository root
+with [uv](https://docs.astral.sh/uv/) and Make installed.
+
+## Add hardware to an existing checkpoint
+
+Find the exact weight repository in the Model Catalog or the
+[packaged recipes](../gpustack/assets/model-recipes.yaml). Check the repository
+ID, including any quantization suffix. Several checkpoints can share a card.
+
+If the file exists, append to its list or its `profiles` field. Otherwise
+create a file containing a YAML list. GPUStack reuses the existing card and
+hub mappings. A profile that depends solely on a catalog is available only
+when that catalog is active.
+
+Here is a complete example from
+[Qwen3-Coder-Next](qwen/qwen3-coder-next.yaml). The first line enables
+completion and validation in editors that support the YAML language server.
+
+```yaml
+# yaml-language-server: $schema=../schema.json
+- backend: vLLM
+  quantization: bf16
+  hardware: [810e, m890]       # Both devices use the same launch settings.
+  gpu_count: 4                # Cards on one worker.
+  backend_parameters:
+    - --tensor-parallel-size=4  # Split the model across all four cards.
+    - --enforce-eager
+```
+
+Use [hardware.yaml](hardware.yaml) to look up device IDs. Add a separate
+list entry when a different device needs different parameters. See
+[Qwen3-8B](qwen/qwen3-8b.yaml) for a file with two backends.
+
+GPUStack accepts one maintained profile per checkpoint, backend and hardware
+matcher. Changing only the number of cards does not create another slot.
+If an upstream recipe covers the same combination, the build logs the
+overlap and uses the upstream launch. Check the generated diff to confirm
+your contribution takes effect.
+
+## Add a new checkpoint
+
+For a model without a catalog or upstream card, inspect the public repository
+once and save a reviewed metadata snapshot alongside its profiles.
+
+```bash
+scratch=$(mktemp -d)
+uv run python hack/import_recipes.py --inspect-model Qwen/Qwen3-4B \
+  --icon-dir "$scratch/icons" > "$scratch/qwen3-4b.yaml"
+```
+
+Use `--model-source model_scope` for a native ModelScope repository. For a
+Hugging Face checkpoint, optionally supply `--modelscope-id publisher/checkpoint`.
+The inspector checks the public file listing for weights, reads the config
+and compares the architecture fingerprint and quantization of a proposed
+mirror. These checks cannot establish that two sets of weights are identical.
+Confirm the repository, mirror, license and category before publishing.
+
+Keep the generated `model` metadata and fill in the `profiles` list with at
+least one launch. Store the result under the lowercased repository path.
+Preserve `first_synced_at` when refreshing metadata. Builds use this snapshot
+offline. If the catalog or upstream adds the same checkpoint, its metadata
+takes precedence. Review hub conflicts and convert the file to a list when
+the existing card can own the profiles.
+
+### Review the catalog card
+
+Edit the generated `model` fields before adding a standalone checkpoint. The
+build uses the same card formatter as the upstream recipes.
+
+- Set `title` if the checkpoint name needs a display label. Replace the
+  generated architecture summary in `description` with a concise description
+  of the model's purpose when a better one is available.
+- `parameters` and `active_parameters` are **counts**. The inspector recognizes
+  unambiguous names such as `30B-A3B` and falls back to hub tensor counts.
+  Confirm the published values, especially for quantized and MoE checkpoints.
+- `context_length` is the model's context in tokens. The inspector checks the
+  text configuration and supported RoPE scaling. Review this against the
+  published limit. A launch may choose a smaller window. The build generates
+  the context tag. Use `capabilities` for labels such as `vision`, `tools`
+  and `reasoning`. Check vision hints and add other supported labels explicitly.
+- `icon` points under `/static/catalog_icons/`. Inspection reuses packaged
+  logos. With `--icon-dir`, missing Hugging Face provider icons are staged
+  under `providers/` there. Check the image and its usage terms, then copy
+  approved files to `static/catalog_icons/providers/` and commit them with
+  the profile. For a native ModelScope model, choose a local logo explicitly
+  if the catalog lacks one. Omit unknown fields instead of guessing.
+
+## Launch and validation
+
+Each entry describes one worker. Omit `backend_version` when the latest
+packaged Runner for each target device meets the launch requirements.
+Use a PEP 440 constraint only when the launch needs a different version.
+The build checks that a packaged Runner is available on each target device.
+GPUStack selects the highest available version that satisfies the constraint.
+
+Match the card count to the parallelism flags. Recipe Builder derives the strategy
+and parallel degrees from the launch flags. Do not supply a display name or infer
+latency or throughput goals from card count. Use `--flag=value` for flags
+with values. Leave host, port, model paths, hub selection and credentials to the
+deployment. Review any requirement to run remote model code separately.
+
+For vLLM-Omni, use `backend: vLLM` and include `--omni`. Check that the
+Runner for the target device ships the required `vllm-omni` dependency.
+Use the pipeline's bundled default when it matches the requested deploy
+config. For multi-stage models, check device assignments before adding
+parallelism flags. Several stages can share a single device. If the stages
+use different devices, name the bundled file with `--deploy-config` so the
+build can check the card count against the scheduler's platform settings.
+PPU Omni launches require the HGGC 13.0 vLLM 0.33.0 image with the Omni
+package. Pull the refreshed image on workers that cached the same tag
+without Omni.
+
+## Check and submit
+
+```bash
+make build-recipes
+uv run pytest tests/hack/test_maintained_recipes.py
+git diff -- gpustack/assets/model-recipes.yaml recipes/schema.json
+```
+
+The offline build uses the checked-in upstream snapshot. Both
+`make build-recipes` and `make sync-recipes` generate [schema.json](schema.json)
+from the profile types and hardware IDs when writing the packaged document.
+Deleting a source file withdraws its profiles on the next build.
+Leave upstream refreshes to a separate change.
+
+Commit the source YAML and the rebuilt `gpustack/assets/model-recipes.yaml`.
+Include `recipes/schema.json` if it changed. Open a pull request against
+`gpustack/gpustack` on `main`. In the description, include:
+
+- The exact weight repository and the hardware coverage this adds.
+- The device model, card count, backend version and Runner image you tested.
+- Whether the model started and served a sample request. If you only ran the
+  offline checks, say which hardware still needs testing.
+- Any required remote code, model access restrictions or known limitations.
+
+CI checks the build, Runner compatibility and rendering for both catalogs.
+The UI labels these configurations as provided by GPUStack. Real hardware
+verification requires deploying on the listed devices.

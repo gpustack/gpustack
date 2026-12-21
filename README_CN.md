@@ -222,6 +222,8 @@ curl http://your_gpustack_server_url/v1/chat/completions \
 
 如果您有兴趣为 GPUStack 做贡献，请阅读 [贡献指南](https://github.com/gpustack/gpustack/blob/main/docs/contributing.md)。
 
+想为模型增加硬件支持？请参阅[部署配方贡献指南](https://github.com/gpustack/gpustack/blob/main/recipes/CONTRIBUTING.md)。
+
 感谢所有为 GPUStack 做出贡献的开发者！
 
 <a href="https://github.com/gpustack/gpustack/graphs/contributors">
