@@ -40,7 +40,9 @@ async def test_cold_fleet_queries_once_and_warm_list_and_watch_share_entries(
     query, monkeypatch
 ):
     cache = server_cache.cache
+    read = AsyncMock(wraps=cache.multi_get)
     publish = AsyncMock(wraps=cache.multi_set)
+    monkeypatch.setattr(cache, "multi_get", read)
     monkeypatch.setattr(cache, "multi_set", publish)
     workers = range(1, 1001)
     result = await allocations.get_workers_allocated(iter(workers))
@@ -48,6 +50,9 @@ async def test_cold_fleet_queries_once_and_warm_list_and_watch_share_entries(
     assert all(value == Allocated(ram=0, vram={}) for value in result.values())
     query.assert_awaited_once()
     publish.assert_awaited_once()
+    read.assert_awaited_once()
+    assert read.await_args.kwargs["timeout"] == 0
+    assert publish.await_args.kwargs["timeout"] == 0
     assert len(publish.await_args.args[0]) == 1000
     assert publish.await_args.kwargs["ttl"] == envs.SERVER_CACHE_TTL_SECONDS
     assert await allocations.get_workers_allocated(workers) == result
@@ -106,7 +111,9 @@ async def test_only_misses_are_loaded_and_only_requested_workers_are_returned(qu
 
 
 @pytest.mark.asyncio
-async def test_overlapping_requests_share_in_flight_reads(query):
+async def test_overlapping_requests_share_in_flight_reads(query, monkeypatch):
+    reads = AsyncMock(wraps=server_cache.cache.multi_get)
+    monkeypatch.setattr(server_cache.cache, "multi_get", reads)
     started = asyncio.Event()
     resume = asyncio.Event()
 
@@ -121,6 +128,7 @@ async def test_overlapping_requests_share_in_flight_reads(query):
     await asyncio.wait_for(started.wait(), 2)
     second = asyncio.create_task(allocations.get_workers_vram_allocated([2, 1, 4]))
     watch = asyncio.create_task(allocations.get_worker_allocated(3))
+    await asyncio.sleep(0)
     try:
         # A disjoint page can finish while the first database read is blocked.
         other = await asyncio.wait_for(allocations.get_workers_vram_allocated([5]), 2)
@@ -131,6 +139,8 @@ async def test_overlapping_requests_share_in_flight_reads(query):
     _, gpu, worker = await asyncio.wait_for(asyncio.gather(first, second, watch), 2)
     assert gpu == {1: {}, 2: {}, 4: {}}
     assert worker == Allocated(ram=0, vram={})
+    # Only the three lists need a batch lookup. The watch reuses its entry.
+    assert reads.await_count == 3
     assert query.await_count == 3
     assert list(query.await_args.args[0].compile().params.values()) == [[4]]
 
