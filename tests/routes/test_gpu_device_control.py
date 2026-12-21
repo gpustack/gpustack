@@ -179,6 +179,11 @@ def gpu_api(monkeypatch):
     monkeypatch.setattr(
         gpu_devices, "_lookup_vram_allocated", AsyncMock(return_value={})
     )
+
+    async def _batch_vram(worker_ids):
+        return {wid: {} for wid in worker_ids}
+
+    monkeypatch.setattr(gpu_devices, "get_workers_vram_allocated", _batch_vram)
     monkeypatch.setattr(gpu_devices, "_publish_gpu_device_update", AsyncMock())
     monkeypatch.setattr(WorkerService, "update", _update_worker)
     monkeypatch.setattr(WorkerService, "batch_update", _batch_update)
@@ -651,7 +656,7 @@ def test_list_gpus_filtered_only_loads_vram_for_returned_page_workers(
         requested_worker_sets.append(ids)
         return {wid: {} for wid in ids}
 
-    monkeypatch.setattr(gpu_devices, "_lookup_vram_allocated_batch", _recording_lookup)
+    monkeypatch.setattr(gpu_devices, "get_workers_vram_allocated", _recording_lookup)
 
     # Zero-match filter must not query allocated VRAM for any worker.
     empty_resp = gpu_api.client.get("/v2/gpu-devices?label=tier=does-not-exist")
