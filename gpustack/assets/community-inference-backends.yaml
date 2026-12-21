@@ -110,8 +110,23 @@
   - --max-request-tokens
   - --max-running-requests
   - --max-queued-requests
-  default_version: 0.2.3-cuda
+  default_version: 0.2.5-cuda
   version_configs:
+    0.2.5-cuda:
+      image_name: omnijev/flide:0.2.5
+      run_command: serve --model "{{model_path}}" --host 0.0.0.0 --port {{port}} --name
+        "{{model_name}}"
+      custom_framework: cuda
+    0.2.5-cu126:
+      image_name: omnijev/flide:0.2.5-cu126
+      run_command: serve --model "{{model_path}}" --host 0.0.0.0 --port {{port}} --name
+        "{{model_name}}"
+      custom_framework: cuda
+    0.2.5-rocm:
+      image_name: omnijev/flide:0.2.5-rocm
+      run_command: serve --model "{{model_path}}" --host 0.0.0.0 --port {{port}} --name
+        "{{model_name}}"
+      custom_framework: rocm
     0.2.3-cuda:
       image_name: omnijev/flide:0.2.3
       run_command: serve --model "{{model_path}}" --host 0.0.0.0 --port {{port}} --name
@@ -386,7 +401,7 @@
 
     '
   health_check_path: /v1/health
-  default_version: 26.7.0-cuda
+  default_version: 26.8.0-cuda
   default_run_command: --model {{model_path}} --port {{port}} --served-model-name
     {{model_name}}
   default_env:
@@ -418,7 +433,6 @@
   - --device-graph-capture
   - --data-parallel-degree
   - --ep-size
-  - --pipeline-role
   - --enable-structured-output
   - --structured-output-backend
   - --tool-parser
@@ -439,6 +453,21 @@
   - --use-vendor-blas
   - --pretty-print-config
   version_configs:
+    26.8.0-cuda:
+      image_name: modular/max-nvidia-full:26.8.0
+      run_command: --model {{model_path}} --port {{port}} --served-model-name {{model_name}}
+        --devices gpu:all
+      custom_framework: cuda
+    26.8.0-rocm:
+      image_name: modular/max-amd:26.8.0
+      run_command: --model {{model_path}} --port {{port}} --served-model-name {{model_name}}
+        --devices gpu:all
+      custom_framework: rocm
+    26.8.0-cpu:
+      image_name: modular/max-nvidia-base:26.8.0
+      run_command: --model {{model_path}} --port {{port}} --served-model-name {{model_name}}
+        --devices cpu
+      custom_framework: cpu
     26.7.0-cuda:
       image_name: modular/max-nvidia-full:26.7.0
       run_command: --model {{model_path}} --port {{port}} --served-model-name {{model_name}}
@@ -471,12 +500,15 @@
       custom_framework: cpu
   framework_index_map:
     cuda:
+    - 26.8.0-cuda
     - 26.7.0-cuda
     - 26.6.0-cuda
     rocm:
+    - 26.8.0-rocm
     - 26.7.0-rocm
     - 26.6.0-rocm
     cpu:
+    - 26.8.0-cpu
     - 26.7.0-cpu
     - 26.6.0-cpu
   is_built_in: false
