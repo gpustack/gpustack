@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from pydantic import BaseModel, field_validator
 from sqlalchemy import insert, text
 from sqlalchemy.ext.asyncio import AsyncConnection
-from sqlmodel import or_
+from sqlmodel import or_, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
@@ -68,6 +68,12 @@ gateway_metrics_buffer: Dict[str, "ModelUsageMetrics"] = {}
 # Raw per-report metrics retained for ``model_usage_details`` audit rows.
 # Unlike ``gateway_metrics_buffer``, entries are not aggregated.
 gateway_details_buffer: List["ModelUsageMetrics"] = []
+# ``report_id`` of every report this process has accepted and not yet seen
+# written: the ones held in ``gateway_details_buffer`` plus the ones a flush
+# has drained but whose write has not resolved. Kept beside the buffer and
+# guarded by the same lock. Only reports that carry an id are in it, so a
+# plugin that predates the field costs nothing.
+gateway_details_report_ids: Set[str] = set()
 # Single lock guarding both rollup and details buffers; ingest writes
 # them together, so they must be drained together too.
 gateway_buffers_lock = asyncio.Lock()
@@ -79,6 +85,13 @@ gateway_buffers_lock = asyncio.Lock()
 _MISSING_ROUTE_ID_WARN_INTERVAL_SECONDS = 60.0
 _missing_route_id_last_warned_at: float = 0.0
 _missing_route_id_suppressed: int = 0
+
+# Throttle state for the "duplicate report_id" warning, on the same terms as
+# the one above: a plugin that retries a whole batch floods one warning per
+# report, and the count is what an operator needs rather than the lines.
+_DUPLICATE_REPORT_WARN_INTERVAL_SECONDS = 60.0
+_duplicate_report_last_warned_at: float = 0.0
+_duplicate_report_suppressed: int = 0
 
 
 # Maximum UnixMilli representable across all IANA timezone offsets (UTC-12 to
@@ -126,6 +139,11 @@ class ModelUsageMetrics(BaseModel):
     # there is an id to quote. Not unique per row: a fallback pass is an
     # internal redirect of one downstream request and reports twice.
     request_id: Optional[str] = None
+    # The plugin's identity for this report: the SHA-256 hex of the report
+    # marshalled without this field, so a retried batch carries the same
+    # value. The one field a report is deduplicated on. ``None`` from a plugin
+    # that predates it, and then the report is never deduplicated.
+    report_id: Optional[str] = None
     # The request's URI path as the proxy saw it (``/v1/chat/completions``).
     # The fact ``operation`` is classified from: a report carrying a path but
     # no operation gets one derived on ingest, and a path the enum does not
@@ -208,6 +226,36 @@ def _bounded_reported_id(value: Optional[str], field: str) -> Optional[str]:
         _MAX_REPORTED_ID_CHARS,
     )
     return None
+
+
+# Width of the ``report_id`` column. The plugin sends a SHA-256 hex, which is
+# exactly this wide; anything longer cannot be stored, and a rejected insert
+# is not one lost row: ``flush_gateway_metrics`` re-buffers the whole batch on
+# failure, so an oversized id would fail every later flush too and usage would
+# stop persisting for good.
+_MAX_REPORT_ID_CHARS = 64
+
+
+def _bounded_report_id(value: Optional[str]) -> Optional[str]:
+    """The report's dedup id, or ``None`` when it cannot serve as one.
+
+    Dropped rather than truncated: a shortened hash is not a value anyone can
+    reconcile against the plugin's own log, while an absent one costs only the
+    dedup guarantee for that single report. An empty string is absent for the
+    same reason — it is a value like any other, and every report carrying one
+    would collide with the others in the unique index.
+    """
+    if not value:
+        return None
+    if len(value) > _MAX_REPORT_ID_CHARS:
+        logger.warning(
+            "Gateway usage report carried a report_id of %d characters, over "
+            "the %d the column holds; storing it as absent.",
+            len(value),
+            _MAX_REPORT_ID_CHARS,
+        )
+        return None
+    return value
 
 
 # ``ttft_ms`` is an ``Integer`` column, which is 32-bit on all four supported
@@ -476,6 +524,55 @@ def operation_from_path(
     return None
 
 
+# Bound parameters per statement: a batch can hold up to the endpoint's 1000
+# reports, and the ids are looked up in one IN query per chunk.
+_REPORT_ID_LOOKUP_CHUNK_SIZE = 500
+
+
+async def _committed_report_ids(report_ids: Set[str]) -> Set[str]:
+    """Which of ``report_ids`` a committed ``model_usage_details`` row carries.
+
+    Only the hot table is read. The archiver moves a row to
+    ``model_usage_details_archive`` once its retention window opens (13 months
+    by default), while a report is retried within seconds of its first
+    attempt, so a retry cannot arrive after the row it duplicates has left the
+    hot table.
+
+    A database that cannot be read yields an empty set rather than failing the
+    report: the unique index still refuses a duplicate row, and the failed
+    write re-buffers the batch through this same lookup on the next flush.
+    """
+    if not report_ids:
+        return set()
+    ids = list(report_ids)
+    committed: Set[str] = set()
+    try:
+        async with async_session() as session:
+            for start in range(0, len(ids), _REPORT_ID_LOOKUP_CHUNK_SIZE):
+                chunk = ids[start : start + _REPORT_ID_LOOKUP_CHUNK_SIZE]
+                rows = (
+                    await session.exec(
+                        select(ModelUsageDetails.report_id).where(
+                            ModelUsageDetails.report_id.in_(chunk)
+                        )
+                    )
+                ).all()
+                # ``session.exec(select(col))`` may yield Row tuples or
+                # scalars depending on driver — normalize to plain strings.
+                committed.update(
+                    row if isinstance(row, str) else row[0] for row in rows
+                )
+    except Exception as e:
+        logger.warning(
+            "Could not look up report ids already recorded (%s: %s); relying "
+            "on the unique index for this batch.",
+            type(e).__name__,
+            e,
+        )
+        return set()
+    return committed
+
+
 async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
     # Validate and normalize the complete batch before mutating shared buffers
     # so a failure on any item cannot leave partial updates behind and cause
@@ -489,8 +586,28 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
     # gateway doesn't flood logs.
     missing_route_id_count = 0
     missing_route_id_sample: Optional[ModelUsageMetrics] = None
-    prepared: List[Tuple[ModelUsageMetrics, str]] = []
+    duplicate_count = 0
+
+    # Deduplication, first layer: a report repeated inside the batch it
+    # arrived in. The id is normalized up front so everything below only ever
+    # sees a storable one.
+    batch_report_ids: Set[str] = set()
+    unique: List[Tuple[ModelUsageMetrics, Optional[str]]] = []
     for incoming in metrics:
+        report_id = _bounded_report_id(incoming.report_id)
+        if report_id is not None:
+            if report_id in batch_report_ids:
+                duplicate_count += 1
+                continue
+            batch_report_ids.add(report_id)
+        unique.append((incoming, report_id))
+
+    # Third layer, before the lock: what this process already wrote. The
+    # lookup is IO and the lock guards buffers only, so it runs here.
+    committed_report_ids = await _committed_report_ids(batch_report_ids)
+
+    prepared: List[Tuple[ModelUsageMetrics, str]] = []
+    for incoming, report_id in unique:
         if incoming.model_route_id is None:
             missing_route_id_count += 1
             if missing_route_id_sample is None:
@@ -500,6 +617,7 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
         # and the caller's instance must remain untouched. Only the first
         # detail in each bucket needs a separate copy for the rollup.
         detail = incoming.model_copy()
+        detail.report_id = report_id
         _sanitize_image_units(detail)
         # Tags are caller-controlled text, so they are bounded here, before
         # either buffer holds the row: the details buffer's cap counts
@@ -520,6 +638,19 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
 
     async with gateway_buffers_lock:
         for detail, key in prepared:
+            report_id = detail.report_id
+            if report_id is not None:
+                # Second layer: a report this process has accepted and not yet
+                # seen written — buffered, or drained by a flush whose write
+                # has not resolved. A duplicate is dropped before the rollup
+                # aggregates it, so neither buffer counts it twice.
+                if (
+                    report_id in committed_report_ids
+                    or report_id in gateway_details_report_ids
+                ):
+                    duplicate_count += 1
+                    continue
+                gateway_details_report_ids.add(report_id)
             gateway_details_buffer.append(detail)
             existing = gateway_metrics_buffer.get(key)
             if existing is None:
@@ -532,6 +663,7 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
                 _merge_rollup(existing, detail)
         _trim_details_buffer_locked()
         _maybe_warn_missing_route_id(missing_route_id_count, missing_route_id_sample)
+        _maybe_warn_duplicate_reports(duplicate_count)
 
 
 def _merge_rollup(rollup: ModelUsageMetrics, incoming: ModelUsageMetrics) -> None:
@@ -562,7 +694,13 @@ def _trim_details_buffer_locked() -> None:
     overflow = len(gateway_details_buffer) - cap
     if overflow <= 0:
         return
+    dropped = gateway_details_buffer[:overflow]
     del gateway_details_buffer[:overflow]
+    # The dropped rows were never written, so their ids stop counting as
+    # recorded here: a retry of one of them has to be accepted again.
+    gateway_details_report_ids.difference_update(
+        metric.report_id for metric in dropped if metric.report_id
+    )
     logger.warning(
         "gateway_details_buffer exceeded cap (%d); dropped %d oldest detail "
         "rows. Likely cause: persistent flush failure to model_usage_details.",
@@ -611,6 +749,32 @@ def _maybe_warn_missing_route_id(
         )
 
 
+def _maybe_warn_duplicate_reports(batch_duplicates: int) -> None:
+    """Emit at most one 'duplicate report_id' warning per interval.
+
+    Accumulates the suppressed count across batches and flushes it the next
+    time the interval has elapsed, so a plugin retrying a batch shows up as
+    one log line per minute with the running total rather than one per report.
+    Caller must hold ``gateway_buffers_lock``.
+    """
+    global _duplicate_report_last_warned_at, _duplicate_report_suppressed
+    if batch_duplicates <= 0:
+        return
+    _duplicate_report_suppressed += batch_duplicates
+    now = time.monotonic()
+    if now - _duplicate_report_last_warned_at < _DUPLICATE_REPORT_WARN_INTERVAL_SECONDS:
+        return
+    total = _duplicate_report_suppressed
+    _duplicate_report_last_warned_at = now
+    _duplicate_report_suppressed = 0
+    logger.warning(
+        "Dropped %d gateway usage report(s) in the last ~%ds whose report_id "
+        "was already recorded.",
+        total,
+        int(_DUPLICATE_REPORT_WARN_INTERVAL_SECONDS),
+    )
+
+
 async def flush_gateway_metrics():
     async with gateway_buffers_lock:
         if not gateway_metrics_buffer and not gateway_details_buffer:
@@ -619,6 +783,9 @@ async def flush_gateway_metrics():
         pending_details = list(gateway_details_buffer)
         gateway_metrics_buffer.clear()
         gateway_details_buffer.clear()
+        pending_report_ids = {
+            metric.report_id for metric in pending_details if metric.report_id
+        }
 
     try:
         await store_usage_metrics(list(pending_rollups.values()), pending_details)
@@ -647,6 +814,24 @@ async def flush_gateway_metrics():
             _trim_details_buffer_locked()
         if not isinstance(e, Exception):
             raise
+    else:
+        await _release_report_ids(pending_report_ids)
+
+
+async def _release_report_ids(report_ids: Set[str]) -> None:
+    """Stop treating ``report_ids`` as recorded by this process.
+
+    Called only after a successful write: the committed rows are what the next
+    lookup finds. The ids outlive the drain deliberately -- while the write is
+    in flight the row is neither in the buffer nor in the database, and a
+    report that arrives again in that window is still a duplicate. A failed
+    write leaves them registered, because the failure path restores the
+    drained details to the buffer without re-aggregating them.
+    """
+    if not report_ids:
+        return
+    async with gateway_buffers_lock:
+        gateway_details_report_ids.difference_update(report_ids)
 
 
 async def flush_gateway_metrics_to_db():
@@ -1354,6 +1539,10 @@ async def store_usage_metrics(
                             # check it against, so the only handling is the range
                             # bounds below.
                             "ttft_ms": _bounded_ttft_ms(metric.ttft_ms),
+                            # The dedup id ingest recognized this report by;
+                            # the unique index is what enforces it at the
+                            # database, so the row has to carry it.
+                            "report_id": metric.report_id,
                             "request_id": _bounded_reported_id(
                                 metric.request_id, "request_id"
                             ),

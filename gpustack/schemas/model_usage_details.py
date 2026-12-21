@@ -2,7 +2,7 @@ from datetime import date, datetime
 from typing import ClassVar, Dict, Optional
 
 from pydantic import ConfigDict
-from sqlalchemy import JSON, BigInteger, Boolean, Column, Integer, false
+from sqlalchemy import JSON, BigInteger, Boolean, Column, Index, Integer, String, false
 from sqlmodel import Field, SQLModel
 
 from gpustack.mixins import BaseModelMixin
@@ -144,6 +144,16 @@ class ModelUsageDetails(SQLModel, BaseModelMixin, table=True):
     # ``completed_at - started_at``, both of which are already here, and a
     # third number could only be one that disagrees with them.
     ttft_ms: Optional[int] = Field(default=None, sa_column=Column(Integer))
+    # The gateway plugin's identity for one usage report: the SHA-256 hex of
+    # the report marshalled without this field, so a retried batch carries the
+    # same value. Ingest drops a report whose id it has already recorded, which
+    # makes at-least-once delivery produce neither a second audit row nor a
+    # second rollup. NULL when the reporting plugin predates the field — such a
+    # report is never deduplicated, and NULL rows take no part in the unique
+    # index.
+    report_id: Optional[str] = Field(
+        default=None, sa_column=Column(String(64), nullable=True)
+    )
     # Envoy's ``x-request-id``, which is what makes it the right column to key
     # an audit lookup on: it exists for every tracked request whatever the
     # endpoint or outcome, and it is the value the Envoy access log already
@@ -182,6 +192,14 @@ class ModelUsageDetails(SQLModel, BaseModelMixin, table=True):
     )
 
     model_config = ConfigDict(protected_namespaces=())
+
+    # Unique so a duplicate that slips past the in-process checks — two ingest
+    # processes racing on one report — fails its INSERT instead of landing a
+    # second row. NULL is exempt on every supported database, so the reports
+    # written before the plugin carried an id stay unconstrained.
+    __table_args__ = (
+        Index("uq_model_usage_details_report_id", "report_id", unique=True),
+    )
 
 
 class ModelUsageDetailsArchive(SQLModel, BaseModelMixin, table=True):
@@ -269,6 +287,14 @@ class ModelUsageDetailsArchive(SQLModel, BaseModelMixin, table=True):
         default=None, sa_column=Column(UTCDateTime(), nullable=True)
     )
     ttft_ms: Optional[int] = Field(default=None, sa_column=Column(Integer))
+    # Mirrors the hot table's dedup id so the two column lists stay identical,
+    # which is what the archiver's bulk ``INSERT ... SELECT`` requires. Not
+    # indexed and not read here: a report is retried within seconds, while a
+    # row only reaches this table months after its retention window opens, so
+    # no retry can arrive after the row it duplicates has been archived.
+    report_id: Optional[str] = Field(
+        default=None, sa_column=Column(String(64), nullable=True)
+    )
     # Indexed here as well as on the hot table. An id a user quotes is most
     # often one from a request old enough to have been archived, so a lookup
     # that only worked before archival would be the wrong half of the feature.

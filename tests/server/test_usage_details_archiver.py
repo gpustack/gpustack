@@ -65,6 +65,17 @@ def test_archive_shape_alignment_passes_for_current_schemas():
     _assert_archive_shape_aligned()
 
 
+def test_archival_starts_with_the_dedup_id_on_both_tables():
+    """``report_id`` is a hot-table column, so it has to be on the archive
+    table too — a hot-only column trips the shape assertion and the leader
+    starts with archival disabled and the hot table growing unbounded."""
+    assert "report_id" in {c.name for c in ModelUsageDetails.__table__.columns}
+    assert "report_id" in {c.name for c in ModelUsageDetailsArchive.__table__.columns}
+
+    _assert_archive_shape_aligned()
+    UsageDetailsArchiver()
+
+
 def test_archive_shape_alignment_includes_all_business_columns():
     """Belt-and-suspenders against silent column loss — call out the columns
     we expect on both sides explicitly so a future schema change can't strip
