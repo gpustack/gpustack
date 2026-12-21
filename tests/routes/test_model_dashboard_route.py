@@ -541,7 +541,7 @@ def test_model_dashboard_selection_filters_real_prometheus_queries(
                 worker_id='1',
             )
 
-        def series(metric, extra=None):
+        def series(metric, extra=None, labels=labels):
             return (
                 metric
                 + '{'
@@ -788,10 +788,10 @@ def _render_dashboard_legend(panel, target, labels, prefix=''):
             pattern = '^' + pattern + '$'
         name = re.sub(
             pattern,
-            lambda match: re.sub(
+            lambda match, rename=options['renamePattern']: re.sub(
                 r'\$(\d+)',
                 lambda group: match[int(group[1])] or '',
-                options['renamePattern'],
+                rename,
             ),
             name,
             count=0 if global_ else 1,
