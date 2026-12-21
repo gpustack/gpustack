@@ -1429,6 +1429,24 @@ class TestWorkerEnvironment:
         assert env.get("NVIDIA_MIG_CONFIG_DEVICES") == "all"
         assert env.get("NVIDIA_MIG_MONITOR_DEVICES") == "all"
 
+    def test_the_denglin_worker_runs_under_the_dlrt_class(self):
+        # Denglin's container runtime handler is registered as the dlrt class,
+        # the operator's vendor identity names it, and it injects the node's
+        # DLML (libdlml.so) into every pod naming the class — the same
+        # injection the operator's denglin device manager relies on. The
+        # worker pod needs that injection to load the detector, so the vendor
+        # carries a runtime class instead of a hostPath library mount.
+        docs = render(
+            "--set", "worker.enabled=true", "--set", "worker.gpuVendors={denglin}"
+        )
+        vendor = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker-denglin"
+        )
+        assert vendor["spec"]["template"]["spec"]["runtimeClassName"] == "dlrt"
+
     def test_the_intel_worker_uses_class_scoped_nfd_rule_by_default(self):
         # NFD's generic pci-8086.present matches Intel NICs (class 02xx) on
         # non-Intel-GPU nodes. By default the chart installs a NodeFeatureRule

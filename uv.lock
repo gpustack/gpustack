@@ -1153,7 +1153,7 @@ requires-dist = [
     { name = "google-genai", specifier = ">=2.34.0,<3" },
     { name = "gpustack-higress-plugins", specifier = "==0.6.0" },
     { name = "gpustack-runner", specifier = "==0.1.34.post7" },
-    { name = "gpustack-runtime", specifier = "==0.2.13" },
+    { name = "gpustack-runtime", specifier = "==0.2.13.post2" },
     { name = "hf-xet", specifier = ">=1.6.0,<2.0.0" },
     { name = "httptools", specifier = ">=0.6.4" },
     { name = "httpx", extras = ["socks"], specifier = ">=0.27.0" },
@@ -1278,7 +1278,7 @@ wheels = [
 
 [[package]]
 name = "gpustack-runtime"
-version = "0.2.13"
+version = "0.2.13.post2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "argcomplete" },
@@ -1293,9 +1293,9 @@ dependencies = [
     { name = "pyzes" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a8/8f/9b24bd1ab7ea492904050d84c22d5b97dd893e93f231f83e34e157b490cb/gpustack_runtime-0.2.13.tar.gz", hash = "sha256:7401a0395ff51b3f519a7ad543b4f7cb838de3d98cf1c4d03714b7b6318b01a6", size = 1772575, upload-time = "2026-12-18T06:46:44.559Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ed/3b/912136ae09ca7b01a4d260ef4f9e965cb9134ab1d1196b1e79dc71265ff2/gpustack_runtime-0.2.13.post2.tar.gz", hash = "sha256:d1ecad397cf1fba398afb526d0279969267da6fc04be9bc2a56d11f4325483bc", size = 1778816, upload-time = "2026-12-22T03:27:23.282Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/10/7f/a21391027b86a20b0fefc67b17bcdeb7c6d262cf9766ca1ce8b2df8d3b21/gpustack_runtime-0.2.13-py3-none-any.whl", hash = "sha256:ba70c7e2cb4be2712d020a3b6988dc4642644e1a79f1d39a24b2336586915274", size = 1553827, upload-time = "2026-12-18T06:46:42.834Z" },
+    { url = "https://files.pythonhosted.org/packages/93/66/06125130b3aa981ec6a3097eb06ffb9bee6a458d5919ef15a61c0e329800/gpustack_runtime-0.2.13.post2-py3-none-any.whl", hash = "sha256:b946abaff2f1d4abf6a21ed0c6cd7313cb659b4934d39e48130e39a71a9ee2cd", size = 1556685, upload-time = "2026-12-22T03:27:21.716Z" },
 ]
 
 [[package]]
