@@ -33,6 +33,7 @@ from gpustack.validation.scheduler import (
     preserve_validation_preferences,
     validation_mode,
 )
+from gpustack.api.auth import is_server_token_principal
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.management_audit import ManagementAudit
 from gpustack.api.exceptions import (
@@ -2885,6 +2886,11 @@ def _entry_cluster_id(
     )
 
 
+def _record_plan_error(plan: DeploymentPlanEntry, message: str) -> None:
+    if message not in plan.errors:
+        plan.errors.append(message)
+
+
 async def _prepare_import_pd_plan(
     session: AsyncSession,
     request: DeploymentImportRequest,
@@ -2909,6 +2915,22 @@ async def _prepare_import_pd_plan(
             **resolve_options,
         )
         entry.pd_preview = resolution
+        if resolution.plan is not None:
+            from gpustack.validation.volume_mounts import (
+                apply_pd_resolution_volume_mount_validation,
+            )
+
+            target_cluster = (
+                await Cluster.one_by_id(session, deployment.cluster_id)
+                if deployment.cluster_id is not None
+                else None
+            )
+            apply_pd_resolution_volume_mount_validation(
+                resolution,
+                deployment,
+                cluster=target_cluster,
+                require_cluster=True,
+            )
         resolution.can_commit = resolution_can_commit(resolution)
         if resolution.can_commit:
             resolution.commit_context = await pd_commit_context(session, stored)
@@ -3077,7 +3099,7 @@ async def _plan_import(
                 **validation,
             )
         except (BadRequestException, NotFoundException) as e:
-            plan.errors.append(e.message)
+            _record_plan_error(plan, e.message)
         items.append(_ImportItem(plan, model_in, existing, pd_draft))
     return items
 
@@ -3714,7 +3736,9 @@ async def _save_worker_metadata(
     such as ``volume_mounts``, ``env``, or ``scaling_schedule``.
     """
     worker = getattr(user, "worker", None)
-    if worker is None or worker.cluster_id != model.cluster_id:
+    if not is_server_token_principal(user) and (
+        worker is None or worker.cluster_id != model.cluster_id
+    ):
         raise ForbiddenException(
             message="A bound Worker in the model's cluster must report metadata."
         )

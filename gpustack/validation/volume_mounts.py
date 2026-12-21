@@ -2,7 +2,7 @@
 
 import posixpath
 import re
-from typing import Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 # Container mount targets reserved by the OS or GPUStack itself.
 FORBIDDEN_MOUNT_PATHS = frozenset(
@@ -10,6 +10,7 @@ FORBIDDEN_MOUNT_PATHS = frozenset(
         "/proc",
         "/sys",
         "/dev",
+        "/gpustack",
         "/var/lib/gpustack",
     }
 )
@@ -259,6 +260,88 @@ def has_configured_volume_mounts(model, *, pd_plan=None) -> bool:
     return False
 
 
+def _extract_plan_role_host_files(pd_plan) -> Dict[str, List[str]]:
+    """Extract per-role required recipe host_files from a PDDeploymentPlan or dict."""
+    if pd_plan is None:
+        return {}
+    mode_spec = (
+        pd_plan.get("mode_spec")
+        if isinstance(pd_plan, dict)
+        else getattr(pd_plan, "mode_spec", None)
+    )
+    if mode_spec is None:
+        return {}
+    mode_roles = (
+        mode_spec.get("roles")
+        if isinstance(mode_spec, dict)
+        else getattr(mode_spec, "roles", None)
+    )
+    result: Dict[str, List[str]] = {}
+    if isinstance(mode_roles, dict):
+        for role_name, role_spec in mode_roles.items():
+            host_files = (
+                role_spec.get("host_files")
+                if isinstance(role_spec, dict)
+                else getattr(role_spec, "host_files", None)
+            )
+            if host_files:
+                result[str(role_name)] = list(host_files)
+    return result
+
+
+def validate_mount_host_file_collisions(
+    mount_paths: Sequence[str],
+    host_files: Sequence[str],
+    *,
+    scope: Optional[str] = None,
+) -> None:
+    """Reject configured container mount paths that collide with required PD host files."""
+    if not mount_paths or not host_files:
+        return
+    normalized_targets = [posixpath.normpath(path) for path in mount_paths]
+    scope_suffix = f" in {scope}" if scope else ""
+    for file_path in host_files:
+        norm_file = posixpath.normpath(file_path)
+        for target in normalized_targets:
+            if _paths_overlap(target, norm_file):
+                raise ValueError(
+                    f"Configured volume mount '{target}'{scope_suffix} conflicts "
+                    f"with required PD recipe host file '{norm_file}'."
+                )
+
+
+def apply_pd_resolution_volume_mount_validation(
+    resolution,
+    deployment,
+    *,
+    cluster,
+    require_cluster: bool = True,
+) -> None:
+    """Validate deployment volume mounts against a resolved PD plan before signing."""
+    if resolution.plan is None:
+        return
+    from gpustack.schemas.pd_mode_resolution import PDResolutionReason
+
+    try:
+        validate_deployment_volume_mounts(
+            deployment,
+            cluster=cluster,
+            require_cluster=require_cluster,
+            pd_plan=resolution.plan,
+        )
+    except ValueError as exc:
+        resolution.status = "mismatch"
+        resolution.plan = None
+        resolution.reasons.insert(
+            0,
+            PDResolutionReason(
+                code="invalid_volume_mounts",
+                setting="volume_mounts",
+                message=str(exc),
+            ),
+        )
+
+
 def validate_deployment_volume_mounts(
     effective,
     *,
@@ -278,21 +361,36 @@ def validate_deployment_volume_mounts(
                 require_cluster=require_cluster,
             )
 
-    for role in getattr(effective, "roles", None) or []:
-        if role.volume_mounts is None:
-            continue
-        if _role_forbids_volume_mounts(effective, role, pd_plan=pd_plan):
-            raise ValueError(
-                f"Role '{role.name}' runs in an isolated container and does not "
-                "support explicit volume_mounts."
+    roles = getattr(effective, "roles", None) or []
+    role_host_files = _extract_plan_role_host_files(pd_plan)
+    for role in roles:
+        forbids = _role_forbids_volume_mounts(effective, role, pd_plan=pd_plan)
+        if role.volume_mounts is not None:
+            if forbids:
+                raise ValueError(
+                    f"Role '{role.name}' runs in an isolated container and does not "
+                    "support explicit volume_mounts."
+                )
+            scope = f"role '{role.name}'"
+            if role.volume_mounts:
+                _validate_mount_list_structure(role.volume_mounts, scope=scope)
+                for mount in role.volume_mounts:
+                    _check_mount_against_cluster(
+                        mount,
+                        cluster=cluster,
+                        scope=scope,
+                        require_cluster=require_cluster,
+                    )
+        if not forbids and role_host_files:
+            host_files = role_host_files.get(str(role.name))
+            effective_mounts = (
+                model_mounts
+                if role.volume_mounts is None
+                else (role.volume_mounts or [])
             )
-        scope = f"role '{role.name}'"
-        if role.volume_mounts:
-            _validate_mount_list_structure(role.volume_mounts, scope=scope)
-            for mount in role.volume_mounts:
-                _check_mount_against_cluster(
-                    mount,
-                    cluster=cluster,
-                    scope=scope,
-                    require_cluster=require_cluster,
+            if host_files and effective_mounts:
+                validate_mount_host_file_collisions(
+                    [mount.mount_path for mount in effective_mounts],
+                    host_files,
+                    scope=f"role '{role.name}'",
                 )

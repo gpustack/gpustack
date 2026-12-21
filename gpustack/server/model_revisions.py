@@ -217,15 +217,22 @@ def execution_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
     executable = {
         key: value for key, value in spec.items() if key not in _NON_EXECUTION_FIELDS
     }
+    if not executable.get("volume_mounts"):
+        executable.pop("volume_mounts", None)
     if spec.get("roles"):
-        executable["roles"] = [
-            {
+        roles = []
+        for role in spec["roles"]:
+            entry = {
                 key: value
                 for key, value in role.items()
                 if key not in ("replicas", "scheduler_validation")
             }
-            for role in spec["roles"]
-        ]
+            # Historical snapshots omit volume_mounts; treat missing and None
+            # identically while preserving an explicit empty list [] override.
+            if entry.get("volume_mounts") is None:
+                entry.pop("volume_mounts", None)
+            roles.append(entry)
+        executable["roles"] = roles
     return executable
 
 

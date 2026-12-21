@@ -54,6 +54,25 @@ def _make_model(
 
 
 class TestVolumeMountSchema:
+    @pytest.mark.parametrize(
+        "mount_path",
+        [
+            "/",
+            "/proc",
+            "/proc/sys",
+            "/sys",
+            "/dev/shm",
+            "/gpustack",
+            "/gpustack/supervisor.py",
+            "/var/lib",
+            "/var/lib/gpustack",
+            "/var/lib/gpustack/cache",
+        ],
+    )
+    def test_rejects_reserved_container_targets(self, mount_path):
+        with pytest.raises(ValueError, match="reserved"):
+            VolumeMount(host_path="/mnt/data", mount_path=mount_path)
+
     def test_pvc_sub_path_allows_dot_prefixed_names_and_rejects_traversal(self):
         vm1 = VolumeMount(
             type=VolumeMountTypeEnum.PVC,
@@ -438,6 +457,101 @@ class TestDeploymentVolumeMountValidation:
         )
         validate_deployment_volume_mounts(custom_router_model, cluster=cluster)
 
+    @pytest.mark.parametrize(
+        "mount_path",
+        ["/etc/hccn.conf", "/etc", "/etc/hccn.conf/nested"],
+    )
+    def test_rejects_pd_recipe_host_file_collisions_at_server_validation(
+        self, mount_path
+    ):
+        ascend_plan = {
+            "mode_spec": {
+                "roles": {
+                    "prefill": {"host_files": ["/etc/hccn.conf"]},
+                    "decode": {"host_files": ["/etc/hccn.conf"]},
+                }
+            },
+            "roles": {},
+        }
+        model = _make_model(
+            volume_mounts=[
+                VolumeMount(
+                    host_path="/mnt/custom", mount_path=mount_path, read_only=True
+                )
+            ],
+            roles=[
+                RoleSpec(name=RoleNameEnum.PREFILL, replicas=1),
+                RoleSpec(name=RoleNameEnum.DECODE, replicas=1),
+            ],
+        )
+        with pytest.raises(
+            ValueError, match="conflicts with required PD recipe host file"
+        ):
+            validate_deployment_volume_mounts(
+                model, cluster=_make_cluster(), pd_plan=ascend_plan
+            )
+
+        # If every role with host_files overrides volume_mounts=[], no collision occurs.
+        cleared_model = _make_model(
+            volume_mounts=[
+                VolumeMount(
+                    host_path="/mnt/custom", mount_path=mount_path, read_only=True
+                )
+            ],
+            roles=[
+                RoleSpec(name=RoleNameEnum.PREFILL, replicas=1, volume_mounts=[]),
+                RoleSpec(name=RoleNameEnum.DECODE, replicas=1, volume_mounts=[]),
+            ],
+        )
+        validate_deployment_volume_mounts(
+            cleared_model, cluster=_make_cluster(), pd_plan=ascend_plan
+        )
+
+    def test_apply_pd_resolution_volume_mount_validation_blocks_signing(self):
+        from gpustack.schemas.pd_mode_resolution import PDDeploymentResolution
+        from gpustack.server.pd.mode_resolver import resolution_can_commit
+        from gpustack.validation.volume_mounts import (
+            apply_pd_resolution_volume_mount_validation,
+        )
+
+        ascend_plan = {
+            "mode_spec": {
+                "roles": {
+                    "prefill": {"host_files": ["/etc/hccn.conf"]},
+                }
+            },
+            "roles": {},
+        }
+        deployment = ModelCreate(
+            name="pd-ascend",
+            cluster_id=1,
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="org/repo",
+            volume_mounts=[
+                VolumeMount(host_path="/etc/hccn.conf", mount_path="/etc/hccn.conf")
+            ],
+            roles=[RoleSpec(name=RoleNameEnum.PREFILL, replicas=1)],
+        )
+        resolution = SimpleNamespace(
+            status="satisfied",
+            plan=ascend_plan,
+            reasons=[],
+            can_commit=False,
+        )
+        apply_pd_resolution_volume_mount_validation(
+            resolution, deployment, cluster=_make_cluster(), require_cluster=True
+        )
+        assert resolution.status == "mismatch"
+        assert resolution.plan is None
+        assert resolution.reasons[0].code == "invalid_volume_mounts"
+        assert not resolution_can_commit(
+            PDDeploymentResolution(
+                mode="vllm-ascend-mooncake",
+                status=resolution.status,
+                reasons=resolution.reasons,
+            )
+        )
+
 
 class TestRoleProjectionDigestRevisionsAndWorkerMounts:
     def test_role_effective_model_inheritance_and_override(self):
@@ -731,12 +845,78 @@ class TestRoleProjectionDigestRevisionsAndWorkerMounts:
         unbound_ctx = SimpleNamespace(
             user=SimpleNamespace(
                 id=101,
+                name="other-system",
                 kind=PrincipalType.SYSTEM,
                 worker=None,
             )
         )
         with pytest.raises(ForbiddenException):
             await save_model_update(session, unbound_ctx, stored, stale_payload)
+
+        # Legacy server-token worker principal (id=None, system-worker-*) stays
+        # compatible while still restricted to runtime metadata fields.
+        from gpustack.api.auth import SYSTEM_WORKER_USER_PREFIX
+
+        legacy_model = Model(
+            id=14,
+            name="legacy-worker-target",
+            cluster_id=1,
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="org/repo",
+            backend="vLLM",
+            backend_version=None,
+            volume_mounts=[],
+            meta={"existing": True},
+        )
+        legacy_model.pd_revision_state = None
+        legacy_ctx = SimpleNamespace(
+            user=SimpleNamespace(
+                id=None,
+                name=f"{SYSTEM_WORKER_USER_PREFIX}legacy",
+                kind=PrincipalType.SYSTEM,
+                worker=None,
+            )
+        )
+        captured.clear()
+        legacy_result = await save_model_update(
+            session, legacy_ctx, legacy_model, stale_payload
+        )
+        assert legacy_result.volume_mounts == []
+        assert "volume_mounts" not in captured
+        assert captured["backend_version"] == "0.9.1"
+
+    def test_execution_spec_treats_missing_and_none_volume_mounts_equivalently(self):
+        from gpustack.server.model_revisions import execution_spec
+
+        legacy_snapshot = {
+            "backend": "vLLM",
+            "roles": [
+                {"name": "prefill", "replicas": 1},
+                {"name": "decode", "replicas": 1},
+            ],
+        }
+        new_snapshot = {
+            "backend": "vLLM",
+            "volume_mounts": None,
+            "roles": [
+                {"name": "prefill", "replicas": 2, "volume_mounts": None},
+                {"name": "decode", "replicas": 1, "volume_mounts": None},
+            ],
+        }
+        assert execution_spec(legacy_snapshot) == execution_spec(new_snapshot)
+
+        # Explicit empty role override [] remains distinct from inheritance (None).
+        override_empty_snapshot = {
+            "backend": "vLLM",
+            "volume_mounts": None,
+            "roles": [
+                {"name": "prefill", "replicas": 2, "volume_mounts": []},
+                {"name": "decode", "replicas": 1, "volume_mounts": None},
+            ],
+        }
+        assert execution_spec(override_empty_snapshot) != execution_spec(
+            legacy_snapshot
+        )
 
     @pytest.mark.asyncio
     async def test_import_revalidates_volume_mounts_against_confirmed_pd_plan(

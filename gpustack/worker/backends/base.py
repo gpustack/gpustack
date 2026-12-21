@@ -1773,18 +1773,14 @@ class InferenceServer(ABC):
 
         pd_injection = self._pd_injection()
         if declared_explicit and pd_injection and pd_injection.host_files:
-            for file_path in pd_injection.host_files:
-                norm_file = posixpath.normpath(file_path)
-                for target in declared_explicit:
-                    if (
-                        target == norm_file
-                        or norm_file.startswith(target + "/")
-                        or target.startswith(norm_file + "/")
-                    ):
-                        raise ValueError(
-                            f"Configured volume mount '{target}' conflicts with "
-                            f"required PD recipe host file '{norm_file}'."
-                        )
+            from gpustack.validation.volume_mounts import (
+                validate_mount_host_file_collisions,
+            )
+
+            validate_mount_host_file_collisions(
+                list(declared_explicit),
+                pd_injection.host_files,
+            )
 
         if (
             self._model_path
