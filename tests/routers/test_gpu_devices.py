@@ -1,11 +1,16 @@
-import pytest
-from unittest.mock import patch
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
+import pytest
+
+from gpustack.routes import gpu_devices
 from gpustack.routes.gpu_devices import (
     _inject_allocated_into_event,
     to_gpu_device_public,
 )
-from gpustack.schemas.gpu_devices import GPUDevice, GPUDevicePublic
+from gpustack.schemas.common import Pagination
+from gpustack.schemas.gpu_devices import GPUDevice, GPUDeviceListParams, GPUDevicePublic
 from gpustack.server.bus import Event, EventType
 from gpustack.server.worker_allocated_cache import vram_allocated_for_index
 
@@ -117,3 +122,44 @@ async def test_inject_allocated_into_event_skips_memory_none():
     with _patched_allocated({0: 777}):
         await _inject_allocated_into_event(event)
     assert event.data.memory is None
+
+
+@pytest.mark.asyncio
+async def test_list_batches_vram_for_workers_on_the_visible_page(monkeypatch):
+    @asynccontextmanager
+    async def session():
+        yield object()
+
+    devices = [make_gpu_device(), make_gpu_device(index=1), make_gpu_device()]
+    devices[1].id = "w1:cuda:1"
+    devices[2].worker_id = 2
+    devices[2].id = "w2:cuda:0"
+    pagination = Pagination(page=2, perPage=3, total=6, totalPage=2)
+    page = AsyncMock(return_value=SimpleNamespace(items=devices, pagination=pagination))
+    conditions = [object()]
+    lookup = AsyncMock(return_value={1: {0: 10, 1: 20}, 2: {0: 30}})
+    monkeypatch.setattr(gpu_devices, "async_session", session)
+    monkeypatch.setattr(gpu_devices, "tenant_list_conditions", lambda *_: conditions)
+    monkeypatch.setattr(GPUDevice, "paginated_by_query", page)
+    monkeypatch.setattr(gpu_devices, "get_workers_vram_allocated", lookup)
+    monkeypatch.setattr(
+        gpu_devices, "_load_worker_gpu_configs", AsyncMock(return_value={})
+    )
+
+    result = await gpu_devices.get_gpus(
+        ctx=object(),
+        params=GPUDeviceListParams(page=2, perPage=3, watch=False, sort_by=None),
+        cluster_id=1,
+    )
+
+    page.assert_awaited_once()
+    assert page.await_args.kwargs["extra_conditions"] is conditions
+    assert page.await_args.kwargs["fields"] == {"cluster_id": 1}
+    lookup.assert_awaited_once()
+    assert set(lookup.await_args.args[0]) == {1, 2}
+    assert [item["memory"]["allocated"] for item in result.model_dump()["items"]] == [
+        10,
+        20,
+        30,
+    ]
+    assert result.pagination == pagination

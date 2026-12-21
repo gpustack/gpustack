@@ -1,4 +1,3 @@
-import asyncio
 import logging
 import math
 from typing import Annotated, Dict, Iterable, List, Optional, Set
@@ -37,6 +36,7 @@ from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.server.services import WorkerService
 from gpustack.server.worker_allocated_cache import (
     get_worker_vram_allocated,
+    get_workers_vram_allocated,
     vram_allocated_for_index,
     worker_gpu_configs_cache_key,
 )
@@ -55,18 +55,6 @@ async def _lookup_vram_allocated(worker_id: int) -> Dict[int, int]:
     """Cache-backed {gpu_index: vram} lookup for a worker (see
     server.worker_allocated_cache)."""
     return await get_worker_vram_allocated(worker_id)
-
-
-async def _lookup_vram_allocated_batch(
-    worker_ids: Iterable[int],
-) -> Dict[int, Dict[int, int]]:
-    unique_ids = sorted(set(worker_ids))
-    if not unique_ids:
-        return {}
-    results = await asyncio.gather(
-        *(_lookup_vram_allocated(worker_id) for worker_id in unique_ids)
-    )
-    return dict(zip(unique_ids, results))
 
 
 async def _load_worker_gpu_configs(
@@ -332,7 +320,7 @@ async def _load_filtered_gpu_page(
 
     page_worker_ids = {device.worker_id for device in page_devices}
     vram_by_worker = (
-        await _lookup_vram_allocated_batch(page_worker_ids) if page_worker_ids else {}
+        await get_workers_vram_allocated(page_worker_ids) if page_worker_ids else {}
     )
     page_items = [
         to_gpu_device_public(
@@ -425,7 +413,7 @@ async def get_gpus(
         )
         worker_ids = {device.worker_id for device in paginated.items}
         configs_by_worker = await _load_worker_gpu_configs(session, worker_ids)
-        vram_by_worker = await _lookup_vram_allocated_batch(worker_ids)
+        vram_by_worker = await get_workers_vram_allocated(worker_ids)
         items = [
             to_gpu_device_public(
                 device,
