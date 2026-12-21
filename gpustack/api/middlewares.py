@@ -148,10 +148,11 @@ class InferenceAccessMiddleware:
         async def send_with_request_id(message: Message) -> None:
             if message["type"] == "http.response.start":
                 access["response_code"] = message["status"]
-                MutableHeaders(scope=message)[GPUSTACK_REQUEST_ID_HEADER] = request_id
+                if not self.gateway_downstream:
+                    MutableHeaders(scope=message)[GPUSTACK_REQUEST_ID_HEADER] = (
+                        request_id
+                    )
             await send(message)
-
-        response_send = send if self.gateway_downstream else send_with_request_id
 
         async def record_access(scope: Scope, receive: Receive, send: Send) -> None:
             try:
@@ -179,13 +180,13 @@ class InferenceAccessMiddleware:
 
         tracer = getattr(scope["app"].state, "inference_tracer", None)
         if tracer is None:
-            await record_access(scope, receive, response_send)
+            await record_access(scope, receive, send_with_request_id)
         else:
             await trace_inference_http(
                 record_access,
                 scope,
                 receive,
-                response_send,
+                send_with_request_id,
                 tracer,
                 f"POST {path}",
                 {

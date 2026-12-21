@@ -793,6 +793,47 @@ async def test_inference_errors_do_not_send_another_response(started, error):
 
 
 @pytest.mark.asyncio
+async def test_gateway_inference_error_after_response_start(caplog):
+    messages = []
+
+    async def fail_mid_stream(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        raise RuntimeError("stream interrupted")
+
+    async def send(message):
+        messages.append(message)
+
+    app = middlewares.InferenceAccessMiddleware(
+        fail_mid_stream,
+        paths={"/v1/chat/completions"},
+        log_access=True,
+        gateway_downstream=True,
+    )
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "headers": [],
+        "app": SimpleNamespace(state=SimpleNamespace(inference_tracer=None)),
+    }
+    with caplog.at_level("INFO", logger="gpustack.inference.access"):
+        with pytest.raises(RuntimeError, match="stream interrupted"):
+            await app(scope, AsyncMock(), send)
+
+    assert [message["type"] for message in messages] == ["http.response.start"]
+    assert messages[0]["status"] == 200
+    assert middlewares.GPUSTACK_REQUEST_ID_HEADER.lower().encode() not in {
+        name.lower() for name, _ in messages[0]["headers"]
+    }
+    (record,) = [
+        record
+        for record in caplog.records
+        if record.name == "gpustack.inference.access"
+    ]
+    assert record.response_code == 200
+
+
+@pytest.mark.asyncio
 async def test_request_time_middleware_reraises_after_response_started(caplog):
     messages = []
 
