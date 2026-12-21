@@ -46,7 +46,6 @@ from gpustack.schemas.assistant import (
     AssistantSource,
 )
 from gpustack.schemas.cache_services import CacheServiceStateEnum
-from gpustack.schemas.inference_backend import canonical_builtin_backend_name
 from gpustack.schemas.model_provider import BaseProviderConfig, OpenAIConfig
 from gpustack.schemas.models import (
     BackendEnum,
@@ -54,6 +53,7 @@ from gpustack.schemas.models import (
     ModelStateEnum,
     ModelUpdate,
     PDModeEnum,
+    canonical_builtin_backend_name,
 )
 from gpustack.schemas.pd_modes import PDRouter, PDRouterProtocolEnum
 from gpustack.schemas.principals import OrgRole, PrincipalType

@@ -470,6 +470,38 @@ def test_backend_family_falls_back_to_backend_identity(backend, family):
     assert model.backend == backend
 
 
+@pytest.mark.parametrize(
+    "backend,canonical",
+    [
+        ("vllm", BackendEnum.VLLM),
+        ("sglang", BackendEnum.SGLANG),
+        ("mindie", BackendEnum.ASCEND_MINDIE),
+        ("voxbox", BackendEnum.VOX_BOX),
+        ("custom", BackendEnum.CUSTOM),
+        ("vendor-vllm", "vendor-vllm"),
+        (None, None),
+    ],
+)
+def test_new_and_evaluated_specs_canonicalize_builtin_backend_names(backend, canonical):
+    values = {
+        "name": "test-model",
+        "source": "local_path",
+        "local_path": "/model",
+        "backend": backend,
+        "roles": [
+            RoleSpec(name="decode", backend="vllm"),
+            RoleSpec(name="prefill", backend="vendor-vllm"),
+        ],
+    }
+
+    for spec in (ModelCreate(**values), ModelSpec(**values)):
+        assert spec.backend == canonical
+        assert [role.backend for role in spec.roles] == [
+            BackendEnum.VLLM,
+            "vendor-vllm",
+        ]
+
+
 def test_custom_backend_requires_resolved_family_context():
     from gpustack.schemas.models import get_backend_family, require_backend_family
 

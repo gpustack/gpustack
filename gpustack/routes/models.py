@@ -68,7 +68,6 @@ from gpustack.monitoring.time_range import (
 )
 from gpustack.schemas.inference_backend import (
     is_built_in_backend,
-    canonical_builtin_backend_name,
     is_custom_backend,
 )
 from gpustack.schemas.models import (
@@ -77,6 +76,7 @@ from gpustack.schemas.models import (
     ModelInstanceStateEnum,
     ModelInstancesPublic,
     BackendEnum,
+    canonical_builtin_backend_name,
     get_backend,
     get_backend_family,
     get_engine_version,

@@ -128,6 +128,20 @@ class BackendEnum(str, Enum):
 _RESERVED_BACKEND_NAMES = frozenset(backend.value.lower() for backend in BackendEnum)
 
 
+def canonical_builtin_backend_name(name: Optional[str]) -> Optional[str]:
+    """Resolve built-in names case-insensitively and preserve other backend names."""
+    if name is None:
+        return None
+    return next(
+        (
+            backend.value
+            for backend in BackendEnum
+            if backend.value.lower() == name.strip().lower()
+        ),
+        name,
+    )
+
+
 class BackendSourceEnum(str, Enum):
     CUSTOM = "custom"
     BUILT_IN = "built_in"
@@ -1187,6 +1201,19 @@ class DegradationReasonEnum(str, Enum):
         return self.value
 
 
+def canonicalize_role_backends(
+    roles: Optional[List[RoleSpec]],
+) -> Optional[List[RoleSpec]]:
+    if roles is None:
+        return None
+    return [
+        role.model_copy(
+            update={"backend": canonical_builtin_backend_name(role.backend)}
+        )
+        for role in roles
+    ]
+
+
 class ModelSpecBase(SQLModel, ModelSource):
 
     name: str = Field(index=True)
@@ -1532,6 +1559,16 @@ class ModelWriteBase(ModelBase):
 
 class ModelCreate(ModelWriteBase):
     enable_model_route: Optional[bool] = Field(default=None)
+
+    @field_validator("backend", mode="before")
+    @classmethod
+    def _canonicalize_backend(cls, v):
+        return canonical_builtin_backend_name(v)
+
+    @field_validator("roles")
+    @classmethod
+    def _canonicalize_role_backends(cls, v):
+        return canonicalize_role_backends(v)
 
     @field_validator("scaling_schedule")
     @classmethod
