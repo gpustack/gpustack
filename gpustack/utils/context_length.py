@@ -21,7 +21,6 @@ from transformers.integrations.heterogeneity.configuration_utils import (
 from gpustack.schemas.models import (
     BackendEnum,
     CategoryEnum,
-    is_audio_model,
     is_image_or_video_model,
     is_omni_model,
 )
@@ -43,6 +42,7 @@ from gpustack.utils.vllm_topology import (
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_CONTEXT_LENGTH = 131072
+DEFAULT_SPEECH_TO_TEXT_MAX_CONTEXT_LENGTH = 8192
 FALLBACK_CONTEXT_LENGTH = 8192
 CONTEXT_LENGTH_TIERS: Tuple[int, ...] = (131072, 65536, 32768, 16384, 8192)
 SUB_FALLBACK_CONTEXT_LENGTH_TIERS: Tuple[int, ...] = (4096, 2048, 1024)
@@ -54,9 +54,11 @@ DEFAULT_CHUNKED_PREFILL_TOKENS = 8192
 PER_GPU_OVERHEAD_BYTES = 2 * 1024**3
 WEIGHT_ACTIVATION_OVERHEAD_FACTOR = 1.05
 
-# Inverse of gpustack.policies.utils.estimate_model_vram for LLM models:
-# VRAM = WEIGHT_SIZE * 1.2 + 2 GiB.
+# Inverse of gpustack.policies.utils.estimate_model_vram:
+# LLM: VRAM = WEIGHT_SIZE * 1.2 + 2 GiB
+# Non-LLM (e.g. speech_to_text): VRAM = WEIGHT_SIZE * 1.2 + 512 MiB
 _LLM_VRAM_CLAIM_OVERHEAD_BYTES = 2 * 1024**3
+_NON_LLM_VRAM_CLAIM_OVERHEAD_BYTES = 512 * 1024**2
 _LLM_VRAM_CLAIM_FACTOR = 1.2
 
 _ATTENTION_FREE_MODEL_TYPES = frozenset({"mamba", "mamba2", "falcon_mamba"})
@@ -133,6 +135,19 @@ def resolve_kv_cache_dtype_from_parameters(
     )
 
 
+def default_context_length_cap(model: Any) -> int:
+    """Return the automatic context-length ceiling for a model's modality.
+
+    Speech-to-text models on vLLM (e.g. Qwen3-ASR, Granite-Speech) often inherit
+    64K–128K positional limits from their LLM backbones while audio encoder
+    profiling and short-to-medium transcription workloads need far less context.
+    """
+    categories = getattr(model, "categories", None) or []
+    if CategoryEnum.SPEECH_TO_TEXT in categories and CategoryEnum.LLM not in categories:
+        return DEFAULT_SPEECH_TO_TEXT_MAX_CONTEXT_LENGTH
+    return DEFAULT_MAX_CONTEXT_LENGTH
+
+
 def is_context_length_applicable(
     model: Any,
     backend_family: Optional[str],
@@ -143,14 +158,18 @@ def is_context_length_applicable(
     if backend_family not in CONTEXT_LENGTH_PARAM_BY_FAMILY:
         return False
     categories = getattr(model, "categories", None) or []
-    if categories and CategoryEnum.LLM not in categories:
-        return False
     if categories:
         if (
-            is_audio_model(model)
+            CategoryEnum.TEXT_TO_SPEECH in categories
             or is_image_or_video_model(model)
             or is_omni_model(model, backend_family=backend_family)
         ):
+            return False
+        is_vllm_stt = (
+            backend_family == BackendEnum.VLLM
+            and CategoryEnum.SPEECH_TO_TEXT in categories
+        )
+        if CategoryEnum.LLM not in categories and not is_vllm_stt:
             return False
     if backend_family == BackendEnum.VLLM:
         args = (
@@ -168,16 +187,19 @@ def is_context_length_applicable(
     return True
 
 
-def estimate_weight_bytes_from_vram_claim(vram_claim: Optional[int]) -> Optional[int]:
-    """Recover approximate model weight size from an LLM selector VRAM claim.
+def estimate_weight_bytes_from_vram_claim(
+    vram_claim: Optional[int],
+    *,
+    overhead_bytes: int = _LLM_VRAM_CLAIM_OVERHEAD_BYTES,
+) -> Optional[int]:
+    """Recover approximate model weight size from a selector VRAM claim.
 
-    Returns ``None`` when ``vram_claim`` does not exceed the fixed 2 GiB
-    framework overhead (e.g., when weight-size estimation failed and fell back
-    to overhead-only).
+    Returns ``None`` when ``vram_claim`` does not exceed ``overhead_bytes``
+    (e.g., when weight-size estimation failed and fell back to overhead-only).
     """
-    if vram_claim is None or vram_claim <= _LLM_VRAM_CLAIM_OVERHEAD_BYTES:
+    if vram_claim is None or vram_claim <= overhead_bytes:
         return None
-    return int((vram_claim - _LLM_VRAM_CLAIM_OVERHEAD_BYTES) / _LLM_VRAM_CLAIM_FACTOR)
+    return int((vram_claim - overhead_bytes) / _LLM_VRAM_CLAIM_FACTOR)
 
 
 def candidate_per_gpu_reserved_vram(candidate: Any) -> List[int]:
@@ -545,6 +567,7 @@ def estimate_available_kv_bytes_per_gpu(
     image_name: Optional[str] = None,
     workers: Optional[Sequence[Any]] = None,
     executor_parameters: Optional[Sequence[str]] = None,
+    is_llm: bool = True,
 ) -> Tuple[Optional[int], int, int]:
     """Estimate per-GPU KV cache memory budget and return ``(kv_bytes, tp, pp)``.
 
@@ -606,8 +629,14 @@ def estimate_available_kv_bytes_per_gpu(
         return avail_kv, tp_size, pp_size
 
     if weight_bytes is None:
+        overhead_bytes = (
+            _LLM_VRAM_CLAIM_OVERHEAD_BYTES
+            if is_llm
+            else _NON_LLM_VRAM_CLAIM_OVERHEAD_BYTES
+        )
         weight_bytes = estimate_weight_bytes_from_vram_claim(
-            getattr(candidate, "estimated_vram_claim", None)
+            getattr(candidate, "estimated_vram_claim", None),
+            overhead_bytes=overhead_bytes,
         )
     if weight_bytes is None:
         if explicit_kv_bytes is not None:
