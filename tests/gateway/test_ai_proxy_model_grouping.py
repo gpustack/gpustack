@@ -158,15 +158,20 @@ def test_plain_group_renders_gpustack_model_provider_type():
 
 
 @pytest.mark.parametrize(
-    "backend, roles, engine",
+    "backend, roles, backend_families, engine",
     [
-        ("vLLM", [], "vllm"),
-        ("SGLang", [], "sglang"),
+        ("vLLM", [], {}, "vllm"),
+        ("SGLang", [], {}, "sglang"),
         # Unset is the vLLM default the scheduler places the deployment with.
-        (None, [], "vllm"),
-        # A custom backend is not an engine the plugin knows, whatever it wraps.
-        ("vllm-ascend", [], None),
-        ("VoxBox", [], None),
+        (None, [], {}, "vllm"),
+        # An independent backend is known by the family it declares, and is
+        # translated for like the built-in engine it declares itself to be.
+        ("vllm-ascend", [], {"vllm-ascend": "vLLM"}, "vllm"),
+        ("vendor-sglang", [], {"vendor-sglang": "SGLang"}, "sglang"),
+        # One that declares nothing the plugin knows is no engine at all,
+        # whatever its name suggests.
+        ("vllm-ascend", [], {}, None),
+        ("VoxBox", [], {}, None),
         # A PD group: each member's *effective* backend counts. A role naming
         # no backend inherits the deployment's; one backend in two spellings
         # is one engine; the fronting roles do not count.
@@ -177,6 +182,7 @@ def test_plain_group_renders_gpustack_model_provider_type():
                 RoleSpec(name="decode", backend="sglang"),
                 RoleSpec(name="router", backend="sglang-router"),
             ],
+            {},
             None,
         ),
         (
@@ -186,9 +192,10 @@ def test_plain_group_renders_gpustack_model_provider_type():
                 RoleSpec(name="decode", backend=" SGLang "),
                 RoleSpec(name="router", backend="sglang-router"),
             ],
+            {},
             "sglang",
         ),
-        ("vLLM", [RoleSpec(name="decode", backend=" vllm ")], "vllm"),
+        ("vLLM", [RoleSpec(name="decode", backend=" vllm ")], {}, "vllm"),
         # Every member overrides the deployment backend: the deployment's own
         # value names no engine that runs.
         (
@@ -197,16 +204,29 @@ def test_plain_group_renders_gpustack_model_provider_type():
                 RoleSpec(name="prefill", backend="SGLang"),
                 RoleSpec(name="decode", backend="SGLang"),
             ],
+            {},
             "sglang",
         ),
-        ("vLLM", [RoleSpec(name="decode", backend="SGLang")], "sglang"),
-        ("SGLang", [RoleSpec(name="decode", backend="VoxBox")], None),
+        ("vLLM", [RoleSpec(name="decode", backend="SGLang")], {}, "sglang"),
+        ("SGLang", [RoleSpec(name="decode", backend="VoxBox")], {}, None),
+        # Members on different families render no single engine.
+        (
+            "vLLM",
+            [
+                RoleSpec(name="prefill"),
+                RoleSpec(name="decode", backend="vendor-sglang"),
+            ],
+            {"vendor-sglang": "SGLang"},
+            None,
+        ),
     ],
 )
-def test_engine_follows_the_deployment_backend(backend, roles, engine):
+def test_engine_follows_the_deployment_backend(
+    backend, roles, backend_families, engine
+):
     model = Model(id=5, name="m5", huggingface_repo_id="repo/m5", backend=backend)
     model.roles = roles or None
-    assert model_ai_proxy_engine(model) == engine
+    assert model_ai_proxy_engine(model, backend_families) == engine
 
 
 def test_engine_reaches_the_provider_entry():
