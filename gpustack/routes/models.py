@@ -3,7 +3,6 @@ import aiohttp
 import hashlib
 import json
 import logging
-import math
 import traceback
 import weakref
 from datetime import datetime, timezone
@@ -532,10 +531,9 @@ async def get_model_instances(ctx: TenantContextDep, id: int, params: ListParams
 
         instances = model.instances
         count = len(instances)
-        # perPage < 1 means no pagination, as in paginated_by_query.
-        total_page = (
-            math.ceil(count / params.perPage) if params.perPage > 0 else int(count > 0)
-        )
+        # The route returns every instance; the page size only shapes the
+        # metadata, so totalPage describes the payload rather than a slice.
+        total_page = int(count > 0)
         pagination = Pagination(
             page=params.page,
             perPage=params.perPage,

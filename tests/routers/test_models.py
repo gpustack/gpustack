@@ -2610,3 +2610,47 @@ async def test_get_model_instances_treats_page_size_below_one_as_unpaginated(
     assert [item.name for item in result.items] == ["m1-0"]
     assert result.pagination.total == 1
     assert result.pagination.totalPage == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("instance_count", [0, 3])
+@pytest.mark.parametrize("per_page", [1, 2])
+async def test_get_model_instances_pagination_metadata_matches_the_unsliced_items(
+    monkeypatch, per_page, instance_count
+):
+    timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    instances = [
+        ModelInstance(
+            id=index,
+            name=f"m1-{index}",
+            model_id=1,
+            model_name="m1",
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="org/repo",
+            created_at=timestamp,
+            updated_at=timestamp,
+        )
+        for index in range(instance_count)
+    ]
+    session = MagicMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(models_route, "async_session", lambda: session)
+    monkeypatch.setattr(
+        models_route.Model,
+        "one_by_id",
+        AsyncMock(return_value=SimpleNamespace(instances=instances)),
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.models.assert_resource_visible", lambda *a, **k: None
+    )
+
+    result = await models_route.get_model_instances(
+        ctx=_ctx(DEFAULT_ORG_ID), id=1, params=ListParams(perPage=per_page)
+    )
+
+    assert [item.name for item in result.items] == [
+        f"m1-{index}" for index in range(instance_count)
+    ]
+    assert result.pagination.total == instance_count
+    assert result.pagination.totalPage == int(instance_count > 0)

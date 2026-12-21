@@ -1186,7 +1186,7 @@ async def get_inference_backends(  # noqa: C901
     # Apply pagination to merged results
     total = len(filter_backends)
     paginated_backends = filter_backends
-    total_page = 1
+    total_page = int(total > 0)
     # perPage < 1 means no pagination, as in paginated_by_query.
     if params.perPage > 0:
         start_idx = (params.page - 1) * params.perPage

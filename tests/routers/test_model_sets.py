@@ -504,7 +504,60 @@ def test_model_specs_uses_visible_gpus(model_specs_api, is_admin, org_id, cluste
         "page": 2,
         "perPage": 1,
         "total": len(expected_specs),
-        "totalPage": len(expected_specs),
+        "totalPage": 1,
+    }
+
+
+@pytest.mark.parametrize("per_page", [0, -1])
+def test_model_specs_treats_page_size_below_one_as_unpaginated(
+    model_specs_api, per_page
+):
+    client, user, session, _ = model_specs_api
+    user.is_admin = True
+    session.exec.return_value.all.return_value = [
+        GPUDevice(
+            cluster_id=1,
+            owner_principal_id=10,
+            vendor="ascend",
+            arch_family="Ascend910B2",
+        ),
+        GPUDevice(
+            cluster_id=2,
+            owner_principal_id=20,
+            vendor="ascend",
+            arch_family="Ascend310P3",
+        ),
+    ]
+
+    response = client.get("/v2/model-sets/1/specs", params={"perPage": per_page})
+
+    assert response.status_code == 200
+    data = response.json()
+    assert [item["mode"] for item in data["items"]] == ["latency", "standard"]
+    assert data["pagination"] == {
+        "page": 1,
+        "perPage": per_page,
+        "total": 2,
+        "totalPage": 1,
+    }
+
+
+@pytest.mark.parametrize("per_page", [0, -1])
+def test_model_specs_with_no_results_has_no_pages(model_specs_api, per_page):
+    client, user, session, _ = model_specs_api
+    user.is_admin = True
+    session.exec.return_value.all.return_value = []
+
+    response = client.get("/v2/model-sets/1/specs", params={"perPage": per_page})
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["items"] == []
+    assert data["pagination"] == {
+        "page": 1,
+        "perPage": per_page,
+        "total": 0,
+        "totalPage": 0,
     }
 
 

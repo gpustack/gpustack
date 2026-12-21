@@ -321,6 +321,23 @@ def test_backend_list_treats_page_size_below_one_as_unpaginated(backends, per_pa
     assert body["pagination"]["totalPage"] == 1
 
 
+@pytest.mark.parametrize("per_page", [0, -1])
+def test_backend_list_with_no_results_has_no_pages(backends, per_page):
+    backends.rows.clear()
+    backends.app.dependency_overrides[get_tenant_context] = lambda: _context("admin")
+    with TestClient(backends.app) as client:
+        response = client.get("/v2/inference-backends", params={"perPage": per_page})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["items"] == []
+    assert body["pagination"] == {
+        "page": 1,
+        "perPage": per_page,
+        "total": 0,
+        "totalPage": 0,
+    }
+
+
 @pytest.mark.parametrize("scope", SCOPES)
 @pytest.mark.parametrize("has_override", [False, True])
 def test_backend_name_prefers_own_override_then_global(backends, scope, has_override):
