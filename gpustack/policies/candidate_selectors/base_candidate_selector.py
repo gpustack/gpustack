@@ -19,6 +19,7 @@ from gpustack.schemas.models import (
     RoleEffectiveModel,
     find_role,
     get_backend_family,
+    is_llm_model,
     is_omni_model,
     require_backend_family,
 )
@@ -31,7 +32,12 @@ from gpustack.utils.gpu import (
     group_gpu_indexes_by_gpu_type_and_worker,
 )
 from gpustack.policies.resource_view import ResourceView
-from gpustack.validation.scheduler import EngineValidation, server_validation
+from gpustack.validation.pd.environment import PDPairingError
+from gpustack.validation.scheduler import (
+    EngineCompatibilityError,
+    EngineValidation,
+    server_validation,
+)
 from gpustack.policies.base import (
     Allocatable,
     MemberResourceClaim,
@@ -383,18 +389,46 @@ class ScheduleCandidatesSelector(ABC):
         """
         pass
 
+    def _allows_missing_pretrained_config(self) -> bool:
+        # An unselected backend can pass metadata evaluation without a config.
+        # Honor explicit validation policies even for those legacy deployments.
+        return (
+            self._backend_family == BackendEnum.VLLM
+            and not self._model.backend
+            and is_llm_model(self._model)
+            and not self._model.scheduler_validation
+            and not server_validation()
+            and not getattr(self._config, "scheduler_validation", None)
+        )
+
+    async def _load_pretrained_config(
+        self, workers: List[Worker]
+    ) -> Optional[PretrainedConfig]:
+        try:
+            return await get_pretrained_config_with_workers(
+                self._model, workers, backend_family=self._backend_family
+            )
+        except (EngineCompatibilityError, PDPairingError):
+            raise
+        except (OSError, ValueError):
+            if not self._allows_missing_pretrained_config():
+                raise
+            return None
+
     async def _init_model_parameters(self, workers: List[Worker]):
         if is_omni_model(self._model, backend_family=self._backend_family):
             # Current model parameters are for llm-like models.
             return
 
         try:
-            pretrained_config = await get_pretrained_config_with_workers(
-                self._model,
-                workers,
-                backend_family=self._backend_family,
-            )
+            pretrained_config = await self._load_pretrained_config(workers)
             self._pretrained_config = pretrained_config
+            if pretrained_config is None and self._allows_missing_pretrained_config():
+                logger.warning(
+                    "Pretrained config unavailable for %s. Estimating resources without architecture metadata.",
+                    self._model.name,
+                )
+                return
 
             self._model_params.from_model_pretrained_config(
                 self._model, pretrained_config
@@ -405,10 +439,12 @@ class ScheduleCandidatesSelector(ABC):
             )
             if self._missing_attention_heads():
                 logger.warning(MISSING_ATTENTION_HEADS_MESSAGE)
+        except (EngineCompatibilityError, PDPairingError):
+            raise
         except Exception as e:
             raise ValueError(
                 f"Failed to parse model {self._model.name} hyperparameters: {e}"
-            )
+            ) from e
 
     def _set_gpu_count(
         self,

@@ -2634,7 +2634,7 @@ async def set_default_spec(
     if (
         not model.backend
         and not model.categories
-        and model.backend_parameters
+        and (model.backend_parameters or model.run_command)
         and family == BackendEnum.VLLM
         and not is_omni_model(model, backend_family=family)
     ):

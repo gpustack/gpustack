@@ -670,15 +670,18 @@ def test_set_gpu_count_mismatch_bypassed(flag):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend", [None, "", BackendEnum.VLLM])
 @pytest.mark.parametrize(
-    "reserved_gib,parameters,claim_gib",
+    "reserved_gib,command,parameters,claim_gib",
     [
-        (12, [], None),
-        (0, [], 21.6),
-        (12, ["--gpu-memory-utilization=0.4"], 9.6),
+        (12, None, [], None),
+        (0, None, [], 21.6),
+        (12, None, ["--gpu-memory-utilization=0.4"], 9.6),
+        (0, "--gpu-memory-utilization={{GMU}}", [], 22.8),
+        (2, "--gpu-memory-utilization=0.95", [], None),
+        (12, "--gpu-memory-utilization=0.95", ["--gpu-memory-utilization=0.4"], 9.6),
     ],
 )
 async def test_vllm_reservation_for_existing_deployments(
-    config, backend, reserved_gib, parameters, claim_gib
+    config, backend, reserved_gib, command, parameters, claim_gib
 ):
     worker = linux_nvidia_1_4090_24gx1()
     gpu = worker.status.gpu_devices[0]
@@ -686,8 +689,9 @@ async def test_vllm_reservation_for_existing_deployments(
     model = make_model(
         repo_id="Qwen/Qwen2-0.5B-Instruct",
         backend=backend,
+        run_command=command,
         backend_parameters=parameters,
-        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(4 * 1024**3)},
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(4 * 1024**3), "GMU": "0.95"},
     )
     reserved = Allocated(ram=0, vram={gpu.index: reserved_gib * 1024**3})
     selector = scheduler.build_candidate_selector(
@@ -705,20 +709,47 @@ async def test_vllm_reservation_for_existing_deployments(
         }
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("backend", [None, "", BackendEnum.VLLM])
-def test_vllm_parallelism_sizes_existing_deployment_gpu_pool(config, backend):
+@pytest.mark.parametrize(
+    "command,parameters,tp,pp",
+    [
+        (None, ["--tensor-parallel-size=2"], 2, 1),
+        (
+            "{{model_path}} --tensor-parallel-size={{TP}}",
+            ["--pipeline-parallel-size=2"],
+            2,
+            2,
+        ),
+        ("--tensor-parallel-size=4", ["-tp", "2"], 2, 1),
+        ("--tensor-parallel-size=2", [], 2, 1),
+    ],
+)
+async def test_vllm_parallelism_sizes_existing_deployment_gpu_pool(
+    config, backend, command, parameters, tp, pp
+):
+    worker = linux_nvidia_4_4080_16gx4()
     model = make_model(
-        gpu_ids=_MANUAL_8_GPU_IDS[:4],
+        repo_id="Qwen/Qwen2-0.5B-Instruct",
+        gpu_ids=[f"{worker.name}:cuda:{i}" for i in range(4)],
         gpus_per_replica=None,
         backend=backend,
-        backend_parameters=["--tensor-parallel-size=2"],
+        run_command=command,
+        backend_parameters=parameters,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(4 * 1024**3), "TP": "2"},
     )
+    assert set_model_gpus_per_replica(model)
+    assert model.gpu_selector.gpus_per_replica == tp * pp
     selector = scheduler.build_candidate_selector(
         config, model, [], resource_view=ResourceView([])
     )
-    assert selector._gpu_count == 2
-    assert set_model_gpus_per_replica(model)
-    assert model.gpu_selector.gpus_per_replica == 2
+    candidates = await selector.select_candidates([worker])
+    assert candidates
+    for candidate in candidates:
+        assert len(candidate.gpu_indexes) == tp * pp
+        assert candidate.parallelism == {"tp": tp, "pp": pp, "dp": 1}
+    assert model.backend_parameters == parameters
+    assert model.run_command == command
     assert model.backend == backend
 
 

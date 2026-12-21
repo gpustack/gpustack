@@ -3509,7 +3509,9 @@ def _backend_world_size(model, backend_family):
         BackendEnum.ASCEND_MINDIE: AscendMindIEResourceFitSelector,
         BackendEnum.SGLANG: SGLangResourceFitSelector,
     }.get(family)
-    if selector and model.backend_parameters:
+    if selector and (
+        model.backend_parameters or (family == BackendEnum.VLLM and model.run_command)
+    ):
         result = selector.get_world_size_from_backend_parameters(model)
         if result:
             return result[0]
