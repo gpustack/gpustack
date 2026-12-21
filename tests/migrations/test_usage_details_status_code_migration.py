@@ -63,6 +63,10 @@ def migration(monkeypatch):
     monkeypatch.setattr(module, "table_exists", lambda name: name in TABLES)
     monkeypatch.setattr(module, "column_exists", lambda *args: False)
     monkeypatch.setattr(module, "index_exists", lambda *args: False)
+    # The MCP server tables share this bundle but have nothing to do with the
+    # status-code step under test; keep them out of the call counts.
+    monkeypatch.setattr(module, "_upgrade_mcp_server_tables", lambda: None)
+    monkeypatch.setattr(module, "_downgrade_mcp_server_tables", lambda: None)
     return module
 
 

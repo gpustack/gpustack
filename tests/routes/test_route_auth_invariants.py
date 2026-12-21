@@ -137,6 +137,8 @@ HANDLER_AUTHORIZED_OR_USER_WRITE_ROUTES: FrozenSet[HttpRouteKey] = frozenset(
         ("DELETE", "/v2/api-keys/{id}"),
         # Read-only POST query / export endpoints (tenant-scoped inside handlers).
         ("POST", "/v2/clusters/{id}/topology/preview"),
+        # Read-only: fetches tools/list live from the upstream MCP server.
+        ("POST", "/v2/mcp-servers/{id}/tools/discover"),
         ("POST", "/v2/usage/breakdown"),
         ("POST", "/v2/usage/breakdown/export"),
         ("POST", "/v2/usage/breakdown/export/estimate"),

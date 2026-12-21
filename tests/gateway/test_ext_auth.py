@@ -30,6 +30,7 @@ from gpustack.gateway.client import WasmPluginMatchRule, WasmPluginSpec
 from gpustack.gateway.ext_auth import (
     ext_auth_init_spec_diff,
     ext_auth_reconcile_spec_diff,
+    mcp_server_prefix,
     model_route_prefix,
     route_match_regexes,
     route_policy_lists,
@@ -42,6 +43,7 @@ from gpustack.server.gateway_auth_reconciler import (
     KEY_ENTRY_BYTES,
     ROUTE_ID_BYTES,
     GatewayAuthReconciler,
+    RouteRule,
     authed_rules_budget,
     build_local_auth_tables,
     build_skippable_routes,
@@ -68,16 +70,27 @@ def _cfg(namespace="default", gateway_namespace="higress-system"):
 
 
 class _FakeSession:
-    """Returns a fixed row set for whatever is asked, keeping the statement so
-    a test can assert on the filtering the query itself does."""
+    """Returns a fixed row set for whatever is asked, keeping every statement so
+    a test can assert on the filtering the query itself does.
 
-    def __init__(self, rows):
+    ``build_skippable_routes`` asks twice -- model routes, then MCP servers --
+    so ``mcp_rows`` supplies the second answer. An empty default keeps the
+    existing single-table tests meaning what they did.
+    """
+
+    def __init__(self, rows, mcp_rows=None):
         self._rows = rows
+        self._mcp_rows = mcp_rows or []
         self.statement = None
+        self.statements = []
 
     async def exec(self, statement):
         self.statement = statement
-        return SimpleNamespace(all=lambda: self._rows)
+        self.statements.append(statement)
+        rows = self._rows
+        if "mcp_servers" in str(statement):
+            rows = self._mcp_rows
+        return SimpleNamespace(all=lambda: rows)
 
 
 # As the server stores it, and as gateway_digest() renders it for the config.
@@ -615,27 +628,40 @@ async def test_the_entry_cap_drops_rather_than_truncates_silently(caplog):
 
 @pytest.mark.parametrize("namespace", ["default", "higress-system"])
 def test_route_policy_lists_render_ids_under_the_route_prefix(namespace):
-    """One flattened entry names the routes by id. The prefix is bare because
-    the plugin matches it with ``strings.HasPrefix``, and the ids are strings
-    because that is the wire shape it parses back out of the route name."""
+    """One flattened entry per family names the routes and servers by id. The
+    prefix is bare because the plugin matches it with ``strings.HasPrefix``,
+    and the ids are strings because that is the wire shape it parses back out
+    of the route name."""
     cfg = _cfg(namespace=namespace)
 
-    rules = route_policy_lists(cfg, [42, 7], [9])
+    rules = route_policy_lists(cfg, [42, 7], [9], [5], [3])
 
     assert rules == [
         {
             "_match_route_prefix_": [model_route_prefix(cfg)],
             "public_routes": ["42", "7"],
             "authed_routes": ["9"],
-        }
+        },
+        {
+            "_match_route_prefix_": [mcp_server_prefix(cfg)],
+            "authed_mcp_servers": ["5"],
+            "public_mcp_servers": ["3"],
+        },
     ]
     assert all(isinstance(route_id, str) for route_id in rules[0]["public_routes"])
     assert all(isinstance(route_id, str) for route_id in rules[0]["authed_routes"])
+    assert all(
+        isinstance(server_id, str) for server_id in rules[1]["authed_mcp_servers"]
+    )
+    assert all(
+        isinstance(server_id, str) for server_id in rules[1]["public_mcp_servers"]
+    )
 
 
 def test_route_policy_lists_omit_empty_groups():
-    """A group with no ids is omitted rather than rendered as ``[]``, so the
-    entry says only what is true."""
+    """A group with no ids is omitted rather than rendered as ``[]``, and a
+    family with no ids at all is omitted entirely, so the entry says only what
+    is true."""
     assert route_policy_lists(_cfg(), [42], []) == [
         {
             "_match_route_prefix_": ["default/ai-route-route-"],
@@ -647,6 +673,30 @@ def test_route_policy_lists_omit_empty_groups():
             "_match_route_prefix_": ["default/ai-route-route-"],
             "authed_routes": ["7"],
         }
+    ]
+    assert route_policy_lists(_cfg(), mcp_authed_ids=[7]) == [
+        {
+            "_match_route_prefix_": ["default/mcp-server-"],
+            "authed_mcp_servers": ["7"],
+        }
+    ]
+    assert route_policy_lists(_cfg(), mcp_public_ids=[8]) == [
+        {
+            "_match_route_prefix_": ["default/mcp-server-"],
+            "public_mcp_servers": ["8"],
+        }
+    ]
+    # Model routes alone, MCP servers alone, and neither: an empty family must
+    # not leave a prefix-only entry behind.
+    assert route_policy_lists(_cfg(), [42], mcp_authed_ids=[7]) == [
+        {
+            "_match_route_prefix_": ["default/ai-route-route-"],
+            "public_routes": ["42"],
+        },
+        {
+            "_match_route_prefix_": ["default/mcp-server-"],
+            "authed_mcp_servers": ["7"],
+        },
     ]
 
 
@@ -667,21 +717,66 @@ async def test_public_routes_are_ordered_ahead_of_authed_ones():
 
     # PUBLIC first, ascending id preserved inside each group so two passes over
     # the same rows render byte-identical rules.
-    assert routes == [(2, "public"), (4, "public"), (1, "authed"), (3, "authed")]
+    assert routes == [
+        RouteRule("model_route", 2, "public"),
+        RouteRule("model_route", 4, "public"),
+        RouteRule("model_route", 1, "authed"),
+        RouteRule("model_route", 3, "authed"),
+    ]
 
 
 @pytest.mark.asyncio
 async def test_only_the_policies_the_gateway_can_act_on_are_queried():
     """``ALLOWED_PRINCIPALS`` turns on per-principal grants that are published
-    nowhere near the edge, so it takes the global config and keeps authorizing
+    nowhere near the edge, so neither family queries it: both keep authorizing
     per request."""
-    session = _FakeSession([])
+    session = _FakeSession([], mcp_rows=[])
 
     await build_skippable_routes(session)
 
-    where = str(session.statement.whereclause)
-    assert "access_policy IN" in where
-    assert "ALLOWED_PRINCIPALS" not in where
+    model_route_where = str(
+        session.statements[0].whereclause.compile(
+            compile_kwargs={"literal_binds": True}
+        )
+    )
+    mcp_where = str(
+        session.statements[1].whereclause.compile(
+            compile_kwargs={"literal_binds": True}
+        )
+    )
+    assert "model_routes" in str(session.statements[0])
+    assert "access_policy IN" in model_route_where
+    assert "ALLOWED_PRINCIPALS" not in model_route_where
+    assert "mcp_servers" in str(session.statements[1])
+    assert "ALLOWED_PRINCIPALS" not in mcp_where
+
+
+@pytest.mark.asyncio
+async def test_an_authed_mcp_server_renders_into_authed_mcp_servers():
+    """``authed`` is not free for MCP servers: the plugin only skips locally
+    for ids it is given, so an authed server has to render into
+    ``authed_mcp_servers``. ``allowed_principals`` renders nowhere -- its
+    grants live on the server, and naming it in either list would let an
+    unrestricted key through locally."""
+    session = _FakeSession(
+        [],
+        mcp_rows=[
+            (7, AccessPolicyEnum.AUTHED),
+            (9, AccessPolicyEnum.ALLOWED_PRINCIPALS),
+        ],
+    )
+
+    rules = await build_skippable_routes(session)
+
+    assert rules == [RouteRule("mcp_server", 7, "authed_mcp")]
+    assert route_policy_lists(
+        _cfg(), mcp_authed_ids=[rule.route_id for rule in rules]
+    ) == [
+        {
+            "_match_route_prefix_": [mcp_server_prefix(_cfg())],
+            "authed_mcp_servers": ["7"],
+        }
+    ]
 
 
 def test_empty_policy_lists_are_absent():
@@ -693,8 +788,12 @@ def test_empty_policy_lists_are_absent():
 
 def test_the_route_gate_is_anchored():
     """Unanchored, the pattern would also match a route that merely contains
-    the prefix somewhere -- including one belonging to another tenant."""
-    assert route_match_regexes(_cfg()) == [r"^default/ai\-route\-route\-"]
+    the prefix somewhere -- including one belonging to another tenant. Both
+    families are gated: model routes and MCP servers."""
+    assert route_match_regexes(_cfg()) == [
+        r"^default/ai\-route\-route\-",
+        r"^default/mcp\-server\-",
+    ]
 
 
 def test_startup_keeps_the_tables_the_database_owns():
@@ -706,6 +805,10 @@ def test_startup_keeps_the_tables_the_database_owns():
                 {
                     "_match_route_prefix_": ["ns/ai-route-route-"],
                     "public_routes": ["42"],
+                },
+                {
+                    "_match_route_prefix_": ["ns/mcp-server-"],
+                    "authed_mcp_servers": ["7"],
                 },
                 # Somebody else's matcher: not this reconciler's to carry.
                 {"_match_route_prefix_": ["ns/somewhere-else"], "other": 1},
@@ -728,7 +831,8 @@ def test_startup_keeps_the_tables_the_database_owns():
     assert merged.defaultConfig["local_auth"]["keys"] == {"ak": {}}
     assert merged.defaultConfig["local_auth"]["refs"] == {"7": {}}
     assert merged.defaultConfig["_rules_"] == [
-        {"_match_route_prefix_": ["ns/ai-route-route-"], "public_routes": ["42"]}
+        {"_match_route_prefix_": ["ns/ai-route-route-"], "public_routes": ["42"]},
+        {"_match_route_prefix_": ["ns/mcp-server-"], "authed_mcp_servers": ["7"]},
     ]
     assert merged.matchRules is None
     # Refreshed from cfg.
@@ -818,6 +922,41 @@ def test_startup_carries_legacy_match_rules_until_the_first_reconcile():
     assert "_rules_" not in merged.defaultConfig
 
 
+def test_startup_drops_legacy_match_rules_once_a_flattened_entry_exists():
+    """A CR caught mid-upgrade can carry both. The flattened entry is the one
+    that survives: the Higress controller overwrites ``_rules_`` wholesale
+    while ``matchRules`` is non-empty, so keeping the old rules would discard
+    the ids the new rendering carries."""
+    live = WasmPluginSpec(
+        defaultConfig={
+            "local_auth": {"enabled": True, "keys": {"ak": {}}, "refs": {}},
+            "_rules_": [
+                {
+                    "_match_route_prefix_": ["ns/ai-route-route-"],
+                    "public_routes": ["42"],
+                }
+            ],
+        },
+        matchRules=[
+            WasmPluginMatchRule(
+                ingress=["ns/ai-route-route-42.internal"],
+                config={"access_policy": "public"},
+            )
+        ],
+    )
+    expected = WasmPluginSpec(
+        defaultConfig={"local_auth": {"enabled": True, "keys": {}, "refs": {}}},
+        matchRules=[],
+    )
+
+    merged = ext_auth_init_spec_diff(live, expected)
+
+    assert merged.matchRules is None
+    assert merged.defaultConfig["_rules_"] == [
+        {"_match_route_prefix_": ["ns/ai-route-route-"], "public_routes": ["42"]}
+    ]
+
+
 def test_startup_survives_an_unrecognizable_live_config():
     live = WasmPluginSpec(defaultConfig={"local_auth": "nonsense"}, matchRules=None)
     expected = WasmPluginSpec(
@@ -853,7 +992,10 @@ def test_a_deployment_with_no_skippable_routes_stops_rewriting_the_cr():
     live = WasmPluginSpec(
         defaultConfig={
             "local_auth": {"enabled": True, "keys": {}, "refs": {}},
-            "route_match_regexes": [r"^default/ai\-route\-route\-"],
+            "route_match_regexes": [
+                r"^default/ai\-route\-route\-",
+                r"^default/mcp\-server\-",
+            ],
         },
     )
 
@@ -863,6 +1005,8 @@ def test_a_deployment_with_no_skippable_routes_stops_rewriting_the_cr():
         refs={},
         public_route_ids=[],
         authed_route_ids=[],
+        mcp_authed_ids=[],
+        mcp_public_ids=[],
         cfg=_cfg(),
         registry=MagicMock(),
     )
@@ -893,6 +1037,8 @@ def test_the_last_public_route_leaving_still_reaches_the_cr():
         refs={},
         public_route_ids=[],
         authed_route_ids=[],
+        mcp_authed_ids=[],
+        mcp_public_ids=[],
         cfg=_cfg(),
         registry=MagicMock(),
     )
@@ -928,6 +1074,8 @@ def test_reconcile_replaces_the_tables_wholesale():
         refs={},
         public_route_ids=[42],
         authed_route_ids=[],
+        mcp_authed_ids=[5],
+        mcp_public_ids=[3],
         cfg=_cfg(),
         registry=MagicMock(),
     )
@@ -945,11 +1093,19 @@ def test_reconcile_replaces_the_tables_wholesale():
         {
             "_match_route_prefix_": ["default/ai-route-route-"],
             "public_routes": ["42"],
-        }
+        },
+        {
+            "_match_route_prefix_": ["default/mcp-server-"],
+            "authed_mcp_servers": ["5"],
+            "public_mcp_servers": ["3"],
+        },
     ]
     # The gate is rewritten with the policy lists: ids pointing at routes the
     # plugin has been told to ignore would be inert.
-    assert default_config["route_match_regexes"] == [r"^default/ai\-route\-route\-"]
+    assert default_config["route_match_regexes"] == [
+        r"^default/ai\-route\-route\-",
+        r"^default/mcp\-server\-",
+    ]
 
 
 def test_reconcile_replaces_legacy_match_rules_with_the_flattened_list():
@@ -976,6 +1132,8 @@ def test_reconcile_replaces_legacy_match_rules_with_the_flattened_list():
         refs={},
         public_route_ids=[42],
         authed_route_ids=[7],
+        mcp_authed_ids=[],
+        mcp_public_ids=[],
         cfg=_cfg(),
         registry=MagicMock(),
     )
@@ -1005,6 +1163,8 @@ def test_a_missing_cr_is_rebuilt_in_full():
         refs={"58": {}},
         public_route_ids=[42],
         authed_route_ids=[7],
+        mcp_authed_ids=[5],
+        mcp_public_ids=[3],
         cfg=_cfg(),
         registry=registry,
     )
@@ -1020,7 +1180,12 @@ def test_a_missing_cr_is_rebuilt_in_full():
             "_match_route_prefix_": ["default/ai-route-route-"],
             "public_routes": ["42"],
             "authed_routes": ["7"],
-        }
+        },
+        {
+            "_match_route_prefix_": ["default/mcp-server-"],
+            "authed_mcp_servers": ["5"],
+            "public_mcp_servers": ["3"],
+        },
     ]
     # The static base is present too, not just the tables.
     assert spec.defaultConfig["authz"]["endpoint"]["path"] == "/token-auth"
@@ -1037,7 +1202,14 @@ def test_a_missing_cr_is_rebuilt_in_full():
 
 def _reconciler(applied_policies):
     reconciler = GatewayAuthReconciler.__new__(GatewayAuthReconciler)
-    reconciler._applied_route_policies = applied_policies
+    reconciler._applied_route_policies = (
+        None
+        if applied_policies is None
+        else {
+            ("model_route", route_id): policy
+            for route_id, policy in applied_policies.items()
+        }
+    )
     return reconciler
 
 
@@ -1195,12 +1367,28 @@ def test_a_dict_payload_is_read_like_a_model():
     assert reconciler._model_route_may_change_rules(kept) is True
 
 
+def test_an_mcp_server_policy_change_flushes_but_its_churn_does_not():
+    """``authed`` renders into ``authed_mcp_servers``, so the applied policy is
+    what an unchanged event has to match. A display-name or state edit leaves
+    the policy alone and must not cost a pass; crossing to ``public`` or
+    ``allowed_principals`` changes the lists and must."""
+    reconciler = _reconciler({})
+    reconciler._applied_route_policies = {("mcp_server", 7): "authed_mcp"}
+
+    unchanged = _route_event(id=7, access_policy=AccessPolicyEnum.AUTHED)
+    assert reconciler._mcp_server_may_change_rules(unchanged) is False
+
+    for policy in (AccessPolicyEnum.PUBLIC, AccessPolicyEnum.ALLOWED_PRINCIPALS):
+        changed = _route_event(id=7, access_policy=policy)
+        assert reconciler._mcp_server_may_change_rules(changed) is True
+
+
 @pytest.fixture
 def stub_reconcile_inputs(monkeypatch):
     """Point a reconciler's queries and its CR write at doubles."""
     from contextlib import asynccontextmanager
 
-    state = {"routes": [(42, "public")], "applied": []}
+    state = {"routes": [RouteRule("model_route", 42, "public")], "applied": []}
 
     @asynccontextmanager
     async def _session():
@@ -1249,7 +1437,7 @@ async def test_the_applied_set_records_what_was_written(stub_reconcile_inputs):
 
     await reconciler.reconcile()
 
-    assert reconciler._applied_route_policies == {42: "public"}
+    assert reconciler._applied_route_policies == {("model_route", 42): "public"}
 
 
 @pytest.mark.asyncio
@@ -1296,6 +1484,7 @@ async def test_a_failing_child_stops_the_other_children(monkeypatch):
     assert raised.group_contains(OSError)
     assert sorted(stopped) == [
         "api_key",
+        "mcp_server",
         "model_route",
         "principal",
         "request_priority_class",
@@ -1396,10 +1585,10 @@ async def test_a_tight_budget_drops_authed_rules_and_keeps_public_ones(
     routes keep theirs and both AUTHED routes lose theirs, rather than the
     array being truncated in the order the query returned it."""
     stub_reconcile_inputs["routes"] = [
-        (1, "public"),
-        (2, "public"),
-        (3, "authed"),
-        (4, "authed"),
+        RouteRule("model_route", 1, "public"),
+        RouteRule("model_route", 2, "public"),
+        RouteRule("model_route", 3, "authed"),
+        RouteRule("model_route", 4, "authed"),
     ]
     reconciler = _live_reconciler()
     reconciler._budget = ROUTE_ID_BYTES * 2
@@ -1411,15 +1600,38 @@ async def test_a_tight_budget_drops_authed_rules_and_keeps_public_ones(
     # dropped: the filter asks whether an event changes the input, and a route
     # dropped for want of budget has the same input as one that fits.
     assert reconciler._applied_route_policies == {
-        1: "public",
-        2: "public",
-        3: "authed",
-        4: "authed",
+        ("model_route", 1): "public",
+        ("model_route", 2): "public",
+        ("model_route", 3): "authed",
+        ("model_route", 4): "authed",
     }
     assert "2 routes left out" in caplog.text
     spec_diff = stub_reconcile_inputs["applied"][-1]["spec_diff"]
     assert spec_diff.keywords["public_route_ids"] == [1, 2]
     assert spec_diff.keywords["authed_route_ids"] == []
+
+
+@pytest.mark.asyncio
+async def test_the_budget_is_shared_across_both_families(stub_reconcile_inputs):
+    """PUBLIC model routes and PUBLIC MCP servers are served out of the same
+    first group, and AUTHED model routes and authed MCP servers out of the
+    same remainder -- one budget, not one per family."""
+    stub_reconcile_inputs["routes"] = [
+        RouteRule("model_route", 1, "public"),
+        RouteRule("mcp_server", 2, "public"),
+        RouteRule("model_route", 3, "authed"),
+        RouteRule("mcp_server", 4, "authed_mcp"),
+    ]
+    reconciler = _live_reconciler()
+    reconciler._budget = ROUTE_ID_BYTES * 4
+
+    await reconciler.reconcile()
+
+    spec_diff = stub_reconcile_inputs["applied"][-1]["spec_diff"]
+    assert spec_diff.keywords["public_route_ids"] == [1]
+    assert spec_diff.keywords["mcp_public_ids"] == [2]
+    assert spec_diff.keywords["authed_route_ids"] == [3]
+    assert spec_diff.keywords["mcp_authed_ids"] == [4]
 
 
 @pytest.mark.asyncio
@@ -1431,7 +1643,10 @@ async def test_churn_on_a_route_the_budget_dropped_is_still_suppressed(
     drop it again -- so recording only what was written would turn every
     ``targets`` restamp on those routes into a reconcile, failing exactly where
     the deployment is already large enough to need the suppression."""
-    stub_reconcile_inputs["routes"] = [(1, "public"), (2, "authed")]
+    stub_reconcile_inputs["routes"] = [
+        RouteRule("model_route", 1, "public"),
+        RouteRule("model_route", 2, "authed"),
+    ]
     reconciler = _live_reconciler()
     reconciler._budget = ROUTE_ID_BYTES  # room for the PUBLIC route id alone
 
@@ -1469,7 +1684,10 @@ async def test_a_changed_pass_says_so(stub_reconcile_inputs, caplog):
         logging.DEBUG, logger="gpustack.server.gateway_auth_reconciler"
     ):
         await reconciler.reconcile()
-        stub_reconcile_inputs["routes"] = [(42, "public"), (7, "authed")]
+        stub_reconcile_inputs["routes"] = [
+            RouteRule("model_route", 42, "public"),
+            RouteRule("model_route", 7, "authed"),
+        ]
         caplog.clear()
         await reconciler.reconcile()
 

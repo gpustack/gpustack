@@ -23,12 +23,15 @@ from gpustack.api.auth import (
     authenticate_request,
     credentials_exception,
     gateway_token_auth,
+    GATEWAY_MCP_SERVER_HEADER,
     inference_scope,
     is_policy_rejection,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_DOWNSTREAM_CONN_HEADER,
     GATEWAY_REQUEST_PRIORITY_HEADER,
 )
+from gpustack.routes.mcp_servers import mcp_server_allowed_for_user
+from gpustack.schemas.mcp_servers import McpServer
 from gpustack.security import JWTManager, AUTH_CACHE_HEADER, is_legacy_token_access_key
 from gpustack.schemas.principals import resolve_request_priority
 from gpustack.schemas.request_priority_classes import request_priority_class_values
@@ -325,6 +328,19 @@ async def server_auth(
     if user is None:
         gateway_token_auth(request)
 
+    mcp_response = await _authorize_mcp_server(
+        request=request,
+        session=session,
+        user=user,
+        api_key=api_key,
+        consumer=consumer,
+        request_conn=request_conn,
+        jwt_manager=jwt_manager,
+        identity_asserted=identity_asserted,
+    )
+    if mcp_response is not None:
+        return mcp_response
+
     model_name = request.headers.get("x-higress-llm-model")
     if model_name is None or model_name == "":
         logger.debug(
@@ -414,6 +430,93 @@ async def server_auth(
         # because a ref the gateway cannot look up does active harm: it mints a
         # marker naming that ref, then rejects its own marker on the fallback
         # pass and falls back to a credential ai-proxy has already replaced.
+        headers[GATEWAY_ASSERTED_KEY_REF_HEADER] = str(api_key.id)
+    return Response(status_code=200, headers=headers)
+
+
+async def _authorize_mcp_server(
+    request: Request,
+    session: SessionDep,
+    user: Optional[User],
+    api_key: Optional[ApiKey],
+    consumer: str,
+    request_conn: str,
+    jwt_manager: JWTManager,
+    identity_asserted: bool,
+) -> Optional[Response]:
+    """The MCP branch of ``/token-auth``, or ``None`` when this is not one.
+
+    The gateway's MCP ingress writes ``x-gpustack-mcp-server`` at the route
+    layer, so the header names the server the request is about without parsing
+    the path. The policy check mirrors a model route: PUBLIC admits anonymous,
+    AUTHED any authenticated caller, ALLOWED_PRINCIPALS the grant rows, with a
+    platform admin admitted everywhere.
+    """
+    raw_server_id = request.headers.get(GATEWAY_MCP_SERVER_HEADER)
+    if raw_server_id is None:
+        return None
+    try:
+        server_id = int(raw_server_id)
+    except ValueError:
+        logger.debug(
+            "Invalid %s header for token authentication", GATEWAY_MCP_SERVER_HEADER
+        )
+        raise credentials_exception()
+    server = await McpServer.one_by_id(session, server_id)
+    if server is None or server.deleted_at is not None or not server.enabled:
+        raise (
+            credentials_exception()
+            if user is None
+            else NotFoundException(message="MCP server not found")
+        )
+
+    allowed = await mcp_server_allowed_for_user(session, server, user)
+    if not allowed:
+        logger.debug(
+            "Denied MCP server %s (policy %s) to %s",
+            server.id,
+            server.access_policy,
+            consumer,
+        )
+        raise (
+            credentials_exception()
+            if user is None
+            else ForbiddenException(
+                message=f"Not allowed to access MCP server {server.slug}"
+            )
+        )
+
+    if user is not None and server.access_policy != AccessPolicyEnum.PUBLIC:
+        # Same requirement as a model route: the data plane needs an
+        # inference-scoped key, so a management-only key cannot call MCP.
+        inference_scope(request, user)
+
+    priority = await _caller_priority(session, user, api_key)
+    # The marker's model claim is never compared on MCP (there is no fallback
+    # trip and no ``x-higress-llm-model`` to bind to); the server id keeps the
+    # claim descriptive in case a future consumer reads it.
+    cache_token = jwt_manager.create_token(
+        {
+            "consumer": consumer,
+            "model": f"mcp-server:{server.id}",
+            "conn": request_conn,
+            **({"key": api_key.id} if api_key is not None else {}),
+            **({"priority": priority} if priority is not None else {}),
+        },
+        expires_delta=timedelta(minutes=5),
+    )
+    headers = {
+        "X-Mse-Consumer": consumer,
+        AUTH_CACHE_HEADER: cache_token,
+        **_priority_headers(priority),
+    }
+    if (
+        not identity_asserted
+        and api_key is not None
+        and api_key.id is not None
+        and user is not None
+        and gateway_ref_indexable(api_key, user)
+    ):
         headers[GATEWAY_ASSERTED_KEY_REF_HEADER] = str(api_key.id)
     return Response(status_code=200, headers=headers)
 

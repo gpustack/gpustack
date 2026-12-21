@@ -679,6 +679,108 @@ def transformer_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
     return resource_name, expected_spec
 
 
+mcp_header_transformer_name = "gpustack-mcp-header-transformer"
+
+
+def mcp_server_credential_req_rules(auth: Any) -> List[Dict[str, Any]]:
+    """The transformer rules that put a server's upstream credential on a request.
+
+    Removals come first, in the same ``reqRules`` list, so the GPUStack key
+    the caller authenticated with never travels to the upstream MCP server --
+    a ``none`` or ``headers`` configuration would otherwise forward it.
+    ``cookie`` is stripped for the same reason; ext-auth already drops it on
+    the routes it owns, but this transformer also covers the window in which
+    it runs and the header is still present.
+    """
+    rules: List[Dict[str, Any]] = [
+        transform_header(
+            "remove",
+            HeaderRule(key="authorization"),
+            HeaderRule(key="x-api-key"),
+            HeaderRule(key="cookie"),
+        )
+    ]
+    if not isinstance(auth, dict):
+        return rules
+    auth_type = auth.get("type")
+    additions: List[HeaderRule] = []
+    if auth_type == "bearer" and auth.get("token"):
+        additions.append(
+            HeaderRule(key="authorization", value=f"Bearer {auth['token']}")
+        )
+    elif auth_type == "basic" and auth.get("username") is not None:
+        raw = f"{auth['username']}:{auth.get('password') or ''}".encode()
+        encoded = base64.b64encode(raw).decode()
+        additions.append(HeaderRule(key="authorization", value=f"Basic {encoded}"))
+    elif auth_type == "headers" and isinstance(auth.get("headers"), dict):
+        for name, value in auth["headers"].items():
+            if isinstance(name, str) and isinstance(value, str):
+                additions.append(HeaderRule(key=name, value=value))
+    if additions:
+        rules.append(transform_header("add", *additions))
+    return rules
+
+
+def mcp_header_transformer_plugin(
+    cfg: Config, rules: List[Tuple[str, List[Dict[str, Any]]]]
+) -> WasmPluginSpec:
+    """The transformer CR that injects upstream credentials on MCP routes.
+
+    ``defaultConfigDisable`` keeps the plugin off every route it has no rule
+    for, so the model routes' own transformer and every unrelated tenant are
+    untouched. Priority 370 places it after ext-auth (360) in the same AUTHN
+    phase: the caller's key is authenticated and stripped before the upstream
+    credential is added.
+    """
+    return WasmPluginSpec(
+        defaultConfigDisable=True,
+        failStrategy="FAIL_OPEN",
+        matchRules=[
+            WasmPluginMatchRule(
+                ingress=[ingress_name],
+                configDisable=False,
+                config={"reqRules": req_rules},
+            )
+            for ingress_name, req_rules in rules
+        ],
+        phase="AUTHN",
+        priority=370,
+        **plugin_spec_overrides("transformer", cfg=cfg),
+    )
+
+
+async def ensure_mcp_server_enabled(cfg: Config, api_client: k8s_client.ApiClient):
+    """Merge ``mcpServer.enable: true`` into the gateway's ConfigMap.
+
+    Only that one key is touched; every other setting an operator or the
+    chart wrote stays as it was. Write-on-diff, and never turned back off
+    when the last server goes away: the switch gates a gateway capability,
+    not a per-server resource, and flipping it on a delete would yank MCP
+    handling from a server created a moment later.
+    """
+    namespace = cfg.gateway_namespace
+    core_v1_client = k8s_client.CoreV1Api(api_client=api_client)
+    async with hold_shared_object_lock("ConfigMap", namespace, "higress-config"):
+        config_map = await core_v1_client.read_namespaced_config_map(
+            name="higress-config", namespace=namespace
+        )
+        config = yaml.safe_load(config_map.data.get("higress") or "{}")
+        if not isinstance(config, dict):
+            config = {}
+        mcp_server = config.get("mcpServer")
+        if not isinstance(mcp_server, dict):
+            mcp_server = {}
+        if mcp_server.get("enable") is True:
+            return
+        mcp_server["enable"] = True
+        config["mcpServer"] = mcp_server
+        config_map.data["higress"] = yaml.safe_dump(config)
+        await core_v1_client.replace_namespaced_config_map(
+            name="higress-config", namespace=namespace, body=config_map
+        )
+        logger.info("Enabled MCP server support in the Higress config map.")
+
+
 class TokenEstimationOverride(BaseModel):
     """The router's ``tokenEstimation`` block as an operator may set it.
 

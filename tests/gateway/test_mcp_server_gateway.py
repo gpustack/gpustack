@@ -1,0 +1,272 @@
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from gpustack.config.config import GatewayPluginEntry
+from gpustack.gateway import (
+    mcp_header_transformer_plugin,
+    mcp_server_credential_req_rules,
+)
+from gpustack.gateway.ext_auth import (
+    mcp_server_prefix,
+    model_route_prefix,
+    route_match_regexes,
+    route_policy_lists,
+)
+from gpustack.gateway.utils import (
+    generate_mcp_server_ingress,
+    mcp_server_ingress_names_for_plugins,
+    mcp_server_public_path,
+    mcp_server_registry,
+    mcp_server_registry_name,
+)
+from gpustack.schemas.model_routes import AccessPolicyEnum
+from gpustack.server.gateway_auth_reconciler import (
+    RouteRule,
+    build_skippable_routes,
+)
+
+
+def _cfg(namespace="default", gateway_namespace="higress-system"):
+    cfg = MagicMock()
+    cfg.get_namespace.return_value = namespace
+    cfg.gateway_namespace = gateway_namespace
+    cfg.gateway_plugin = {
+        "gpustack-ext-auth": GatewayPluginEntry(url="oci://example.com/ext-auth:1"),
+        "transformer": GatewayPluginEntry(url="oci://example.com/transformer:1"),
+    }
+    return cfg
+
+
+def _server(**overrides):
+    fields = {
+        "id": 7,
+        "slug": "docs",
+        "endpoint_url": "https://mcp.example.com/mcp",
+        "transport": "streamable_http",
+        "upstream_path": None,
+        "auth": None,
+        "enabled": True,
+        "access_policy": AccessPolicyEnum.AUTHED,
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+@pytest.mark.parametrize(
+    "owner,slug,expected",
+    [
+        ("default", "docs", "/mcp/default/docs"),
+        ("org1", "docs", "/mcp/org1/docs"),
+        (None, "docs", "/mcp/default/docs"),
+    ],
+)
+def test_the_public_path_is_owner_and_slug(owner, slug, expected):
+    assert mcp_server_public_path(owner, slug) == expected
+
+
+def test_a_hostname_registry_is_dns_with_the_real_port():
+    registry = mcp_server_registry(_server())
+    assert registry.name == "mcp-server-7"
+    assert registry.type == "dns"
+    assert registry.domain == "mcp.example.com"
+    assert registry.port == 443
+    assert registry.protocol == "https"
+
+
+def test_an_ip_registry_is_static_and_carries_the_port_in_the_domain():
+    server = _server(endpoint_url="http://10.1.2.3:8080/mcp")
+    registry = mcp_server_registry(server)
+    assert registry.type == "static"
+    assert registry.domain == "10.1.2.3:8080"
+    # The cluster listens on 80; the real address is the domain's host:port.
+    assert registry.port == 8080
+
+
+def _ingress(server, public_path="/mcp/default/docs"):
+    return generate_mcp_server_ingress(
+        ingress_name="mcp-server-7",
+        namespace="default",
+        server=server,
+        public_path=public_path,
+        registry=mcp_server_registry(server),
+    )
+
+
+def test_the_ingress_routes_the_public_path_by_prefix():
+    ingress = _ingress(_server())
+    annotations = ingress.metadata.annotations
+    assert annotations["higress.io/mcp-server"] == "enable"
+    assert annotations["higress.io/mcp-server-match-rule-type"] == "prefix"
+    assert annotations["higress.io/mcp-server-match-rule-value"] == "/mcp/default/docs"
+    assert annotations["higress.io/mcp-server-upstream-type"] == "streamable"
+    assert annotations["higress.io/destination"] == "mcp-server-7.dns:443"
+    assert (
+        annotations["higress.io/request-header-control-update"]
+        == "x-gpustack-mcp-server 7"
+    )
+    # A Streamable server's own path is whatever its endpoint URL names.
+    assert annotations["higress.io/rewrite-target"] == "/mcp"
+    path = ingress.spec.rules[0].http.paths[0]
+    assert path.path == "/mcp/default/docs"
+    assert path.path_type == "Prefix"
+
+
+def test_an_sse_server_rewrites_to_the_upstream_sse_path():
+    ingress = _ingress(_server(transport="sse"))
+    assert ingress.metadata.annotations["higress.io/mcp-server-upstream-type"] == "sse"
+    assert ingress.metadata.annotations["higress.io/rewrite-target"] == "/sse"
+
+
+def test_a_root_streamable_endpoint_needs_no_rewrite():
+    ingress = _ingress(_server(endpoint_url="https://mcp.example.com"))
+    assert "higress.io/rewrite-target" not in ingress.metadata.annotations
+
+
+def test_an_explicit_upstream_path_wins():
+    ingress = _ingress(_server(transport="sse", upstream_path="/custom/sse"))
+    assert ingress.metadata.annotations["higress.io/rewrite-target"] == "/custom/sse"
+
+
+def test_the_plugin_rule_name_is_namespace_qualified_only_across_namespaces():
+    assert (
+        mcp_server_ingress_names_for_plugins(7, "default", "higress-system")
+        == "default/mcp-server-7"
+    )
+    assert (
+        mcp_server_ingress_names_for_plugins(7, "higress-system", "higress-system")
+        == "mcp-server-7"
+    )
+
+
+def test_credential_rules_strip_the_caller_key_before_adding_the_upstream_one():
+    rules = mcp_server_credential_req_rules({"type": "bearer", "token": "upstream"})
+    assert rules[0]["operate"] == "remove"
+    assert {rule["key"] for rule in rules[0]["headers"]} == {
+        "authorization",
+        "x-api-key",
+        "cookie",
+    }
+    assert rules[1]["operate"] == "add"
+    assert rules[1]["headers"] == [{"key": "authorization", "value": "Bearer upstream"}]
+
+
+def test_a_server_with_no_credential_still_strips_the_caller_key():
+    rules = mcp_server_credential_req_rules({"type": "none"})
+    assert len(rules) == 1
+    assert rules[0]["operate"] == "remove"
+
+
+def test_basic_auth_is_base64_of_user_and_password():
+    rules = mcp_server_credential_req_rules(
+        {"type": "basic", "username": "u", "password": "p"}
+    )
+    # base64("u:p")
+    assert rules[1]["headers"][0]["value"] == "Basic dTpw"
+
+
+def test_header_auth_adds_every_configured_header():
+    rules = mcp_server_credential_req_rules(
+        {"type": "headers", "headers": {"x-api-key": "k", "x-tenant": "t"}}
+    )
+    assert rules[1]["headers"] == [
+        {"key": "x-api-key", "value": "k"},
+        {"key": "x-tenant", "value": "t"},
+    ]
+
+
+def test_the_transformer_cr_is_off_by_default_and_after_ext_auth():
+    spec = mcp_header_transformer_plugin(
+        _cfg(), [("default/mcp-server-7", mcp_server_credential_req_rules(None))]
+    )
+    assert spec.defaultConfigDisable is True
+    assert spec.phase == "AUTHN"
+    # ext-auth is 360; the credential must be added after it has run.
+    assert spec.priority > 360
+    assert spec.matchRules[0].ingress == ["default/mcp-server-7"]
+    assert spec.matchRules[0].config["reqRules"][0]["operate"] == "remove"
+
+
+def test_the_authed_default_is_a_prefix_not_a_rule():
+    prefixes = route_policy_prefixes(_cfg())
+    assert prefixes == [
+        {"prefix": r"^default/mcp\-server\-", "access_policy": "authed_mcp"}
+    ]
+    # The gate has to cover the same routes, or the plugin never reaches them.
+    assert route_match_regexes(_cfg()) == [
+        r"^default/ai\-route\-route\-",
+        r"^default/mcp\-server\-",
+    ]
+
+
+class _FakeSession:
+    def __init__(self, model_rows, mcp_rows):
+        self._model_rows = model_rows
+        self._mcp_rows = mcp_rows
+
+    async def exec(self, statement):
+        rows = self._mcp_rows if "mcp_servers" in str(statement) else self._model_rows
+        return SimpleNamespace(all=lambda: rows)
+
+
+@pytest.mark.asyncio
+async def test_mcp_servers_render_public_and_authed_but_not_allowed_principals():
+    """``authed`` renders into ``authed_mcp_servers``, so it is not free: the
+    plugin only skips locally for ids it is given. ``allowed_principals``
+    renders nowhere -- its grants live on the server."""
+    session = _FakeSession(
+        model_rows=[],
+        mcp_rows=[
+            (7, AccessPolicyEnum.AUTHED),
+            (8, AccessPolicyEnum.PUBLIC),
+            (9, AccessPolicyEnum.ALLOWED_PRINCIPALS),
+        ],
+    )
+
+    rules = await build_skippable_routes(session)
+
+    assert rules == [
+        RouteRule("mcp_server", 8, "public"),
+        RouteRule("mcp_server", 7, "authed_mcp"),
+    ]
+
+
+@pytest.mark.parametrize("namespace", ["default", "higress-system", "other"])
+def test_the_mcp_family_names_servers_by_id(namespace):
+    """The MCP entry carries its own prefix and its own id lists. The prefix is
+    namespace-qualified exactly like the model-route one, and the ids are
+    strings because that is what the plugin parses back out of
+    ``mcp-server-<id>``."""
+    cfg = _cfg(namespace=namespace)
+
+    lists = route_policy_lists(cfg, mcp_authed_ids=[7], mcp_public_ids=[8])
+
+    assert lists == [
+        {
+            "_match_route_prefix_": [mcp_server_prefix(cfg)],
+            "authed_mcp_servers": ["7"],
+            "public_mcp_servers": ["8"],
+        }
+    ]
+    assert all(isinstance(server_id, str) for server_id in lists[0]["authed_mcp_servers"])
+    assert all(
+        isinstance(server_id, str) for server_id in lists[0]["public_mcp_servers"]
+    )
+
+
+def test_an_empty_mcp_family_is_not_rendered():
+    """A family with no ids at all is omitted rather than left as a
+    prefix-only entry, so an MCP-free deployment does not write a rule that
+    matches every MCP route and says nothing."""
+    assert route_policy_lists(_cfg(), [], [], [], []) is None
+    assert route_policy_lists(_cfg(), [42], [], [], []) == [
+        {
+            "_match_route_prefix_": [model_route_prefix(_cfg())],
+            "public_routes": ["42"],
+        }
+    ]
+
+
+def test_the_registry_name_is_the_ingress_name():
+    assert mcp_server_registry_name(7) == "mcp-server-7"

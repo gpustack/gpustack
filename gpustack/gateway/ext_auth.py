@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from gpustack import envs
+from gpustack.api.auth import GATEWAY_MCP_SERVER_HEADER
 from gpustack.api.auth import GATEWAY_AUTH_TOKEN_HEADER
 from gpustack.config.config import Config
 from gpustack.gateway.client import (
@@ -37,7 +38,10 @@ from gpustack.gateway.client import (
     WasmPluginSpec,
 )
 from gpustack.gateway.plugins import plugin_entry, plugin_spec_overrides
-from gpustack.gateway.utils import model_route_ingress_prefix
+from gpustack.gateway.utils import (
+    mcp_server_ingress_prefix,
+    model_route_ingress_prefix,
+)
 from gpustack.security import AUTH_CACHE_HEADER
 
 logger = logging.getLogger(__name__)
@@ -207,6 +211,21 @@ def model_route_prefix(cfg: Config) -> str:
     return f"{service_namespace_prefix}{model_route_ingress_prefix}"
 
 
+def mcp_server_prefix(cfg: Config) -> str:
+    """Route-name prefix covering every gpustack MCP server ingress.
+
+    Same namespace qualification as the model-route prefix, and the same
+    reason it matters: an unqualified pattern matches nothing when the
+    ingresses live outside the gateway namespace, and under FAIL_OPEN that
+    serves the MCP routes unauthenticated.
+    """
+    namespace = cfg.get_namespace()
+    service_namespace_prefix = (
+        f"{namespace}/" if namespace and namespace != cfg.gateway_namespace else ""
+    )
+    return f"{service_namespace_prefix}{mcp_server_ingress_prefix}"
+
+
 def route_match_regexes(cfg: Config) -> List[str]:
     """Which route names this plugin owns, as the plugin's own safety gate.
 
@@ -222,39 +241,54 @@ def route_match_regexes(cfg: Config) -> List[str]:
     plugin -- but under ``FAIL_OPEN`` that means the inference routes are
     served unauthenticated, not that they are refused.
     """
-    return [f"^{re.escape(model_route_prefix(cfg))}"]
+    return [
+        f"^{re.escape(model_route_prefix(cfg))}",
+        f"^{re.escape(mcp_server_prefix(cfg))}",
+    ]
 
 
 def route_policy_lists(
     cfg: Config,
     public_route_ids: Optional[List[int]] = None,
     authed_route_ids: Optional[List[int]] = None,
+    mcp_authed_ids: Optional[List[int]] = None,
+    mcp_public_ids: Optional[List[int]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
-    """One ``defaultConfig._rules_`` entry naming the routes by id.
+    """The ``defaultConfig._rules_`` entries naming routes and servers by id.
 
-    A single flattened entry replaces the per-route ``matchRules`` this used to
-    render. ``_match_route_prefix_`` is the bare route-name prefix every
-    gpustack inference route carries; the plugin matches it with
-    ``strings.HasPrefix``, so it is neither anchored nor ``re.escape``d --
-    unlike :func:`route_match_regexes`, which is a Go regexp. The two id lists
-    name the routes whose policy the gateway may reproduce: the plugin parses
-    the id back out of the route name (``ai-route-route-<id>.internal`` and its
-    ``.fallback`` twin) and skips locally only when that id is listed. Anything
-    absent goes to the server, which makes truncation fail closed: a route the
-    budget leaves out loses its skip, never its authorization check.
+    The flattened entries replace the per-route ``matchRules`` this used to
+    render. Two families, each with its own route-name prefix:
+
+    * **model routes** -- ``_match_route_prefix_`` is the bare route-name
+      prefix every gpustack inference route carries, and the plugin parses the
+      id back out of the route name (``ai-route-route-<id>.internal`` and its
+      ``.fallback`` twin). ``public_routes`` / ``authed_routes`` name the
+      routes whose policy the gateway may reproduce.
+    * **MCP servers** -- ``_match_route_prefix_`` is the MCP prefix, and the
+      plugin parses the id back out of ``mcp-server-<id>``. ``authed_mcp_servers``
+      / ``public_mcp_servers`` carry the same split for servers. A server whose
+      id is absent is authorized by the server on every request, which is also
+      what an ``allowed_principals`` policy gets: its grants live nowhere near
+      the edge, so it never enters a list.
+
+    Both prefixes are matched with ``strings.HasPrefix``, so they are neither
+    anchored nor ``re.escape``d -- unlike :func:`route_match_regexes`, which is
+    a Go regexp. Anything absent goes to the server, which makes truncation
+    fail closed: a route the budget leaves out loses its skip, never its
+    authorization check.
 
     The ids are written as strings because that is the wire shape the plugin
-    reads. An empty group is omitted rather than rendered as ``[]``, and both
-    groups empty yields ``None`` rather than a list carrying only the prefix.
-    The difference is not cosmetic. Some API servers store this field through a
-    typed decoder that omits an empty array, so a CR written with
-    ``_rules_: []`` reads back with no ``_rules_`` at all -- while
-    ``ensure_wasm_plugin`` compares with ``exclude_none=True``, which drops
-    ``None`` but keeps ``[]``. The two then never compare equal, and a
-    deployment with no such routes rewrites this CR on every reconcile tick:
-    an xDS push, and a wasm VM rebuilt on every gateway pod, every 30 seconds,
-    forever. Rendering the empty case as absent makes both sides agree
-    whichever way the store normalizes it.
+    reads. An empty group is omitted rather than rendered as ``[]``, and a
+    family whose four lists are all empty is omitted entirely. Nothing at all
+    yields ``None`` rather than a list of prefix-only entries. The difference
+    is not cosmetic. Some API servers store this field through a typed decoder
+    that omits an empty array, so a CR written with ``_rules_: []`` reads back
+    with no ``_rules_`` at all -- while ``ensure_wasm_plugin`` compares with
+    ``exclude_none=True``, which drops ``None`` but keeps ``[]``. The two then
+    never compare equal, and a deployment with no such routes rewrites this CR
+    on every reconcile tick: an xDS push, and a wasm VM rebuilt on every
+    gateway pod, every 30 seconds, forever. Rendering the empty case as absent
+    makes both sides agree whichever way the store normalizes it.
 
     Removal still propagates: going from one entry to none leaves the live CR
     holding a ``_rules_`` this returns nothing for, which is a difference, and
@@ -264,16 +298,30 @@ def route_policy_lists(
     ``matchRules`` must stay empty for this to work at all: the Higress
     controller overwrites ``defaultConfig._rules_`` wholesale whenever
     ``matchRules`` is non-empty, so a leftover per-route rule would silently
-    discard the flattened entry and leave the plugin with no route ids.
+    discard the flattened entries and leave the plugin with no route ids.
     """
-    entry: Dict[str, Any] = {"_match_route_prefix_": [model_route_prefix(cfg)]}
+    rules: List[Dict[str, Any]] = []
+    model_entry: Dict[str, Any] = {"_match_route_prefix_": [model_route_prefix(cfg)]}
     if public_route_ids:
-        entry["public_routes"] = [str(route_id) for route_id in public_route_ids]
+        model_entry["public_routes"] = [str(route_id) for route_id in public_route_ids]
     if authed_route_ids:
-        entry["authed_routes"] = [str(route_id) for route_id in authed_route_ids]
-    if "public_routes" not in entry and "authed_routes" not in entry:
-        return None
-    return [entry]
+        model_entry["authed_routes"] = [str(route_id) for route_id in authed_route_ids]
+    if len(model_entry) > 1:
+        rules.append(model_entry)
+
+    mcp_entry: Dict[str, Any] = {"_match_route_prefix_": [mcp_server_prefix(cfg)]}
+    if mcp_authed_ids:
+        mcp_entry["authed_mcp_servers"] = [
+            str(server_id) for server_id in mcp_authed_ids
+        ]
+    if mcp_public_ids:
+        mcp_entry["public_mcp_servers"] = [
+            str(server_id) for server_id in mcp_public_ids
+        ]
+    if len(mcp_entry) > 1:
+        rules.append(mcp_entry)
+
+    return rules or None
 
 
 def ext_auth_default_config(
@@ -331,6 +379,13 @@ def ext_auth_default_config(
                     # nothing and does not depend on plugin behavior.
                     {"exact": AUTH_CACHE_HEADER},
                     {"exact": GATEWAY_AUTH_TOKEN_HEADER},
+                    # MCP: /token-auth resolves the server by this id rather
+                    # than by parsing the request path. Written at the route
+                    # layer, so it is authoritative by the time it is read.
+                    {"exact": GATEWAY_MCP_SERVER_HEADER},
+                    # MCP: lets the authorization call resolve the caller's
+                    # acting Org the way the management API does.
+                    {"exact": "X-Organization-Id"},
                 ],
                 # The asserted-identity headers are absent on purpose: their
                 # values are computed per request from what the plugin resolved,
@@ -432,6 +487,8 @@ def ext_auth_spec(
     refs: Optional[Dict[str, Any]] = None,
     public_route_ids: Optional[List[int]] = None,
     authed_route_ids: Optional[List[int]] = None,
+    mcp_authed_ids: Optional[List[int]] = None,
+    mcp_public_ids: Optional[List[int]] = None,
 ) -> WasmPluginSpec:
     default_config = ext_auth_default_config(
         cfg=cfg,
@@ -439,7 +496,13 @@ def ext_auth_spec(
         keys=keys,
         refs=refs,
     )
-    route_policies = route_policy_lists(cfg, public_route_ids, authed_route_ids)
+    route_policies = route_policy_lists(
+        cfg,
+        public_route_ids=public_route_ids,
+        authed_route_ids=authed_route_ids,
+        mcp_authed_ids=mcp_authed_ids,
+        mcp_public_ids=mcp_public_ids,
+    )
     if route_policies is not None:
         default_config["_rules_"] = route_policies
     return WasmPluginSpec(
@@ -507,9 +570,9 @@ def _database_owned_parts(
     ``legacy_match_rules`` are the per-route ``matchRules`` a CR written before
     the flattened rendering carries; they are read so the restart window keeps
     the local skips until the first reconcile replaces them. ``route_policies``
-    are the flattened ``_rules_`` entries. Only an entry naming
-    ``public_routes`` / ``authed_routes`` counts as the reconciler's own -- a
-    hand-written entry or one written for a different matcher is left alone.
+    are the flattened ``_rules_`` entries. Only an entry naming one of the four
+    id lists counts as the reconciler's own -- a hand-written entry or one
+    written for a different matcher is left alone.
     """
     default_config = getattr(current_spec, "defaultConfig", None) or {}
     local_auth = default_config.get("local_auth")
@@ -538,7 +601,12 @@ def _database_owned_parts(
         # Only a flattened entry is this reconciler's. Anything else in here is
         # somebody else's matcher and must not be republished as ours.
         if isinstance(rule, dict)
-        and ("public_routes" in rule or "authed_routes" in rule)
+        and (
+            "public_routes" in rule
+            or "authed_routes" in rule
+            or "authed_mcp_servers" in rule
+            or "public_mcp_servers" in rule
+        )
     ]
     return keys, refs, legacy_match_rules, route_policies
 
@@ -632,6 +700,8 @@ def ext_auth_reconcile_spec_diff(
     refs: Dict[str, Any],
     public_route_ids: List[int],
     authed_route_ids: List[int],
+    mcp_authed_ids: List[int],
+    mcp_public_ids: List[int],
     cfg: Config,
     registry: McpBridgeRegistry,
 ) -> WasmPluginSpec:
@@ -676,6 +746,8 @@ def ext_auth_reconcile_spec_diff(
             refs=refs,
             public_route_ids=public_route_ids,
             authed_route_ids=authed_route_ids,
+            mcp_authed_ids=mcp_authed_ids,
+            mcp_public_ids=mcp_public_ids,
         )
     default_config = dict(current_spec.defaultConfig or {})
     # Anything unrecognizable is treated as absent, as in _database_owned_parts:
@@ -692,7 +764,13 @@ def ext_auth_reconcile_spec_diff(
     # policy lists for routes the plugin then ignores entirely. Deriving it
     # from cfg makes writing it here idempotent.
     default_config["route_match_regexes"] = route_match_regexes(cfg)
-    route_policies = route_policy_lists(cfg, public_route_ids, authed_route_ids)
+    route_policies = route_policy_lists(
+        cfg,
+        public_route_ids=public_route_ids,
+        authed_route_ids=authed_route_ids,
+        mcp_authed_ids=mcp_authed_ids,
+        mcp_public_ids=mcp_public_ids,
+    )
     if route_policies is None:
         default_config.pop("_rules_", None)
     else:

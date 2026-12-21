@@ -118,6 +118,16 @@ Set these on the server container and restart it. Empty values leave the corresp
 The TLS protocol version configuration is written onto the ingress named by
 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME`, and every ingress GPUStack generates for
 an LLM route copies the bounds from it.
+
+### MCP Server Configuration { #mcp-server-configuration }
+
+| Variable | Description | Default | Applies to |
+| --- | --- | --- | --- |
+| `GPUSTACK_MCP_TOOLS_DISCOVER_TIMEOUT_SECONDS` | Timeout for one MCP tool-discovery pass (`initialize` + `tools/list`), in seconds. | `15` | Server |
+| `GPUSTACK_MCP_TOOLS_DISCOVER_CACHE_TTL_SECONDS` | How long a tool-discovery result is cached in memory, in seconds. Opening a detail page repeatedly within the window does not contact the upstream again. | `30` | Server |
+| `GPUSTACK_MCP_TOOLS_DISCOVER_MAX_RESPONSE_BYTES` | Response size a discovery pass will read before refusing. | `1048576` | Server |
+| `GPUSTACK_MCP_TOOLS_DISCOVER_MAX_TOOLS` | Tools kept from one discovery pass. | `500` | Server |
+| `GPUSTACK_MCP_ALLOW_PRIVATE_CIDRS` | Comma-separated CIDRs a tool-discovery target may resolve to even though they are private. Empty refuses every private address; loopback, link-local, multicast and reserved space are refused regardless. e.g., `10.0.0.0/8,fd00::/8` | (empty) | Server |
 In `incluster` mode that ingress belongs to the helm chart, so set
 `server.ingress.tls.minProtocolVersion` / `maxProtocolVersion` there instead —
 the variables are ignored, and setting one logs a warning. A change applies to
