@@ -1214,6 +1214,17 @@ def canonicalize_role_backends(
     ]
 
 
+def canonicalize_model_backend_names(model: "ModelSpecBase") -> "ModelSpecBase":
+    """Return a view with canonical built-in backend and role names."""
+    backend = canonical_builtin_backend_name(getattr(model, "backend", None))
+    roles = canonicalize_role_backends(getattr(model, "roles", None))
+    if backend == getattr(model, "backend", None) and roles == getattr(
+        model, "roles", None
+    ):
+        return model
+    return model.model_copy(update={"backend": backend, "roles": roles})
+
+
 def canonicalize_changed_role_backends(
     roles: Optional[List[RoleSpec]],
     stored_roles: Optional[List[RoleSpec]],

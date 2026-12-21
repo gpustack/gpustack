@@ -1549,6 +1549,45 @@ async def test_export_omits_scheduler_placement(engine, no_gpu_lookup):
 
 
 @pytest.mark.asyncio
+async def test_import_preserves_unchanged_legacy_backend_spelling(
+    engine, no_gpu_lookup
+):
+    ctx = _ctx(DEFAULT_ORG_ID)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed(
+            session,
+            Cluster(id=1, name="c1", owner_principal_id=DEFAULT_ORG_ID),
+            _model_row(
+                "legacy",
+                backend="vllm",
+                distributed_inference_across_workers=False,
+                roles=[RoleSpec(name="decode", backend="vllm")],
+            ),
+        )
+        document = """
+- name: legacy
+  source: huggingface
+  huggingface_repo_id: org/legacy
+  backend: vllm
+  distributed_inference_across_workers: false
+  roles:
+  - name: decode
+    backend: vllm
+"""
+        result = await _import(session, ctx, document, dry_run=True)
+        assert _plan(result) == [("legacy", "unchanged", [])]
+        assert result.valid
+
+        await _stop_all(session)
+        updated = document + "  description: changed\n"
+        await _import(session, ctx, updated, overwrite=["legacy"])
+        row = await Model.one_by_field(session, "name", "legacy")
+        assert row.backend == "vllm"
+        assert row.roles[0].backend == "vllm"
+        assert row.description == "changed"
+
+
+@pytest.mark.asyncio
 async def test_import_round_trips_an_export(engine, no_gpu_lookup):
     ctx = _ctx(DEFAULT_ORG_ID)
     async with AsyncSession(engine, expire_on_commit=False) as session:

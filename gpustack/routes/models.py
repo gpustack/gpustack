@@ -112,6 +112,7 @@ from gpustack.schemas.deployment_document import (
     entry_document_form,
     entry_label,
     load_deployments,
+    preserve_unchanged_import_backends,
 )
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.gpu_instance_types import GPUInstanceType
@@ -3016,6 +3017,12 @@ async def _plan_import(
         )
         if cluster_error is not None:
             plan.errors.append(cluster_error)
+        preserve_unchanged_import_backends(
+            model_in,
+            raw_backend=entry.raw_backend,
+            raw_role_backends=entry.raw_role_backends,
+            stored=existing,
+        )
 
         # Before the snapshot, so an adjusted count shows up in the diff and
         # is what gets written -- the preview and the write read the same

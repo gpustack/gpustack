@@ -140,6 +140,88 @@ def _resolve_preview(request):
 
 
 @pytest.mark.asyncio
+async def test_deployment_preview_token_verifies_for_create_spec(config, monkeypatch):
+    from gpustack.routes import pd_modes
+    from gpustack.schemas.models import ModelCreate
+    from gpustack.schemas.pd_mode_resolution import (
+        PDDeploymentResolveRequest,
+        PDResolutionReason,
+    )
+    from gpustack.server.pd import plan_commit as pd_plan_commit
+    from gpustack.server.pd.plan_commit import confirm_pd_plan
+
+    draft = {
+        'name': 'draft',
+        'source': 'local_path',
+        'local_path': '/model',
+        'backend': 'vllm',
+        'image_name': 'example/engine:release',
+        'roles': [
+            {
+                'name': 'prefill',
+                'backend': 'vLLM',
+                'image_name': 'example/engine:release',
+            },
+            {
+                'name': 'decode',
+                'backend': 'vLLM',
+                'image_name': 'example/engine:release',
+            },
+            {'name': 'router'},
+        ],
+        'disaggregation': {'mode': 'vllm-nixl', 'topology': 'pd'},
+    }
+    request = PDDeploymentResolveRequest.model_validate({'deployment': draft})
+    assert request.deployment.backend == 'vLLM'
+
+    internal = _resolve_preview(request)
+    assert internal.status == 'needs_confirmation'
+    internal.reasons = [
+        PDResolutionReason(
+            code='connector_dependency_unconfirmed',
+            role='prefill',
+            message='Confirm NIXL availability.',
+        )
+    ]
+    monkeypatch.setattr(
+        pd_modes,
+        'load_pd_deployment_resolution',
+        AsyncMock(return_value=internal.model_copy(deep=True)),
+    )
+    response = await pd_modes.resolve_pd_deployment(
+        None, SimpleNamespace(current_principal_id=12), request
+    )
+    assert response.preview_token
+    assert response.commit_context
+
+    create = ModelCreate.model_validate(
+        {
+            **draft,
+            'pd_plan_commit': {
+                **response.commit_context.model_dump(),
+                'preview_token': response.preview_token,
+            },
+        }
+    )
+    assert create.backend == 'vLLM'
+    monkeypatch.setattr(
+        pd_plan_commit,
+        'load_pd_deployment_resolution',
+        AsyncMock(return_value=internal.model_copy(deep=True)),
+    )
+
+    plan = await confirm_pd_plan(
+        None,
+        create,
+        response.commit_context,
+        owner_principal_id=12,
+        cluster_id=None,
+    )
+
+    assert plan is not None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("confirmable", [True, False])
 async def test_deployment_preview_hides_env_and_signs_confirmable_plans(
     config, monkeypatch, confirmable
