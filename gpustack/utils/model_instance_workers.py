@@ -475,6 +475,12 @@ def worker_supports_model_instance_workloads(worker: Worker) -> bool:
     return bool(worker.system_principal_id)
 
 
+def worker_supports_non_model_workload(worker: Worker) -> bool:
+    """Require explicit support for non-model container resource settings."""
+    status = getattr(worker, "status", None)
+    return getattr(status, "supports_non_model_workload", False) is True
+
+
 def model_requires_managed_worker_binding(
     instances: Iterable[ModelInstanceBase], model_id: int
 ) -> bool:

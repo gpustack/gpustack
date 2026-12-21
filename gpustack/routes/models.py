@@ -961,6 +961,15 @@ def _validate_manual_dp_config(
     return enabled
 
 
+def _validate_non_model_workload(model: ModelSpecBase) -> None:
+    from gpustack.validation.non_model_workload import validate_non_model_workload
+
+    try:
+        validate_non_model_workload(model)
+    except ValueError as exc:
+        raise BadRequestException(message=str(exc)) from exc
+
+
 def _validate_request_priority_mode(
     model: ModelSpecBase,
     *,
@@ -1019,6 +1028,7 @@ async def validate_model_in(
         backend_seeds=backend_seeds,
     )
     _default_distributed_inference(model_in, effective, family, stored)
+    _validate_non_model_workload(effective)
     generic_custom = is_custom_backend(effective.backend) and family not in (
         BackendEnum.VLLM,
         BackendEnum.SGLANG,

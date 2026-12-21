@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 from gpustack.policies.resource_view import ResourceView
 import pytest
 from gpustack.policies.scorers.placement_scorer import PlacementScorer
@@ -82,6 +84,16 @@ from tests.utils.mock import mock_async_session
 
 from tests.utils.model import new_model, new_model_instance
 from tests.utils.scheduler import compare_candidates
+
+
+def _assert_scheduled_candidate(candidate, expected):
+    """Scheduling records ordinary mode while preserving selector allocations."""
+    assert candidate == replace(
+        expected,
+        computed_resource_claim=expected.computed_resource_claim.model_copy(
+            update={"non_model_workload": False}
+        ),
+    )
 
 
 @pytest.mark.asyncio
@@ -198,7 +210,7 @@ async def test_schedule_to_single_worker_single_gpu(config):
         ]
 
         assert len(candidates) == 4
-        assert candidate == candidates[2]
+        _assert_scheduled_candidate(candidate, candidates[2])
         compare_candidates(candidates, expected_candidates)
 
 
@@ -263,7 +275,7 @@ async def test_schedule_to_single_worker_multi_gpu(config):
         ]
 
         assert len(candidates) == 1
-        assert candidate == candidates[0]
+        _assert_scheduled_candidate(candidate, candidates[0])
         compare_candidates(candidates, expected_candidates)
 
 
@@ -348,7 +360,7 @@ async def test_schedule_to_single_worker_multi_gpu_with_deepseek_r1(config):
         ]
 
         assert len(spread_candidates) == 1
-        assert spread_candidate == spread_candidates[0]
+        _assert_scheduled_candidate(spread_candidate, spread_candidates[0])
         compare_candidates(spread_candidates, expected_candidates)
 
 
@@ -500,7 +512,7 @@ async def test_schedule_to_single_worker_multi_gpu_with_binpack_spread(config):
         ]
 
         assert len(binpack_candidates) == 4
-        assert binpack_candidate == binpack_candidates[2]
+        _assert_scheduled_candidate(binpack_candidate, binpack_candidates[2])
         compare_candidates(binpack_candidates, expected_candidates)
 
         # spread
@@ -537,7 +549,7 @@ async def test_schedule_to_single_worker_multi_gpu_with_binpack_spread(config):
         ]
 
         assert len(spread_candidates) == 4
-        assert spread_candidate == spread_candidates[0]
+        _assert_scheduled_candidate(spread_candidate, spread_candidates[0])
         compare_candidates(spread_candidates, expected_candidates)
 
 
@@ -607,7 +619,7 @@ async def test_schedule_to_single_worker_multi_gpu_partial_offload(config):
         ]
 
         assert len(binpack_candidates) == 1
-        assert binpack_candidate == binpack_candidates[0]
+        _assert_scheduled_candidate(binpack_candidate, binpack_candidates[0])
         compare_candidates(binpack_candidates, expected_candidates)
 
 
@@ -722,7 +734,7 @@ async def test_schedule_to_cpu_with_binpack_spread(config):
         ]
 
         assert len(binpack_candidates) == 2
-        assert binpack_candidate == binpack_candidates[1]
+        _assert_scheduled_candidate(binpack_candidate, binpack_candidates[1])
         compare_candidates(binpack_candidates, expected_candidates)
 
         # spread
@@ -749,7 +761,7 @@ async def test_schedule_to_cpu_with_binpack_spread(config):
         ]
 
         assert len(spread_candidates) == 2
-        assert spread_candidate == spread_candidates[0]
+        _assert_scheduled_candidate(spread_candidate, spread_candidates[0])
         compare_candidates(spread_candidates, expected_spread_candidates)
 
 
@@ -843,7 +855,7 @@ async def test_schedule_to_multi_worker_multi_gpu(config):
         ]
 
         assert len(binpack_candidates) == 1
-        assert binpack_candidate == binpack_candidates[0]
+        _assert_scheduled_candidate(binpack_candidate, binpack_candidates[0])
         compare_candidates(binpack_candidates, expected_candidates)
 
 
@@ -944,7 +956,7 @@ async def test_manual_schedule_to_multi_worker_multi_gpu(config):
         ]
 
         assert len(binpack_candidates) == 1
-        assert binpack_candidate == binpack_candidates[0]
+        _assert_scheduled_candidate(binpack_candidate, binpack_candidates[0])
         compare_candidates(binpack_candidates, expected_candidates)
 
 
@@ -1081,7 +1093,7 @@ async def test_manual_schedule_to_multi_worker_multi_gpu_with_deepseek_r1(config
         ]
 
         assert len(spread_candidates) == 1
-        assert spread_candidate == spread_candidates[0]
+        _assert_scheduled_candidate(spread_candidate, spread_candidates[0])
         compare_candidates(spread_candidates, expected_candidates)
 
 
@@ -1185,7 +1197,7 @@ async def test_manual_schedule_to_multi_worker_multi_gpu_with_deepseek_r1_distil
         ]
 
         assert len(candidates) == 1
-        assert candidate == candidates[0]
+        _assert_scheduled_candidate(candidate, candidates[0])
         compare_candidates(candidates, expected_candidates)
 
 
