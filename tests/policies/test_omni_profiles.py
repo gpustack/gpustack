@@ -577,3 +577,61 @@ def test_advanced_bool_flag_respects_last_wins_negation():
     assert has_advanced_omni_parallel_flags(
         ["--use-hsdp", "--no-use-hsdp", "--use-hsdp"]
     )
+
+
+@pytest.mark.parametrize(
+    "profile_key,categories,env,expected_capped",
+    [
+        ("qwen3_tts", [CategoryEnum.TEXT_TO_SPEECH], None, True),
+        ("qwen2_5_omni", [CategoryEnum.LLM], None, True),
+        ("mammoth_moda2", [CategoryEnum.IMAGE], None, True),
+        ("bagel", [CategoryEnum.IMAGE], None, False),
+        ("glm_image", [CategoryEnum.IMAGE], None, False),
+        ("wan2_2", [CategoryEnum.VIDEO], None, False),
+        (
+            "qwen3_tts",
+            [CategoryEnum.TEXT_TO_SPEECH],
+            {"GPUSTACK_MODEL_VRAM_CLAIM": str(12 * 1024**3)},
+            False,
+        ),
+    ],
+)
+def test_plan_is_fraction_capped(profile_key, categories, env, expected_capped):
+    """Only plans where every active stage has a card-fraction cap enforce budget."""
+    profiles = load_omni_profiles()
+    profile = profiles[profile_key]
+    model = _make_omni_model(f"org/{profile_key}", categories=categories, env=env)
+    plan = resolve_omni_memory_plan(model, profile=profile)
+    assert plan.is_fraction_capped is expected_capped
+
+
+def test_stage_id_partial_filter_disables_full_model_budget_cap():
+    """Filtering a multi-stage profile with --stage-id marks the plan partial."""
+    profile = load_omni_profiles()["qwen3_tts"]
+    model = _make_omni_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        categories=[CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni", "--stage-id=1"],
+    )
+    plan = resolve_omni_memory_plan(
+        model, profile=profile, declared_arguments=model.backend_parameters
+    )
+    assert plan.slot_fractions == (0.3,)
+    assert plan.is_partial_stage is True
+    assert plan.is_fraction_capped is False
+
+    # When an explicit VRAM claim override is paired with an explicit utilization,
+    # the operator-supplied claim applies directly to the filtered stage.
+    model_with_claim = _make_omni_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        categories=[CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni", "--stage-id=1", "--gpu-memory-utilization=0.3"],
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(2 * 1024**3)},
+    )
+    plan_with_claim = resolve_omni_memory_plan(
+        model_with_claim,
+        profile=profile,
+        declared_arguments=model_with_claim.backend_parameters,
+    )
+    assert plan_with_claim.is_partial_stage is False
+    assert plan_with_claim.is_fraction_capped is True

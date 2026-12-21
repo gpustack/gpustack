@@ -56,10 +56,12 @@ GPUStack は、クラスター単位のワーカー管理と複数のクラス�
 `Advanced` 設定では、次の Kubernetes デプロイオプションを設定できます。
 
 - `Namespace` — クラスターのマニフェストの生成先となる Kubernetes 名前空間です。空の場合は `gpustack-system` を使用します。
-- `Volume Mounts` — すべてのワーカーポッドにマウントする追加ボリュームです。各マウントに `Volume Name`、`Container Path`、`Read Only` フラグを指定し、`Source Type` を選択します。
+- `Volume Mounts` — すべてのワーカーポッドにマウントするボリュームです。最初のエントリーは gpustack のデータディレクトリ用に予約されており、サーバーが所有します。それ以外のエントリーはユーザー側で設定でき、それぞれに `Volume Name`、`Container Path`、`Read Only` フラグを指定して `Source Type` を選択します。
     - `Host Path` — ノード上のパスです。`Path Type`（例: `Directory`、`Directory (create if not exists)`、`File`、`Socket`、`Character Device`、`Block Device`）を指定します。
     - `Persistent Volume Claim (PVC)` — 既存の `PVC Name` です。読み取り専用に設定することもできます。
     - `ConfigMap` — `ConfigMap Name` です。存在を任意とする設定もできます。
+
+    予約されたエントリーは常に先頭にあり、名前は常に `gpustack-data-dir`、マウント先は常に `/var/lib/gpustack` で読み書き可能、ソースは常に `Host Path` です。UI はこれらの項目をロックし、編集できるのはノード上のパスだけです。サーバーは保存のたびにこれらを書き換えます。削除、並べ替え、別のソース種別の指定はできません。API で送信する `k8s_options` はこのスロットにこのエントリーを含める必要があり、含まないリクエストは補完されず拒否されます。`k8s_options` は保存済みの設定を丸ごと置き換えるため、このエントリーのないペイロードは通常 `Namespace` や `GPU Service` の設定も同時に失っているからです。更新で `k8s_options` を省略することが、「保存済みの設定を変更しない」という意思表示になります。保存済みの設定にこのエントリーがないクラスターは、[Kubernetes クラスターの設定を保存できない](../troubleshooting.md#kubernetes-cluster-settings-cannot-be-saved) の手順で修復します。
 - `Image Credentials` — プライベートレジストリーから GPUStack イメージを取得する際に使うイメージプルシークレットです。エントリーごとに `Registry`、`Username`、`Password` を指定します。
 - `Node Selector` — このクラスターの GPUStack ワークロードを、ラベルが一致するノードに限定します。チャートの `global.nodeSelector` として渡され、各コンポーネントがフォールバック先として参照するため、ワーカー DaemonSet とオペレーターに適用されます。また、この設定に対応するオペレーターリリースでは、オペレーターがデプロイするコンポーネント（Kueue、Node Feature Discovery のコントロールプレーン、CSI コントローラー）にも適用されます。意図的に対象外となるワークロードが 2 種類あります。1 つは、対象ノード全体をカバーする必要がある Node Feature Discovery のラベラーと CSI ノードプラグインです。これらを限定すると、ほかのすべてのノードにラベルが付かなくなり、ワーカー自身が選択条件に使うラベルも失われます。もう 1 つはチャートのインストールフックです。リリースが存在する前に実行されるため、リリース自身が付けるラベルを待つことはできません。ワーカー DaemonSet は、これらのラベルに加えて GPU ベンダーラベルも保持します。ノードは両方に一致する必要があります。
 - `Default Container Registry` — このクラスターの GPUStack イメージを解決する際に使うデフォルトのレジストリーです。未設定の場合はサーバーのデフォルトにフォールバックします（プレースホルダーは `docker.io`）。

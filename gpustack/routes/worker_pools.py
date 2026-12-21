@@ -15,6 +15,7 @@ from gpustack.api.tenant import (
 )
 from gpustack.server.db import async_session
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
+from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.clusters import (
     WorkerPoolPublic,
     WorkerPoolsPublic,
@@ -33,7 +34,7 @@ async def list(
     params: ListParamsDep,
     name: str = None,
     search: str = None,
-    cluster_id: int = None,
+    cluster_id: DatabaseId = None,
 ):
     fuzzy_fields = {}
     if search:

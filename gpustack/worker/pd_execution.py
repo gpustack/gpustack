@@ -110,14 +110,23 @@ def project_pd_execution_model(
 ) -> ModelPublic:
     """Combine live resource identity with the deployment's saved launch settings."""
     plan = config.plan
-    projected = ModelPublic.model_validate({**model.model_dump(), **config.spec})
+    # Historical revision snapshots created before volume_mounts existed omit
+    # the field; default it to None so frozen executions do not inherit live mounts.
+    spec = {"volume_mounts": None, **config.spec}
+    projected = ModelPublic.model_validate({**model.model_dump(), **spec})
     if (
         projected.disaggregation is None
         or projected.disaggregation.mode.value != plan.mode
         or plan.mode_spec.name != plan.mode
     ):
         raise ValueError("The bound PD recipe differs from the saved deployment mode")
+    # Admission policy belongs to the next placement, independently of the
+    # frozen launch recipe. The Worker follows the resulting instance decision.
+    projected.scheduler_validation = model.scheduler_validation
+    preferences = {role.name: role.scheduler_validation for role in model.roles or []}
     roles = list(projected.roles or [])
+    for role in roles:
+        role.scheduler_validation = preferences.get(role.name)
     _synthesize_managed_router(roles, plan)
     _synthesize_kv_conductor(projected, roles, plan)
     projected.roles = roles

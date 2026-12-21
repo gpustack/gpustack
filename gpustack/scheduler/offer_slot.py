@@ -264,12 +264,13 @@ def _subordinates_of(candidate, model=None, *, backend_family: Optional[str] = N
     if not subordinates:
         return None
     from gpustack.schemas.models import BackendEnum, get_backend, require_backend_family
-    from gpustack.utils.vllm_topology import vllm_lb_mode
+    from gpustack.utils.vllm_topology import manual_dp_enabled, vllm_lb_mode
 
     managed = (
         model is not None
         and (require_backend_family(get_backend(model), backend_family))
         == BackendEnum.VLLM
+        and not manual_dp_enabled(getattr(model, "env", None))
         and vllm_lb_mode(model.backend_parameters)
         in ("external", "multi_port_external", "hybrid")
     )

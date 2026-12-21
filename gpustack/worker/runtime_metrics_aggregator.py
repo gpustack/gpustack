@@ -128,6 +128,9 @@ def runtime_metrics_values(cache: Optional[dict], kind: str) -> Iterator:
         yield from metrics.values()
 
 
+_WORKER_IDENTITY_CACHE_TTL_SECONDS = 30.0
+
+
 class RuntimeMetricsAggregator:
     def __init__(
         self,
@@ -144,6 +147,8 @@ class RuntimeMetricsAggregator:
         self._worker_id_getter = worker_id_getter
         self._clientset = clientset
         self._inference_backend_manager = inference_backend_manager
+        self._worker = None
+        self._worker_fetched_at: Optional[float] = None
 
         self._runtime_version_cache = TTLCache(maxsize=1024, ttl=300)
 
@@ -229,7 +234,8 @@ class RuntimeMetricsAggregator:
         )
 
         # A request can finish after a task was replaced, stopped, or reassigned.
-        # Re-read the entire scoped set once, rather than issuing a GET per sample.
+        # Force a fresh worker-identity read and re-read the scoped set once.
+        self._worker_fetched_at = None
         _, current_sources, _ = self._find_active_model_endpoints(
             worker_id, metrics_config
         )
@@ -497,12 +503,22 @@ class RuntimeMetricsAggregator:
         """
         Read the full scoped set; worker_id only filters primary ownership.
         """
-        self._worker = self._clientset.workers.get(id=worker_id, use_cache=False)
+        now = monotonic()
+        if (
+            self._worker is None
+            or self._worker.id != worker_id
+            or self._worker_fetched_at is None
+            or (now - self._worker_fetched_at) >= _WORKER_IDENTITY_CACHE_TTL_SECONDS
+        ):
+            self._worker = self._clientset.workers.get(id=worker_id, use_cache=False)
+            self._worker_fetched_at = now
         if (
             self._worker.id != worker_id
             or self._worker.cluster_id is None
             or getattr(self._worker, "me", None) is not True
         ):
+            self._worker = None
+            self._worker_fetched_at = None
             raise ValueError("Runtime metrics require the current cluster-bound Worker")
         model_instances = self._clientset.model_instances.list(
             params={"cluster_id": self._worker.cluster_id},

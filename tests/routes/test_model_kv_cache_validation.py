@@ -1067,3 +1067,55 @@ async def test_cache_version_checks_follow_role_backend_ownership(
                 backend_families=backend_families,
             )
         assert '0.24.1' in exc.value.message
+
+
+@pytest.mark.asyncio
+async def test_stop_skips_cache_engine_version_only(monkeypatch):
+    from gpustack.schemas.models import ModelUpdate
+
+    stored = _stored_pd_model(ext=_shared_ext())
+    stored.roles = stored.disaggregation = None
+    stored.backend_version = "0.24.1"
+    stop = ModelUpdate(
+        name=stored.name,
+        source=stored.source,
+        huggingface_repo_id=stored.huggingface_repo_id,
+        replicas=0,
+    )
+    _patch_lookups(monkeypatch, _service(), versions=">=0.25.0")
+    await models_route.validate_shared_kv_cache(
+        MagicMock(), stop, OWNER_PRINCIPAL, 1, stored=stored
+    )
+    with pytest.raises(BadRequestException) as exc:
+        await models_route.validate_shared_kv_cache(
+            MagicMock(),
+            stop.model_copy(update={"backend_version": "0.24.0"}),
+            OWNER_PRINCIPAL,
+            1,
+            stored=stored,
+        )
+    assert "0.24.0" in exc.value.message
+    _patch_lookups(monkeypatch, _service(owner_principal_id=OWNER_PRINCIPAL + 1))
+    with pytest.raises(NotFoundException):
+        await models_route.validate_shared_kv_cache(
+            MagicMock(), stop, OWNER_PRINCIPAL, 1, stored=stored
+        )
+
+
+@pytest.mark.asyncio
+async def test_cache_floor_waiver_never_grants_access_to_a_foreign_service(monkeypatch):
+    from gpustack.api.exceptions import NotFoundException
+
+    model = _model_in(_shared_ext(), backend_version="0.24.1")
+    model.scheduler_validation = "warn"
+    _patch_lookups(monkeypatch, _service(), versions=">=0.25.0")
+    await models_route.validate_shared_kv_cache(MagicMock(), model, OWNER_PRINCIPAL, 1)
+    _patch_lookups(
+        monkeypatch,
+        _service(owner_principal_id=OWNER_PRINCIPAL + 1),
+        versions=">=0.25.0",
+    )
+    with pytest.raises(NotFoundException):
+        await models_route.validate_shared_kv_cache(
+            MagicMock(), model, OWNER_PRINCIPAL, 1
+        )

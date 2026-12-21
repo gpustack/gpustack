@@ -206,6 +206,25 @@ def write(document, output):
     importer.write_document(document, output)
 
 
+def test_write_document_checks_final_utf8_bytes_before_replacing_file(
+    tmp_path, monkeypatch
+):
+    output = tmp_path / "recipes.yaml"
+    document = {"recipes": [{"name": "org/model", "title": "模型"}]}
+    write(document, output)
+    raw = output.read_bytes()
+    assert raw.startswith(importer.HEADER.encode("utf-8"))
+
+    monkeypatch.setattr(importer, "MAX_SOURCE_BYTES", len(raw))
+    write(document, output)
+    assert output.read_bytes() == raw
+
+    document["recipes"][0]["title"] += "X"
+    with pytest.raises(ValueError, match="source download limit"):
+        write(document, output)
+    assert output.read_bytes() == raw
+
+
 def test_an_upstream_configuration_keeps_its_numbers_without_platform_flags(
     tmp_path,
 ):

@@ -205,3 +205,34 @@ def test_configuration_checked_get_bypasses_watch_cache(instance, status):
     send.assert_called_once_with(
         '/model-instances/7', params={'check_configuration': True}
     )
+
+
+@pytest.mark.parametrize('status', [200, 412])
+def test_conditional_delete_sends_the_expected_placement(status):
+    from gpustack.api.exceptions import PreconditionFailedException
+
+    transport = MagicMock()
+    send = transport.get_httpx_client.return_value.delete
+    send.return_value = httpx.Response(
+        status,
+        json=(
+            None
+            if status == 200
+            else {
+                'code': 412,
+                'reason': 'PreconditionFailed',
+                'message': 'Model instance placement has changed',
+            }
+        ),
+    )
+    client = ModelInstanceClient(transport)
+    if status == 412:
+        with pytest.raises(PreconditionFailedException):
+            client.delete_if_placed(7, 1, '192.0.2.4', None)
+    else:
+        assert client.delete_if_placed(7, 1, '192.0.2.4', None) is None
+    # An unset field is sent empty, so the server expects it to stay unset.
+    send.assert_called_once_with(
+        '/model-instances/7',
+        params={'worker_id': 1, 'worker_ip': '192.0.2.4', 'worker_ifname': ''},
+    )

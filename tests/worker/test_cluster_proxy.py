@@ -220,3 +220,7 @@ def test_plain_paths_pass_the_worker_guard():
     cluster_proxy._assert_plain_api_path(
         "apis/worker.gpustack.ai/v1/namespaces/own/gpuinstances"
     )
+
+
+def test_gateway_hop_header_is_not_forwarded_to_kubernetes():
+    assert "x-gpustack-gateway-hop" in cluster_proxy._REQUEST_HEADER_SKIP

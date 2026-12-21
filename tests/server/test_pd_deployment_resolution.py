@@ -378,10 +378,15 @@ def test_nixl_preview_preserves_recipe_templates_with_editable_connector_and_env
         ({'kv_connector': 'NixlConnector', 'kv_role': 'kv_consumer'}, 'kv_role'),
     ],
 )
-def test_nixl_connector_override_cannot_change_transport_or_role(descriptor, setting):
+@pytest.mark.parametrize('legacy_skip', [False, True])
+def test_nixl_connector_override_cannot_change_transport_or_role(
+    descriptor, setting, legacy_skip
+):
     from gpustack.server.pd.mode_resolver import resolve_pd_deployment
 
     model = deployment()
+    if legacy_skip:
+        model.env = {"GPUSTACK_SKIP_MODEL_EVALUATION": "1"}
     model.roles[0].backend_parameters = ['--kv-transfer-config', json.dumps(descriptor)]
     result = resolve_pd_deployment(model, {'nvidia'}, {}, {})
 
@@ -2853,3 +2858,40 @@ def test_resolve_pd_deployment_skips_feature_probing_when_base_plan_is_none(
     assert res.plan is None
     assert res.available_features == []
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "legacy_skip,server,model,prefill,expected_reason",
+    [
+        (False, None, None, None, "invalid_configuration"),
+        (False, None, "warn", None, "engine_validation_warning"),
+        (False, "strict", "warn", None, "invalid_configuration"),
+        (True, None, None, None, None),
+        (True, "strict", None, None, "invalid_configuration"),
+        (True, None, "strict", None, "invalid_configuration"),
+        (True, None, None, "strict", "invalid_configuration"),
+        (True, None, "warn", None, "engine_validation_warning"),
+    ],
+)
+def test_resolved_pairing_respects_legacy_skip_and_explicit_policies(
+    config, monkeypatch, legacy_skip, server, model, prefill, expected_reason
+):
+    from gpustack.server.pd.mode_resolver import (
+        resolve_pd_deployment,
+        resolution_can_commit,
+    )
+
+    monkeypatch.setattr(config, "scheduler_validation", server)
+    draft = deployment()
+    if legacy_skip:
+        draft.env = {"GPUSTACK_SKIP_MODEL_EVALUATION": "1"}
+    draft.roles[0].backend_parameters = ["--dtype=float16"]
+    draft.roles[1].backend_parameters = ["--dtype=bfloat16"]
+    draft.scheduler_validation = model
+    draft.roles[0].scheduler_validation = prefill
+    result = resolve_pd_deployment(draft, {"nvidia"}, {}, {})
+    assert resolution_can_commit(result) is (expected_reason != "invalid_configuration")
+    dtype_reasons = [
+        reason.code for reason in result.reasons if "different dtype" in reason.message
+    ]
+    assert dtype_reasons == ([expected_reason] if expected_reason else [])

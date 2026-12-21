@@ -20,6 +20,7 @@ from sqlmodel import (
 from typing import TYPE_CHECKING
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.common import (
+    DatabaseId,
     ListParams,
     PaginatedList,
     PublicFields,
@@ -336,10 +337,10 @@ ModelRouteTargetsPublic = PaginatedList[ModelRouteTargetPublic]
 
 
 class ModelRouteTargetListParams(ListParams):
-    route_id: Optional[int] = None
+    route_id: Optional[DatabaseId] = None
     route_name: Optional[str] = None
-    model_id: Optional[int] = None
-    provider_id: Optional[int] = None
+    model_id: Optional[DatabaseId] = None
+    provider_id: Optional[DatabaseId] = None
     sortable_fields: ClassVar[List[str]] = [
         "id",
         "created_at",

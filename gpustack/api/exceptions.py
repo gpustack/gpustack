@@ -20,7 +20,9 @@ HTTP_422_UNPROCESSABLE = (
 
 
 class HTTPException(Exception):
-    def __init__(
+    # B042 also rejects keyword arguments, and callers pass the keyword-only
+    # ``log_level``. Handlers read the attributes below, not ``args``.
+    def __init__(  # noqa: B042
         self,
         status_code: int,
         reason: str,
@@ -98,6 +100,9 @@ ConflictException = http_exception_factory(
 NotFoundException = http_exception_factory(
     status.HTTP_404_NOT_FOUND, "NotFound", "Not found"
 )
+PreconditionFailedException = http_exception_factory(
+    status.HTTP_412_PRECONDITION_FAILED, "PreconditionFailed", "Precondition failed"
+)
 UnauthorizedException = http_exception_factory(
     status.HTTP_401_UNAUTHORIZED, "Unauthorized", "Unauthorized"
 )
@@ -157,6 +162,9 @@ def raise_errors(response: httpx.Response):
 
     if response.status_code == status.HTTP_404_NOT_FOUND:
         raise NotFoundException(error.message)
+
+    if response.status_code == status.HTTP_412_PRECONDITION_FAILED:
+        raise PreconditionFailedException(error.message)
 
     if (
         response.status_code == status.HTTP_409_CONFLICT
@@ -297,9 +305,13 @@ def register_handlers(app: FastAPI):
         if isinstance(cause, ClientFacingValidationError):
             message = str(cause)
         else:
+            # Only the location and message of each error: pydantic also carries
+            # the submitted ``input``, which for fields such as passwords is a
+            # secret that must not be echoed back to a client that may log the
+            # response.
             message = f"{len(errors)} validation errors:\n"
             for err in errors:
-                message += f"  {err}\n"
+                message += f"  {err['loc']}: {err['msg']}\n"
         return JSONResponse(
             status_code=HTTP_422_UNPROCESSABLE,
             content=ErrorResponse(

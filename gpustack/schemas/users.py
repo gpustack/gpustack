@@ -44,11 +44,14 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.common import ListParams, PaginatedList
 from gpustack.schemas.principals import (  # noqa: F401  re-exports
+    REQUEST_PRIORITY_MAX,
+    REQUEST_PRIORITY_MIN,
     AuthProviderEnum,
     Principal,
     PrincipalType,
+    RequestPriorityPolicyEnum,
 )
-from gpustack.security import PASSWORD_SPECIAL_CHARACTERS
+from gpustack.security import PASSWORD_MIN_LENGTH, PASSWORD_SPECIAL_CHARACTERS
 
 # ``User`` aliases the unified :class:`Principal` so that code which
 # constructs / queries the user-shaped surface continues to work
@@ -69,6 +72,10 @@ default_cluster_principal_name = f"{system_name_prefix}-1"
 
 
 def _validate_password(value: str) -> str:
+    if len(value) < PASSWORD_MIN_LENGTH:
+        raise ValueError(
+            f'Password must be at least {PASSWORD_MIN_LENGTH} characters long'
+        )
     if not re.search(r'[A-Z]', value):
         raise ValueError('Password must contain at least one uppercase letter')
     if not re.search(r'[a-z]', value):
@@ -138,6 +145,15 @@ class UserBase(SQLModel):
     )
     source: Optional[str] = Field(default=AuthProviderEnum.Local.value)
     require_password_change: bool = Field(default=False)
+    # Administrator-granted: absent from ``UserSelfUpdate`` so a user cannot
+    # raise their own share of the inference queues. The class is one of
+    # ``request_priority_classes``; ``None`` leaves the user without a
+    # priority. The policy decides how much of the queue the user's own API
+    # keys may choose for themselves within it.
+    request_priority_class_id: Optional[int] = None
+    request_priority_policy: RequestPriorityPolicyEnum = PField(
+        default=RequestPriorityPolicyEnum.DECREASE_ONLY
+    )
 
 
 class UserCreate(UserBase):
@@ -181,7 +197,7 @@ class UserUpdate(UserBase):
 
 class UserSelfUpdate(SQLModel):
     """Schema for users updating their own profile — excludes
-    privileged fields.
+    privileged fields, ``request_priority`` among them.
 
     Wire field name stays ``full_name``; persisted as ``display_name``
     on the Principal row (see :class:`UserBase` for the alias
@@ -249,6 +265,10 @@ class UserPublic(UserBase):
     id: int
     created_at: datetime
     updated_at: datetime
+    # For display, filled by the route: the name and value of the user's
+    # class, ``None`` without one.
+    request_priority_class_name: Optional[str] = None
+    request_priority: Optional[int] = None
 
 
 UsersPublic = PaginatedList[UserPublic]

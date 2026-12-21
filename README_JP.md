@@ -8,7 +8,7 @@
 <p align="center">
     <a href="https://docs.gpustack.ai" target="_blank">
         <img alt="Documentation" src="https://img.shields.io/badge/ドキュメント-GPUStack-blue?logo=readthedocs&logoColor=white"></a>
-    <a href="./LICENSE" target="_blank">
+    <a href="https://github.com/gpustack/gpustack/blob/main/LICENSE" target="_blank">
         <img alt="License" src="https://img.shields.io/github/license/gpustack/gpustack?logo=github&logoColor=white&label=License&color=blue"></a>
     <a href="https://discord.gg/VXYJzuaqwD" target="_blank">
         <img alt="Discord" src="https://img.shields.io/badge/Discord-GPUStack-blue?logo=discord&logoColor=white"></a>
@@ -18,9 +18,9 @@
 <br>
 
 <p align="center">
-  <a href="./README.md">English</a> |
-  <a href="./README_CN.md">简体中文</a> |
-  <a href="./README_JP.md">日本語</a>
+  <a href="https://github.com/gpustack/gpustack/blob/main/README.md">English</a> |
+  <a href="https://github.com/gpustack/gpustack/blob/main/README_CN.md">简体中文</a> |
+  <a href="https://github.com/gpustack/gpustack/blob/main/README_JP.md">日本語</a>
 </p>
 
 <br>
@@ -43,25 +43,25 @@ GPUStackは、開発チーム、IT組織、およびサービスプロバイダ�
 
 以下の図は、単一のGPUStackサーバーがオンプレミスとクラウド環境の両方にまたがる複数のGPUクラスタをどのように管理できるかを示しています。GPUStackスケジューラは、リソース使用率を最大化するためにGPUを割り当て、最適なパフォーマンスを得るために適切な推論エンジンを選択します。管理者は、統合されたGrafanaおよびPrometheusダッシュボードを通じて、システムの健全性とメトリクスに関する完全な可視性も得ます。
 
-![gpustack-v2-architecture](docs/assets/gpustack-v2-architecture.png)
+![gpustack-v2-architecture](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/gpustack-v2-architecture.png)
 
 ## クラスタの全体像を一目で把握
 
 [GPUStack Enterprise](https://gpustack.ai/enterprise/)のGPUクラスタトポロジービューは、クラスタ全体のライブな鳥瞰図を提供します。すべてのワーカー、GPU、モデルデプロイメントを一箇所で確認でき、使用率、割り当て状況、健全性ステータスをリアルタイムに表示します。
 
-![gpustack-cluster-topology](docs/assets/cluster-topology.png)
+![gpustack-cluster-topology](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/cluster-topology.png)
 
 ## 最適化された推論パフォーマンス
 
 GPUStackの自動化されたエンジン選択とパラメータ最適化により、すぐに使える強力な推論パフォーマンスを提供します。以下の図は、デフォルトのvLLM設定と比較したスループットの向上を示しています：
 
-![h200-throughput-comparison](docs/assets/h200-throughput-comparison.png)
+![h200-throughput-comparison](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/h200-throughput-comparison.png)
 
 詳細なベンチマーク方法と結果については、[推論パフォーマンスラボ](https://docs.gpustack.ai/latest/performance-lab/overview/)をご覧ください。
 
 GPUStack の組み込みベンチマークで、デプロイメントが処理できる負荷を把握できます。**Auto Tune** が負荷を適応的に調整し、ピークスループット、またはサービスレベル目標（SLO）を満たす最大同時実行数を自動的に探索します。詳細なスループットとレイテンシのグラフがキャパシティプランニングを支援します。
 
-![gpustack-benchmark](docs/assets/benchmark.png)
+![gpustack-benchmark](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/benchmark.png)
 
 ## サポートされているアクセラレータ
 
@@ -76,6 +76,7 @@ GPUStack は AI 推論用の幅広いアクセラレータをサポートして�
 - **MetaX GPU**
 - **Cambricon MLU**
 - **T-Head PPU**
+- **Intel GPU**
 
 詳細な要件とセットアップ手順については、[インストール要件](https://docs.gpustack.ai/latest/installation/requirements/)ドキュメントを参照してください。
 
@@ -158,17 +159,17 @@ sudo docker exec gpustack cat /var/lib/gpustack/initial_admin_password
 
 2. 利用可能なモデルのリストから`Qwen3.5-0.8B`モデルを選択します。
 
-![カタログからqwen3をデプロイ](docs/assets/quick-start/quick-start-qwen3.png)
+![カタログからqwen3をデプロイ](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/quick-start/quick-start-qwen3.png)
 
 3. デプロイ互換性チェックが通過した後、`Save`ボタンをクリックしてモデルをデプロイします。
 
 4. GPUStackはモデルファイルのダウンロードとモデルのデプロイを開始します。デプロイステータスが`Running`と表示されたら、モデルは正常にデプロイされています。
 
-![モデルが実行中](docs/assets/quick-start/model-running.png)
+![モデルが実行中](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/quick-start/model-running.png)
 
 5. ナビゲーションメニューで`Playground - Chat`をクリックし、右上の`Model`ドロップダウンからモデル`qwen3.5-0.8b`が選択されていることを確認します。これでUIプレイグラウンドでモデルとチャットできるようになります。
 
-![クイックチャット](docs/assets/quick-start/quick-chat.png)
+![クイックチャット](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/quick-start/quick-chat.png)
 
 ### API経由でモデルを使用
 
@@ -219,7 +220,9 @@ curl http://your_gpustack_server_url/v1/chat/completions \
 
 ## 貢献
 
-GPUStackへの貢献に興味がある場合は、[貢献ガイド](./docs/contributing.md)をお読みください。
+GPUStackへの貢献に興味がある場合は、[貢献ガイド](https://github.com/gpustack/gpustack/blob/main/docs/contributing.md)をお読みください。
+
+モデルの対応ハードウェアを追加するには、[デプロイレシピの貢献ガイド](https://github.com/gpustack/gpustack/blob/main/recipes/CONTRIBUTING.md)をご覧ください。
 
 GPUStack に貢献してくださったすべての皆様に感謝します！
 
@@ -233,7 +236,7 @@ Copyright (c) 2024-2026 The GPUStack authors
 
 Apache License, Version 2.0（「ライセンス」）に基づいてライセンスされます。
 ライセンスに準拠しない限り、このファイルを使用することはできません。
-ライセンスのコピーは[LICENSE](./LICENSE)ファイルで入手できます。
+ライセンスのコピーは[LICENSE](https://github.com/gpustack/gpustack/blob/main/LICENSE)ファイルで入手できます。
 
 適用される法律で要求されない限り、または書面で合意されない限り、本ライセンスに基づいて配布されるソフトウェアは、明示黙示を問わず、いかなる保証も条件もなしに「現状のまま」配布されます。
 ライセンスの権利と制限を規定する特定の言語については、ライセンスを参照してください。

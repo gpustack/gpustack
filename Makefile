@@ -40,6 +40,8 @@ help:
 	#
 	#   * [dev] `make deps`, prepare all dependencies.
 	#
+	#   * [dev] `make build-recipes`, rebuild deployment recipes and the editor schema offline.
+	#
 	#   * [dev] `make generate`, generate codes.
 	#
 	#   * [dev] `make lint`, check style.

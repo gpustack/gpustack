@@ -1,0 +1,37 @@
+# yaml-language-server: $schema=../schema.json
+- backend: SGLang
+  quantization: bf16
+  hardware:
+  - ascend_910b
+  - ascend_910c
+  gpu_count: 4
+  backend_parameters:
+  - --tp-size=4
+  - --device=npu
+  - --dtype=bfloat16
+  - --enable-multimodal
+  - --attention-backend=ascend
+  - --mm-attention-backend=ascend_attn
+- backend: vLLM
+  quantization: bf16
+  hardware:
+  - ascend_910b
+  gpu_count: 2
+  backend_parameters:
+  - --tensor-parallel-size=2
+  - --dtype=bfloat16
+  - --enable-expert-parallel
+  - --mm-encoder-tp-mode=data
+  - --mm-processor-cache-gb=0
+  - --no-enable-prefix-caching
+  - --max-model-len=65536
+  - --max-num-batched-tokens=16384
+  - --max-num-seqs=32
+  - --gpu-memory-utilization=0.9
+  - --limit-mm-per-prompt={"image":1,"video":0}
+  - --compilation-config={"cudagraph_mode":"FULL_DECODE_ONLY"}
+  - --additional-config={"enable_fused_mc2":1}
+  env:
+    HCCL_BUFFSIZE: '1024'
+    HCCL_OP_EXPANSION_MODE: AIV
+    PYTORCH_NPU_ALLOC_CONF: expandable_segments:True

@@ -1,3 +1,4 @@
+import re
 from copy import deepcopy
 from enum import Enum
 from pathlib import Path
@@ -250,6 +251,17 @@ DEFAULT_MAX_INTERNAL_REDIRECTS = 10
 LB_REJECTION_HEADER = "x-gpustack-lb-reject"
 LB_REJECTION_REASONS = ("no_candidate", "max_inflight", "pin_miss")
 
+# Response predicates take a status class ("4xx") or an exact code ("503").
+# Exact codes exist because the LB re-selection trigger is one connectivity
+# code: a whole 5xx class would also re-enter deterministic application
+# errors (an over-long prompt's 400, an engine's 500) and let the pool-drain
+# chain end in the plugin's no_candidate 503, masking the real error. The
+# matcher runs on the bundled gateway (Envoy 1.36), so it stays within the
+# inputs that release ships: a local-reply discriminator exists in Envoy
+# but only from 1.38, and rendering it would NACK the whole route patch.
+_STATUS_CLASS_RE = re.compile(r"^[1-5]xx$")
+_STATUS_CODE_RE = re.compile(r"^[1-5][0-9]{2}$")
+
 
 def get_4xx_5xx_fallback_value(
     ingress_name: str,
@@ -318,23 +330,37 @@ def get_4xx_5xx_fallback_value(
         },
     }
 
-    def predicate_response_code(code_class: str) -> Dict[str, Any]:
+    def predicate_response_code(code: str) -> Dict[str, Any]:
+        if _STATUS_CLASS_RE.match(code):
+            return {
+                "single_predicate": {
+                    "input": {
+                        "name": f"{code}_response",
+                        "typed_config": {
+                            "@type": "type.googleapis.com/envoy.type.matcher.v3.HttpResponseStatusCodeClassMatchInput"
+                        },
+                    },
+                    "value_match": {"exact": code},
+                }
+            }
         return {
             "single_predicate": {
                 "input": {
-                    "name": f"{code_class}_response",
+                    "name": f"response_{code}",
                     "typed_config": {
-                        "@type": "type.googleapis.com/envoy.type.matcher.v3.HttpResponseStatusCodeClassMatchInput"
+                        "@type": "type.googleapis.com/envoy.type.matcher.v3.HttpResponseStatusCodeMatchInput"
                     },
                 },
-                "value_match": {"exact": code_class},
+                # The code input serializes the status as a string, so the
+                # StringMatcher has to compare against one.
+                "value_match": {"exact": code},
             }
         }
 
     # The LB plugin's own rejection carries LB_REJECTION_HEADER with one of
-    # LB_REJECTION_REASONS; every other 4xx/5xx -- upstream errors, connection
-    # failures, timeouts -- re-enters the route so re-selection can find a
-    # healthy peer.
+    # LB_REJECTION_REASONS; every other response matching the configured
+    # codes -- upstream errors, connection failures, timeouts -- re-enters
+    # the route so re-selection can find a healthy peer.
     def predicate_lb_rejection(reason: str) -> Dict[str, Any]:
         return {
             "single_predicate": {
@@ -361,7 +387,11 @@ def get_4xx_5xx_fallback_value(
     )
     if not codes:
         raise ValueError("fallback_status_codes must not be empty")
-    invalid = [code for code in codes if code not in ("4xx", "5xx")]
+    invalid = [
+        code
+        for code in codes
+        if not (_STATUS_CLASS_RE.match(code) or _STATUS_CODE_RE.match(code))
+    ]
     if invalid:
         raise ValueError(f"Invalid fallback status codes: {invalid}")
 

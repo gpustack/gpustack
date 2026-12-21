@@ -14,6 +14,7 @@ from gpustack_runtime.deployer import (
     WorkloadPlan,
     create_workload,
     ContainerMount,
+    ContainerMountModeEnum,
     ContainerPort,
     ContainerRestartPolicyEnum,
     ContainerFile,
@@ -55,17 +56,22 @@ from gpustack.utils.command import (
     find_bool_parameter,
     find_last_int_parameter,
     extend_args_no_exist,
+    engine_version_schedules_by_priority,
+    extend_vllm_priority_scheduling_arguments,
     format_backend_parameters,
+    request_priority_injection_enabled,
     resolve_executor_backend,
 )
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.hybrid_attention import is_hybrid_attention
 from gpustack.utils.unit import byte_to_gib
+from gpustack.validation.scheduler import EngineValidation
 from gpustack.utils.vllm_kv_cache import (
-    has_vllm_pipeline_parallel,
+    supports_vllm_pipeline_offload,
     is_vllm_local_kv_cache_vendor_supported,
     is_vllm_prefix_caching_disabled,
-    uses_vllm_simple_cpu_offload_connector,
+    uses_ascend_offloading_connector,
+    uses_vllm_native_cpu_offload,
     vllm_local_kv_cache_unsupported_reason,
 )
 from gpustack.worker.speculative import (
@@ -254,6 +260,7 @@ class _VLLMArgsContext:
     entrypoint: Optional[List[str]]
     deployment_metadata: Optional[ModelInstanceDeploymentMetadata]
     generated_arguments: Optional[List[str]] = None
+    user_arguments: Optional[List[str]] = None
 
 
 class VLLMServer(InferenceServer):
@@ -398,12 +405,21 @@ class VLLMServer(InferenceServer):
         # ray-head sidecar is required.
         sidecar_container = None
         if deployment_metadata.distributed_leader and executor_backend == "ray":
-            run_container.mounts.append(
-                ContainerMount(
-                    path="/tmp",
-                    volume="tmp-volume",
-                ),
+            existing_tmp = next(
+                (m for m in run_container.mounts if m.path.rstrip("/") == "/tmp"),
+                None,
             )
+            if existing_tmp is None:
+                run_container.mounts.append(
+                    ContainerMount(
+                        path="/tmp",
+                        volume="tmp-volume",
+                    ),
+                )
+            elif existing_tmp.mode == ContainerMountModeEnum.ROX:
+                raise ValueError(
+                    "Distributed Ray vLLM deployments require a writable '/tmp' mount."
+                )
 
             ray_command, ray_command_args, ray_ports = self._build_ray_configuration(
                 is_leader=True,
@@ -469,9 +485,21 @@ class VLLMServer(InferenceServer):
             f"{os.linesep.join(f'{k}={v}' for k, v in sorted(sanitize_env(env).items()))}"
         )
 
+        # The ray-head sidecar keeps the raylet outside the driver
+        # container's PID namespace, and ray >= 2.55
+        # (ray-project/ray#61029) resolves the driver's node by scanning
+        # locally visible raylet processes. Always request the shared PID
+        # namespace when the sidecar exists: the runtime prefers a resolved
+        # host_pid (explicit, or the Ascend A5 derivation) over this field,
+        # so A5 keeps the host namespace its CPU binding needs, while every
+        # other backend joins the pause container's shared namespace and
+        # the driver's scan sees the sidecar's raylet.
+        pid_shared = bool(sidecar_container)
+
         workload_plan = WorkloadPlan(
             name=deployment_metadata.name,
             host_network=True,
+            pid_shared=pid_shared,
             # Host IPC only when a shared cache service is attached: its
             # CUDA-IPC transfer path imports the engine's KV buffers by IPC
             # handle. Everything else keeps the private /dev/shm sized by
@@ -1397,9 +1425,8 @@ class VLLMServer(InferenceServer):
     def _set_extended_kv_cache_env(self, env: Dict[str, str]):
         """Set up environment variables for extended KV cache.
 
-        Shared mode applies snapshotted provider env vars. Local mode on
-        SimpleCPUOffloadConnector passes sizing through ``--kv-transfer-config``
-        and needs no env vars; older CUDA/ROCm releases (< 0.33.0) retain
+        Shared mode applies snapshotted provider env vars. Native CPU
+        offload uses ``--kv-transfer-config``. Older CUDA/ROCm releases retain
         LMCacheConnectorV1 and its ``LMCACHE_*`` sizing variables.
         """
         extended_kv_cache = self._model.extended_kv_cache
@@ -1425,7 +1452,7 @@ class VLLMServer(InferenceServer):
         version = get_engine_version(self._model)
         if not is_vllm_local_kv_cache_vendor_supported(
             vendor
-        ) or uses_vllm_simple_cpu_offload_connector(vendor, version):
+        ) or uses_vllm_native_cpu_offload(vendor, version):
             return
 
         if extended_kv_cache.chunk_size and extended_kv_cache.chunk_size > 0:
@@ -1473,8 +1500,10 @@ class VLLMServer(InferenceServer):
 
         return self._whole_card_count()
 
-    def _resolve_local_kv_cache_bytes(self) -> Optional[int]:
-        """Host RAM the local KV cache may occupy on this worker, in bytes.
+    def _resolve_local_kv_cache_bytes(
+        self, *, vram_bytes: Optional[int] = None
+    ) -> Optional[int]:
+        """Host RAM the local KV cache may occupy on a worker, in bytes.
 
         The explicitly configured size wins; otherwise the ratio applies to
         the instance's VRAM claim on this worker. ``None`` when the deployment
@@ -1489,7 +1518,9 @@ class VLLMServer(InferenceServer):
             return extended_kv_cache.ram_size * 1024**3
 
         if extended_kv_cache.ram_ratio and extended_kv_cache.ram_ratio > 0:
-            return int(self._get_total_vram_claim() * extended_kv_cache.ram_ratio)
+            if vram_bytes is None:
+                vram_bytes = self._get_total_vram_claim()
+            return int(vram_bytes * extended_kv_cache.ram_ratio)
 
         return None
 
@@ -1683,6 +1714,9 @@ class VLLMServer(InferenceServer):
         )
         arguments.extend(self._build_ray_distributed_arguments(ctx))
         arguments.extend(self._build_mp_multinode_arguments(ctx))
+        # Check and size the cache against the same tokens appended to the command.
+        user_backend_parameters = self._flatten_backend_param()
+        ctx.user_arguments = user_backend_parameters
         ctx.generated_arguments = arguments
         cache_args = self._build_extended_kv_cache_arguments(ctx)
         arguments.extend(cache_args)
@@ -1695,8 +1729,22 @@ class VLLMServer(InferenceServer):
             self._model.backend_parameters,
         )
 
+        # The deployment's request priority switch reaches the engine here:
+        # priority scheduling on, unless the deployment set the policy itself.
+        # An omni model is not known to take a priority.
+        if (
+            request_priority_injection_enabled(self._model)
+            and not ctx.is_omni
+            # An engine from before the flag would not start with it.
+            and engine_version_schedules_by_priority(
+                "vllm", get_engine_version(self._model)
+            )
+        ):
+            extend_vllm_priority_scheduling_arguments(
+                arguments, self._model.backend_parameters
+            )
+
         # Inject user-defined backend parameters
-        user_backend_parameters = self._flatten_backend_param()
         if (
             env is not None
             and entrypoint == ["vllm", "serve"]
@@ -2054,7 +2102,8 @@ class VLLMServer(InferenceServer):
         return self._build_local_kv_cache_arguments(
             vendor,
             arch_family,
-            extra_arguments=extra_arguments or None,
+            extra_arguments=extra_arguments,
+            user_arguments=getattr(ctx, "user_arguments", None),
         )
 
     def _log_local_kv_cache_pd_advisory(
@@ -2088,46 +2137,36 @@ class VLLMServer(InferenceServer):
         arch_family: Optional[str],
         *,
         extra_arguments: Optional[List[str]] = None,
+        user_arguments: Optional[List[str]] = None,
     ) -> List[str]:
-        """Wire vLLM's in-process CPU offload connector.
-
-        ``SimpleCPUOffloadConnector`` offloads KV blocks to host memory on
-        CUDA/ROCm (vLLM >= 0.33.0 or custom images) and Ascend (vLLM Ascend
-        >= 0.21.0, where vllm-ascend registers its NPU-native worker under the
-        same name). Older CUDA/ROCm releases (< 0.33.0) continue using
-        ``LMCacheConnectorV1`` for backward compatibility.
-
-        On ``SimpleCPUOffloadConnector``, capacity goes in as a per-rank budget.
-        Its sibling ``cpu_bytes_to_use`` is deployment-wide and the connector
-        divides that by ``world_size``, which counts TP x PP x PCP and leaves
-        data parallelism out: under ``--data-parallel-size N`` every DP engine
-        would reserve a full share and the host would hold N times the cache
-        the scheduler reserved for it. Dividing the worker's own budget by the
-        cards it was given keeps the sizing independent of the engine's
-        parallelism, and equal to what ``get_computed_ram_claim`` set aside.
-        """
+        """Wire local CPU offload using the selected engine's cache layout."""
         version = get_engine_version(self._model)
         disaggregation = getattr(self._model, "disaggregation", None)
-        backend_parameters = getattr(self._model, "backend_parameters", None)
-        pipeline_parallel = has_vllm_pipeline_parallel(
-            backend_parameters, extra_arguments
+        if user_arguments is None:
+            user_arguments = normalize_vllm_parameters(
+                getattr(self._model, "backend_parameters", None)
+            )
+        argv = normalize_vllm_parameters(
+            [*(extra_arguments or []), *user_arguments], tokenized=True
         )
-        prefix_caching_disabled = is_vllm_prefix_caching_disabled(
-            backend_parameters, extra_arguments
-        )
+        prefix_caching_disabled = is_vllm_prefix_caching_disabled(None, argv)
+        validation = EngineValidation.for_launch(self._model_instance)
         reason = vllm_local_kv_cache_unsupported_reason(
             vendor,
             arch_family,
             version,
-            pipeline_parallel=pipeline_parallel,
             prefix_caching_disabled=prefix_caching_disabled,
+            validation=validation,
         )
+        for message in validation.warnings:
+            logger.warning(
+                "Instance %s: %s", getattr(self._model_instance, "name", None), message
+            )
         if reason:
             if not disaggregation or vllm_local_kv_cache_unsupported_reason(
                 vendor,
                 arch_family,
                 version,
-                pipeline_parallel=pipeline_parallel,
                 prefix_caching_disabled=prefix_caching_disabled,
                 advisory_version_floor=True,
             ):
@@ -2135,11 +2174,29 @@ class VLLMServer(InferenceServer):
                 return []
             self._log_local_kv_cache_pd_advisory(version, reason)
 
-        if not uses_vllm_simple_cpu_offload_connector(vendor, version):
+        if not uses_vllm_native_cpu_offload(vendor, version):
             return [
                 "--kv-transfer-config",
                 '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_both"}',
             ]
+
+        ascend_offloading = uses_ascend_offloading_connector(vendor, version)
+        supports_pp = supports_vllm_pipeline_offload(vendor, version)
+        if ascend_offloading or not supports_pp:
+            pp, world_size, shared_budget = self._local_kv_cache_topology(argv)
+            if pp != 1 and not supports_pp:
+                logger.warning(
+                    "Skipping automatic KV cache offload because %s. "
+                    "CPU block counts may differ across pipeline stages. "
+                    "Set --pipeline-parallel-size=1 or configure --kv-transfer-config "
+                    "explicitly if the engine aligns them.",
+                    (
+                        "--config may enable pipeline parallelism"
+                        if pp is None
+                        else "pipeline parallelism is enabled"
+                    ),
+                )
+                return []
 
         if version is None and self._uses_backend_family():
             logger.info(
@@ -2148,18 +2205,29 @@ class VLLMServer(InferenceServer):
                 self._model.backend,
             )
 
-        extra_config = {}
-        ram_bytes = self._resolve_local_kv_cache_bytes()
-        if ram_bytes:
-            ranks = self._resolve_local_kv_cache_ranks()
-            extra_config["cpu_bytes_to_use_per_rank"] = ram_bytes // ranks
+        if ascend_offloading:
+            connector = "OffloadingConnector"
+            capacity = self._ascend_offloading_capacity(world_size, shared_budget)
+            if capacity <= 0:
+                logger.warning(
+                    "OffloadingConnector requires a positive CPU cache budget. "
+                    "Set a local cache RAM size or ratio. Skipping KV cache offload."
+                )
+                return []
+            # Retain generated tokens for reuse in subsequent conversation turns.
+            extra_config = {"cpu_bytes_to_use": capacity, "offload_prompt_only": False}
+        else:
+            connector = "SimpleCPUOffloadConnector"
+            extra_config = {}
+            ram_bytes = self._resolve_local_kv_cache_bytes()
+            if ram_bytes:
+                ranks = self._resolve_local_kv_cache_ranks()
+                extra_config["cpu_bytes_to_use_per_rank"] = ram_bytes // ranks
 
         extended = self._model.extended_kv_cache
         if extended.chunk_size and extended.chunk_size > 0:
-            # SimpleCPUOffloadConnector carries no chunking of its own: it
-            # stores whole KV blocks and reads its block sizes off the engine.
-            # Mapping chunk_size onto --block-size would retune the engine's
-            # paging rather than the cache.
+            # Use the engine's block boundaries, including hybrid KV groups
+            # whose block sizes can differ within a single model.
             logger.warning(
                 "Cache chunk size does not apply to local extended KV cache "
                 "with vLLM. Ignoring it."
@@ -2169,13 +2237,73 @@ class VLLMServer(InferenceServer):
             "--kv-transfer-config",
             json.dumps(
                 {
-                    "kv_connector": "SimpleCPUOffloadConnector",
+                    "kv_connector": connector,
                     "kv_role": "kv_both",
                     "kv_connector_extra_config": extra_config,
                 },
                 separators=(",", ":"),
             ),
         ]
+
+    def _local_kv_cache_topology(
+        self, argv: List[str]
+    ) -> Tuple[Optional[int], int, bool]:
+        """Return final PP, ranks per engine and whether the budget spans workers."""
+        instance = self._model_instance
+        servers = getattr(instance, "distributed_servers", None)
+        if servers and get_model_instance_workloads(instance) is not None:
+            # Managed launchers replace command-line TP and PP with the allocation.
+            counts = [
+                (
+                    self._resolve_local_kv_cache_ranks()
+                    if member.worker_id == self._worker.id
+                    else len(member.gpu_indexes or [])
+                )
+                for member in [instance, *(servers.subordinate_workers or [])]
+            ]
+            topology = managed_lb_parallelism(self._model.backend_parameters, counts)
+            return (
+                topology.pp,
+                sum(counts) // topology.dp,
+                topology.nnodes_within_dp > 1,
+            )
+
+        parallel = parse_user_parallelism(argv, last_wins=True, tokenized=True)
+        # CLI options take precedence over YAML, which only the engine can read.
+        pp = parallel.pp
+        if pp is None and find_parameter(argv, ["config"], tokenized=True) is None:
+            pp = 1
+        world_size = (parallel.tp or 1) * (pp or 1) * (parallel.pcp or 1)
+        if not servers or not servers.subordinate_workers:
+            return pp, world_size, False
+        dp_backend = find_last_parameter(
+            argv, ["data-parallel-backend", "dpb"], tokenized=True
+        )
+        shared_budget = (
+            world_size > self._resolve_local_kv_cache_ranks()
+            or self._executor_backend() == "ray"
+            or dp_backend == "ray"
+        )
+        return pp, world_size, shared_budget
+
+    def _ascend_offloading_capacity(self, world_size: int, shared_budget: bool) -> int:
+        """Compute the total CPU tier budget for one vLLM engine."""
+        local_ranks = self._resolve_local_kv_cache_ranks()
+        per_rank = (self._resolve_local_kv_cache_bytes() or 0) // local_ranks
+        if not shared_budget:
+            return per_rank * world_size
+
+        instance = self._model_instance
+        servers = instance.distributed_servers
+        # One configuration must fit every worker that receives it, even
+        # when each Ray DP replica fits entirely on a single worker.
+        for member in [instance, *(servers.subordinate_workers or [])]:
+            claim = member.computed_resource_claim
+            vram = (claim.vram if claim else None) or {}
+            ranks = len(getattr(member, "gpu_indexes", None) or vram) or 1
+            budget = self._resolve_local_kv_cache_bytes(vram_bytes=sum(vram.values()))
+            per_rank = min(per_rank, (budget or 0) // ranks)
+        return per_rank * world_size
 
     def _build_ascend_310p_arguments(self, ctx: _VLLMArgsContext) -> List[str]:
         if not is_ascend_310p(self._get_selected_gpu_devices()):

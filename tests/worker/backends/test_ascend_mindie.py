@@ -486,3 +486,37 @@ def test_start_writes_timeouts_into_generated_config(tmp_path):
     server_config = json.loads(generated_config.content)["ServerConfig"]
     assert server_config["maxLinkNum"] == 100
     assert (server_config["tokenTimeout"], server_config["e2eTimeout"]) == (1200, 1800)
+
+
+def test_mindie_worker_follows_placement_and_keeps_resource_and_rendering_checks():
+    from types import SimpleNamespace
+    from gpustack.validation.scheduler import EngineValidation
+
+    server = AscendMindIEServer.__new__(AscendMindIEServer)
+    server._model = SimpleNamespace(scheduler_validation="strict")
+    decision = EngineValidation(mode="warn")
+    server._model_instance = SimpleNamespace(
+        name="test", scheduler_validation_result=decision
+    )
+    server._get_selected_gpu_devices = lambda: []
+    args = [
+        "--tensor-parallel-size=3",
+        "--enable-split",
+        "--split-chunk-tokens=17",
+        '--rope-scaling={"factor":2}',
+    ]
+    params, _, _ = server._prepare_backend_parameters(3, 3, 8192, args, {})
+    assert params.tensor_parallel_size == 3
+    assert params.split_chunk_tokens == 17
+    assert params.rope_scaling_parsed == {"factor": 2}
+    for flag, message in [
+        ("--npu-memory-fraction=2", "npu-memory-fraction"),
+        ("--kv-pool-config=bad", "valid JSON"),
+        ("--enable-lookahead", "enable-lookahead"),
+    ]:
+        with pytest.raises(argparse.ArgumentTypeError, match=message):
+            server._prepare_backend_parameters(3, 3, 8192, [*args, flag], {})
+    server._model.scheduler_validation = "warn"
+    decision.mode = "strict"
+    with pytest.raises(argparse.ArgumentTypeError, match="power of 2"):
+        server._prepare_backend_parameters(3, 3, 8192, args[:1], {})

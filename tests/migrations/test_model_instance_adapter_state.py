@@ -10,6 +10,7 @@ from alembic.script import ScriptDirectory
 TABLE = 'model_instances'
 LEGACY = 'motor_membership_state'
 ADAPTER = 'adapter_state'
+UNSET_FIELDS = {'pd_revision_id': None, 'scheduler_validation_result': None}
 
 
 @pytest.fixture
@@ -66,9 +67,9 @@ def test_upgrade_preserves_motor_state_and_null_instances(connection, migration)
     migration.upgrade()
 
     assert _read(connection) == [
-        {'id': 1, 'pd_revision_id': None, ADAPTER: {'motor_v1': state}},
-        {'id': 2, 'pd_revision_id': None, ADAPTER: None},
-        {'id': 3, 'pd_revision_id': None, ADAPTER: None},
+        {'id': 1, **UNSET_FIELDS, ADAPTER: {'motor_v1': state}},
+        {'id': 2, **UNSET_FIELDS, ADAPTER: None},
+        {'id': 3, **UNSET_FIELDS, ADAPTER: None},
     ]
 
     migration.downgrade()
@@ -94,7 +95,7 @@ def test_upgrade_resume_merges_only_missing_motor_namespace(connection, migratio
     migration.upgrade()
 
     assert _read(connection) == [
-        {'id': 1, 'pd_revision_id': None, ADAPTER: {**conductor, 'motor_v1': legacy}},
-        {'id': 2, 'pd_revision_id': None, ADAPTER: {**conductor, 'motor_v1': newer}},
-        {'id': 3, 'pd_revision_id': None, ADAPTER: conductor},
+        {'id': 1, **UNSET_FIELDS, ADAPTER: {**conductor, 'motor_v1': legacy}},
+        {'id': 2, **UNSET_FIELDS, ADAPTER: {**conductor, 'motor_v1': newer}},
+        {'id': 3, **UNSET_FIELDS, ADAPTER: conductor},
     ]

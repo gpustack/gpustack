@@ -1,5 +1,8 @@
 import argparse
+import hashlib
+import hmac
 import json
+import os
 from pathlib import Path
 import subprocess
 
@@ -11,6 +14,68 @@ from gpustack.cmd.prerun import prepare_observability_config, setup_prerun_cmd
 from gpustack.cmd.start import parse_args, set_common_options, setup_start_cmd
 from gpustack.config.config import Config
 from gpustack.routes import prometheus as prometheus_routes
+
+
+def test_gateway_hop_marker_has_a_trace_only_derivation(config):
+    expected = hmac.new(
+        config.jwt_secret_key.encode(), b"gateway-trace-hop", hashlib.sha256
+    ).hexdigest()
+
+    assert config.get_derived_gateway_hop_marker() == expected
+    assert config.get_derived_gateway_hop_marker() != config.get_derived_gateway_token()
+
+
+@pytest.mark.parametrize(
+    "retention, expected",
+    [
+        ({}, []),
+        ({"TIME": "", "SIZE": ""}, []),
+        ({"TIME": "7d"}, ["--storage.tsdb.retention.time=7d"]),
+        ({"SIZE": "10GB"}, ["--storage.tsdb.retention.size=10GB"]),
+        (
+            {"TIME": "90d", "SIZE": "80GB"},
+            ["--storage.tsdb.retention.time=90d", "--storage.tsdb.retention.size=80GB"],
+        ),
+        (
+            {"TIME": "7d --web.enable-admin-api"},
+            ["--storage.tsdb.retention.time=7d --web.enable-admin-api"],
+        ),
+    ],
+)
+def test_builtin_prometheus_retention(tmp_path, retention, expected):
+    root = Path(__file__).resolve().parents[2] / "pack/rootfs/etc/s6-overlay"
+    run = (root / "s6-rc.d/prometheus/run").read_text()
+    run = run.replace("/etc/s6-overlay/scripts", '"$1"')
+    run = run.replace("exec /usr/local/bin/prometheus", r"printf '%s\n'")
+    config = tmp_path / "observability"
+    config.mkdir()
+    (config / ".env").touch()
+    config_file = tmp_path / "prometheus.yml"
+    config_file.touch()
+    env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "GPUSTACK_RUN_DIR": str(tmp_path),
+        "PROMETHEUS_CONFIG_FILE": str(config_file),
+        "DATA_DIR": str(tmp_path),
+    }
+    for name, value in retention.items():
+        env[f"GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_{name}"] = value
+    result = subprocess.run(
+        ["bash", "-c", run, "run", str(root / "scripts")],
+        cwd=tmp_path,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert [s for s in result.stdout.splitlines() if s.startswith("--")] == [
+        f"--config.file={config_file}",
+        f"--storage.tsdb.path={tmp_path}/prometheus",
+        "--web.listen-address=0.0.0.0:19090",
+        "--web.external-url=/prometheus",
+        "--web.route-prefix=/prometheus",
+        *expected,
+    ]
 
 
 @pytest.mark.parametrize("wanted_up", ["true", "false"])

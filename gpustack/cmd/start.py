@@ -314,6 +314,18 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         "and will be removed in a future release.",
         default=get_gpustack_env_bool("FORCE_AUTH_LOCALHOST"),
     )
+    scheduler_validation_env = get_gpustack_env("SCHEDULER_VALIDATION")
+    server_group.add_argument(
+        "--scheduler-validation",
+        choices=("strict", "warn"),
+        default=(
+            scheduler_validation_env
+            if scheduler_validation_env and scheduler_validation_env.strip()
+            else None
+        ),
+        help="Enforce engine compatibility checks or warn and defer to the engine. "
+        "When unset, honor role and model preferences (strict by default).",
+    )
     server_group.add_argument(
         "--disable-update-check",
         action=OptionalBoolAction,
@@ -540,6 +552,12 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         type=str,
         help="The redirect URI configured in your OIDC application. This must be set to `<server-url>/auth/oidc/callback`.",
         default=get_gpustack_env("OIDC_REDIRECT_URI"),
+    )
+    server_group.add_argument(
+        "--oidc-pkce",
+        action=OptionalBoolAction,
+        help="Enable PKCE with S256 for OIDC login. Disabled by default.",
+        default=get_gpustack_env_bool("OIDC_PKCE"),
     )
     server_group.add_argument(
         "--oidc-skip-userinfo",
@@ -1142,6 +1160,7 @@ def set_server_options(args, config_data: dict):
         "ssl_certfile",
         "ssl_ca_certfile",
         "force_auth_localhost",
+        "scheduler_validation",
         "disable_update_check",
         "disable_openapi_docs",
         "update_check_url",
@@ -1163,6 +1182,7 @@ def set_server_options(args, config_data: dict):
         "oidc_client_id",
         "oidc_client_secret",
         "oidc_redirect_uri",
+        "oidc_pkce",
         "external_auth_post_logout_redirect_key",
         "oidc_skip_userinfo",
         "oidc_use_userinfo",

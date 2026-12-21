@@ -224,9 +224,15 @@ class TestGpuVendors:
         )
         assert values["worker"]["gpuVendors"] == ["nvidia"]
 
-    def test_chart_unsupported_vendor_is_not_a_vendor(self):
+    def test_intel_is_a_supported_vendor(self):
         values = build_chart_values(
             config(runtimes=[ManufacturerEnum.NVIDIA, ManufacturerEnum.INTEL])
+        )
+        assert values["worker"]["gpuVendors"] == ["intel", "nvidia"]
+
+    def test_chart_unsupported_vendor_is_not_a_vendor(self):
+        values = build_chart_values(
+            config(runtimes=[ManufacturerEnum.NVIDIA, ManufacturerEnum.DENGLIN])
         )
         assert values["worker"]["gpuVendors"] == ["nvidia"]
 
@@ -312,11 +318,18 @@ class TestCPUWorker:
                 config(runtimes=[ManufacturerEnum.UNKNOWN], cpu_worker_enabled=False)
             )
 
-    def test_chart_unsupported_vendor_alone_is_refused_without_cpu_worker(self):
-        with pytest.raises(ValueError, match="no worker at all"):
-            build_chart_values(
-                config(runtimes=[ManufacturerEnum.INTEL], cpu_worker_enabled=False)
-            )
+    def test_intel_alone_is_accepted_without_cpu_worker(self):
+        values = build_chart_values(
+            config(runtimes=[ManufacturerEnum.INTEL], cpu_worker_enabled=False)
+        )
+        assert values["worker"]["gpuVendors"] == ["intel"]
+        daemonsets = {
+            doc["metadata"]["name"]
+            for doc in render(values)
+            if doc["kind"] == "DaemonSet"
+        }
+        assert "gpustack-worker-intel" in daemonsets
+        assert "gpustack-worker" not in daemonsets
 
     def test_an_overlay_can_supply_the_runtime_the_request_left_out(self):
         # `helmValues` reaches `worker.gpuVendors`, so the release this asks for

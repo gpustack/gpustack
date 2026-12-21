@@ -208,13 +208,14 @@ def _getsize(path: str, visited: set, cache: dict) -> int:
 
 def get_sharded_file_paths(file_path: str) -> List[str]:
     dir_name, base_name = os.path.split(file_path)
-    match = re.match(r"(.*?)-\d{5}-of-\d{5}\.(\w+)", base_name)
+    match = re.fullmatch(r"(.*)-[0-9]{5}-of-([0-9]{5})\.(\w+)", base_name)
     if not match:
         return [file_path]
-    prefix = match.group(1)
-    extension = match.group(2)
-    # The directory and prefix are literal names, not glob patterns.
+    prefix, total, extension = match.groups()
+    # Only the shard index varies within a set. Other quantizations and splits
+    # of the same model can share the directory.
+    index = "[0-9]" * 5
     pattern = os.path.join(
-        glob.escape(dir_name), f"{glob.escape(prefix)}-*-of-*.{extension}"
+        glob.escape(dir_name), f"{glob.escape(prefix)}-{index}-of-{total}.{extension}"
     )
     return sorted(glob.glob(pattern))

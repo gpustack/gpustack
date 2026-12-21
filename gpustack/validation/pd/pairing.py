@@ -24,6 +24,11 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.pd_modes import iter_placeholders
 from gpustack.utils.command import find_last_parameter, flatten_to_argv
+from gpustack.validation.scheduler import (
+    EngineValidation,
+    pair_validation,
+    skip_legacy_pairing,
+)
 from gpustack.validation.pd.common import effective_model_spec, model_field
 from gpustack.validation.pd.effective import argument_groups
 from gpustack.validation.pd.environment import (
@@ -156,8 +161,39 @@ def one_sided_mtp_role(model: ModelSpecBase) -> Optional[str]:
     return prefill.name if left else decode.name
 
 
+def hybrid_mtp_error(model: ModelSpecBase, config) -> Optional[str]:
+    from gpustack.utils.hybrid_attention import has_qwen3_gdn_state, is_hybrid_attention
+
+    role = one_sided_mtp_role(model)
+    if (
+        role
+        and is_hybrid_attention(config)
+        and (
+            model.disaggregation.mode == PDModeEnum.VLLM_NIXL
+            or has_qwen3_gdn_state(config)
+        )
+    ):
+        return (
+            f"{model.disaggregation.mode} has MTP enabled only on {role}. "
+            "For this hybrid model, the first KV transfer may fail if the roles "
+            "use different cache layouts. Configure compatible MTP on both roles "
+            "or disable it on both, unless your runtime supports this pairing."
+        )
+    return None
+
+
+def _pairing_violation(validation: EngineValidation, message: str) -> None:
+    if not validation.warn(message):
+        raise BadRequestException(message=message)
+
+
 def _check_pairing_toggles(
-    backend, prefill_params, decode_params, *, resolve_hma: bool = False
+    backend,
+    prefill_params,
+    decode_params,
+    *,
+    validation: EngineValidation,
+    resolve_hma: bool = False,
 ) -> None:
     """Refuse a pair whose two roles land a declared boolean switch differently.
 
@@ -178,14 +214,15 @@ def _check_pairing_toggles(
         ):
             continue
         detail = toggle.description or f"the two roles disagree on {toggle.key}"
-        raise BadRequestException(
+        _pairing_violation(
+            validation,
             message=(
                 f"prefill and decode disagree on {toggle.key}: {detail}. The "
                 f"pair is then rejected on contact and the group never serves. "
                 f"Note that a KV connector may set this on its own — the "
                 f"divergence comes from one role carrying "
                 f"{toggle.enable_flag} and the other not."
-            )
+            ),
         )
 
 
@@ -248,7 +285,7 @@ def epd_image_input_supported(config: Optional[Any]) -> Optional[bool]:
     return None
 
 
-def _validate_epd_pair(field, roles, prefill) -> None:
+def _validate_epd_pair(field, roles, prefill, validation: EngineValidation) -> None:
     encoder = next((role for role in roles if role.name == RoleNameEnum.ENCODER), None)
     if encoder is None:
         return
@@ -263,11 +300,12 @@ def _validate_epd_pair(field, roles, prefill) -> None:
             engine, connector = "vLLM", "ECMooncake"
         else:
             engine, connector = "engine", "encoder transfer"
-        raise BadRequestException(
+        _pairing_violation(
+            validation,
             message=(
                 f"Encoder and Prefill must run the same {engine} version for {connector}. "
                 f"Received {encoder_version} and {prefill_version}."
-            )
+            ),
         )
 
 
@@ -278,6 +316,9 @@ def validate_role_pairing(  # noqa: C901
     backend_families: Optional[Mapping[str, str]] = None,
     pretrained_config: Optional[Any] = None,
     skip_compatibility: bool = False,
+    stopping_only: bool = False,
+    warnings: Optional[List[str]] = None,
+    role: Optional[str] = None,
 ) -> None:
     """Reject provably incompatible parameter and environment configurations.
 
@@ -291,7 +332,10 @@ def validate_role_pairing(  # noqa: C901
         model_in: The submitted deployment specification.
         stored: The stored deployment supplying omitted update fields.
         pretrained_config: Source configuration for model-dependent rules.
-        skip_compatibility: Limit validation to connector configuration structure.
+        skip_compatibility: Limit legacy validation to connector configuration structure.
+        stopping_only: Keep structural checks but skip engine compatibility on stop.
+        warnings: Receives waived engine checks for the selected pair.
+        role: Limit checks to pairs involving this scheduling member.
     """
 
     def field(name: str):
@@ -308,15 +352,24 @@ def validate_role_pairing(  # noqa: C901
     if prefill is None or decode is None:
         return
 
-    if disaggregation.topology == "epd" and disaggregation.mode.value.startswith(
-        ("vllm-", "sglang-")
+    effective = effective_model_spec(model_in, stored)
+    if (
+        not stopping_only
+        and role != RoleNameEnum.DECODE
+        and disaggregation.topology == "epd"
+        and disaggregation.mode.value.startswith(("vllm-", "sglang-"))
     ):
-        _validate_epd_pair(field, roles, prefill)
+        validation = pair_validation(effective, "encoder", "prefill")
+        _validate_epd_pair(field, roles, prefill, validation)
+        if warnings is not None:
+            warnings.extend(validation.warnings)
+
+    if role == RoleNameEnum.ENCODER:
+        return
 
     prefill_params = role_parameters(prefill, model_parameters)
     decode_params = role_parameters(decode, model_parameters)
 
-    effective = effective_model_spec(model_in, stored)
     prefill_family = get_backend_family(effective, backend_families, prefill)
     decode_family = get_backend_family(effective, backend_families, decode)
     if prefill_family == BackendEnum.VLLM:
@@ -324,7 +377,7 @@ def validate_role_pairing(  # noqa: C901
     if decode_family == BackendEnum.VLLM:
         _validate_connector_json(decode_params, decode.name)
 
-    if skip_compatibility:
+    if stopping_only or (skip_compatibility and skip_legacy_pairing(effective)):
         return
 
     verdict, prefill_len, decode_len = compare_max_model_len(
@@ -343,11 +396,13 @@ def validate_role_pairing(  # noqa: C901
             )
         )
 
+    validation = pair_validation(effective)
     if prefill_family == decode_family:
         _check_pairing_toggles(
             prefill_family,
             prefill_params,
             decode_params,
+            validation=validation,
             resolve_hma=modern_nixl_hma(
                 model_in, stored=stored, backend_families=backend_families
             ),
@@ -358,13 +413,14 @@ def validate_role_pairing(  # noqa: C901
             continue
         prefill_value = find_last_parameter(prefill_params, names)
         decode_value = find_last_parameter(decode_params, names)
-        raise BadRequestException(
+        _pairing_violation(
+            validation,
             message=(
                 f"prefill and decode declare different {label} "
                 f"('{prefill_value}' vs '{decode_value}'). The connector "
                 f"rejects the pair on contact, so the group would never "
                 f"serve; the roles must agree."
-            )
+            ),
         )
 
     for factor in environment_pairing_factors(
@@ -374,7 +430,9 @@ def validate_role_pairing(  # noqa: C901
         backend_families=backend_families,
     ):
         if factor.verdict == DIFFER:
-            raise BadRequestException(message=factor.message)
+            _pairing_violation(validation, factor.message)
+    if warnings is not None:
+        warnings.extend(validation.warnings)
 
 
 def undecidable_factors(

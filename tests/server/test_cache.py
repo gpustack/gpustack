@@ -456,3 +456,120 @@ async def test_cache_logs_do_not_expose_keys(monkeypatch, caplog, invalidation):
     assert caplog.records
     assert credential not in caplog.text
     assert key not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_invalidate_cache_by_key_sync_evicts_and_broadcasts(monkeypatch):
+    coordinator = MagicMock()
+    coordinator.publish = AsyncMock()
+    monkeypatch.setattr(cache_module, "_coordinator", coordinator)
+
+    await global_cache.clear()
+    try:
+        key = "ClusterService.get_by_id(7,)"
+        await cache_module.set_cache_by_key(key, "cached-cluster", ttl=60)
+        assert await global_cache.get(key) == "cached-cluster"
+
+        cache_module.invalidate_cache_by_key_sync(_key=key, sync_coordinator=True)
+        # Check immediate eviction and task registration before yielding.
+        # Awaiting cache.get() can let the broadcast finish and unregister.
+        assert key not in global_cache._cache
+        assert len(cache_module._pending_tasks) == 1
+        await asyncio.gather(*list(cache_module._pending_tasks))
+        await asyncio.sleep(0)
+        assert not cache_module._pending_tasks
+        coordinator.publish.assert_awaited_once()
+    finally:
+        await global_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_post_commit_hook_failure_does_not_skip_event_bus_publish(monkeypatch):
+    from types import SimpleNamespace
+    from gpustack.mixins import active_record as ar
+    from gpustack.server.bus import EventType
+
+    published = []
+
+    async def fake_publish(topic, event):
+        published.append((topic, event.id))
+
+    called_after = []
+
+    def boom(_event):
+        raise RuntimeError("hook failure")
+
+    def after(event):
+        called_after.append(event.id)
+
+    monkeypatch.setattr(ar.event_bus, "publish", fake_publish)
+    monkeypatch.setitem(ar._POST_COMMIT_HOOKS, "hook_test_topic", [boom, after])
+
+    pending = ar.CommitEvent(
+        "hook_test_topic", EventType.UPDATED, SimpleNamespace(id=5)
+    )
+    fake_session = SimpleNamespace(
+        get_nested_transaction=lambda: None,
+        info={"pending_events": [pending]},
+    )
+    ar.send_post_commit_events(fake_session)
+    await asyncio.sleep(0)
+
+    assert called_after == [5]
+    assert published == [("hook_test_topic", 5)]
+
+
+def test_build_cache_key_matches_default_arg_arities():
+    class MyService:
+        async def fetch(self, a: int, b: int = 1):
+            return a + b
+
+    svc = MyService()
+    k_default = cache_module.build_cache_key(svc.fetch, 10)
+    k_pos = cache_module.build_cache_key(svc.fetch, 10, 1)
+    k_kw = cache_module.build_cache_key(svc.fetch, 10, b=1)
+    assert k_default == k_pos == k_kw
+
+
+@pytest.mark.asyncio
+async def test_simple_memory_cache_uses_eager_ttl_handlers():
+    """The direct ``_cache`` fast path assumes aiocache expires entries eagerly
+    via scheduled ``_handlers`` rather than lazily inside ``get()``."""
+    test_cache = make_cache()
+    assert cache_module._is_fast_memory_cache(test_cache)
+    await test_cache.set("ttl-probe", "ok", ttl=60)
+    try:
+        assert "ttl-probe" in test_cache._handlers
+        assert test_cache._cache.get("ttl-probe") == "ok"
+    finally:
+        await test_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_cluster_post_commit_hook_invalidates_cached_cluster(monkeypatch):
+    from types import SimpleNamespace
+    from gpustack.mixins.active_record import CommitEvent, send_post_commit_events
+    from gpustack.server.bus import EventType
+    from gpustack.server.services import ClusterService
+
+    coordinator = MagicMock()
+    coordinator.publish = AsyncMock()
+    monkeypatch.setattr(cache_module, "_coordinator", coordinator)
+    await global_cache.clear()
+    try:
+        key = cache_module.build_cache_key(ClusterService.get_by_id, 11)
+        await cache_module.set_cache_by_key(key, SimpleNamespace(id=11, name="old"))
+        assert await global_cache.get(key) is not None
+
+        pending = CommitEvent("cluster", EventType.UPDATED, SimpleNamespace(id=11))
+        fake_session = SimpleNamespace(
+            get_nested_transaction=lambda: None,
+            info={"pending_events": [pending]},
+        )
+        send_post_commit_events(fake_session)
+
+        assert await global_cache.get(key) is None
+        await asyncio.sleep(0)
+        coordinator.publish.assert_awaited()
+    finally:
+        await global_cache.clear()

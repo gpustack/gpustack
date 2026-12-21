@@ -312,6 +312,9 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
         ("benchmarks", "env"): "JSON",
         ("workers", "gpu_device_configs"): "JSON",
         ("models", "pd_revision_state"): "JSON",
+        ("models", "scheduler_validation"): "VARCHAR(6)",
+        ("models", "volume_mounts"): "JSON",
+        ("model_instances", "scheduler_validation_result"): "JSON",
         ("model_instances", "pd_revision_id"): "INTEGER",
         ("model_revisions", "plan"): "JSON",
         ("runner_override_entries", "artifact"): "JSON",
@@ -324,6 +327,11 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
         ("catalog_sources", "recipe_content_hash"): hash_type,
         ("catalog_sources", "recipe_remote_hash"): hash_type,
         ("catalog_model_entries", "payload_hash"): hash_type,
+        # The former grant table exists in this scenario, so its fold carries
+        # the grants onto the key's number column, which it adds when missing.
+        ("api_keys", "request_priority"): "INTEGER",
+        ("principals", "request_priority_class_id"): "INTEGER",
+        ("api_keys", "request_priority_class_id"): "INTEGER",
     }
     usage_columns = {
         (table, column)
@@ -341,7 +349,25 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
             for column in ("consumer_name", "consumer_principal_kind", "request_count")
         ),
     }
-    assert columns == existing_columns | set(expected) | usage_columns
+    # Never NULL, so it is not among the nullable columns; see below. Every
+    # existing row gets the default the moment the column lands, which is what
+    # lets the server read a policy off any user without a special case.
+    policy_column = ("principals", "request_priority_policy")
+    # The default mark on a class, on a database that already holds the
+    # table: NOT NULL with a default, like the policy. Covered on its own in
+    # test_request_priority_migration.
+    default_column = ("request_priority_classes", "is_default")
+    assert columns == existing_columns | set(expected) | usage_columns | {
+        policy_column,
+        default_column,
+    }
+    (policy_call,) = [
+        call
+        for call in op.add_column.call_args_list
+        if call.args[1].name == "request_priority_policy"
+    ]
+    assert policy_call.args[1].nullable is False
+    assert str(policy_call.args[1].server_default.arg) == "DECREASE_ONLY"
 
     nullable = [
         call
@@ -360,8 +386,20 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
 
     migration.downgrade()
     migration.downgrade()
-    assert columns == existing_columns
-    assert op.drop_column.call_count == len(expected) + len(usage_columns)
+    # The default mark goes with the classes table, which the downgrade drops
+    # whole rather than column by column; its pair stays in this bookkeeping.
+    # The plain number columns stay or are added back: each grant is written
+    # onto one as its value before the column naming its class is dropped.
+    assert columns == existing_columns | {
+        default_column,
+        ("principals", "request_priority"),
+        ("api_keys", "request_priority"),
+    }
+    dropped = {call.args for call in op.drop_column.call_args_list}
+    assert dropped == (
+        {(table, column) for (table, column) in expected}
+        - {("api_keys", "request_priority")}
+    ) | set(usage_columns) | {policy_column}
 
 
 def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path):

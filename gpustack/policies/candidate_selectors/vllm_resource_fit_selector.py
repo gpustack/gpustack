@@ -11,6 +11,7 @@ from gpustack.policies.lookup_table import (
     estimate_offloaded_lookup_tables,
     format_lookup_table_message,
 )
+from gpustack.validation.scheduler import EngineCompatibilityError
 from gpustack.policies.base import (
     Allocatable,
     ModelInstanceScheduleCandidate,
@@ -24,7 +25,11 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
     RequestEstimateUsage,
     ScheduleCandidatesSelector,
 )
-from gpustack.policies.event_recorder.recorder import EventCollector, EventLevelEnum
+from gpustack.policies.event_recorder.recorder import (
+    EventCollector,
+    EventLevelEnum,
+    log_selector_info,
+)
 from gpustack.policies.utils import (
     ListMessageBuilder,
     estimate_model_vram,
@@ -35,11 +40,18 @@ from gpustack.policies.utils import (
     sort_workers_by_gpu_count,
 )
 from gpustack.schemas.models import (
+    BackendEnum,
     ModelInstance,
     CategoryEnum,
     ComputedResourceClaim,
     Model,
+    ModelInstanceLaunchIdentity,
     ModelInstanceSubordinateWorker,
+    find_role,
+    get_backend,
+    get_backend_family,
+    member_worker_ids,
+    role_effective_model,
 )
 from gpustack.schemas.workers import GPUDevicesStatus, Worker
 from gpustack.config import Config
@@ -56,6 +68,7 @@ from gpustack.utils.vllm_topology import (
     managed_lb_parallelism,
     manual_dp_enabled,
     model_executor_backend,
+    vllm_executor_backend,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,6 +77,7 @@ logger = logging.getLogger(__name__)
 _MAX_GPU_SUBSET_SEARCH_STATES = 4096
 _EVENT_ACTION_GPU_SUBSET_SEARCH_LIMIT = "gpu_subset_search_limit"
 _EVENT_ACTION_RAM_NOT_ENOUGH = "ram_not_enough"
+_EVENT_ACTION_RAY_BUSY = "ray_ports_in_use"
 
 
 def parse_model_size_by_name(model_name: str) -> int:
@@ -289,6 +303,8 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
 
         if search_limit := event_messages.get(_EVENT_ACTION_GPU_SUBSET_SEARCH_LIMIT):
             messages += "\n" + search_limit
+        if ray_busy := event_messages.get(_EVENT_ACTION_RAY_BUSY):
+            messages = messages.rstrip("\n") + "\n" + ray_busy
 
         self._messages.append(messages)
 
@@ -342,9 +358,12 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         # shares one table budget per PCP replica, without extra headroom.
         self._offloaded_ram = lookup_estimate.ram_bytes
         self._ram_claim = get_model_ram_claim(self._model, self._offloaded_ram)
-        logger.info(
-            f"Calculated resource claim for model {self._model.readable_source}, "
-            f"VRAM claim: {self._vram_claim}, RAM claim: {self._ram_claim}"
+        log_selector_info(
+            logger,
+            "Calculated resource claim for model %s, VRAM claim: %s, RAM claim: %s",
+            self._model.readable_source,
+            self._vram_claim,
+            self._ram_claim,
         )
 
         default_msg_list = ListMessageBuilder(
@@ -393,6 +412,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 candidates = [c for c in candidates if self._fits_parallelism(c)]
             for candidate in candidates:
                 self._finalize_candidate_ram(candidate)
+                self._attach_validation(candidate)
                 candidate.estimated_vram_claim = self._vram_claim
                 candidate.pretrained_config = self._pretrained_config
 
@@ -844,7 +864,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         remaining_budget = _MAX_GPU_SUBSET_SEARCH_STATES
         for count in counts:
             if count > len(claims) or (
-                not self._explicit_parallelism and not self._is_tp_size_divisible(count)
+                not self._explicit_parallelism and not self._allows_tp_width(count)
             ):
                 continue
             bounds = self._single_worker_vram_bounds(worker, claims, count, gpu_type)
@@ -941,7 +961,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 )
             ]
         event_msg_list = []
-        if msg := self._check_tp_size_divisibility(
+        if msg := self._single_worker_tp_error(
             self._largest_multi_gpu_utilization_satisfied_count
         ):
             event_msg_list.append(msg)
@@ -972,6 +992,44 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
 
         return []
 
+    def _available_distributed_workers(self, workers: List[Worker]) -> List[Worker]:
+        """Ray binds fixed ports on the leader and every follower."""
+        if (
+            not self._model_instances
+            or len(workers) < 2
+            or model_executor_backend(self._model) != "ray"
+            or (
+                not manual_dp_enabled(self._model.env)
+                and vllm_lb_mode(self._model.backend_parameters) != "internal"
+            )
+        ):
+            return workers
+
+        occupied = ray_occupied_worker_ids(
+            workers, self._model_instances, self._families_by_owner
+        )
+        if occupied:
+            self._event_collector.add(
+                EventLevelEnum.INFO,
+                _EVENT_ACTION_RAY_BUSY,
+                "- Each worker can participate in only one distributed vLLM Ray instance.",
+            )
+        return [worker for worker in workers if worker.id not in occupied]
+
+    def _manual_select_multi_worker_multi_gpu_candidates(
+        self,
+        workers: List[Worker],
+        gpu_memory_utilization: float,
+        request: RequestEstimateUsage,
+        gpu_type: Optional[str] = None,
+    ) -> List[ModelInstanceScheduleCandidate]:
+        return super()._manual_select_multi_worker_multi_gpu_candidates(
+            self._available_distributed_workers(workers),
+            gpu_memory_utilization,
+            request,
+            gpu_type,
+        )
+
     def find_multi_worker_multi_gpu_candidates(
         self, workers: List[Worker]
     ) -> List[ModelInstanceScheduleCandidate]:
@@ -999,7 +1057,8 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         5. If gpu_count is set via parallelism, the total GPU count should be equal to gpu_count.
         """
 
-        if not workers or len(workers) < 2:
+        workers = self._available_distributed_workers(workers or [])
+        if len(workers) < 2:
             return []
 
         sort_workers_by_gpu_count(workers)
@@ -1141,8 +1200,9 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
 
     def _validate_arguments(self):
         tp = parse_user_parallelism(self._model.backend_parameters, last_wins=True).tp
-        if msg := self._check_tp_size_divisibility(tp):
-            raise ValueError(
+        msg = self._check_tp_size_divisibility(tp)
+        if msg and not self._validation.warn(msg):
+            raise EngineCompatibilityError(
                 msg + " Consider adjusting your tensor-parallel-size value."
             )
 
@@ -1169,6 +1229,65 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 f"vLLM multi-node: --data-parallel-size {dp} must be a multiple "
                 f"of --data-parallel-size-local {dpl}."
             )
+
+
+def ray_occupied_worker_ids(
+    workers: List[Worker],
+    model_instances: List[ModelInstance],
+    families_by_owner: ScopedBackendFamilies,
+) -> set[int]:
+    """Return the workers in this pool whose fixed Ray ports are reserved."""
+    pool = {worker.id for worker in workers}
+    occupied = set()
+    for instance in model_instances:
+        servers = getattr(instance, "distributed_servers", None)
+        if not (servers and servers.subordinate_workers):
+            continue
+        if getattr(servers, "workloads", None) is not None:
+            continue
+        bound = pool.intersection(member_worker_ids(instance))
+        if bound and _instance_uses_ray(instance, families_by_owner):
+            occupied.update(bound)
+    return occupied
+
+
+def _instance_uses_ray(
+    instance: ModelInstance, families_by_owner: ScopedBackendFamilies
+) -> bool:
+    """Resolve the executor of a stored or planned distributed instance."""
+    model = getattr(instance, "model", None)
+    role = getattr(instance, "role", None)
+    families = families_by_owner.get(getattr(model, "owner_principal_id", None))
+    snapshot = getattr(instance, "model_config_snapshot", None)
+    if snapshot is not None:
+        # Saved deployment settings can change without restarting the workers.
+        launch = ModelInstanceLaunchIdentity.from_instance(instance)
+        if launch is not None and snapshot.launch_identity == launch:
+            backend = instance.backend
+            if not backend and model is not None:
+                backend = get_backend(model, find_role(model, role))
+            recorded = getattr(instance.distributed_servers, "recovery_backend", None)
+            family = recorded or (families or {}).get(backend, backend)
+            return (
+                family == BackendEnum.VLLM
+                and vllm_executor_backend(
+                    snapshot.backend_parameters,
+                    backend,
+                    instance.backend_version,
+                    snapshot.image_name,
+                )
+                == "ray"
+            )
+
+    if model is None:
+        return False
+    family = getattr(instance, "backend_family", None) or get_backend_family(
+        model, families, find_role(model, role)
+    )
+    return (
+        family == BackendEnum.VLLM
+        and model_executor_backend(role_effective_model(model, role)) == "ray"
+    )
 
 
 def _create_candidate(
@@ -1206,9 +1325,12 @@ def _create_candidate(
                     parse_user_parallelism(model.backend_parameters, last_wins=True),
                 )
     except ValueError as e:
-        logger.info(
-            f"Skipping worker combination {[w.name for w in selected_workers]} "
-            f"for {model.name}: {e}"
+        log_selector_info(
+            logger,
+            "Skipping worker combination %s for %s: %s",
+            [w.name for w in selected_workers],
+            model.name,
+            e,
         )
         return None, str(e)
 

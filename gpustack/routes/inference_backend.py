@@ -30,7 +30,7 @@ from gpustack.api.tenant import (
 from gpustack.schemas import Worker
 from gpustack.schemas.workers import WorkerStateEnum
 from gpustack.schemas.clusters import Cluster
-from gpustack.schemas.common import Pagination
+from gpustack.schemas.common import DatabaseIdOrAll, Pagination
 from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.inference_backend import (
     InferenceBackend,
@@ -587,7 +587,7 @@ async def get_runner_override_entries(
 async def list_backend_configs(  # noqa: C901
     session: SessionDep,
     ctx: TenantContextDep,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseIdOrAll] = None,
 ):
     """
     Get list of available backend configurations with version information.
@@ -1185,15 +1185,20 @@ async def get_inference_backends(  # noqa: C901
 
     # Apply pagination to merged results
     total = len(filter_backends)
-    start_idx = (params.page - 1) * params.perPage
-    end_idx = start_idx + params.perPage
-    paginated_backends = filter_backends[start_idx:end_idx]
+    paginated_backends = filter_backends
+    total_page = int(total > 0)
+    # perPage < 1 means no pagination, as in paginated_by_query.
+    if params.perPage > 0:
+        start_idx = (params.page - 1) * params.perPage
+        end_idx = start_idx + params.perPage
+        paginated_backends = filter_backends[start_idx:end_idx]
+        total_page = max(math.ceil(total / params.perPage), 1)
 
     pagination = Pagination(
         page=params.page,
         perPage=params.perPage,
         total=total,
-        totalPage=max(math.ceil(total / params.perPage), 1),
+        totalPage=total_page,
     )
 
     # Create the response with the same structure as the original
@@ -1821,6 +1826,13 @@ async def update_inference_backend_from_yaml(  # noqa: C901
         versions = await _prepare_backend_version_update(session, backend, versions)
         if versions is not None:
             yaml_data['version_configs'] = versions
+            # Replacing a custom version list also replaces its default selection.
+            # A metadata-only edit leaves both intact.
+            if "default_version" in allowed_keys and backend.backend_source in (
+                BackendSourceEnum.CUSTOM,
+                None,
+            ):
+                yaml_data.setdefault("default_version", None)
         # Same ownership rule as the JSON route: the stored row keeps its
         # source, so /from-yaml cannot demote a BUILT_IN row either.
         if 'backend_source' in yaml_data:

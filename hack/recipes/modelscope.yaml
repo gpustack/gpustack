@@ -12,4 +12,5 @@ organizations:
 
 # Hugging Face repository -> its ModelScope id, or null where ModelScope has no
 # copy.
-models: {}
+models:
+  openai/whisper-large-v3: openai-mirror/whisper-large-v3

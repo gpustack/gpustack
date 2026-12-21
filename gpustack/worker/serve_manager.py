@@ -90,6 +90,10 @@ from gpustack.worker.log_sources import (
 from gpustack.worker.container_logs import ContainerLogPersister
 from gpustack.worker.log_export import EngineLogExport, pod_log_labels
 from gpustack.worker.model_meta import get_meta_from_running_instance
+from gpustack.utils.model_meta import (
+    has_heterogeneous_serving_backends,
+    merge_observed_model_meta,
+)
 from gpustack.client import ClientSet
 from gpustack.client.distributed_port_client import DistributedPortClient
 from gpustack.schemas.port_reservations import ModelPortClaim
@@ -160,6 +164,7 @@ _MANAGED_LOG_FLUSH_TIMEOUT = 5.0
 # Last-resort message for a workload that stopped serving without saying why.
 _WORKLOAD_FAILED_MESSAGE = "Inference server exited or unhealthy."
 _RUNTIME_FAILURE_MESSAGE = "Inference workload stopped serving."
+_META_REFRESH_RETRY_INTERVAL_SECONDS = 30.0
 _SUBORDINATE_ERROR_PREFIX = "Distributed serving error in subordinate worker "
 _IMAGE_PULL_BLOCKED_REASONS = {
     "ErrImageNeverPull",
@@ -625,6 +630,8 @@ class ServeManager(ContainerLogPersister):
         self._port_reservations = port_reservations or WorkerPortReservations()
         self._assigned_ports = self._port_reservations.model_ports
         self._restart_backoff_counts: Dict[int, int] = {}
+        self._meta_synced_instances: Set[int] = set()
+        self._meta_sync_retry_after: Dict[int, float] = {}
         # Recognises a member that keeps restarting without ever serving. In
         # this process rather than on the row because the signal is a rate, and
         # the row records only a cumulative count and the last restart's time.
@@ -2757,6 +2764,12 @@ class ServeManager(ContainerLogPersister):
                                 self._pending_model_instance_errors.pop(
                                     model_instance.id, None
                                 )
+                                self._refresh_running_instance_meta(
+                                    model_instance,
+                                    backend,
+                                    model,
+                                    backend_family=family,
+                                )
                                 continue
 
                             # Probe a running workload after its observed failure,
@@ -2799,18 +2812,31 @@ class ServeManager(ContainerLogPersister):
                                 "state_message": "",
                             }
 
-                            # Fetch model meta once running.
-                            meta = get_meta_from_running_instance(
-                                model_instance, backend, model, backend_family=family
-                            )
-                            if meta:
-                                merged_meta = dict(model.meta or {})
-                                merged_meta.update(meta)
-                                if merged_meta != model.meta:
-                                    # Versioned PD deployments merge observations on the server.
-                                    self._update_model_meta(
-                                        model_instance, model, meta, merged_meta
-                                    )
+                            # Fetch model meta once running. A transient fetch
+                            # failure must not block the RUNNING transition; it
+                            # leaves the instance eligible for a cooled-down
+                            # retry on a subsequent RUNNING sync pass.
+                            try:
+                                self._sync_observed_model_meta(
+                                    model_instance,
+                                    backend,
+                                    model,
+                                    backend_family=family,
+                                    raise_on_transient_error=True,
+                                )
+                            except Exception as e:
+                                logger.warning(
+                                    "Transient failure syncing model meta for %s (%s); will retry",
+                                    model_instance.name,
+                                    type(e).__name__,
+                                )
+                                self._meta_sync_retry_after[model_instance.id] = (
+                                    time.monotonic()
+                                    + _META_REFRESH_RETRY_INTERVAL_SECONDS
+                                )
+                            else:
+                                self._meta_sync_retry_after.pop(model_instance.id, None)
+                                self._meta_synced_instances.add(model_instance.id)
                         elif subordinate_state["should_update"]:
                             patch_dict = {
                                 "state": subordinate_state["state"],
@@ -2898,6 +2924,66 @@ class ServeManager(ContainerLogPersister):
                     type(e).__name__,
                 )
 
+    def _sync_observed_model_meta(
+        self,
+        model_instance: ModelInstance,
+        backend: str,
+        model: Model,
+        *,
+        backend_family: Optional[str] = None,
+        raise_on_transient_error: bool = False,
+    ) -> None:
+        meta = get_meta_from_running_instance(
+            model_instance,
+            backend,
+            model,
+            backend_family=backend_family,
+            raise_on_transient_error=raise_on_transient_error,
+        )
+        if not meta:
+            return
+        replace_context_keys = not has_heterogeneous_serving_backends(model)
+        merged_meta = merge_observed_model_meta(
+            model.meta,
+            meta,
+            replace_context_keys=replace_context_keys,
+        )
+        if merged_meta != model.meta:
+            # Versioned PD deployments merge observations on the server.
+            self._update_model_meta(model_instance, model, meta, merged_meta)
+
+    def _refresh_running_instance_meta(
+        self,
+        model_instance: ModelInstance,
+        backend: str,
+        model: Model,
+        *,
+        backend_family: Optional[str] = None,
+    ) -> None:
+        """Refresh model metadata once per worker lifecycle for surviving
+        RUNNING instances (e.g. instances that stayed up across an upgrade),
+        retrying transient fetch or server-update errors after a cooldown."""
+        if model_instance.id in self._meta_synced_instances:
+            return
+        now = time.monotonic()
+        if now < self._meta_sync_retry_after.get(model_instance.id, 0.0):
+            return
+        try:
+            self._sync_observed_model_meta(
+                model_instance,
+                backend,
+                model,
+                backend_family=backend_family,
+                raise_on_transient_error=True,
+            )
+        except Exception:
+            self._meta_sync_retry_after[model_instance.id] = (
+                now + _META_REFRESH_RETRY_INTERVAL_SECONDS
+            )
+            raise
+        self._meta_sync_retry_after.pop(model_instance.id, None)
+        self._meta_synced_instances.add(model_instance.id)
+
     def _update_model_meta(
         self,
         model_instance: ModelInstance,
@@ -2913,17 +2999,24 @@ class ServeManager(ContainerLogPersister):
             return
         # Watch-cached ModelPublic entries omit pd_revision_status; read an
         # uncached snapshot so legacy unbound PD instances detect server-side
-        # revision state and reuse that read for the update.
+        # revision state and reuse that read for the update. Use the unprojected
+        # m_public to check backend heterogeneity because ``model`` is
+        # role-projected and overwrites ``model.backend`` with this role's own.
         try:
             m_public = self._clientset.models.get(id=model.id, use_cache=False)
         except NotFoundException:
             logger.warning(f"Model with ID {model.id} not found when trying to update.")
             return
-        meta_to_send = (
-            meta
-            if m_public.pd_revision_status is not None
-            else {**(m_public.meta or {}), **meta}
-        )
+        if m_public.pd_revision_status is not None:
+            meta_to_send = meta
+        else:
+            meta_to_send = merge_observed_model_meta(
+                m_public.meta,
+                meta,
+                replace_context_keys=not has_heterogeneous_serving_backends(m_public),
+            )
+            if meta_to_send == (m_public.meta or {}):
+                return
         self._update_model(model.id, model_public=m_public, meta=meta_to_send)
 
     @staticmethod
@@ -3041,29 +3134,42 @@ class ServeManager(ContainerLogPersister):
         if (
             target.gpu_addresses == uuids
             and target.gpu_indexes
+            and len(target.gpu_indexes) == len(uuids)
             and target_claim is not None
             and target_claim.vram
             and set(target_claim.vram.keys()) == set(target.gpu_indexes)
         ):
             return
 
-        # Resolve the allocated card's index from this worker's reported
+        # Resolve every allocated card's index from this worker's reported
         # devices (the detected set, not the static config, which is empty
         # for auto-detected workers).
         gpu_devices = []
         with contextlib.suppress(Exception):
             worker = self._clientset.workers.get(self._worker_id)
             gpu_devices = (worker.status and worker.status.gpu_devices) or []
-        index_by_uuid = {d.uuid: d.index for d in gpu_devices if d.uuid}
-        allocated_index = next(
-            (index_by_uuid[u] for u in uuids if u in index_by_uuid), None
+        target_gpu_type = getattr(target, "gpu_type", None) or getattr(
+            model_instance, "gpu_type", None
         )
-        if allocated_index is None:
-            # The card isn't in the worker's reported devices (yet): patching
-            # now would leave the claim charged to a wrong placeholder index.
-            # Retry on the next sync cycle.
+        index_by_uuid = {
+            d.uuid: d.index
+            for d in gpu_devices
+            if getattr(d, "uuid", None)
+            and getattr(d, "index", None) is not None
+            and (
+                not target_gpu_type
+                or not getattr(d, "type", None)
+                or d.type == target_gpu_type
+            )
+        }
+        allocated_indexes = [index_by_uuid[u] for u in uuids if u in index_by_uuid]
+        if len(allocated_indexes) != len(uuids) or len(set(allocated_indexes)) != len(
+            allocated_indexes
+        ):
+            # Defer until every allocated card resolves in the worker's reported
+            # devices so multi-card reservations are persisted per card.
             logger.debug(
-                f"vgpu allocation UUIDs {uuids} not found in worker "
+                f"vgpu allocation UUIDs {uuids} not resolved in worker "
                 f"{self._worker_id} reported devices, deferring sync"
             )
             return
@@ -3071,24 +3177,42 @@ class ServeManager(ContainerLogPersister):
         def rekey_claim(claim):
             if claim is None or not claim.vram:
                 return None
-            if set(claim.vram.keys()) == {allocated_index}:
-                return None
-            return claim.model_copy(
-                update={"vram": {allocated_index: sum(claim.vram.values())}}
-            )
+            if len(claim.vram) == len(allocated_indexes):
+                if set(claim.vram.keys()) == set(allocated_indexes):
+                    return None
+                values = [claim.vram[k] for k in sorted(claim.vram)]
+                if len(set(values)) > 1:
+                    logger.warning(
+                        f"Uneven per-card VRAM claims {claim.vram} re-keyed onto "
+                        f"allocated indexes {allocated_indexes} by sorted order for "
+                        f"instance {model_instance.name}"
+                    )
+                new_vram = dict(zip(allocated_indexes, values))
+            else:
+                total = sum(claim.vram.values())
+                base, rem = divmod(total, len(allocated_indexes))
+                new_vram = {
+                    idx: base + (1 if pos < rem else 0)
+                    for pos, idx in enumerate(allocated_indexes)
+                }
+                if claim.vram == new_vram:
+                    return None
+            return claim.model_copy(update={"vram": new_vram})
 
         with contextlib.suppress(NotFoundException):
             if is_main_worker:
                 patch_dict = {}
                 if model_instance.gpu_addresses != uuids:
                     patch_dict["gpu_addresses"] = uuids
-                if model_instance.gpu_indexes != [allocated_index]:
-                    patch_dict["gpu_indexes"] = [allocated_index]
+                if model_instance.gpu_indexes != allocated_indexes:
+                    patch_dict["gpu_indexes"] = allocated_indexes
                 new_claim = rekey_claim(model_instance.computed_resource_claim)
                 if new_claim is not None:
                     patch_dict["computed_resource_claim"] = new_claim
                 if patch_dict:
-                    self._report_model_instance(model_instance, **patch_dict)
+                    self._report_model_instance(
+                        model_instance, fence_assignment=True, **patch_dict
+                    )
                 return
 
             sw = target
@@ -3096,8 +3220,8 @@ class ServeManager(ContainerLogPersister):
             if sw.gpu_addresses != uuids:
                 sw.gpu_addresses = uuids
                 changed = True
-            if sw.gpu_indexes != [allocated_index]:
-                sw.gpu_indexes = [allocated_index]
+            if sw.gpu_indexes != allocated_indexes:
+                sw.gpu_indexes = allocated_indexes
                 changed = True
             new_claim = rekey_claim(sw.computed_resource_claim)
             if new_claim is not None:
@@ -3107,6 +3231,7 @@ class ServeManager(ContainerLogPersister):
                 if self._uses_group_recovery(model_instance):
                     self._report_model_instance(
                         model_instance,
+                        fence_assignment=True,
                         gpu_addresses=sw.gpu_addresses,
                         gpu_indexes=sw.gpu_indexes,
                         computed_resource_claim=sw.computed_resource_claim,
@@ -3114,6 +3239,7 @@ class ServeManager(ContainerLogPersister):
                     return
                 self._report_model_instance(
                     model_instance,
+                    fence_assignment=True,
                     **{f'distributed_servers.subordinate_workers.{sw_pos}': sw},
                 )
 
@@ -5929,6 +6055,8 @@ class ServeManager(ContainerLogPersister):
             self._restart_tracker.forget(mi.id)
         self._clear_rank_health(mi.id)
         self._inference_health_check_failures.pop(mi.id, None)
+        self._meta_synced_instances.discard(mi.id)
+        self._meta_sync_retry_after.pop(mi.id, None)
         self._last_health_check_time.pop(mi.id, None)
         self._last_successful_inference.pop(mi.id, None)
         self._rank_health_last_dispatch.pop(mi.id, None)

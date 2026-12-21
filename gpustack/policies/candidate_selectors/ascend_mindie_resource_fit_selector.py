@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from gpustack_runtime.deployer.__utils__ import compare_versions
 
@@ -15,7 +15,10 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
     RequestEstimateUsage,
     ScheduleCandidatesSelector,
 )
-from gpustack.policies.event_recorder.recorder import EventCollector
+from gpustack.policies.event_recorder.recorder import (
+    EventCollector,
+    log_selector_info,
+)
 from gpustack.policies.utils import (
     estimate_lora_weights_bytes,
     ListMessageBuilder,
@@ -38,6 +41,7 @@ from gpustack.utils.hub import (
     get_model_weight_size,
 )
 from gpustack.utils.unit import byte_to_gib
+from gpustack.validation.scheduler import EngineCompatibilityError, EngineValidation
 from gpustack.worker.backends.ascend_mindie import AscendMindIEParameters
 
 logger = logging.getLogger(__name__)
@@ -89,15 +93,21 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
         if max_seq_len is not None:
             self._serving_params.max_seq_len = min(max_seq_len, 8192)
         try:
-            world_size, strategies = self.get_world_size_from_backend_parameters(model)
+            world_size, strategies = self.get_world_size_from_backend_parameters(
+                model, validation=self._validation
+            )
             self._set_gpu_count(world_size, strategies)
             # Let the engine parameter parser derive and validate implicit TP
             # from the requested width, just as it does on the worker.
             if self._gpu_count and not world_size:
                 self._serving_params.world_size = self._gpu_count
             self._serving_params.from_args_and_envs(
-                model.backend_parameters or [], model.env or {}
+                model.backend_parameters or [],
+                model.env or {},
+                validation=self._validation,
             )
+        except EngineCompatibilityError:
+            raise
         except Exception as e:
             raise ValueError(
                 f"Failed to parse model {model.name} serve parameters: {e}"
@@ -109,12 +119,18 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
     @staticmethod
     def get_world_size_from_backend_parameters(
         model: Model,
+        *,
+        validation: Optional[EngineValidation] = None,
     ) -> Tuple[Optional[int], Optional[List[str]]]:
         if model.backend_parameters is None:
             return None, None
 
         serving_params = AscendMindIEParameters()
-        serving_params.from_args_and_envs(model.backend_parameters, model.env or {})
+        serving_params.from_args_and_envs(
+            model.backend_parameters,
+            model.env or {},
+            validation=validation or EngineValidation.for_model(model),
+        )
 
         pp, tp, dp, cp, sp, moe_tp, moe_ep, ws = (
             serving_params.pipeline_parallel_size,
@@ -172,6 +188,9 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
 
         # Filter workers based on estimated usage.
         candidates = await self._construct_candidates(estimated_usage, workers)
+        for candidate in candidates:
+            self._attach_validation(candidate)
+            candidate.pretrained_config = self._pretrained_config
         params = self._serving_params
         if params.moe_expert_parallel_size <= 1 and params.context_parallel_size <= 1:
             for candidate in candidates:
@@ -195,8 +214,11 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
             )
             self._diagnostic_messages.append(str(self._scheduling_messages))
         else:
-            logger.info(
-                f"Found {len(candidates)} candidates for the model {self._model.name}."
+            log_selector_info(
+                logger,
+                "Found %s candidates for the model %s.",
+                len(candidates),
+                self._model.name,
             )
         return candidates
 
@@ -384,10 +406,19 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
         ):
             vram *= self._serving_params.data_parallel_size
 
-        logger.info(
-            f"Estimated model resource usage: "
-            f"RAM: footprint = {byte_to_gib(ram_footprint)} GiB, kv_cache_swappable = {byte_to_gib(ram_kv_cache_swappable)} GiB, total = {byte_to_gib(ram)} GiB, "
-            f"VRAM: footprint = {byte_to_gib(vram_footprint)} GiB, kv_cache = {byte_to_gib(vram_kv_cache)} GiB, weight = {byte_to_gib(vram_weight)} GiB, computation = {byte_to_gib(vram_computation)} GiB, total = {byte_to_gib(vram)} GiB"
+        log_selector_info(
+            logger,
+            "Estimated model resource usage: "
+            "RAM: footprint = %s GiB, kv_cache_swappable = %s GiB, total = %s GiB, "
+            "VRAM: footprint = %s GiB, kv_cache = %s GiB, weight = %s GiB, computation = %s GiB, total = %s GiB",
+            byte_to_gib(ram_footprint),
+            byte_to_gib(ram_kv_cache_swappable),
+            byte_to_gib(ram),
+            byte_to_gib(vram_footprint),
+            byte_to_gib(vram_kv_cache),
+            byte_to_gib(vram_weight),
+            byte_to_gib(vram_computation),
+            byte_to_gib(vram),
         )
 
         return RequestEstimateUsage(ram, vram)
@@ -410,7 +441,14 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
                 + ". Provide complete configuration metadata or explicit resource claims."
             )
 
-    async def _validate_parallelized(self) -> bool:  # noqa: C901
+    async def _validate_parallelized(self) -> bool:
+        for message in self._parallelism_errors():
+            if not self._validation.warn(message):
+                self._diagnostic_messages.append(message)
+                return False
+        return True
+
+    def _parallelism_errors(self) -> Iterator[str]:  # noqa: C901
         # Validate whether model can be parallelized.
         for num_attention_heads in self._model_params.num_attention_heads_per_layer or [
             self._model_params.num_attention_heads
@@ -419,40 +457,38 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
                 continue
             if self._serving_params.pipeline_parallel_size > 1:
                 if num_attention_heads % self._serving_params.tensor_parallel_size != 0:
-                    self._diagnostic_messages.append(
+                    yield (
                         f"Model's attention heads ({num_attention_heads}) must be divisible by "
                         f"the --tensor-parallel-size ({self._serving_params.tensor_parallel_size})."
                     )
-                    return False
             else:
                 if num_attention_heads % self._serving_params.world_size != 0:
                     if self._serving_params.data_parallel_size > 1:
-                        self._diagnostic_messages.append(
+                        yield (
                             f"Model's attention heads ({num_attention_heads}) must be divisible by "
                             f"the world size ({self._serving_params.world_size}), "
                             f"multiplied by --data-parallel-size ({self._serving_params.data_parallel_size}) "
                             f"and --tensor-parallel-size ({self._serving_params.tensor_parallel_size})."
                         )
                     elif self._serving_params.context_parallel_size > 1:
-                        self._diagnostic_messages.append(
+                        yield (
                             f"Model's attention heads ({num_attention_heads}) must be divisible by "
                             f"the world size ({self._serving_params.world_size}), "
                             f"multiplied by --context-parallel-size ({self._serving_params.context_parallel_size}) "
                             f"and --tensor-parallel-size ({self._serving_params.tensor_parallel_size})."
                         )
                     elif self._serving_params.moe_expert_parallel_size > 1:
-                        self._diagnostic_messages.append(
+                        yield (
                             f"Model's attention heads ({num_attention_heads}) must be divisible by "
                             f"the world size ({self._serving_params.world_size}), "
                             f"multiplied by --moe-expert-parallel-size ({self._serving_params.moe_expert_parallel_size}) "
                             f"and --moe-tensor-parallel-size ({self._serving_params.moe_tensor_parallel_size})."
                         )
                     else:
-                        self._diagnostic_messages.append(
+                        yield (
                             f"Model's attention heads ({num_attention_heads}) must be divisible by "
                             f"the --tensor-parallel-size ({self._serving_params.tensor_parallel_size})."
                         )
-                    return False
                 if self._serving_params.moe_expert_parallel_size > 1:
                     if moe_num_experts := self._model_params.moe_num_experts:
                         if (
@@ -460,11 +496,10 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
                             % self._serving_params.moe_expert_parallel_size
                             != 0
                         ):
-                            self._diagnostic_messages.append(
+                            yield (
                                 f"Model's MoE experts ({moe_num_experts}) must be divisible by "
                                 f"the --moe-expert-parallel-size ({self._serving_params.moe_expert_parallel_size})."
                             )
-                            return False
                 if self._serving_params.moe_tensor_parallel_size > 1:
                     if moe_inter_size := self._model_params.moe_intermediate_size:
                         if (
@@ -472,19 +507,16 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
                             % self._serving_params.moe_tensor_parallel_size
                             != 0
                         ):
-                            self._diagnostic_messages.append(
+                            yield (
                                 f"Model's MoE intermediate size ({moe_inter_size}) must be divisible by "
                                 f"the --moe-tensor-parallel-size ({self._serving_params.moe_tensor_parallel_size})."
                             )
-                            return False
         if vocab_size := self._model_params.vocab_size:
             if vocab_size % self._serving_params.tensor_parallel_size != 0:
-                self._diagnostic_messages.append(
+                yield (
                     f"Model's vocabulary size ({vocab_size}) must be divisible by "
                     f"the --tensor-parallel-size ({self._serving_params.tensor_parallel_size})."
                 )
-                return False
-        return True
 
     async def _get_available_worker_devices_idx(  # noqa: C901
         self, workers, ram_request
@@ -730,6 +762,9 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
                     device_count_worker_group_idx[key]
                 )
 
+        fixed_width_waiver = (
+            self._serving_params.world_size > 0 and self._validation.mode == "warn"
+        )
         # Iterate over the workers from the largest device count.
         for device_count, worker_group in device_count_worker_group_idx.items():
             # Skip if the worker group is smaller.
@@ -756,11 +791,11 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
                     else min(device_count, self._serving_params.world_size)
                 )
                 while local_world_size > 1:
-                    # Skip if the local world size is not power of 2.
-                    if local_world_size & (local_world_size - 1) != 0:
-                        local_world_size -= 1
-                        continue
-                    if not self._is_tp_size_divisible(local_world_size):
+                    # Use the engine-compatible search widths for free placement.
+                    if not fixed_width_waiver and (
+                        local_world_size & (local_world_size - 1)
+                        or not self._is_tp_size_divisible(local_world_size)
+                    ):
                         local_world_size -= 1
                         continue
                     # Found a valid local world size.

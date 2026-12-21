@@ -6,7 +6,11 @@ import copy
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from gpustack.policies.event_recorder.recorder import EventCollector, EventLevelEnum
+from gpustack.policies.event_recorder.recorder import (
+    EventCollector,
+    EventLevelEnum,
+    log_selector_info,
+)
 from gpustack.policies.utils import (
     ListMessageBuilder,
     get_vram_claim_from_model_env,
@@ -238,8 +242,10 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
 
         if self._param_tensor_split:
             # ignore the gpu_selector if tensor split is set.
-            logger.info(
-                f"Model {self._model.name} has tensor-split, ignore the gpu_selector"
+            log_selector_info(
+                logger,
+                "Model %s has tensor-split, ignore the gpu_selector",
+                self._model.name,
             )
             self._selected_gpu_ids_by_worker = {}
             self._selected_gpu_ids = []
@@ -501,17 +507,22 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
                 continue
 
             func_start_time = time.time()
-            logger.info(
-                f"Begin filter candidates with resource fit selector: "
-                f"{candidate_func.__name__}, model {self._model.name or self._model.readable_source}",
+            log_selector_info(
+                logger,
+                "Begin filter candidates with resource fit selector: %s, model %s",
+                candidate_func.__name__,
+                self._model.name or self._model.readable_source,
             )
 
             candidates = await candidate_func(workers)
             func_latency = time.time() - func_start_time
-            logger.info(
-                f"Finished filter candidates with resource fit selector: "
-                f"{candidate_func.__name__}, model {self._model.name or self._model.readable_source}, "
-                f"latency: {func_latency:.2f}s, candidates: {len(candidates)}",
+            log_selector_info(
+                logger,
+                "Finished filter candidates with resource fit selector: %s, model %s, latency: %.2fs, candidates: %s",
+                candidate_func.__name__,
+                self._model.name or self._model.readable_source,
+                func_latency,
+                len(candidates),
             )
             if candidates is not None and len(candidates) > 0:
                 break
@@ -541,9 +552,12 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
             )
 
         overall_latency = time.time() - overall_start_time
-        logger.info(
-            f"Finished resource fit selector found {len(candidates)} candidates, model {self._model.name or self._model.readable_source}, "
-            f"latency: {overall_latency:.2f}s",
+        log_selector_info(
+            logger,
+            "Finished resource fit selector found %s candidates, model %s, latency: %.2fs",
+            len(candidates),
+            self._model.name or self._model.readable_source,
+            overall_latency,
         )
 
         self._set_messages(candidates)

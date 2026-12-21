@@ -8,6 +8,7 @@ from sqlalchemy import inspect
 from sqlalchemy.orm import Session
 
 from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+from gpustack.schemas.models import BackendSourceEnum
 from gpustack.utils.inference_backend import merge_backend_definitions
 
 
@@ -154,3 +155,151 @@ def test_independent_worker_model_reads_resolve_a_family_per_definition():
         assert model.backend_version == 'nightly-20261126'
 
         assert get_backend_family(model, {}) == 'nightly'
+
+
+@pytest.mark.asyncio
+async def test_model_backend_seeds_follow_the_engines_the_worker_starts(
+    monkeypatch,
+):
+    """What each engine is seeded with, by backend and version: the run
+    command and the backend's default parameters; the deployment's engines
+    and no router; a definition not found left out."""
+    from gpustack.schemas.models import Model, RoleSpec
+    from gpustack.utils import inference_backend as module
+    from gpustack.utils.command import BackendSeed
+
+    vllm = InferenceBackend(
+        backend_name="vLLM",
+        version_configs=VersionConfigDict(
+            root={"0.11.0": {"run_command": "vllm serve --scheduling-policy fcfs"}}
+        ),
+        default_backend_param=["--dtype", "bfloat16"],
+    )
+
+    async def definition(session, name, owner, *, cached):
+        return vllm if name == "vLLM" else None
+
+    monkeypatch.setattr(module, "load_backend_definition", definition)
+    model = Model(
+        name="m1",
+        source="local_path",
+        local_path="/model",
+        backend="vLLM",
+        backend_version="0.11.0",
+        roles=[RoleSpec(name="router", backend="vLLM")],
+    )
+
+    seeds = await module.load_model_backend_seeds(AsyncMock(), model)
+
+    assert seeds == {
+        ("vLLM", "0.11.0"): BackendSeed(
+            run_command="vllm serve --scheduling-policy fcfs",
+            parameters=["--dtype", "bfloat16"],
+        )
+    }
+
+    # A backend whose definition is not found seeds nothing.
+    vendor = model.model_copy(update={"backend": "vendor-vllm"})
+    assert await module.load_model_backend_seeds(AsyncMock(), vendor) == {}
+
+
+@pytest.mark.asyncio
+async def test_a_version_with_no_command_still_seeds_its_defaults(
+    monkeypatch,
+):
+    """A runner-selected version the definition carries no configuration for
+    raises on the command lookup -- and the plan still resolves the backend's
+    default parameters into the role's engine. Losing the whole seed there
+    would hide a `fcfs` default from the gateway while the roles run on it.
+    Where the definition names a default command -- the engine's fallback
+    launch, as in ``build_versioned_command_args`` -- the seed carries it."""
+    from gpustack.schemas.models import Model
+    from gpustack.utils import inference_backend as module
+    from gpustack.utils.command import BackendSeed
+
+    vllm = InferenceBackend(
+        backend_name="vLLM",
+        version_configs=VersionConfigDict(root={}),
+        default_backend_param=["--scheduling-policy", "fcfs"],
+    )
+    community = InferenceBackend(
+        backend_name="community-vllm",
+        backend_source=BackendSourceEnum.COMMUNITY,
+        version_configs=VersionConfigDict(root={}),
+        default_run_command="vllm serve {{model_path}}",
+        default_backend_param=["--scheduling-policy", "fcfs"],
+    )
+
+    async def definition(session, name, owner, *, cached):
+        return vllm if name == "vLLM" else community
+
+    monkeypatch.setattr(module, "load_backend_definition", definition)
+    model = Model(
+        name="m1",
+        source="local_path",
+        local_path="/model",
+        backend="vLLM",
+        backend_version="0.33.0",
+    )
+
+    seeds = await module.load_model_backend_seeds(AsyncMock(), model)
+
+    assert seeds == {
+        ("vLLM", "0.33.0"): BackendSeed(
+            run_command=None, parameters=["--scheduling-policy", "fcfs"]
+        )
+    }
+
+    # A definition with a default command seeds the fallback the worker
+    # launches on, policy words and all.
+    kept = model.model_copy(update={"backend": "community-vllm"})
+    seeds = await module.load_model_backend_seeds(AsyncMock(), kept)
+    assert seeds[("community-vllm", "0.33.0")] == BackendSeed(
+        run_command="vllm serve {{model_path}}",
+        parameters=["--scheduling-policy", "fcfs"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_removed_version_falls_back_to_the_default_not_the_latest(
+    monkeypatch,
+):
+    """An independent backend's pinned version was removed from the catalog.
+    ``get_run_command`` resolves the *latest* version's command, but the worker
+    builds a plain engine from ``root.get(version)`` -- absent -- and launches
+    on the backend's default command. The seed matches the worker: a latest
+    ``priority`` must not be read as the policy the running engine got."""
+    from gpustack.schemas.models import Model
+    from gpustack.utils import inference_backend as module
+
+    vllm = InferenceBackend(
+        backend_name="vLLM",
+        version_configs=VersionConfigDict(
+            root={"0.11.0": {"run_command": "vllm serve --scheduling-policy priority"}}
+        ),
+        default_run_command="vllm serve --scheduling-policy fcfs",
+    )
+
+    async def definition(session, name, owner, *, cached):
+        return vllm
+
+    monkeypatch.setattr(module, "load_backend_definition", definition)
+    present = Model(
+        name="m1",
+        source="local_path",
+        local_path="/model",
+        backend="vLLM",
+        backend_version="0.11.0",
+    )
+    removed = present.model_copy(update={"backend_version": "0.999"})
+
+    seeds = await module.load_model_backend_seeds(AsyncMock(), removed)
+    assert seeds[("vLLM", "0.999")].run_command == (
+        "vllm serve --scheduling-policy fcfs"
+    )
+
+    # A version the definition carries is read from its own configuration.
+    present_seeds = await module.load_model_backend_seeds(AsyncMock(), present)
+    assert present_seeds[("vLLM", "0.11.0")].run_command == (
+        "vllm serve --scheduling-policy priority"
+    )

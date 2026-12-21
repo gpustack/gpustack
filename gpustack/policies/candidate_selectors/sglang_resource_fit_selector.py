@@ -4,6 +4,7 @@ from dataclasses import replace
 from typing import Dict, List, Optional, Tuple
 
 from gpustack.utils.inference_backend import ScopedBackendFamilies
+from gpustack.validation.scheduler import EngineCompatibilityError
 from gpustack.policies.base import ModelInstanceScheduleCandidate
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.lookup_table import (
@@ -21,7 +22,11 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
     RequestEstimateUsage,
     ScheduleCandidatesSelector,
 )
-from gpustack.policies.event_recorder.recorder import EventCollector, EventLevelEnum
+from gpustack.policies.event_recorder.recorder import (
+    EventCollector,
+    EventLevelEnum,
+    log_selector_info,
+)
 from gpustack.policies.utils import (
     get_computed_ram_claim,
     ListMessageBuilder,
@@ -49,11 +54,16 @@ from gpustack.utils.command import (
     find_bool_parameter,
     find_parameter,
     find_int_parameter,
+    find_last_int_parameter,
+    find_last_parameter,
 )
+from gpustack.utils.context_length import placement_parallelism
 from gpustack.utils.unit import byte_to_gib, byte_to_mib
 from gpustack.utils.model_instance_workers import (
     sglang_parallelism,
     sglang_speculative_algorithm,
+    validate_sglang_dpa_version,
+    validate_sglang_diffusion_version,
 )
 
 
@@ -162,15 +172,17 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     def get_world_size_from_backend_parameters(
         model: Model,
     ) -> Tuple[Optional[int], Optional[List[str]]]:
-        tp = find_int_parameter(
+        tp = find_last_int_parameter(
             model.backend_parameters, ["tp-size", "tensor-parallel-size", "tp"]
         )
-        pp = find_int_parameter(
+        pp = find_last_int_parameter(
             model.backend_parameters, ["pp-size", "pipeline-parallel-size"]
         )
         dp = find_int_parameter(
             model.backend_parameters, ["dp-size", "data-parallel-size", "dp"]
         )
+        if any(value is not None and value <= 0 for value in (tp, pp)):
+            raise ValueError("SGLang tp-size and pp-size must be positive.")
         ranks, _, dp_attention = sglang_parallelism(model.backend_parameters)
         if dp is not None:
             # Legacy DPA reuses the TP group. With --attn-dp-size, --dp
@@ -202,36 +214,39 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
         return None, None
 
-    def _get_nnodes(self) -> int:
-        if self._model.backend_parameters:
-            nnodes_param = find_parameter(self._model.backend_parameters, ["nnodes"])
-            if nnodes_param:
-                return int(nnodes_param)
+    def _get_nnodes(self) -> Optional[int]:
+        nnodes = find_last_parameter(self._model.backend_parameters, ["nnodes"])
+        return int(nnodes) if nnodes is not None else None
 
-        return 1
+    @staticmethod
+    def _rank_layout_issue(tp: int, pp: int, nnodes: int) -> Optional[str]:
+        if min(tp, pp, nnodes) < 1:
+            return "SGLang tp-size, pp-size and nnodes must be positive."
+        if (tp * pp) % nnodes:
+            return f"TP × PP ({tp} × {pp}) must be divisible by nnodes ({nnodes})."
+        # The launcher assigns whole pipeline stages to nodes, or whole
+        # groups of nodes to a pipeline stage.
+        if max(pp, nnodes) % min(pp, nnodes):
+            return (
+                f"SGLang pp-size ({pp}) and nnodes ({nnodes}) must divide one another."
+            )
+        return None
 
     def _validate_and_set_arguments(self):
         model = self._model
         self._tp_size = (
-            find_int_parameter(
+            find_last_int_parameter(
                 model.backend_parameters, ["tp-size", "tensor-parallel-size", "tp"]
             )
             or 1
         )
-        num_attention_heads = self._model_params.num_attention_heads
-        if (
-            self._tp_size
-            and num_attention_heads
-            and num_attention_heads % self._tp_size != 0
-        ):
-            raise ValueError(
-                f"Total number of attention heads ({num_attention_heads})"
-                " must be divisible by tp-size "
-                f"({self._tp_size})."
-            )
-
+        if self._is_diffusion:
+            validate_sglang_diffusion_version(model, self._validation)
+        validate_sglang_dpa_version(
+            model, backend_family=self._backend_family, validation=self._validation
+        )
         self._pp_size = (
-            find_int_parameter(
+            find_last_int_parameter(
                 model.backend_parameters, ["pp-size", "pipeline-parallel-size"]
             )
             or 1
@@ -241,25 +256,53 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         )
 
         nnodes = self._get_nnodes()
-        if self._tp_size or self._pp_size:
-            world_size = int(self._tp_size or 1) * int(self._pp_size or 1)
-            if world_size % nnodes != 0:
-                raise ValueError(f"tp-size {world_size} must be divisible by nnodes")
+        if nnodes is None:
+            nnodes = 1
+        if message := self._rank_layout_issue(self._tp_size, self._pp_size, nnodes):
+            raise ValueError(message)
 
         if self._dp_size and int(self._dp_size) > 1 and nnodes != 1:
             if not _enable_dp_attention:
-                raise ValueError(
+                self._validation.check(
                     "multi-node data parallel is not supported unless dp attention!"
                 )
 
-        if message := self._check_tp_size_divisibility(self._tp_size):
-            raise ValueError(message + " Consider adjusting your tp-size value.")
+        message = self._check_tp_size_divisibility(self._tp_size)
+        if message and not self._validation.warn(message):
+            raise EngineCompatibilityError(
+                message + " Consider adjusting your tp-size value."
+            )
 
         mem_fraction_static = find_parameter(
             self._model.backend_parameters, ["mem-fraction-static"]
         )
         if mem_fraction_static:
             self._param_mem_fraction_static = float(mem_fraction_static)
+
+    def _fits_parallelism(self, candidate: ModelInstanceScheduleCandidate) -> bool:
+        declared = self._get_nnodes()
+        actual = 1 + len(candidate.subordinate_workers or [])
+        if declared is not None and declared != actual:
+            self._add_message(
+                f"--nnodes={declared} conflicts with the {actual} allocated workers."
+            )
+            return False
+        if actual > 1:
+            counts = [len(candidate.gpu_indexes or [])] + [
+                len(worker.gpu_indexes or [])
+                for worker in candidate.subordinate_workers
+            ]
+            layout = placement_parallelism(self._model, self._backend_family, counts)
+            if message := self._rank_layout_issue(layout.tp, layout.pp, actual):
+                self._add_message(message)
+                return False
+            local_ranks = layout.weight_shards * layout.dp // actual
+            if min(counts) < local_ranks:
+                self._add_message(
+                    f"SGLang needs {local_ranks} GPUs on each of its {actual} nodes."
+                )
+                return False
+        return super()._fits_parallelism(candidate)
 
     def _cal_effective_vram(self, gpu_type: str) -> float:
         """Calculate effective VRAM considering SGLang's memory management."""
@@ -350,9 +393,12 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         # are not modeled. Users can override the RAM claim if needed.
         self._ram_claim = get_model_ram_claim(self._model, self._offloaded_ram)
 
-        logger.info(
-            f"Calculated SGLang resource claim for model {self._model.readable_source}, "
-            f"VRAM claim: {self._vram_claim}, RAM claim: {self._ram_claim}"
+        log_selector_info(
+            logger,
+            "Calculated SGLang resource claim for model %s, VRAM claim: %s, RAM claim: %s",
+            self._model.readable_source,
+            self._vram_claim,
+            self._ram_claim,
         )
 
         default_msg_list = ListMessageBuilder(
@@ -412,6 +458,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
             if candidates:
                 for candidate in candidates:
+                    self._attach_validation(candidate)
                     candidate.estimated_vram_claim = self._vram_claim
                     candidate.pretrained_config = self._pretrained_config
                 return candidates
@@ -735,7 +782,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
                 if self._gpu_count and gpu_sum < self._gpu_count:
                     continue
-                if vram_sum >= self._vram_claim and self._is_tp_size_divisible(
+                if vram_sum >= self._vram_claim and self._allows_tp_width(
                     self._tp_size if self._explicit_parallelism else gpu_sum
                 ):
                     found_candidate = True
@@ -766,7 +813,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                     )
                 ]
         event_msg_list = []
-        if message := self._check_tp_size_divisibility(
+        if message := self._single_worker_tp_error(
             self._largest_multi_gpu_utilization_satisfied_count
         ):
             event_msg_list.append(message)
