@@ -457,6 +457,161 @@ async def test_role_cache_service_configuration_invalidates_the_evaluation(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pd", [False, True])
+async def test_grouped_cache_preview_uses_role_policy_and_version(monkeypatch, pd):
+    from gpustack.schemas.models import DisaggregationSpec
+
+    service = _service()
+    provider = _provider()
+    provider.inference_backend_integrations[0].versions = ">=0.25.0"
+    lookup = AsyncMock(return_value=provider)
+    monkeypatch.setattr(evaluator, "get_cache_provider", lookup)
+    model = _model(None, backend_version="0.26.0")
+    model.roles = [
+        RoleSpec(
+            name="prefill",
+            backend="vLLM",
+            backend_version="0.24.1",
+            scheduler_validation="warn",
+            extended_kv_cache=_shared(service.id),
+        ),
+        RoleSpec(name="decode"),
+        RoleSpec(name="router"),
+    ]
+    if pd:
+        model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+    group = evaluator.GroupEvaluation(
+        total=evaluator.ResourceClaim(ram=1, vram=1),
+        candidates_by_role={
+            role.name: [types.SimpleNamespace(gpu_type="cuda", validation_warnings=[])]
+            for role in model.roles
+        },
+    )
+    monkeypatch.setattr(evaluator, "evaluate_group", AsyncMock(return_value=group))
+    monkeypatch.setattr(
+        evaluator, "_run_pre_placement_evaluations", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(evaluator, "_apply_context_length_evaluation", AsyncMock())
+    result = await evaluator.evaluate_model(
+        None,
+        None,
+        model,
+        [types.SimpleNamespace(cluster_id=1)],
+        [],
+        defaults_applied=True,
+        cache_services={service.id: service},
+    )
+    assert result.compatible
+    if pd:
+        assert not result.validation_warnings
+        lookup.assert_not_awaited()
+    else:
+        assert len(result.validation_warnings) == 1
+        assert result.validation_warnings[0].startswith(
+            "prefill: Backend version 0.24.1"
+        )
+        lookup.assert_awaited_once_with(None, service.provider_name)
+
+
+@pytest.mark.asyncio
+async def test_shared_cache_preview_checks_the_framework_of_each_replica(monkeypatch):
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+
+    service = _service()
+    provider = _provider()
+    provider.inference_backend_integrations = [
+        CacheProviderIntegration(backend="vLLM", frameworks=[framework], versions=floor)
+        for framework, floor in (("cuda", ">=0.25.0"), ("cann", ">=0.26.0"))
+    ]
+    lookup = AsyncMock(return_value=provider)
+    monkeypatch.setattr(evaluator, "get_cache_provider", lookup)
+    model = _model(_shared(service.id), backend_version="0.25.0")
+    model.scheduler_validation = "warn"
+    model.replicas = 3
+    candidates = [
+        ModelInstanceScheduleCandidate(
+            worker=types.SimpleNamespace(id=i, name=f"worker-{i}", cluster_id=1),
+            gpu_indexes=[0],
+            gpu_type=framework,
+            computed_resource_claim=ComputedResourceClaim(vram={0: 1024}),
+        )
+        for i, framework in enumerate(("cuda", "cann", "cann"), 1)
+    ]
+    monkeypatch.setattr(
+        evaluator, "_run_pre_placement_evaluations", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(
+        evaluator.scheduler,
+        "find_candidate",
+        AsyncMock(side_effect=[(c, []) for c in candidates]),
+    )
+    monkeypatch.setattr(evaluator, "_apply_context_length_evaluation", AsyncMock())
+
+    result = await evaluator.evaluate_model(
+        None,
+        None,
+        model,
+        [c.worker for c in candidates],
+        [],
+        defaults_applied=False,
+        include_placement=True,
+        cache_services={service.id: service},
+    )
+
+    assert result.compatible and result.placement_preview.placeable_replicas == 3
+    assert len(result.validation_warnings) == 1
+    assert ">=0.26.0" in result.validation_warnings[0]
+    assert not candidates[0].validation_warnings
+    lookup.assert_awaited_once_with(None, service.provider_name)
+
+
+@pytest.mark.asyncio
+async def test_catalog_rewrite_refreshes_cached_engine_version_warning(monkeypatch):
+    from gpustack.server.cache_provider_catalog import invalidate_cache_provider_catalog
+
+    service = _service()
+    _patch_query(monkeypatch, service)
+    provider = _provider()
+    _patch_provider(monkeypatch, provider)
+    integration = provider.inference_backend_integrations[0]
+    integration.versions = ">=0.25.0"
+    model = _model(_shared(service.id), backend_version="0.24.1")
+    model.scheduler_validation = "warn"
+
+    async def place(*, result, **kwargs):
+        result.resource_claim_by_cluster_id = {
+            1: evaluator.ResourceClaim(ram=1, vram=1)
+        }
+        candidate = types.SimpleNamespace(gpu_type="cuda", validation_warnings=[])
+        return {}, {}, {1: candidate}, {}
+
+    monkeypatch.setattr(evaluator, "cache_instances_in", AsyncMock(return_value=[]))
+    monkeypatch.setattr(evaluator, "evaluate_cache", {})
+    monkeypatch.setattr(evaluator, "set_default_spec", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        evaluator, "_run_pre_placement_evaluations", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(evaluator, "_evaluate_cluster_placements", place)
+    monkeypatch.setattr(evaluator, "_apply_context_length_evaluation", AsyncMock())
+
+    async def preview():
+        return await evaluator.evaluate_model_with_cache(None, None, model, [], [])
+
+    first = await preview()
+    assert first.compatible and len(first.validation_warnings) == 1
+    assert "0.25.0" in first.validation_warnings[0]
+    assert await preview() is first
+
+    integration.versions = ">=0.24.0"
+    await invalidate_cache_provider_catalog()
+    refreshed = await preview()
+    assert refreshed.compatible and not refreshed.validation_warnings
+
+
+@pytest.mark.asyncio
 async def test_another_provider_reports_nothing(monkeypatch):
     """The constraint belongs to LMCache's connector. A provider nobody has
     run against a hybrid model is not guessed about."""
@@ -652,6 +807,67 @@ async def test_a_failed_service_lookup_reports_the_spec_not_the_request(monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "vendor,grouped,violation",
+    [
+        ("ascend", False, "0.21.0"),
+        ("nvidia", False, "LMCacheConnectorV1"),
+        ("nvidia", True, "LMCacheConnectorV1"),
+        ("ascend", True, None),  # PD treats the Ascend version floor as advisory.
+    ],
+)
+@pytest.mark.parametrize("mandate", ["warn", "strict", None])
+async def test_scheduler_rechecks_local_cache_on_placement(
+    config, monkeypatch, vendor, grouped, violation, mandate
+):
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+    from gpustack.scheduler.scheduler import _validate_placements
+    from gpustack.schemas.models import DisaggregationSpec
+
+    monkeypatch.setattr(config, "scheduler_validation", mandate)
+    model = _model(None if grouped else _local(), backend_version="0.20.0")
+    if mandate == "strict":
+        model.scheduler_validation = "warn"
+    if grouped:
+        model.disaggregation = DisaggregationSpec(
+            mode="vllm-nixl" if vendor == "nvidia" else "vllm-ascend-mooncake"
+        )
+        model.roles = [
+            RoleSpec(name="prefill", extended_kv_cache=_local()),
+            RoleSpec(name="decode"),
+            RoleSpec(name="router", cpu_only=True),
+        ]
+    worker = _worker(vendor)
+    rows = [
+        types.SimpleNamespace(id=i, role=role.name if role else None)
+        for i, role in enumerate(model.roles or [None])
+    ]
+    candidates = {
+        row.id: ModelInstanceScheduleCandidate(
+            worker=worker,
+            gpu_indexes=[0],
+            computed_resource_claim=ComputedResourceClaim(),
+            pretrained_config=HYBRID_CONFIG,
+        )
+        for row in rows
+    }
+    reason = await _validate_placements(None, model, rows, candidates, [worker], {})
+    if violation and mandate != "warn":
+        assert reason is not None and violation in reason
+    else:
+        assert reason is None
+    for row in rows:
+        warnings = candidates[row.id].validation_warnings
+        if violation and mandate == "warn" and row.role in (None, "prefill"):
+            assert len(warnings) == 1 and violation in warnings[0]
+        else:
+            assert not warnings
+
+
+@pytest.mark.asyncio
 async def test_placed_check_refuses_hybrid_model_landed_on_legacy_cuda_in_mixed_cluster(
     monkeypatch,
 ):
@@ -748,6 +964,68 @@ async def test_placed_check_refuses_prefix_caching_conflict_on_placed_cuda_13():
     )
     assert message is not None
     assert "prefix caching" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "indexes,mode,blocked",
+    [
+        ([0], "warn", False),
+        ([0, 1], "warn", True),
+        ([0, 1], "strict", True),
+    ],
+)
+async def test_local_cache_checks_each_allocated_gpu_on_a_mixed_worker(
+    monkeypatch,
+    indexes,
+    mode,
+    blocked,
+):
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+    from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStatus
+
+    _patch_config(monkeypatch, config={"architectures": ["LlamaForCausalLM"]})
+    worker = Worker(
+        id=1,
+        name="mixed",
+        labels={"os": "linux", "arch": "amd64"},
+        status=WorkerStatus(
+            gpu_devices=[
+                GPUDeviceStatus(
+                    vendor="nvidia",
+                    type="cuda",
+                    name="GPU",
+                    index=index,
+                    runtime_version=runtime,
+                )
+                for index, runtime in enumerate(("12.9", "13.0"))
+            ]
+        ),
+    )
+    model = _model(_local())
+    model.backend_parameters = ["--no-enable-prefix-caching"]
+    model.scheduler_validation = mode
+    candidate = ModelInstanceScheduleCandidate(
+        worker=worker,
+        gpu_type="cuda",
+        gpu_indexes=indexes,
+        computed_resource_claim=ComputedResourceClaim(),
+    )
+    assert evaluator.evaluate_local_extended_kv_cache(model, [worker]) is None
+    reason = await evaluator._check_placed_vllm_local_kv_cache(
+        model=model,
+        cluster_workers=[worker],
+        candidate=candidate,
+        candidates_by_role=None,
+        backend_families={},
+    )
+    assert (reason is not None) is blocked
+    assert not candidate.validation_warnings
+    if blocked:
+        assert "prefix caching" in reason
 
 
 @pytest.mark.asyncio

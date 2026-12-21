@@ -28,6 +28,11 @@ from sqlmodel import or_, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
+from gpustack.validation.scheduler import (
+    EngineValidation,
+    preserve_validation_preferences,
+    validation_mode,
+)
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.management_audit import ManagementAudit
 from gpustack.api.exceptions import (
@@ -74,6 +79,8 @@ from gpustack.schemas.models import (
     get_backend,
     get_backend_family,
     get_engine_version,
+    is_image_or_video_model,
+    role_takes_no_accelerator,
     ModelListParams,
     RoleNameEnum,
     SourceEnum,
@@ -878,16 +885,17 @@ def _unchanged_model_settings(
     )
 
 
-def _is_manual_stop_only_update(
+def _is_stop_only_update(
     model_in: ModelSpecBase, stored: Optional[Model], effective: ModelSpecBase
 ) -> bool:
-    """Allow stopping an unchanged deployment with legacy LoRA settings."""
+    """Whether the only change is pausing a schedule or scaling manually to zero."""
+    if not isinstance(model_in, ModelUpdate) or stored is None:
+        return False
+    if effective.scaling_schedule and effective.scaling_schedule.enabled:
+        return _is_schedule_pause_only_update(model_in, stored)
     return (
-        isinstance(model_in, ModelUpdate)
-        and stored is not None
-        and "replicas" in model_in.model_fields_set
+        "replicas" in model_in.model_fields_set
         and model_in.replicas == 0
-        and not (effective.scaling_schedule and effective.scaling_schedule.enabled)
         and _unchanged_model_settings(model_in, stored, {"replicas"})
     )
 
@@ -927,16 +935,47 @@ def _validate_gpu_selector_conflicts(effective: ModelSpecBase) -> None:
 
 
 def _validate_sglang_smg_policy(
-    model: ModelSpecBase, *, backend_family: Optional[str] = None
+    model: ModelSpecBase,
+    *,
+    backend_family: Optional[str] = None,
+    backend_families=None,
+    validation_warnings=None,
+    stopping_only: bool = False,
 ) -> None:
     from gpustack.utils.model_instance_workers import (
         validate_sglang_smg_policy,
         validate_sglang_dpa_version,
+        validate_sglang_diffusion_version,
     )
 
+    from gpustack.validation.pd.common import validation_role_model
+
     try:
-        validate_sglang_dpa_version(model, backend_family=backend_family)
         validate_sglang_smg_policy(model, backend_family=backend_family)
+        if stopping_only:
+            return
+        for role in model.roles or [None]:
+            if role and role_takes_no_accelerator(model, role.name):
+                continue
+            family = (
+                get_backend_family(model, backend_families, role)
+                if role or not backend_family
+                else backend_family
+            )
+            if family != BackendEnum.SGLANG:
+                continue
+            effective = validation_role_model(model, role.name) if role else model
+            validation = EngineValidation.for_model(effective)
+            if is_image_or_video_model(effective):
+                validate_sglang_diffusion_version(effective, validation)
+            validate_sglang_dpa_version(
+                effective, backend_family=family, validation=validation
+            )
+            if validation_warnings is not None:
+                validation_warnings.extend(
+                    f"{role.name}: {msg}" if role else msg
+                    for msg in validation.warnings
+                )
     except ValueError as exc:
         raise BadRequestException(message=str(exc)) from exc
 
@@ -990,6 +1029,7 @@ async def validate_model_in(
     backend_families: Optional[Mapping[str, str]] = None,
     plan_verified: bool = False,
     for_evaluation: bool = False,
+    validation_warnings: Optional[List[str]] = None,
 ) -> Mapping[str, str]:
     from gpustack.validation.pd.common import effective_model_spec
 
@@ -1030,7 +1070,14 @@ async def validate_model_in(
     if not generic_custom:
         validate_and_normalize_lora_list(model_in)
 
-    pause_only = _is_schedule_pause_only_update(model_in, stored)
+    # A stricter engine policy must not prevent releasing an existing allocation.
+    # A zero-replica edit can still change runtime settings and needs validation.
+    stopping_only = _is_stop_only_update(model_in, stored, effective)
+    pause_only = (
+        stopping_only
+        and effective.scaling_schedule
+        and effective.scaling_schedule.enabled
+    )
     stopping_existing = (
         stored is not None
         and isinstance(getattr(effective, "disaggregation", None), DisaggregationSpec)
@@ -1046,14 +1093,20 @@ async def validate_model_in(
         plan_verified=plan_verified,
         for_evaluation=for_evaluation,
         skip_runtime_availability=stopping_existing,
+        stopping_only=stopping_only,
+        validation_warnings=validation_warnings,
     )
 
     if not pause_only:
-        if canonical_builtin_backend_name(family) in (
-            BackendEnum.VLLM,
-            BackendEnum.SGLANG,
-            BackendEnum.ASCEND_MINDIE,
-        ) and not _is_manual_stop_only_update(model_in, stored, effective):
+        if (
+            canonical_builtin_backend_name(family)
+            in (
+                BackendEnum.VLLM,
+                BackendEnum.SGLANG,
+                BackendEnum.ASCEND_MINDIE,
+            )
+            and not stopping_only
+        ):
             _validate_lora_sources(effective)
         _validate_gpu_selector_conflicts(effective)
         if effective.gpu_type_selector is not None:
@@ -1076,6 +1129,13 @@ async def validate_model_in(
             ),
         )
 
+    _validate_sglang_smg_policy(
+        effective,
+        backend_family=family,
+        backend_families=backend_families,
+        validation_warnings=validation_warnings,
+        stopping_only=stopping_only,
+    )
     if generic_custom:
         logger.info("Skip model validation for custom backend")
         return backend_families
@@ -1087,8 +1147,6 @@ async def validate_model_in(
             validate_managed_lb_parameters(effective.backend_parameters)
         except ValueError as exc:
             raise BadRequestException(message=str(exc)) from exc
-
-    _validate_sglang_smg_policy(effective, backend_family=family)
 
     # A custom image carries its own version and is not described by the runner
     # catalog, so there is nothing for backend_version to select.
@@ -1604,6 +1662,7 @@ class _CacheDeclaration(NamedTuple):
     ext: "ExtendedKVCacheConfig"
     backend_family: str
     backend_version: Optional[str]
+    warn: bool = False
 
     @property
     def where(self) -> str:
@@ -1645,6 +1704,7 @@ def _cache_declarations(
                 model_ext,
                 get_backend_family(model_in, backend_families),
                 model_version,
+                validation_mode(model_in) == "warn",
             )
             if model_ext and (not roles or include_model_defaults)
             else None
@@ -1667,6 +1727,7 @@ def _cache_declarations(
                 ext,
                 get_backend_family(model_in, backend_families, role),
                 get_engine_version(model_in, role),
+                validation_mode(model_in, role) == "warn",
             )
         )
 
@@ -1680,6 +1741,7 @@ def _cache_declarations(
             declaration.ext.model_dump_json(),
             declaration.backend_family,
             declaration.backend_version,
+            declaration.warn,
         )
         if key in seen:
             continue
@@ -1787,6 +1849,7 @@ async def validate_shared_kv_cache(
         )
     declarations = _cache_declarations(effective, backend_families=backend_families)
     _reject_a_split_cache_pool(declarations)
+    stopping_only = _is_stop_only_update(model_in, stored, effective)
     for declaration in declarations:
         await _validate_one_cache_declaration(
             session,
@@ -1794,6 +1857,7 @@ async def validate_shared_kv_cache(
             owner_principal_id,
             effective_cluster_id,
             getattr(effective, "disaggregation", None),
+            stopping_only=stopping_only,
         )
     _drop_local_only_cache_knobs(
         _cache_declarations(
@@ -1851,6 +1915,8 @@ async def _validate_one_cache_declaration(
     owner_principal_id: int,
     effective_cluster_id: Optional[int],
     disaggregation=None,
+    *,
+    stopping_only: bool = False,
 ) -> None:
     ext = declaration.ext
     where = declaration.where
@@ -1937,8 +2003,8 @@ async def _validate_one_cache_declaration(
         )
 
     # PD engine ranges are advisory for explicit versions so operators can
-    # deploy images with their own connector fixes. Standalone cache users
-    # still follow the provider integration's version contract.
+    # deploy images with their own connector fixes. A standalone deployment
+    # can also defer engine version checks without bypassing service admission.
     # A pinned engine version below an integration's declared floor would
     # receive injected args the engine does not accept (e.g.
     # --shutdown-timeout) and fail to start. Reject when the version
@@ -1946,7 +2012,12 @@ async def _validate_one_cache_declaration(
     # versions fail open, and an unpinned version is resolved at deploy
     # time (the injection resolver re-checks it there).
     engine_version = declaration.backend_version
-    if engine_version and not disaggregation:
+    if (
+        engine_version
+        and not disaggregation
+        and not declaration.warn
+        and not stopping_only
+    ):
         candidates = (
             [provider.integration_for(backend, framework) for framework in frameworks]
             if frameworks
@@ -2194,6 +2265,7 @@ async def _persist_model_create(
     route, target, Org grant and LoRA child routes. Never commits, so a
     caller can batch several models into one transaction.
     """
+    preserve_validation_preferences(model_in)
     model_in_dict = model_in.model_dump(exclude={"enable_model_route"})
 
     # Stamp tenant scope. ModelBase has owner_principal_id defaulted to
@@ -2907,6 +2979,9 @@ async def _plan_import(
         )
         # Snapshot before the checks below normalize LoRA names and the
         # replica count in place: the diff is against what the user wrote.
+        preserve_validation_preferences(
+            model_in, existing, preserve_omitted_roles=False
+        )
         desired = entry_document_form(
             model_in, clusters.names_by_id.get(model_in.cluster_id)
         )
@@ -3109,6 +3184,7 @@ async def _persist_model_update(
     """
     latest = await ensure_baseline(session, existing)
     before = deployment_spec(existing)
+    preserve_validation_preferences(model_in, existing, preserve_omitted_roles=False)
     patch = {field: getattr(model_in, field) for field in OVERWRITABLE_FIELDS}
     patch["cluster_id"] = model_in.cluster_id
     patch["scaling_schedule"] = _preserve_scaling_schedule_pause(
@@ -3863,6 +3939,9 @@ async def _apply_model_update(
     # Workers report runtime versions through whole-object PUTs; their stale
     # schedule snapshot must not change an operator's execution state.
     user_kind = getattr(getattr(ctx, "user", None), "kind", None)
+    preserve_validation_preferences(
+        model_in, model, worker=user_kind == PrincipalType.SYSTEM
+    )
     _merge_scaling_schedule_update(
         model_in, model, allow_pause_override=user_kind != PrincipalType.SYSTEM
     )

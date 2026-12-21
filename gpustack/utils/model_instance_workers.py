@@ -4,7 +4,11 @@ from typing import Dict, Iterable, List, Optional, Set, Union
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.schemas.inference_backend import is_built_in_backend
+from gpustack.validation.scheduler import EngineValidation
+from gpustack.schemas.inference_backend import (
+    is_built_in_backend,
+    is_built_in_backend_custom_version,
+)
 from gpustack.schemas.models import (
     BackendEnum,
     DPRankPlacement,
@@ -1083,31 +1087,59 @@ def sglang_speculative_algorithm(model: ModelBase) -> Optional[str]:
     return sglang_algorithm_name(speculative_config.algorithm)
 
 
+def _sglang_runner_version(model: Model) -> Optional[str]:
+    """A frozen PD Runner pins its image without replacing the catalog version."""
+    version = get_engine_version(model)
+    if not version:
+        return None
+    image = model.image_name
+    if image == getattr(model, "_frozen_pd_runner_image", None):
+        image = None
+    if is_built_in_backend_custom_version(BackendEnum.SGLANG, version, image):
+        return None
+    return version
+
+
+def validate_sglang_diffusion_version(
+    model: Model, validation: EngineValidation
+) -> None:
+    from gpustack.utils.version import version_in_range
+
+    version = _sglang_runner_version(model)
+    if version is not None and version_in_range(version, "<0.5.5") is True:
+        validation.check(
+            "SGLang versions before 0.5.5 do not support Diffusion models."
+        )
+
+
 def validate_sglang_dpa_version(
-    model: Model, *, backend_family: Optional[str] = None
+    model: Model,
+    *,
+    backend_family: Optional[str] = None,
+    validation: Optional[EngineValidation] = None,
 ) -> None:
     """Check new DPA syntax against a known Engine version."""
     from packaging.version import InvalidVersion, Version
     from gpustack.utils.command import find_last_parameter
 
     family = require_backend_family(get_backend(model), backend_family)
-    engine_version = get_engine_version(model)
-    if (
-        family != BackendEnum.SGLANG
-        or model.image_name
-        or not engine_version
-        or find_last_parameter(
-            model.backend_parameters, ['attn-dp-size', 'attention-data-parallel-size']
-        )
-        is None
-    ):
+    if family != BackendEnum.SGLANG:
+        return
+    engine_version = _sglang_runner_version(model)
+    if not engine_version:
         return
     try:
         version = Version(engine_version)
     except InvalidVersion:
         return
-    if version < Version('0.5.22'):
-        raise ValueError(
+    if (
+        version < Version('0.5.22')
+        and find_last_parameter(
+            model.backend_parameters, ['attn-dp-size', 'attention-data-parallel-size']
+        )
+        is not None
+    ):
+        (validation or EngineValidation.for_model(model)).check(
             '--attn-dp-size and --attention-data-parallel-size require SGLang '
             '0.5.22 or later; use --dp-size N --enable-dp-attention on older Runners.'
         )

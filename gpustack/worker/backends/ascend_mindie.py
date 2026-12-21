@@ -26,6 +26,7 @@ from gpustack.utils.command import (
     format_backend_parameters,
 )
 from gpustack.utils.envs import sanitize_env
+from gpustack.validation.scheduler import EngineCompatibilityError, EngineValidation
 from gpustack.utils.runtime import set_container_rdma
 from gpustack.worker.backends.base import (
     InferenceServer,
@@ -183,7 +184,11 @@ class AscendMindIEParameters:
         return parameters
 
     def from_args_and_envs(
-        self, args: List[str], envs: Optional[Dict[str, str]] = None
+        self,
+        args: List[str],
+        envs: Optional[Dict[str, str]] = None,
+        *,
+        validation: Optional[EngineValidation] = None,
     ):
         """
         Parse parameters from command line arguments and environment variables.
@@ -193,6 +198,7 @@ class AscendMindIEParameters:
                 A list of command line arguments.
             envs:
                 A dictionary of environment variables. Optional.
+            validation: Placement policy for engine-only constraints.
 
         Raises:
             Failed to parse the arguments or invalid argument values will raise.
@@ -207,7 +213,6 @@ class AscendMindIEParameters:
             "--log-level",
             type=str,
             default="Info",
-            choices=['Verbose', 'Info', 'Warning', 'Warn', 'Error', 'Debug'],
             help="Log level for MindIE.",
         )
         #
@@ -338,7 +343,6 @@ class AscendMindIEParameters:
         parser.add_argument(
             "--prefill-policy-type",
             type=int,
-            choices=[0, 1, 2, 3],
             default=self.prefill_policy_type,
             help="Strategy of prefilling stage. "
             "0: FCFS, first come first serving, "
@@ -368,7 +372,6 @@ class AscendMindIEParameters:
         parser.add_argument(
             "--decode-policy-type",
             type=int,
-            choices=[0, 1, 2, 3],
             default=self.decode_policy_type,
             help="Strategy of decoding stage. "
             "0: FCFS, first come first serving, "
@@ -481,7 +484,6 @@ class AscendMindIEParameters:
         parser.add_argument(
             "--policy-type",
             type=int,
-            choices=[0, 4, 5, 6, 7],
             default=self.policy_type,
             help="Strategy of split fuse. "
             "- `0`: FCFS, first come first serving, "
@@ -662,7 +664,7 @@ class AscendMindIEParameters:
             self._from_envs(envs or {})
 
         self._default()
-        self._validate()
+        self._validate(validation)
 
     def _from_envs(self, envs: Dict[str, str]):
         """
@@ -775,20 +777,30 @@ class AscendMindIEParameters:
                 elif self.moe_tensor_parallel_size < 0:
                     self.moe_tensor_parallel_size = self.world_size
 
-    def _validate(self):  # noqa: C901
+    def _validate(self, validation: Optional[EngineValidation] = None):  # noqa: C901
+        def incompatible(message: str) -> None:
+            if validation is None:
+                raise argparse.ArgumentTypeError(message)
+            validation.check(message)
+
+        # Values passed through to MindIE. Parsing, resource inputs, and
+        # combinations that overwrite one another in plugin_params stay hard.
+        for name, choices in (
+            ("log_level", ("Verbose", "Info", "Warning", "Warn", "Error", "Debug")),
+            ("prefill_policy_type", (0, 1, 2, 3)),
+            ("decode_policy_type", (0, 1, 2, 3)),
+            ("policy_type", (0, 4, 5, 6, 7)),
+        ):
+            if getattr(self, name) not in choices:
+                incompatible(f"--{name.replace('_', '-')} must be one of {choices}")
+
         # Server config
         if not (1 <= self.max_link_num <= 1000):
-            raise argparse.ArgumentTypeError(
-                "--max-link-num must be in the range [1, 1000]"
-            )
+            incompatible("--max-link-num must be in the range [1, 1000]")
         if not (1 <= self.token_timeout <= 3600):
-            raise argparse.ArgumentTypeError(
-                "--token-timeout must be in the range [1, 3600]"
-            )
+            incompatible("--token-timeout must be in the range [1, 3600]")
         if not (1 <= self.e2e_timeout <= 3600):
-            raise argparse.ArgumentTypeError(
-                "--e2e-timeout must be in the range [1, 3600]"
-            )
+            incompatible("--e2e-timeout must be in the range [1, 3600]")
         if not self.openai_support:
             raise argparse.ArgumentTypeError("--openai-support cannot be empty")
         # Backend config
@@ -823,24 +835,22 @@ class AscendMindIEParameters:
                     f"--models must be a valid JSON string: {self.models}"
                 ) from e
         if not (1 <= self.async_scheduler_wait_time <= 3600):
-            raise argparse.ArgumentTypeError(
-                "--async-scheduler-wait-time must be in the range [1, 3600]"
-            )
+            incompatible("--async-scheduler-wait-time must be in the range [1, 3600]")
         # Schedule config
+        if self.cache_block_size <= 0:
+            raise argparse.ArgumentTypeError("--cache-block-size must be positive")
         if self.cache_block_size & (self.cache_block_size - 1) != 0:
-            raise argparse.ArgumentTypeError("--cache-block-size must be powers of 2")
+            incompatible("--cache-block-size must be powers of 2")
         if not (1 <= self.max_prefill_batch_size <= self.max_batch_size):
             raise argparse.ArgumentTypeError(
                 "--max-prefill-batch-size must be in the range [1, --max-batch-size]"
             )
         if not (0 <= self.prefill_time_ms_per_req <= 1000):
-            raise argparse.ArgumentTypeError(
-                "--prefill-time-ms-per-req must be in the range [0, 1000]"
-            )
-        if not (1 <= self.max_batch_size <= 5000):
-            raise argparse.ArgumentTypeError(
-                "--max-batch-size must be in the range [1, 5000]"
-            )
+            incompatible("--prefill-time-ms-per-req must be in the range [0, 1000]")
+        if self.max_batch_size <= 0:
+            raise argparse.ArgumentTypeError("--max-batch-size must be positive")
+        if self.max_batch_size > 5000:
+            incompatible("--max-batch-size must be in the range [1, 5000]")
         if not (
             self.max_input_token_len <= self.max_prefill_tokens <= self.max_seq_len
         ):
@@ -852,19 +862,17 @@ class AscendMindIEParameters:
                 "--max-iter-times must be in the range [1, --max-seq-len]"
             )
         if not (0 <= self.decode_time_ms_per_req <= 1000):
-            raise argparse.ArgumentTypeError(
-                "--decode-time-ms-per-req must be in the range [0, 1000]"
-            )
+            incompatible("--decode-time-ms-per-req must be in the range [0, 1000]")
         if not (0 <= self.max_preempt_count <= self.max_batch_size):
             raise argparse.ArgumentTypeError(
                 "--max-preempt-count must be in the range [0, --max-batch-size]"
             )
         if not (500 <= self.max_queue_delay_microseconds <= 1000000):
-            raise argparse.ArgumentTypeError(
+            incompatible(
                 "--max-queue-delay-microseconds must be in the range [500, 1000000]"
             )
         if not (0 <= self.max_first_token_wait_time <= 3600000):
-            raise argparse.ArgumentTypeError(
+            incompatible(
                 "--max-first-token-wait-time must be in the range [0, 3600000]"
             )
         # Extends or Features
@@ -888,15 +896,11 @@ class AscendMindIEParameters:
         # -- Split fuse
         if self.enable_split:
             if not (1 <= self.split_chunk_tokens <= 8192):
-                raise argparse.ArgumentTypeError(
-                    "--split-chunk-tokens must be in the range [1, 8192]"
-                )
+                incompatible("--split-chunk-tokens must be in the range [1, 8192]")
             elif self.split_chunk_tokens % 16 != 0:
-                raise argparse.ArgumentTypeError(
-                    "--split-chunk-tokens must be the multiple of 16"
-                )
+                incompatible("--split-chunk-tokens must be the multiple of 16")
             if not (0 <= self.split_start_batch_size <= self.max_batch_size):
-                raise argparse.ArgumentTypeError(
+                incompatible(
                     "--split-start-batch-size must be in the range [0, --max-batch-size]"
                 )
         # -- Parallelism
@@ -915,30 +919,22 @@ class AscendMindIEParameters:
             raise argparse.ArgumentTypeError(
                 "--pipeline-parallel-size must be greater than 0"
             )
+        if any(size == 0 or size < -1 for size in (tp, dp, cp, sp, moe_tp, moe_ep)):
+            raise argparse.ArgumentTypeError(
+                "Parallel sizes must be positive or -1 (automatic)"
+            )
         if tp > 0 and tp & (tp - 1) != 0:
-            raise argparse.ArgumentTypeError(
-                "--tensor-parallel-size must be the power of 2"
-            )
+            incompatible("--tensor-parallel-size must be the power of 2")
         if dp > 0 and dp & (dp - 1) != 0:
-            raise argparse.ArgumentTypeError(
-                "--data-parallel-size must be the power of 2"
-            )
+            incompatible("--data-parallel-size must be the power of 2")
         if cp > 0 and cp & (cp - 1) != 0:
-            raise argparse.ArgumentTypeError(
-                "--context-parallel-size must be the power of 2"
-            )
+            incompatible("--context-parallel-size must be the power of 2")
         if sp > 0 and sp & (sp - 1) != 0:
-            raise argparse.ArgumentTypeError(
-                "--sequence-parallel-size must be the power of 2"
-            )
+            incompatible("--sequence-parallel-size must be the power of 2")
         if moe_tp > 0 and moe_tp & (moe_tp - 1) != 0:
-            raise argparse.ArgumentTypeError(
-                "--moe-tensor-parallel-size must be the power of 2"
-            )
+            incompatible("--moe-tensor-parallel-size must be the power of 2")
         if moe_ep > 0 and moe_ep & (moe_ep - 1) != 0:
-            raise argparse.ArgumentTypeError(
-                "--moe-expert-parallel-size must be the power of 2"
-            )
+            incompatible("--moe-expert-parallel-size must be the power of 2")
         if pp != 1 and dp != -1:
             raise argparse.ArgumentTypeError(
                 f"--pipeline-parallel-size {pp} "
@@ -1017,22 +1013,14 @@ class AscendMindIEParameters:
         # -- Speculative decoding
         if self.enable_memory_decoding:
             if not (1 <= self.memory_decoding_length <= 16):
-                raise argparse.ArgumentTypeError(
-                    "--memory-decoding-length must be in the range [1, 16]"
-                )
+                incompatible("--memory-decoding-length must be in the range [1, 16]")
         if self.enable_lookahead:
             if not (3 <= self.lookahead_level <= 16):
-                raise argparse.ArgumentTypeError(
-                    "--lookahead-level must be in the range [3, 16]"
-                )
+                incompatible("--lookahead-level must be in the range [3, 16]")
             if not (1 <= self.lookahead_window <= 16):
-                raise argparse.ArgumentTypeError(
-                    "--lookahead-window must be in the range [1, 16]"
-                )
+                incompatible("--lookahead-window must be in the range [1, 16]")
             if not (1 <= self.lookahead_guess_set_size <= 16):
-                raise argparse.ArgumentTypeError(
-                    "--lookahead-guess-set-size must be in the range [1, 16]"
-                )
+                incompatible("--lookahead-guess-set-size must be in the range [1, 16]")
         if self.enable_multi_token_prediction:
             if self.multi_token_prediction_tokens <= 0:
                 raise argparse.ArgumentTypeError(
@@ -1045,17 +1033,13 @@ class AscendMindIEParameters:
                     "--prefill-expected-time-ms is required when --enable-buffer-response is enabled"
                 )
             elif self.prefill_expected_time_ms <= 0:
-                raise argparse.ArgumentTypeError(
-                    "--prefill-expected-time-ms must be greater than 0"
-                )
+                incompatible("--prefill-expected-time-ms must be greater than 0")
             if self.decode_expected_time_ms is None:
                 raise argparse.ArgumentTypeError(
                     "--decode-expected-time-ms is required when --enable-buffer-response is enabled"
                 )
             elif self.decode_expected_time_ms <= 0:
-                raise argparse.ArgumentTypeError(
-                    "--decode-expected-time-ms must be greater than 0"
-                )
+                incompatible("--decode-expected-time-ms must be greater than 0")
 
         # Feature compatibility check
         if self.enable_split:
@@ -1064,7 +1048,7 @@ class AscendMindIEParameters:
                     "--enable-memory-decoding and --enable-lookahead are not supported when --enable-split is enabled"
                 )
             if self.rope_scaling:
-                raise argparse.ArgumentTypeError(
+                incompatible(
                     "--rope-scaling is not supported when --enable-split is enabled"
                 )
         if self.enable_memory_decoding:
@@ -1073,12 +1057,12 @@ class AscendMindIEParameters:
                     "--enable-lookahead is not supported when --enable-memory-decoding is enabled"
                 )
             if self.rope_scaling:
-                raise argparse.ArgumentTypeError(
+                incompatible(
                     "--rope-scaling is not supported when --enable-memory-decoding is enabled"
                 )
         elif self.enable_lookahead:
             if self.rope_scaling:
-                raise argparse.ArgumentTypeError(
+                incompatible(
                     "--rope-scaling is not supported when --enable-lookahead is enabled"
                 )
         if self.enable_multi_token_prediction:
@@ -1091,25 +1075,25 @@ class AscendMindIEParameters:
                     "--enable-split is not supported when --enable-multi-token-prediction is enabled"
                 )
             if self.rope_scaling:
-                raise argparse.ArgumentTypeError(
+                incompatible(
                     "--rope-scaling is not supported when --enable-multi-token-prediction is enabled"
                 )
         if self.enable_prefix_caching:
             if self.rope_scaling:
-                raise argparse.ArgumentTypeError(
+                incompatible(
                     "--rope-scaling is not supported when --enable-prefix-caching is enabled"
                 )
         if self.data_parallel_size > 1:
             if self.enable_memory_decoding or self.enable_lookahead:
-                raise argparse.ArgumentTypeError(
+                incompatible(
                     "--enable-memory-decoding and --enable-lookahead are not supported when --data-parallel-size > 1"
                 )
             if self.enable_split:
-                raise argparse.ArgumentTypeError(
+                incompatible(
                     "--enable-split is not supported when --data-parallel-size > 1"
                 )
             if self.enable_prefix_caching:
-                raise argparse.ArgumentTypeError(
+                incompatible(
                     "--enable-prefix-caching is not supported when --data-parallel-size > 1"
                 )
 
@@ -1716,7 +1700,16 @@ class AscendMindIEServer(InferenceServer):
                 f"Parsing given parameters: {os.linesep}"
                 f"{formatted_backend_parameters}"
             )
-            params.from_args_and_envs(effective_backend_parameters, env)
+            instance = getattr(self, "_model_instance", None)
+            validation = EngineValidation.for_launch(instance)
+            try:
+                params.from_args_and_envs(
+                    effective_backend_parameters, env, validation=validation
+                )
+            except EngineCompatibilityError as e:
+                raise argparse.ArgumentTypeError(str(e)) from e
+            for message in validation.warnings:
+                logger.warning("Instance %s: %s", instance.name, message)
 
         parameters_diff = []
         if apply_backend_parameters:

@@ -314,6 +314,18 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         "and will be removed in a future release.",
         default=get_gpustack_env_bool("FORCE_AUTH_LOCALHOST"),
     )
+    scheduler_validation_env = get_gpustack_env("SCHEDULER_VALIDATION")
+    server_group.add_argument(
+        "--scheduler-validation",
+        choices=("strict", "warn"),
+        default=(
+            scheduler_validation_env
+            if scheduler_validation_env and scheduler_validation_env.strip()
+            else None
+        ),
+        help="Enforce engine compatibility checks or warn and defer to the engine. "
+        "When unset, honor role and model preferences (strict by default).",
+    )
     server_group.add_argument(
         "--disable-update-check",
         action=OptionalBoolAction,
@@ -1142,6 +1154,7 @@ def set_server_options(args, config_data: dict):
         "ssl_certfile",
         "ssl_ca_certfile",
         "force_auth_localhost",
+        "scheduler_validation",
         "disable_update_check",
         "disable_openapi_docs",
         "update_check_url",

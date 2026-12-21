@@ -76,7 +76,10 @@ from gpustack.server.cache import (
 from gpustack.mixins.active_record import register_post_commit_hook
 from gpustack.server.bus import Event
 from gpustack.server.db import async_session
-from gpustack.server.cache_services import resolve_instance_cache_config_safe
+from gpustack.server.cache_services import (
+    report_cache_warnings,
+    resolve_instance_cache_config_safe,
+)
 from gpustack.server.cache_service_resources import cache_ram_by_worker
 from gpustack.server.worker_allocated_cache import (
     invalidate_cache_workers_ram,
@@ -85,6 +88,7 @@ from gpustack.server.worker_allocated_cache import (
 )
 from gpustack.utils.usage_snapshots import propagate_user_rename
 from gpustack.utils.inference_backend import resolve_backend_family_name
+from gpustack.validation.scheduler import EngineValidation
 from gpustack.utils.model_instance_workers import (
     requires_group_recovery,
     get_model_instance_workloads,
@@ -2322,13 +2326,18 @@ class ModelInstanceService:
 
         draft_source = await get_draft_model_source(self.session, model)
         worker = await Worker.one_by_id(self.session, instance.worker_id)
+        # Adopting a changed spec starts a new launch decision on the same worker.
+        validation = EngineValidation.for_model(model)
         cache_config = await resolve_instance_cache_config_safe(
             self.session,
             model,
             worker=worker,
             spans_workers=instance.spans_workers,
             backend_family=backend_family,
+            validation=validation,
         )
+        if cache_config is not None:
+            report_cache_warnings(model, validation, cache_config.cache_service_id)
         # Cached files remain reusable; only this instance's old associations go.
         for link in (ModelInstanceModelFileLink, ModelInstanceDraftModelFileLink):
             await self.session.execute(
@@ -2340,6 +2349,7 @@ class ModelInstanceService:
             **model.model_dump(include=set(ModelSource.model_fields)),
             'draft_model_source': draft_source,
             'cache_config': cache_config,
+            'scheduler_validation_result': validation,
             'resolved_path': None,
             'draft_model_resolved_path': None,
             'download_progress': None,

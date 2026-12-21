@@ -82,6 +82,7 @@ gpustack start [OPTIONS]
 | `--ssl-certfile` 値                           | （空）                                          | SSL証明書ファイルのパス。 |
 | `--ssl-ca-certfile` 値                        | （空）                                          | ワーカーがGPUStackサーバーを検証するために使用するPEM形式のCAバンドルのパス。サーバー証明書がプライベートCAで署名されている場合に必要です。 |
 | `--force-auth-localhost`                         | （未設定）                                          | （非推奨、効果なし）localhostからの呼び出しも常に認証されます。後方互換性のために残されており、将来のリリースで削除されます。 |
+| `--scheduler-validation` | （未設定） | すべてのデプロイで[エンジンの互換性チェック](../environment-variables.md#engine-compatibility-checks)に `strict` または `warn` を適用します。モデルやロールの設定を使用する場合は未設定にします。 |
 | `--disable-update-check`                         | `False`                                          | 更新チェックを無効にします。 |
 | `--ota-server-url` 値                         | （空）                                          | 公式コンテンツソースを読み込むOTAサーバーのURL。インデックスとファイルは、そのURLの直下に配置します（例：https://ota.example.com/gpustack）。デフォルトは公開OTAサーバーです。ネットワークから到達できない場合は自分で用意したコピーを指定でき、独自リポジトリーから内部環境に配信する場合にも使用できます。3種類のコンテンツすべてに適用され、`Official`の状態と自動更新は維持されます。UIの`Reset to Official Source`でもこのURLに戻ります。[OTAコンテンツの更新](../user-guide/ota-content-updates.md)を参照してください。 |
 | `--disable-openapi-docs`                         | `False`                                          | 自動生成されるOpenAPIドキュメントのエンドポイント（/docsのSwagger UI、/redocのReDoc、/openapi.jsonの未加工の仕様）を無効にします。 |

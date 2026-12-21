@@ -263,7 +263,7 @@ Desteklenen tensör paralelliği topolojileri çıkarım motorunun sürümüne, 
 
 Model meta verileri değerlendirilirken hata oluşsa da önizlemenin devam etmesi için dağıtımın en üst düzey `env` alanında `GPUSTACK_SKIP_MODEL_EVALUATION` değişkenine `1` gibi boş olmayan bir değer verin. Katalogdaki model tanımı bu değeri varsayılan olarak belirleyebilir. Önizleme girdileri doğrulamaya, birden fazla makineye yayılması gereken rolleri göstermeye ve mümkün olduğunda kaynak gereksinimlerini hesaplamaya devam eder.
 
-PD için bu ayar, hızlandırıcı türü ön kontrolünü ve önizleme, kaydetme ve zamanlayıcı analizi sırasındaki P/D eşleşme kontrollerini atlar. GPUStack dağıtım yapısını doğrulamaya devam eder. Dağıtımı planlarken uygun çalışanları belirleyip kaynakları ve bağlantı noktalarını ayırır.
+PD için bu ayar, hızlandırıcı türü ön kontrolünü atlar. P/D eşleşme kontrolleri de yalnızca bir [motor doğrulama ilkesi](../environment-variables.md#engine-compatibility-checks) ayarlanmamışsa atlanır. Bir ilke ayarlanmışsa uyumluluk kontrolünü motora bırakabilmek için her iki rolün de uyarıyla devam etmeye izin vermesi gerekir. GPUStack dağıtım yapısını doğrulamaya devam eder. Dağıtımı planlarken uygun çalışanları belirleyip kaynakları ve bağlantı noktalarını ayırır.
 
 Varsayılan olarak GPUStack, dağıtımı kaydederken aşağıdaki ayarları kontrol eder.
 

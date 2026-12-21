@@ -18,7 +18,17 @@ from apscheduler.triggers.interval import IntervalTrigger
 from asyncmy.constants.ER import LOCK_WAIT_TIMEOUT
 from asyncmy.errors import OperationalError as MySQLOperationalError
 
-from gpustack.api.exceptions import ConflictException
+from gpustack.api.exceptions import BadRequestException, ConflictException
+from gpustack.policies.event_recorder.recorder import EventCollector, EventLevelEnum
+from gpustack.validation.scheduler import (
+    EngineCompatibilityError,
+    EngineValidation,
+    pair_validation,
+    server_validation,
+    skip_legacy_architecture,
+    skip_legacy_pairing,
+)
+from gpustack.validation.pd.pairing import hybrid_mtp_error, validate_role_pairing
 from gpustack.validation.pd.common import pairing_metadata_model
 from gpustack.policies.candidate_selectors.base_candidate_selector import (
     ScheduleCandidatesSelector,
@@ -113,6 +123,7 @@ from gpustack.schemas.models import (
     get_backend_family,
     get_backend,
     find_role,
+    is_audio_model,
     is_gguf_model,
     DistributedServerCoordinateModeEnum,
     is_omni_model,
@@ -404,8 +415,9 @@ class Scheduler:
                             workers=sorted_workers,
                             raise_raw=True,
                             backend_families=backend_families,
+                            for_enqueue=True,
                         )
-                except PDPairingError:
+                except (PDPairingError, EngineCompatibilityError):
                     raise
                 except Exception as e:
                     # Even if the evaluation failed, we still want to proceed to deployment.
@@ -615,6 +627,12 @@ class Scheduler:
                 families_by_owner=families_by_owner,
             )
             messages = admission_messages + messages
+        if by_instance and (
+            error := await _validate_placements(
+                session, model, group_instances, by_instance, workers, backend_families
+            )
+        ):
+            by_instance, messages = None, [error]
         model_name, group_id = model.name, model_instance.group_id
         reasons: List[str] = []
         if by_instance is None:
@@ -687,6 +705,7 @@ class Scheduler:
         # record of a placement a rollback then took away.
         await ModelInstanceService(session).batch_update(placed)
         for row in placed:
+            _log_validation_warnings(model, row)
             # INFO, unlike the single-instance path's debug: a group forms
             # once per generation and its member-to-card mapping is the thing
             # anyone diagnosing a disaggregated deployment asks for first.
@@ -802,6 +821,19 @@ class Scheduler:
                         group_id=getattr(model_instance, "group_id", None),
                         families_by_owner=families_by_owner,
                     )
+                    if candidate and (
+                        error := await _validate_placements(
+                            session,
+                            model,
+                            [model_instance],
+                            {model_instance.id: candidate},
+                            workers,
+                            families_by_owner.get(
+                                getattr(model, "owner_principal_id", None)
+                            ),
+                        )
+                    ):
+                        candidate, messages = None, [error]
                 except Exception as e:
                     if group_path:
                         # Group setup and solver failures are handled by the queue.
@@ -955,6 +987,7 @@ def _retry_failed_placement(instance: ModelInstance, workers: List[Worker]) -> b
     instance.named_ports = None
     instance.router_peer_snapshot = None
     instance.model_config_snapshot = None
+    instance.scheduler_validation_result = None
     instance.gpu_type = None
     instance.gpu_indexes = None
     instance.gpu_addresses = None
@@ -1630,6 +1663,124 @@ async def _lock_scheduling_instances(session, expected, *, reasons=None):
     return locked
 
 
+def _log_validation_warnings(model, instance) -> None:
+    result = getattr(instance, "scheduler_validation_result", None)
+    if not result or not result.warnings:
+        return
+    collector = EventCollector(model, logger)
+    for message in result.warnings:
+        collector.add(
+            EventLevelEnum.WARNING,
+            "scheduler_validation",
+            message,
+            instance=instance.name,
+            role=instance.role,
+            worker=instance.worker_name,
+        )
+
+
+async def _validate_placements(
+    session, model, instances, candidates, workers, backend_families
+) -> Optional[str]:
+    """Check only the winning placement before locking the allocation rows."""
+    from gpustack.scheduler.evaluator import (
+        _check_placed_vllm_local_kv_cache,
+        _load_vllm_local_cache_runner_overrides,
+    )
+
+    by_role = {}
+    check_cache = False
+    for row in instances:
+        candidate = candidates.get(row.id)
+        if candidate is None:
+            continue
+        by_role.setdefault(row.role, []).append(candidate)
+        effective = role_effective_model(model, row.role)
+        cache = effective.extended_kv_cache
+        if cache and cache.is_local():
+            check_cache = True
+
+    # Prefill owns both checks when placed as a group. During single-role
+    # placement, check only the pairs the arriving instance participates in.
+    pairing_roles = ("prefill",) if "prefill" in by_role else ("decode", "encoder")
+    for role in pairing_roles:
+        for candidate in by_role.get(role, []):
+            if error := _validate_scheduled_pair(
+                model, candidate, backend_families, role
+            ):
+                return error
+    if check_cache:
+        return await _check_placed_vllm_local_kv_cache(
+            session=session,
+            model=model,
+            cluster_workers=workers,
+            candidate=next(iter(candidates.values())) if not model.roles else None,
+            candidates_by_role=by_role,
+            backend_families=backend_families,
+            runner_overrides=await _load_vllm_local_cache_runner_overrides(
+                session, model, backend_families=backend_families
+            ),
+        )
+    return None
+
+
+def _validate_scheduled_pair(
+    model, candidate, backend_families, role: str
+) -> Optional[str]:
+    """Recheck the bound launch parameters, including previously saved PD plans."""
+    if not model.disaggregation:
+        return None
+    legacy_skip = skip_legacy_pairing(model)
+    config = getattr(candidate, "pretrained_config", None)
+    warnings = []
+    try:
+        validate_role_pairing(
+            model,
+            backend_families=backend_families,
+            pretrained_config=config,
+            skip_compatibility=legacy_skip,
+            warnings=warnings,
+            role=role,
+        )
+    except BadRequestException as exc:
+        return exc.message
+    if (
+        role != RoleNameEnum.ENCODER
+        and not legacy_skip
+        and (message := hybrid_mtp_error(model, config))
+    ):
+        if not pair_validation(model).warn(message):
+            return message
+        warnings.append(message)
+    if warnings:
+        candidate.validation_warnings.extend(warnings)
+    return None
+
+
+def _placement_validation(
+    model, model_instance, effective, candidate, backend_families
+) -> EngineValidation:
+    validation = EngineValidation.for_model(effective)
+    for warning in getattr(candidate, "validation_warnings", []):
+        validation.warn(warning)
+    if validation.mode == "warn" and model_instance.role in (None, "prefill"):
+        config = getattr(candidate, "pretrained_config", None)
+        if config is not None and not is_image_or_video_model(effective):
+            architectures = (
+                get_vllm_override_architectures(
+                    effective,
+                    backend_family=get_backend_family(
+                        model, backend_families, find_role(model, model_instance.role)
+                    ),
+                )
+                or getattr(config, "architectures", None)
+                or []
+            )
+            if issue := _architecture_issue(effective, architectures):
+                validation.warn(issue)
+    return validation
+
+
 async def apply_candidate_to_instance(
     session: AsyncSession,
     model: Model,
@@ -1707,6 +1858,9 @@ async def apply_candidate_to_instance(
     effective = role_effective_model(model, model_instance.role)
     if backend_families is None:
         backend_families = await load_model_backend_families(session, model)
+    validation = _placement_validation(
+        model, model_instance, effective, candidate, backend_families
+    )
     if model_instance.role != 'router' and get_backend_family(
         model, backend_families, find_role(model, model_instance.role)
     ) in (
@@ -1732,10 +1886,14 @@ async def apply_candidate_to_instance(
             worker=candidate.worker,
             spans_workers=model_instance.spans_workers,
             role=model_instance.role,
+            validation=validation,
         )
 
+    validation.redact_warnings(model)
+    model_instance.scheduler_validation_result = validation
     if commit:
         await ModelInstanceService(session).update(model_instance)
+        _log_validation_warnings(model, model_instance)
     return True
 
 
@@ -2164,15 +2322,27 @@ def placement_worker_filters(
         if standalone_router_model_files(model, role) == "tokenizer":
             filters.append(LocalPathFilter(model, require_local_path=True))
         return filters
-    return [
+    framework = BackendFrameworkFilter(model)
+    filters = [
         ClusterFilter(model),
         GPUMatchingFilter(model),
         *common,
         GPUSchedulabilityFilter(model, cpu_only=cpu_only),
-        BackendFrameworkFilter(model),
+        framework,
         LocalPathFilter(model, require_local_path=True),
         PDModeRuntimeFilter(model),
     ]
+    cache = getattr(model, "extended_kv_cache", None)
+    if (
+        not cpu_only
+        and cache
+        and cache.is_local()
+        and (family or get_backend(model)) == BackendEnum.VLLM
+    ):
+        from gpustack.scheduler.evaluator import VLLMLocalCacheFilter
+
+        filters.append(VLLMLocalCacheFilter(model, framework))
+    return filters
 
 
 _GPU_MEMORY_BAND_TOLERANCE = 0.9
@@ -2442,6 +2612,57 @@ def _filter_candidates_by_gpu_memory_bands(
     return kept, []
 
 
+async def _select_candidates(
+    candidates_selector: ScheduleCandidatesSelector,
+    workers: List[Worker],
+    managed_sglang: bool,
+    messages: List[str],
+    *,
+    allow_overcommit: bool,
+    placed_bands: Sequence[Tuple[int, int]],
+    all_workers: Sequence[Worker],
+    role: Optional[str],
+) -> Optional[List[ModelInstanceScheduleCandidate]]:
+    workers = _narrow_workers_for_gpu_memory_bands(workers, placed_bands)
+    # A known engine incompatibility is a placement refusal. Parsing and
+    # resource errors must retain their own failure semantics.
+    try:
+        candidates = await candidates_selector.select_candidates(workers)
+    except EngineCompatibilityError as exc:
+        messages.append(str(exc))
+        return None
+    candidates, candidate_band_messages = _filter_candidates_by_gpu_memory_bands(
+        candidates, placed_bands, all_workers, role
+    )
+    messages.extend(candidate_band_messages)
+    # Architecture, pairing and cache warnings can arrive after selection.
+    # Only strict mode can use the manual overcommit fallback.
+    if candidates and not allow_overcommit:
+        candidates = [candidate for candidate in candidates if not candidate.overcommit]
+        if not candidates:
+            messages.append(
+                "The selected GPUs would overcommit resources. "
+                "The engine compatibility policy only relaxes argument checks."
+            )
+    if (
+        managed_sglang
+        and candidates
+        and not isinstance(candidates_selector, SGLangResourceFitSelector)
+    ):
+        from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
+            reserve_sglang_smg_ram,
+        )
+
+        candidates = reserve_sglang_smg_ram(candidates, candidates_selector)
+        if not candidates:
+            messages.append(
+                f"The primary Worker requires an additional "
+                f"{byte_to_gib(ROUTER_DEFAULT_MEMORY):g} GiB of RAM for SMG."
+            )
+
+    return candidates
+
+
 async def find_candidate(
     session: AsyncSession,
     config: Config,
@@ -2612,29 +2833,19 @@ async def find_candidate(
     except Exception as e:
         return None, [f"Failed to initialize {model.backend} candidates selector: {e}"]
 
-    # Select candidates.
-    candidates = await candidates_selector.select_candidates(
-        _narrow_workers_for_gpu_memory_bands(workers, placed_gpu_memory_bands)
+    validation = EngineValidation.for_model(model, config=config)
+    candidates = await _select_candidates(
+        candidates_selector,
+        workers,
+        managed_sglang,
+        messages,
+        allow_overcommit=validation.mode == "strict",
+        placed_bands=placed_gpu_memory_bands,
+        all_workers=all_workers,
+        role=role,
     )
-    candidates, candidate_band_messages = _filter_candidates_by_gpu_memory_bands(
-        candidates, placed_gpu_memory_bands, all_workers, role
-    )
-    messages.extend(candidate_band_messages)
-    if (
-        managed_sglang
-        and candidates
-        and not isinstance(candidates_selector, SGLangResourceFitSelector)
-    ):
-        from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
-            reserve_sglang_smg_ram,
-        )
-
-        candidates = reserve_sglang_smg_ram(candidates, candidates_selector)
-        if not candidates:
-            messages.append(
-                f"The primary Worker requires an additional "
-                f"{byte_to_gib(ROUTER_DEFAULT_MEMORY):g} GiB of RAM for SMG."
-            )
+    if candidates is None:
+        return None, messages
 
     if proximity is not None:
         # Before scoring, and by removal rather than by weight: "do not split
@@ -2910,6 +3121,8 @@ async def evaluate_pretrained_config(
     raise_raw: bool = False,
     *,
     backend_families: Optional[Mapping[str, str]] = None,
+    validation_warnings: Optional[List[str]] = None,
+    for_enqueue: bool = False,
 ) -> bool:
     """
     evaluate the model's pretrained config to determine its categories, meta and gpus_per_replica.
@@ -2917,11 +3130,18 @@ async def evaluate_pretrained_config(
         model: Model to evaluate.
         workers: Optional list of workers (for LOCAL_PATH).
         raise_raw: If True, raise the raw exception.
+        for_enqueue: Keep the metadata fallback for deployments without an
+            explicit architecture validation policy.
     Returns:
         True if the model's categories are updated, False otherwise.
     """
     modified = await _evaluate_pretrained_config_core(
-        model, workers, raise_raw, backend_families=backend_families
+        model,
+        workers,
+        raise_raw,
+        backend_families=backend_families,
+        validation_warnings=validation_warnings,
+        for_enqueue=for_enqueue,
     )
     # Runs on every successful evaluation path — including the core's early
     # returns (diffusion classification, skipped architecture check): a
@@ -2950,12 +3170,62 @@ def _pretrained_config_error(
     return Exception(f"Failed to get config for model {name}: {error}")
 
 
+def _architecture_issue(model, architectures) -> Optional[str]:
+    if is_audio_model(model) or should_skip_architecture_check(model):
+        return None
+    if not architectures:
+        return f"Unrecognized architecture. {UNSUPPORTED_MODEL_REMEDY}"
+    if (
+        model.backend == BackendEnum.VLLM
+        and detect_model_type(architectures) == CategoryEnum.UNKNOWN
+    ):
+        return f"Unsupported architecture: {architectures}. {UNSUPPORTED_MODEL_REMEDY}"
+    return None
+
+
+def _check_architecture(
+    model, effective, architectures, validation_warnings, *, for_enqueue: bool
+) -> None:
+    issue = _architecture_issue(effective, architectures)
+    if not issue or skip_legacy_architecture(effective):
+        return
+    if for_enqueue and not (server_validation() or effective.scheduler_validation):
+        # Metadata preview still reports unrecognized architectures, but a
+        # deployment can launch with backend-specific inputs.
+        raise ValueError(issue)
+    EngineValidation.for_model(effective).check(issue)
+    if validation_warnings is not None:
+        validation_warnings.append(
+            f"prefill: {issue}" if model.disaggregation else issue
+        )
+
+
+def _check_pairing_metadata(
+    model, layout_config, backend_families, validation_warnings
+) -> None:
+    pairing_factors = (
+        []
+        if skip_legacy_pairing(model)
+        else environment_pairing_factors(
+            model, pretrained_config=layout_config, backend_families=backend_families
+        )
+    )
+    for factor in pairing_factors:
+        if factor.verdict == DIFFER:
+            if not pair_validation(model).warn(factor.message):
+                raise PDPairingError(factor.message)
+            if validation_warnings is not None:
+                validation_warnings.append(factor.message)
+
+
 async def _evaluate_pretrained_config_core(
     model: Union[Model, ModelSpec],
     workers: Optional[List[Worker]] = None,
     raise_raw: bool = False,
     *,
     backend_families: Optional[Mapping[str, str]] = None,
+    validation_warnings: Optional[List[str]] = None,
+    for_enqueue: bool = False,
 ) -> bool:
     original_meta = model.meta
     family = get_backend_family(model, backend_families)
@@ -2993,7 +3263,9 @@ async def _evaluate_pretrained_config_core(
         except Exception as e:
             if index_unavailable:
                 raise _unavailable_diffusers_metadata(type(e).__name__) from None
-            if isinstance(e, ValueError) and should_skip_architecture_check(effective):
+            if isinstance(e, ValueError) and (
+                not effective.backend or should_skip_architecture_check(effective)
+            ):
                 model.categories = model.categories or [CategoryEnum.LLM]
                 return True
             if raise_raw and isinstance(e, ValueError):
@@ -3003,27 +3275,11 @@ async def _evaluate_pretrained_config_core(
         architectures = getattr(pretrained_config, "architectures", []) or []
         if not architectures and index_unavailable:
             raise _unavailable_diffusers_metadata("missing architecture")
-        if (
-            not architectures
-            and not effective.backend_version
-            and not effective.image_name
-        ):
-            raise ValueError(f"Unrecognized architecture. {UNSUPPORTED_MODEL_REMEDY}")
 
+    _check_architecture(
+        model, effective, architectures, validation_warnings, for_enqueue=for_enqueue
+    )
     model_type = detect_model_type(architectures)
-
-    # An unselected backend leaves custom deployment options open during search.
-    # Apply the builtin architecture list only when vLLM is explicitly selected.
-    # TODO : Additional checks for unsupported architectures for other backends.
-    if (
-        effective.backend == BackendEnum.VLLM
-        and model_type == CategoryEnum.UNKNOWN
-        and not effective.backend_version
-        and not effective.image_name
-    ):
-        raise ValueError(
-            f"Unsupported architecture: {architectures}. {UNSUPPORTED_MODEL_REMEDY}"
-        )
 
     meta_modified = model.meta != original_meta
     if not model.meta and (known_meta := get_model_meta(pretrained_config)):
@@ -3033,26 +3289,23 @@ async def _evaluate_pretrained_config_core(
     layout_config = await pd_layout_config(
         model, pretrained_config, workers, backend_families=backend_families
     )
-    pairing_factors = (
-        []
-        if should_skip_model_evaluation(model.env)
-        else environment_pairing_factors(
-            model, pretrained_config=layout_config, backend_families=backend_families
-        )
-    )
-    pairing_error = next(
-        (factor.message for factor in pairing_factors if factor.verdict == DIFFER),
-        None,
-    )
-    if pairing_error:
-        raise PDPairingError(pairing_error)
+    _check_pairing_metadata(model, layout_config, backend_families, validation_warnings)
     meta_modified = (
         _record_pd_connector_variant(model, layout_config, architectures)
         or meta_modified
     )
 
     categories_modified = set_model_categories(model, model_type)
-    gpus_per_replica_modified = set_model_gpus_per_replica(model, backend_family=family)
+    try:
+        gpus_per_replica_modified = set_model_gpus_per_replica(
+            model, backend_family=family
+        )
+    except EngineCompatibilityError:
+        # MindIE parses engine rules while inferring a manual pool's width.
+        # Let its selector report the same retryable refusal as for automatic sizing.
+        if not for_enqueue or model.backend != BackendEnum.ASCEND_MINDIE:
+            raise
+        gpus_per_replica_modified = False
     return categories_modified or gpus_per_replica_modified or meta_modified
 
 
@@ -3072,7 +3325,7 @@ async def pd_layout_config(
     if not mode or (
         not mode.connector_variants
         and (
-            should_skip_model_evaluation(model.env)
+            skip_legacy_pairing(model)
             or not environment_pairing_needs_config(
                 model, backend_families=backend_families
             )
@@ -3220,7 +3473,7 @@ def should_skip_architecture_check(model: Model) -> bool:
 
     if (
         model.backend == BackendEnum.CUSTOM
-        or not is_built_in_backend(model.backend)
+        or (model.backend and not is_built_in_backend(model.backend))
         or model.backend_version
         or model.image_name
     ):

@@ -30,6 +30,7 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from gpustack.security import DEFAULT_JWT_TOKEN_EXPIRE_MINUTES
 from gpustack.utils import validators
+from gpustack.validation.scheduler import SchedulerValidation
 from gpustack.schemas.workers import (
     CPUInfo,
     FileSystemInfo,
@@ -168,6 +169,7 @@ class Config(WorkerConfig, BaseSettings):
         log_stream_timeout_seconds: Total timeout for live log requests to workers.
         force_auth_localhost: (Deprecated, no-op) Localhost callers are always authenticated.
                               Retained for backwards compatibility.
+        scheduler_validation: Optional server mandate for engine compatibility checks.
         disable_update_check: Disable update check.
         update_check_url: URL to check for updates.
         ota_server_url: URL of the OTA server the official content sources are read
@@ -287,6 +289,7 @@ class Config(WorkerConfig, BaseSettings):
     force_auth_localhost: Optional[bool] = None
     metrics_port: int = 10161
     disable_metrics: bool = False
+    scheduler_validation: Optional[SchedulerValidation] = None
     disable_update_check: bool = False
     disable_openapi_docs: bool = False
     update_check_url: Optional[str] = None
@@ -573,6 +576,13 @@ class Config(WorkerConfig, BaseSettings):
         self._derive_auth_cache_key = hmac.new(
             self.jwt_secret_key.encode(), b"gateway-auth-cache", hashlib.sha256
         ).hexdigest()
+
+    @field_validator("scheduler_validation", mode="before")
+    @classmethod
+    def _normalize_scheduler_validation(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
 
     @field_validator("trace_otlp_endpoint", "trace_advertise_endpoint")
     @classmethod

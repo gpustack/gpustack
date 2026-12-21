@@ -194,12 +194,29 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 
 | 变量                                            | 说明                                                                 | 默认值 | 适用对象 |
 | --------------------------------------------------- | --------------------------------------------------------------------------- | ------- | ---------- |
+| `GPUSTACK_SCHEDULER_VALIDATION` | 对所有部署强制使用 `strict` 或 `warn` 模式进行引擎兼容性检查。未设置服务器策略时，使用模型和角色各自的设置。 | (unset) | Server |
 | `GPUSTACK_SCHEDULER_SCALE_UP_PLACEMENT_MAX_SCORE`   | 调度器放置评分器使用的最高放置分数。                 | `100`   | Server     |
 | `GPUSTACK_SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE`    | 模型文件已存在时，叠加到放置分数上的最高本地性分数。 | `5`     | Server     |
 | `GPUSTACK_SCHEDULER_SCALE_DOWN_STATUS_MAX_SCORE`    | 缩容时，状态评分器的最大贡献分数（归一化后）。                 | `100`   | Server     |
 | `GPUSTACK_SCHEDULER_SCALE_DOWN_OFFLOAD_MAX_SCORE`   | 缩容时，卸载评分器的最大贡献分数（归一化后）。                | `10`    | Server     |
 | `GPUSTACK_SCHEDULER_SCALE_DOWN_PLACEMENT_MAX_SCORE` | 缩容时，放置评分器的最大贡献分数（归一化后）。              | `1`     | Server     |
 | `GPUSTACK_SCALING_SCHEDULER_INTERVAL`               | 定时扩缩容根据各时间窗口重新计算模型副本数的间隔，单位为秒。协调采用状态驱动方式，因此此值只限制跨过窗口边界后最长多久会被检测到，不影响正确性。最小有效值为 `1` 秒。 | `30`    | Server     |
+
+#### 引擎兼容性检查 { #engine-compatibility-checks }
+
+如果推理引擎支持某种配置，可以在模型或 `roles` 的某个角色中将 `scheduler_validation` 设为 `warn` 来尝试该配置。例如，支持补齐视觉注意力头数的引擎可能允许为具有 16 个视觉注意力头的模型设置 `--tensor-parallel-size=3`。GPUStack 会保留指定的并行度，并对不匹配的情况发出警告。自动选择 GPU 数量时，GPUStack 仍会寻找兼容的并行度。
+
+服务器选项 `--scheduler-validation` 优先于模型和角色的设置。环境变量为空或只含空白字符时，使用 YAML 中的值。若 YAML 中的值也为空，则不设置服务器策略。服务器策略生效期间，更新部署会保留已有的模型和角色设置，新部署不保存单独的设置。移除服务器策略后，未单独设置的角色会继承模型设置。将设置改为 `null` 即可清除。检查两个角色之间的兼容性时，只有双方都允许以警告方式继续，GPUStack 才会放行。
+
+如果服务器、模型和角色均未设置适用的策略，GPUStack 默认使用 `strict`。为保持向后兼容，GPUStack 会保留以下行为。
+
+- 即使预览提示架构无法识别或不受支持，调度器仍可将模型加入队列。显式设置 `strict` 会在入队时阻止这类模型。
+- `GPUSTACK_SKIP_MODEL_EVALUATION=1` 可跳过架构检查和 Prefill/Decode 兼容性检查。显式设置策略后，即使启用该变量，也会按策略执行这些检查。
+- 手动选择 GPU 时，`GPUSTACK_SKIP_GPU_COUNT_CHECK=1` 或 vLLM 的 `GPUSTACK_MANUAL_DP=1` 还可跳过最终的张量并行（TP）整除性检查。显式设置策略后，仍可豁免 GPU 数量检查，但在能够确定并行布局时会检查 TP 整除性。
+
+在 `strict` 模式下，手动选卡时，调度器仍可能允许单副本部署超出预估可用容量。在 `warn` 模式下，即使尚未产生引擎告警，调度器也会拒绝资源超额的放置方案。
+
+评估响应中的 `results[].validation_warnings` 列出了降级为警告的规则。继续前请检查 `compatible` 和 `error`。自动调度仍会检查 GPU 容量。两种模式都会检查预留端口、Worker 资格、权限、Rank 分配和必要的配置结构。引擎可能在启动时或角色间首次交换数据时拒绝这些参数。可通过实例的 `scheduler_validation_result` 查看调度时采用的模式和警告，通过引擎日志查看启动错误。
 
 #### 多角色组调度 { #multi-role-group-scheduling }
 
@@ -265,7 +282,7 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_MODEL_RAM_CLAIM`                                | 用户声明的模型 RAM 需求（单位为 Byte），供调度器进行容量规划。                                                                                                                                                                                                                         | (empty) | 模型          |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | 用户声明的模型 VRAM 需求（单位为 Byte），供调度器进行容量规划。                                                                                                                                                                                                                        | (empty) | 模型          |
 | `GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES`                 | 向请求体应用 Qwen3 reranker 模板。使用方法请参阅 https://huggingface.co/Qwen/Qwen3-Reranker-0.6B。                                                                                                                                                                                                    | (empty) | 模型          |
-| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | 在部署顶层 `env` 中设置非空值（例如 `1`），模型元数据评估出错时仍可继续预检。模型目录的规格可以提供该变量的默认值。预检照常校验输入，并在条件允许时估算资源需求。对于 PD，此设置还会跳过 P/D 配对检查和早期卡型检查。实际调度和启动时的检查照常执行。 | (empty) | 模型          |
+| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | 在部署顶层 `env` 中设置非空值（例如 `1`），模型元数据评估出错时仍可继续预检。模型目录的规格可以提供该变量的默认值。预检照常校验输入，并在条件允许时估算资源需求。对于 PD，此设置会跳过早期卡型检查，且仅在未设置校验策略时跳过 P/D 配对检查。实际调度和启动时的检查照常执行。 | (empty) | 模型          |
 | `GPUSTACK_MANUAL_DP` | GPUStack 2.3.1 之后新增。设为 `1`，可在新版 vLLM MP 部署中保留通过多个独立部署手动部署 DP 的方式。 | `0` | 模型 |
 | `GPUSTACK_SKIP_GPU_COUNT_CHECK`                           | 跳过“手动选择的 GPU 数量必须等于并行 world size（tp×pp×dp）”的验证。仅在手动选择 GPU 时生效，不影响自动调度。适用于并行参数有意不同于所选 GPU 数量的手动单节点部署。 | (empty) | 模型          |
 | `GPUSTACK_DISABLE_METRICS`                                | 禁用模型指标的暴露和采集。                                                                                                                                                                                                                                                                        | (empty) | 模型          |

@@ -1368,6 +1368,7 @@ async def test_manual_dp_candidate_preserves_partial_global_world(
 ):
     from unittest.mock import AsyncMock
     from types import SimpleNamespace
+    from gpustack.validation.scheduler import EngineValidation
     from tests.utils.model import make_model
 
     flag = {
@@ -1385,6 +1386,7 @@ async def test_manual_dp_candidate_preserves_partial_global_world(
     )
     selector = VLLMResourceFitSelector.__new__(VLLMResourceFitSelector)
     selector._model = model
+    selector._validation = EngineValidation.for_model(model)
     selector._backend_family = BackendEnum.VLLM
     selector._reserved_vram = 0
     selector._init_model_parameters = AsyncMock()

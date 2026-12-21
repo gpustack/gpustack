@@ -112,6 +112,8 @@ Bundles the pre-release schema changes for v2.4.0:
     not reversed by the downgrade: the previous release serves a LoRA route
     in either Org, and moving one back would put it outside the Org of the
     deployment it targets again.
+12. Nullable scheduler validation preference on models and the placement
+    decision on instances. Role preferences live in the roles JSON.
 
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
@@ -186,6 +188,8 @@ _JSON = sa.JSON(none_as_null=True)
 _VERSIONED_DEPLOYMENT_COLUMNS = (
     ('model_revisions', 'plan', _JSON),
     ('models', 'pd_revision_state', _JSON),
+    ('models', 'scheduler_validation', sa.String(6)),
+    ('model_instances', 'scheduler_validation_result', _JSON),
     ('model_instances', 'pd_revision_id', sa.Integer()),
     ('model_instances', 'adapter_state', _JSON),
     ('runner_override_entries', 'artifact', _JSON),
