@@ -31,7 +31,12 @@ def track_full_gc_duration(registry: CollectorRegistry) -> Iterator[None]:
             elapsed = perf_counter() - started
             started = None
             # GC can interrupt any thread while it holds a Prometheus lock.
-            loop.call_soon_threadsafe(duration.observe, elapsed)
+            try:
+                loop.call_soon_threadsafe(duration.observe, elapsed)
+            except RuntimeError:
+                # A collection on another thread can race with loop shutdown.
+                if not loop.is_closed():
+                    raise
 
     gc.callbacks.append(on_gc)
     try:
