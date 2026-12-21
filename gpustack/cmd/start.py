@@ -1,11 +1,13 @@
 import argparse
 import asyncio
+import gc
 import json
 import logging
 import multiprocessing
 import os
 import sys
-from typing import Any, Dict
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator
 
 import yaml
 
@@ -842,6 +844,36 @@ def run(args: argparse.Namespace):
         sys.exit(1)
 
 
+@contextmanager
+def server_gc_threshold() -> Iterator[None]:
+    """Apply an optional generation 2 threshold only in the server process."""
+    value = envs.SERVER_GC_THRESHOLD2
+    if value is None:
+        yield
+        return
+
+    original = gc.get_threshold()
+    try:
+        threshold = int(value)
+        if threshold <= 0:
+            raise ValueError
+        gc.set_threshold(original[0], original[1], threshold)
+    except (ValueError, OverflowError):
+        logger.warning(
+            "GPUSTACK_SERVER_GC_THRESHOLD2 must be a positive integer in range. "
+            "Keeping GC thresholds %s.",
+            original,
+        )
+        yield
+        return
+
+    try:
+        logger.info("Server GC thresholds: %s", gc.get_threshold())
+        yield
+    finally:
+        gc.set_threshold(*original)
+
+
 def run_server(cfg: Config):
     server = Server(
         config=cfg,
@@ -849,7 +881,8 @@ def run_server(cfg: Config):
     )
 
     try:
-        run_asyncio(server.start())
+        with server_gc_threshold():
+            run_asyncio(server.start())
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     except Exception:
