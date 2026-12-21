@@ -156,7 +156,11 @@ class McpServerController:
                     networking_api=self._networking_api,
                 )
                 await self._ensure_registries()
-                await self._ensure_transformer_rules(servers)
+                # A disabled server has no ingress, so it gets no credential
+                # rule either -- the same rule the per-server path applies.
+                await self._ensure_transformer_rules(
+                    [server for server in servers if server.enabled]
+                )
         except Exception as e:
             logger.warning("MCP server orphan cleanup failed: %s", e)
 

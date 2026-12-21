@@ -15,6 +15,7 @@ from gpustack.gateway.ext_auth import (
     route_policy_lists,
 )
 from gpustack.gateway.utils import (
+    _is_higress_annotation,
     generate_mcp_server_ingress,
     mcp_server_ingress_names_for_plugins,
     mcp_server_public_path,
@@ -122,6 +123,23 @@ def test_an_sse_server_rewrites_to_the_upstream_sse_path():
 def test_a_root_streamable_endpoint_needs_no_rewrite():
     ingress = _ingress(_server(endpoint_url="https://mcp.example.com"))
     assert "higress.io/rewrite-target" not in ingress.metadata.annotations
+
+
+@pytest.mark.parametrize(
+    "key,expected",
+    [
+        ("higress.io/rewrite-target", True),
+        ("higress.io", True),
+        ("higress.io.evil.example/rewrite-target", False),
+        ("x-higress.io/rewrite-target", False),
+        ("kubectl.kubernetes.io/last-applied-configuration", False),
+    ],
+)
+def test_higress_annotations_are_matched_by_domain(key, expected):
+    """The rewrite keeps and removes only Higress' own annotations, matched by
+    the exact domain before the first ``/`` -- a plain prefix test would also
+    treat ``higress.io.evil.example`` as Higress'."""
+    assert _is_higress_annotation(key) is expected
 
 
 def test_an_explicit_upstream_path_wins():
