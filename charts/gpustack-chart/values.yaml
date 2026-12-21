@@ -362,6 +362,7 @@ worker:
   #   metax     - MetaX GPU; mounts /opt/mxdriver and /opt/maca
   #   iluvatar  - Iluvatar GPU; mounts /usr/local/corex
   #   cambricon - Cambricon MLU; mounts /usr/bin/cnmon and /usr/local/neuware
+  #   denglin   - Denglin GPU; sets runtimeClassName to "dlrt"
   #   thead     - T-Head PPU; mounts /usr/local/PPU_SDK
   #
   # A CPU worker DaemonSet (`<release>-worker`) is rendered alongside these

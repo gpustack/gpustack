@@ -149,8 +149,7 @@ helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
   --set 'worker.gpuVendors={nvidia}'
 ```
 
-Desteklenen `worker.gpuVendors` değerleri: `nvidia`, `mthreads`, `amd`, `ascend`, `hygon`, `metax`, `iluvatar`, `cambricon`, `thead`.
-
+Desteklenen `worker.gpuVendors` değerleri: `nvidia`, `mthreads`, `amd`, `ascend`, `hygon`, `metax`, `iluvatar`, `cambricon`, `denglin`, `thead`.
 !!! note
 
     Her GPU DaemonSet, Node feature Discovery tarafından tanıtılan otomatik bir PCI varlığı `nodeSelector` etiketi (örneğin NVIDIA için `feature.node.kubernetes.io/pci-10de.present: "true"`) alır. Kümede **NFD kurulmalıdır**, aksi takdirde hiçbir düğüm gerekli etiketleri taşımaz ve tüm çalışan bölmeleri `Pending` kalır.

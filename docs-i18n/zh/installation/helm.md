@@ -145,8 +145,7 @@ helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
   --set 'worker.gpuVendors={nvidia}'
 ```
 
-支持的 `worker.gpuVendors` 值：`nvidia`、`mthreads`、`amd`、`ascend`、`hygon`、`metax`、`iluvatar`、`cambricon`、`thead`。
-
+支持的 `worker.gpuVendors` 值：`nvidia`、`mthreads`、`amd`、`ascend`、`hygon`、`metax`、`iluvatar`、`cambricon`、`denglin`、`thead`。
 !!! note
 
     每个 GPU DaemonSet 都会自动获得 Node Feature Discovery 上报的 PCI 设备存在性 `nodeSelector` 标签，例如 NVIDIA 对应 `feature.node.kubernetes.io/pci-10de.present: "true"`。集群中**必须安装 NFD**，否则没有节点包含所需标签，所有 Worker Pod 都会停留在 `Pending`。

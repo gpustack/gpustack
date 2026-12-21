@@ -149,8 +149,7 @@ helm install gpustack oci://registry-1.docker.io/gpustack/gpustack-chart \
   --set 'worker.gpuVendors={nvidia}'
 ```
 
-`worker.gpuVendors` の対応値：`nvidia`、`mthreads`、`amd`、`ascend`、`hygon`、`metax`、`iluvatar`、`cambricon`、`thead`。
-
+`worker.gpuVendors` の対応値：`nvidia`、`mthreads`、`amd`、`ascend`、`hygon`、`metax`、`iluvatar`、`cambricon`、`denglin`、`thead`。
 !!! note
 
     各 GPU DaemonSet には、Node Feature Discovery が通知する PCI デバイス存在確認用の `nodeSelector` ラベル（NVIDIA では `feature.node.kubernetes.io/pci-10de.present: "true"` など）が自動付与されます。クラスターに **NFD が必要です**。ない場合は必要なラベルを持つノードがなく、すべてのワーカー Pod が `Pending` のままになります。

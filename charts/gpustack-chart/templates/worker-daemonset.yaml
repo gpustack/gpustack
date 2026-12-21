@@ -351,6 +351,16 @@ spec:
       dnsPolicy: ClusterFirstWithHostNet
       {{- if or (eq $w.runtime "nvidia") (eq $w.runtime "mthreads") }}
       runtimeClassName: {{ $w.runtime }}
+      {{- else if eq $w.runtime "denglin" }}
+      {{- /*
+        Denglin's container runtime handler is registered as the dlrt class — the
+        operator's vendor identity names it that way — and it injects the node's
+        DLML (libdlml.so) into every pod naming the class, the same injection
+        the operator's denglin device manager relies on. The worker pod needs
+        that injection to load the detector, so the vendor carries a runtime
+        class instead of the hostPath library mounts every other vendor has.
+      */}}
+      runtimeClassName: dlrt
       {{- end }}
   updateStrategy:
     rollingUpdate:
