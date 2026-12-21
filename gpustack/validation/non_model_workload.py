@@ -34,7 +34,7 @@ def validate_non_model_workload(model: ModelSpecBase) -> None:
             "deployment with an explicit image and command."
         )
     if model.backend == BackendEnum.CUSTOM and (
-        not model.image_name or not model.run_command
+        not (model.image_name or "").strip() or not (model.run_command or "").strip()
     ):
         raise ValueError(
             f"{NON_MODEL_WORKLOAD_ENV} requires both image_name and run_command "
