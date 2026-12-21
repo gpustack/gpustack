@@ -32,7 +32,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
 import httpx
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from gpustack_runtime.detector import ManufacturerEnum
 
 from gpustack.config.config import get_global_config
@@ -87,16 +87,27 @@ status_mapping = {
     "failed": InstanceState.FAILED,
 }
 
+# Headers that carry the caller's own credentials in a proxied request.
+CALLER_CREDENTIAL_HEADERS = (
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-api-key",
+)
+
 # States an instance can no longer leave for ``running``.
 TERMINAL_STATES = (InstanceState.FAILED, InstanceState.TERMINATED)
 
 
 def to_instance_state(status: Optional[str], is_terminal: bool) -> InstanceState:
+    """``isTerminal`` outranks the status text: an instance the API calls terminal
+    never becomes a live state, whatever else the status says. ``failed`` stays
+    ``FAILED`` so that the reason is not lost."""
     mapped = status_mapping.get(status or "")
+    if is_terminal:
+        return mapped if mapped in TERMINAL_STATES else InstanceState.TERMINATED
     if mapped is not None:
         return mapped
-    if is_terminal:
-        return InstanceState.TERMINATED
     return InstanceState.UNKNOWN
 
 
@@ -161,6 +172,14 @@ class Instance(_Model):
     failure: Optional[Failure] = None
 
 
+# ``unusable_response`` is raised by this client, for a success it cannot read.
+OUTCOME_UNKNOWN_CODES = (
+    "operation_outcome_unknown",
+    "request_in_progress",
+    "unusable_response",
+)
+
+
 class FluenceAPIError(Exception):
     """Raised when the API answers with an error or cannot be reached."""
 
@@ -169,14 +188,15 @@ class FluenceAPIError(Exception):
         message: str,
         status_code: Optional[int] = None,
         code: Optional[str] = None,
-        payload: Optional[Any] = None,
         retry_after: Optional[str] = None,
     ):
-        super().__init__(message, status_code, code, payload, retry_after)
+        # The response body is not kept: it is server-controlled text that can
+        # echo the request, API key included, and ``Exception.args`` is what
+        # repr() and any serialization of the error would carry.
+        super().__init__(message, status_code, code, retry_after)
         self.status_code = status_code
         self.code = code
         self.message = message
-        self.payload = payload
         self.retry_after = retry_after
 
     def __str__(self) -> str:
@@ -196,7 +216,7 @@ class FluenceAPIError(Exception):
         return (
             self.status_code is None
             or self.status_code >= 500
-            or self.code in ("operation_outcome_unknown", "request_in_progress")
+            or self.code in OUTCOME_UNKNOWN_CODES
         )
 
 
@@ -267,18 +287,19 @@ class FluenceClient:
             raise FluenceAPIError(
                 self._redact(str(message)),
                 status_code=response.status_code,
-                code=code,
-                payload=body,
+                code=self._redact(str(code)) if code is not None else None,
                 retry_after=response.headers.get("Retry-After"),
             )
         if method == "DELETE" and not response.content:
             # A delete may answer 204 with nothing to parse.
             return {}
         if not isinstance(body, dict):
+            # A success the client cannot read says nothing about what the
+            # server did, so a create that gets here has to be looked up by key.
             raise FluenceAPIError(
                 f"Unexpected response body from {method} {url}",
                 status_code=response.status_code,
-                payload=body,
+                code="unusable_response",
             )
         return body
 
@@ -337,7 +358,15 @@ class FluenceClient:
             json=body,
             headers={"Idempotency-Key": idempotency_key},
         )
-        return Instance(**data)
+        try:
+            return Instance(**data)
+        except (ValidationError, TypeError) as e:
+            raise FluenceAPIError(
+                "Fluence accepted the create but the instance in the response "
+                f"could not be read ({type(e).__name__})",
+                status_code=200,
+                code="unusable_response",
+            ) from None
 
     async def get_instance(self, instance_id: str) -> Instance:
         return Instance(**await self._request("GET", f"/instances/{instance_id}"))
@@ -356,7 +385,15 @@ class FluenceClient:
             if e.status_code == 404:
                 return None
             raise
-        return Instance(**data)
+        try:
+            return Instance(**data)
+        except (ValidationError, TypeError) as e:
+            raise FluenceAPIError(
+                "The instance in the lookup response could not be read "
+                f"({type(e).__name__})",
+                status_code=200,
+                code="unusable_response",
+            ) from None
 
     async def delete_instance(self, instance_id: str) -> None:
         """End an instance and stop its billing. Repeats are harmless: an
@@ -599,9 +636,9 @@ class FluenceProviderClient(ProviderClientBase):
     ) -> CloudInstance:
         for _ in range(limit):
             instance = await self.get_instance(external_id)
+            _raise_if_terminal(external_id, instance)
             if instance and instance.status == InstanceState.RUNNING:
                 return instance
-            _raise_if_terminal(external_id, instance)
             await asyncio.sleep(backoff)
         raise TimeoutError(
             f"Fluence instance {external_id} did not start within {limit} retries"
@@ -612,9 +649,9 @@ class FluenceProviderClient(ProviderClientBase):
     ) -> CloudInstance:
         for _ in range(limit):
             instance = await self.get_instance(external_id)
+            _raise_if_terminal(external_id, instance)
             if instance and instance.ip_address:
                 return instance
-            _raise_if_terminal(external_id, instance)
             await asyncio.sleep(backoff)
         raise TimeoutError(
             f"Fluence instance {external_id} did not acquire an address within {limit} retries"
@@ -683,6 +720,11 @@ class FluenceProviderClient(ProviderClientBase):
 
     @classmethod
     def process_header(cls, ak: str, sk: str, options: dict, headers: dict) -> dict:
+        # The caller authenticated to GPUStack, not to Fluence, so none of its
+        # credentials go upstream; only the provider key does.
+        for name in list(headers):
+            if name.lower() in CALLER_CREDENTIAL_HEADERS:
+                del headers[name]
         headers["X-API-KEY"] = sk
         return headers
 
