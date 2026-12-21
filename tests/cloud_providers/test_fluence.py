@@ -1155,3 +1155,139 @@ async def test_every_ubuntu_or_debian_offer_image_stays_within_the_script_limit(
             continue
         script = await format_user_data(os_image)
         assert len(script.encode()) <= limit, os_image
+
+
+# --------------------------------------------------------------------------
+# review follow-ups: terminal flag, payload retention, caller credentials,
+# unreadable successes
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", ["pending", "provisioning", "running", "updating"])
+def test_terminal_flag_outranks_a_live_status(status):
+    assert to_instance_state(status, True) == InstanceState.TERMINATED
+
+
+def test_terminal_flag_keeps_failed_and_ended_apart():
+    assert to_instance_state("failed", True) == InstanceState.FAILED
+    assert to_instance_state("ended", True) == InstanceState.TERMINATED
+
+
+@pytest.mark.asyncio
+async def test_create_rejects_a_live_status_flagged_terminal():
+    api = Api(
+        create_routes(
+            create=(201, {**fixture("instance_provisioning"), "isTerminal": True})
+        )
+    )
+
+    with pytest.raises(InstanceProvisioningFailed):
+        await provider_for(api).create_instance(create_request())
+
+
+@pytest.mark.asyncio
+async def test_wait_for_public_ip_refuses_a_terminal_instance_that_has_an_address(
+    no_sleep,
+):
+    ended = {**fixture("instance_running"), "status": "ended", "isTerminal": True}
+    assert ended["connection"]["host"]
+    api = Api(instance_route(ended))
+
+    with pytest.raises(InstanceProvisioningFailed):
+        await provider_for(api).wait_for_public_ip(INSTANCE_ID)
+
+
+@pytest.mark.asyncio
+async def test_wait_for_started_refuses_a_running_status_flagged_terminal(no_sleep):
+    api = Api(instance_route({**fixture("instance_running"), "isTerminal": True}))
+
+    with pytest.raises(InstanceProvisioningFailed):
+        await provider_for(api).wait_for_started(INSTANCE_ID)
+
+
+@pytest.mark.asyncio
+async def test_error_does_not_retain_a_body_that_echoes_the_api_key():
+    api = Api(
+        {
+            ("GET", f"/instances/{INSTANCE_ID}"): (
+                401,
+                {"code": "unauthorized", "error": "denied", "echo": {"key": KEY}},
+            )
+        }
+    )
+
+    with pytest.raises(FluenceAPIError) as caught:
+        await client_for(api).get_instance(INSTANCE_ID)
+
+    error = caught.value
+    assert not hasattr(error, "payload")
+    for text in (str(error), repr(error), repr(error.args), pickle.dumps(error).hex()):
+        assert KEY not in text
+    assert KEY.encode().hex() not in pickle.dumps(error).hex()
+
+
+@pytest.mark.asyncio
+async def test_error_code_is_redacted_too():
+    api = Api(
+        {
+            ("GET", f"/instances/{INSTANCE_ID}"): (
+                400,
+                {"code": f"bad_{KEY}", "error": "denied"},
+            )
+        }
+    )
+
+    with pytest.raises(FluenceAPIError) as caught:
+        await client_for(api).get_instance(INSTANCE_ID)
+
+    assert KEY not in repr(caught.value) and KEY not in str(caught.value.code)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["Authorization", "authorization", "PROXY-AUTHORIZATION", "Cookie", "x-api-key"],
+)
+def test_process_header_drops_the_callers_credentials(name):
+    headers = FluenceProviderClient.process_header(
+        "ignored",
+        KEY,
+        {},
+        {name: "Bearer gpustack-token", "Accept": "application/json"},
+    )
+
+    assert headers == {"Accept": "application/json", "X-API-KEY": KEY}
+
+
+@pytest.mark.parametrize(
+    "create",
+    [
+        (201, None),
+        (201, ["not", "an", "object"]),
+        (201, {"status": "provisioning"}),
+        (200, {"id": None}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_unreadable_success_is_recovered_by_key(create):
+    """A 2xx the client cannot use may still have rented a VM, so it is looked up."""
+    api = Api(
+        {
+            **create_routes(create=create),
+            ("GET", "/instances/by-idempotency-key"): (
+                200,
+                fixture("instance_provisioning"),
+            ),
+        }
+    )
+
+    external_id = await provider_for(api).create_instance(create_request())
+
+    assert external_id == fixture("instance_provisioning")["id"]
+    assert len(api.made("POST", "/instances")) == 1
+    assert len(api.made("GET", "/instances/by-idempotency-key")) == 1
+
+
+def test_unusable_response_counts_as_an_unknown_outcome():
+    error = FluenceAPIError("m", status_code=200, code="unusable_response")
+
+    assert error.outcome_unknown is True
