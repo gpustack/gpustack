@@ -230,6 +230,12 @@ class TestGpuVendors:
         )
         assert values["worker"]["gpuVendors"] == ["intel", "nvidia"]
 
+    def test_chart_unsupported_vendor_is_not_a_vendor(self):
+        values = build_chart_values(
+            config(runtimes=[ManufacturerEnum.NVIDIA, ManufacturerEnum.DENGLIN])
+        )
+        assert values["worker"]["gpuVendors"] == ["nvidia"]
+
     def test_selection_order_does_not_change_the_values(self):
         one = build_chart_values(
             config(runtimes=[ManufacturerEnum.NVIDIA, ManufacturerEnum.AMD])

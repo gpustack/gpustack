@@ -189,6 +189,7 @@ _VERSIONED_DEPLOYMENT_COLUMNS = (
     ('model_revisions', 'plan', _JSON),
     ('models', 'pd_revision_state', _JSON),
     ('models', 'scheduler_validation', sa.String(6)),
+    ('models', 'volume_mounts', _JSON),
     ('model_instances', 'scheduler_validation_result', _JSON),
     ('model_instances', 'pd_revision_id', sa.Integer()),
     ('model_instances', 'adapter_state', _JSON),

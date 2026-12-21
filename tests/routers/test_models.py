@@ -458,10 +458,11 @@ async def _capture_update_patch(
     ctx = _ctx(CUSTOM_ORG_ID)
     if worker:
         ctx.user.kind = PrincipalType.SYSTEM
+        ctx.user.worker = MagicMock(cluster_id=model.cluster_id)
         await models_route.save_model_update(session, ctx, model, model_in)
     else:
         await _apply_model_update(session, ctx, model, model_in)
-    return captured["source"]
+    return captured.get("source")
 
 
 def _scaling_schedule(enabled=True, baseline=1):
@@ -1197,6 +1198,7 @@ def test_entry_fields_are_pinned():
         "native_anthropic_api",
         "request_priority_mode",
         "env",
+        "volume_mounts",
         "restart_on_error",
         "distributable",
         "extended_kv_cache",
@@ -2757,6 +2759,7 @@ async def test_unbound_worker_model_echo_preserves_validation_preferences(
     echo = ModelUpdate.model_validate(
         {
             **model.model_dump(),
+            "meta": {"max_model_len": 8192},
             "scheduler_validation": None,
             "roles": [{"name": "prefill", "scheduler_validation": "warn"}],
         }
@@ -2764,5 +2767,6 @@ async def test_unbound_worker_model_echo_preserves_validation_preferences(
     monkeypatch.setattr(models_route, "validate_model_in", AsyncMock(return_value={}))
     monkeypatch.setattr(config, "scheduler_validation", None)
     patch = await _capture_update_patch(monkeypatch, model, echo, worker=True)
-    assert patch.scheduler_validation == "warn"
-    assert patch.roles[0].scheduler_validation == "strict"
+    assert patch == {"meta": {"max_model_len": 8192}}
+    assert model.scheduler_validation == "warn"
+    assert model.roles[0].scheduler_validation == "strict"

@@ -372,6 +372,12 @@ For full list of supported parameters, please refer to the [Inference Backends](
 
 Environment variables used when running the model. These variables are passed to the backend process at startup.
 
+### Volume Mounts
+
+!!! warning
+
+    Before configuring `volume_mounts`, upgrade every Worker that can run the deployment to the same version as the Server. Older Workers may silently ignore mounts and write data to temporary container storage. Removing the container can then delete that data.
+
 ### LoRA Adapters
 
 LoRA (Low-Rank Adaptation) is a parameter-efficient fine-tuning method that adapts a base model to a specific domain by loading small adapter files instead of retraining the full weights. GPUStack lets you mount multiple LoRA adapters on a single deployed base LLM and automatically creates one Model Route per adapter.

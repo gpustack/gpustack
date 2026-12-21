@@ -313,6 +313,7 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
         ("workers", "gpu_device_configs"): "JSON",
         ("models", "pd_revision_state"): "JSON",
         ("models", "scheduler_validation"): "VARCHAR(6)",
+        ("models", "volume_mounts"): "JSON",
         ("model_instances", "scheduler_validation_result"): "JSON",
         ("model_instances", "pd_revision_id"): "INTEGER",
         ("model_revisions", "plan"): "JSON",

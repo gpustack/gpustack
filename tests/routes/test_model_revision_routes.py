@@ -686,12 +686,19 @@ async def test_worker_runtime_write_does_not_create_history(
     setup, save_boundary, monkeypatch
 ):
     setup.ctx.user.kind = PrincipalType.SYSTEM
+    setup.ctx.user.worker = SimpleNamespace(id=5, cluster_id=setup.model.cluster_id)
+    save_boundary.meta = {"max_model_len": 8192}
+    service = SimpleNamespace(update=AsyncMock())
+    monkeypatch.setattr(model_routes, "ModelService", lambda session: service)
     projection = AsyncMock(
         side_effect=AssertionError("runtime writes need no snapshot")
     )
     monkeypatch.setattr(model_routes, "deployment_spec", projection)
     await model_routes.save_model_update(
         setup.session, setup.ctx, setup.model, save_boundary
+    )
+    service.update.assert_awaited_once_with(
+        setup.model, {"meta": save_boundary.meta}, auto_commit=False
     )
     model_routes.ensure_baseline.assert_not_awaited()
     model_routes.record_update.assert_not_awaited()

@@ -18,6 +18,7 @@ from gpustack_runtime.deployer import (
     ContainerResources,
     ContainerMount,
     ContainerMountModeEnum,
+    ContainerMountVolume,
     ContainerPort,
 )
 from gpustack_runtime.deployer.__utils__ import compare_versions
@@ -1728,30 +1729,78 @@ class InferenceServer(ABC):
     def _get_configured_mounts(self) -> List[ContainerMount]:
         """
         Get the volume mounts for the model instance.
-        If runtime mirrored deployment is enabled, no mounts will be set up.
+        If runtime mirrored deployment is enabled, the automatic model directory
+        mount is skipped while explicit deployment and PD recipe mounts remain.
 
         Returns:
             A list of ContainerMount objects for the model instance.
         """
+        import posixpath
+        from gpustack.schemas.models import VolumeMountTypeEnum
+
         mounts: List[ContainerMount] = []
+        declared = set()
+        declared_explicit = set()
+
+        # Deployment-level (or role-overridden) mounts apply even under mirrored
+        # deployment and take precedence over automatic mounts at the same path.
+        for vm in getattr(self._model, "volume_mounts", None) or []:
+            mode = (
+                ContainerMountModeEnum.ROX
+                if vm.read_only
+                else ContainerMountModeEnum.RWX
+            )
+            target = posixpath.normpath(vm.mount_path)
+            if vm.type == VolumeMountTypeEnum.PVC:
+                mounts.append(
+                    ContainerMount(
+                        path=vm.mount_path,
+                        mode=mode,
+                        volume=ContainerMountVolume(claim_name=vm.claim_name),
+                        subpath=vm.sub_path,
+                    ),
+                )
+            else:
+                mounts.append(
+                    ContainerMount(
+                        path=vm.mount_path,
+                        mode=mode,
+                        volume=ContainerMountVolume(host_path=vm.host_path),
+                    ),
+                )
+            declared.add(target)
+            declared_explicit.add(target)
+
+        pd_injection = self._pd_injection()
+        if declared_explicit and pd_injection and pd_injection.host_files:
+            from gpustack.validation.volume_mounts import (
+                validate_mount_host_file_collisions,
+            )
+
+            validate_mount_host_file_collisions(
+                list(declared_explicit),
+                pd_injection.host_files,
+            )
+
         if (
             self._model_path
             and not runtime_envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT
         ):
-            model_dir = os.path.dirname(self._model_path)
-            mounts.append(
-                ContainerMount(
-                    path=model_dir,
-                ),
-            )
+            model_dir = posixpath.normpath(os.path.dirname(self._model_path))
+            if model_dir not in declared:
+                mounts.append(
+                    ContainerMount(
+                        path=model_dir,
+                    ),
+                )
+                declared.add(model_dir)
 
         # Recipe directories are required even when the worker's own mounts
         # are mirrored. Explicit mounts take precedence over mirrored mounts.
-        pd_injection = self._pd_injection()
         if pd_injection and pd_injection.host_mounts:
-            declared = {m.path for m in mounts}
             for path in pd_injection.host_mounts:
-                if path in declared:
+                norm_path = posixpath.normpath(path)
+                if norm_path in declared:
                     continue
                 mounts.append(
                     ContainerMount(
@@ -1759,6 +1808,7 @@ class InferenceServer(ABC):
                         mode=ContainerMountModeEnum.ROX,
                     ),
                 )
+                declared.add(norm_path)
         return mounts
 
     def _get_configured_files(self) -> List[ContainerFile]:

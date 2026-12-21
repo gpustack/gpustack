@@ -2528,6 +2528,9 @@ async def model_spec_digest(
             # reaches the engine's command -- the worker starts it on
             # priority scheduling -- and belongs in the digest.
             continue
+        if field == "volume_mounts" and not value:
+            # Empty mounts leave the deployment digest unchanged on upgrade.
+            continue
         if field == "backend_version" and backend_version is not _UNSET:
             value = backend_version
         if field == "roles":

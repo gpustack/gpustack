@@ -27,6 +27,9 @@ from gpustack.server.pd.mode_resolver import (
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.server.pd.plan_commit import pd_commit_context
 from gpustack.validation.pd.common import effective_model_spec
+from gpustack.validation.volume_mounts import (
+    apply_pd_resolution_volume_mount_validation,
+)
 
 router = APIRouter()
 recipe_router = APIRouter()
@@ -96,6 +99,12 @@ async def resolve_pd_deployment(
         owner_principal_id=owner_id,
         cluster_id=cluster_id,
         **resolve_options,
+    )
+    apply_pd_resolution_volume_mount_validation(
+        resolution,
+        deployment,
+        cluster=cluster,
+        require_cluster=True,
     )
     resolution.can_commit = resolution_can_commit(resolution)
     if resolution.can_commit:

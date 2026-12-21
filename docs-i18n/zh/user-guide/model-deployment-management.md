@@ -376,6 +376,12 @@ GPUStack 支持针对模型部署进行定制配置。
 
 运行模型时使用的环境变量，在启动时传递给后端进程。
 
+### 卷挂载 { #volume-mounts }
+
+!!! warning
+
+    配置 `volume_mounts` 前，请将所有可能运行该部署的 Worker 升级到与 Server 相同的版本。旧版 Worker 可能在没有提示的情况下忽略挂载配置，将数据写入容器的临时存储。删除容器时，这些数据可能会丢失。
+
 ### LoRA 适配器 { #lora-adapters }
 
 LoRA（Low-Rank Adaptation）是一种参数高效微调方法，通过加载小型适配器文件，使基础模型适应特定领域，而无需重新训练全部权重。GPUStack 支持在单个已部署的基础 LLM 上挂载多个 LoRA 适配器，并自动为每个适配器创建一个模型路由。
