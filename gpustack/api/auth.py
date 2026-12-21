@@ -7,6 +7,7 @@ import ipaddress
 import logging
 from fastapi import Depends, Request, WebSocket
 from starlette.datastructures import Headers
+from starlette.types import Scope
 from gpustack.config.config import Config, get_global_config
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.server.db import async_session
@@ -76,6 +77,7 @@ SSO_LOGIN_COOKIE_NAME = "gpustack_sso_login"
 SYSTEM_USER_PREFIX = "system/"
 SYSTEM_WORKER_USER_PREFIX = "system/worker/"
 GATEWAY_AUTH_TOKEN_HEADER = "X-GPUStack-Auth-Token"
+GATEWAY_HOP_HEADER = "X-GPUStack-Gateway-Hop"
 # Identity the gateway plugin says it has already verified locally, sent
 # *instead of* the credential. Both are request headers a client must never be
 # able to set: the transformer plugin strips them at priority 810, before
@@ -150,6 +152,15 @@ def gateway_token_auth(
     cfg: Config = request.app.state.server_config
     if token != cfg.get_derived_gateway_token():
         raise UnauthorizedException(message="Invalid gateway token")
+
+
+def is_trusted_gateway_hop(scope: Scope, cfg: Config) -> bool:
+    """Return whether exactly one valid tracing-only hop marker is present."""
+    values = Headers(scope=scope).getlist(GATEWAY_HOP_HEADER)
+    if len(values) != 1 or not values[0]:
+        return False
+    expected = cfg.get_derived_gateway_hop_marker()
+    return hmac.compare_digest(values[0].encode("utf-8"), expected.encode("utf-8"))
 
 
 def client_ip_getter(request: Request) -> str:

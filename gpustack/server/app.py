@@ -56,9 +56,13 @@ def _tempo_http_client(directory: Optional[str] = None) -> aiohttp.ClientSession
 def create_app(cfg: Config) -> FastAPI:
     native_inference = cfg.gateway_mode == GatewayModeEnum.disabled
     log_access = log_export_configured(cfg)
-    inference_access_enabled = native_inference and bool(
+    native_inference_access = native_inference and bool(
         cfg.effective_trace_otlp_endpoint or log_access
     )
+    gateway_inference_tracing = not native_inference and bool(
+        cfg.effective_trace_otlp_endpoint
+    )
+    inference_access_enabled = native_inference_access or gateway_inference_tracing
     assistant_mcp = AssistantMCP(cfg)
 
     @asynccontextmanager
@@ -101,7 +105,7 @@ def create_app(cfg: Config) -> FastAPI:
                 async with (
                     assistant_mcp.run(),
                     inference_tracing(
-                        cfg.effective_trace_otlp_endpoint if native_inference else None,
+                        cfg.effective_trace_otlp_endpoint,
                         "server",
                         tls_dir=cfg.get_trace_tls_dir(),
                     ) as tracer,
@@ -157,7 +161,7 @@ def create_app(cfg: Config) -> FastAPI:
             allow_headers=cfg.allow_headers,
             expose_headers=(
                 [middlewares.GPUSTACK_REQUEST_ID_HEADER]
-                if inference_access_enabled
+                if native_inference_access
                 else []
             ),
         )
@@ -169,10 +173,17 @@ def create_app(cfg: Config) -> FastAPI:
                 for route in inference_router.routes
                 if "POST" in route.methods
             },
-            log_access=log_access,
+            log_access=log_access if native_inference else False,
+            gateway_downstream=not native_inference,
         )
     app.include_router(api_router)
     _load_extension_plugins(app, cfg)
+    if not native_inference:
+        # Starlette's last-added middleware is outermost. Added after the
+        # extension plugins, which may add middleware of their own, so marker
+        # trust is decided and the header removed before every other server
+        # path.
+        app.add_middleware(middlewares.GatewayHopMiddleware, cfg=cfg)
     exceptions.register_handlers(app)
 
     app.state.jwt_manager = JWTManager(

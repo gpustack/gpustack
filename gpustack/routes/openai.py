@@ -273,11 +273,7 @@ async def _capture_image_request_params(
 async def _attribute_unavailable_route(
     model_route_service: ModelRouteService, model_route: ModelRoute
 ) -> None:
-    """Attribute a native-inference outage when its route has one local model.
-
-    The native inference tracer is active only when gateway mode is disabled;
-    in gateway modes the span is not recording and this helper does nothing.
-    """
+    """Attribute an unavailable route when it has exactly one local model."""
     span = current_inference_span()
     if not span.is_recording() or getattr(model_route, "deleted_at", None) is not None:
         return
@@ -779,6 +775,7 @@ def filter_headers(headers, *, internal_inference: bool = False):
         "authorization",
         "x-api-key",
         "cookie",
+        "x-gpustack-gateway-hop",
     }
     if not internal_inference:
         # The Worker leg gets its trace context from the platform.

@@ -9225,9 +9225,10 @@ class ModelRouteTargetController:
             # UPDATED is skipped — it cannot change the resolved target set.
             if event.type in (EventType.CREATED, EventType.DELETED):
                 route_service = ModelRouteService(session=session)
-                await delete_cache_by_key(
-                    route_service.get_live_target_model_ids, target.route_id
-                )
+                if target.route_id is not None:
+                    await delete_cache_by_key(
+                        route_service.get_live_target_model_ids, target.route_id
+                    )
                 route_name = target.route_name
                 if route_name:
                     names = await collect_route_cache_names(

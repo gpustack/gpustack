@@ -319,6 +319,9 @@ def test_transformer_plugin_fallback_path_req_rules():
     cfg = MagicMock()
     cfg.gateway_plugin = {}
     cfg.gateway_plugin_server_url = "http://127.0.0.1"
+    cfg.get_namespace.return_value = "higress-system"
+    cfg.gateway_namespace = "higress-system"
+    cfg.get_derived_gateway_hop_marker.return_value = "gateway-hop-marker"
     _, spec = transformer_plugin(cfg)
     rules = spec.defaultConfig["reqRules"]
 
