@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=../schema.json
+- backend: vLLM
+  quantization: int8
+  hardware:
+  - ascend_910c
+  gpu_count: 16
+  backend_parameters:
+  - --tensor-parallel-size=4
+  - --data-parallel-size=4
+  - --enable-expert-parallel
+  - --quantization=ascend
+  - --attention_config.indexer_kv_dtype=int8
+  - --block-size=32
+  - --max-model-len=131072
+  - --max-num-seqs=32
+  - --max-num-batched-tokens=8192
+  - --gpu-memory-utilization=0.9
+  - --tokenizer-mode=deepseek_v4
+  - --enable-auto-tool-choice
+  - --tool-call-parser=deepseek_v4
+  - --reasoning-parser=deepseek_v4
+  env:
+    HCCL_BUFFSIZE: '1024'
+    HCCL_OP_EXPANSION_MODE: AIV
+    PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
