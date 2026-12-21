@@ -155,7 +155,7 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
   --set 'worker.gpuVendors={nvidia}'
 ```
 
-Desteklenen `worker.gpuVendors` değerleri: `nvidia`, `mthreads`, `amd`, `ascend`, `hygon`, `metax`, `iluvatar`, `cambricon`, `thead`, `intel`.
+Desteklenen `worker.gpuVendors` değerleri: `nvidia`, `mthreads`, `amd`, `ascend`, `hygon`, `metax`, `iluvatar`, `cambricon`, `denglin`, `thead`, `intel`.
 
 !!! note
 
