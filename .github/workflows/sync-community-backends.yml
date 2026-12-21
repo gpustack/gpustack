@@ -33,6 +33,32 @@ jobs:
         run: |
           python -m pip install PyYAML==6.0.3
           python -I scripts/bundle.py
+      - name: Verify every backend was bundled
+        id: verify
+        run: |
+          python -I - <<'PY'
+          from pathlib import Path
+          import yaml
+
+          # A bundler can skip an unreadable spec and still exit successfully.
+          # Compare with this checkout so intentional directory removals are valid.
+          ignored = {"dist", "scripts", "__pycache__"}
+          expected = []
+          for path in Path(".").iterdir():
+              if not path.is_dir() or path.name.startswith(".") or path.name in ignored:
+                  continue
+              source = path / "spec.yaml"
+              with source.open() as stream:
+                  spec = yaml.safe_load(stream)
+              if not isinstance(spec, dict) or not spec.get("backend_name"):
+                  raise SystemExit(f"Invalid backend spec: {source}")
+              expected.append(spec["backend_name"])
+
+          with open("dist/community-inference-backends.yaml") as stream:
+              actual = [item["backend_name"] for item in yaml.safe_load(stream)]
+          if not expected or sorted(expected) != sorted(actual):
+              raise SystemExit(f"Backend mismatch: expected {sorted(expected)}, got {sorted(actual)}")
+          PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: community-catalog
@@ -42,6 +68,11 @@ jobs:
 
   propose:
     needs: bundle
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      SYNC_BRANCH: chore/sync-community-backends
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -53,14 +84,24 @@ jobs:
         with:
           name: community-catalog
           path: ${{ runner.temp }}/catalog
-      - name: Compare the generated catalog with main
+      - name: Check for a catalog change or an obsolete sync PR
         id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           file=gpustack/assets/community-inference-backends.yaml
           cp "$RUNNER_TEMP/catalog/community-inference-backends.yaml" "$file"
-          if ! git diff --quiet -- "$file"; then
+          diff=$(git diff --name-only -- "$file")
+          if [ -z "$diff" ]; then
+            # Let create-pull-request retire its branch when upstream reverts.
+            reconcile=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=open -f base=main -f head="$GITHUB_REPOSITORY_OWNER:$SYNC_BRANCH" \
+              --jq 'length > 0')
+          else
             echo "changed=true" >> "$GITHUB_OUTPUT"
+            reconcile=true
           fi
+          echo "reconcile=$reconcile" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         if: steps.diff.outputs.changed == 'true'
         with:
@@ -72,7 +113,7 @@ jobs:
           uv sync --locked --no-install-project
           .venv/bin/python -m pytest -q tests/schemas/test_source_schemas.py::test_packaged_community_backends_normalize
       - name: Create a short-lived token for this repository only
-        if: steps.diff.outputs.changed == 'true'
+        if: steps.diff.outputs.reconcile == 'true'
         id: app
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
@@ -82,12 +123,12 @@ jobs:
           repositories: gpustack
           permission-contents: write
           permission-pull-requests: write
-      - name: Open or refresh the catalog PR
-        if: steps.diff.outputs.changed == 'true'
+      - name: Open, refresh or retire the catalog PR
+        if: steps.diff.outputs.reconcile == 'true'
         uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8
         with:
           token: ${{ steps.app.outputs.token }}
-          branch: chore/sync-community-backends
+          branch: ${{ env.SYNC_BRANCH }}
           base: main
           add-paths: gpustack/assets/community-inference-backends.yaml
           commit-message: "chore(backends): refresh community inference backends"
