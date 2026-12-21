@@ -27,7 +27,7 @@ one's pods and reschedule a whole runtime for a nodeSelector change.
   {{- if $intel.nodeSelector }}
     {{- $intelSel = $intel.nodeSelector }}
   {{- else }}
-    {{- $intelSel = dict "feature.node.kubernetes.io/pci-03_8086.present" "true" }}
+    {{- $intelSel = dict "feature.node.kubernetes.io/pci-03_8086.present" "true" "feature.gpustack.ai/acceleratable" "true" }}
   {{- end }}
 {{- end }}
 

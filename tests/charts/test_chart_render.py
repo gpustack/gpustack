@@ -1454,6 +1454,7 @@ class TestWorkerEnvironment:
             pod["nodeSelector"]["feature.node.kubernetes.io/pci-03_8086.present"]
             == "true"
         )
+        assert pod["nodeSelector"]["feature.gpustack.ai/acceleratable"] == "true"
         assert "feature.node.kubernetes.io/pci-8086.present" not in pod["nodeSelector"]
 
         nfr = next(
@@ -1466,7 +1467,7 @@ class TestWorkerEnvironment:
         assert rule["labels"] == {"pci-03_8086.present": "true"}
         match = rule["matchFeatures"][0]["matchExpressions"]
         assert match["vendor"]["value"] == ["8086"]
-        assert set(match["class"]["value"]) == {"0300", "0380"}
+        assert match["class"] == {"op": "InRegexp", "value": ["^03"]}
 
     def test_the_intel_worker_uses_the_override_selector(self):
         # A cluster with its own Intel NFD labels can override nodeSelector,
@@ -1490,6 +1491,7 @@ class TestWorkerEnvironment:
         assert env["GPUSTACK_RUNTIME_DETECT"] == "INTEL"
         assert "GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY" not in env
         assert pod["nodeSelector"]["intel.feature.node.kubernetes.io/gpu"] == "true"
+        assert "feature.gpustack.ai/acceleratable" not in pod["nodeSelector"]
         assert not any("8086" in k for k in pod["nodeSelector"])
         assert not any(
             doc["kind"] == "NodeFeatureRule"
@@ -1555,6 +1557,7 @@ class TestWorkerEnvironment:
             pod["nodeSelector"]["feature.node.kubernetes.io/pci-03_8086.present"]
             == "true"
         )
+        assert pod["nodeSelector"]["feature.gpustack.ai/acceleratable"] == "true"
         assert any(
             doc["kind"] == "NodeFeatureRule"
             and doc["metadata"]["name"] == "gpustack-intel-gpu"

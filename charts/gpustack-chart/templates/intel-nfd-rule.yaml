@@ -7,12 +7,12 @@
   labels PCI classes 02/03/0b/12 by vendor only, so pci-8086.present also matches
   nodes whose only Intel device is an Ethernet NIC (class 02xx) and cannot tell
   GPU nodes apart.
-  Restrict Intel worker scheduling to Intel display/GPU PCI classes
-  (0300 VGA, 0380 Display) via an NFD NodeFeatureRule that publishes
+  Restrict Intel worker scheduling to Intel display/GPU PCI classes (03xx)
+  via an NFD NodeFeatureRule that publishes
   feature.node.kubernetes.io/pci-03_8086.present=true.
-  Integrated GPUs share these classes and match as well; the worker's detector
-  skips them, so such a node runs a worker that reports no accelerator. Set
-  worker.intel.nodeSelector to own labels to avoid that.
+  The Intel DaemonSet also requires feature.gpustack.ai/acceleratable=true so
+  integrated-GPU-only nodes (marked acceleratable=false by the operator) run
+  the CPU worker instead. Set worker.intel.nodeSelector to use custom labels.
   The NodeFeatureRule CRD ships in the crds/ of the bundled NFD sub-chart, which
   Helm installs before rendering; a cluster running its own NFD without that CRD
   can set worker.intel.nodeSelector, which skips this rule.
@@ -36,9 +36,8 @@ spec:
               value:
                 - "8086"
             class:
-              op: In
+              op: InRegexp
               value:
-                - "0300"
-                - "0380"
+                - "^03"
 {{- end }}
 {{- end }}
