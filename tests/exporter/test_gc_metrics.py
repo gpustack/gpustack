@@ -51,3 +51,26 @@ async def test_exporter_cancellation_preserves_other_callbacks(monkeypatch):
                 raise asyncio.CancelledError
         assert callbacks == [other]
         assert registry.get_sample_value(METRIC + "_count") is None
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_gc_callback_only_ignores_dispatch_errors_on_shutdown(monkeypatch, closed):
+    callbacks = []
+    loop = Mock()
+    loop.is_closed.return_value = closed
+    loop.call_soon_threadsafe.side_effect = RuntimeError("dispatch failed")
+    monkeypatch.setattr(gc_metrics, "gc", SimpleNamespace(callbacks=callbacks))
+    monkeypatch.setattr(
+        gc_metrics, "asyncio", SimpleNamespace(get_running_loop=lambda: loop)
+    )
+
+    with gc_metrics.track_full_gc_duration(CollectorRegistry()):
+        (callback,) = callbacks
+        callback("start", {"generation": 2})
+        if closed:
+            callback("stop", {"generation": 2})
+        else:
+            with pytest.raises(RuntimeError, match="dispatch failed"):
+                callback("stop", {"generation": 2})
+        loop.call_soon_threadsafe.assert_called_once()
+    assert not callbacks
