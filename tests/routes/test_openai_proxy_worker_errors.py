@@ -28,7 +28,7 @@ from opentelemetry.trace import SpanKind
 from starlette.datastructures import State
 
 from gpustack.api import middlewares
-from gpustack.api.auth import get_current_user
+from gpustack.api.auth import GATEWAY_HOP_HEADER, get_current_user
 from gpustack.api.exceptions import (
     GatewayTimeoutException,
     ServiceUnavailableException,
@@ -83,6 +83,18 @@ def _request():
     request.json = AsyncMock(return_value={"model": "qwen3", "stream": False})
     request.receive = AsyncMock(side_effect=asyncio.Event().wait)
     return request
+
+
+def test_gateway_hop_header_is_never_forwarded():
+    headers = {
+        "X-GPUStack-Gateway-Hop": "gateway-hop-marker",
+        "Accept": "application/json",
+    }
+
+    assert openai_route.filter_headers(headers) == {"Accept": "application/json"}
+    assert openai_route.filter_headers(headers, internal_inference=True) == {
+        "Accept": "application/json"
+    }
 
 
 def _stub_pipeline(monkeypatch):
@@ -355,6 +367,139 @@ def test_internal_benchmark_proxy_keeps_trace_context():
     headers, _ = openai_route._prepare_proxy_request(request, None, None)
 
     assert headers == request.headers
+
+
+def test_native_unavailable_route_span_uses_create_app_wiring(config, monkeypatch):
+    app = create_app(
+        config.model_copy(
+            update={
+                "gateway_mode": GatewayModeEnum.disabled,
+                "trace_otlp_endpoint": "collector:4317",
+                "log_otlp_endpoint": None,
+            }
+        )
+    )
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    app.state.inference_tracer = provider.get_tracer(__name__)
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=1)
+    monkeypatch.setattr(openai_route, "async_session", lambda: mock_async_session())
+    monkeypatch.setattr(
+        openai_route.UserService,
+        "model_allowed_for_user",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        openai_route.ModelRouteService,
+        "resolve_route_targets",
+        AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(
+        openai_route.ModelRouteService,
+        "get_by_name",
+        AsyncMock(return_value=SimpleNamespace(id=7, deleted_at=None)),
+    )
+    monkeypatch.setattr(
+        openai_route.ModelRouteService,
+        "get_live_target_model_ids",
+        AsyncMock(return_value=[42]),
+    )
+
+    response = TestClient(app).post(
+        "/v1/chat/completions", json={"model": "qwen3", "stream": False}
+    )
+    provider.shutdown()
+
+    assert response.status_code == 503
+    spans = {span.kind: span for span in exporter.get_finished_spans()}
+    assert spans[SpanKind.SERVER].attributes["gpustack.model_id"] == 42
+
+
+def _stub_unavailable_route(monkeypatch):
+    monkeypatch.setattr(openai_route, "async_session", lambda: mock_async_session())
+    monkeypatch.setattr(
+        openai_route.UserService,
+        "model_allowed_for_user",
+        AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(
+        openai_route.ModelRouteService,
+        "resolve_route_targets",
+        AsyncMock(return_value=[]),
+    )
+    monkeypatch.setattr(
+        openai_route.ModelRouteService,
+        "get_by_name",
+        AsyncMock(return_value=SimpleNamespace(id=7, deleted_at=None)),
+    )
+    monkeypatch.setattr(
+        openai_route.ModelRouteService,
+        "get_live_target_model_ids",
+        AsyncMock(return_value=[42]),
+    )
+
+
+@pytest.mark.parametrize(
+    "gateway_mode",
+    [
+        GatewayModeEnum.embedded,
+        GatewayModeEnum.incluster,
+        GatewayModeEnum.external,
+    ],
+)
+@pytest.mark.parametrize("marker", ["valid", "wrong", None])
+def test_gateway_unavailable_route_trusts_only_the_hop_marker(
+    config, monkeypatch, gateway_mode, marker
+):
+    cfg = config.model_copy(
+        update={
+            "gateway_mode": gateway_mode,
+            "trace_otlp_endpoint": "collector:4317",
+            "log_otlp_endpoint": None,
+        }
+    )
+    app = create_app(cfg)
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    app.state.server_config = cfg
+    app.state.inference_tracer = provider.get_tracer(__name__)
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=1)
+    _stub_unavailable_route(monkeypatch)
+    trace_id = "a" * 32
+    parent_span_id = "b" * 16
+    headers = {
+        "X-Request-Id": "gateway-request-id",
+        "traceparent": f"00-{trace_id}-{parent_span_id}-01",
+        "tracestate": "vendor=untrusted",
+        "baggage": "private=value",
+    }
+    if marker == "valid":
+        headers[GATEWAY_HOP_HEADER] = cfg.get_derived_gateway_hop_marker()
+    elif marker == "wrong":
+        headers[GATEWAY_HOP_HEADER] = "wrong-marker"
+
+    response = TestClient(app).post(
+        "/v1/chat/completions",
+        json={"model": "qwen3", "stream": False},
+        headers=headers,
+    )
+    provider.shutdown()
+
+    assert response.status_code == 503
+    assert "X-GPUStack-Request-Id" not in response.headers
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["gpustack.model_id"] == 42
+    assert not span.context.trace_state
+    if marker == "valid":
+        assert span.attributes["gpustack.request_id"] == "gateway-request-id"
+        assert f"{span.context.trace_id:032x}" == trace_id
+        assert f"{span.parent.span_id:016x}" == parent_span_id
+    else:
+        assert span.attributes["gpustack.request_id"] != "gateway-request-id"
+        assert f"{span.context.trace_id:032x}" != trace_id
+        assert span.parent is None
 
 
 async def _proxy(

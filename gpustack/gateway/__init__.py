@@ -21,6 +21,7 @@ from gpustack.api.auth import (
     GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
+    GATEWAY_HOP_HEADER,
     GATEWAY_REQUEST_PRIORITY_HEADER,
 )
 from gpustack.config.config import Config
@@ -33,6 +34,7 @@ from gpustack.gateway.client import (
     McpBridge,
     McpBridgeSpec,
     McpBridgeRegistry,
+    WasmPluginMatchRule,
     WasmPluginSpec,
 )
 from gpustack.gateway.labels_annotations import managed_labels, match_labels
@@ -529,104 +531,133 @@ def transform_header(
     }
 
 
+def _transformer_base_req_rules() -> List[Dict[str, Any]]:
+    return [
+        # Strip everything a client must not be able to say about
+        # itself. Runs at priority 810, ahead of ext-auth at 360 in the
+        # same AUTHN phase, so removal always precedes injection of the
+        # trusted values.
+        #
+        # The two identity headers are as load-bearing as the gateway
+        # token: the server skips authentication entirely when it sees
+        # them behind a valid gateway token, so a client that could set
+        # one would be able to name any access_key -- and with
+        # authentication moved to the edge there is no second gate
+        # behind this one.
+        #
+        # ``x-mse-consumer`` is stripped here rather than left to
+        # ext-auth because ext-auth only reaches its own removal on
+        # routes it owns -- its route gate returns first for everything
+        # else. This plugin has no such gate, so it covers the routes
+        # ext-auth declines: the control-plane mirror ingress, and any
+        # other tenant on a shared gateway. Without it a client could
+        # name itself on those routes and be believed, because
+        # ai-statistics and token-usage read this header globally and
+        # write it into the access log and the usage records. Stripping
+        # it globally is safe precisely because ext-auth runs later and
+        # replaces it with an authoritative value where it applies.
+        transform_header(
+            "remove",
+            HeaderRule(
+                key=GATEWAY_AUTH_TOKEN_HEADER,
+            ),
+            # A caller must not be able to continue an arbitrary trace;
+            # the mirror-ingress rule adds the server-derived value.
+            HeaderRule(
+                key=GATEWAY_HOP_HEADER,
+            ),
+            HeaderRule(
+                key=router_header_key,
+            ),
+            HeaderRule(
+                key=GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
+            ),
+            HeaderRule(
+                key=GATEWAY_ASSERTED_KEY_REF_HEADER,
+            ),
+            # The request priority is the server's to publish, on
+            # ``/token-auth``, and the gateway's to turn into the
+            # engine's scheduling input: a client-supplied copy would
+            # let a caller schedule itself ahead of everyone.
+            HeaderRule(
+                key=GATEWAY_REQUEST_PRIORITY_HEADER,
+            ),
+            HeaderRule(
+                key=consumer_header,
+            ),
+        ),
+        transform_header(
+            "rename",
+            HeaderRule(
+                oldKey="x-gpustack-model",
+                newKey="x-higress-llm-model",
+            ),
+            HeaderRule(
+                oldKey=gpustack_fallback_path_header,
+                newKey=":path",
+            ),
+        ),
+        transform_header(
+            "dedupe",
+            HeaderRule(
+                key="x-gpustack-model",
+                strategy="RETAIN_FIRST",
+            ),
+            HeaderRule(
+                key="x-higress-llm-model",
+                strategy="RETAIN_FIRST",
+            ),
+            HeaderRule(
+                key=":path",
+                strategy="RETAIN_LAST",
+            ),
+        ),
+        transform_header(
+            "map",
+            HeaderRule(
+                fromKey=':path',
+                toKey=gpustack_original_path_header,
+            ),
+        ),
+        transform_header(
+            "remove",
+            HeaderRule(
+                key=gpustack_fallback_path_header,
+            ),
+        ),
+    ]
+
+
 def transformer_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
     resource_name = "gpustack-header-transformer"
+    base_req_rules = _transformer_base_req_rules()
+    ingress_prefix = f"{cfg.get_namespace()}/"
+    if cfg.get_namespace() == cfg.gateway_namespace:
+        ingress_prefix = ""
+    mirror_ingress = f"{ingress_prefix}{envs.GATEWAY_MIRROR_INGRESS_NAME}"
     expected_spec = WasmPluginSpec(
-        defaultConfig={
-            "reqRules": [
-                # Strip everything a client must not be able to say about
-                # itself. Runs at priority 810, ahead of ext-auth at 360 in the
-                # same AUTHN phase, so removal always precedes injection of the
-                # trusted values.
-                #
-                # The two identity headers are as load-bearing as the gateway
-                # token: the server skips authentication entirely when it sees
-                # them behind a valid gateway token, so a client that could set
-                # one would be able to name any access_key -- and with
-                # authentication moved to the edge there is no second gate
-                # behind this one.
-                #
-                # ``x-mse-consumer`` is stripped here rather than left to
-                # ext-auth because ext-auth only reaches its own removal on
-                # routes it owns -- its route gate returns first for everything
-                # else. This plugin has no such gate, so it covers the routes
-                # ext-auth declines: the control-plane mirror ingress, and any
-                # other tenant on a shared gateway. Without it a client could
-                # name itself on those routes and be believed, because
-                # ai-statistics and token-usage read this header globally and
-                # write it into the access log and the usage records. Stripping
-                # it globally is safe precisely because ext-auth runs later and
-                # replaces it with an authoritative value where it applies.
-                transform_header(
-                    "remove",
-                    HeaderRule(
-                        key=GATEWAY_AUTH_TOKEN_HEADER,
-                    ),
-                    HeaderRule(
-                        key=router_header_key,
-                    ),
-                    HeaderRule(
-                        key=GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
-                    ),
-                    HeaderRule(
-                        key=GATEWAY_ASSERTED_KEY_REF_HEADER,
-                    ),
-                    # The request priority is the server's to publish, on
-                    # ``/token-auth``, and the gateway's to turn into the
-                    # engine's scheduling input: a client-supplied copy would
-                    # let a caller schedule itself ahead of everyone.
-                    HeaderRule(
-                        key=GATEWAY_REQUEST_PRIORITY_HEADER,
-                    ),
-                    HeaderRule(
-                        key=consumer_header,
-                    ),
-                ),
-                transform_header(
-                    "rename",
-                    HeaderRule(
-                        oldKey="x-gpustack-model",
-                        newKey="x-higress-llm-model",
-                    ),
-                    HeaderRule(
-                        oldKey=gpustack_fallback_path_header,
-                        newKey=":path",
-                    ),
-                ),
-                transform_header(
-                    "dedupe",
-                    HeaderRule(
-                        key="x-gpustack-model",
-                        strategy="RETAIN_FIRST",
-                    ),
-                    HeaderRule(
-                        key="x-higress-llm-model",
-                        strategy="RETAIN_FIRST",
-                    ),
-                    HeaderRule(
-                        key=":path",
-                        strategy="RETAIN_LAST",
-                    ),
-                ),
-                transform_header(
-                    "map",
-                    HeaderRule(
-                        fromKey=':path',
-                        toKey=gpustack_original_path_header,
-                    ),
-                ),
-                transform_header(
-                    "remove",
-                    HeaderRule(
-                        key=gpustack_fallback_path_header,
-                    ),
-                ),
-            ],
-        },
+        defaultConfig={"reqRules": base_req_rules},
         defaultConfigDisable=False,
         failStrategy="FAIL_OPEN",
         imagePullPolicy="UNSPECIFIED_POLICY",
-        matchRules=[],
+        matchRules=[
+            WasmPluginMatchRule(
+                ingress=[mirror_ingress],
+                configDisable=False,
+                config={
+                    "reqRules": base_req_rules
+                    + [
+                        transform_header(
+                            "add",
+                            HeaderRule(
+                                key=GATEWAY_HOP_HEADER,
+                                value=cfg.get_derived_gateway_hop_marker(),
+                            ),
+                        )
+                    ]
+                },
+            )
+        ],
         phase="AUTHN",
         priority=810,
         **plugin_spec_overrides("transformer", cfg=cfg),

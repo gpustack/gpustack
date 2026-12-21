@@ -1,4 +1,6 @@
 import argparse
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,15 @@ from gpustack.cmd.prerun import prepare_observability_config, setup_prerun_cmd
 from gpustack.cmd.start import parse_args, set_common_options, setup_start_cmd
 from gpustack.config.config import Config
 from gpustack.routes import prometheus as prometheus_routes
+
+
+def test_gateway_hop_marker_has_a_trace_only_derivation(config):
+    expected = hmac.new(
+        config.jwt_secret_key.encode(), b"gateway-trace-hop", hashlib.sha256
+    ).hexdigest()
+
+    assert config.get_derived_gateway_hop_marker() == expected
+    assert config.get_derived_gateway_hop_marker() != config.get_derived_gateway_token()
 
 
 @pytest.mark.parametrize(

@@ -1453,6 +1453,7 @@ _CLUSTER_PROXY_REQUEST_HEADER_SKIP = {
     "x-forwarded-host",
     "x-forwarded-port",
     "x-forwarded-proto",
+    "x-gpustack-gateway-hop",
 }
 
 

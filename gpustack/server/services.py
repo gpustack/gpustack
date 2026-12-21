@@ -914,6 +914,19 @@ class ModelRouteService:
         )
 
     @locked_cached()
+    async def get_live_target_model_ids(self, route_id: int) -> List[Optional[int]]:
+        """Return the distinct model ids of a route's live targets.
+
+        Provider targets contribute None. A list is returned so that empty and
+        mixed results are cached as well (locked_cached skips None).
+        """
+        route_targets = await ModelRouteTarget.all_by_fields(
+            self.session,
+            fields={"route_id": route_id, "deleted_at": None},
+        )
+        return list(dict.fromkeys(target.model_id for target in route_targets))
+
+    @locked_cached()
     async def get_model_auth_info_by_name(
         self, name: str
     ) -> Optional[Tuple[AccessPolicyEnum, str]]:
@@ -1058,6 +1071,7 @@ class ModelRouteService:
             await delete_cache_by_key(self.get_model_auth_info_by_name, name)
             await delete_cache_by_key(self.resolve_route_targets, name)
             await delete_cache_by_key(self.get_by_name, name)
+        await delete_cache_by_key(self.get_live_target_model_ids, model_route.id)
 
     async def delete(self, model_route: ModelRoute, auto_commit: bool = True):
         # Owner principal must be resolved before the cascade removes the route.
@@ -1069,6 +1083,7 @@ class ModelRouteService:
             await delete_cache_by_key(self.get_model_auth_info_by_name, name)
             await delete_cache_by_key(self.resolve_route_targets, name)
             await delete_cache_by_key(self.get_by_name, name)
+        await delete_cache_by_key(self.get_live_target_model_ids, model_route.id)
         return result
 
 
@@ -1215,13 +1230,21 @@ class ModelService:
             ).all()
         )
         route_names: Set[str] = set()
+        route_ids: Set[int] = set()
         stmt = (
-            select(ModelRouteTarget.route_name, Principal.name, Principal.id)
+            select(
+                ModelRouteTarget.route_name,
+                ModelRouteTarget.route_id,
+                Principal.name,
+                Principal.id,
+            )
             .join(ModelRoute, ModelRoute.id == ModelRouteTarget.route_id)
             .join(Principal, Principal.id == ModelRoute.owner_principal_id)
             .where(ModelRouteTarget.model_id == model.id)
         )
-        for r_name, owner_name, p_id in (await self.session.exec(stmt)).all():
+        for r_name, route_id, owner_name, p_id in (await self.session.exec(stmt)).all():
+            if route_id is not None:
+                route_ids.add(route_id)
             if not r_name:
                 continue
             route_names.add(r_name)
@@ -1277,6 +1300,8 @@ class ModelService:
             await delete_cache_by_key(
                 route_service.get_model_auth_info_by_name, route_name
             )
+        for route_id in route_ids:
+            await delete_cache_by_key(route_service.get_live_target_model_ids, route_id)
 
         return True
 
