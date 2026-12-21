@@ -132,6 +132,7 @@ class ResolvedOmniMemoryPlan:
     has_explicit_topology: bool = False
     active_slots: Tuple[bool, ...] = ()
     has_unbounded_stage: bool = False
+    is_partial_stage: bool = False
 
     @property
     def required_gpus(self) -> int:
@@ -153,8 +154,12 @@ class ResolvedOmniMemoryPlan:
 
     @property
     def is_fraction_capped(self) -> bool:
-        """Whether every active stage is bounded by a whole-card utilization cap."""
-        return self.uses_card_fraction and not self.has_unbounded_stage
+        """Whether full-model VRAM must fit inside the stage utilization budget."""
+        return (
+            self.uses_card_fraction
+            and not self.has_unbounded_stage
+            and not self.is_partial_stage
+        )
 
     @property
     def has_overcommitted_slot(self) -> bool:
@@ -740,6 +745,7 @@ def _aggregate_stage_slots(
     source: str,
     *,
     has_explicit_topology: bool,
+    is_partial_stage: bool = False,
 ) -> ResolvedOmniMemoryPlan:
     slot_totals: Dict[str, float] = {}
     has_diffusion = False
@@ -768,6 +774,7 @@ def _aggregate_stage_slots(
             has_explicit_topology=has_explicit_topology,
             active_slots=(True,),
             has_unbounded_stage=has_unbounded,
+            is_partial_stage=is_partial_stage,
         )
 
     fractions, active = _build_logical_slots(slot_totals)
@@ -779,6 +786,7 @@ def _aggregate_stage_slots(
         has_explicit_topology=has_explicit_topology,
         active_slots=active,
         has_unbounded_stage=has_unbounded,
+        is_partial_stage=is_partial_stage,
     )
 
 
@@ -1078,8 +1086,15 @@ def resolve_omni_memory_plan(
 
     default_stage_type, default_stage_gmu = _default_stage_spec_for_model(model)
 
+    is_partial_stage = False
     if stage_id_filter is not None:
+        base_stage_count = len(stages)
         filtered = [s for s in stages if s["stage_id"] == stage_id_filter]
+        if base_stage_count > 1 and len(filtered) < base_stage_count:
+            # --stage-id isolates a subset of stages while model weight sizing
+            # still reflects the full repository; skip full-model budget caps
+            # unless the caller supplied an explicit VRAM claim override.
+            is_partial_stage = not has_env_claim
         stages = filtered or [
             {
                 "stage_id": stage_id_filter,
@@ -1114,6 +1129,7 @@ def resolve_omni_memory_plan(
         stages,
         source,
         has_explicit_topology=has_explicit_topology,
+        is_partial_stage=is_partial_stage,
     )
     if (
         has_advanced_omni_parallel_flags(declared_arguments)
@@ -1131,6 +1147,7 @@ def resolve_omni_memory_plan(
             has_explicit_topology=False,
             active_slots=plan.active_slot_flags,
             has_unbounded_stage=plan.has_unbounded_stage,
+            is_partial_stage=plan.is_partial_stage,
         )
     if has_env_claim and not overridden_sids and flat_gmu is None:
         return ResolvedOmniMemoryPlan(

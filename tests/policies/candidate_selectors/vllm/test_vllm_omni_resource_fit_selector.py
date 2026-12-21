@@ -2137,3 +2137,147 @@ async def test_hybrid_ar_diffusion_profile_is_not_rejected_by_llm_fraction_alone
     )
     assert len(candidates) == 1
     assert candidates[0].computed_resource_claim.vram == {0: 14 * GiB}
+
+
+@pytest.mark.asyncio
+async def test_stage_id_partial_stage_is_not_rejected_by_full_model_vram_claim(config):
+    """Running a single filtered stage with --stage-id bypasses full-repo budget caps."""
+    worker = _make_worker(1, "worker-16g", [16 * GiB])
+    model = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni", "--stage-id=1"],
+    )
+
+    _, candidates = await _run_omni_selector(
+        config, model, [worker], weight_vram=int(11.21 * GiB)
+    )
+    assert len(candidates) == 1
+    assert candidates[0].gpu_indexes == [0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parallel_flag",
+    [
+        "--data-parallel-size=2",
+        "--tensor-parallel-size=2",
+    ],
+)
+async def test_open_topology_parallel_enforces_per_rank_budget_on_mixed_gpus(
+    config, parallel_flag
+):
+    """Open-topology DP/TP rejects mixed-VRAM pairs where one rank cannot hold its share."""
+    model = _make_model(
+        "org/Unknown-Omni-LLM",
+        [CategoryEnum.LLM],
+        backend_parameters=["--omni", parallel_flag],
+    )
+    # 40 GiB model: DP=2 needs 40 GiB/rank, TP=2 needs 20 GiB/rank.
+    # On [80 GiB, 16 GiB] at 90%, GPU 1 only gets 14.4 GiB -> must reject.
+    worker_mixed_bad = _make_worker(1, "worker-80-16", [80 * GiB, 16 * GiB])
+    sel_bad, cands_bad = await _run_omni_selector(
+        config, model, [worker_mixed_bad], weight_vram=40 * GiB
+    )
+    assert cands_bad == []
+    combined = " ".join(sel_bad.get_messages())
+    assert "per-GPU requirement" in combined
+    assert "across all GPUs" in combined
+
+    # Manual selection on the same mixed pair flags overcommit with budget warning.
+    manual_model = _make_model(
+        "org/Unknown-Omni-LLM",
+        [CategoryEnum.LLM],
+        backend_parameters=["--omni", parallel_flag],
+        gpu_ids=["worker-80-16:cuda:0", "worker-80-16:cuda:1"],
+    )
+    sel_man, cands_man = await _run_omni_selector(
+        config, manual_model, [worker_mixed_bad], weight_vram=40 * GiB
+    )
+    assert len(cands_man) == 1
+    assert cands_man[0].overcommit is True
+    assert "stage utilization" in " ".join(sel_man.get_messages())
+
+    # On [80 GiB, 48 GiB] at 90%, GPU 1 gets 43.2 GiB >= 40 GiB -> admitted.
+    worker_mixed_ok = _make_worker(2, "worker-80-48", [80 * GiB, 48 * GiB])
+    _, cands_ok = await _run_omni_selector(
+        config, model, [worker_mixed_ok], weight_vram=40 * GiB
+    )
+    assert len(cands_ok) == 1
+    assert cands_ok[0].gpu_indexes == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_multi_gpu_budget_diagnostics_use_physical_capacity_accurately(config):
+    """Physical budget checks avoid cross-worker suppression and busy-GPU misattribution."""
+    model_omni = _make_model("Qwen/Qwen2.5-Omni-7B", [CategoryEnum.LLM])
+    pretrained = SimpleNamespace(
+        model_type="qwen2_5_omni",
+        architectures=["Qwen2_5OmniForConditionalGeneration"],
+    )
+    # Worker 1 is idle and under-budget (2x8 GiB -> 14 GiB < 16 GiB).
+    # Worker 2 is also under-budget (2x8 GiB) and has low RAM.
+    # Worker 2's RAM failure must not suppress Worker 1's budget-shortfall diagnostic.
+    w_idle = _make_worker(1, "w-idle", [8 * GiB, 8 * GiB], ram_total=128 * GiB)
+    w_low_ram = _make_worker(2, "w-low-ram", [8 * GiB, 8 * GiB], ram_total=1 * GiB)
+    sel_cross, cands_cross = await _run_omni_selector(
+        config,
+        model_omni,
+        [w_idle, w_low_ram],
+        weight_vram=16 * GiB,
+        pretrained_config=pretrained,
+    )
+    assert cands_cross == []
+    assert "stage utilization" in " ".join(sel_cross.get_messages())
+
+    # Open-topology 4x8 GiB worker with 2 GPUs busy (0 free) and 2 GPUs free (8 GiB).
+    # Physically 3-4 GPUs satisfy the 18 GiB budget (21.6 / 28.8 GiB), so failure is
+    # allocatable VRAM shortage rather than a 2-GPU stage budget shortfall.
+    open_model = _make_model("org/Unknown-Omni-LLM", [CategoryEnum.LLM])
+    w_busy = _make_worker(3, "w-4x8g", [8 * GiB] * 4)
+    sel_busy, cands_busy = await _run_omni_selector(
+        config,
+        open_model,
+        [w_busy],
+        weight_vram=18 * GiB,
+        allocatable_override=lambda w, gpu_type=None: SimpleNamespace(
+            ram=128 * GiB, vram={0: 0, 1: 0, 2: 8 * GiB, 3: 8 * GiB}
+        ),
+    )
+    assert cands_busy == []
+    busy_msg = " ".join(sel_busy.get_messages())
+    assert "allocatable VRAM across 4 GPUs" in busy_msg
+    assert "below the estimated" not in busy_msg
+
+
+@pytest.mark.asyncio
+async def test_manual_multi_gpu_overcommit_preserves_exact_stage_fractions(config):
+    """Manual overcommit on explicit multi-GPU stages keeps exact per-slot fractions."""
+    worker = _make_worker(1, "worker-2x16g", [16 * GiB, 16 * GiB])
+    override = (
+        '{"0": {"devices": "0", "gpu_memory_utilization": 0.6}, '
+        '"1": {"devices": "1", "gpu_memory_utilization": 0.3}}'
+    )
+    model = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni", f"--stage-overrides={override}"],
+        gpu_ids=["worker-2x16g:cuda:0", "worker-2x16g:cuda:1"],
+    )
+    # Trigger overcommit via insufficient host RAM while GPU 1 has 5 GiB free
+    # (> 0.3*16 = 4.8 GiB, < uniform weight_share = 5.6 GiB).
+    _, candidates = await _run_omni_selector(
+        config,
+        model,
+        [worker],
+        weight_vram=int(11.21 * GiB),
+        allocatable_override=lambda w, gpu_type=None: SimpleNamespace(
+            ram=1 * GiB, vram={0: 16 * GiB, 1: 5 * GiB}
+        ),
+    )
+    assert len(candidates) == 1
+    assert candidates[0].overcommit is True
+    assert candidates[0].computed_resource_claim.vram == {
+        0: int(16 * GiB * 0.6),
+        1: int(16 * GiB * 0.3),
+    }

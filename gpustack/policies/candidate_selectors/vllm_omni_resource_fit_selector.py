@@ -191,6 +191,31 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
     def _required_budget_vram(self) -> int:
         return self._vram_claim * self._explicit_weight_replicas
 
+    @staticmethod
+    def _min_slot_budget(
+        plan: ResolvedOmniMemoryPlan,
+        weight_share: int,
+        enforces_budget: bool,
+    ) -> int:
+        """Per-rank budget floor for symmetric open-topology parallel plans."""
+        if enforces_budget and not plan.has_explicit_topology:
+            return weight_share
+        return 0
+
+    @staticmethod
+    def _uses_exact_stage_fraction(
+        plan: ResolvedOmniMemoryPlan,
+        slot_count: int,
+        enforces_budget: bool,
+    ) -> bool:
+        """Use exact stage fractions for multi-GPU modeled stage layouts."""
+        return (
+            enforces_budget
+            and plan.has_explicit_topology
+            and plan.active_slot_count > 1
+            and slot_count >= plan.required_gpus
+        )
+
     @classmethod
     def _stage_budget_total(
         cls,
@@ -202,6 +227,54 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             cls._slot_budget(dev, frac, active)
             for dev, frac, active in zip(chosen_devices, slot_fractions, active_flags)
         )
+
+    @classmethod
+    def _max_physical_stage_budget(
+        cls,
+        ordered_devices: List[Any],
+        slot_fractions: Tuple[float, ...],
+        active_flags: Tuple[bool, ...],
+        *,
+        min_slot_budget: int = 0,
+    ) -> Optional[Tuple[int, int]]:
+        """Exact O(M * K) DP maximizing physical stage budget from memory.total."""
+        m = len(ordered_devices)
+        k = len(slot_fractions)
+        if k == 0 or m < k:
+            return None
+
+        dp_prev: List[Optional[Tuple[int, int]]] = [None] * m
+        for j in range(k):
+            frac = slot_fractions[j]
+            active = active_flags[j]
+            dp_cur: List[Optional[Tuple[int, int]]] = [None] * m
+            best_prev: Optional[Tuple[int, int]] = None
+            for i in range(j, m - (k - 1 - j)):
+                if j > 0:
+                    prev_entry = dp_prev[i - 1]
+                    if prev_entry is not None and (
+                        best_prev is None or prev_entry > best_prev
+                    ):
+                        best_prev = prev_entry
+                    if best_prev is None:
+                        continue
+                dev = ordered_devices[i]
+                budget = cls._slot_budget(dev, frac, active)
+                if min_slot_budget > 0 and active and budget < min_slot_budget:
+                    continue
+                card_total = getattr(getattr(dev, "memory", None), "total", None) or 0
+                if j == 0:
+                    dp_cur[i] = (budget, card_total)
+                else:
+                    assert best_prev is not None
+                    dp_cur[i] = (best_prev[0] + budget, best_prev[1] + card_total)
+            dp_prev = dp_cur
+
+        best_final: Optional[Tuple[int, int]] = None
+        for entry in dp_prev:
+            if entry is not None and (best_final is None or entry > best_final):
+                best_final = entry
+        return best_final
 
     def _parallelism_conflict_message(
         self, plan: ResolvedOmniMemoryPlan
@@ -327,6 +400,7 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         *,
         maximize_budget: bool = False,
         use_fraction_exact: bool = False,
+        min_slot_budget: int = 0,
     ) -> Optional[Tuple[List[Any], Dict[int, int]]]:
         """Exact O(M * K) DP selecting K devices in ascending index order.
 
@@ -354,6 +428,9 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                     if best_prev is None:
                         continue
                 dev = ordered_devices[i]
+                slot_budget = self._slot_budget(dev, frac, active)
+                if min_slot_budget > 0 and active and slot_budget < min_slot_budget:
+                    continue
                 claim = self._slot_claim(
                     dev,
                     frac,
@@ -365,11 +442,7 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                 if avail < claim:
                     continue
                 headroom = avail - claim
-                step_score = (
-                    (self._slot_budget(dev, frac, active), headroom)
-                    if maximize_budget
-                    else (headroom,)
-                )
+                step_score = (slot_budget, headroom) if maximize_budget else (headroom,)
                 if j == 0:
                     dp_cur[i] = (step_score, (i,))
                 else:
@@ -408,8 +481,9 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         *,
         min_total_budget: int = 0,
         use_fraction_exact: bool = False,
+        min_slot_budget: int = 0,
     ) -> Optional[Tuple[List[Any], Dict[int, int]]]:
-        """Select K feasible devices, enforcing aggregate stage budget when required."""
+        """Select K feasible devices, enforcing aggregate and per-rank budgets."""
         result = self._run_feasible_slot_dp(
             ordered_devices,
             slot_fractions,
@@ -418,6 +492,7 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             allocatable,
             maximize_budget=False,
             use_fraction_exact=use_fraction_exact,
+            min_slot_budget=min_slot_budget,
         )
         if result is None or min_total_budget <= 0:
             return result
@@ -442,6 +517,7 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             allocatable,
             maximize_budget=True,
             use_fraction_exact=use_fraction_exact,
+            min_slot_budget=min_slot_budget,
         )
         if budget_result is None:
             return None
@@ -459,6 +535,8 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         active_flags: Tuple[bool, ...],
         weight_share: int,
         allocatable: Any,
+        *,
+        use_fraction_exact: bool = False,
     ) -> Optional[Tuple[List[Any], Dict[int, int], int]]:
         """Exact O(M * K) DP selecting K devices minimizing total VRAM deficit."""
         m = len(ordered_devices)
@@ -483,7 +561,13 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                     if best_prev is None:
                         continue
                 dev = ordered_devices[i]
-                claim = self._slot_claim(dev, frac, active, weight_share)
+                claim = self._slot_claim(
+                    dev,
+                    frac,
+                    active,
+                    weight_share,
+                    use_fraction_exact=use_fraction_exact,
+                )
                 avail = allocatable.vram.get(dev.index, 0)
                 deficit = max(0, claim - avail)
                 neg_headroom = -(avail - claim)
@@ -507,7 +591,13 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
 
         chosen_devices = [ordered_devices[i] for i in best_final[2]]
         vram_distribution = {
-            dev.index: self._slot_claim(dev, frac, active, weight_share)
+            dev.index: self._slot_claim(
+                dev,
+                frac,
+                active,
+                weight_share,
+                use_fraction_exact=use_fraction_exact,
+            )
             for dev, frac, active in zip(chosen_devices, slot_fractions, active_flags)
         }
         return chosen_devices, vram_distribution, best_final[0]
@@ -542,9 +632,15 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                 and plan.slot_fractions[0] > 0
             ):
                 min_total = int(self._required_budget_vram() / plan.slot_fractions[0])
+                target_gpus = self._effective_target_gpu_count(plan)
+                scope = (
+                    " across all GPUs"
+                    if target_gpus is not None and target_gpus > 1
+                    else ""
+                )
                 default_msg_list.append(
                     f"vLLM-Omni requires at least {pct}% of allocatable VRAM per GPU "
-                    f"(at least {byte_to_gib(min_total)} GiB of total VRAM)."
+                    f"(at least {byte_to_gib(min_total)} GiB of total VRAM{scope})."
                 )
             else:
                 default_msg_list.append(
@@ -705,6 +801,43 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             )
         return warnings
 
+    def _manual_multi_gpu_budget_warning(
+        self,
+        worker_name: str,
+        chosen: List[Any],
+        slot_fractions: Tuple[float, ...],
+        active_flags: Tuple[bool, ...],
+        plan: ResolvedOmniMemoryPlan,
+        required_budget: int,
+        min_slot_budget: int,
+    ) -> Optional[str]:
+        budget = self._stage_budget_total(chosen, slot_fractions, active_flags)
+        if budget < required_budget:
+            return self._manual_budget_shortfall_message(
+                worker_name,
+                [dev.index for dev in chosen],
+                plan,
+                budget,
+                required_budget,
+            )
+        if min_slot_budget <= 0:
+            return None
+        under_rank = [
+            (dev.index, self._slot_budget(dev, frac, active))
+            for dev, frac, active in zip(chosen, slot_fractions, active_flags)
+            if active and self._slot_budget(dev, frac, active) < min_slot_budget
+        ]
+        if not under_rank:
+            return None
+        low_idx, low_budget = min(under_rank, key=lambda x: x[1])
+        return self._manual_budget_shortfall_message(
+            worker_name,
+            [low_idx],
+            plan,
+            low_budget,
+            min_slot_budget,
+        )
+
     def _evaluate_manual_worker(
         self,
         worker: Worker,
@@ -798,6 +931,9 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                     )
             return None
 
+        use_exact = self._uses_exact_stage_fraction(plan, slot_count, enforces_budget)
+        min_slot_budget = self._min_slot_budget(plan, weight_share, enforces_budget)
+
         if ram_ok and not warnings:
             feasible = self._select_best_feasible_slots(
                 selected_devices,
@@ -806,7 +942,8 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                 weight_share,
                 allocatable,
                 min_total_budget=required_budget,
-                use_fraction_exact=enforces_budget,
+                use_fraction_exact=use_exact,
+                min_slot_budget=min_slot_budget,
             )
             if feasible is not None:
                 chosen, vram_claims = feasible
@@ -818,23 +955,28 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                 return None
 
         fallback = self._select_best_overcommit_slots(
-            selected_devices, slot_fractions, active_flags, weight_share, allocatable
+            selected_devices,
+            slot_fractions,
+            active_flags,
+            weight_share,
+            allocatable,
+            use_fraction_exact=use_exact,
         )
         if fallback is not None:
             chosen, vram_claims, deficit = fallback
             cand_warnings = list(warnings)
             if enforces_budget:
-                budget = self._stage_budget_total(chosen, slot_fractions, active_flags)
-                if budget < required_budget:
-                    cand_warnings.append(
-                        self._manual_budget_shortfall_message(
-                            worker.name,
-                            [dev.index for dev in chosen],
-                            plan,
-                            budget,
-                            required_budget,
-                        )
-                    )
+                budget_warn = self._manual_multi_gpu_budget_warning(
+                    worker.name,
+                    chosen,
+                    slot_fractions,
+                    active_flags,
+                    plan,
+                    required_budget,
+                    min_slot_budget,
+                )
+                if budget_warn:
+                    cand_warnings.append(budget_warn)
             overcommit.append(
                 (
                     deficit,
@@ -996,8 +1138,19 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         budget_bytes: int,
         total_vram_bytes: int,
         required_bytes: int,
+        *,
+        per_rank: bool = False,
     ) -> str:
-        if gpu_count <= 1:
+        if per_rank:
+            pct = int(round(plan.slot_fractions[0] * 100))
+            base = (
+                f"A candidate GPU ({byte_to_gib(total_vram_bytes)} GiB) for the "
+                f"{gpu_count}-GPU layout provides {byte_to_gib(budget_bytes)} GiB "
+                f"of VRAM under the configured {pct}% vLLM-Omni stage utilization, "
+                f"which is below the estimated {byte_to_gib(required_bytes)} GiB "
+                f"per-GPU requirement."
+            )
+        elif gpu_count <= 1:
             pct = int(round(plan.slot_fractions[0] * 100))
             base = (
                 f"The largest available GPU ({byte_to_gib(total_vram_bytes)} GiB) "
@@ -1182,7 +1335,7 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             counts.reverse()
         return counts
 
-    def _match_multi_gpu_on_worker(
+    def _match_multi_gpu_on_worker(  # noqa: C901
         self,
         worker: Worker,
         gpu_type: str,
@@ -1193,7 +1346,8 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         Optional[ModelInstanceScheduleCandidate],
         int,
         int,
-        Optional[Tuple[int, int, int, int, ResolvedOmniMemoryPlan]],
+        Optional[Tuple[int, int, int, int, ResolvedOmniMemoryPlan, bool]],
+        bool,
     ]:
         """Assign logical slots onto GPUs in ascending index order via exact DP.
 
@@ -1213,31 +1367,90 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         total_available = sum(allocatable.vram[d.index] for d in typed_devices)
 
         if plan.has_overcommitted_slot:
-            return None, total_available, len(typed_devices), None
+            return None, total_available, len(typed_devices), None, False
 
         candidate_counts = self._candidate_slot_counts_for_multi_gpu(
             plan, len(typed_devices), target_gpu_count
         )
         if not candidate_counts:
-            return None, total_available, len(typed_devices), None
+            return None, total_available, len(typed_devices), None, False
 
         enforces_budget = self._enforces_stage_budget(plan)
         required_budget = self._required_budget_vram() if enforces_budget else 0
+        met_physical_budget = not enforces_budget
         budget_shortfall: Optional[
-            Tuple[int, int, int, int, ResolvedOmniMemoryPlan]
+            Tuple[int, int, int, int, ResolvedOmniMemoryPlan, bool]
         ] = None
 
+        slot_specs: List[Tuple[int, Tuple[float, ...], Tuple[bool, ...], int]] = []
         for slot_count in candidate_counts:
             slot_fractions, active_flags, weight_share = self._slot_specs_for_count(
                 plan, slot_count
             )
+            slot_specs.append((slot_count, slot_fractions, active_flags, weight_share))
+            if enforces_budget:
+                min_slot_budget = self._min_slot_budget(
+                    plan, weight_share, enforces_budget
+                )
+                phys = self._max_physical_stage_budget(
+                    typed_devices,
+                    slot_fractions,
+                    active_flags,
+                    min_slot_budget=min_slot_budget,
+                )
+                if phys is not None and phys[0] >= required_budget:
+                    met_physical_budget = True
+                elif not met_physical_budget:
+                    if phys is not None:
+                        budget, total_vram = phys
+                        shortfall_required = required_budget
+                        is_per_rank = False
+                    else:
+                        # Open-topology per-rank shortfall: pick the bottleneck
+                        # GPU among the top slot_count cards by total memory.
+                        by_size = sorted(
+                            typed_devices,
+                            key=lambda d: getattr(
+                                getattr(d, "memory", None), "total", 0
+                            )
+                            or 0,
+                            reverse=True,
+                        )
+                        bottleneck = by_size[slot_count - 1]
+                        budget = self._slot_budget(
+                            bottleneck, slot_fractions[0], active_flags[0]
+                        )
+                        total_vram = (
+                            getattr(getattr(bottleneck, "memory", None), "total", 0)
+                            or 0
+                        )
+                        shortfall_required = min_slot_budget
+                        is_per_rank = True
+                    if budget_shortfall is None or budget > budget_shortfall[0]:
+                        budget_shortfall = (
+                            budget,
+                            total_vram,
+                            slot_count,
+                            shortfall_required,
+                            plan,
+                            is_per_rank,
+                        )
+
+        if met_physical_budget:
+            budget_shortfall = None
+
+        for slot_count, slot_fractions, active_flags, weight_share in slot_specs:
+            use_exact = self._uses_exact_stage_fraction(
+                plan, slot_count, enforces_budget
+            )
+            min_slot_budget = self._min_slot_budget(plan, weight_share, enforces_budget)
             sample_reserved = sum(
                 self._slot_claim(
                     dev,
                     frac,
                     active,
                     weight_share,
-                    use_fraction_exact=enforces_budget,
+                    use_fraction_exact=use_exact,
                 )
                 for dev, frac, active in zip(
                     typed_devices[:slot_count], slot_fractions, active_flags
@@ -1246,7 +1459,13 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
             self._reserved_vram = max(self._reserved_vram, sample_reserved)
 
             if allocatable.ram < self._ram_claim:
-                return None, total_available, len(typed_devices), budget_shortfall
+                return (
+                    None,
+                    total_available,
+                    len(typed_devices),
+                    budget_shortfall,
+                    met_physical_budget,
+                )
 
             feasible = self._select_best_feasible_slots(
                 typed_devices,
@@ -1255,7 +1474,8 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                 weight_share,
                 allocatable,
                 min_total_budget=required_budget,
-                use_fraction_exact=enforces_budget,
+                use_fraction_exact=use_exact,
+                min_slot_budget=min_slot_budget,
             )
             if feasible is not None:
                 chosen_devices, vram_distribution = feasible
@@ -1267,38 +1487,15 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                     plan,
                     overcommit=False,
                 )
-                return candidate, total_available, len(typed_devices), None
+                return candidate, total_available, len(typed_devices), None, True
 
-            if enforces_budget:
-                max_budget_res = self._run_feasible_slot_dp(
-                    typed_devices,
-                    slot_fractions,
-                    active_flags,
-                    weight_share,
-                    allocatable,
-                    maximize_budget=True,
-                    use_fraction_exact=True,
-                )
-                if max_budget_res is not None:
-                    chosen_devs = max_budget_res[0]
-                    budget = self._stage_budget_total(
-                        chosen_devs, slot_fractions, active_flags
-                    )
-                    if budget < required_budget:
-                        total_vram = sum(
-                            getattr(getattr(d, "memory", None), "total", 0) or 0
-                            for d in chosen_devs
-                        )
-                        if budget_shortfall is None or budget > budget_shortfall[0]:
-                            budget_shortfall = (
-                                budget,
-                                total_vram,
-                                slot_count,
-                                required_budget,
-                                plan,
-                            )
-
-        return None, total_available, len(typed_devices), budget_shortfall
+        return (
+            None,
+            total_available,
+            len(typed_devices),
+            budget_shortfall,
+            met_physical_budget,
+        )
 
     def find_single_worker_multi_gpu_candidates(  # noqa: C901
         self, workers: List[Worker]
@@ -1309,7 +1506,7 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         conflict_msg: Optional[str] = None
         overcommit_msg: Optional[str] = None
         best_budget_shortfall: Optional[
-            Tuple[int, int, int, int, ResolvedOmniMemoryPlan]
+            Tuple[int, int, int, int, ResolvedOmniMemoryPlan, bool]
         ] = None
         any_worker_met_budget = False
 
@@ -1330,21 +1527,20 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                 target_gpu_count = self._effective_target_gpu_count(plan)
                 allocatable = self._resource_view.allocatable(worker, gpu_type)
 
-                candidate, worker_vram, gpu_count, shortfall = (
+                candidate, worker_vram, gpu_count, shortfall, met_budget = (
                     self._match_multi_gpu_on_worker(
                         worker, gpu_type, plan, allocatable, target_gpu_count
                     )
                 )
                 if candidate is not None:
                     candidates.append(candidate)
-                if shortfall is not None:
-                    if (
-                        best_budget_shortfall is None
-                        or shortfall[0] > best_budget_shortfall[0]
-                    ):
-                        best_budget_shortfall = shortfall
-                elif gpu_count >= max(2, plan.required_gpus):
+                if met_budget:
                     any_worker_met_budget = True
+                if shortfall is not None and (
+                    best_budget_shortfall is None
+                    or shortfall[0] > best_budget_shortfall[0]
+                ):
+                    best_budget_shortfall = shortfall
                 if worker_vram > largest_worker_vram:
                     largest_worker_vram = worker_vram
                     largest_worker_gpu_count = gpu_count
@@ -1357,7 +1553,7 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                     str(ListMessageBuilder(overcommit_msg)),
                 )
             elif not any_worker_met_budget and best_budget_shortfall is not None:
-                budget, total_vram, slot_count, required, shortfall_plan = (
+                budget, total_vram, slot_count, required, shortfall_plan, per_rank = (
                     best_budget_shortfall
                 )
                 self._event_collector.add(
@@ -1371,6 +1567,7 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                                 budget,
                                 total_vram,
                                 required,
+                                per_rank=per_rank,
                             )
                         )
                     ),
