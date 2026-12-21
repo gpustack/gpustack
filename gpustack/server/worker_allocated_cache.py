@@ -85,8 +85,10 @@ async def _allocation_entries(worker_ids: Iterable[int]) -> Dict[int, _Allocatio
 
     # Publish empty entries together before any database I/O. Invalidation
     # detaches an entry, so an in-flight read cannot repopulate a stale key.
+    # The in-process cache stores entries by reference and performs no I/O.
+    # Avoid scheduling timeout tasks while the publication lock is held.
     async with _entry_lock:
-        values = await _model_cache.cache.multi_get(list(keys.values()))
+        values = await _model_cache.cache.multi_get(list(keys.values()), timeout=0)
         entries = dict(zip(keys, values))
         new = []
         for wid, key in keys.items():
@@ -94,7 +96,7 @@ async def _allocation_entries(worker_ids: Iterable[int]) -> Dict[int, _Allocatio
                 entries[wid] = _AllocationEntry()
                 new.append((key, entries[wid]))
         if new:
-            await _model_cache.cache.multi_set(new, ttl=_model_cache.ttl)
+            await _model_cache.cache.multi_set(new, ttl=_model_cache.ttl, timeout=0)
         return entries
 
 
@@ -166,8 +168,12 @@ async def _get_model_workers_allocated(
 async def _get_model_worker_allocated(worker_id: int) -> Allocated:
     # Watch events only need one worker. Avoid a batch and its lock on a hit.
     entry = await _model_cache.get_from_cache(_cache_key_for(worker_id))
-    if entry is not None and entry.value is not None:
-        return entry.value
+    if entry is not None:
+        if entry.value is not None:
+            return entry.value
+        async with entry.lock:
+            if entry.value is not None:
+                return entry.value
     return (await _get_model_workers_allocated([worker_id]))[worker_id]
 
 
