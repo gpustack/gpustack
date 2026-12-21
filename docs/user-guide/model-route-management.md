@@ -48,9 +48,9 @@ Route requests of the same session to the same target, keeping prompt caches war
 
 - `Session Keys (Ordered, First Match Wins)` — ordered chain of key sources; the first one that yields a value wins. Each entry is either a request `Header` (e.g. `session-id`) or a `Body Key` (e.g. `prompt_cache_key`). At least one session key is required when session affinity is enabled.
 
-By default, the gateway checks body keys only on paths ending in `/responses` or `/messages`. On `/v1/chat/completions`, `prompt_cache_key` alone cannot keep a session on the same target. Add `session-id` as a `Header` in the key chain and send the same `session-id` value with every request in the session.
+By default, the gateway checks body keys only on paths ending in `/responses` or `/messages`. On `/v1/chat/completions`, `prompt_cache_key` alone cannot keep a session on the same target. Send the same `session-id` header with every request in the session. The default key chain already includes this header. If your custom chain lacks it, add `session-id` as a `Header`.
 
-If your client can only send `prompt_cache_key`, set `enableOnPathSuffix` to `["/responses", "/messages", "/v1/chat/completions"]` under `plugins["session-affinity"]` in the route API payload. This keeps the default suffixes and adds chat completions. The gateway buffers a copy of the request body when it checks a body key.
+If your client can only send `prompt_cache_key`, set `enableOnPathSuffix` to `["/responses", "/messages", "/v1/chat/completions"]` under `plugins["session-affinity"]` in the route API payload. This keeps the default suffixes and adds chat completions. The section replaces the stored configuration, so send the full section with your `sessionKeys` and make sure the chain includes `prompt_cache_key` as a `Body Key`. The gateway buffers a copy of the request body when it checks a body key.
 
 #### Least Inflight Request
 

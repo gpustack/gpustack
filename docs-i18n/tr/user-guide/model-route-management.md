@@ -52,9 +52,9 @@ Aynı oturumun isteklerini aynı hedefe yönlendirerek istem önbelleklerinin ye
 
 - `Session Keys (Ordered, First Match Wins)` — sıralı anahtar kaynakları zinciridir; ilk değer döndüren kaynak kullanılır. Her giriş bir istek `Header` değeri (ör. `session-id`) veya `Body Key` (ör. `prompt_cache_key`) olabilir. Oturum yakınlığı etkinse en az bir oturum anahtarı gerekir.
 
-Varsayılan olarak ağ geçidi, istek gövdesindeki anahtarları yalnızca `/responses` veya `/messages` ile biten yollarda denetler. `/v1/chat/completions` için `prompt_cache_key` tek başına aynı oturumdaki istekleri aynı hedefe yönlendirmeye yetmez. Anahtar zincirine `session-id` değerini `Header` olarak ekleyin ve oturumdaki her istekte aynı `session-id` değerini gönderin.
+Varsayılan olarak ağ geçidi, istek gövdesindeki anahtarları yalnızca `/responses` veya `/messages` ile biten yollarda denetler. `/v1/chat/completions` için `prompt_cache_key` tek başına aynı oturumdaki istekleri aynı hedefe yönlendirmeye yetmez. Oturumdaki her istekte aynı değeri taşıyan `session-id` başlığını gönderin. Varsayılan zincir bu başlığı zaten içerir. Özel zincirinizde bu anahtar yoksa `session-id` değerini `Header` olarak ekleyin.
 
-İstemciniz yalnızca `prompt_cache_key` gönderebiliyorsa rota API’sine gönderdiğiniz isteğin `plugins["session-affinity"]` bölümünde `enableOnPathSuffix` değerini `["/responses", "/messages", "/v1/chat/completions"]` olarak ayarlayın. Böylece varsayılan son ekleri koruyarak sohbet tamamlama yolunu da eklersiniz. Ağ geçidi, gövdedeki bir anahtarı denetlerken istek gövdesinin bir kopyasını arabellekte tutar.
+İstemciniz yalnızca `prompt_cache_key` gönderebiliyorsa rota API’sine gönderdiğiniz isteğin `plugins["session-affinity"]` bölümünde `enableOnPathSuffix` değerini `["/responses", "/messages", "/v1/chat/completions"]` olarak ayarlayın. Böylece varsayılan son ekleri koruyarak sohbet tamamlama yolunu da eklersiniz. Bu bölüm kayıtlı yapılandırmanın yerini alır. Bölümün tamamını `sessionKeys` ile birlikte gönderin ve zincirde `prompt_cache_key` değerinin `Body Key` olarak yer aldığından emin olun. Ağ geçidi, gövdedeki bir anahtarı denetlerken istek gövdesinin bir kopyasını arabellekte tutar.
 
 #### En Az İşlenmekte Olan İstek { #least-inflight-request }
 
