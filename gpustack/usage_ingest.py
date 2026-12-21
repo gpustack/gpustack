@@ -41,7 +41,9 @@ class FailedRequestAccessFilter(logging.Filter):
         if logging.getLogger().isEnabledFor(logging.DEBUG):
             return True
         # uvicorn logs ``'%s - "%s %s HTTP/%s" %d'`` with the status last.
-        status = record.args[-1] if isinstance(record.args, tuple) else None
+        status = (
+            record.args[-1] if isinstance(record.args, tuple) and record.args else None
+        )
         return not isinstance(status, int) or status >= 400
 
 
@@ -153,9 +155,11 @@ def create_usage_ingest_app(cfg: Config) -> FastAPI:
     # DEBUG for a repro and back down without a restart. It carries the gateway
     # token rather than an admin session: this process runs none of the
     # control plane the server's ``get_admin_user`` chain belongs to, and the
-    # gateway token is the credential it already holds.
+    # gateway token is the credential it already holds. Only the log-level
+    # routes come along -- the rest of the server's debug router (the
+    # tracemalloc snapshot) stays at the admin tier it was written for.
     app.include_router(
-        debug_router.router,
+        debug_router.log_level_router,
         dependencies=[Depends(gateway_token_auth)],
         prefix="/debug",
         include_in_schema=False,
