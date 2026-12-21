@@ -9,12 +9,16 @@ from unittest.mock import MagicMock
 import pytest
 
 import gpustack.routes.clusters as clusters
+from gpustack.api.exceptions import InvalidException
 from gpustack.routes.clusters import apply_fluence_defaults, create_update_check
 from gpustack.schemas.clusters import (
     Cluster,
     ClusterCreate,
     ClusterProvider,
     ClusterUpdate,
+    CloudOptions,
+    Volume,
+    WorkerPoolCreate,
 )
 from gpustack.schemas.config import (
     ModelInstanceProxyModeEnum,
@@ -103,4 +107,37 @@ def test_other_providers_do_not_get_the_fluence_default(server_config, provider)
     assert (
         request.worker_config is None
         or request.worker_config.proxy_mode is not ModelInstanceProxyModeEnum.TUNNEL
+    )
+
+
+def _pool(volumes):
+    return WorkerPoolCreate(
+        name="p",
+        instance_type="offer",
+        os_image="ubuntu-22.04",
+        image_name="img",
+        cloud_options=CloudOptions(volumes=volumes),
+    )
+
+
+def test_fluence_pool_with_volumes_is_refused_before_anything_is_rented():
+    with pytest.raises(InvalidException) as caught:
+        clusters._reject_unsupported_pool_volumes(
+            ClusterProvider.Fluence, _pool([Volume(size_gb=10)]).cloud_options
+        )
+
+    assert "volumes" in caught.value.message
+
+
+@pytest.mark.parametrize("volumes", [None, []])
+def test_fluence_pool_without_volumes_is_accepted(volumes):
+    clusters._reject_unsupported_pool_volumes(
+        ClusterProvider.Fluence, _pool(volumes).cloud_options
+    )
+    clusters._reject_unsupported_pool_volumes(ClusterProvider.Fluence, None)
+
+
+def test_other_providers_keep_their_volumes():
+    clusters._reject_unsupported_pool_volumes(
+        ClusterProvider.DigitalOcean, _pool([Volume(size_gb=10)]).cloud_options
     )
