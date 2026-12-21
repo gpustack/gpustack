@@ -77,6 +77,7 @@ from gpustack.schemas.models import (
     ModelInstancesPublic,
     BackendEnum,
     canonical_builtin_backend_name,
+    canonicalize_changed_role_backends,
     get_backend,
     get_backend_family,
     get_engine_version,
@@ -4096,6 +4097,8 @@ async def _apply_model_update(
     fields_set = model_in.model_fields_set
     if "backend" in fields_set and model_in.backend != model.backend:
         model_in.backend = canonical_builtin_backend_name(model_in.backend)
+    if "roles" in fields_set:
+        model_in.roles = canonicalize_changed_role_backends(model_in.roles, model.roles)
     backend_switched = (
         "backend" in fields_set
         and model_in.backend is not None

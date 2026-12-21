@@ -130,8 +130,8 @@ _RESERVED_BACKEND_NAMES = frozenset(backend.value.lower() for backend in Backend
 
 def canonical_builtin_backend_name(name: Optional[str]) -> Optional[str]:
     """Resolve built-in names case-insensitively and preserve other backend names."""
-    if name is None:
-        return None
+    if not isinstance(name, str):
+        return name
     return next(
         (
             backend.value
@@ -1212,6 +1212,25 @@ def canonicalize_role_backends(
         )
         for role in roles
     ]
+
+
+def canonicalize_changed_role_backends(
+    roles: Optional[List[RoleSpec]],
+    stored_roles: Optional[List[RoleSpec]],
+) -> Optional[List[RoleSpec]]:
+    """Canonicalize new or changed roles while preserving unchanged stored values."""
+    if roles is None:
+        return None
+    stored_by_name = {role.name: role for role in stored_roles or []}
+    canonical_roles = []
+    for role in roles:
+        stored_role = stored_by_name.get(role.name)
+        if stored_role is None or role.backend != stored_role.backend:
+            role = role.model_copy(
+                update={"backend": canonical_builtin_backend_name(role.backend)}
+            )
+        canonical_roles.append(role)
+    return canonical_roles
 
 
 class ModelSpecBase(SQLModel, ModelSource):

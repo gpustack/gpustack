@@ -12,6 +12,7 @@ the database.
 from datetime import datetime
 
 import pytest
+from pydantic import ValidationError
 
 from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.models import (
@@ -500,6 +501,32 @@ def test_new_and_evaluated_specs_canonicalize_builtin_backend_names(backend, can
             BackendEnum.VLLM,
             "vendor-vllm",
         ]
+
+
+@pytest.mark.parametrize("schema", [ModelCreate, ModelSpec])
+def test_specs_reject_non_string_backend(schema):
+    with pytest.raises(ValidationError):
+        schema(
+            name="test-model",
+            source="local_path",
+            local_path="/model",
+            backend=123,
+        )
+
+
+def test_update_preserves_legacy_backend_echo_for_round_trips():
+    payload = {
+        "name": "legacy-model",
+        "source": "local_path",
+        "local_path": "/model",
+        "backend": "vllm",
+        "roles": [{"name": "decode", "backend": "vllm"}],
+    }
+
+    update = ModelUpdate.model_validate(payload)
+
+    assert update.backend == "vllm"
+    assert update.roles[0].backend == "vllm"
 
 
 def test_custom_backend_requires_resolved_family_context():
