@@ -10,6 +10,9 @@ DEBUG_ENABLE_TRACEMALLOC = (
     os.getenv("GPUSTACK_DEBUG_ENABLE_TRACEMALLOC", "false").lower() == "true"
 )
 
+# Only the server parses this setting. Workers keep their interpreter thresholds.
+SERVER_GC_THRESHOLD2 = os.getenv("GPUSTACK_SERVER_GC_THRESHOLD2")
+
 # Database configuration
 DB_ECHO = os.getenv("GPUSTACK_DB_ECHO", "false").lower() == "true"
 # Diagnostic: when non-empty, every executed SQL whose text contains this
