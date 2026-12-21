@@ -1,7 +1,6 @@
 import logging
 import math
 import os
-import re
 import sys
 import shlex
 import json
@@ -20,7 +19,6 @@ from gpustack_runtime.deployer import (
     ContainerMountModeEnum,
     ContainerPort,
 )
-from gpustack_runtime.deployer.__utils__ import compare_versions
 from gpustack_runtime.detector import (
     ManufacturerEnum,
     available_backends,
@@ -1494,27 +1492,53 @@ class InferenceServer(ABC):
             return to_bool(model_env[envs.ENABLE_CUDA_MINOR_VERSION_COMPATIBILITY_ENV])
         return envs.ENABLE_CUDA_MINOR_VERSION_COMPATIBILITY
 
-    def _should_disable_cuda_compat(self) -> bool:
-        """Whether to disable the image's cuda-compat and rely on the host driver.
+    def _get_primary_gpu_device(self) -> Optional[object]:
+        """Get the first GPU device this workload runs on.
 
-        True when enabled and the runner image targets a newer CUDA minor than the
-        host driver (same major) -- there cuda-compat would break consumer GPUs.
+        Falls back to the worker's first GPU for CPU-only roles, matching the
+        device information used when resolving the serving runtime.
         """
-        if not self._cuda_minor_version_compatibility_enabled():
-            return False
-        backend, host_runtime_version, _ = self._get_device_info()
-        if backend != "cuda" or not host_runtime_version:
-            return False
-        # Resolve the raw image (no registry override / version write-back side
-        # effect); the tag still carries the cudaX.Y we parse.
-        resolved_image, _ = self._resolve_image()
-        image_cuda_version = _parse_image_cuda_version(resolved_image)
-        if not image_cuda_version:
-            return False
-        return (
-            _major_version(image_cuda_version) == _major_version(host_runtime_version)
-            and compare_versions(image_cuda_version, host_runtime_version) > 0
+        try:
+            devices = self._get_selected_gpu_devices()
+        except AttributeError:
+            devices = []
+        if devices:
+            return devices[0]
+        worker = getattr(self, "_worker", None)
+        status = getattr(worker, "status", None) if worker is not None else None
+        devices = getattr(status, "gpu_devices", None) or []
+        return devices[0] if devices else None
+
+    def _cuda_compat_policy(self) -> Optional[Tuple[str, bool]]:
+        """Return ``(host_driver_major, drop_for_older_host)`` for CUDA workloads.
+
+        The prep script decides from the compat library actually present in the
+        container, so it only needs the host driver major and whether a compat
+        library from a newer major may be dropped for this GPU. Dropping newer-
+        major compat is limited to consumer GPUs and stays behind the existing
+        opt-in switch; same-major compat is always safe to drop.
+        """
+        device = self._get_primary_gpu_device()
+        if device is None or getattr(device, "type", None) != "cuda":
+            return None
+        host_driver_major = _cuda_driver_major(getattr(device, "driver_version", None))
+        if not host_driver_major:
+            return None
+        drop_for_older_host = (
+            _is_consumer_cuda_gpu(getattr(device, "name", ""))
+            and self._cuda_minor_version_compatibility_enabled()
         )
+        return host_driver_major, drop_for_older_host
+
+    def _should_disable_cuda_compat(self) -> bool:
+        """Whether the serving prep script needs to inspect bundled cuda-compat.
+
+        True for CUDA workloads whose worker reported a host driver version.
+        The script removes compat libraries from the same driver major as the
+        host (which cannot add anything the host driver lacks), and newer-major
+        compat when the opt-in switch allows dropping it.
+        """
+        return self._cuda_compat_policy() is not None
 
     def _get_configured_resources(
         self, mount_all_devices: bool = False
@@ -2007,16 +2031,12 @@ class InferenceServer(ABC):
 
         cuda_compat_step = ""
         if disable_cuda_compat:
-            cuda_compat_step = """if [ -d /usr/local/cuda/compat ]; then
-    echo "Disabling bundled cuda-compat to run with the host driver (CUDA minor version compatibility)"
-    rm -rf /usr/local/cuda/compat 2>/dev/null || true
-    ldconfig 2>/dev/null || true
-    if [ -d /usr/local/cuda/compat ]; then
-        echo "Warning: failed to remove /usr/local/cuda/compat (needs a root container); the bundled cuda-compat may still be used"
-    fi
-fi
-
-"""
+            policy = self._cuda_compat_policy()
+            if policy is not None:
+                host_driver_major, drop_for_older_host = policy
+                cuda_compat_step = _cuda_compat_prep_script(
+                    host_driver_major, drop_for_older_host
+                )
 
         return (
             """#!/bin/sh
@@ -2758,24 +2778,82 @@ def _major_version(version: Optional[str]) -> Optional[str]:
     return version.removeprefix("v").split(".", 1)[0]
 
 
-_CUDA_IMAGE_VERSION_PATTERN = re.compile(r"cuda(\d+)\.(\d+)")
+def _cuda_driver_major(version: Optional[str]) -> Optional[str]:
+    """Extract a numeric NVIDIA driver major version, e.g. '595' from '595.45.04'."""
+    if not version:
+        return None
+    major = _major_version(version.strip())
+    if not major or not major.isdigit():
+        return None
+    return major
 
 
-def _parse_image_cuda_version(image: Optional[str]) -> Optional[str]:
-    """Extract the CUDA ``major.minor`` from a runner image tag
-    (``gpustack/runner:cuda12.9-...`` -> ``"12.9"``); None if the tag has none."""
-    if not image:
-        return None
-    # Isolate the tag first so a registry/namespace segment carrying a cudaX.Y
-    # (e.g. a mirror path) can't shadow the version in the actual tag.
-    reference = image.split("/")[-1]
-    if ":" not in reference:
-        return None
-    tag = reference.split(":", 1)[1]
-    match = _CUDA_IMAGE_VERSION_PATTERN.search(tag)
-    if not match:
-        return None
-    return f"{match.group(1)}.{match.group(2)}"
+def _is_consumer_cuda_gpu(name: Optional[str]) -> bool:
+    """Whether a GPU name clearly identifies an NVIDIA consumer card.
+
+    Forward compatibility is not supported on GeForce/Titan cards, so their
+    bundled cuda-compat can only fail. The match stays conservative for cards
+    whose datacenter/workstation status is ambiguous from the name alone.
+    """
+    normalized = (name or "").lower()
+    return "geforce" in normalized or "titan" in normalized
+
+
+_CUDA_COMPAT_PREP_SCRIPT_TEMPLATE = r"""if [ -n "__HOST_DRIVER_MAJOR__" ]; then
+    REMOVE_COMPAT=
+    for compat_dir in /usr/local/cuda/compat /usr/local/cuda-*/compat; do
+        [ -d "$compat_dir" ] || continue
+        for compat_lib in "$compat_dir"/libcuda.so.*; do
+            [ -e "$compat_lib" ] || continue
+            compat_name=${compat_lib##*/}
+            compat_version=${compat_name#libcuda.so.}
+            case "$compat_version" in
+                [0-9]*.[0-9]*) ;;
+                *) continue ;;
+            esac
+            compat_major=${compat_version%%.*}
+            case "$compat_major" in
+                ''|*[!0-9]*) continue ;;
+            esac
+            if [ "$compat_major" = "__HOST_DRIVER_MAJOR__" ]; then
+                REMOVE_COMPAT=1
+            elif [ "__DROP_FOR_OLDER_HOST__" = "1" ] && [ "$compat_major" -gt "__HOST_DRIVER_MAJOR__" ]; then
+                REMOVE_COMPAT=1
+            fi
+            [ -z "$REMOVE_COMPAT" ] || break
+        done
+        [ -z "$REMOVE_COMPAT" ] || break
+    done
+
+    if [ -n "$REMOVE_COMPAT" ]; then
+        echo "Disabling bundled cuda-compat to run with the host driver (driver major __HOST_DRIVER_MAJOR__)"
+        REMOVED_COMPAT=0
+        for compat_dir in /usr/local/cuda/compat /usr/local/cuda-*/compat; do
+            [ -d "$compat_dir" ] || continue
+            rm -rf "$compat_dir" 2>/dev/null || true
+            [ -d "$compat_dir" ] || REMOVED_COMPAT=1
+        done
+        for compat_conf in /etc/ld.so.conf.d/00-compat*.conf; do
+            [ -e "$compat_conf" ] || continue
+            rm -f "$compat_conf" 2>/dev/null || true
+        done
+        ldconfig 2>/dev/null || true
+        if [ "$REMOVED_COMPAT" != "1" ]; then
+            echo "Warning: failed to remove bundled cuda-compat (needs a root container); the bundled cuda-compat may still be used"
+        fi
+    fi
+fi
+
+"""
+
+
+def _cuda_compat_prep_script(host_driver_major: str, drop_for_older_host: bool) -> str:
+    """Build the container prep step that drops conflicting bundled cuda-compat."""
+    if not host_driver_major or not host_driver_major.isdigit():
+        return ""
+    return _CUDA_COMPAT_PREP_SCRIPT_TEMPLATE.replace(
+        "__HOST_DRIVER_MAJOR__", host_driver_major
+    ).replace("__DROP_FOR_OLDER_HOST__", "1" if drop_for_older_host else "0")
 
 
 def is_ascend_310p(devices: GPUDevicesStatus) -> bool:

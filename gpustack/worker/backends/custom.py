@@ -113,6 +113,15 @@ class CustomServer(InferenceServer):
             else self._get_configured_entrypoint()
         )
 
+        command_script = None
+        source_model = getattr(self, "_model_spec", None) or self._model
+        role_name = getattr(self._model_instance, "role", None)
+        if command and not role_takes_no_accelerator(source_model, role_name):
+            # A prep script replaces the image entrypoint, so only wrap
+            # workloads whose entrypoint is explicit here. Images that rely on
+            # their own ENTRYPOINT must be left untouched.
+            command_script = self._get_serving_command_script(env)
+
         command_args, injected = self._build_command_args(entrypoint=command)
 
         try:
@@ -129,6 +138,7 @@ class CustomServer(InferenceServer):
         self._create_workload(
             deployment_metadata=deployment_metadata,
             command=command,
+            command_script=command_script,
             command_args=command_args,
             env=env,
         )
@@ -139,6 +149,7 @@ class CustomServer(InferenceServer):
         command: Optional[List[str]],
         command_args: List[str],
         env: Dict[str, str],
+        command_script: Optional[str] = None,
     ):
         image = self._get_configured_image()
         if not image:
@@ -215,6 +226,11 @@ class CustomServer(InferenceServer):
                 # Keep the image's init entrypoint in front of the router.
                 command_args = router_command + command_args
 
+        if command_script:
+            command, command_args = self._override_entrypoint(
+                command, command_args, command_script
+            )
+
         run_container = Container(
             image=image,
             name="default",
@@ -223,6 +239,7 @@ class CustomServer(InferenceServer):
             execution=ContainerExecution(
                 privileged=not accelerator_free,
                 command=command,
+                command_script=command_script,
                 args=command_args,
                 run_as_user=container_config.user,
                 run_as_group=container_config.group,

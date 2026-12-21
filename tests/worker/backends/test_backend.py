@@ -37,7 +37,7 @@ from gpustack.worker.backends.base import (
     is_ascend_310p,
     is_ascend_a5,
     read_lora_max_rank,
-    _parse_image_cuda_version,
+    _cuda_compat_prep_script,
 )
 from gpustack.worker.backends.custom import CustomServer
 from gpustack.worker.backends.sglang import (
@@ -3840,88 +3840,152 @@ def test_worker_context_length_uses_root_only_when_text_length_is_missing(
     assert server._derive_max_model_len() == expected
 
 
-@pytest.mark.parametrize(
-    "image,expected",
-    [
-        ("gpustack/runner:cuda12.9-vllm0.10.2", "12.9"),
-        (
-            "registry.example.com/gpustack/runner:cuda12.8-vllm0.10.2-linux-amd64",
-            "12.8",
-        ),
-        (
-            "registry.example.com/cuda11.8/gpustack/runner:cuda12.8-vllm0.10.2-linux-amd64",
-            "12.8",
-        ),
-        ("gpustack/runner:cuda13.0-sglang0.4", "13.0"),
-        ("gpustack/runner:rocm6.2-vllm0.10.2", None),
-        ("myregistry/custom-vllm:latest", None),
-        ("", None),
-    ],
-)
-def test_parse_image_cuda_version(image, expected):
-    assert _parse_image_cuda_version(image) == expected
-
-
-def _make_cuda_compat_server(host_cuda, image, backend="cuda", model_env=None):
+def _make_cuda_compat_server(
+    driver_version,
+    gpu_name="NVIDIA H200",
+    gpu_type="cuda",
+    model_env=None,
+):
+    device = types.SimpleNamespace(
+        index=0,
+        type=gpu_type,
+        driver_version=driver_version,
+        name=gpu_name,
+    )
     server = _StubServer.__new__(_StubServer)
     server._model = types.SimpleNamespace(env=model_env)
-    server._get_device_info = lambda: (backend, host_cuda, None)
-    server._resolve_image = lambda: (image, None)
+    server._model_instance = types.SimpleNamespace(
+        gpu_indexes=[0],
+        gpu_type=None,
+        worker_id=1,
+        distributed_servers=None,
+    )
+    server._worker = types.SimpleNamespace(
+        id=1,
+        status=types.SimpleNamespace(gpu_devices=[device]),
+    )
     return server
 
 
 @pytest.mark.parametrize(
-    "host_cuda,image,backend,expected",
+    "driver_version,gpu_name,gpu_type,global_enabled,model_env,expected",
     [
-        # Image minor higher than host driver, same major -> route through MVC.
-        ("12.8", "gpustack/runner:cuda12.9-vllm0.10.2", "cuda", True),
-        # Equal minor: cuda-compat is never activated, nothing to do.
-        ("12.8", "gpustack/runner:cuda12.8-vllm0.10.2", "cuda", False),
-        # Host newer than image: plain backward compatibility, nothing to do.
-        ("12.8", "gpustack/runner:cuda12.6-vllm0.10.2", "cuda", False),
-        # Cross major is not MVC-safe; must not trigger.
-        ("12.8", "gpustack/runner:cuda13.0-vllm0.10.2", "cuda", False),
-        # Non-CUDA vendor.
-        ("6.2", "gpustack/runner:rocm6.3-vllm0.10.2", "rocm", False),
-        # Host CUDA version undetected.
-        (None, "gpustack/runner:cuda12.9-vllm0.10.2", "cuda", False),
-        # Custom image whose tag does not encode a CUDA version.
-        ("12.8", "myregistry/custom:latest", "cuda", False),
+        # Same driver major: the compat library is dropped regardless of the
+        # opt-in switch, including for community images.
+        ("595.45.04", "NVIDIA H200", "cuda", False, None, ("595", False)),
+        # Older host driver with a consumer GPU stays opt-in.
+        (
+            "595.45.04",
+            "NVIDIA GeForce RTX 4090",
+            "cuda",
+            False,
+            None,
+            ("595", False),
+        ),
+        (
+            "595.45.04",
+            "NVIDIA GeForce RTX 4090",
+            "cuda",
+            True,
+            None,
+            ("595", True),
+        ),
+        ("595.45.04", "NVIDIA TITAN RTX", "cuda", True, None, ("595", True)),
+        # Datacenter GPUs rely on forward compatibility and never drop a
+        # newer-major compat library.
+        ("595.45.04", "NVIDIA H200", "cuda", True, None, ("595", False)),
+        # Per-model override wins over the global default.
+        (
+            "595.45.04",
+            "NVIDIA GeForce RTX 4090",
+            "cuda",
+            False,
+            {_KNOB: "true"},
+            ("595", True),
+        ),
+        (
+            "595.45.04",
+            "NVIDIA GeForce RTX 4090",
+            "cuda",
+            True,
+            {_KNOB: "false"},
+            ("595", False),
+        ),
+        # Unparseable or missing driver version, or non-CUDA device.
+        (None, "NVIDIA H200", "cuda", True, None, None),
+        ("unknown", "NVIDIA H200", "cuda", True, None, None),
+        ("595.45.04", "AMD MI300X", "rocm", True, None, None),
     ],
 )
-def test_should_disable_cuda_compat(monkeypatch, host_cuda, image, backend, expected):
-    # This case matrix exercises the version condition; force the opt-in switch on.
-    monkeypatch.setattr("gpustack.envs.ENABLE_CUDA_MINOR_VERSION_COMPATIBILITY", True)
-    server = _make_cuda_compat_server(host_cuda, image, backend)
-    assert server._should_disable_cuda_compat() is expected
-
-
-@pytest.mark.parametrize(
-    "global_enabled,model_env,expected",
-    [
-        # Enabled globally, no model override -> triggers.
-        (True, None, True),
-        # Disabled globally (the default), no model override -> off.
-        (False, None, False),
-        # Model-level override wins over the global default (opt in this model).
-        (False, {_KNOB: "true"}, True),
-        # Model-level override wins over the global default (opt out this model).
-        (True, {_KNOB: "false"}, False),
-    ],
-)
-def test_cuda_compat_switch_is_multi_level(
-    monkeypatch, global_enabled, model_env, expected
+def test_cuda_compat_policy(
+    monkeypatch,
+    driver_version,
+    gpu_name,
+    gpu_type,
+    global_enabled,
+    model_env,
+    expected,
 ):
-    # Host/image are fixed to a triggering pair so only the switch varies.
     monkeypatch.setattr(
         "gpustack.envs.ENABLE_CUDA_MINOR_VERSION_COMPATIBILITY", global_enabled
     )
     server = _make_cuda_compat_server(
-        "12.8",
-        "gpustack/runner:cuda12.9-vllm0.10.2",
+        driver_version,
+        gpu_name=gpu_name,
+        gpu_type=gpu_type,
         model_env=model_env,
     )
-    assert server._should_disable_cuda_compat() is expected
+    assert server._cuda_compat_policy() == expected
+    assert server._should_disable_cuda_compat() is (expected is not None)
+
+
+@pytest.mark.parametrize(
+    "host_major,drop_older,compat_version,expect_removed",
+    [
+        # Same driver major as the host: bundled compat brings nothing new.
+        ("595", False, "595.58.03", True),
+        # Older host on a consumer GPU with the opt-in switch enabled.
+        ("595", True, "600.10.01", True),
+        # Older host on a datacenter GPU (or switch off): keep forward compat.
+        ("595", False, "600.10.01", False),
+        # Host driver newer than the bundled compat: leave it alone.
+        ("595", True, "580.10.01", False),
+    ],
+)
+def test_cuda_compat_prep_script_decides_from_container_library(
+    tmp_path, host_major, drop_older, compat_version, expect_removed
+):
+    local = tmp_path / "usr" / "local"
+    compat_dir = local / "cuda-13.2" / "compat"
+    compat_dir.mkdir(parents=True)
+    (compat_dir / f"libcuda.so.{compat_version}").write_text("")
+    (local / "cuda").symlink_to("cuda-13.2")
+    conf_dir = tmp_path / "etc" / "ld.so.conf.d"
+    conf_dir.mkdir(parents=True)
+    conf = conf_dir / "00-compat-test.conf"
+    conf.write_text(str(compat_dir))
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    ldconfig_called = tmp_path / "ldconfig.called"
+    fake_ldconfig = fake_bin / "ldconfig"
+    fake_ldconfig.write_text("#!/bin/sh\n" f"touch '{ldconfig_called}'\n")
+    fake_ldconfig.chmod(0o755)
+
+    script = _cuda_compat_prep_script(host_major, drop_older)
+    script = script.replace("/usr/local", str(local))
+    script = script.replace("/etc/ld.so.conf.d", str(conf_dir))
+    script_path = tmp_path / "prep.sh"
+    script_path.write_text("#!/bin/sh\n" + script)
+    script_path.chmod(0o755)
+
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    subprocess.run(["sh", str(script_path)], env=env, check=True)
+
+    assert (not compat_dir.exists()) is expect_removed
+    assert (not conf.exists()) is expect_removed
+    assert ldconfig_called.exists() is expect_removed
 
 
 def _make_host_ipc_server(cache_config=None, model_env=None):
@@ -3962,9 +4026,19 @@ def test_host_ipc_follows_cache_attachment(
     assert server._host_ipc_enabled() is expected
 
 
-def _script_server(should_disable_compat, cache_files=None):
+def _script_server(
+    should_disable_compat,
+    cache_files=None,
+    host_driver_major="595",
+    drop_for_older_host=False,
+):
     server = _StubServer.__new__(_StubServer)
     server._should_disable_cuda_compat = lambda: should_disable_compat
+    server._cuda_compat_policy = (
+        (lambda: (host_driver_major, drop_for_older_host))
+        if should_disable_compat
+        else (lambda: None)
+    )
     server._model_instance = types.SimpleNamespace(
         cache_config=(
             CacheConfigSnapshot(cache_service_id=5, injected=True, files=cache_files)
@@ -3976,13 +4050,20 @@ def _script_server(should_disable_compat, cache_files=None):
 
 
 def test_serving_command_script_bakes_in_compat_removal():
-    script = _script_server(True)._get_serving_command_script({})
+    script = _script_server(True, drop_for_older_host=True)._get_serving_command_script(
+        {}
+    )
     assert script is not None
-    assert "rm -rf /usr/local/cuda/compat" in script
+    assert "for compat_dir in /usr/local/cuda/compat /usr/local/cuda-*/compat" in script
+    assert 'compat_major" = "595"' in script
+    assert '"__DROP_FOR_OLDER_HOST__"' not in script
+    assert '"1" ] && [ "$compat_major" -gt "595"' in script
+    assert "/etc/ld.so.conf.d/00-compat*.conf" in script
     assert "ldconfig" in script
     # Non-root containers can't remove compat; the script warns instead of failing silently.
-    assert "Warning: failed to remove /usr/local/cuda/compat" in script
+    assert "Warning: failed to remove bundled cuda-compat" in script
     assert script.rstrip().endswith('exec "$@"')
+    subprocess.run(["sh", "-n"], input=script, text=True, check=True)
 
 
 def test_serving_command_script_writes_cache_injection_files():
@@ -4624,7 +4705,10 @@ def test_cache_package_metadata_cannot_guard_engine_start(
     script = server._get_serving_command_script(env)
 
     if expect_script:
-        assert "rm -rf /usr/local/cuda/compat" in script
+        assert (
+            "for compat_dir in /usr/local/cuda/compat /usr/local/cuda-*/compat"
+            in script
+        )
         assert "GPUSTACK_CACHE_PACKAGES_EOF" not in script
         assert "PD cache requires" not in script
     else:

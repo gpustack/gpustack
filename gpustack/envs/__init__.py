@@ -301,9 +301,10 @@ BUILTIN_TEMPO_RETENTION = (
 )
 LOG_REDACT_PATTERNS = os.getenv("GPUSTACK_LOG_REDACT_PATTERNS") or "[]"
 
-# Opt-in (default off): drop a runner image's bundled cuda-compat and use the host
-# driver so consumer GPUs can run images built for a newer CUDA minor (same major).
-# Overridable per-model via the same env name in the model's env.
+# Opt-in (default off): on consumer GPUs, also drop a bundled cuda-compat whose
+# driver major is newer than the host driver. Same-major cuda-compat is always
+# dropped by the serving prep script. Overridable per-model via the same env name
+# in the model's env.
 ENABLE_CUDA_MINOR_VERSION_COMPATIBILITY_ENV = (
     "GPUSTACK_ENABLE_CUDA_MINOR_VERSION_COMPATIBILITY"
 )
