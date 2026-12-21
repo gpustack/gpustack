@@ -298,7 +298,7 @@ def test_bundled_tempo_uses_a_dedicated_workload_and_storage(replicas, claim_nam
         "fsGroup": 10001,
     }
     (container,) = pod["containers"]
-    assert container["image"] == "docker.io/grafana/tempo:2.10.10"
+    assert container["image"] == "docker.io/gpustack/mirrored-tempo:2.10.10"
     assert "command" not in container
     assert container["args"] == ["-config.file=/etc/tempo/config.yaml"]
     assert container["readinessProbe"]["httpGet"] == {
@@ -553,7 +553,7 @@ def test_bundled_alloy_uses_the_upstream_entrypoint_and_chart_pipeline():
     assert '/etc/gpustack/logging/common.alloy' in config["kubernetes.alloy"]
     pod = resources["Deployment"]["spec"]["template"]["spec"]
     (container,) = pod["containers"]
-    assert container["image"] == "mirror.example.com/grafana/alloy:v1.22.0"
+    assert container["image"] == "mirror.example.com/gpustack/mirrored-alloy:v1.22.0"
     assert "command" not in container
     assert container["args"] == [
         "run",

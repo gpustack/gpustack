@@ -163,7 +163,7 @@ Changing `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` does not disable mutual TL
 
 The bundled Higress gateway writes JSON access logs by default. To change its format, set `higress-core.meshConfig.accessLogEncoding` and `higress-core.meshConfig.accessLogFormat` in the Helm values.
 
-The Tempo and Alloy images use `global.hub`, which defaults to `docker.io`. For private mirrors, keep the `grafana/tempo` and `grafana/alloy` repository paths.
+The Tempo and Alloy images use `global.hub`, which defaults to `docker.io`. For private mirrors, keep the `gpustack/mirrored-tempo` and `gpustack/mirrored-alloy` repository paths.
 
 The Chart runs Tempo separately from the Server Pods and mounts an `emptyDir` at `/var/tempo` by default. Replacing the Tempo Pod discards traces stored on this volume. To persist traces across Pod replacements, set `tracing.tempo.existingClaim` to an existing PVC in the release namespace. The volume must be writable by UID or group `10001`. To change block retention, set `tracing.tempo.retention` and upgrade the release. An empty or invalid retention value uses `168h`.
 
