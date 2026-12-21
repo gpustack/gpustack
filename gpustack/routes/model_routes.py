@@ -1257,7 +1257,7 @@ async def update_model_route(
             input_data["meta"] = _merge_meta_update(existing.meta, input_data["meta"])
         touched_targets = []
         try:
-            if input.targets is not None or input.name != existing.name:
+            if input.targets is not None:
                 _, touched_targets = await batch_handle_targets(
                     session=session,
                     route_id=existing.id,
@@ -1267,6 +1267,24 @@ async def update_model_route(
                     new_route_name=input.name if input.name != existing.name else None,
                     route_owner_principal_id=existing.owner_principal_id,
                 )
+                await _recount_route_targets(session, existing)
+            elif input.name != existing.name:
+                # Rename only: the targets' configuration is unchanged, so carry
+                # the new route name and keep their state; a ready target stays
+                # routable under the new name without waiting for reconciliation.
+                existing_targets = await ModelRouteTarget.all_by_field(
+                    session=session,
+                    field="route_id",
+                    value=existing.id,
+                    for_update=True,
+                )
+                for target in existing_targets:
+                    if target.deleted_at is not None:
+                        continue
+                    await target.update(
+                        session, {"route_name": input.name}, auto_commit=False
+                    )
+                    touched_targets.append(target)
                 await _recount_route_targets(session, existing)
             await ModelRouteService(session).update(
                 existing, source=input_data, auto_commit=False
@@ -1290,6 +1308,11 @@ async def update_model_route(
                 }
                 await _notify_ai_proxy_models(session, created_model_ids)
             if existing_name != input_name:
+                # After the commit, so a lookup made during the update cannot
+                # leave the old or new name cached with the pre-rename result.
+                await ModelRouteService(session).evict_route_caches(
+                    existing, existing_name
+                )
                 await revoke_model_access_cache(session=session)
         except InvalidException:
             # the plugin-section 400 from _dispatch_route_hooks_or_400,
