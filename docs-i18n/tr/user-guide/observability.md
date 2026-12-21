@@ -376,6 +376,11 @@ Bu ölçümler, metrics_config.yaml'da tanımlandığı gibi çeşitli çalışm
 | gpustack:model_instance_status              | Gauge | Her model örneğinin durumu (durum etiketiyle).             |
 | gpustack:model_instance_restart_count       | Gauge | Model örneği yeniden başlatma sayısı.                                 |
 | gpustack:model_instance_latest_restart_time | Gauge | Unix zaman damgası saniyesi olarak model örneği en son yeniden başlatma süresi. |
+| gpustack:server_gc_full_duration_seconds    | Histogram | Sunucuda tam çöp toplama (2. nesil) işleminin saniye cinsinden süresi. |
+
+Büyük kümelerde sık yapılan tam çöp toplama işlemleri API isteklerini geciktirebilir. Sunucu metrikleri etkinken her sunucunun tam çöp toplamaya ayırdığı zamanın yüzdesini tahmin etmek için `100 * rate(gpustack:server_gc_full_duration_seconds_sum[15m])` sorgusunu kullanın. Bu değeri istek gecikmesi ve sürecin yerleşik bellek kullanımı (RSS) ile karşılaştırın.
+
+Sunucu varsayılan olarak Python'un çöp toplama eşiklerini korur. Tam çöp toplama sıklığını azaltmayı denemek için sunucuda `GPUSTACK_SERVER_GC_THRESHOLD2=500` ayarını yapın ve sunucuyu yeniden başlatın. `threshold2` sonundaki `2`, Python'un en eski neslini belirtir. Eşik, 1. nesil toplama sayısına dayanır. Python tam toplama için [başka koşulları](https://docs.python.org/3.11/library/gc.html#gc.set_threshold) da değerlendirir. Worker eşikleri korunur. Daha yüksek bir eşik, erişilemeyen nesnelerin bellekte daha uzun kalmasına ve bellek kullanımının artmasına yol açabilir. Tek bir toplama işleminin süresini sınırlamaz. Ayarı geri almak için değişkeni kaldırıp sunucuyu yeniden başlatın.
 
 ### Olay Veri Yolu Metrikleri { #event-bus-metrics }
 

@@ -376,6 +376,11 @@ curl http://<gpustack_server_host>:<gpustack_server_port>/v2/metrics/default-con
 | gpustack:model_instance_status | Gauge | 每个模型实例的状态（包含 state 标签）。 |
 | gpustack:model_instance_restart_count | Gauge | 模型实例重启次数。 |
 | gpustack:model_instance_latest_restart_time | Gauge | 模型实例最近重启时间，以 Unix 时间戳秒数表示。 |
+| gpustack:server_gc_full_duration_seconds    | Histogram | 服务端完整垃圾回收（第 2 代）的耗时，单位为秒。 |
+
+在大规模集群中，频繁的完整垃圾回收可能延迟 API 请求。启用服务端指标后，使用 `100 * rate(gpustack:server_gc_full_duration_seconds_sum[15m])` 估算每个服务端进程花在完整回收上的时间占比（%），并对照请求延迟和进程常驻内存（RSS）。
+
+服务端默认保留 Python 的 GC 阈值。如需试验降低完整回收频率，可在服务端设置 `GPUSTACK_SERVER_GC_THRESHOLD2=500` 并重启。`threshold2` 末尾的 `2` 指 Python 最老的第 2 代。阈值以第 1 代回收的次数为单位，是否触发完整回收还取决于 [Python 的其他条件](https://docs.python.org/3.11/library/gc.html#gc.set_threshold)。worker 保持原有设置。较高的阈值可能让不可达对象保留更久，增加内存占用，也无法限制单次回收的时长。移除该环境变量并重启服务端即可还原。
 
 ### 事件总线指标 { #event-bus-metrics }
 
