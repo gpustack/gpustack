@@ -58,7 +58,7 @@ from gpustack.policies.worker_filters.local_path_filter import (
 )
 from gpustack import envs
 from gpustack.routes.models import validate_model_in
-from gpustack.policies.utils import _CACHED_ESTIMATE_VRAM
+from gpustack.policies.utils import _CACHED_ESTIMATE_VRAM, gpu_pool_width
 from gpustack.scheduler import port_budget, scheduler
 from gpustack.scheduler.metadata_errors import transient_metadata_error
 from gpustack.scheduler.group_schedule import (
@@ -102,6 +102,7 @@ from gpustack.schemas.models import (
     is_gguf_model,
     is_audio_model,
     is_llm_model,
+    is_omni_model,
     role_container_resources,
     role_effective_model,
     role_takes_no_accelerator,
@@ -926,6 +927,7 @@ async def _run_pre_placement_evaluations(
     result: ModelEvaluationResult,
 ) -> bool:
     """Run input, metadata, environment, and hybrid KV checks before placement."""
+    initial_width = gpu_pool_width(model)
     evaluations = [
         (evaluate_model_input, (session, model, cluster_id), {}),
         (evaluate_model_metadata, (config, model, workers), {}),
@@ -959,6 +961,8 @@ async def _run_pre_placement_evaluations(
                 else messages
             )
             return False
+    if initial_width is None and gpu_pool_width(model) is not None:
+        result.default_spec = model.model_copy()
     return True
 
 
@@ -2625,6 +2629,16 @@ async def set_default_spec(
             family in (BackendEnum.VLLM, BackendEnum.ASCEND_MINDIE, BackendEnum.SGLANG),
         )
     modified = modified or before != model.distributed_inference_across_workers
+    # Metadata can still select Omni, whose manual GPU pool may be smaller
+    # than the declared parallelism. Do not pin a text-model width before then.
+    if (
+        not model.backend
+        and not model.categories
+        and model.backend_parameters
+        and family == BackendEnum.VLLM
+        and not is_omni_model(model, backend_family=family)
+    ):
+        return modified
     gpus_per_replica_modified = scheduler.set_model_gpus_per_replica(
         model, backend_family=family
     )

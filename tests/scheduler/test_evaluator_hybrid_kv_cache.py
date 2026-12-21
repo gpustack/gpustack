@@ -245,13 +245,16 @@ async def test_local_mode_on_native_cpu_offload_reports_nothing(
 
 
 @pytest.mark.asyncio
-async def test_local_mode_on_legacy_lmcache_version_is_refused(monkeypatch):
+@pytest.mark.parametrize("backend", [None, "", BackendEnum.VLLM])
+async def test_local_mode_on_legacy_lmcache_version_is_refused(monkeypatch, backend):
     """CUDA/ROCm vLLM < 0.33.0 retains LMCacheConnectorV1, which does not
     support vLLM's hybrid memory allocator."""
     _patch_config(monkeypatch)
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local(), backend_version="0.32.0"), [_worker("nvidia")]
+        None,
+        _model(_local(), backend=backend, backend_version="0.32.0"),
+        [_worker("nvidia")],
     )
 
     assert compatible is False

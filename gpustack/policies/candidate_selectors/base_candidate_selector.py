@@ -433,13 +433,10 @@ class ScheduleCandidatesSelector(ABC):
                 gpu_indexes_by_gpu_type_and_worker
             )
 
-            # Role selectors are projected after the model defaults are
-            # applied. Size their pool using the role's own replica count.
-            if not self._gpu_count and isinstance(model, RoleEffectiveModel):
-                self._gpu_count = world_size or default_manual_gpu_count(
-                    model, backend_family=self._backend_family
+            if not self._gpu_count:
+                self._gpu_count = self._manual_pool_width(
+                    world_size, len(selector.gpu_ids)
                 )
-            self._gpu_count = self._gpu_count or len(selector.gpu_ids)
 
         # Only explicit GPU IDs allow manual world-size exceptions.
         if world_size and world_size > 0:
@@ -462,6 +459,25 @@ class ScheduleCandidatesSelector(ABC):
                 )
 
             self._gpu_count = world_size
+
+    def _manual_pool_width(self, world_size: Optional[int], pool_size: int) -> int:
+        # Roles are projected after defaults, with their own replica counts.
+        if isinstance(self._model, RoleEffectiveModel):
+            return world_size or default_manual_gpu_count(
+                self._model, backend_family=self._backend_family
+            )
+        # Metadata evaluation can be skipped. A vLLM pool can still hold
+        # several replicas, each with the width declared by the engine.
+        if (
+            self._backend_family == BackendEnum.VLLM
+            and world_size
+            and 0 < world_size <= pool_size
+            and not should_skip_gpu_count_check(
+                self._model, backend_family=self._backend_family
+            )
+        ):
+            return world_size
+        return pool_size
 
     def _can_span_workers(self, per_node: int) -> bool:
         """Automatic multi-worker allocation uses complete, equal-size nodes."""
@@ -1286,9 +1302,9 @@ class ScheduleCandidatesSelector(ABC):
 
     def _validate_distributed_limit_per_worker(self, worker: Worker) -> bool:
         """Keep the legacy limit outside port-isolated managed vLLM groups."""
-        if not self._model.backend:
-            return True
         family = self._backend_family
+        if family != BackendEnum.VLLM and not self._model.backend:
+            return True
         instances = get_worker_model_instances(self._model_instances, worker)
         for instance in instances:
             servers = instance.distributed_servers
@@ -1296,7 +1312,9 @@ class ScheduleCandidatesSelector(ABC):
             if not (servers and servers.subordinate_workers and model):
                 continue
             role = find_role(model, getattr(instance, "role", None))
-            if not (model.backend or (role and role.backend)):
+            if family != BackendEnum.VLLM and not (
+                model.backend or (role and role.backend)
+            ):
                 continue
             existing_family = getattr(
                 instance, "backend_family", None

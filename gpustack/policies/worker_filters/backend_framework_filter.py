@@ -207,7 +207,7 @@ class BackendFrameworkFilter(WorkerFilter):
 
         # A custom image is supplied by the user and absent from the runner
         # catalog, so there is no runner entry to match it against.
-        if self.model.backend == BackendEnum.CUSTOM or self.model.image_name:
+        if self.backend_name == BackendEnum.CUSTOM or self.model.image_name:
             return workers, []
 
         # The managed Motor image is CPU-only and comes from the role-image

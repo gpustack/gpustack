@@ -351,7 +351,9 @@ class ModelClient:
     def update(self, id: int, model_update: ModelUpdate):
         response = self._client.get_httpx_client().put(
             f"{self._url}/{id}",
-            content=model_update.model_dump_json(),
+            content=model_update.model_dump_json(
+                exclude={"backend"} - model_update.model_fields_set
+            ),
             headers={"Content-Type": "application/json"},
         )
         raise_if_response_error(response)

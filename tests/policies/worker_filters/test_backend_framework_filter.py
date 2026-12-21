@@ -34,6 +34,14 @@ def create_model(backend="vLLM", backend_version=None, **kwargs) -> Model:
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [None, "", BackendEnum.CUSTOM])
+async def test_gguf_custom_backend_needs_no_catalog_runner(backend):
+    model = create_model(backend=backend, huggingface_filename="model.gguf")
+    workers = [linux_cpu_1()]
+    assert await BackendFrameworkFilter(model).filter(workers) == (workers, [])
+
+
 def create_inference_backend(
     backend_name="vLLM",
     version_configs=None,

@@ -91,6 +91,7 @@ def _ctx(current_principal_id, is_admin=False, accessible_cluster_ids=None):
 def _model_create(cluster_id=None):
     return ModelCreate(
         name="m1",
+        backend=BackendEnum.VLLM,
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="org/repo",
         cluster_id=cluster_id,
@@ -869,20 +870,35 @@ async def test_legacy_builtin_image_rejects_changed_version_without_clearing_ima
 
 
 @pytest.mark.asyncio
-async def test_null_backend_does_not_clear_runtime_settings(monkeypatch):
+@pytest.mark.parametrize("backend", [None, "", " \t\n"])
+async def test_update_cannot_clear_an_explicit_backend(monkeypatch, backend):
     model = _stored_model(
         BackendEnum.VLLM,
         image_name="vllm/vllm-openai:nightly",
         run_command="--max-model-len=8192",
     )
 
-    source = await _capture_update_patch(
-        monkeypatch, model, _model_update(backend=None)
-    )
+    with pytest.raises(BadRequestException) as error:
+        await _capture_update_patch(monkeypatch, model, _model_update(backend=backend))
+    assert "backend cannot be cleared" in error.value.message
+    assert model.backend == BackendEnum.VLLM
+    assert model.image_name == "vllm/vllm-openai:nightly"
+    assert model.run_command == "--max-model-len=8192"
 
-    assert source.backend is None
-    assert source.image_name == "vllm/vllm-openai:nightly"
-    assert source.run_command is None
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [None, "", BackendEnum.SGLANG])
+@pytest.mark.parametrize("echo", [False, True])
+async def test_update_preserves_omitted_or_unchanged_backend(
+    monkeypatch, backend, echo
+):
+    model = _stored_model(backend)
+    fields = {"backend": backend} if echo else {}
+    source = await _capture_update_patch(
+        monkeypatch, model, _model_update(replicas=2, **fields)
+    )
+    assert source.backend == backend
+    assert ("backend" in source.model_fields_set) == echo
     assert not {"image_name", "run_command"} & source.model_fields_set
 
 

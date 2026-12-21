@@ -74,6 +74,7 @@ def test_deployment_without_auto_route_does_not_apply_route_name_rules(enabled, 
         name=name,
         source=SourceEnum.LOCAL_PATH,
         local_path="/models/qwen",
+        backend="vLLM",
         enable_model_route=enabled,
     )
     assert model.name == name

@@ -2026,7 +2026,7 @@ def build_candidate_selector(
             backend_family=family,
             families_by_owner=families_by_owner,
         )
-    if model.backend and family == BackendEnum.VLLM:
+    if family == BackendEnum.VLLM:
         return VLLMResourceFitSelector(
             config,
             model,
@@ -3133,11 +3133,20 @@ async def evaluate_pretrained_config(
         validation_warnings=validation_warnings,
         for_enqueue=for_enqueue,
     )
+    family = get_backend_family(model, backend_families)
+    try:
+        width_changed = set_model_gpus_per_replica(model, backend_family=family)
+    except EngineCompatibilityError:
+        # MindIE parses engine rules while inferring a manual pool's width.
+        # Let its selector report the same retryable refusal as for automatic sizing.
+        if not for_enqueue or model.backend != BackendEnum.ASCEND_MINDIE:
+            raise
+        width_changed = False
     # Runs on every successful evaluation path — including the core's early
     # returns (diffusion classification, skipped architecture check): a
     # category change down one of those must still publish or clear the
     # decision-API image-parameter contract.
-    return apply_decision_image_input_meta(model) or modified
+    return apply_decision_image_input_meta(model) or width_changed or modified
 
 
 def _unavailable_diffusers_metadata(fallback_reason: str) -> ConnectionError:
@@ -3286,17 +3295,7 @@ async def _evaluate_pretrained_config_core(
     )
 
     categories_modified = set_model_categories(model, model_type)
-    try:
-        gpus_per_replica_modified = set_model_gpus_per_replica(
-            model, backend_family=family
-        )
-    except EngineCompatibilityError:
-        # MindIE parses engine rules while inferring a manual pool's width.
-        # Let its selector report the same retryable refusal as for automatic sizing.
-        if not for_enqueue or model.backend != BackendEnum.ASCEND_MINDIE:
-            raise
-        gpus_per_replica_modified = False
-    return categories_modified or gpus_per_replica_modified or meta_modified
+    return categories_modified or meta_modified
 
 
 async def pd_layout_config(
@@ -3510,7 +3509,7 @@ def _backend_world_size(model, backend_family):
         BackendEnum.ASCEND_MINDIE: AscendMindIEResourceFitSelector,
         BackendEnum.SGLANG: SGLangResourceFitSelector,
     }.get(family)
-    if selector and model.backend and model.backend_parameters:
+    if selector and model.backend_parameters:
         result = selector.get_world_size_from_backend_parameters(model)
         if result:
             return result[0]
