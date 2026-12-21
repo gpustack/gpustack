@@ -2281,3 +2281,41 @@ async def test_manual_multi_gpu_overcommit_preserves_exact_stage_fractions(confi
         0: int(16 * GiB * 0.6),
         1: int(16 * GiB * 0.3),
     }
+
+
+@pytest.mark.asyncio
+async def test_single_stage_explicit_multi_gpu_profile_enforces_per_rank_budget(config):
+    """Single-stage multi-GPU explicit profiles (e.g. step_audio_2_asr) require per-rank budget."""
+    model = _make_model("stepfun-ai/Step-Audio-2-ASR", [CategoryEnum.SPEECH_TO_TEXT])
+    pretrained = SimpleNamespace(model_type="step_audio_2_asr")
+
+    # step_audio_2_asr: 1 stage across devices 0,1 @ 0.8 -> 40 GiB model needs 20 GiB/rank.
+    # [80 GiB, 16 GiB] gives 64 + 12.8 = 76.8 GiB total, but GPU 1 only gets 12.8 < 20 GiB.
+    worker_bad = _make_worker(1, "worker-80-16", [80 * GiB, 16 * GiB])
+    sel_bad, cands_bad = await _run_omni_selector(
+        config, model, [worker_bad], weight_vram=40 * GiB, pretrained_config=pretrained
+    )
+    assert cands_bad == []
+    assert "per-GPU requirement" in " ".join(sel_bad.get_messages())
+
+    # [80 GiB, 32 GiB] gives 64 GiB and 25.6 GiB (>= 20 GiB each) -> admitted.
+    worker_ok = _make_worker(2, "worker-80-32", [80 * GiB, 32 * GiB])
+    _, cands_ok = await _run_omni_selector(
+        config, model, [worker_ok], weight_vram=40 * GiB, pretrained_config=pretrained
+    )
+    assert len(cands_ok) == 1
+    assert cands_ok[0].gpu_indexes == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_multi_gpu_budget_shortfall_prefers_closest_fitting_slot_count(config):
+    """Equal-card open-topology diagnostics report the slot count with smallest deficit."""
+    worker = _make_worker(1, "worker-3x8g", [8 * GiB] * 3)
+    model = _make_model("org/Unknown-Omni-LLM", [CategoryEnum.LLM])
+    # 25 GiB model on 3x8 GiB @ 90%: 2-GPU needs 12.5 GiB/rank, 3-GPU needs 8.33 GiB/rank.
+    # Both have 7.2 GiB per-card budget; 3-GPU layout is closer and should be reported.
+    sel, cands = await _run_omni_selector(config, model, [worker], weight_vram=25 * GiB)
+    assert cands == []
+    msg = " ".join(sel.get_messages())
+    assert "3-GPU layout" in msg
+    assert "8.33 GiB per-GPU requirement" in msg

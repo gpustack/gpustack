@@ -197,8 +197,10 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         weight_share: int,
         enforces_budget: bool,
     ) -> int:
-        """Per-rank budget floor for symmetric open-topology parallel plans."""
-        if enforces_budget and not plan.has_explicit_topology:
+        """Per-rank budget floor for symmetric open-topology or single-stage plans."""
+        if enforces_budget and (
+            not plan.has_explicit_topology or plan.stage_count == 1
+        ):
             return weight_share
         return 0
 
@@ -208,13 +210,22 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         slot_count: int,
         enforces_budget: bool,
     ) -> bool:
-        """Use exact stage fractions for multi-GPU modeled stage layouts."""
+        """Use exact stage fractions for multi-stage multi-GPU modeled layouts."""
         return (
             enforces_budget
             and plan.has_explicit_topology
+            and plan.stage_count > 1
             and plan.active_slot_count > 1
             and slot_count >= plan.required_gpus
         )
+
+    @staticmethod
+    def _shortfall_rank(
+        shortfall: Tuple[int, int, int, int, ResolvedOmniMemoryPlan, bool],
+    ) -> Tuple[int, int]:
+        """Smaller deficit (required - budget) is closer to fitting; break ties by budget."""
+        budget, _, _, required, _, _ = shortfall
+        return (max(0, required - budget), -budget)
 
     @classmethod
     def _stage_budget_total(
@@ -1142,7 +1153,15 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
         per_rank: bool = False,
     ) -> str:
         if per_rank:
-            pct = int(round(plan.slot_fractions[0] * 100))
+            active_frac = next(
+                (
+                    f
+                    for f, a in zip(plan.slot_fractions, plan.active_slot_flags)
+                    if a and f > 0
+                ),
+                plan.max_fraction,
+            )
+            pct = int(round(active_frac * 100))
             base = (
                 f"A candidate GPU ({byte_to_gib(total_vram_bytes)} GiB) for the "
                 f"{gpu_count}-GPU layout provides {byte_to_gib(budget_bytes)} GiB "
@@ -1406,8 +1425,17 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                         shortfall_required = required_budget
                         is_per_rank = False
                     else:
-                        # Open-topology per-rank shortfall: pick the bottleneck
-                        # GPU among the top slot_count cards by total memory.
+                        # Per-rank shortfall: pick the bottleneck GPU among the
+                        # top active_count cards by total memory.
+                        active_count = max(1, sum(1 for a in active_flags if a))
+                        active_frac = next(
+                            (
+                                f
+                                for f, a in zip(slot_fractions, active_flags)
+                                if a and f > 0
+                            ),
+                            0.0,
+                        )
                         by_size = sorted(
                             typed_devices,
                             key=lambda d: getattr(
@@ -1416,25 +1444,26 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                             or 0,
                             reverse=True,
                         )
-                        bottleneck = by_size[slot_count - 1]
-                        budget = self._slot_budget(
-                            bottleneck, slot_fractions[0], active_flags[0]
-                        )
+                        bottleneck = by_size[active_count - 1]
+                        budget = self._slot_budget(bottleneck, active_frac, True)
                         total_vram = (
                             getattr(getattr(bottleneck, "memory", None), "total", 0)
                             or 0
                         )
                         shortfall_required = min_slot_budget
                         is_per_rank = True
-                    if budget_shortfall is None or budget > budget_shortfall[0]:
-                        budget_shortfall = (
-                            budget,
-                            total_vram,
-                            slot_count,
-                            shortfall_required,
-                            plan,
-                            is_per_rank,
-                        )
+                    candidate_shortfall = (
+                        budget,
+                        total_vram,
+                        slot_count,
+                        shortfall_required,
+                        plan,
+                        is_per_rank,
+                    )
+                    if budget_shortfall is None or self._shortfall_rank(
+                        candidate_shortfall
+                    ) < self._shortfall_rank(budget_shortfall):
+                        budget_shortfall = candidate_shortfall
 
         if met_physical_budget:
             budget_shortfall = None
@@ -1538,7 +1567,8 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                     any_worker_met_budget = True
                 if shortfall is not None and (
                     best_budget_shortfall is None
-                    or shortfall[0] > best_budget_shortfall[0]
+                    or self._shortfall_rank(shortfall)
+                    < self._shortfall_rank(best_budget_shortfall)
                 ):
                     best_budget_shortfall = shortfall
                 if worker_vram > largest_worker_vram:
