@@ -1554,11 +1554,14 @@ class VLLMServer(InferenceServer):
     ) -> None:
         # Port assignment precedes command rendering. A command can turn a
         # single MP group into multiple DP groups needing a protected range.
-        if (
-            topology.shape == "mp_only"
-            or self._resolve_multinode_shape(deployment_metadata) != "mp_only"
-        ):
+        command_needs_dp_ports = topology.shape != "mp_only"
+        if not command_needs_dp_ports:
             return
+
+        planned_shape = self._resolve_multinode_shape(deployment_metadata)
+        if planned_shape != "mp_only":
+            return
+
         instance = self._model_instance
         band = (instance.named_ports or {}).get("_vllm_mp_connecting")
         if not (
