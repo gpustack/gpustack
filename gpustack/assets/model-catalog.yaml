@@ -1492,7 +1492,6 @@ model_sets:
         - --context-length=65536
         - --reasoning-parser=deepseek-v3
         - --tool-call-parser=deepseekv32
-        - --chat-template={data_dir}/chat_templates/tool_chat_template_deepseekv32.jinja
     - mode: standard
       quantization: FP8
       source: huggingface

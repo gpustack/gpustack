@@ -1,3 +1,5 @@
+from functools import lru_cache
+
 import pytest
 
 from gpustack.schemas.catalog_source import (
@@ -41,6 +43,7 @@ def test_vllm_presets_with_a_tool_parser_enable_auto_tool_choice(catalog_file):
     assert missing == []
 
 
+@lru_cache(maxsize=None)
 def _sglang_specs(catalog_file):
     catalog_path = pkg_resources.files("gpustack.assets").joinpath(catalog_file)
     content = normalize_catalog_yaml(read_builtin_catalog_text(str(catalog_path)))
@@ -95,3 +98,16 @@ def test_sglang_presets_use_sglang_parser_names(
         parameters = spec.backend_parameters or []
         assert find_parameter(parameters, ["tool-call-parser"]) == tool_call_parser
         assert find_parameter(parameters, ["reasoning-parser"]) == reasoning_parser
+
+
+@pytest.mark.parametrize(
+    "catalog_file", ["model-catalog.yaml", "model-catalog-modelscope.yaml"]
+)
+def test_sglang_deepseek_v32_preset_keeps_native_encoding(catalog_file):
+    # A --chat-template turns off SGLang's DSML tool prompts for DeepSeek V3.2.
+    specs = [
+        spec for name, spec in _sglang_specs(catalog_file) if name == "Deepseek-V3.2"
+    ]
+    assert specs
+    for spec in specs:
+        assert find_parameter(spec.backend_parameters or [], ["chat-template"]) is None
