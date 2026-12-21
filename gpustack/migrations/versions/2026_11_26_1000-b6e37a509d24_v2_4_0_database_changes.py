@@ -115,23 +115,6 @@ Bundles the pre-release schema changes for v2.4.0:
 12. Nullable scheduler validation preference on models and the placement
     decision on instances. Role preferences live in the roles JSON.
 
-12. ``model_usage_details.report_id`` / ``model_usage_details_archive.report_id``:
-    the gateway plugin's identity for one usage report — the SHA-256 hex of
-    the report marshalled without that field, so a retried batch carries the
-    same value. Ingest deduplicates on it, which is what keeps a retry from
-    adding a second audit row or counting a rollup twice. Nullable with no
-    backfill: a report from a plugin that predates the field carries none, is
-    never deduplicated, and NULL takes no part in a unique index, so the
-    index builds over the existing rows as they are.
-
-    The column lands on both tables, as every per-request column does: the
-    archiver mirrors the two column lists and refuses to start when they
-    differ. Only the hot table is indexed, and uniquely — it is the table
-    ingest writes, so the index is what refuses a duplicate that slips past
-    the in-process checks. The archive is neither indexed nor read by the
-    dedup lookup: a report is retried within seconds, while a row reaches
-    the archive only once its retention window opens.
-
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -197,8 +180,6 @@ _REQUEST_PRIORITY_MODE_VALUES = ('OFF', 'AUTO', 'INCREASE', 'DECREASE')
 # The two per-request tables: the hot one and the one the archiver moves
 # rows into. They have to stay column-identical.
 _DETAIL_TABLES = ('model_usage_details', 'model_usage_details_archive')
-_HOT_DETAIL_TABLE = 'model_usage_details'
-_REPORT_ID_INDEX = 'uq_model_usage_details_report_id'
 
 _STATUS_OK = 200
 _STATUS_ERROR = 500
@@ -407,7 +388,6 @@ def upgrade() -> None:
     _upgrade_usage_details_request_path()
     _upgrade_usage_details_request_method()
     _upgrade_usage_details_tags()
-    _upgrade_usage_details_report_id()
     _upgrade_usage_details_indexes()
 
     _upgrade_lb_target_groups()
@@ -722,7 +702,6 @@ def downgrade() -> None:
     # apart from one created in that Org after the upgrade.
     _downgrade_lb_target_groups()
     _downgrade_usage_details_indexes()
-    _downgrade_usage_details_report_id()
     _downgrade_usage_details_tags()
     _downgrade_usage_details_request_method()
     _downgrade_usage_details_request_path()
@@ -862,41 +841,6 @@ def _downgrade_usage_details_request_method() -> None:
         if table_exists(table_name) and column_exists(table_name, 'request_method'):
             with op.batch_alter_table(table_name, schema=None) as batch_op:
                 batch_op.drop_column('request_method')
-
-
-def _upgrade_usage_details_report_id() -> None:
-    # Nullable with no backfill: a report written before the plugin carried an
-    # id has nothing to derive one from, and a report without one is simply
-    # never deduplicated.
-    for table_name in _DETAIL_TABLES:
-        if not table_exists(table_name) or column_exists(table_name, 'report_id'):
-            continue
-        with op.batch_alter_table(table_name, schema=None) as batch_op:
-            batch_op.add_column(
-                sa.Column('report_id', sa.String(length=64), nullable=True)
-            )
-
-    # The hot table alone: it is the table ingest writes, so the index is what
-    # refuses a duplicate that slipped past the in-process checks. NULL takes
-    # no part in it, so the rows already there do not conflict.
-    if table_exists(_HOT_DETAIL_TABLE) and not index_exists(
-        _HOT_DETAIL_TABLE, _REPORT_ID_INDEX
-    ):
-        op.create_index(
-            _REPORT_ID_INDEX, _HOT_DETAIL_TABLE, ['report_id'], unique=True
-        )
-
-
-def _downgrade_usage_details_report_id() -> None:
-    if table_exists(_HOT_DETAIL_TABLE) and index_exists(
-        _HOT_DETAIL_TABLE, _REPORT_ID_INDEX
-    ):
-        op.drop_index(_REPORT_ID_INDEX, table_name=_HOT_DETAIL_TABLE)
-
-    for table_name in _DETAIL_TABLES:
-        if table_exists(table_name) and column_exists(table_name, 'report_id'):
-            with op.batch_alter_table(table_name, schema=None) as batch_op:
-                batch_op.drop_column('report_id')
 
 
 def _upgrade_usage_details_tags() -> None:

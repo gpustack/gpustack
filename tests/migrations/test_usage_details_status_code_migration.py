@@ -204,7 +204,6 @@ def test_upgrade_skips_what_already_exists(
         assert len(_columns_named(migration, "request_path")) == len(TABLES)
         assert len(_columns_named(migration, "request_method")) == len(TABLES)
         assert len(_columns_named(migration, "tags")) == len(TABLES)
-        assert len(_columns_named(migration, "report_id")) == len(TABLES)
     elif has_column:
         # The column is already there: none is added, and the backfill still
         # runs (it matches nothing on a finished table and finishes an
@@ -219,19 +218,12 @@ def test_upgrade_skips_what_already_exists(
 
 
 @pytest.mark.parametrize(
-    "column_name",
-    ["status_code", "request_path", "request_method", "tags", "report_id"],
+    "column_name", ["status_code", "request_path", "request_method", "tags"]
 )
 def test_upgrade_finds_only_the_missing_column(migration, monkeypatch, column_name):
     """A database that already carries the other columns (they were folded
     into the bundle one at a time) gets the missing one and nothing else."""
-    present = {
-        "status_code",
-        "request_path",
-        "request_method",
-        "tags",
-        "report_id",
-    } - {column_name}
+    present = {"status_code", "request_path", "request_method", "tags"} - {column_name}
     monkeypatch.setattr(migration, "column_exists", lambda table, name: name in present)
 
     migration.upgrade()
@@ -275,7 +267,7 @@ def test_downgrade_drops_the_column_only_where_present(
     migration.downgrade()
 
     dropped = _dropped_columns(migration)
-    assert len(dropped) == len(TABLES) * 5 * int(has_column)
+    assert len(dropped) == len(TABLES) * 4 * int(has_column)
     if has_column:
         assert {table for table, _ in dropped} == set(TABLES)
         assert {name for _, name in dropped} == {
@@ -283,7 +275,6 @@ def test_downgrade_drops_the_column_only_where_present(
             "request_path",
             "request_method",
             "tags",
-            "report_id",
         }
 
 
@@ -314,16 +305,11 @@ def test_every_read_of_the_detail_tables_is_indexed(migration):
         for call in migration.op.create_index.call_args_list
     }
 
-    read_indexes = {
+    assert created == {
         (f"ix_{table}_{suffix}", table, tuple(columns))
         for table in TABLES
         for suffix, columns in migration._DETAIL_INDEXES
     }
-    # The dedup id is indexed too, on the hot table alone: it is not a read
-    # index but the constraint ingest relies on when a duplicate slips past
-    # its own checks.
-    dedup_index = {(migration._REPORT_ID_INDEX, "model_usage_details", ("report_id",))}
-    assert created == read_indexes | dedup_index
     for _, columns in migration._DETAIL_INDEXES:
         # The range column leads every composite, or ends one that starts
         # with the tenant it narrows to.
@@ -355,10 +341,8 @@ def test_an_index_is_created_only_where_missing(migration, monkeypatch, exists):
     if exists:
         migration.op.create_index.assert_not_called()
     else:
-        # The dedup id's unique index is the one index this revision builds
-        # outside ``_DETAIL_INDEXES``.
-        assert migration.op.create_index.call_count == (
-            len(TABLES) * len(migration._DETAIL_INDEXES) + 1
+        assert migration.op.create_index.call_count == len(TABLES) * len(
+            migration._DETAIL_INDEXES
         )
 
 
