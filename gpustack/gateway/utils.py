@@ -1205,6 +1205,16 @@ def mcp_server_public_path(owner_name: Optional[str], slug: str) -> str:
     return f"/mcp/{owner_name or 'default'}/{slug}"
 
 
+def _is_higress_annotation(key: str) -> bool:
+    """Whether an annotation key belongs to Higress' own namespace.
+
+    Compared by the exact domain before the first ``/`` rather than with a
+    string prefix: ``higress.io`` is a domain, and a prefix test would also
+    accept an unrelated key such as ``higress.io.evil.example/...``.
+    """
+    return key.partition("/")[0] == "higress.io"
+
+
 def mcp_server_registry(server: Any) -> McpBridgeRegistry:
     """The McpBridge registry entry for one external MCP server.
 
@@ -1372,11 +1382,11 @@ async def ensure_mcp_server_ingress(
     metadata.annotations = metadata.annotations or {}
     expected_higress_keys = set()
     for key, value in (expected_ingress.metadata.annotations or {}).items():
-        if key.startswith("higress.io"):
+        if _is_higress_annotation(key):
             metadata.annotations[key] = value
             expected_higress_keys.add(key)
     for key in list(metadata.annotations.keys()):
-        if key.startswith("higress.io") and key not in expected_higress_keys:
+        if _is_higress_annotation(key) and key not in expected_higress_keys:
             del metadata.annotations[key]
     await networking_api.replace_namespaced_ingress(
         name=ingress_name, namespace=namespace, body=existing_ingress
