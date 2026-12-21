@@ -6,39 +6,12 @@ import asyncio
 from contextlib import asynccontextmanager
 import pytest
 import uuid
-import uvicorn
-from fastapi import FastAPI
 from gpustack.websocket_proxy.proxy_server import HTTPSProxyServer
-from gpustack.websocket_proxy.message_server import MessageServerHandler, router
-
-
-def get_free_port(host: str) -> int:
-    """Get a free port on the host"""
-    import socket
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind((host, 0))
-        return s.getsockname()[1]
-
-
-async def start_websocket_server(
-    message_handler: MessageServerHandler, host: str, port: int
-):
-    """Start WebSocket server using uvicorn"""
-    app = FastAPI()
-    app.state.message_server_handler = message_handler
-    app.include_router(router)
-
-    actual_port = get_free_port(host) if port == 0 else port
-
-    config = uvicorn.Config(app, host=host, port=actual_port, log_level="error")
-    server = uvicorn.Server(config)
-
-    server_task = asyncio.create_task(server.serve())
-
-    await asyncio.sleep(0.5)
-
-    return server, server_task, actual_port
+from gpustack.websocket_proxy.message_server import MessageServerHandler
+from tests.websocket_proxy.server_helper import (
+    start_websocket_server,
+    stop_websocket_server,
+)
 
 
 class TestProxyAuthenticator:
@@ -52,7 +25,7 @@ class TestProxyAuthenticator:
             listen_port=0,
             proxy_port=0,
         )
-        _, ws_task, ws_port = await start_websocket_server(
+        ws_server, ws_task, ws_port = await start_websocket_server(
             message_handler, "127.0.0.1", 0
         )
 
@@ -129,11 +102,7 @@ class TestProxyAuthenticator:
             await proxy_server.stop()
             test_server.close()
             await test_server.wait_closed()
-            ws_task.cancel()
-            try:
-                await ws_task
-            except asyncio.CancelledError:
-                pass
+            await stop_websocket_server(ws_server, ws_task)
 
     @pytest.mark.asyncio
     async def test_authenticator_allows_valid_request(self):
@@ -143,7 +112,7 @@ class TestProxyAuthenticator:
             listen_port=0,
             proxy_port=0,
         )
-        _, ws_task, ws_port = await start_websocket_server(
+        ws_server, ws_task, ws_port = await start_websocket_server(
             message_handler, "127.0.0.1", 0
         )
 
@@ -227,11 +196,7 @@ class TestProxyAuthenticator:
             await proxy_server.stop()
             test_server.close()
             await test_server.wait_closed()
-            ws_task.cancel()
-            try:
-                await ws_task
-            except asyncio.CancelledError:
-                pass
+            await stop_websocket_server(ws_server, ws_task)
 
     @pytest.mark.asyncio
     async def test_authenticator_rejects_invalid_request(self):
@@ -298,11 +263,7 @@ class TestProxyAuthenticator:
                 pass
 
             await proxy_server.stop()
-            ws_task.cancel()
-            try:
-                await ws_task
-            except asyncio.CancelledError:
-                pass
+            await stop_websocket_server(ws_server, ws_task)
 
     @pytest.mark.asyncio
     async def test_authenticator_with_basic_auth(self):
@@ -312,7 +273,7 @@ class TestProxyAuthenticator:
             listen_port=0,
             proxy_port=0,
         )
-        _, ws_task, ws_port = await start_websocket_server(
+        ws_server, ws_task, ws_port = await start_websocket_server(
             message_handler, "127.0.0.1", 0
         )
 
@@ -405,11 +366,7 @@ class TestProxyAuthenticator:
             await proxy_server.stop()
             test_server.close()
             await test_server.wait_closed()
-            ws_task.cancel()
-            try:
-                await ws_task
-            except asyncio.CancelledError:
-                pass
+            await stop_websocket_server(ws_server, ws_task)
 
 
 class TestHTTPProxy:

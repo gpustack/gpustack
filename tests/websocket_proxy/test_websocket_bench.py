@@ -8,8 +8,6 @@ import asyncio
 import pytest
 import time
 import uuid
-import uvicorn
-from fastapi import FastAPI
 
 try:
     import aiohttp
@@ -17,40 +15,12 @@ except ImportError:
     pytest.fail("aiohttp package not installed")
 
 from gpustack.websocket_proxy.proxy_server import HTTPSProxyServer
-from gpustack.websocket_proxy.message_server import MessageServerHandler, router
+from gpustack.websocket_proxy.message_server import MessageServerHandler
 from gpustack.websocket_proxy.message_client import MessageClient
-
-
-def get_free_port(host: str) -> int:
-    """Get a free port on the host"""
-    import socket
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind((host, 0))
-        return s.getsockname()[1]
-
-
-async def start_websocket_server(
-    message_handler: MessageServerHandler, host: str, port: int
-):
-    """Start WebSocket server using uvicorn"""
-    app = FastAPI()
-    app.state.message_server_handler = message_handler
-    app.include_router(router)
-
-    # Get a free port if port is 0
-    actual_port = get_free_port(host) if port == 0 else port
-
-    config = uvicorn.Config(app, host=host, port=actual_port, log_level="error")
-    server = uvicorn.Server(config)
-
-    # Start server in background
-    server_task = asyncio.create_task(server.serve())
-
-    # Wait for server to start
-    await asyncio.sleep(0.5)
-
-    return server, server_task, actual_port
+from tests.websocket_proxy.server_helper import (
+    start_websocket_server,
+    stop_websocket_server,
+)
 
 
 class TestProxyWebSocketTunnel:
@@ -144,11 +114,7 @@ class TestProxyWebSocketTunnel:
         test_server.close()
         await test_server.wait_closed()
 
-        ws_task.cancel()
-        try:
-            await ws_task
-        except asyncio.CancelledError:
-            pass
+        await stop_websocket_server(ws_server, ws_task)
 
     @pytest.mark.asyncio
     async def test_chunked_transfer_encoding(self):
@@ -240,11 +206,7 @@ class TestProxyWebSocketTunnel:
         test_server.close()
         await test_server.wait_closed()
 
-        ws_task.cancel()
-        try:
-            await ws_task
-        except asyncio.CancelledError:
-            pass
+        await stop_websocket_server(ws_server, ws_task)
 
     @pytest.mark.asyncio
     async def test_response_json_data(self):
@@ -333,11 +295,7 @@ class TestProxyWebSocketTunnel:
         test_server.close()
         await test_server.wait_closed()
 
-        ws_task.cancel()
-        try:
-            await ws_task
-        except asyncio.CancelledError:
-            pass
+        await stop_websocket_server(ws_server, ws_task)
 
     @pytest.mark.asyncio
     async def test_large_response_data(self):
@@ -423,11 +381,7 @@ class TestProxyWebSocketTunnel:
         test_server.close()
         await test_server.wait_closed()
 
-        ws_task.cancel()
-        try:
-            await ws_task
-        except asyncio.CancelledError:
-            pass
+        await stop_websocket_server(ws_server, ws_task)
 
     @pytest.mark.asyncio
     async def test_response_headers_forwarded(self):
@@ -516,11 +470,7 @@ class TestProxyWebSocketTunnel:
         test_server.close()
         await test_server.wait_closed()
 
-        ws_task.cancel()
-        try:
-            await ws_task
-        except asyncio.CancelledError:
-            pass
+        await stop_websocket_server(ws_server, ws_task)
 
     @pytest.mark.asyncio
     async def test_single_get_request(self):
@@ -607,11 +557,7 @@ class TestProxyWebSocketTunnel:
         test_server.close()
         await test_server.wait_closed()
 
-        ws_task.cancel()
-        try:
-            await ws_task
-        except asyncio.CancelledError:
-            pass
+        await stop_websocket_server(ws_server, ws_task)
 
         # Should complete in reasonable time
         assert elapsed < 5.0, f"Request took too long: {elapsed:.2f}s"
@@ -625,7 +571,7 @@ class TestProxyWebSocketTunnel:
             listen_port=0,
             proxy_port=0,
         )
-        _, ws_task, ws_port = await start_websocket_server(
+        ws_server, ws_task, ws_port = await start_websocket_server(
             message_handler, "127.0.0.1", 0
         )
 
@@ -727,11 +673,7 @@ class TestProxyWebSocketTunnel:
         test_server.close()
         await test_server.wait_closed()
 
-        ws_task.cancel()
-        try:
-            await ws_task
-        except asyncio.CancelledError:
-            pass
+        await stop_websocket_server(ws_server, ws_task)
 
         # Should complete in reasonable time
         assert elapsed < 5.0, f"Request took too long: {elapsed:.2f}s"
@@ -863,11 +805,7 @@ class TestProxyThroughput:
         test_server.close()
         await test_server.wait_closed()
 
-        ws_task.cancel()
-        try:
-            await ws_task
-        except asyncio.CancelledError:
-            pass
+        await stop_websocket_server(ws_server, ws_task)
 
         # Calculate throughput
         total_bytes = num_requests * (request_size + response_size)
@@ -966,8 +904,7 @@ class TestProxyLatency:
             await proxy_server.stop()
             test_server.close()
             await test_server.wait_closed()
-            ws_server.should_exit = True
-            await ws_task
+            await stop_websocket_server(ws_server, ws_task)
 
         # Calculate statistics
         latencies.sort()
