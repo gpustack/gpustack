@@ -48,6 +48,14 @@ The **Applies to** column indicates where the environment variable should be set
 | --- | --- | --- | --- |
 | `GPUSTACK_DEBUG_ENABLE_TRACEMALLOC` | Enable Python memory allocation tracing at startup. Independent of `--debug`; tracing adds CPU and memory overhead. Restart GPUStack after changing this setting. | `false` | Server & Worker |
 
+### Server Garbage Collection
+
+| Variable | Description | Default | Applies to |
+| --- | --- | --- | --- |
+| `GPUSTACK_SERVER_GC_THRESHOLD2` | The server calls `gc.set_threshold()` to set Python's generation 2 threshold. Use a positive integer. Invalid values log a warning and leave the thresholds unchanged. | Unset (Python's current threshold) | Server |
+
+Raising this value (for example, to `500`) can reduce the frequency of full collections and increase memory use. Restart the server after setting or removing the variable. Monitor full GC pauses and memory use in [server metrics](user-guide/observability.md#server-metrics).
+
 ### Built-in Prometheus
 
 | Variable | Description | Default | Applies to |
