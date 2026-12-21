@@ -2346,3 +2346,107 @@ async def test_vllm_config_yaml_in_run_command_skips_recommendation():
         backend_families={},
     )
     assert result.default_spec is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "vram_gib,expected_params",
+    [
+        (16, ["--max-model-len=8192"]),
+        (8, ["--max-model-len=4096"]),
+    ],
+)
+async def test_apply_context_length_evaluation_populates_vllm_speech_to_text_default(
+    vram_gib, expected_params
+):
+    import json
+    from pathlib import Path
+    from gpustack.utils.model_config import safe_pretrained_config_from_dict
+
+    fixture = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "model_configs"
+        / "catalog"
+        / "Qwen3-ASR-1.7B.json"
+    )
+    cfg = safe_pretrained_config_from_dict(json.loads(fixture.read_text()))
+    vram_claim = int(4.375 * GIB * 1.2) + 512 * 1024**2
+    cand = ModelInstanceScheduleCandidate(
+        worker=SimpleNamespace(id=1, name="w1", cluster_id=1),
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(
+            vram={0: int(vram_gib * GIB * 0.9)},
+            ram=4 * GIB,
+        ),
+        estimated_vram_claim=vram_claim,
+        pretrained_config=cfg,
+    )
+    model = ModelSpec(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="Qwen/Qwen3-ASR-1.7B",
+        backend=BackendEnum.VLLM,
+        categories=[CategoryEnum.SPEECH_TO_TEXT],
+        backend_parameters=None,
+    )
+    result = ModelEvaluationResult()
+
+    await evaluator._apply_context_length_evaluation(
+        model=model,
+        result=result,
+        candidate=cand,
+        candidates_by_role=None,
+        user_supplied_backend_parameters=False,
+        backend_families={},
+    )
+
+    assert result.default_spec is not None
+    assert result.default_spec.backend_parameters == expected_params
+
+
+@pytest.mark.asyncio
+async def test_apply_context_length_evaluation_skips_whisper_and_omni_stt():
+    whisper_cfg = SimpleNamespace(
+        num_hidden_layers=32,
+        num_attention_heads=20,
+        num_key_value_heads=20,
+        head_dim=64,
+        max_target_positions=448,
+        torch_dtype="float16",
+    )
+    cand = _candidate(vram_gib=16, weight_gib=3.0, pretrained_config=whisper_cfg)
+    whisper = ModelSpec(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="openai/whisper-large-v3",
+        backend=BackendEnum.VLLM,
+        categories=[CategoryEnum.SPEECH_TO_TEXT],
+        backend_parameters=None,
+    )
+    result_whisper = ModelEvaluationResult()
+    await evaluator._apply_context_length_evaluation(
+        model=whisper,
+        result=result_whisper,
+        candidate=cand,
+        candidates_by_role=None,
+        user_supplied_backend_parameters=False,
+        backend_families={},
+    )
+    assert result_whisper.default_spec is None
+
+    omni_stt = ModelSpec(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="Qwen/Qwen3-ASR-1.7B",
+        backend=BackendEnum.VLLM,
+        categories=[CategoryEnum.SPEECH_TO_TEXT],
+        backend_parameters=["--omni"],
+    )
+    result_omni = ModelEvaluationResult()
+    await evaluator._apply_context_length_evaluation(
+        model=omni_stt,
+        result=result_omni,
+        candidate=_candidate(vram_gib=16, weight_gib=4.4),
+        candidates_by_role=None,
+        user_supplied_backend_parameters=False,
+        backend_families={},
+    )
+    assert result_omni.default_spec is None

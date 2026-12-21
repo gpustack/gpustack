@@ -101,6 +101,7 @@ from gpustack.schemas.models import (
     get_engine_version,
     is_gguf_model,
     is_audio_model,
+    is_llm_model,
     role_container_resources,
     role_effective_model,
     role_takes_no_accelerator,
@@ -142,6 +143,7 @@ from gpustack.scheduler.offer_slot import _stand_in_for
 from gpustack.utils.command import flatten_to_argv
 from gpustack.utils.context_length import (
     MIN_CONTEXT_LENGTH,
+    default_context_length_cap,
     estimate_available_kv_bytes_per_gpu,
     get_context_length_param_name,
     has_explicit_context_length,
@@ -3323,6 +3325,7 @@ def _recommend_from_entries(
                 image_name=getattr(spec, "image_name", None),
                 workers=workers,
                 executor_parameters=getattr(spec, "backend_parameters", None),
+                is_llm=is_llm_model(spec),
             )
         else:
             avail_kv, tp, pp = None, 1, 1
@@ -3333,6 +3336,7 @@ def _recommend_from_entries(
             tp_size=tp,
             pp_size=pp,
             kv_cache_dtype=kv_dtype,
+            cap=default_context_length_cap(spec),
             backend_family=family,
             env=effective_env,
             backend_parameters=launch_args,
