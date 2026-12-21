@@ -254,9 +254,7 @@ def _dp_only_mp_arguments(backend_parameters, is_follower=True):
     return server._build_mp_multinode_arguments(ctx)
 
 
-@pytest.mark.parametrize('executor', [None, 'mp', 'ray'])
-@pytest.mark.parametrize('worker_id', [1, 2])
-def test_independent_vllm_family_builds_recoverable_argv(executor, worker_id):
+def _vllm_server(executor, worker_id, backend=BackendEnum.VLLM):
     from gpustack.schemas.inference_backend import InferenceBackend
     from gpustack.schemas.models import (
         BackendEnum,
@@ -264,10 +262,8 @@ def test_independent_vllm_family_builds_recoverable_argv(executor, worker_id):
         DistributedServers,
         ModelInstanceSubordinateWorker,
     )
-    from gpustack.utils.command import find_last_parameter
     from tests.utils.model import new_model, new_model_instance
 
-    backend = 'vendor-vllm'
     parameters = [f'--distributed_executor_backend={executor}'] if executor else []
     if executor == 'ray':
         parameters.append('--data_parallel_size=2')
@@ -283,10 +279,12 @@ def test_independent_vllm_family_builds_recoverable_argv(executor, worker_id):
     server.inference_backend = InferenceBackend.model_validate(
         {
             'backend_name': backend,
-            'backend_family': BackendEnum.VLLM,
+            'backend_family': None if backend == BackendEnum.VLLM else BackendEnum.VLLM,
             'version_configs': {
                 'nightly': {
-                    'entrypoint': 'vendor-vllm',
+                    'entrypoint': (
+                        'vllm' if backend == BackendEnum.VLLM else 'vendor-vllm'
+                    ),
                     'image_name': 'vendor/vllm:nightly',
                     'run_command': 'serve {{model_path}}',
                 },
@@ -312,6 +310,16 @@ def test_independent_vllm_family_builds_recoverable_argv(executor, worker_id):
     server._derive_max_model_len = MagicMock(return_value=None)
     server._get_speculative_arguments = MagicMock(return_value=[])
     server._build_ascend_310p_arguments = MagicMock(return_value=[])
+    return server
+
+
+@pytest.mark.parametrize('executor', [None, 'mp', 'ray'])
+@pytest.mark.parametrize('worker_id', [1, 2])
+def test_independent_vllm_family_builds_recoverable_argv(executor, worker_id):
+    from gpustack.utils.command import find_last_parameter
+
+    server = _vllm_server(executor, worker_id, backend='vendor-vllm')
+    mi = server._model_instance
     metadata = mi.get_deployment_metadata(worker_id)
     entrypoint = server.inference_backend.get_container_entrypoint('nightly')
     arguments, _ = server._build_command_args(
@@ -341,6 +349,83 @@ def test_independent_vllm_family_builds_recoverable_argv(executor, worker_id):
     server._set_distributed_env(env, metadata)
     assert env['VLLM_PORT'] == ('40004' if executor == 'ray' else '40003')
     assert env.get('VLLM_DP_MASTER_PORT') == (None if executor == 'ray' else '40004')
+
+
+@pytest.mark.parametrize("worker_id", [1, 2])
+def test_command_tp_drives_mp_rendezvous_and_env(worker_id, monkeypatch):
+    from gpustack.worker.backends.base import InferenceServer
+
+    server = _vllm_server("mp", worker_id)
+    server._model.run_command = "{{model_path}} --tensor-parallel-size={{TP}} --pp 1"
+    server._model.env = {"TP": "2"}
+    server._worker.id = worker_id
+    server._get_configured_image = MagicMock(return_value="test/vllm")
+    server._get_serving_port = MagicMock(return_value=40000)
+    server._get_serving_command_script = MagicMock(return_value=None)
+    server._update_model_instance = MagicMock()
+    server._create_workload = MagicMock()
+    server._set_cache_env = MagicMock()
+    monkeypatch.setattr(InferenceServer, "_get_configured_env", lambda self: {})
+
+    server._start()
+    launch = server._create_workload.call_args.kwargs
+    argv = launch["command_args"]
+    assert "--tensor-parallel-size=2" in argv
+    assert "--tensor-parallel-size" not in argv
+    assert "--data-parallel-size" not in argv
+    assert "--data-parallel-rpc-port" not in argv
+    assert _argument_value(argv, "--nnodes") == "2"
+    assert _argument_value(argv, "--node-rank") == str(worker_id - 1)
+    assert ("--headless" in argv) is (worker_id == 2)
+    assert "VLLM_DP_MASTER_PORT" not in launch["env"]
+    assert "VLLM_PORT" not in launch["env"]
+
+
+@pytest.mark.parametrize(
+    "command,parameters,expected",
+    [
+        ("--tensor-parallel-size=2 --pipeline-parallel-size=2", [], (2, 2)),
+        ("--pp 4", [], (None, 4)),
+        ("--tensor_parallel_size 2", ["--pp=2"], (2, 2)),
+        ("--tp 2", ["--tensor-parallel-size=4"], (4, None)),
+        ("--served-model-name='model --tp 2'", [], (4, None)),
+    ],
+)
+def test_single_node_auto_tp_respects_command(command, parameters, expected):
+    from gpustack.utils.vllm_topology import parse_user_parallelism
+
+    server = _vllm_server(None, 1)
+    server._model_instance.distributed_servers = None
+    server._model_instance.gpu_indexes = list(range(4))
+    server._model.run_command = "{{model_path}} " + command
+    server._model.backend_parameters = parameters
+    argv, _ = server._build_command_args(40000, False)
+    parallelism = parse_user_parallelism(argv, last_wins=True, tokenized=True)
+    assert (parallelism.tp, parallelism.pp) == expected
+
+
+@pytest.mark.parametrize("reserved", [None, (40004, 1), (40005, 10), (40004, 10)])
+def test_command_cannot_enable_dp_without_its_reserved_ports(reserved):
+    from gpustack.schemas.models import PortBand
+
+    server = _vllm_server("mp", 1)
+    mi = server._model_instance
+    mi.gpu_indexes = list(range(4))
+    mi.distributed_servers.subordinate_workers[0].gpu_indexes = list(range(4))
+    if reserved:
+        mi.named_ports = {
+            "_vllm_mp_connecting": PortBand(base=reserved[0], count=reserved[1])
+        }
+    server._model.run_command = "{{model_path}} --tp=2"
+    server._model.backend_parameters.append("--pp=2")
+    metadata = mi.get_deployment_metadata(1)
+    if reserved != (40004, 10):
+        with pytest.raises(ValueError, match="backend_parameters"):
+            server._build_command_args(mi.port, True, deployment_metadata=metadata)
+        return
+    argv, _ = server._build_command_args(mi.port, True, deployment_metadata=metadata)
+    assert _argument_value(argv, "--data-parallel-size") == "2"
+    assert "--tensor-parallel-size" not in argv
 
 
 def test_follower_gets_headless_by_default():
