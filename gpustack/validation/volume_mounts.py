@@ -260,15 +260,19 @@ def has_configured_volume_mounts(model, *, pd_plan=None) -> bool:
     return False
 
 
-def _extract_plan_role_host_files(pd_plan) -> Dict[str, List[str]]:
-    """Extract per-role required recipe host_files from a PDDeploymentPlan or dict."""
-    if pd_plan is None:
-        return {}
-    mode_spec = (
-        pd_plan.get("mode_spec")
-        if isinstance(pd_plan, dict)
-        else getattr(pd_plan, "mode_spec", None)
-    )
+def _extract_role_host_files(effective, pd_plan=None) -> Dict[str, List[str]]:
+    """Extract per-role required recipe host_files from a PD plan or built-in mode."""
+    mode_spec = None
+    if pd_plan is not None:
+        mode_spec = (
+            pd_plan.get("mode_spec")
+            if isinstance(pd_plan, dict)
+            else getattr(pd_plan, "mode_spec", None)
+        )
+    if mode_spec is None:
+        from gpustack.server.pd.mode_catalog import pd_mode_for_model
+
+        mode_spec = pd_mode_for_model(effective)
     if mode_spec is None:
         return {}
     mode_roles = (
@@ -362,7 +366,7 @@ def validate_deployment_volume_mounts(
             )
 
     roles = getattr(effective, "roles", None) or []
-    role_host_files = _extract_plan_role_host_files(pd_plan)
+    role_host_files = _extract_role_host_files(effective, pd_plan=pd_plan)
     for role in roles:
         forbids = _role_forbids_volume_mounts(effective, role, pd_plan=pd_plan)
         if role.volume_mounts is not None:

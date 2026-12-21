@@ -102,11 +102,16 @@ def _normalize_spec(
 
 
 def rollback_spec(current: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, Any]:
-    # Absent fields carry no historical value; preserve their live configuration.
+    # Absent fields carry no historical value; preserve their live configuration,
+    # except volume_mounts which historical snapshots omitted before it existed.
+    # Defaulting missing volume_mounts to None prevents live deployment mounts
+    # from leaking onto restored roles and aligns preview diffs with current specs.
     desired = {
         **current,
         **{field: spec[field] for field in REVISION_FIELDS if field in spec},
     }
+    if "volume_mounts" not in spec:
+        desired["volume_mounts"] = None
     # Match preserve_validation_preferences without validating historical
     # snapshots or changing the stored revision during preview.
     locked = server_validation() is not None
@@ -119,9 +124,13 @@ def rollback_spec(current: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, An
         }
         desired["roles"] = deepcopy(spec["roles"])
         for role in desired["roles"]:
-            name = role.get("name") if isinstance(role, dict) else None
+            if not isinstance(role, dict):
+                continue
+            name = role.get("name")
             if isinstance(name, str) and (locked or "scheduler_validation" not in role):
                 role["scheduler_validation"] = previous.get(name)
+            if "volume_mounts" not in role:
+                role["volume_mounts"] = None
     return desired
 
 

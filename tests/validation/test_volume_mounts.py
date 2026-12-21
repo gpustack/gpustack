@@ -507,6 +507,37 @@ class TestDeploymentVolumeMountValidation:
             cleared_model, cluster=_make_cluster(), pd_plan=ascend_plan
         )
 
+    @pytest.mark.parametrize(
+        "mount_path",
+        ["/etc/hccn.conf", "/etc", "/etc/hccn.conf/nested"],
+    )
+    def test_rejects_legacy_pd_ascend_host_file_collisions_without_pd_plan(
+        self, mount_path
+    ):
+        legacy_ascend_model = Model(
+            id=6,
+            name="pd-ascend-legacy",
+            cluster_id=1,
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="org/repo",
+            disaggregation=DisaggregationSpec(mode=PDModeEnum.VLLM_ASCEND_MOONCAKE),
+            volume_mounts=[
+                VolumeMount(
+                    host_path="/mnt/custom", mount_path=mount_path, read_only=True
+                )
+            ],
+            roles=[
+                RoleSpec(name=RoleNameEnum.PREFILL, replicas=1),
+                RoleSpec(name=RoleNameEnum.DECODE, replicas=1),
+            ],
+        )
+        with pytest.raises(
+            ValueError, match="conflicts with required PD recipe host file"
+        ):
+            validate_deployment_volume_mounts(
+                legacy_ascend_model, cluster=_make_cluster(), pd_plan=None
+            )
+
     def test_apply_pd_resolution_volume_mount_validation_blocks_signing(self):
         from gpustack.schemas.pd_mode_resolution import PDDeploymentResolution
         from gpustack.server.pd.mode_resolver import resolution_can_commit
@@ -917,6 +948,65 @@ class TestRoleProjectionDigestRevisionsAndWorkerMounts:
         assert execution_spec(override_empty_snapshot) != execution_spec(
             legacy_snapshot
         )
+
+    def test_rollback_to_legacy_snapshot_clears_live_mounts_and_avoids_false_role_diff(
+        self,
+    ):
+        from gpustack.schemas.model_revisions import ModelRevision
+        from gpustack.server.model_revisions import (
+            build_rollback_preview,
+            deployment_spec,
+            rollback_spec,
+        )
+
+        # Case 1: Live deployment has /output with prefill overridden to [].
+        # Rolling back to a legacy snapshot (no volume_mounts field) must clear
+        # deployment volume_mounts to None so prefill does not inherit /output.
+        live_with_mounts = _make_model(
+            volume_mounts=[VolumeMount(host_path="/srv/results", mount_path="/output")],
+            roles=[
+                RoleSpec(name=RoleNameEnum.PREFILL, replicas=1, volume_mounts=[]),
+                RoleSpec(name=RoleNameEnum.DECODE, replicas=1),
+            ],
+        )
+        current = deployment_spec(live_with_mounts)
+        legacy_target_spec = {k: v for k, v in current.items() if k != "volume_mounts"}
+        legacy_target_spec["roles"] = [
+            {k: v for k, v in role.items() if k != "volume_mounts"}
+            for role in current["roles"]
+        ]
+        rolled = rollback_spec(current, legacy_target_spec)
+        assert rolled["volume_mounts"] is None
+        assert all(role["volume_mounts"] is None for role in rolled["roles"])
+
+        # Case 2: Live deployment has no mounts; previewing rollback to an
+        # identical legacy snapshot (missing volume_mounts keys) reports no diff.
+        live_without_mounts = _make_model(
+            volume_mounts=None,
+            roles=[
+                RoleSpec(name=RoleNameEnum.PREFILL, replicas=1),
+                RoleSpec(name=RoleNameEnum.DECODE, replicas=1),
+            ],
+        )
+        current_clean = deployment_spec(live_without_mounts)
+        legacy_clean_spec = {
+            k: v for k, v in current_clean.items() if k != "volume_mounts"
+        }
+        legacy_clean_spec["roles"] = [
+            {k: v for k, v in role.items() if k != "volume_mounts"}
+            for role in current_clean["roles"]
+        ]
+        latest_rev = ModelRevision(
+            model_id=1, revision=2, spec=current_clean, plan=None
+        )
+        target_rev = ModelRevision(
+            model_id=1, revision=1, spec=legacy_clean_spec, plan=None
+        )
+        preview = build_rollback_preview(
+            live_without_mounts, latest_rev, target_rev, status=None
+        )
+        assert preview.changed is False
+        assert preview.changes == []
 
     @pytest.mark.asyncio
     async def test_import_revalidates_volume_mounts_against_confirmed_pd_plan(
