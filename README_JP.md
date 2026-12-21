@@ -222,6 +222,8 @@ curl http://your_gpustack_server_url/v1/chat/completions \
 
 GPUStackへの貢献に興味がある場合は、[貢献ガイド](https://github.com/gpustack/gpustack/blob/main/docs/contributing.md)をお読みください。
 
+モデルの対応ハードウェアを追加するには、[デプロイレシピの貢献ガイド](https://github.com/gpustack/gpustack/blob/main/recipes/CONTRIBUTING.md)をご覧ください。
+
 GPUStack に貢献してくださったすべての皆様に感謝します！
 
 <a href="https://github.com/gpustack/gpustack/graphs/contributors">

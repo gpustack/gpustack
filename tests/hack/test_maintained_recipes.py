@@ -159,6 +159,14 @@ def test_editor_schema_accepts_standalone_profiles_and_checks_hardware(profile):
         assert not validator.is_valid(data["profiles"])
 
 
+def test_contribution_example_matches_the_packaged_launch():
+    directory = importer.MAINTAINED_DIR
+    guide = (directory / "CONTRIBUTING.md").read_text()
+    example = guide.split("```yaml\n", 1)[1].split("```", 1)[0]
+    actual = (directory / "qwen/qwen3-coder-next.yaml").read_text()
+    assert yaml.safe_load(example) == yaml.safe_load(actual)
+
+
 @pytest.mark.parametrize(
     "name", ["model.yaml", "org/model.yml", "Org/Model.yaml", "org/sub/model.yaml"]
 )

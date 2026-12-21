@@ -4,6 +4,8 @@ Thanks for taking the time to contribute to GPUStack!
 
 Please review and follow the [Code of Conduct](./code-of-conduct.md).
 
+To add or update a model launch configuration, follow the [deployment recipe contribution guide](https://github.com/gpustack/gpustack/blob/main/recipes/CONTRIBUTING.md).
+
 ## Filing Issues
 
 If you find any bugs or are having any trouble, please search the reported issue as someone may have experienced the same issue, or we are actively working on a solution.

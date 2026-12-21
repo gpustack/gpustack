@@ -229,6 +229,8 @@ Any issues or have suggestions, feel free to join our [Community](https://discor
 
 Please read the [Contributing Guide](https://github.com/gpustack/gpustack/blob/main/docs/contributing.md) if you're interested in contributing to GPUStack.
 
+To add hardware support for a model, [contribute a deployment recipe](https://github.com/gpustack/gpustack/blob/main/recipes/CONTRIBUTING.md).
+
 Thanks to all of our contributors!
 
 <a href="https://github.com/gpustack/gpustack/graphs/contributors">
