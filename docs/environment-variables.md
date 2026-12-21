@@ -327,6 +327,10 @@ assigns no GPU and reserves no VRAM. Source file checks, downloads, and mounts s
 apply, so the service can use tokenizer files. The flag is independent of the
 backend version's framework and does not change ordinary CPU model inference.
 
+During a rolling upgrade, the scheduler places non-model workloads only on workers
+that report support for their CPU and memory settings. If none qualify, the instance
+stays pending until a compatible worker becomes available.
+
 The scheduler records resource requirements, including the GPU type selection, for
 all standalone deployments, including non-Custom backends. Each instance uses its
 recorded allocation on subsequent starts. Changing this flag, the CPU/RAM

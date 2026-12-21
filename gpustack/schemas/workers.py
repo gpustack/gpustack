@@ -336,6 +336,8 @@ class WorkerStatus(SystemInfo):
     )
     supports_router_cpu_recovery: bool = False
     """Whether the Worker can confirm a Router has stopped before reassignment."""
+    supports_non_model_workload: bool = False
+    """Whether the Worker applies non-model container CPU and memory settings."""
     rpc_servers: Optional[Dict[int, RPCServer]] = Field(
         sa_column=Column(JSON), default=None
     )

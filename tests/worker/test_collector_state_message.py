@@ -122,7 +122,7 @@ def test_collector_does_not_advertise_separate_orchestration_protocol(initial, f
 
 
 @pytest.mark.parametrize('initial', [True, False])
-def test_stop_confirmation_capability_survives_worker_report(initial):
+def test_worker_capabilities_survive_registration_and_status_reports(initial):
     report = _collector().collect(initial=initial)
     fields = report.model_dump()
     payload = (
@@ -131,3 +131,4 @@ def test_stop_confirmation_capability_survives_worker_report(initial):
         else WorkerStatusStored.model_validate(fields)
     )
     assert payload.status.supports_router_cpu_recovery
+    assert payload.status.supports_non_model_workload

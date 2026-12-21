@@ -708,9 +708,9 @@ def test_the_projection_is_unhashable_just_like_a_model():
 
     assert Model.__hash__ is None
     with pytest.raises(TypeError):
-        {projected}
+        hash(projected)
     with pytest.raises(TypeError):
-        {model}
+        hash(model)
 
 
 # --- which roles take no accelerator --------------------------------------- #

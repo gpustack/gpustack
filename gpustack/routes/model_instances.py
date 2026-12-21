@@ -75,6 +75,7 @@ from gpustack.schemas.models import (
     RouterCPURejection,
     ServeLogOptionsResponse,
     get_backend,
+    instance_gpu_type_selector,
     role_effective_model,
     require_backend_family,
 )
@@ -2157,6 +2158,26 @@ def _vram_rekey_preserves_reservation(
     return sorted(incoming_vram.values()) == sorted(expected_values)
 
 
+def _preserve_resource_snapshot(
+    instance: ModelInstance, update: ModelInstanceUpdate | ModelInstanceMemberReport
+) -> None:
+    """Keep placement fields even when an older Worker reports a partial claim."""
+    if instance.role is not None:
+        return
+    stored = instance.computed_resource_claim
+    claim = update.computed_resource_claim
+    if claim is None:
+        if stored is not None and stored.non_model_workload is not None:
+            update.model_fields_set.discard("computed_resource_claim")
+        return
+
+    claim.non_model_workload = getattr(stored, "non_model_workload", None)
+    claim.cpu = getattr(stored, "cpu", None)
+    claim.gpu_type_selector = getattr(stored, "gpu_type_selector", None)
+    if claim.non_model_workload:
+        claim.ram = stored.ram
+
+
 def _claim_non_vram_matches(stored_claim, incoming_claim) -> bool:
     return incoming_claim is not None and incoming_claim.model_copy(
         update={"vram": None}
@@ -2326,7 +2347,7 @@ async def _resolve_effective_gpu_type_selector(
         except ConflictException:
             return model, False
     effective = role_effective_model(effective_source, model_instance.role)
-    return model, getattr(effective, "gpu_type_selector", None) is not None
+    return model, instance_gpu_type_selector(model_instance, effective) is not None
 
 
 async def _resolve_allow_dynamic_vgpu_rekey(
@@ -2902,6 +2923,8 @@ async def _prepare_snapshot_update(
         and get_model_instance_workloads(model_instance) is None
         and model_instance_legacy_stop(model_instance) is None
     )
+    if unmanaged:
+        _preserve_resource_snapshot(model_instance, model_instance_in)
     if health_snapshot and unmanaged:
         _legacy_snapshot_readiness(model_instance, model_instance_in, current_worker)
     reporting_worker = (
@@ -3061,6 +3084,14 @@ async def _legacy_runtime_fields(session, instance, ctx, report, current_worker)
     if report.workloads is not None or report.observations is not None:
         raise BadRequestException(message='Instance does not use managed workloads')
     main = worker.id == instance.worker_id
+    if main:
+        member = instance
+        _preserve_resource_snapshot(instance, report)
+    else:
+        servers = instance.distributed_servers.model_copy(deep=True)
+        member = next(
+            w for w in servers.subordinate_workers if w.worker_id == worker.id
+        )
     source = report.model_dump(
         exclude_unset=True,
         exclude={
@@ -3084,13 +3115,6 @@ async def _legacy_runtime_fields(session, instance, ctx, report, current_worker)
     if 'backend_version' in source:
         if instance.backend_version not in (None, source['backend_version']):
             raise ConflictException(message='Backend version differs within this round')
-    if main:
-        member = instance
-    else:
-        servers = instance.distributed_servers.model_copy(deep=True)
-        member = next(
-            w for w in servers.subordinate_workers if w.worker_id == worker.id
-        )
     await _check_runtime_report_launch_binding(session, instance, member, report)
     if (
         instance.state == ModelInstanceStateEnum.ERROR

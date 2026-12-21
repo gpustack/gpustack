@@ -53,8 +53,10 @@ async def test_custom_and_direct_image_deployments_are_valid(backend):
     [
         {"image_name": None},
         {"image_name": ""},
+        {"image_name": "   "},
         {"run_command": None},
         {"run_command": ""},
+        {"run_command": "   "},
         {"image_name": None, "run_command": None},
     ],
 )

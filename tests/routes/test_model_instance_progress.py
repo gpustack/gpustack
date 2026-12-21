@@ -1382,6 +1382,36 @@ async def test_legacy_runtime_report_is_local_and_generation_fenced(
 
 
 @pytest.mark.asyncio
+async def test_legacy_primary_report_preserves_resource_snapshot(report_api):
+    from gpustack.schemas.models import ComputedResourceClaim, GPUTypeSelector
+
+    api = report_api
+    _legacy_report_instance(api)
+    selector = GPUTypeSelector(type="a100-slice")
+    api.instance.computed_resource_claim = ComputedResourceClaim(
+        non_model_workload=False, gpu_type_selector=selector, vram={0: 8192}
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put(
+            "/model-instances/7/workload-report",
+            json={
+                "restart_count": 0,
+                "gpu_indexes": [3],
+                "computed_resource_claim": {"vram": {"3": 8192}},
+            },
+        )
+    assert response.status_code == 200, response.text
+    claim = ComputedResourceClaim.model_validate(
+        response.json()["computed_resource_claim"]
+    )
+    assert claim == ComputedResourceClaim(
+        non_model_workload=False, gpu_type_selector=selector, vram={3: 8192}
+    )
+
+
+@pytest.mark.asyncio
 async def test_legacy_metadata_snapshot_cannot_clear_runtime_failure(report_api):
     api = report_api
     _legacy_report_instance(api)
@@ -4458,6 +4488,49 @@ async def test_stale_worker_non_running_snapshot_cannot_overwrite_unmanaged_inst
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind, snapshot, reported",
+    [
+        (PrincipalType.SYSTEM, {"non_model_workload": True, "cpu": 1.5}, {"ram": 2048}),
+        (PrincipalType.USER, {"non_model_workload": True, "cpu": 1.5}, {"ram": 1}),
+        (PrincipalType.USER, {"non_model_workload": True, "cpu": 1.5}, None),
+        (
+            PrincipalType.USER,
+            {"non_model_workload": False, "gpu_type_selector": {"type": "a100-slice"}},
+            {"ram": 2048},
+        ),
+        (
+            PrincipalType.USER,
+            {"non_model_workload": False},
+            {"ram": 2048, "gpu_type_selector": {"type": "a100-slice"}},
+        ),
+        (PrincipalType.USER, {}, {"ram": 2048, "non_model_workload": True, "cpu": 2}),
+    ],
+)
+async def test_status_put_preserves_resource_snapshot(
+    report_api, kind, snapshot, reported
+):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    api = report_api
+    api.ctx.user.kind = kind
+    api.instance.distributed_servers = None
+    api.instance.computed_resource_claim = ComputedResourceClaim(ram=2048, **snapshot)
+    payload = api.instance.model_dump(mode="json")
+    payload.update(state="starting", computed_resource_claim=reported)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+
+    assert response.status_code == 200, response.text
+    assert api.instance.state == ModelInstanceStateEnum.STARTING
+    assert api.instance.computed_resource_claim == ComputedResourceClaim(
+        ram=2048, **snapshot
+    )
+
+
+@pytest.mark.asyncio
 async def test_active_worker_snapshot_preserves_unmanaged_binding_fields(report_api):
     from gpustack.schemas.models import ComputedResourceClaim
 
@@ -4864,8 +4937,9 @@ async def test_active_worker_snapshot_clears_stale_subordinates_when_single_work
 @pytest.mark.parametrize(
     "shape", ["per_card", "collapsed_with_devices", "collapsed_missing_device"]
 )
+@pytest.mark.parametrize("placement", ["legacy", "selector_removed", "selector_added"])
 async def test_active_worker_multi_card_gpu_type_selector_rekey_succeeds(
-    report_api, monkeypatch, shape
+    report_api, monkeypatch, shape, placement
 ):
     from gpustack.policies.resource_view import ResourceView
     from gpustack.scheduler import scheduler
@@ -4929,8 +5003,14 @@ async def test_active_worker_multi_card_gpu_type_selector_rekey_succeeds(
     api.instance.gpu_type = "cuda"
     api.instance.gpu_indexes = None
     api.instance.gpu_addresses = None
+    selector = model.gpu_type_selector if placement == "selector_removed" else None
+    if placement == "selector_removed":
+        model.gpu_type_selector = None
+    mode = None if placement == "legacy" else False
     api.instance.computed_resource_claim = ComputedResourceClaim(
-        vram={0: per_card, 1: per_card}
+        vram={0: per_card, 1: per_card},
+        non_model_workload=mode,
+        gpu_type_selector=selector,
     )
 
     payload = api.instance.model_dump(mode="json")
@@ -4942,6 +5022,8 @@ async def test_active_worker_multi_card_gpu_type_selector_rekey_succeeds(
     else:
         payload["gpu_indexes"] = [3]
         payload["computed_resource_claim"] = {"vram": {"3": per_card * 2}}
+    if placement == "selector_added":
+        payload["computed_resource_claim"]["non_model_workload"] = False
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=api.app), base_url="http://test"
@@ -4949,7 +5031,9 @@ async def test_active_worker_multi_card_gpu_type_selector_rekey_succeeds(
         response = await client.put("/model-instances/7", json=payload)
 
     assert response.status_code == 200, response.text
-    if shape == "collapsed_missing_device":
+    assert api.instance.computed_resource_claim.non_model_workload is mode
+    assert api.instance.computed_resource_claim.gpu_type_selector == selector
+    if shape == "collapsed_missing_device" or placement == "selector_added":
         assert api.instance.gpu_addresses is None
         assert api.instance.gpu_indexes is None
         assert api.instance.computed_resource_claim.vram == {0: per_card, 1: per_card}

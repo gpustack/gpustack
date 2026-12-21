@@ -26,6 +26,7 @@ from gpustack.schemas.models import (
     role_effective_model,
 )
 from gpustack.schemas.port_reservations import WorkerPortAvailability
+from gpustack.schemas.workers import WorkerStatus
 from gpustack.validation.pd.roles import validate_roles
 from tests.fixtures.workers.fixtures import linux_nvidia_1_4090_24gx1
 from tests.utils.mock import mock_async_session
@@ -38,6 +39,7 @@ GIB = 1024**3
 def scheduling(monkeypatch):
     worker = linux_nvidia_1_4090_24gx1()
     worker.cluster_id = 1
+    worker.status.supports_non_model_workload = True
     worker.status.memory.total = 8 * GIB
     worker.system_reserved.ram = 0
     monkeypatch.setattr(backend_framework_filter, "async_session", mock_async_session)
@@ -156,12 +158,104 @@ async def test_non_model_placement_uses_only_ram(
 
 
 @pytest.mark.asyncio
+async def test_non_model_placement_skips_unsupported_workers(config, scheduling):
+    worker, _ = scheduling
+    legacy = linux_nvidia_1_4090_24gx1()
+    legacy.id = worker.id + 1
+    legacy.cluster_id = worker.cluster_id
+    legacy.status.supports_non_model_workload = False
+
+    candidate, messages = await scheduler.find_candidate(
+        None, config, deployment(), [legacy, worker], [], resource_view=ResourceView([])
+    )
+
+    assert candidate is not None, messages
+    assert candidate.worker.id == worker.id
+    assert any("1/2 workers with non-model workload support" in m for m in messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_status", [False, True])
+async def test_non_model_placement_waits_for_capability_report(
+    config, scheduling, missing_status
+):
+    worker, _ = scheduling
+    model = deployment()
+    upgraded = worker.status
+    legacy = upgraded.model_dump(exclude={"supports_non_model_workload"})
+    worker.status = None if missing_status else WorkerStatus.model_validate(legacy)
+
+    candidate, messages = await scheduler.find_candidate(
+        None, config, model, [worker], [], resource_view=ResourceView([])
+    )
+    assert candidate is None
+    assert any("non-model workload" in m and "Upgrade" in m for m in messages)
+
+    worker.status = upgraded
+    candidate, messages = await scheduler.find_candidate(
+        None, config, model, [worker], [], resource_view=ResourceView([])
+    )
+    assert candidate is not None, messages
+    assert candidate.worker.id == worker.id
+
+
+@pytest.mark.asyncio
+async def test_non_model_admission_rechecks_locked_worker(
+    config, scheduling, monkeypatch
+):
+    worker, _ = scheduling
+    model = deployment()
+    candidate, messages = await scheduler.find_candidate(
+        None, config, model, [worker], [], resource_view=ResourceView([])
+    )
+    assert candidate is not None, messages
+    locked = linux_nvidia_1_4090_24gx1()
+    locked.cluster_id = worker.cluster_id
+    locked.status.supports_non_model_workload = False
+    monkeypatch.setattr(
+        scheduler.Worker, "all_by_ids", AsyncMock(return_value=[locked])
+    )
+    instance = new_model_instance(1, "frontend", model.id)
+    session = SimpleNamespace(rollback=AsyncMock())
+    reasons = []
+
+    admission = await scheduler._lock_scheduling_admission(
+        session,
+        model,
+        [instance],
+        {instance.id: candidate},
+        instances=[instance],
+        reasons=reasons,
+    )
+
+    assert admission is None
+    assert any("non-model workload" in reason for reason in reasons)
+    session.rollback.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["router", "kv-conductor"])
+async def test_accelerator_free_roles_do_not_require_non_model_support(role):
+    worker = linux_nvidia_1_4090_24gx1()
+    model = deployment(
+        backend=BackendEnum.VLLM,
+        env={},
+        roles=[RoleSpec(name="prefill"), RoleSpec(name="decode"), RoleSpec(name=role)],
+    )
+    filters = scheduler.placement_worker_filters(model, role, cpu_only=True)
+    status = next(f for f in filters if isinstance(f, scheduler.StatusFilter))
+    workers, messages = await status.filter([worker])
+    assert workers == [worker], messages
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("version", ["cpu", "cuda"])
 @pytest.mark.parametrize("flag", [None, "false"])
 async def test_cpu_framework_without_non_model_opt_in_keeps_existing_gpu_scheduling(
     config, scheduling, version, flag
 ):
     worker, estimate = scheduling
+    worker.status.supports_non_model_workload = False
     model = deployment(
         backend_version=version,
         env={} if flag is None else {"GPUSTACK_NON_MODEL_WORKLOAD": flag},

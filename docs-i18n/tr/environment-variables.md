@@ -313,6 +313,10 @@ GPUStack GPU atamaz ve VRAM ayırmaz. Kaynak dosyası kontrolleri, indirmeler ve
 uygulanmaya devam eder; böylece servis tokenizer dosyalarını kullanabilir. Bayrak,
 arka uç sürümünün çerçevesinden bağımsızdır ve normal CPU model çıkarımını değiştirmez.
 
+Kademeli yükseltme sırasında zamanlayıcı, model dışı iş yüklerini yalnızca bu yüklerin
+CPU ve bellek ayarlarını desteklediğini bildiren çalışanlara atar. Uygun bir çalışan
+yoksa uyumlu bir çalışan kullanılabilir olana kadar örnek beklemede kalır.
+
 Zamanlayıcı, Custom dışındaki arka uçlar dahil tüm bağımsız dağıtımlar için GPU türü
 seçimi dahil kaynak gereksinimlerini kaydeder. Örneğin sonraki her başlatılması,
 kaydedilen kaynak tahsisini kullanır.

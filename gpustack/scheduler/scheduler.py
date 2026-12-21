@@ -135,6 +135,7 @@ from gpustack.utils.model_instance_workers import (
     router_cpu_rejection,
     sglang_smg_mode,
     worker_supports_model_instance_workloads,
+    worker_supports_non_model_workload,
 )
 
 from gpustack.server.bus import Event, EventType
@@ -1243,8 +1244,15 @@ def _describe_candidate_platform_failure(
     for identity, candidate in candidates.items():
         role = role_by_id.get(identity)
         expected_platform = role_artifact_platform(model, role)
+        claim = getattr(candidate, "computed_resource_claim", None)
+        non_model_workload = getattr(claim, "non_model_workload", None) is True
         for wid in _candidate_worker_ids((candidate,)):
             w = indexed[wid]
+            if non_model_workload and not worker_supports_non_model_workload(w):
+                return (
+                    f"worker {getattr(w, 'name', wid)} lacks non-model workload "
+                    f"support for instance {identity}"
+                )
             if not worker_matches_artifact_platform(w, expected_platform):
                 return (
                     f"worker {getattr(w, 'name', wid)} artifact platform mismatch "
@@ -2170,7 +2178,11 @@ def placement_worker_filters(
     )
     common = [
         LabelMatchingFilter(model, backend_family=family),
-        StatusFilter(model, require_managed_worker),
+        StatusFilter(
+            model,
+            require_managed_worker,
+            require_non_model_workload_support=role is None and cpu_only,
+        ),
     ]
     if role == RoleNameEnum.KV_CONDUCTOR:
         return [ClusterFilter(model), *common]
