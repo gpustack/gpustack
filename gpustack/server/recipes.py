@@ -78,6 +78,7 @@ from gpustack.server.recipe_titles import title_variants
 from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStateEnum
 from gpustack.utils.model_catalog import filter_specs_by_gpu
 from gpustack.utils.recipes import (
+    MAINTAINED_RECIPE_SOURCE,
     MODELSLIM,
     MODELSLIM_DESCRIPTION,
     declares_quantization,
@@ -152,7 +153,7 @@ class RecipeIndex:
     by_fingerprint: Dict[str, List[str]] = field(default_factory=dict)
     # Catalog model set name -> the id of the recipe it is deployed through.
     model_sets: Dict[str, str] = field(default_factory=dict)
-    # Recipes no catalog set names, newest model first.
+    # Cards supplied by recipes outside the active catalog, newest model first.
     upstream_only: List[str] = field(default_factory=list)
 
     @classmethod
@@ -214,14 +215,25 @@ class RecipeIndex:
             key=lambda r: (r.model_created_at or r.first_synced_at or date.min, r.name),
             reverse=True,
         ):
-            rid = recipe_id(recipe.name)
-            if index._id_taken(rid, recipe.name):
-                continue
-            index._add_recipe(rid, recipe)
-            index.upstream_only.append(rid)
+            index._add_standalone_recipe(recipe)
         for recipe in index.recipes.values():
             recipe._catalog_on_modelscope = modelscope
         return index
+
+    def _add_standalone_recipe(self, recipe: Recipe) -> None:
+        # A maintained profile without a hub page relies on its catalog card.
+        # A custom launch still needs an index entry for checkpoint identification.
+        sources = {v.origin.source for v in recipe.variants}
+        if not recipe.home and MAINTAINED_RECIPE_SOURCE in sources:
+            sources.remove(MAINTAINED_RECIPE_SOURCE)
+            if not sources:
+                return
+        rid = recipe_id(recipe.name)
+        if self._id_taken(rid, recipe.name):
+            return
+        self._add_recipe(rid, recipe)
+        if sources - {CUSTOM_RECIPE_SOURCE}:
+            self.upstream_only.append(rid)
 
     def _add_catalog_recipe(self, rid: str, recipe: Recipe, all_specs: bool) -> None:
         if not recipe.variants:
@@ -585,7 +597,13 @@ _Platform = Tuple[str, str, Optional[str]]
 
 
 def _platform(variant: RecipeVariant) -> Optional[_Platform]:
-    if not variant.hardware or not variant.backend_version:
+    if not variant.hardware:
+        return None
+    # A maintained profile requires a Runner even when it accepts any version.
+    if (
+        not variant.backend_version
+        and variant.origin.source != MAINTAINED_RECIPE_SOURCE
+    ):
         return None
     hardware = variant.hardware
     return (variant.backend, hardware.vendor, hardware.vendor_variant)
@@ -908,14 +926,6 @@ def upstream_model_set(recipe: Recipe, rid: str) -> ModelSetPublic:
     )
 
 
-def _has_card(recipe: Recipe) -> bool:
-    """Whether a model only upstream is a catalog card. One whose every
-    configuration an admin made in the UI is not: nothing gives it what a
-    card shows, its icon or release date, and it is deployed from its
-    checkpoint. Adding the model to a catalog gives it one."""
-    return any(v.origin.source != CUSTOM_RECIPE_SOURCE for v in recipe.variants)
-
-
 async def catalog_with_recipes(
     session: AsyncSession,
     model_sets: List[ModelSetPublic],
@@ -935,9 +945,7 @@ async def catalog_with_recipes(
         for model_set in model_sets
     ]
     linked.extend(
-        upstream_model_set(index.recipes[rid], rid)
-        for rid in index.upstream_only
-        if _has_card(index.recipes[rid])
+        upstream_model_set(index.recipes[rid], rid) for rid in index.upstream_only
     )
     return sort_model_sets(linked)
 
