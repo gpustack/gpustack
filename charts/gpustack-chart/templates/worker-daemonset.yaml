@@ -21,6 +21,16 @@ their `-<vendor>` suffix either way, so turning it off never promotes one of
 them onto this name — a rename that would make a vendor DaemonSet adopt the CPU
 one's pods and reschedule a whole runtime for a nodeSelector change.
 */}}
+{{- $intel := $.Values.worker.intel | default dict }}
+{{- $intelSel := dict }}
+{{- if has "intel" $vendors }}
+  {{- if $intel.nodeSelector }}
+    {{- $intelSel = $intel.nodeSelector }}
+  {{- else }}
+    {{- $intelSel = dict "feature.node.kubernetes.io/pci-03_8086.present" "true" "feature.gpustack.ai/acceleratable" "true" }}
+  {{- end }}
+{{- end }}
+
 {{- if include "gpustack.workerCPUEnabled" . }}
 {{- $cpuLabel := dict "feature.gpustack.ai/acceleratable" "false" }}
 {{- $cpuSel := mergeOverwrite (deepCopy $base) $cpuLabel }}
@@ -31,7 +41,15 @@ one's pods and reschedule a whole runtime for a nodeSelector change.
 {{- range $vendor := $vendors }}
   {{- $pciId := index $pciIds $vendor }}
   {{- $vendorSel := dict }}
-  {{- if $pciId }}
+  {{- if eq $vendor "intel" }}
+    {{- /*
+      Intel's PCI vendor ID (8086) is shared with NICs and integrated GPUs,
+      so the vendor-only pci-<vendor>.present label cannot identify Intel GPU nodes.
+      Default to the class-scoped label published by intel-nfd-rule.yaml unless
+      overridden.
+    */}}
+    {{- $vendorSel = $intelSel }}
+  {{- else if $pciId }}
     {{- $pciLabel := printf "feature.node.kubernetes.io/pci-%s.present" $pciId }}
     {{- $vendorSel = dict $pciLabel "true" }}
   {{- end }}
@@ -120,6 +138,20 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.hostIP
+            {{- if eq $w.runtime "intel" }}
+            {{- /*
+              Intel has no container toolkit that enforces a device list. Leaving
+              worker.intel.injectionPolicy empty lets the runtime default to Auto:
+              KDP when the operator manages Intel cards (>= 0.13.0), falling back
+              to Env (privileged Pods + ZE_AFFINITY_MASK) otherwise.
+            */}}
+            - name: GPUSTACK_RUNTIME_DETECT
+              value: INTEL
+            {{- with $intel.injectionPolicy }}
+            - name: GPUSTACK_RUNTIME_KUBERNETES_RESOURCE_INJECTION_POLICY
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
             {{- if eq $w.runtime "hygon" }}
             - name: ROCM_PATH
               value: /opt/dtk
