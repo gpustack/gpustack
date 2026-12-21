@@ -144,6 +144,7 @@ from gpustack.schemas.config import (
 from gpustack.schemas.cache_service_resources import cache_service_resource_claim
 from gpustack.schemas.cache_services import (
     cache_service_spec_digest,
+    CacheConfigSnapshot,
     CacheService,
     CacheServiceInstance,
     CacheServiceInstanceCreate,
@@ -158,12 +159,19 @@ from gpustack.server.cache_provider_catalog import (
     get_cache_provider,
 )
 from gpustack.validation.pd.pairing import undecidable_factors
-from gpustack.utils.envs import should_skip_model_evaluation
+from gpustack.validation.scheduler import (
+    EngineValidation,
+    skip_legacy_pairing,
+    validation_mode,
+)
 from gpustack.utils.pd_router_command import router_peer_url_host
 from gpustack.utils.hub import is_mmproj_file
 from gpustack.server.pd import membership as pd_membership
 from gpustack.server.pd.membership import outcome_for as membership_outcome_for
-from gpustack.server.cache_services import resolve_instance_cache_config_safe
+from gpustack.server.cache_services import (
+    report_cache_warnings,
+    resolve_instance_cache_config_safe,
+)
 from gpustack.schemas.workers import (
     PD_SGLANG_TOKENIZER_ONLY,
     Worker,
@@ -1308,6 +1316,31 @@ class CacheServiceController:
 
     _CACHE_READY_HINT = "cache service is now ready; restart the instance to attach"
 
+    @staticmethod
+    def _refresh_pre_start_snapshot(
+        model: Model,
+        instance: ModelInstance,
+        snapshot: CacheConfigSnapshot,
+        validation: EngineValidation,
+    ) -> bool:
+        changed = snapshot != instance.cache_config
+        saved = getattr(instance, "scheduler_validation_result", None)
+        if snapshot.injected and validation.warnings and (changed or saved):
+            report_cache_warnings(
+                model, validation, snapshot.cache_service_id, previous=saved
+            )
+            # A legacy instance without a decision must retain its Worker fallback.
+            if saved:
+                warnings = list(dict.fromkeys([*saved.warnings, *validation.warnings]))
+                if warnings != saved.warnings:
+                    instance.scheduler_validation_result = saved.model_copy(
+                        update={"warnings": warnings}
+                    )
+                    changed = True
+        if changed:
+            instance.cache_config = snapshot
+        return changed
+
     async def _refresh_attached_snapshots(
         self, session: AsyncSession, service: CacheService
     ):
@@ -1368,20 +1401,24 @@ class CacheServiceController:
                 running = mi.state == ModelInstanceStateEnum.RUNNING
                 if not (refreshable or running):
                     continue
+                validation = EngineValidation.from_placement(mi) or EngineValidation(
+                    mode=validation_mode(model, find_role(model, mi.role))
+                )
                 snapshot = await resolve_instance_cache_config_safe(
                     session,
                     model,
                     workers_by_id.get(mi.worker_id),
                     spans_workers=mi.spans_workers,
                     role=mi.role,
+                    validation=validation,
                 )
                 if snapshot is None:
                     continue
                 if refreshable:
-                    if snapshot == mi.cache_config:
-                        continue
-                    mi.cache_config = snapshot
-                    await ModelInstanceService(session).update(mi)
+                    if self._refresh_pre_start_snapshot(
+                        model, mi, snapshot, validation
+                    ):
+                        await ModelInstanceService(session).update(mi)
                     continue
                 current = mi.cache_config
                 if current is None:
@@ -2332,6 +2369,7 @@ _DIGEST_EXCLUDED_SPEC_FIELDS = frozenset(
         # scheduling; running groups are not moved"), and a digest bump would
         # make that sentence a lie.
         "gather",
+        "scheduler_validation",
         # The rest of the placement preferences, excluded for the same reason
         # as `gather` and confirmed the same way: not one of them is read
         # anywhere under `gpustack/worker/`. They choose which worker the NEXT
@@ -2375,7 +2413,7 @@ _DIGEST_EXCLUDED_SPEC_FIELDS = frozenset(
 # model. `gpu_type_selector` stays for the same reason it stays above: a role
 # picks its own pool with it, and the pool is in the workload's resource keys.
 _ROLE_DIGEST_EXCLUDED_FIELDS = frozenset(
-    {"replicas", "worker_selector", "gpu_selector"}
+    {"replicas", "worker_selector", "gpu_selector", "scheduler_validation"}
 )
 
 
@@ -4639,7 +4677,7 @@ def _pairing_unverified(
     model: Model, *, backend_families: Optional[Mapping[str, str]] = None
 ) -> bool:
     """Whether a pairing factor has an unresolved effective value."""
-    if should_skip_model_evaluation(getattr(model, "env", None)):
+    if skip_legacy_pairing(model):
         return False
     prefill, decode = _pd_pairing_roles(model)
     if prefill is None or decode is None:

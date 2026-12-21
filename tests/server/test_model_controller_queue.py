@@ -762,6 +762,7 @@ async def test_managed_pd_retry_obeys_running_plan_and_allows_unbound_v23(
     managed_recovery, monkeypatch, binding
 ):
     from gpustack.server.pd import runtime as pd_runtime
+    from gpustack.validation.scheduler import EngineValidation
 
     ctx = managed_recovery
     ctx.model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
@@ -776,6 +777,8 @@ async def test_managed_pd_retry_obeys_running_plan_and_allows_unbound_v23(
     )
     ctx.instance.group_id = "1-running"
     ctx.instance.role = "prefill"
+    decision = EngineValidation(mode="warn", warnings=["placement rule"])
+    ctx.instance.scheduler_validation_result = decision.model_copy(deep=True)
     if binding != "unbound":
         ctx.instance.pd_revision_id = 11
         ctx.model.stale = True
@@ -789,6 +792,7 @@ async def test_managed_pd_retry_obeys_running_plan_and_allows_unbound_v23(
 
     await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
 
+    assert ctx.instance.scheduler_validation_result == decision
     if binding == "active":
         load.assert_awaited_once_with(ctx.session, ctx.model, 11)
         assert ctx.instance.state == ModelInstanceStateEnum.SCHEDULED
@@ -3400,6 +3404,7 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
     from gpustack.schemas.cache_services import CacheConfigSnapshot
     from gpustack.schemas.workers import Worker
     from gpustack.server import controllers
+    from gpustack.validation.scheduler import EngineValidation
     from sqlalchemy.orm.attributes import set_committed_value
 
     ctx = managed_recovery
@@ -3433,6 +3438,9 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
     ctx.instance.spec_digest = await controllers.model_spec_digest(
         ctx.session, ctx.model
     )
+    decision = EngineValidation(mode="warn", warnings=["old configuration"])
+    ctx.instance.scheduler_validation_result = decision.model_copy(deep=True)
+    ctx.model.scheduler_validation = "strict"
     old_files = [
         ModelFile(
             id=wid,
@@ -3485,6 +3493,7 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
         ctx.session, ctx.model
     )
     if not edited:
+        assert ctx.instance.scheduler_validation_result == decision
         assert ctx.instance.model_files == old_files
         assert ctx.instance.resolved_path == '/models/primary-A'
         ctx.session.execute.assert_not_awaited()
@@ -3500,12 +3509,15 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
     assert ctx.instance.draft_model_download_progress is None
     assert ctx.instance.cache_config is None
     assert ctx.instance.model_config_snapshot is None
+    assert ctx.instance.scheduler_validation_result == EngineValidation(mode="strict")
+    assert EngineValidation.for_launch(ctx.instance).mode == "strict"
     cache_config.assert_awaited_once_with(
         ctx.session,
         ctx.model,
         worker=worker,
         spans_workers=True,
         backend_family=BackendEnum.VLLM,
+        validation=ctx.instance.scheduler_validation_result,
     )
     assert ctx.instance.model_files == []
     assert ctx.instance.draft_model_files == []

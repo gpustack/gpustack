@@ -7,6 +7,7 @@ cache is refused at configuration time instead of starting degraded.
 """
 
 import types
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -63,6 +64,156 @@ def _local():
     return ExtendedKVCacheConfig(enabled=True, ram_size=20)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["strict", "warn"])
+@pytest.mark.parametrize("grouped", [False, True])
+async def test_local_cache_skips_310p_before_scoring_or_group_capacity(
+    config, monkeypatch, mode, grouped
+):
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.scheduler.group_capacity import GroupCapacity
+    from gpustack.scheduler.scheduler import find_candidate
+    from gpustack.schemas.models import DisaggregationSpec, RoleSpec
+    from tests.fixtures.workers.fixtures import (
+        linux_ascend_1_910b_64gx8,
+        linux_ascend_2_910b_64gx8,
+    )
+    from tests.utils.model import new_model
+
+    first = linux_ascend_1_910b_64gx8(return_device=1)
+    second = linux_ascend_2_910b_64gx8(return_device=1)
+    first.status.gpu_devices[0].arch_family = "Ascend310P3"
+    second.status.gpu_devices[0].arch_family = "Ascend910B3"
+    workers = [first, second]
+    model = new_model(
+        1,
+        "cache",
+        huggingface_repo_id="org/model",
+        backend=BackendEnum.VLLM,
+        image_name="custom-vllm",
+        backend_version="0.23.0",
+        cluster_id=first.cluster_id,
+        scheduler_validation=mode,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(2 * 1024**3)},
+        extended_kv_cache=None if grouped else _local(),
+    )
+    monkeypatch.setattr("gpustack.envs.SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE", 0)
+    metadata = types.SimpleNamespace(
+        architectures=["LlamaForCausalLM"],
+        num_hidden_layers=2,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        hidden_size=1024,
+        vocab_size=32768,
+        max_position_embeddings=2048,
+        torch_dtype="bfloat16",
+    )
+    monkeypatch.setattr(
+        "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
+        AsyncMock(return_value=metadata),
+    )
+    view = ResourceView([])
+    if grouped:
+        model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
+        model.roles = [
+            RoleSpec(name="prefill", extended_kv_cache=_local()),
+            RoleSpec(name="decode"),
+        ]
+        capacity = GroupCapacity(config, model, workers, [], resource_view=view)
+        ids = [first.id, second.id]
+        assert await capacity("prefill", ids, []) == {first.id: 0, second.id: 1}
+        assert await capacity("decode", ids, []) == {first.id: 1, second.id: 1}
+    else:
+        winner, messages = await find_candidate(
+            None,
+            config,
+            model,
+            workers,
+            [],
+            resource_view=view,
+            backend_families={},
+            families_by_owner={},
+        )
+        assert winner and winner.worker.id == second.id, messages
+        assert not winner.validation_warnings
+        assert "310P" not in " ".join(messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,command,params,expected,reads",
+    [
+        ("strict", None, [], [1], 1),
+        ("warn", None, [], [0, 1], 0),
+        ("warn", None, ["--no-enable-prefix-caching"], [0], 0),
+        ("warn", "vllm serve /m --no-enable-prefix-caching", [], [0], 0),
+        (
+            "warn",
+            "vllm serve /m --no-enable-prefix-caching",
+            ["--enable-prefix-caching"],
+            [0, 1],
+            0,
+        ),
+        ("warn", "vllm serve /m --no-enable-prefix-caching={{disable}}", [], [0, 1], 0),
+    ],
+)
+async def test_local_cache_narrows_mixed_worker_using_auto_runner_snapshot(
+    monkeypatch, mode, command, params, expected, reads
+):
+    from gpustack.policies.base import WorkerFilterChain
+    from gpustack.policies.worker_filters.backend_framework_filter import (
+        BackendFrameworkFilter,
+    )
+    from gpustack.scheduler import evaluator, scheduler
+    from gpustack.schemas.runner_source import RunnerOverrideEntry
+    from tests.fixtures.workers.fixtures import linux_nvidia_4_4080_16gx4
+    from tests.utils.mock import mock_async_session
+    from tests.utils.model import new_model
+
+    worker = linux_nvidia_4_4080_16gx4()
+    worker.status.gpu_devices = worker.status.gpu_devices[:2]
+    for gpu, runtime in zip(worker.status.gpu_devices, ("12.9", "13.0")):
+        gpu.runtime_version = runtime
+    model = new_model(
+        1,
+        "hybrid",
+        huggingface_repo_id="org/model",
+        backend=BackendEnum.VLLM,
+        cluster_id=worker.cluster_id,
+        scheduler_validation=mode,
+        run_command=command,
+        backend_parameters=params,
+        extended_kv_cache=_local(),
+    )
+    monkeypatch.setattr(
+        "gpustack.policies.worker_filters.backend_framework_filter.async_session",
+        mock_async_session,
+    )
+    monkeypatch.setattr(
+        BackendFrameworkFilter, "_has_supported_runners", AsyncMock(return_value=True)
+    )
+    overrides = [object()]
+    fetch = AsyncMock(return_value=overrides)
+    monkeypatch.setattr(RunnerOverrideEntry, "all", fetch)
+
+    def resolve(_model, _worker, gpu, runner_overrides=None):
+        assert runner_overrides is overrides
+        return "0.32.0" if gpu.runtime_version == "12.9" else "0.34.0"
+
+    monkeypatch.setattr(evaluator, "_resolve_target_vllm_version", resolve)
+    metadata = AsyncMock(
+        return_value={"layer_types": ["linear_attention", "full_attention"]}
+    )
+    monkeypatch.setattr(evaluator, "get_pretrained_config_with_workers", metadata)
+    chain = WorkerFilterChain(scheduler.placement_worker_filters(model, None))
+    kept, messages = await chain.filter([worker])
+    assert len(kept) == 1, messages
+    assert [g.index for g in kept[0].status.gpu_devices] == expected
+    assert [g.index for g in worker.status.gpu_devices] == [0, 1]
+    fetch.assert_awaited_once()
+    assert metadata.await_count == reads
+
+
 @pytest.mark.parametrize(
     "gpus, backend_version",
     [
@@ -98,6 +249,23 @@ def test_ascend_backend_version_below_floor_is_reported():
     assert message is not None
     assert "vLLM Ascend 0.21.0" in message
     assert "0.20.2" in message
+
+
+def test_warn_allows_ascend_version_floor_but_requires_prefix_caching():
+    from gpustack.validation.scheduler import EngineValidation
+
+    model = _model(_local(), "0.20.2-custom")
+    workers = [_worker(("ascend", "Ascend910B3"))]
+    validation = EngineValidation(mode="warn")
+    assert (
+        evaluate_local_extended_kv_cache(model, workers, validation=validation) is None
+    )
+    assert len(validation.warnings) == 1
+    assert "vLLM Ascend 0.21.0" in validation.warnings[0]
+
+    model.scheduler_validation = "warn"
+    model.backend_parameters = ["--no-enable-prefix-caching"]
+    assert "prefix caching" in evaluate_local_extended_kv_cache(model, workers)
 
 
 @pytest.mark.parametrize(

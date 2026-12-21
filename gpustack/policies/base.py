@@ -42,6 +42,9 @@ class ModelInstanceScheduleCandidate:
     eligible_gpu_indexes_by_worker: Optional[Dict[int, List[int]]] = field(
         default=None, compare=False, repr=False
     )
+    validation_warnings: List[str] = field(
+        default_factory=list, compare=False, repr=False
+    )
     planned_ports: Optional[List[int]] = field(default=None, compare=False, repr=False)
     parallelism: Optional[Dict[str, int]] = field(
         default=None, compare=False, repr=False

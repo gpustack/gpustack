@@ -191,12 +191,29 @@ Bir ağ geçidi eklentisinin **inside** yapılandırmasıyla sonuçlanan ayarlar
 
 | Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
 | --------------------------------------------------- | --------------------------------------------------------------------------- | ------- | ---------- |
+| `GPUSTACK_SCHEDULER_VALIDATION` | Tüm dağıtımlarda motor uyumluluk kontrolleri için `strict` veya `warn` modunu zorunlu kılar. Model ve rol ayarlarını kullanmak için bu değişkeni ayarlamayın. | (ayarlanmamış) | Sunucu |
 | `GPUSTACK_SCHEDULER_SCALE_UP_PLACEMENT_MAX_SCORE`   | Zamanlayıcı yerleştirme puanlayıcısı tarafından kullanılan maksimum yerleştirme puanı. | `100`   | Sunucu |
 | `GPUSTACK_SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE`    | Model dosyaları zaten mevcut olduğunda yerleştirme puanına maksimum yerellik puanı eklenir. | `5`     | Sunucu |
 | `GPUSTACK_SCHEDULER_SCALE_DOWN_STATUS_MAX_SCORE`    | Durum puanlayıcı için maksimum katkının ölçeği azaltıldı (normalleştirilmiş). | `100`   | Sunucu |
 | `GPUSTACK_SCHEDULER_SCALE_DOWN_OFFLOAD_MAX_SCORE`   | Yük boşaltma skorlayıcısı için ölçek küçültülmüş maksimum katkı (normalleştirilmiş). | `10`    | Sunucu |
 | `GPUSTACK_SCHEDULER_SCALE_DOWN_PLACEMENT_MAX_SCORE` | Yerleştirme puanlayıcısı için ölçek küçültülmüş maksimum katkı (normalleştirilmiş). | `1`     | Sunucu |
 | `GPUSTACK_SCALING_SCHEDULER_INTERVAL`               | Zamanlanmış ölçeklendirmenin her modelin kopya sayısını pencerelerinden yeniden hesapladığı saniye cinsinden aralık. Mutabakat seviye tetiklemelidir, dolayısıyla bu yalnızca bir pencere sınırının ne kadar süreyle fark edilmeden kalabileceğini sınırlar, doğruluk asla. Minimum `1` saniyeye sabitlendi. | `30`    | Sunucu |
+
+#### Motor Uyumluluk Kontrolleri { #engine-compatibility-checks }
+
+Çıkarım motorunuzun desteklediği bir yapılandırmayı denemek için modelde veya `roles` listesindeki bir rolde `scheduler_validation` değerini `warn` olarak ayarlayın. Örneğin, görsel dikkat başlıklarının sayısını dolgu ile tamamlayabilen bir motor, 16 görsel dikkat başlığı için `--tensor-parallel-size=3` ayarını kabul edebilir. GPUStack istenen paralellik derecesini korur ve uyumsuzluğu bildirir. GPU sayısı otomatik belirlenirken sistem yine uyumlu bir paralellik derecesi arar.
+
+Sunucudaki `--scheduler-validation` seçeneği hem model hem de rol ayarlarından önceliklidir. Ortam değişkeni boşsa veya yalnızca boşluk karakterleri içeriyorsa YAML'daki değer kullanılır. YAML'daki değer de boşsa sunucu ilkesi ayarlanmamış olur. Sunucu ilkesi yürürlükteyken güncellemeler mevcut tercihleri korur ve yeni dağıtımlar için yerel tercih kaydedilmez. İlke kaldırıldığında kendi ayarı olmayan roller model ayarını devralır. Bir tercihi temizlemek için değerini `null` olarak ayarlayın. İki rol arasındaki uyumluluk kontrolünde uyarıyla devam edilebilmesi için her iki rolün de buna izin vermesi gerekir.
+
+Sunucu, model veya rol düzeyinde geçerli bir ilke belirtilmemişse GPUStack varsayılan olarak `strict` modunu kullanır ve geriye dönük uyumluluk için aşağıdaki davranışları korur.
+
+- Önizlemede mimarisi bilinmeyen veya desteklenmeyen bir model zamanlayıcı tarafından yine de kuyruğa alınabilir. `strict` açıkça ayarlanırsa model kuyruğa alınırken reddedilir.
+- `GPUSTACK_SKIP_MODEL_EVALUATION=1` ile mimari ve Prefill/Decode uyumluluk kontrolleri atlanabilir. Bir ilke açıkça ayarlandığında bu değişken etkin olsa bile kontroller ilkeye göre yapılır.
+- GPU'lar elle seçildiğinde `GPUSTACK_SKIP_GPU_COUNT_CHECK=1` veya vLLM için `GPUSTACK_MANUAL_DP=1`, tensör paralelliği derecesine (TP) tam bölünebilirliğin son kontrolünü de atlayabilir. Bir ilke açıkça ayarlandığında GPU sayısı kontrolü yine atlanır ancak paralellik düzeni biliniyorsa TP'ye tam bölünebilirlik kontrol edilir.
+
+`strict` modunda GPU'ları elle seçmek, tek bir replikanın tahmini kapasiteyi aşmasına izin verebilir. `warn` modunda zamanlayıcı, henüz motor uyumluluğu uyarısı olmasa bile kapasiteyi aşan yerleştirmeleri reddeder.
+
+Değerlendirme yanıtındaki `results[].validation_warnings` alanı, ihlal edildiğinde yalnızca uyarı verilen kuralları listeler. Devam etmeden önce `compatible` ve `error` alanlarını kontrol edin. Otomatik yerleştirmede GPU kapasitesi denetlenmeye devam eder. Her iki modda da ayrılmış bağlantı noktaları, çalışanların uygunluğu, izinler, rank atamaları ve zorunlu yapılandırma yapısıyla ilgili kısıtlamalar uygulanır. Motor, başlatma sırasında veya roller ilk kez veri alışverişi yaparken bağımsız değişkenleri reddedebilir. Yerleştirme sırasında kullanılan modu ve uyarıları görmek için örneğin `scheduler_validation_result` alanına, başlatma hataları için motor günlüğüne bakın.
 
 #### Çok Rollü Grup Planlama { #multi-role-group-scheduling }
 
@@ -262,7 +279,7 @@ Bu ağırlıklar ve pencereler, önceden doldurma-kod çözme ayrıştırılmı�
 | `GPUSTACK_MODEL_RAM_CLAIM`                                | Kapasite planlaması için zamanlayıcı tarafından kullanılan, model için kullanıcı tarafından beyan edilen RAM gereksinimi (Bayt cinsinden). | (boş) | Modeli |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | Kapasite planlama için zamanlayıcı tarafından kullanılan, model için kullanıcı tarafından beyan edilen VRAM gereksinimi (Bayt cinsinden). | (boş) | Modeli |
 | `GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES`                 | Qwen3 yeniden sıralama şablonlarını istek gövdesine uygulayın. https://huggingface.co/Qwen/Qwen3-Reranker-0.6B.'deki talimatlara bakın | (boş) | Modeli |
-| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | Model meta verileri değerlendirilirken hata oluşsa da önizlemenin devam etmesi için dağıtımın en üst düzey `env` alanına `1` gibi boş olmayan bir değer girin. Katalogdaki model tanımı bu değeri varsayılan olarak belirleyebilir. Önizleme girdileri doğrular ve mümkün olduğunda kaynak gereksinimlerini hesaplar. PD için P/D eşleşme kontrolleri ve hızlandırıcı türü ön kontrolü de atlanır. Dağıtım planlanırken ve başlatılırken yapılan kontroller geçerliliğini korur. | (boş) | Modeli |
+| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | Model meta verileri değerlendirilirken hata oluşsa da önizlemenin devam etmesi için dağıtımın en üst düzey `env` alanına `1` gibi boş olmayan bir değer girin. Katalogdaki model tanımı bu değeri varsayılan olarak belirleyebilir. Önizleme girdileri doğrular ve mümkün olduğunda kaynak gereksinimlerini hesaplar. PD için hızlandırıcı türü ön kontrolü atlanır. P/D eşleşme kontrolleri yalnızca bir doğrulama ilkesi ayarlanmamışsa atlanır. Dağıtım planlanırken ve başlatılırken yapılan kontroller geçerliliğini korur. | (boş) | Modeli |
 | `GPUSTACK_MANUAL_DP` | GPUStack 2.3.1 sonrasında eklendi. Yeni vLLM MP sürümlerinde ayrı dağıtımlar üzerinden manuel DP yöntemini korumak için `1` olarak ayarlayın. | `0` | Modeli |
 | `GPUSTACK_SKIP_GPU_COUNT_CHECK`                           | Manuel olarak seçilen GPU sayısının paralellik dünya boyutuna (tp×pp×dp) eşit olması gerektiği doğrulamasını atlar. Yalnızca GPU'lar manuel olarak seçildiğinde etkili olur; otomatik planlama hiçbir zaman etkilenmez. Paralellik parametrelerinin kasıtlı olarak seçilen GPU sayısından farklı olduğu manuel tek düğümlü dağıtımlar için kullanın. | (boş) | Modeli |
 | `GPUSTACK_DISABLE_METRICS`                                | Model için metrik açığa çıkarmayı ve toplamayı devre dışı bırakır. | (boş) | Modeli |

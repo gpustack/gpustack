@@ -11,6 +11,7 @@ from gpustack.policies.lookup_table import (
     estimate_offloaded_lookup_tables,
     format_lookup_table_message,
 )
+from gpustack.validation.scheduler import EngineCompatibilityError
 from gpustack.policies.base import (
     Allocatable,
     ModelInstanceScheduleCandidate,
@@ -411,6 +412,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 candidates = [c for c in candidates if self._fits_parallelism(c)]
             for candidate in candidates:
                 self._finalize_candidate_ram(candidate)
+                self._attach_validation(candidate)
                 candidate.estimated_vram_claim = self._vram_claim
                 candidate.pretrained_config = self._pretrained_config
 
@@ -862,7 +864,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         remaining_budget = _MAX_GPU_SUBSET_SEARCH_STATES
         for count in counts:
             if count > len(claims) or (
-                not self._explicit_parallelism and not self._is_tp_size_divisible(count)
+                not self._explicit_parallelism and not self._allows_tp_width(count)
             ):
                 continue
             bounds = self._single_worker_vram_bounds(worker, claims, count, gpu_type)
@@ -959,7 +961,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 )
             ]
         event_msg_list = []
-        if msg := self._check_tp_size_divisibility(
+        if msg := self._single_worker_tp_error(
             self._largest_multi_gpu_utilization_satisfied_count
         ):
             event_msg_list.append(msg)
@@ -1198,8 +1200,9 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
 
     def _validate_arguments(self):
         tp = parse_user_parallelism(self._model.backend_parameters, last_wins=True).tp
-        if msg := self._check_tp_size_divisibility(tp):
-            raise ValueError(
+        msg = self._check_tp_size_divisibility(tp)
+        if msg and not self._validation.warn(msg):
+            raise EngineCompatibilityError(
                 msg + " Consider adjusting your tensor-parallel-size value."
             )
 

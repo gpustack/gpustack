@@ -185,9 +185,11 @@ async def test_deployment_preview_hides_env_and_signs_confirmable_plans(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("env_patch", [{}, {"env": None}])
+@pytest.mark.parametrize("mandate", [None, "strict"])
 async def test_edit_preview_can_save_with_omitted_fields(
-    config, monkeypatch, env_patch
+    config, monkeypatch, env_patch, mandate
 ):
+    from gpustack.api.exceptions import ConflictException
     from gpustack.api.tenant import TenantContext
     from gpustack.routes import models, pd_modes
     from gpustack.schemas.models import Model, ModelUpdate, PDCommitContext
@@ -211,12 +213,13 @@ async def test_edit_preview_can_save_with_omitted_fields(
         },
         "roles": [
             {"name": "prefill"},
-            {"name": "decode"},
+            {"name": "decode", "scheduler_validation": None},
             {"name": "router", "backend": "MindIE-Motor"},
         ],
         **env_patch,
     }
     saved_env = {"VLLM_LOGGING_LEVEL": "DEBUG"}
+    monkeypatch.setattr(config, "scheduler_validation", mandate)
     model = Model.model_validate(
         {
             **draft,
@@ -226,6 +229,10 @@ async def test_edit_preview_can_save_with_omitted_fields(
             "description": "existing deployment",
             "distributed_inference_across_workers": True,
             "env": saved_env,
+            "scheduler_validation": "warn",
+            "roles": [
+                {**role, "scheduler_validation": "strict"} for role in draft["roles"]
+            ],
         }
     )
     cluster = SimpleNamespace(id=3, owner_principal_id=12, deleted_at=None)
@@ -249,6 +256,11 @@ async def test_edit_preview_can_save_with_omitted_fields(
         _session, deployment, *, owner_principal_id, cluster_id, **_kwargs
     ):
         assert (owner_principal_id, cluster_id) == (12, 3)
+        assert deployment.scheduler_validation == "warn"
+        assert deployment.roles[0].scheduler_validation == "strict"
+        assert deployment.roles[1].scheduler_validation == (
+            "strict" if mandate else None
+        )
         return resolve_pd_deployment(
             deployment, {"ascend"}, {}, {"vLLM": [engine]}, role_catalog=role_catalog()
         )
@@ -283,6 +295,11 @@ async def test_edit_preview_can_save_with_omitted_fields(
     )
     assert "description" not in update.model_fields_set
     assert request.deployment.description is None
+    assert "scheduler_validation" not in update.roles[0].model_fields_set
+    update.pd_plan_commit.expected_saved_revision = 2
+    with pytest.raises(ConflictException) as exc:
+        await models._confirm_pd_model_update(None, ctx, model, update)
+    assert "deployment revision changed" in exc.value.message
 
 
 @pytest.mark.asyncio

@@ -1670,6 +1670,7 @@ async def get_auth_config(request: Request, session: SessionDep):
 
     req_dict = {
         "external_auth": external_auth,
+        "scheduler_validation": getattr(config, "scheduler_validation", None),
         # Deprecated: per-provider booleans kept for UI bundles that
         # pre-date the data-driven ``external_auth`` field. Only the
         # providers that were already public are exposed here — newer

@@ -25,6 +25,7 @@ from gpustack.schemas.deployment_document import (
     DeploymentChange,
     deployment_config_view,
 )
+from gpustack.validation.scheduler import server_validation
 
 # An explicit projection keeps new runtime fields out of saved configuration.
 REVISION_FIELDS = (
@@ -45,6 +46,7 @@ REVISION_FIELDS = (
     "backend",
     "backend_version",
     "backend_parameters",
+    "scheduler_validation",
     "image_name",
     "run_command",
     "native_anthropic_api",
@@ -93,10 +95,26 @@ def _normalize_spec(
 
 def rollback_spec(current: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, Any]:
     # Absent fields carry no historical value; preserve their live configuration.
-    return {
+    desired = {
         **current,
         **{field: spec[field] for field in REVISION_FIELDS if field in spec},
     }
+    # Match preserve_validation_preferences without validating historical
+    # snapshots or changing the stored revision during preview.
+    locked = server_validation() is not None
+    if locked:
+        desired["scheduler_validation"] = current.get("scheduler_validation")
+    if isinstance(spec.get("roles"), list):
+        previous = {
+            role["name"]: role.get("scheduler_validation")
+            for role in current.get("roles") or []
+        }
+        desired["roles"] = deepcopy(spec["roles"])
+        for role in desired["roles"]:
+            name = role.get("name") if isinstance(role, dict) else None
+            if isinstance(name, str) and (locked or "scheduler_validation" not in role):
+                role["scheduler_validation"] = previous.get(name)
+    return desired
 
 
 def build_rollback_preview(
@@ -181,6 +199,7 @@ _NON_EXECUTION_FIELDS = frozenset(
         "native_anthropic_api",
         "generic_proxy",
         "scaling_schedule",
+        "scheduler_validation",
     }
 )
 
@@ -192,7 +211,11 @@ def execution_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
     }
     if spec.get("roles"):
         executable["roles"] = [
-            {key: value for key, value in role.items() if key != "replicas"}
+            {
+                key: value
+                for key, value in role.items()
+                if key not in ("replicas", "scheduler_validation")
+            }
             for role in spec["roles"]
         ]
     return executable

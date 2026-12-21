@@ -1,3 +1,4 @@
+from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from datetime import datetime, timezone
@@ -31,6 +32,7 @@ from gpustack.server import model_revisions
 from gpustack.server.model_revisions import (
     REVISION_FIELDS,
     append_revision,
+    build_rollback_preview,
     deployment_spec,
     ensure_baseline,
     execution_spec,
@@ -41,6 +43,7 @@ from gpustack.server.model_revisions import (
     prune_revisions,
     public_pd_plan,
     record_update,
+    rollback_spec,
 )
 
 
@@ -214,6 +217,69 @@ def test_role_empty_override_is_distinct_from_inheritance():
     inherited = model(roles=[RoleSpec(name="worker", env=None)])
     empty = model(roles=[RoleSpec(name="worker", env={})])
     assert deployment_spec(inherited) != deployment_spec(empty)
+
+
+@pytest.mark.parametrize(
+    "mandate,legacy,changed",
+    [
+        ("strict", False, False),
+        ("warn", False, False),
+        (None, True, False),
+        (None, False, True),
+    ],
+)
+def test_rollback_preview_only_reports_writable_validation_preferences(
+    config, monkeypatch, mandate, legacy, changed
+):
+    monkeypatch.setattr(config, "scheduler_validation", mandate)
+    current = model(
+        scheduler_validation="warn",
+        roles=[RoleSpec(name="prefill", scheduler_validation="strict")],
+    )
+    latest = ModelRevision(model_id=1, revision=2, spec=deployment_spec(current))
+    spec = deployment_spec(current)
+    if legacy:
+        del spec["scheduler_validation"]
+        del spec["roles"][0]["scheduler_validation"]
+    else:
+        spec["scheduler_validation"] = "strict"
+        spec["roles"][0]["scheduler_validation"] = None
+    target = ModelRevision(model_id=1, revision=1, spec=deepcopy(spec))
+
+    preview = build_rollback_preview(current, latest, target, None)
+
+    assert preview.changed is changed
+    assert [change.field for change in preview.changes] == (
+        ["scheduler_validation", "roles"] if changed else []
+    )
+    if changed:
+        assert preview.desired["scheduler_validation"] == "strict"
+        assert "scheduler_validation" not in preview.desired["roles"][0]
+    else:
+        assert preview.desired == preview.current
+    assert target.spec == spec
+
+
+def test_locked_rollback_restores_role_settings_but_keeps_preferences_by_name(
+    config, monkeypatch
+):
+    monkeypatch.setattr(config, "scheduler_validation", "strict")
+    current = deployment_spec(
+        model(roles=[RoleSpec(name="prefill", scheduler_validation="warn")])
+    )
+    target = deployment_spec(
+        model(
+            roles=[
+                RoleSpec(name="decode", scheduler_validation="strict"),
+                RoleSpec(name="prefill", replicas=2),
+            ],
+        )
+    )
+    desired = rollback_spec(current, deepcopy(target))
+    assert desired["roles"] == [
+        {**target["roles"][0], "scheduler_validation": None},
+        {**target["roles"][1], "scheduler_validation": "warn"},
+    ]
 
 
 def test_schedule_snapshot_uses_baseline_instead_of_live_replica_count():

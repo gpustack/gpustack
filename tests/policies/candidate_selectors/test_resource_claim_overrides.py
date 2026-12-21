@@ -276,6 +276,93 @@ async def test_automatic_selection_honors_replica_width(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "mandate,preference,allowed",
+    [
+        (None, "warn", False),
+        ("warn", "strict", False),
+        ("strict", "warn", True),
+        (None, None, True),
+    ],
+)
+async def test_manual_overcommit_without_selector_warnings(
+    config, monkeypatch, engine_metadata, mandate, preference, allowed
+):
+    from gpustack.scheduler.scheduler import find_candidate
+    from gpustack.policies.worker_filters.backend_framework_filter import (
+        BackendFrameworkFilter,
+    )
+
+    monkeypatch.setattr(config, "scheduler_validation", mandate)
+    monkeypatch.setattr("gpustack.envs.SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE", 0)
+    worker = linux_nvidia_1_4090_24gx1()
+    monkeypatch.setattr(
+        BackendFrameworkFilter, "filter", AsyncMock(return_value=([worker], []))
+    )
+    model = deployment(
+        BackendEnum.VLLM,
+        {"GPUSTACK_MODEL_VRAM_CLAIM": str(40 * GIB)},
+        scheduler_validation=preference,
+        gpu_selector=GPUSelector(gpu_ids=[f"{worker.name}:cuda:0"], gpus_per_replica=1),
+    )
+    candidate, messages = await find_candidate(
+        None,
+        config,
+        model,
+        [worker],
+        [],
+        resource_view=ResourceView([]),
+        backend_families={},
+        families_by_owner={},
+    )
+    if allowed:
+        assert candidate and candidate.overcommit and not candidate.validation_warnings
+    else:
+        assert candidate is None
+        assert "overcommit" in " ".join(messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [BackendEnum.VLLM, BackendEnum.SGLANG])
+@pytest.mark.parametrize(
+    "mode,width,params,expect_tp_error",
+    [
+        ("warn", 3, [], False),
+        ("warn", None, ["--tp=3"], False),
+        ("strict", 3, [], True),
+        ("warn", None, [], True),
+    ],
+)
+async def test_multi_gpu_shortage_reports_only_blocking_tp_errors(
+    config, engine_metadata, backend, mode, width, params, expect_tp_error
+):
+    from gpustack.scheduler.scheduler import build_candidate_selector
+    from tests.fixtures.workers.fixtures import linux_nvidia_4_4080_16gx4
+
+    worker = linux_nvidia_4_4080_16gx4()
+    worker.status.gpu_devices = worker.status.gpu_devices[:3]
+    model = deployment(
+        backend,
+        {"GPUSTACK_MODEL_VRAM_CLAIM": str(80 * GIB)},
+        scheduler_validation=mode,
+        backend_parameters=params,
+        gpu_selector=(
+            GPUSelector(label_selector={"pool": "test"}, gpus_per_replica=width)
+            if width
+            else None
+        ),
+    )
+    selector = build_candidate_selector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    assert not await selector.select_candidates([worker])
+    messages = " ".join(selector.get_messages())
+    assert ("divisible" in messages) is expect_tp_error
+    if not expect_tp_error:
+        assert "The largest available worker has" in messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "backend,params,weight,expected",
     [
         ("vLLM", [], 36, [2, 2]),

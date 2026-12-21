@@ -24,7 +24,10 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.port_reservations import WorkerPortAvailability
 from gpustack.schemas.workers import CPUInfo, WorkerStateEnum
-from tests.fixtures.workers.fixtures import linux_nvidia_22_H100_80gx8
+from tests.fixtures.workers.fixtures import (
+    linux_ascend_1_910b_64gx8,
+    linux_nvidia_22_H100_80gx8,
+)
 from tests.utils.mock import mock_async_session
 from tests.utils.model import make_model, new_model_instance
 
@@ -99,6 +102,38 @@ async def test_evaluation_failure_logs_model_and_redacts_secrets(
     assert "private-" not in caplog.text
     assert "could not read configuration" in result.error_message
     assert "private-" not in result.error_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tp", ["3", "bad"])
+async def test_mindie_manual_gpu_sizing_distinguishes_engine_rules(
+    config, monkeypatch, tp
+):
+    worker = linux_ascend_1_910b_64gx8()
+    mock_evaluation_inventory(monkeypatch, [worker])
+    monkeypatch.setattr(
+        evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
+    )
+    model = ModelSpec(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/model",
+        backend="MindIE",
+        backend_parameters=[f"--tensor-parallel-size={tp}"],
+        gpu_selector={"gpu_ids": [f"{worker.name}:cann:{i}" for i in range(3)]},
+    )
+
+    (result,) = await evaluator.evaluate_models(
+        config, None, [model], worker_visible=lambda _: False
+    )
+
+    assert not result.compatible
+    if tp == "bad":
+        assert result.error
+        assert result.error_message == "Failed to evaluate model compatibility."
+    else:
+        assert not result.error
+        assert "power of 2" in " ".join(result.compatibility_messages)
+        assert not result.error_message
 
 
 @pytest.mark.asyncio
@@ -966,3 +1001,162 @@ async def test_shared_cluster_path_checks_use_full_capacity_with_scoped_diagnost
             await create_model_evaluation(request, None, ctx, spec)
         ).results
         assert not shared_result.scheduling_messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_tp", [True, False])
+async def test_vision_tp_preview_placement_and_vllm_launch(
+    config, monkeypatch, tmp_path, explicit_tp, caplog
+):
+    import json
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.scheduler import port_budget, scheduler
+    from datetime import datetime, timezone
+    from gpustack.schemas.workers import GPUDeviceConfig
+    from gpustack.utils.gpu_config import gpu_primary_key
+    from gpustack.schemas.models import (
+        GPUSelector,
+        Model,
+        ModelInstance,
+        ModelInstancePublic,
+    )
+    from gpustack.worker.backends.vllm import VLLMServer
+    from gpustack.utils.vllm_topology import parse_user_parallelism
+
+    spec, worker = _local_vllm_evaluation(
+        monkeypatch, tmp_path, 'internal', False, True, False
+    )
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "num_attention_heads": 12,
+                "hidden_size": 768,
+                "vision_config": {"num_attention_heads": 16},
+                "vocab_size": 12000,
+            }
+        )
+    )
+    spec.backend_parameters = ["--tensor-parallel-size=3"] if explicit_tp else []
+    if not explicit_tp:
+        spec.gpu_selector = GPUSelector(
+            label_selector={"pool": "test"}, gpus_per_replica=3
+        )
+        worker.gpu_device_configs = {
+            gpu_primary_key(gpu): GPUDeviceConfig(labels={"pool": "test"})
+            for gpu in worker.status.gpu_devices
+        }
+    spec.scheduler_validation = "warn"
+    monkeypatch.setattr(
+        evaluator.WorkerFilesystemClient,
+        "path_exists",
+        AsyncMock(return_value=SimpleNamespace(exists=True)),
+    )
+    monkeypatch.setattr(
+        port_budget,
+        "worker_port_snapshots",
+        AsyncMock(
+            return_value={
+                worker.id: WorkerPortAvailability(
+                    worker_id=worker.id, generation=uuid4(), port_range="40000-40255"
+                )
+            }
+        ),
+    )
+
+    async def preview():
+        (result,) = await evaluator.evaluate_models(
+            config, None, [spec], cluster_id=1, include_placement=True
+        )
+        return result
+
+    monkeypatch.setattr(config, "scheduler_validation", "strict")
+    strict = await preview()
+    assert not strict.compatible and not strict.error
+    assert "vision attention heads (16)" in str(strict.model_dump()), strict
+    assert not strict.validation_warnings
+    monkeypatch.setattr(config, "scheduler_validation", None)
+    result = await preview()
+    assert result.compatible and not result.error, result
+    assert len(result.validation_warnings) == 1
+    assert "vision attention heads (16)" in result.validation_warnings[0]
+    assert result.placement_preview.instances[0].parallelism["tp"] == 3
+
+    model = Model.model_validate(
+        {**spec.model_dump(), "id": 1, "name": "vision", "cluster_id": 1}
+    )
+    candidate, messages = await scheduler.find_candidate(
+        None,
+        config,
+        model,
+        [worker],
+        [],
+        resource_view=ResourceView([]),
+        backend_families={},
+        families_by_owner={},
+    )
+    assert candidate, messages
+    instance = new_model_instance(1, "vision-0", 1)
+    instance.cluster_id = 1
+    instance.source = model.source
+    instance.local_path = model.local_path
+    save = AsyncMock()
+    monkeypatch.setattr(
+        scheduler, "ModelInstanceService", lambda _: SimpleNamespace(update=save)
+    )
+    assert await scheduler.apply_candidate_to_instance(
+        None, model, instance, candidate, admission={1: instance}, backend_families={}
+    )
+    save.assert_awaited_once_with(instance)
+    assert "vision-0" in caplog.text and "vision attention heads (16)" in caplog.text
+    instance.created_at = instance.updated_at = datetime.now(timezone.utc)
+    public = ModelInstancePublic.model_validate(instance)
+    assert public.scheduler_validation_result.warnings == result.validation_warnings
+    assert len(public.gpu_indexes) == 3
+
+    backend = VLLMServer.__new__(VLLMServer)
+    backend.inference_backend = None
+    backend._model = model
+    backend._model_instance = ModelInstance.model_validate(
+        public.model_dump(mode="json")
+    )
+    assert (
+        backend._model_instance.scheduler_validation_result
+        == public.scheduler_validation_result
+    )
+    backend._worker = worker
+    backend._model_path = model.local_path
+    backend._get_selected_gpu_devices = lambda: worker.status.gpu_devices[:3]
+    argv, injected = backend._build_command_args(4000, False)
+    assert parse_user_parallelism(argv, last_wins=True).tp == 3
+    assert sum(arg.split("=")[0] == "--tensor-parallel-size" for arg in argv) == 1
+    assert ("--tensor-parallel-size" in injected) != explicit_tp
+    assert scheduler._retry_failed_placement(instance, [worker])
+    assert instance.scheduler_validation_result is None
+
+
+@pytest.mark.asyncio
+async def test_preflight_warnings_are_unique_when_environment_rejects(monkeypatch):
+    spec = ModelSpec(source=SourceEnum.LOCAL_PATH, local_path="/model", backend="vLLM")
+    warning = "prefill and decode declare different KV cache layouts"
+    warning_stage = AsyncMock(return_value=(True, [warning]))
+    monkeypatch.setattr(evaluator, "evaluate_model_input", warning_stage)
+    monkeypatch.setattr(evaluator, "evaluate_model_metadata", warning_stage)
+    monkeypatch.setattr(
+        evaluator, "evaluate_environment", AsyncMock(return_value=(False, ["No GPU"]))
+    )
+    result = await evaluator.evaluate_model(
+        None,
+        None,
+        spec,
+        [],
+        [],
+        defaults_applied=False,
+        backend_families={},
+        families_by_owner={},
+    )
+    assert warning_stage.await_count == 2
+    assert not result.compatible
+    assert result.compatibility_messages == ["No GPU"]
+    assert result.validation_warnings == [warning]

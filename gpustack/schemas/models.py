@@ -56,6 +56,7 @@ from gpustack.utils.name import bounded_follower_name
 from gpustack.utils.recipes import SPECULATIVE_ALGORITHM_PATTERN
 from gpustack.utils.command import find_parameter, find_bool_parameter
 from gpustack.utils.envs import should_skip_model_evaluation
+from gpustack.validation.scheduler import EngineValidation, SchedulerValidation
 from gpustack.schemas.model_routes import (
     ModelRoute,
     ModelRouteTarget,
@@ -684,6 +685,7 @@ class RoleSpec(BaseModel):
         return value.strip() or None if isinstance(value, str) else value
 
     backend_parameters: Optional[List[str]] = None
+    scheduler_validation: Optional[SchedulerValidation] = None
     env: Optional[Dict[str, str]] = None
     default_suppressions: Optional[RoleDefaultSuppressions] = None
     env_mode: Optional[Literal["merge", "replace"]] = Field(
@@ -1173,6 +1175,9 @@ class ModelSpecBase(SQLModel, ModelSource):
     backend: Optional[str] = None
     backend_version: Optional[str] = None
     backend_parameters: Optional[List[str]] = Field(sa_type=JSON, default=None)
+    scheduler_validation: Optional[SchedulerValidation] = Field(
+        sa_type=String(6), default=None
+    )
     image_name: Optional[str] = None
     run_command: Optional[str] = Field(sa_type=Text, default=None)
     # Whether this deployment's inference server implements the Anthropic
@@ -1652,6 +1657,7 @@ class RoleEffectiveModel(ModelBase):
     _frozen_pd_runner_roles: Dict[str, "PDResolvedRole"] = PrivateAttr(
         default_factory=dict
     )
+    _frozen_pd_runner_image: Optional[str] = PrivateAttr(default=None)
     # None, not False: a projection of a raw `Model` carries no bound plan,
     # and readers then derive the answer from the roles themselves.
     _configured_kv_conductor: Optional[bool] = PrivateAttr(default=None)
@@ -1927,6 +1933,11 @@ def role_effective_model(model, role_name: Optional[str]):
     for name in FROZEN_PD_ATTRS:
         if hasattr(model, name):
             setattr(projected, name, getattr(model, name))
+    # A bound Runner is pinned in image_name just like a user image. Only
+    # the current role can establish its provenance, even if peers use the same tag.
+    if role.image_name:
+        runner = projected._frozen_pd_runner_roles.get(role.name)
+        projected._frozen_pd_runner_image = runner.pull_reference if runner else None
     if projected.disaggregation is not None:
         deployment_flag = getattr(model, "_deployment_skip_model_evaluation", None)
         projected._deployment_skip_model_evaluation = (
@@ -2691,6 +2702,10 @@ class ModelInstance(ModelInstanceBase, BaseModelMixin, table=True):
         "pd_revision_id",
     )
     id: Optional[int] = Field(default=None, primary_key=True)
+    scheduler_validation_result: Optional[EngineValidation] = Field(
+        default=None,
+        sa_column=Column(pydantic_column_type(EngineValidation), nullable=True),
+    )
     adapter_state: Optional[Dict[str, Dict[str, Any]]] = Field(
         sa_column=Column(JSON(none_as_null=True), nullable=True),
         default=None,
@@ -2799,6 +2814,7 @@ class ModelInstancePublic(
 ):
     id: int
     pd_revision_id: Optional[int] = None
+    scheduler_validation_result: Optional[EngineValidation] = None
     image_name: Optional[str] = None
     created_at: datetime
     updated_at: datetime

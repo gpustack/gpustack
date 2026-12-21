@@ -263,7 +263,7 @@ NVIDIA Mooncake 要求推理镜像中包含其 transfer-engine 运行时和 RDMA
 
 在部署顶层 `env` 中将 `GPUSTACK_SKIP_MODEL_EVALUATION` 设置为非空值（例如 `1`），模型元数据评估出错时仍可继续预检。模型目录的规格可以提供该变量的默认值。预检照常校验输入、报告必须跨主机部署的角色，并在条件允许时估算资源需求。
 
-对于 PD，此设置会跳过早期卡型检查，以及预检、保存和调度分析时的 P/D 配对检查。GPUStack 照常校验部署结构，在实际调度时检查 Worker 是否符合要求并分配资源和端口。
+对于 PD，此设置会跳过早期卡型检查。仅在未设置[引擎校验策略](../environment-variables.md#engine-compatibility-checks)时，才会同时跳过 P/D 配对检查。设置策略后，只有两个角色都允许以警告方式继续，GPUStack 才会将兼容性判断交给引擎。GPUStack 照常校验部署结构，在实际调度时检查 Worker 是否符合要求并分配资源和端口。
 
 默认情况下，GPUStack 会在保存部署时检查以下设置。
 

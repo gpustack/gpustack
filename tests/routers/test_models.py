@@ -402,13 +402,16 @@ def _stored_model(backend, image_name=None, run_command=None, backend_version=No
     model.gpu_type_selector = None
     model.gpu_selector = None
     model.roles = None
+    model.scheduler_validation = None
     model.scaling_schedule = None
     model.disaggregation = None
     return model
 
 
-async def _capture_update_patch(monkeypatch, model, model_in, *, apply_schedule=False):
-    """Drive update_model past validation and return what ModelService saw."""
+async def _capture_update_patch(
+    monkeypatch, model, model_in, *, apply_schedule=False, worker=False
+):
+    """Return the validated patch passed to ModelService."""
     captured = {}
 
     class _Service:
@@ -452,7 +455,12 @@ async def _capture_update_patch(monkeypatch, model, model_in, *, apply_schedule=
     session.rollback = AsyncMock()
     session.exec = AsyncMock(return_value=MagicMock(first=lambda: None))
 
-    await _apply_model_update(session, _ctx(CUSTOM_ORG_ID), model, model_in)
+    ctx = _ctx(CUSTOM_ORG_ID)
+    if worker:
+        ctx.user.kind = PrincipalType.SYSTEM
+        await models_route.save_model_update(session, ctx, model, model_in)
+    else:
+        await _apply_model_update(session, ctx, model, model_in)
     return captured["source"]
 
 
@@ -1183,6 +1191,7 @@ def test_entry_fields_are_pinned():
         "backend",
         "backend_version",
         "backend_parameters",
+        "scheduler_validation",
         "image_name",
         "run_command",
         "native_anthropic_api",
@@ -2654,3 +2663,106 @@ async def test_get_model_instances_pagination_metadata_matches_the_unsliced_item
     ]
     assert result.pagination.total == instance_count
     assert result.pagination.totalPage == int(instance_count > 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mandate", ["strict", "warn"])
+@pytest.mark.parametrize(
+    "payload", [{}, {"scheduler_validation": None}, {"scheduler_validation": "strict"}]
+)
+async def test_server_policy_protects_saved_preference_on_update(
+    config, monkeypatch, mandate, payload
+):
+    model = _stored_model("vLLM")
+    model.scheduler_validation = "warn"
+    monkeypatch.setattr(config, "scheduler_validation", mandate)
+    patch = await _capture_update_patch(monkeypatch, model, _model_update(**payload))
+    assert patch.scheduler_validation == "warn"
+    monkeypatch.setattr(config, "scheduler_validation", None)
+    patch = await _capture_update_patch(
+        monkeypatch, model, _model_update(scheduler_validation=None)
+    )
+    assert (
+        patch.scheduler_validation is None
+        and "scheduler_validation" in patch.model_fields_set
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mandate,preference,expected",
+    [
+        (None, {}, {"roles": ["strict", None, "warn"]}),
+        (
+            None,
+            {"scheduler_validation": None},
+            {"model": None, "roles": ["strict", None, "warn"]},
+        ),
+        (
+            "strict",
+            {"scheduler_validation": None},
+            {"model": "warn", "roles": ["strict", "warn", None]},
+        ),
+    ],
+)
+async def test_sparse_update_writes_preferences_by_role_name(
+    config,
+    monkeypatch,
+    mandate,
+    preference,
+    expected,
+):
+    model = _stored_model("vLLM")
+    model.scheduler_validation = "warn"
+    model.roles = [
+        RoleSpec(name="decode", scheduler_validation="warn"),
+        RoleSpec(name="prefill", scheduler_validation="strict"),
+    ]
+    # The write boundary owns preference persistence after deployment validation.
+    monkeypatch.setattr(models_route, "validate_model_in", AsyncMock(return_value={}))
+    monkeypatch.setattr(config, "scheduler_validation", mandate)
+    patch = await _capture_update_patch(
+        monkeypatch,
+        model,
+        _model_update(
+            roles=[
+                {"name": "prefill"},
+                {"name": "decode", "scheduler_validation": None},
+                {"name": "encoder", "scheduler_validation": "warn"},
+            ],
+            **preference,
+        ),
+    )
+    fields = patch.model_dump(exclude_unset=True)
+    assert ("scheduler_validation" in fields) == ("model" in expected)
+    assert fields.get("scheduler_validation") == expected.get("model")
+    assert [role.scheduler_validation for role in patch.roles] == expected["roles"]
+
+
+@pytest.mark.asyncio
+async def test_unbound_worker_model_echo_preserves_validation_preferences(
+    config, monkeypatch
+):
+    model = Model(
+        id=1,
+        name="m1",
+        source="huggingface",
+        huggingface_repo_id="org/model",
+        backend="vLLM",
+        cluster_id=CLUSTER_ID,
+        owner_principal_id=CUSTOM_ORG_ID,
+        scheduler_validation="warn",
+        roles=[RoleSpec(name="prefill", scheduler_validation="strict")],
+    )
+    echo = ModelUpdate.model_validate(
+        {
+            **model.model_dump(),
+            "scheduler_validation": None,
+            "roles": [{"name": "prefill", "scheduler_validation": "warn"}],
+        }
+    )
+    monkeypatch.setattr(models_route, "validate_model_in", AsyncMock(return_value={}))
+    monkeypatch.setattr(config, "scheduler_validation", None)
+    patch = await _capture_update_patch(monkeypatch, model, echo, worker=True)
+    assert patch.scheduler_validation == "warn"
+    assert patch.roles[0].scheduler_validation == "strict"

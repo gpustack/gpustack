@@ -64,6 +64,7 @@ from gpustack.utils.command import (
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.hybrid_attention import is_hybrid_attention
 from gpustack.utils.unit import byte_to_gib
+from gpustack.validation.scheduler import EngineValidation
 from gpustack.utils.vllm_kv_cache import (
     supports_vllm_pipeline_offload,
     is_vllm_local_kv_cache_vendor_supported,
@@ -2139,12 +2140,18 @@ class VLLMServer(InferenceServer):
             [*(extra_arguments or []), *user_arguments], tokenized=True
         )
         prefix_caching_disabled = is_vllm_prefix_caching_disabled(None, argv)
+        validation = EngineValidation.for_launch(self._model_instance)
         reason = vllm_local_kv_cache_unsupported_reason(
             vendor,
             arch_family,
             version,
             prefix_caching_disabled=prefix_caching_disabled,
+            validation=validation,
         )
+        for message in validation.warnings:
+            logger.warning(
+                "Instance %s: %s", getattr(self._model_instance, "name", None), message
+            )
         if reason:
             if not disaggregation or vllm_local_kv_cache_unsupported_reason(
                 vendor,
