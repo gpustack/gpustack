@@ -36,6 +36,7 @@ from gpustack.policies.utils import (
     get_model_ram_claim,
     get_computed_ram_claim,
     get_ram_claim_from_model_env,
+    memory_claim_not_enough,
     sort_workers_by_gpu_count,
 )
 from gpustack.schemas.models import (
@@ -592,6 +593,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             worker,
             self._compute_ram_claim(vram_claim, gpu_per_node=gpu_per_node),
             gpu_type,
+            vram_claim,
         )
         if message:
             self._event_collector.add(
@@ -816,11 +818,13 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         if not self._worker_ram_fits(worker, sample, gpu_type):
             return None
 
-        available_ram = self.get_worker_allocatable_resource(worker, gpu_type).ram
+        allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
 
         def ram_fits(total: int) -> bool:
             sample[first] = total - other_vram
-            return (self._compute_ram_claim(sample) or 0) <= available_ram
+            return not memory_claim_not_enough(
+                worker, self._compute_ram_claim(sample), sample, allocatable
+            )
 
         if ram_fits(upper):
             return lower, upper

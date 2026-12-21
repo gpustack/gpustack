@@ -34,7 +34,7 @@ from gpustack.policies.utils import (
     estimate_model_vram,
     get_model_ram_claim,
     group_workers_by_gpu_type,
-    ram_not_enough,
+    memory_claim_not_enough,
     sort_workers_by_gpu_count,
     estimate_diffusion_model_vram,
     sort_gpu_indexes_by_allocatable_rate,
@@ -71,7 +71,12 @@ def reserve_sglang_smg_ram(
         available = selector.get_worker_allocatable_resource(
             candidate.worker, candidate.gpu_type
         )
-        if ram_not_enough(ram, available):
+        if memory_claim_not_enough(
+            candidate.worker,
+            ram,
+            candidate.computed_resource_claim.vram,
+            available,
+        ):
             continue
         reserved = replace(
             candidate,
@@ -446,7 +451,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
     ) -> bool:
         """Check the worker's full RAM claim and retain its refusal reason."""
         message = self._worker_ram_overcommit_message(
-            worker, self._compute_ram_claim(vram_claim), gpu_type
+            worker, self._compute_ram_claim(vram_claim), gpu_type, vram_claim
         )
         if message:
             self._event_collector.add(

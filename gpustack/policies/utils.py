@@ -963,6 +963,27 @@ def ram_not_enough(ram_claim: int, allocatable: Allocatable) -> bool:
     return allocatable.ram < ram_claim
 
 
+def memory_claim_not_enough(
+    worker: Worker,
+    ram_claim: Optional[int],
+    vram_claim: Optional[Dict[int, int]],
+    allocatable: Allocatable,
+) -> bool:
+    """Whether a candidate's memory claim exceeds what the Worker has left.
+
+    A unified-memory Worker draws its RAM and VRAM from one shared pool, so
+    the two claims are summed against the same allocatable RAM; checking them
+    separately admits a candidate whose sum overcommits the pool. On discrete
+    memory only RAM is checked here, because VRAM is gated per GPU by the
+    caller with the device's own capacity.
+    """
+    ram = ram_claim or 0
+    memory = getattr(getattr(worker, "status", None), "memory", None)
+    if getattr(memory, "is_unified_memory", False):
+        return ram + sum((vram_claim or {}).values()) > allocatable.ram
+    return ram_not_enough(ram, allocatable)
+
+
 def get_ram_claim_from_model_env(model: Model) -> Optional[int]:
     """Read a nonnegative, user-declared RAM requirement in bytes."""
     value = (getattr(model, "env", None) or {}).get("GPUSTACK_MODEL_RAM_CLAIM")

@@ -1477,3 +1477,201 @@ async def test_duplicate_bound_retry_skipped_after_same_worker_commit(
 
     find.assert_not_awaited()
     update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "requested_ram_gib,admitted",
+    [(16, True), (40, False)],
+)
+async def test_ram_capacity_verified_under_worker_lock(
+    monkeypatch, requested_ram_gib, admitted
+):
+    """A worker's free RAM can shrink between selection and admission; the
+    locked recheck must see the competing claim."""
+    gib = 1024**3
+    worker = _vram_worker(worker_id=3)
+    worker.status.memory = MemoryInfo(total=64 * gib, is_unified_memory=False)
+    model = new_model(1, "pd", replicas=1, cluster_id=1, huggingface_repo_id="org/m")
+    target = new_model_instance(7, "prefill", 1, state=ModelInstanceStateEnum.ANALYZING)
+    target.cluster_id = 1
+    competing = new_model_instance(
+        99,
+        "other",
+        2,
+        worker_id=3,
+        state=ModelInstanceStateEnum.SCHEDULED,
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 10 * gib}, ram=32 * gib),
+    )
+    competing.gpu_type = "cuda"
+    competing.cluster_id = 1
+    candidate = SimpleNamespace(
+        worker=worker,
+        gpu_type="cuda",
+        gpu_indexes=[0],
+        overcommit=False,
+        computed_resource_claim=ComputedResourceClaim(
+            vram={0: 10 * gib}, ram=requested_ram_gib * gib
+        ),
+        subordinate_workers=[],
+    )
+
+    async def query_rows(statement):
+        for dialect in (mysql.dialect(), postgresql.dialect()):
+            sql = str(
+                statement.compile(
+                    dialect=dialect, compile_kwargs={"literal_binds": True}
+                )
+            )
+            assert "FOR UPDATE" in sql and "worker_id IN (3)" in sql
+        return SimpleNamespace(all=lambda: [target, competing])
+
+    session = SimpleNamespace(
+        rollback=AsyncMock(),
+        exec=AsyncMock(side_effect=query_rows),
+    )
+    from gpustack.schemas.cache_services import CacheServiceInstance
+
+    monkeypatch.setattr(
+        CacheServiceInstance, "all_by_fields", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        scheduler.Worker, "all_by_ids", AsyncMock(return_value=[worker])
+    )
+    monkeypatch.setattr(ModelInstance, "all_by_field", AsyncMock(return_value=[target]))
+
+    reasons = []
+    admission = await scheduler._lock_scheduling_admission(
+        session,
+        model,
+        [target],
+        {target.id: candidate},
+        instances=[target, competing],
+        reasons=reasons,
+    )
+
+    if admitted:
+        assert admission == {target.id: target}
+        session.rollback.assert_not_awaited()
+    else:
+        assert admission is None
+        session.rollback.assert_awaited_once()
+        assert any("RAM insufficient" in r for r in reasons)
+
+
+@pytest.mark.asyncio
+async def test_overcommit_candidate_skips_ram_capacity_rejection(monkeypatch):
+    gib = 1024**3
+    worker = _vram_worker(worker_id=3)
+    worker.status.memory = MemoryInfo(total=64 * gib, is_unified_memory=False)
+    model = new_model(1, "pd", replicas=1, cluster_id=1, huggingface_repo_id="org/m")
+    target = new_model_instance(7, "prefill", 1, state=ModelInstanceStateEnum.PENDING)
+    target.cluster_id = 1
+    candidate = SimpleNamespace(
+        worker=worker,
+        gpu_type="cuda",
+        gpu_indexes=[0],
+        overcommit=True,
+        computed_resource_claim=ComputedResourceClaim(
+            vram={0: 10 * gib}, ram=1024 * gib
+        ),
+        subordinate_workers=[],
+    )
+    session = SimpleNamespace(
+        rollback=AsyncMock(),
+        exec=AsyncMock(return_value=SimpleNamespace(all=lambda: [target])),
+    )
+    from gpustack.schemas.cache_services import CacheServiceInstance
+
+    monkeypatch.setattr(
+        CacheServiceInstance, "all_by_fields", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        scheduler.Worker, "all_by_ids", AsyncMock(return_value=[worker])
+    )
+    monkeypatch.setattr(ModelInstance, "all_by_field", AsyncMock(return_value=[target]))
+
+    admission = await scheduler._lock_scheduling_admission(
+        session,
+        model,
+        [target],
+        {target.id: candidate},
+        instances=[target],
+    )
+
+    assert admission == {target.id: target}
+    session.rollback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "requested_vram_gib,requested_ram_gib,admitted",
+    [(8, 4, True), (12, 8, True), (16, 4, False)],
+)
+async def test_unified_memory_admission_counts_vram_and_ram_together(
+    monkeypatch, requested_vram_gib, requested_ram_gib, admitted
+):
+    """On a unified-memory Worker the per-GPU VRAM check and the RAM check
+    share one pool of 32 GiB: 2 x 16 GiB of VRAM fits on its own, 4 GiB of RAM
+    fits on its own, but together they exceed the pool."""
+    gib = 1024**3
+    worker = _vram_worker(worker_id=3)
+    worker.status = WorkerStatus(
+        memory=MemoryInfo(total=32 * gib, is_unified_memory=True),
+        gpu_devices=[
+            GPUDeviceStatus(
+                index=index,
+                name="UMA",
+                vendor="NVIDIA",
+                type="cuda",
+                memory=MemoryInfo(total=32 * gib),
+            )
+            for index in (0, 1)
+        ],
+    )
+    model = new_model(1, "m", replicas=1, cluster_id=1, huggingface_repo_id="org/m")
+    target = new_model_instance(7, "m-0", 1, state=ModelInstanceStateEnum.PENDING)
+    target.cluster_id = 1
+    candidate = SimpleNamespace(
+        worker=worker,
+        gpu_type="cuda",
+        gpu_indexes=[0, 1],
+        overcommit=False,
+        computed_resource_claim=ComputedResourceClaim(
+            vram={0: requested_vram_gib * gib, 1: requested_vram_gib * gib},
+            ram=requested_ram_gib * gib,
+        ),
+        subordinate_workers=[],
+    )
+    session = SimpleNamespace(
+        rollback=AsyncMock(),
+        exec=AsyncMock(return_value=SimpleNamespace(all=lambda: [target])),
+    )
+    from gpustack.schemas.cache_services import CacheServiceInstance
+
+    monkeypatch.setattr(
+        CacheServiceInstance, "all_by_fields", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        scheduler.Worker, "all_by_ids", AsyncMock(return_value=[worker])
+    )
+    monkeypatch.setattr(ModelInstance, "all_by_field", AsyncMock(return_value=[target]))
+
+    reasons = []
+    admission = await scheduler._lock_scheduling_admission(
+        session,
+        model,
+        [target],
+        {target.id: candidate},
+        instances=[target],
+        reasons=reasons,
+    )
+
+    if admitted:
+        assert admission == {target.id: target}
+        session.rollback.assert_not_awaited()
+    else:
+        assert admission is None
+        session.rollback.assert_awaited_once()
+        assert any("shared memory insufficient" in r for r in reasons)

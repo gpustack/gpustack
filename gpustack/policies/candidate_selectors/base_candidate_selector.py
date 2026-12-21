@@ -644,10 +644,25 @@ class ScheduleCandidatesSelector(ABC):
         pass
 
     def _worker_ram_overcommit_message(
-        self, worker: Worker, ram: Optional[int], gpu_type: Optional[str] = None
+        self,
+        worker: Worker,
+        ram: Optional[int],
+        gpu_type: Optional[str] = None,
+        vram_claim: Optional[Dict[int, int]] = None,
     ) -> str:
         allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
-        if not ram_not_enough(ram or 0, allocatable):
+        ram_bytes = ram or 0
+        vram_bytes = sum((vram_claim or {}).values())
+        memory = getattr(getattr(worker, "status", None), "memory", None)
+        if getattr(memory, "is_unified_memory", False) and vram_bytes > 0:
+            if ram_bytes + vram_bytes <= allocatable.ram:
+                return ""
+            return (
+                f"Worker {worker.name} requires {byte_to_gib(ram_bytes)} GiB of RAM and "
+                f"{byte_to_gib(vram_bytes)} GiB of VRAM, but only "
+                f"{byte_to_gib(allocatable.ram)} GiB of shared memory is allocatable."
+            )
+        if not ram_not_enough(ram_bytes, allocatable):
             return ""
         return (
             f"Worker {worker.name} requires {byte_to_gib(ram)} GiB of RAM, "
@@ -764,7 +779,9 @@ class ScheduleCandidatesSelector(ABC):
                 sum(v for k, v in claim.vram.items() if claim.vram is not None) or 0
             )
             used_ram_claim_total += claim.ram or 0
-            if msg := self._worker_ram_overcommit_message(w, claim.ram, gpu_type):
+            if msg := self._worker_ram_overcommit_message(
+                w, claim.ram, gpu_type, claim.vram
+            ):
                 ram_messages.append(msg)
 
             used_gpu_count += len(indexes)

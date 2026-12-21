@@ -25,6 +25,7 @@ from gpustack.policies.utils import (
     group_workers_by_gpu_type,
     estimate_model_vram,
     get_ram_claim_from_model_env,
+    memory_claim_not_enough,
     sort_selected_workers_by_gpu_type_and_resource,
 )
 from gpustack.schemas.models import (
@@ -424,7 +425,9 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
                     combo_sorted = sorted(combo, key=lambda e: e[0].index)
                     vram_claims = {e[0].index: e[1] for e in combo_sorted}
                     deficit = sum(e[3] for e in combo_sorted)
-                    ram_ok = allocatable.ram >= self._ram_claim
+                    ram_ok = not memory_claim_not_enough(
+                        worker, self._ram_claim, vram_claims, allocatable
+                    )
                     self._reserved_vram = max(
                         self._reserved_vram, sum(vram_claims.values())
                     )
@@ -537,7 +540,12 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
                             # smaller of the two numbers.
                             self._reserved_vram = max(self._reserved_vram, claim)
                             # Check RAM requirement
-                            if allocatable.ram >= self._ram_claim:
+                            if not memory_claim_not_enough(
+                                worker,
+                                self._ram_claim,
+                                {gpu_index: claim},
+                                allocatable,
+                            ):
                                 candidate = self._create_single_gpu_candidate(
                                     worker,
                                     [gpu_index],
@@ -637,16 +645,17 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
 
                 # Check if total VRAM is sufficient
                 if selected_vram >= required_vram and len(selected_gpus) >= min_gpus:
-                    # Check RAM requirement
-                    if allocatable.ram >= self._ram_claim:
-                        # Distribute VRAM evenly across GPUs
-                        gpu_indexes = [gpu[0] for gpu in selected_gpus]
-                        vram_per_gpu = self._vram_claim // len(gpu_indexes)
-                        vram_distribution = {
-                            idx: max(vram_per_gpu, claim_by_index.get(idx, 0))
-                            for idx in gpu_indexes
-                        }
-
+                    # Distribute VRAM evenly across GPUs
+                    gpu_indexes = [gpu[0] for gpu in selected_gpus]
+                    vram_per_gpu = self._vram_claim // len(gpu_indexes)
+                    vram_distribution = {
+                        idx: max(vram_per_gpu, claim_by_index.get(idx, 0))
+                        for idx in gpu_indexes
+                    }
+                    # Check RAM requirement against the claim actually booked.
+                    if not memory_claim_not_enough(
+                        worker, self._ram_claim, vram_distribution, allocatable
+                    ):
                         self._reserved_vram = max(
                             self._reserved_vram, sum(vram_distribution.values())
                         )

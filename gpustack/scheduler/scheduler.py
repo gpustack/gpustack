@@ -1258,19 +1258,25 @@ def _describe_candidate_platform_failure(
     return None
 
 
-def _worker_has_vram_capacity_info(worker) -> bool:
+def _worker_has_memory_capacity_info(worker) -> bool:
     status = getattr(worker, "status", None)
     memory = getattr(status, "memory", None)
     reserved = getattr(worker, "system_reserved", None)
-    gpu_devices = getattr(status, "gpu_devices", None)
     return bool(
-        gpu_devices
-        and memory is not None
+        memory is not None
         and getattr(memory, "total", None) is not None
         and getattr(memory, "is_unified_memory", None) is not None
         and reserved is not None
         and getattr(reserved, "vram", None) is not None
         and getattr(reserved, "ram", None) is not None
+    )
+
+
+def _worker_has_vram_capacity_info(worker) -> bool:
+    status = getattr(worker, "status", None)
+    return bool(
+        getattr(status, "gpu_devices", None)
+        and _worker_has_memory_capacity_info(worker)
     )
 
 
@@ -1305,6 +1311,83 @@ def _collect_requested_vram(
                     if amount:
                         by_gpu[gpu_idx] = by_gpu.get(gpu_idx, 0) + amount
     return requested
+
+
+def _collect_requested_ram(
+    candidates: Mapping[int, ModelInstanceScheduleCandidate],
+) -> Dict[int, int]:
+    requested: Dict[int, int] = {}
+    for candidate in candidates.values():
+        if getattr(candidate, "overcommit", False):
+            continue
+        claim = getattr(candidate, "computed_resource_claim", None)
+        ram = getattr(claim, "ram", None)
+        if ram:
+            requested[candidate.worker.id] = requested.get(candidate.worker.id, 0) + ram
+        for sw in getattr(candidate, "subordinate_workers", None) or []:
+            sw_claim = getattr(sw, "computed_resource_claim", None)
+            sw_ram = getattr(sw_claim, "ram", None)
+            if sw_ram:
+                requested[sw.worker_id] = requested.get(sw.worker_id, 0) + sw_ram
+    return requested
+
+
+def _memory_reservations_fit(
+    workers: Mapping[int, Worker],
+    requested_ram: Dict[int, int],
+    requested_vram: Dict[int, Dict[Optional[str], Dict[int, int]]],
+    current: Sequence[ModelInstance],
+    replaced: Mapping[int, object],
+    *,
+    resource_view: Optional[ResourceView] = None,
+    reasons: Optional[List[str]] = None,
+) -> bool:
+    """Check requested RAM, and the shared UMA RAM+VRAM total, under the lock.
+
+    On unified memory the candidate's VRAM claims are drawn from the same pool
+    as its RAM claim, so the two are summed against what remains. On discrete
+    memory only RAM is checked here; VRAM is gated per GPU by
+    ``_vram_reservations_fit``.
+    """
+    active = [
+        row
+        for row in current
+        if getattr(row, "id", None) not in replaced
+        and getattr(row, "deleted_at", None) is None
+    ]
+    view = (
+        resource_view.with_model_instances(active)
+        if resource_view is not None
+        else ResourceView(active)
+    )
+    for worker_id in sorted(set(requested_ram) | set(requested_vram)):
+        worker = workers.get(worker_id)
+        if not _worker_has_memory_capacity_info(worker):
+            continue
+        allocatable = view.allocatable(worker)
+        ram_needed = requested_ram.get(worker_id, 0)
+        if worker.status.memory.is_unified_memory:
+            vram_needed = sum(
+                amount
+                for gpu_claims in requested_vram.get(worker_id, {}).values()
+                for amount in gpu_claims.values()
+            )
+            needed = ram_needed + vram_needed
+            if needed > allocatable.ram:
+                if reasons is not None:
+                    reasons.append(
+                        f"worker {getattr(worker, 'name', worker_id)} shared memory "
+                        f"insufficient (requested={needed}, available={allocatable.ram})"
+                    )
+                return False
+        elif ram_needed > allocatable.ram:
+            if reasons is not None:
+                reasons.append(
+                    f"worker {getattr(worker, 'name', worker_id)} RAM insufficient "
+                    f"(requested={ram_needed}, available={allocatable.ram})"
+                )
+            return False
+    return True
 
 
 def _vram_reservations_fit(
@@ -1420,8 +1503,8 @@ def _subordinate_vram_owner_clause(cluster_id, vram_worker_ids):
     )
 
 
-async def _lock_scheduling_rows(session, model, cpu_worker_ids, vram_worker_ids=None):
-    if not cpu_worker_ids and not vram_worker_ids:
+async def _lock_scheduling_rows(session, model, cpu_worker_ids, memory_worker_ids=None):
+    if not cpu_worker_ids and not memory_worker_ids:
         return await ModelInstance.all_by_field(
             session, 'model_id', model.id, for_update=True, refresh=True
         )
@@ -1436,14 +1519,14 @@ async def _lock_scheduling_rows(session, model, cpu_worker_ids, vram_worker_ids=
             & ModelInstance.worker_id.in_(sorted(cpu_worker_ids))
             & ModelInstance.deleted_at.is_(None)
         )
-    if vram_worker_ids:
+    if memory_worker_ids:
         clauses.append(
             (ModelInstance.cluster_id == model.cluster_id)
-            & ModelInstance.worker_id.in_(sorted(vram_worker_ids))
+            & ModelInstance.worker_id.in_(sorted(memory_worker_ids))
             & ModelInstance.deleted_at.is_(None)
         )
         clauses.append(
-            _subordinate_vram_owner_clause(model.cluster_id, vram_worker_ids)
+            _subordinate_vram_owner_clause(model.cluster_id, memory_worker_ids)
         )
     statement = (
         select(ModelInstance)
@@ -1471,24 +1554,27 @@ def _reject_admission(reasons: Optional[List[str]], reason: str) -> None:
         reasons.append(reason)
 
 
-async def _load_vram_reservations(
+async def _load_memory_reservations(
     session: AsyncSession,
     model: Model,
     workers: Mapping[int, Worker],
-    worker_ids: Set[int],
+    vram_worker_ids: Set[int],
+    ram_worker_ids: Set[int],
 ) -> ResourceView:
-    """Read the non-model reservations that bound VRAM on the locked Workers.
+    """Read the non-model reservations that bound VRAM or RAM on locked Workers.
 
-    Cache services reserve only host RAM, which limits VRAM solely on unified
-    memory, so discrete-GPU Workers need no read.
+    Cache services reserve host RAM, which limits VRAM solely on unified
+    memory, so a discrete-GPU Worker needs a read only when its own RAM claim
+    is rechecked.
     """
-    unified = sorted(
+    unified_vram = {
         worker_id
-        for worker_id in worker_ids
+        for worker_id in vram_worker_ids
         if workers[worker_id].status.memory.is_unified_memory
-    )
+    }
+    worker_ids = sorted(unified_vram | set(ram_worker_ids))
     return await load_resource_view(
-        session, [], cluster_id=model.cluster_id, worker_ids=unified
+        session, [], cluster_id=model.cluster_id, worker_ids=worker_ids
     )
 
 
@@ -1539,13 +1625,20 @@ async def _lock_scheduling_admission(
             wid = candidate.worker.id
             requested_cpu[wid] = requested_cpu.get(wid, 0) + cpu
     requested_vram = _collect_requested_vram(candidates)
+    requested_ram = _collect_requested_ram(candidates)
     vram_worker_ids = {
         wid
         for wid in requested_vram
         if _worker_has_vram_capacity_info(indexed.get(wid))
     }
+    ram_worker_ids = {
+        wid
+        for wid in requested_ram
+        if _worker_has_memory_capacity_info(indexed.get(wid))
+    }
+    memory_worker_ids = vram_worker_ids | ram_worker_ids
     locked = await _lock_scheduling_rows(
-        session, model, set(requested_cpu), vram_worker_ids
+        session, model, set(requested_cpu), memory_worker_ids
     )
     current = _model_cohort(locked, model.id)
     if requested_cpu and not _cpu_reservations_fit(
@@ -1556,14 +1649,25 @@ async def _lock_scheduling_admission(
         )
         await session.rollback()
         return None
-    if vram_worker_ids:
+    if memory_worker_ids:
         # Read after the Worker locks so cache reservations committed since
-        # candidate selection count against the shared memory they consume.
-        reservations = await _load_vram_reservations(
-            session, model, indexed, vram_worker_ids
+        # candidate selection count against the memory they consume.
+        reservations = await _load_memory_reservations(
+            session, model, indexed, vram_worker_ids, ram_worker_ids
         )
-        if not _vram_reservations_fit(
+        if vram_worker_ids and not _vram_reservations_fit(
             indexed,
+            requested_vram,
+            locked,
+            candidates,
+            resource_view=reservations,
+            reasons=reasons,
+        ):
+            await session.rollback()
+            return None
+        if not _memory_reservations_fit(
+            indexed,
+            requested_ram,
             requested_vram,
             locked,
             candidates,

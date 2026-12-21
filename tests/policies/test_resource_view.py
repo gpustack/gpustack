@@ -414,3 +414,32 @@ def test_gpu_type_filter_preserves_host_ram(
     assert allocated.ram == expected_ram
     assert allocated.vram == ({0: expected_vram} if gpu_type != "rocm" else {})
     assert view.allocatable(_worker(), gpu_type).ram == 90 - expected_ram
+
+
+@pytest.mark.parametrize(
+    "unified,ram,vram,expected",
+    [
+        # Discrete memory: RAM only; VRAM is gated per GPU by the caller.
+        (False, 60, {0: 100}, False),
+        (False, 101, {0: 1}, True),
+        # Unified memory: the two claims are summed against the same 100 pool.
+        (True, 60, {0: 40}, False),
+        (True, 60, {0: 41}, True),
+        (True, 0, {0: 60, 1: 41}, True),
+    ],
+)
+def test_memory_claim_not_enough_sums_unified_memory_claims(
+    unified, ram, vram, expected
+):
+    from gpustack.policies.base import Allocatable
+    from gpustack.policies.utils import memory_claim_not_enough
+
+    worker = _worker()
+    worker.status.memory.is_unified_memory = unified
+
+    assert (
+        memory_claim_not_enough(
+            worker, ram, vram, Allocatable(ram=100, vram={0: 100, 1: 100})
+        )
+        is expected
+    )

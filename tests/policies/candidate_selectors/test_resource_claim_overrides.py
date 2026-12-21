@@ -19,7 +19,9 @@ from gpustack.schemas.models import (
 from tests.fixtures.workers.fixtures import (
     linux_ascend_1_910b_64gx8,
     linux_nvidia_1_4090_24gx1,
+    linux_nvidia_2_4080_16gx2,
 )
+from gpustack.schemas.workers import MemoryInfo
 
 GIB = 1024**3
 
@@ -391,3 +393,53 @@ async def test_automatic_multi_worker_width_needs_distribution(
         (subordinate,) = candidate.subordinate_workers
         assert len(candidate.gpu_indexes) == len(subordinate.gpu_indexes) == per_node
         assert candidate.parallelism == {"tp": per_node, "pp": 2, "dp": 1}
+
+
+@pytest.mark.asyncio
+async def test_custom_backend_uma_single_gpu_counts_ram_and_vram_against_one_pool(
+    config,
+):
+    """On unified memory the RAM claim and the VRAM claim come out of one
+    pool: each fits on its own here (20 GiB VRAM, 8 GiB RAM on a 24 GiB pool)
+    but together they exceed it."""
+    worker = linux_nvidia_1_4090_24gx1()
+    worker.status.memory = MemoryInfo(total=24 * GIB, is_unified_memory=True)
+    worker.system_reserved.ram = 0
+    worker.system_reserved.vram = 0
+    worker.status.gpu_devices[0].memory.total = 24 * GIB
+    m = deployment(
+        BackendEnum.CUSTOM,
+        {
+            "GPUSTACK_MODEL_VRAM_CLAIM": str(20 * GIB),
+            "GPUSTACK_MODEL_RAM_CLAIM": str(8 * GIB),
+        },
+    )
+    selector = CustomBackendResourceFitSelector(
+        config, m, [], resource_view=ResourceView([])
+    )
+    assert await selector.select_candidates([worker]) == []
+
+
+@pytest.mark.asyncio
+async def test_custom_backend_uma_multi_gpu_counts_ram_and_vram_against_one_pool(
+    config,
+):
+    """Each card of a two-GPU unified-memory Worker holds the 20 GiB claim, but
+    the 20 GiB VRAM plus 14 GiB RAM exceed the shared 32 GiB pool."""
+    worker = linux_nvidia_2_4080_16gx2()
+    worker.status.memory = MemoryInfo(total=32 * GIB, is_unified_memory=True)
+    worker.system_reserved.ram = 0
+    worker.system_reserved.vram = 0
+    for gpu in worker.status.gpu_devices:
+        gpu.memory.total = 16 * GIB
+    m = deployment(
+        BackendEnum.CUSTOM,
+        {
+            "GPUSTACK_MODEL_VRAM_CLAIM": str(20 * GIB),
+            "GPUSTACK_MODEL_RAM_CLAIM": str(14 * GIB),
+        },
+    )
+    selector = CustomBackendResourceFitSelector(
+        config, m, [], resource_view=ResourceView([])
+    )
+    assert await selector.select_candidates([worker]) == []

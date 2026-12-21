@@ -49,6 +49,7 @@ from tests.fixtures.workers.fixtures import (
     linux_ascend_1_910b_64gx8,
 )
 from tests.utils.scheduler import compare_candidates
+from gpustack.schemas.workers import MemoryInfo
 from gpustack.utils.unit import byte_to_gib
 
 
@@ -2652,3 +2653,48 @@ def test_sglang_mem_fraction_static_speculative_algorithm(
         baseline_fraction - expected_extra_reserved_gib / gpu_gib, 3
     )
     assert fraction == expected_fraction
+
+
+GIB = 1024**3
+
+
+@pytest.mark.asyncio
+async def test_uma_single_gpu_shared_memory_counts_ram_and_vram_together(config):
+    """On unified memory the RAM claim and the VRAM claim come out of one
+    pool: each fits on its own here (21.6 GiB VRAM, 4 GiB RAM on a 24 GiB
+    pool) but together they exceed it."""
+    worker = linux_nvidia_1_4090_24gx1()
+    worker.status.memory = MemoryInfo(total=24 * GIB, is_unified_memory=True)
+    worker.system_reserved.ram = 0
+    worker.system_reserved.vram = 0
+    worker.status.gpu_devices[0].memory.total = 24 * GIB
+    model = new_model(
+        1,
+        "uma",
+        huggingface_repo_id="test/uma",
+        backend=BackendEnum.SGLANG,
+        backend_parameters=["--mem-fraction-static=0.9"],
+        env={"GPUSTACK_MODEL_RAM_CLAIM": str(4 * GIB)},
+    )
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    pretrained = SimpleNamespace(
+        architectures=["LlamaForCausalLM"],
+        num_attention_heads=8,
+        max_position_embeddings=32768,
+    )
+    with (
+        patch(
+            "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
+            new=AsyncMock(return_value=pretrained),
+        ),
+        patch(
+            "gpustack.policies.candidate_selectors.sglang_resource_fit_selector.estimate_model_vram",
+            new=AsyncMock(return_value=10 * GIB),
+        ),
+    ):
+        candidates = await selector.select_candidates([worker])
+
+    assert candidates == []
+    assert any("shared memory" in message for message in selector.get_messages())

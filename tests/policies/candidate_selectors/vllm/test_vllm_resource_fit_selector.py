@@ -55,6 +55,7 @@ from tests.fixtures.workers.fixtures import (
     linux_nvidia_26_H200_141gx8,
 )
 from tests.utils.scheduler import compare_candidates
+from gpustack.schemas.workers import MemoryInfo
 from gpustack.utils.unit import byte_to_gib
 from gpustack.utils.model_config import safe_pretrained_config_from_dict
 
@@ -2824,3 +2825,128 @@ async def test_multi_gpu_placement_rejects_full_card_for_embedding_model(config)
     candidates = await _select_tp2_candidates(config, model, worker, claimed)
 
     assert candidates == []
+
+
+GIB = 1024**3
+
+
+@pytest.mark.asyncio
+async def test_uma_single_gpu_shared_memory_counts_ram_and_vram_together(config):
+    """On unified memory the RAM claim and the VRAM claim come out of one
+    pool: each fits on its own here (21.6 GiB VRAM, 4 GiB RAM on a 24 GiB
+    pool) but together they exceed it."""
+    worker = linux_nvidia_1_4090_24gx1()
+    worker.status.memory = MemoryInfo(total=24 * GIB, is_unified_memory=True)
+    worker.system_reserved.ram = 0
+    worker.system_reserved.vram = 0
+    worker.status.gpu_devices[0].memory.total = 24 * GIB
+    model = new_model(
+        1,
+        "uma",
+        huggingface_repo_id="test/uma",
+        backend=BackendEnum.VLLM,
+        env={"GPUSTACK_MODEL_RAM_CLAIM": str(4 * GIB)},
+    )
+    selector = VLLMResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    pretrained = SimpleNamespace(
+        architectures=["LlamaForCausalLM"],
+        num_attention_heads=8,
+        max_position_embeddings=32768,
+    )
+    with (
+        patch(
+            "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
+            new=AsyncMock(return_value=pretrained),
+        ),
+        patch(
+            "gpustack.policies.candidate_selectors.vllm_resource_fit_selector.estimate_model_vram",
+            new=AsyncMock(return_value=10 * GIB),
+        ),
+    ):
+        candidates = await selector.select_candidates([worker])
+
+    assert candidates == []
+    assert any("shared memory" in message for message in selector.get_messages())
+
+
+@pytest.mark.asyncio
+async def test_uma_multi_gpu_sums_vram_claims_against_shared_memory(config):
+    """Each GPU is individually capped by the remaining shared pool (32 GiB),
+    but claims on several GPUs come from that same pool and must be summed."""
+    worker = linux_nvidia_2_4080_16gx2()
+    worker.status.memory = MemoryInfo(total=32 * GIB, is_unified_memory=True)
+    worker.system_reserved.ram = 0
+    worker.system_reserved.vram = 0
+    for gpu in worker.status.gpu_devices:
+        gpu.memory.total = 32 * GIB
+    model = new_model(
+        1,
+        "uma",
+        huggingface_repo_id="test/uma",
+        backend=BackendEnum.VLLM,
+    )
+    selector = VLLMResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    pretrained = SimpleNamespace(
+        architectures=["LlamaForCausalLM"],
+        num_attention_heads=8,
+        max_position_embeddings=32768,
+    )
+    with (
+        patch(
+            "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
+            new=AsyncMock(return_value=pretrained),
+        ),
+        patch(
+            "gpustack.policies.candidate_selectors.vllm_resource_fit_selector.estimate_model_vram",
+            new=AsyncMock(return_value=30 * GIB),
+        ),
+    ):
+        candidates = await selector.select_candidates([worker])
+
+    assert candidates == []
+    assert any("shared memory" in message for message in selector.get_messages())
+
+
+@pytest.mark.asyncio
+async def test_uma_manual_selection_marks_shared_memory_overcommit(config):
+    """Manual selection may overcommit by design, but on unified memory the
+    RAM claim counts against the same pool as the VRAM claim."""
+    worker = linux_nvidia_1_4090_24gx1()
+    worker.status.memory = MemoryInfo(total=24 * GIB, is_unified_memory=True)
+    worker.system_reserved.ram = 0
+    worker.system_reserved.vram = 0
+    worker.status.gpu_devices[0].memory.total = 24 * GIB
+    model = make_model(
+        1,
+        ["host4090:cuda:0"],
+        "test/uma",
+        backend=BackendEnum.VLLM,
+        env={"GPUSTACK_MODEL_RAM_CLAIM": str(4 * GIB)},
+    )
+    selector = VLLMResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    pretrained = SimpleNamespace(
+        architectures=["LlamaForCausalLM"],
+        num_attention_heads=8,
+        max_position_embeddings=32768,
+    )
+    with (
+        patch(
+            "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
+            new=AsyncMock(return_value=pretrained),
+        ),
+        patch(
+            "gpustack.policies.candidate_selectors.vllm_resource_fit_selector.estimate_model_vram",
+            new=AsyncMock(return_value=10 * GIB),
+        ),
+    ):
+        candidates = await selector.select_candidates([worker])
+
+    assert len(candidates) == 1
+    assert candidates[0].overcommit is True
+    assert any("shared memory" in message for message in selector.get_messages())

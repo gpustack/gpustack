@@ -206,6 +206,11 @@ async def test_commit_rechecks_other_models_under_the_worker_lock(
         return SimpleNamespace(all=lambda: [first, second])
 
     session.exec = AsyncMock(side_effect=current)
+    from gpustack.schemas.cache_services import CacheServiceInstance
+
+    monkeypatch.setattr(
+        CacheServiceInstance, 'all_by_fields', AsyncMock(return_value=[])
+    )
     monkeypatch.setattr(Worker, 'all_by_ids', lock_worker)
     monkeypatch.setattr(ModelInstance, 'all_by_field', discovery)
     service = SimpleNamespace(update=AsyncMock())
