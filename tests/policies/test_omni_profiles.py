@@ -577,3 +577,29 @@ def test_advanced_bool_flag_respects_last_wins_negation():
     assert has_advanced_omni_parallel_flags(
         ["--use-hsdp", "--no-use-hsdp", "--use-hsdp"]
     )
+
+
+@pytest.mark.parametrize(
+    "profile_key,categories,env,expected_capped",
+    [
+        ("qwen3_tts", [CategoryEnum.TEXT_TO_SPEECH], None, True),
+        ("qwen2_5_omni", [CategoryEnum.LLM], None, True),
+        ("mammoth_moda2", [CategoryEnum.IMAGE], None, True),
+        ("bagel", [CategoryEnum.IMAGE], None, False),
+        ("glm_image", [CategoryEnum.IMAGE], None, False),
+        ("wan2_2", [CategoryEnum.VIDEO], None, False),
+        (
+            "qwen3_tts",
+            [CategoryEnum.TEXT_TO_SPEECH],
+            {"GPUSTACK_MODEL_VRAM_CLAIM": str(12 * 1024**3)},
+            False,
+        ),
+    ],
+)
+def test_plan_is_fraction_capped(profile_key, categories, env, expected_capped):
+    """Only plans where every active stage has a card-fraction cap enforce budget."""
+    profiles = load_omni_profiles()
+    profile = profiles[profile_key]
+    model = _make_omni_model(f"org/{profile_key}", categories=categories, env=env)
+    plan = resolve_omni_memory_plan(model, profile=profile)
+    assert plan.is_fraction_capped is expected_capped

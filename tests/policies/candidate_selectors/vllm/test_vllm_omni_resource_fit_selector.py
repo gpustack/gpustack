@@ -179,21 +179,37 @@ async def test_qwen3_tts_claims_stage_fraction_on_32g_card(config):
 
 
 @pytest.mark.asyncio
-async def test_qwen3_tts_respects_weight_floor_on_small_gpu(config):
-    """On a small GPU where 60% of card is below weight estimate, weight floor wins."""
-    worker = _make_worker(1, "worker-8g", [8 * GiB])
-    model = _make_model(
-        "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
-        [CategoryEnum.TEXT_TO_SPEECH],
-    )
-    weight_claim = int(5.61 * GiB)
+@pytest.mark.parametrize(
+    "repo_id,card_gib,weight_gib,expect_fit",
+    [
+        ("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", 16, 11.21, False),
+        ("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", 24, 11.21, True),
+        ("Qwen/Qwen3-TTS-12Hz-0.6B-Base", 16, 5.61, True),
+        ("Qwen/Qwen3-TTS-12Hz-0.6B-Base", 8, 5.61, False),
+    ],
+)
+async def test_qwen3_tts_enforces_stage_budget_against_vram_claim(
+    config, repo_id, card_gib, weight_gib, expect_fit
+):
+    """Admission requires the 60% stage VRAM budget to cover the model VRAM claim."""
+    worker = _make_worker(1, f"worker-{card_gib}g", [card_gib * GiB])
+    model = _make_model(repo_id, [CategoryEnum.TEXT_TO_SPEECH])
+    weight_claim = int(weight_gib * GiB)
 
-    _, candidates = await _run_omni_selector(
+    selector, candidates = await _run_omni_selector(
         config, model, [worker], weight_vram=weight_claim
     )
 
-    assert len(candidates) == 1
-    assert candidates[0].computed_resource_claim.vram == {0: weight_claim}
+    if expect_fit:
+        assert len(candidates) == 1
+        assert candidates[0].computed_resource_claim.vram == {
+            0: int(card_gib * GiB * 0.6)
+        }
+    else:
+        assert candidates == []
+        combined = " ".join(selector.get_messages())
+        assert "stage utilization" in combined
+        assert "--stage-overrides" in combined
 
 
 @pytest.mark.asyncio
@@ -1968,3 +1984,156 @@ async def test_estimate_diffusion_model_vram_propagates_timeout_and_avoids_dupli
     )
     await policy_utils.estimate_diffusion_model_vram(local_model, None, [])
     assert rpc_calls == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "card_sizes,override_json,expected_indexes,expected_vram",
+    [
+        (
+            [16 * GiB],
+            '{"0": {"gpu_memory_utilization": 0.55}, "1": {"gpu_memory_utilization": 0.2}}',
+            [0],
+            {0: int(16 * GiB * 0.75)},
+        ),
+        (
+            [16 * GiB, 16 * GiB],
+            '{"0": {"devices": "0", "gpu_memory_utilization": 0.6}, '
+            '"1": {"devices": "1", "gpu_memory_utilization": 0.3}}',
+            [0, 1],
+            {0: int(16 * GiB * 0.6), 1: int(16 * GiB * 0.3)},
+        ),
+    ],
+)
+async def test_qwen3_tts_stage_overrides_satisfy_budget_on_16g_gpus(
+    config, card_sizes, override_json, expected_indexes, expected_vram
+):
+    """Asymmetric or split-GPU --stage-overrides admit 1.7B TTS on 16 GiB GPUs."""
+    worker = _make_worker(1, "worker-16g", card_sizes)
+    model = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni", f"--stage-overrides={override_json}"],
+    )
+
+    _, candidates = await _run_omni_selector(
+        config, model, [worker], weight_vram=int(11.21 * GiB)
+    )
+
+    assert len(candidates) == 1
+    assert candidates[0].gpu_indexes == expected_indexes
+    assert candidates[0].computed_resource_claim.vram == expected_vram
+
+
+@pytest.mark.asyncio
+async def test_qwen3_tts_flat_gmu_overcommit_message_guides_to_stage_overrides(config):
+    """Multi-stage >100% rejection explains flat --gpu-memory-utilization expansion."""
+    worker = _make_worker(1, "worker-16g", [16 * GiB])
+    model = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni", "--gpu-memory-utilization=0.8"],
+    )
+
+    selector, candidates = await _run_omni_selector(
+        config, model, [worker], weight_vram=int(11.21 * GiB)
+    )
+
+    assert candidates == []
+    combined = " ".join(selector.get_messages())
+    assert "exceeds 100% VRAM utilization" in combined
+    assert "Flat --gpu-memory-utilization applies to each stage" in combined
+    assert "--stage-overrides" in combined
+    assert "of total VRAM" not in combined
+
+
+@pytest.mark.asyncio
+async def test_qwen3_tts_manual_selection_marks_stage_budget_shortfall_as_overcommit(
+    config,
+):
+    """Manual selection with insufficient stage budget warns for 1 replica and rejects >1."""
+    worker = _make_worker(1, "worker-16g", [16 * GiB])
+    single = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        gpu_ids=["worker-16g:cuda:0"],
+        replicas=1,
+    )
+
+    sel_single, cands_single = await _run_omni_selector(
+        config, single, [worker], weight_vram=int(11.21 * GiB)
+    )
+    assert len(cands_single) == 1
+    assert cands_single[0].overcommit is True
+    combined = " ".join(sel_single.get_messages())
+    assert "stage utilization" in combined
+    assert "--stage-overrides" in combined
+
+    multi = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        gpu_ids=["worker-16g:cuda:0"],
+        replicas=2,
+    )
+    _, cands_multi = await _run_omni_selector(
+        config, multi, [worker], weight_vram=int(11.21 * GiB)
+    )
+    assert cands_multi == []
+
+
+@pytest.mark.asyncio
+async def test_multi_gpu_stage_budget_rejects_under_budget_and_picks_fitting_pair(
+    config,
+):
+    """Multi-GPU fraction-capped profiles enforce aggregate budget across selected GPUs."""
+    model = _make_model("Qwen/Qwen2.5-Omni-7B", [CategoryEnum.LLM])
+    pretrained = SimpleNamespace(
+        model_type="qwen2_5_omni",
+        architectures=["Qwen2_5OmniForConditionalGeneration"],
+    )
+
+    # 2x8 GiB gives 0.95*8 + 0.8*8 = 14.0 GiB < 16 GiB claim -> rejected
+    worker_small = _make_worker(1, "worker-2x8g", [8 * GiB, 8 * GiB])
+    sel_small, cands_small = await _run_omni_selector(
+        config,
+        model,
+        [worker_small],
+        weight_vram=16 * GiB,
+        pretrained_config=pretrained,
+    )
+    assert cands_small == []
+    assert "stage utilization" in " ".join(sel_small.get_messages())
+
+    # Mixed-size worker (8 GiB, 16 GiB, 16 GiB): GPUs 1+2 meet 16 GiB budget (28 GiB).
+    worker_mixed = _make_worker(2, "worker-mixed", [8 * GiB, 16 * GiB, 16 * GiB])
+    _, cands_mixed = await _run_omni_selector(
+        config,
+        model,
+        [worker_mixed],
+        weight_vram=24 * GiB,
+        pretrained_config=pretrained,
+    )
+    assert len(cands_mixed) == 1
+    assert cands_mixed[0].gpu_indexes == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_hybrid_ar_diffusion_profile_is_not_rejected_by_llm_fraction_alone(
+    config,
+):
+    """Co-located unbounded diffusion stage keeps weight-floor admission on the card."""
+    worker = _make_worker(1, "worker-24g", [24 * GiB])
+    model = _make_model("ByteDance-Seed/BAGEL-7B-MoT", [CategoryEnum.IMAGE])
+    pretrained = SimpleNamespace(model_type="bagel")
+
+    # BAGEL has stage 0 llm (0.48) + stage 1 diffusion (None) on GPU 0.
+    # 0.48 * 24 = 11.52 GiB < 14 GiB total weight, but diffusion allocates outside LLM.
+    _, candidates = await _run_omni_selector(
+        config,
+        model,
+        [worker],
+        weight_vram=14 * GiB,
+        pretrained_config=pretrained,
+    )
+    assert len(candidates) == 1
+    assert candidates[0].computed_resource_claim.vram == {0: 14 * GiB}

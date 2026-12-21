@@ -131,6 +131,7 @@ class ResolvedOmniMemoryPlan:
     stage_count: int = 1
     has_explicit_topology: bool = False
     active_slots: Tuple[bool, ...] = ()
+    has_unbounded_stage: bool = False
 
     @property
     def required_gpus(self) -> int:
@@ -149,6 +150,11 @@ class ResolvedOmniMemoryPlan:
     @property
     def uses_card_fraction(self) -> bool:
         return any(f > 0 for f in self.slot_fractions)
+
+    @property
+    def is_fraction_capped(self) -> bool:
+        """Whether every active stage is bounded by a whole-card utilization cap."""
+        return self.uses_card_fraction and not self.has_unbounded_stage
 
     @property
     def has_overcommitted_slot(self) -> bool:
@@ -690,6 +696,7 @@ def _modality_default_plan(model: Model) -> ResolvedOmniMemoryPlan:
             source="modality-default:diffusion",
             stage_count=1,
             has_explicit_topology=False,
+            has_unbounded_stage=True,
         )
     return ResolvedOmniMemoryPlan(
         slot_fractions=(DEFAULT_OMNI_LLM_GPU_MEMORY_UTILIZATION,),
@@ -736,6 +743,7 @@ def _aggregate_stage_slots(
 ) -> ResolvedOmniMemoryPlan:
     slot_totals: Dict[str, float] = {}
     has_diffusion = False
+    has_unbounded = False
 
     for stage in stages:
         stype = stage.get("type", "llm")
@@ -743,6 +751,8 @@ def _aggregate_stage_slots(
         gmu = stage.get("gpu_memory_utilization")
         if stype == "diffusion":
             has_diffusion = True
+            if gmu is None:
+                has_unbounded = True
             frac = float(gmu) if gmu is not None else 0.0
         else:
             frac = float(gmu) if gmu is not None else _VLLM_STAGE_DEFAULT_GMU
@@ -757,6 +767,7 @@ def _aggregate_stage_slots(
             stage_count=len(stages),
             has_explicit_topology=has_explicit_topology,
             active_slots=(True,),
+            has_unbounded_stage=has_unbounded,
         )
 
     fractions, active = _build_logical_slots(slot_totals)
@@ -767,6 +778,7 @@ def _aggregate_stage_slots(
         stage_count=len(stages),
         has_explicit_topology=has_explicit_topology,
         active_slots=active,
+        has_unbounded_stage=has_unbounded,
     )
 
 
@@ -1118,6 +1130,7 @@ def resolve_omni_memory_plan(
             stage_count=plan.stage_count,
             has_explicit_topology=False,
             active_slots=plan.active_slot_flags,
+            has_unbounded_stage=plan.has_unbounded_stage,
         )
     if has_env_claim and not overridden_sids and flat_gmu is None:
         return ResolvedOmniMemoryPlan(
