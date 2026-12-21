@@ -78,6 +78,7 @@ from gpustack.schemas.models import (
     BackendEnum,
     canonical_builtin_backend_name,
     canonicalize_changed_role_backends,
+    canonicalize_model_backend_names,
     get_backend,
     get_backend_family,
     get_engine_version,
@@ -2908,12 +2909,13 @@ async def _prepare_import_pd_plan(
     ):
         return None
     if request.versioned_pd and request.dry_run:
+        resolution_input = canonicalize_model_backend_names(deployment)
         resolve_options = {"stored": stored} if stored is not None else {}
         resolution = await load_pd_deployment_resolution(
             session,
-            deployment,
+            resolution_input,
             owner_principal_id=owner_id,
-            cluster_id=deployment.cluster_id,
+            cluster_id=resolution_input.cluster_id,
             **resolve_options,
         )
         entry.pd_preview = resolution
@@ -2923,13 +2925,13 @@ async def _prepare_import_pd_plan(
             )
 
             target_cluster = (
-                await Cluster.one_by_id(session, deployment.cluster_id)
-                if deployment.cluster_id is not None
+                await Cluster.one_by_id(session, resolution_input.cluster_id)
+                if resolution_input.cluster_id is not None
                 else None
             )
             apply_pd_resolution_volume_mount_validation(
                 resolution,
-                deployment,
+                resolution_input,
                 cluster=target_cluster,
                 require_cluster=True,
             )
@@ -2937,10 +2939,10 @@ async def _prepare_import_pd_plan(
         if resolution.can_commit:
             resolution.commit_context = await pd_commit_context(session, stored)
             resolution.preview_token = prepare_pd_preview_token(
-                deployment,
+                resolution_input,
                 resolution.plan,
                 owner_principal_id=owner_id,
-                cluster_id=deployment.cluster_id,
+                cluster_id=resolution_input.cluster_id,
                 model_id=stored.id if stored else None,
                 context=resolution.commit_context,
                 resolution=resolution,
