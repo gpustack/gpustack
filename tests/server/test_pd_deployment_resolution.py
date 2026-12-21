@@ -316,6 +316,57 @@ def test_worker_requires_reported_execution_schema_and_role_platform():
     assert [reason.role for reason in result.reasons] == ['router']
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'worker_version, schemas, router_version, expected_error',
+    [
+        ('v0.0.0', [], None, 'worker_unconfirmed'),
+        ('v2.3.1', [1], None, 'worker_unconfirmed'),
+        ('v0.0.0', [1], '9.9.9', 'router_catalog_image_unavailable'),
+        ('v0.0.0', [1], None, None),
+    ],
+)
+async def test_router_preview_distinguishes_worker_and_image_compatibility(
+    monkeypatch, worker_version, schemas, router_version, expected_error
+):
+    from gpustack.schemas.workers import KernelInfo
+    from gpustack.server.pd import mode_resolver
+    from tests.fixtures.workers.fixtures import linux_nvidia_22_H100_80gx8
+    from tests.pd_role_catalog import role_catalog
+
+    monkeypatch.setattr(mode_resolver, '__version__', 'v0.0.0')
+    worker = linux_nvidia_22_H100_80gx8()
+    worker.worker_version = worker_version
+    worker.status.kernel = KernelInfo(name='Linux', architecture='x86_64')
+    worker.status.pd_execution_versions = schemas
+    context = mode_resolver.PDResolutionContext(
+        workers_by_cluster={1: [worker]},
+        backends_by_scope={},
+        overrides=[],
+        role_catalog=role_catalog(),
+    )
+    result = await mode_resolver.load_pd_deployment_resolution(
+        None,
+        deployment(backend='vLLM Router', backend_version=router_version),
+        owner_principal_id=1,
+        cluster_id=1,
+        resolution_context=context,
+        skip_remote_probes=True,
+    )
+
+    if expected_error is None:
+        assert result.plan is not None, result.reasons
+        assert result.plan.roles['router'].artifact.platform == 'linux/amd64'
+        return
+    assert result.status == 'mismatch'
+    assert result.plan is None
+    reason = result.reasons[0]
+    assert (reason.code, reason.role) == (expected_error, 'router')
+    if expected_error == 'worker_unconfirmed':
+        assert reason.setting is None
+    assert result.candidates[0].reasons[0] == reason
+
+
 def test_preview_suppression_preserves_user_values_and_catalog_defaults():
     from gpustack.schemas.pd_mode_resolution import PDImageArtifact
     from gpustack.schemas.role_images import RoleImageCatalog
