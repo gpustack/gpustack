@@ -12,6 +12,7 @@ from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.server.worker_allocated_cache import (
     get_worker_vram_allocated,
+    get_workers_vram_allocated,
     vram_allocated_for_index,
 )
 from gpustack.schemas.gpu_devices import (
@@ -93,10 +94,9 @@ async def get_gpus(
             extra_conditions=extra_conditions,
             order_by=params.order_by,
         )
-        vram_by_worker = {
-            worker_id: await _lookup_vram_allocated(worker_id)
-            for worker_id in {device.worker_id for device in paginated.items}
-        }
+        vram_by_worker = await get_workers_vram_allocated(
+            device.worker_id for device in paginated.items
+        )
         items = [
             to_gpu_device_public(device, vram_by_worker[device.worker_id])
             for device in paginated.items
