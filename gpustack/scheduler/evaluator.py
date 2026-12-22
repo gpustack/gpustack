@@ -1129,12 +1129,8 @@ async def _resolve_placed_launch_extra_args(
 ) -> Optional[List[str]]:
     """Render entrypoint and run_command args ahead of user backend_parameters."""
     template = await _load_launch_template(session, effective, role_name=role_name)
-    launch_args, resolvable = _render_launch_args(template, effective, candidate)
-    if not resolvable:
-        return None
-    tail_len = len(template.backend_parameters)
-    extra_args = launch_args[:-tail_len] if tail_len else launch_args
-    return extra_args or None
+    extra_args, resolvable = _render_launch_command(template, effective, candidate)
+    return extra_args if resolvable and extra_args else None
 
 
 def _placed_vllm_local_cache_checks(
@@ -3126,12 +3122,12 @@ async def _load_launch_template(
     )
 
 
-def _render_launch_args(
+def _render_launch_command(
     template: _ResolvedLaunchTemplate,
     spec: ModelSpecBase,
     candidate: Optional[ModelInstanceScheduleCandidate] = None,
 ) -> Tuple[List[str], bool]:
-    """Render ``template`` for ``candidate`` in worker launch order."""
+    """Render the entrypoint and command before user backend parameters."""
     if candidate is not None:
         raw_gpu_indexes = getattr(candidate, "gpu_indexes", None)
         if raw_gpu_indexes:
@@ -3170,7 +3166,8 @@ def _render_launch_args(
         rendered_token = render_template(token, variables, context="entrypoint") or ""
         if _has_unresolved_command_placeholders(rendered_token):
             resolvable = False
-        rendered_entrypoint.extend(split_command_arguments(rendered_token))
+        # The backend definition already split the entrypoint into argv.
+        rendered_entrypoint.append(rendered_token)
 
     command_args: List[str] = []
     if template.run_command:
@@ -3181,10 +3178,17 @@ def _render_launch_args(
             resolvable = False
         command_args = split_command_arguments(rendered_cmd)
 
-    return (
-        rendered_entrypoint + command_args + list(template.backend_parameters),
-        resolvable,
-    )
+    return rendered_entrypoint + command_args, resolvable
+
+
+def _render_launch_args(
+    template: _ResolvedLaunchTemplate,
+    spec: ModelSpecBase,
+    candidate: Optional[ModelInstanceScheduleCandidate] = None,
+) -> Tuple[List[str], bool]:
+    """Build argv in launch order. Only stored parameters can contain packed flags."""
+    argv, resolvable = _render_launch_command(template, spec, candidate)
+    return argv + flatten_to_argv(template.backend_parameters), resolvable
 
 
 _ContextLengthEntry = Tuple[
@@ -3248,7 +3252,7 @@ async def _collect_role_context_length_entries(
                 effective, role_family, launch_args=role_args
             ):
                 return None, [], False
-            if has_explicit_context_length(role_args, role_family):
+            if has_explicit_context_length(role_args, role_family, tokenized=True):
                 any_explicit = True
             entries.append(
                 (effective, role_family, role_candidate, template, role_args)
@@ -3284,7 +3288,7 @@ async def _collect_context_length_entries(
             return None, [], True
         if not is_context_length_applicable(model, family, launch_args=launch_args):
             return None, [], False
-        if has_explicit_context_length(launch_args, family):
+        if has_explicit_context_length(launch_args, family, tokenized=True):
             any_explicit = True
         entries.append((model, family, cand, template, launch_args))
     param_name = get_context_length_param_name(family)
@@ -3327,10 +3331,11 @@ def _recommend_from_entries(
                 workers=workers,
                 executor_parameters=getattr(spec, "backend_parameters", None),
                 is_llm=is_llm_model(spec),
+                tokenized=True,
             )
         else:
             avail_kv, tp, pp = None, 1, 1
-        kv_dtype = resolve_kv_cache_dtype_from_parameters(launch_args)
+        kv_dtype = resolve_kv_cache_dtype_from_parameters(launch_args, tokenized=True)
         value = recommend_context_length(
             cfg,
             available_kv_bytes_per_gpu=avail_kv,
@@ -3341,6 +3346,7 @@ def _recommend_from_entries(
             backend_family=family,
             env=effective_env,
             backend_parameters=launch_args,
+            tokenized=True,
         )
         if value is None:
             return None
@@ -3399,7 +3405,7 @@ async def _apply_context_length_evaluation(
                 or not is_context_length_applicable(
                     model, family, launch_args=cand_args
                 )
-                or has_explicit_context_length(cand_args, family)
+                or has_explicit_context_length(cand_args, family, tokenized=True)
             ):
                 return True
             rec = _recommend_from_entries(
@@ -3419,7 +3425,7 @@ async def _apply_context_length_evaluation(
                     or not is_context_length_applicable(
                         model, family, launch_args=cand_args
                     )
-                    or has_explicit_context_length(cand_args, family)
+                    or has_explicit_context_length(cand_args, family, tokenized=True)
                 ):
                     return
                 sim_entries.append((model, family, cand, template, cand_args))

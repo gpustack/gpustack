@@ -23,6 +23,7 @@ from gpustack.utils.context_length import (
     has_explicit_context_length,
     is_context_length_applicable,
     recommend_context_length,
+    resolve_candidate_parallelism,
     resolve_kv_cache_dtype_from_parameters,
 )
 from gpustack.utils.model_config import safe_pretrained_config_from_dict
@@ -1220,6 +1221,39 @@ def test_hybrid_disable_flags_follow_last_wins_semantics():
         estimate_request_kv_cache_bytes_per_gpu(
             hybrid,
             seq_len,
+            backend_family=BackendEnum.VLLM,
+            backend_parameters=["--response-role=a --disable-hybrid-kv-cache-manager"],
+            tokenized=True,
+        )
+        == swa_kv
+    )
+    # A separate value remains one token even if it contains a flag name.
+    assert (
+        estimate_request_kv_cache_bytes_per_gpu(
+            hybrid,
+            seq_len,
+            backend_family=BackendEnum.VLLM,
+            backend_parameters=[
+                "--response-role",
+                "a --disable-hybrid-kv-cache-manager",
+            ],
+        )
+        == swa_kv
+    )
+    # A line continuation within a packed parameter introduces a real flag.
+    assert (
+        estimate_request_kv_cache_bytes_per_gpu(
+            hybrid,
+            seq_len,
+            backend_family=BackendEnum.VLLM,
+            backend_parameters=["--tp 2 \\\n--disable-hybrid-kv-cache-manager"],
+        )
+        == full_kv
+    )
+    assert (
+        estimate_request_kv_cache_bytes_per_gpu(
+            hybrid,
+            seq_len,
             backend_family=BackendEnum.SGLANG,
             backend_parameters=[
                 "--disable-hybrid-swa-memory=true",
@@ -1317,6 +1351,17 @@ def test_is_context_length_applicable_detects_omni_in_run_command():
         run_command="vllm serve {{model_path}} --omni",
     )
     assert is_context_length_applicable(omni_with_categories, BackendEnum.VLLM) is False
+
+
+def test_context_applicability_splits_only_stored_parameters():
+    model = SimpleNamespace(
+        categories=None,
+        run_command='{{model_path}} --response-role="a --config demo"',
+        backend_parameters=None,
+    )
+    assert is_context_length_applicable(model, BackendEnum.VLLM)
+    model.backend_parameters = ["--config /etc/vllm.yaml"]
+    assert not is_context_length_applicable(model, BackendEnum.VLLM)
 
 
 def test_vllm_kv_cache_memory_bytes_caps_available_kv_budget():
@@ -1595,6 +1640,24 @@ def test_vllm_managed_lb_and_executor_params_match_worker_parallelism():
     )
     assert (tp_exec, pp_exec) == (1, 1)
     assert abs(avail_exec - expected_full_weight) < 1024
+
+
+@pytest.mark.parametrize(
+    "executor_params,expected_pp",
+    [(None, 1), (["--distributed-executor-backend ray"], 2)],
+)
+def test_executor_selection_keeps_rendered_values_intact(executor_params, expected_pp):
+    tp, pp, _ = resolve_candidate_parallelism(
+        ["--response-role=a --distributed-executor-backend=ray"],
+        BackendEnum.VLLM,
+        num_gpus=2,
+        per_node_gpus=[1, 1],
+        backend=BackendEnum.VLLM,
+        image_name="vllm/vllm-openai:v0.18.0",
+        executor_parameters=executor_params,
+        tokenized=True,
+    )
+    assert (tp, pp) == (1, expected_pp)
 
 
 @pytest.mark.parametrize(
