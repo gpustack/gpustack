@@ -728,10 +728,12 @@ def mcp_header_transformer_plugin(
 
     ``defaultConfigDisable`` keeps the plugin off every route it has no rule
     for, so the model routes' own transformer and every unrelated tenant are
-    untouched. Higress runs same-phase WasmPlugins in descending priority
-    order, so priority 350 places it after ext-auth (360) in the same AUTHN
-    phase: the caller's key is authenticated and stripped before the upstream
-    credential is added.
+    untouched. Higress applies same-phase plugins by descending priority, and
+    ``UNSPECIFIED_PHASE`` runs after AUTHN/AUTHZ by phase -- the stage where
+    ai-proxy already swaps the caller credential for the provider credential,
+    so this does the same job for MCP routes. Priority 110 keeps it one step
+    ahead of ai-proxy (100), making the order deterministic and putting the
+    upstream credential in place before the forwarding plugin runs.
     """
     return WasmPluginSpec(
         defaultConfigDisable=True,
@@ -744,8 +746,8 @@ def mcp_header_transformer_plugin(
             )
             for ingress_name, req_rules in rules
         ],
-        phase="AUTHN",
-        priority=350,
+        phase="UNSPECIFIED_PHASE",
+        priority=110,
         **plugin_spec_overrides("transformer", cfg=cfg),
     )
 
