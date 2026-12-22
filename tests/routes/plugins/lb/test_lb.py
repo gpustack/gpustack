@@ -1702,6 +1702,14 @@ class TestMapperPathSuffixes:
 
         assert "/v1/videos/sync" in mapper_enable_on_path_suffixes
 
+    @pytest.mark.parametrize("path", ["/tokenize", "/detokenize"])
+    def test_tokenize_routes_are_mapped(self, path):
+        # The bare worker-root spelling reaches the mapper too, so an alias
+        # in body.model is rewritten before the request is forwarded.
+        from gpustack.routes.plugins.lb.gateway import mapper_enable_on_path_suffixes
+
+        assert path in mapper_enable_on_path_suffixes
+
     def test_context_role_carries_the_suffix_list(self, monkeypatch):
         from gpustack.routes.plugins.lb.gateway import (
             _lb_gateway_entries,

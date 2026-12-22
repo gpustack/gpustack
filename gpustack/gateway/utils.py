@@ -883,6 +883,7 @@ class RoutePrefix:
     prefixes: List[str]
     support_legacy: bool = False
     additional_versions: Optional[List[str]] = None
+    strip_version: bool = False
 
     def flattened_prefixes(self) -> List[str]:
         versioned_prefixes = ["/v1"]
@@ -894,6 +895,8 @@ class RoutePrefix:
         for versioned_prefix in versioned_prefixes:
             for prefix in self.prefixes:
                 flattened.append(f"{versioned_prefix}{prefix}")
+        if self.strip_version:
+            flattened.extend(self.prefixes)
         return flattened
 
     def regex_prefixes(self) -> List[str]:
@@ -909,6 +912,10 @@ class RoutePrefix:
         /compatible-api/v1/reranks), while characters matched outside the
         groups would be dropped by the /$1$3 substitution.
         """
+        if self.strip_version:
+            return [
+                f"/()(?:v1)?(/)?({prefix.lstrip('/')}.*)" for prefix in self.prefixes
+            ]
         versioned_prefixes = [f"/(v1){'(-openai)?' if self.support_legacy else '()'}"]
         if self.additional_versions:
             versioned_prefixes.extend(
@@ -975,6 +982,9 @@ openai_model_prefixes: List[RoutePrefix] = [
     # optional), so model-name resolution applies, and ai-proxy passes
     # the body and the typed-answers response through untouched.
     RoutePrefix(["/systemone"]),
+    # vLLM serves these helpers at the worker root. strip_version keeps both
+    # the versioned and bare spellings routable and rewrites them to that root.
+    RoutePrefix(["/tokenize", "/detokenize"], strip_version=True),
 ]
 
 anthropic_model_exact: List[RoutePrefix] = [
