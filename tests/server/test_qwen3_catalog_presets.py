@@ -36,10 +36,20 @@ def model_sets(request):
         "Qwen3-8B",
         "Qwen3-14B",
         "Qwen3-32B",
+        "Qwen3-30B-A3B-Thinking-2507",
+        "Qwen3-235B-A22B-Thinking-2507",
     ],
 )
-def test_qwen3_vllm_presets_use_qwen3_reasoning_parser(model_sets, model_name):
+def test_qwen3_presets_use_qwen3_reasoning_parser(model_sets, model_name):
     model_set = model_sets[model_name]
+    specs = [spec for spec in model_set.specs if spec.backend in ("vLLM", "SGLang")]
+    assert specs
+    for spec in specs:
+        assert find_parameter(spec.backend_parameters, ["reasoning-parser"]) == "qwen3"
+
+
+def test_falcon_h1r_preset_uses_qwen3_reasoning_parser(model_sets):
+    model_set = model_sets["Falcon-H1R-7B"]
     specs = [spec for spec in model_set.specs if spec.backend == "vLLM"]
     assert specs
     for spec in specs:

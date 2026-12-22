@@ -115,7 +115,7 @@ model_sets:
       huggingface_repo_id: tiiuae/Falcon-H1R-7B
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --max-model-len=65536
 - name: Qwen3-14B
   description: Qwen3 is a family of large language models in Qwen series, offering a comprehensive suite of dense and mixture-of-experts (MoE) models. Built upon extensive training, Qwen3 delivers groundbreaking advancements in reasoning, instruction-following, agent capabilities, and multilingual support.
@@ -339,7 +339,7 @@ model_sets:
       huggingface_repo_id: Qwen/Qwen3-30B-A3B-Thinking-2507-FP8
       backend: SGLang
       backend_parameters:
-        - --reasoning-parser=deepseek-r1
+        - --reasoning-parser=qwen3
         - --tool-call-parser=qwen
         - --context-length=32768
     - mode: throughput
@@ -351,7 +351,7 @@ model_sets:
       huggingface_repo_id: Qwen/Qwen3-30B-A3B-Thinking-2507-FP8
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --tool-call-parser=hermes
         - --enable-auto-tool-choice
         - --max-model-len=32768
@@ -361,7 +361,7 @@ model_sets:
       huggingface_repo_id: Qwen/Qwen3-30B-A3B-Thinking-2507
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --tool-call-parser=hermes
         - --enable-auto-tool-choice
         - --max-model-len=32768
@@ -555,7 +555,7 @@ model_sets:
       huggingface_repo_id: Qwen/Qwen3-235B-A22B-Thinking-2507-FP8
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --tool-call-parser=hermes
         - --enable-auto-tool-choice
         - --max-model-len=65536
@@ -565,7 +565,7 @@ model_sets:
       huggingface_repo_id: Qwen/Qwen3-235B-A22B-Thinking-2507
       backend: vLLM
       backend_parameters:
-        - --reasoning-parser=deepseek_r1
+        - --reasoning-parser=qwen3
         - --tool-call-parser=hermes
         - --enable-auto-tool-choice
         - --max-model-len=65536
