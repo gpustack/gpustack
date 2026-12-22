@@ -388,6 +388,76 @@ async def test_create_stores_the_version_an_omitted_one_resolved_to(monkeypatch)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "devices,expected_version",
+    [
+        ([SimpleNamespace(type="cuda", arch_family=None)], "0.5.7"),
+        ([SimpleNamespace(type="cann", arch_family="Ascend910B")], "0.5.9"),
+        ([SimpleNamespace(type="cann", arch_family="Ascend910_93")], "0.5.9"),
+    ],
+)
+async def test_create_resolves_omitted_version_per_cluster_runtime(
+    monkeypatch, devices, expected_version
+):
+    """When a provider's accelerator families sit on different package
+    versions, omitting provider_version pins the newest version compatible
+    with the target cluster's workers."""
+    cluster_worker = SimpleNamespace(
+        id=5,
+        name="w1",
+        deleted_at=None,
+        cluster_id=1,
+        labels={},
+        system_reserved=None,
+        status=SimpleNamespace(
+            gpu_devices=devices,
+            memory=SimpleNamespace(total=64 * 1024**3),
+        ),
+    )
+    _patch_create_prereqs(monkeypatch, worker=cluster_worker)
+    provider = CacheProvider(
+        name="LMCache",
+        topology="per_node",
+        runner_dependency="lmcache",
+        default_version="0.5.9",
+        versions={
+            "0.5.7": CacheProviderVersionConfig(
+                runtime_images={
+                    "cuda": {"13.2": "gpustack/runner:cuda13.2-vllm0.35.0"},
+                    "cpu": {"13.2": "gpustack/runner:cuda13.2-vllm0.35.0"},
+                }
+            ),
+            "0.5.9": CacheProviderVersionConfig(
+                runtime_images={
+                    "cann-910b": {"9.3": "gpustack/runner:cann9.3-910b-vllm0.34.0"},
+                    "cann-a3": {"9.3": "gpustack/runner:cann9.3-a3-vllm0.34.0"},
+                }
+            ),
+        },
+        fields=[CacheProviderField(name="ram_size", type="number", required=True)],
+    )
+    _patch_provider(monkeypatch, provider)
+    monkeypatch.setattr(
+        cache_services_route.Worker,
+        "all_by_fields",
+        AsyncMock(return_value=[cluster_worker]),
+    )
+    monkeypatch.setattr(
+        cache_services_route.CacheService,
+        "create",
+        AsyncMock(side_effect=lambda session, source: SimpleNamespace(**source)),
+    )
+
+    created = await cache_services_route.create_cache_service(
+        session=MagicMock(),
+        ctx=_user_ctx(),
+        cache_service_in=_managed_create(worker_id=None),
+    )
+
+    assert created.provider_version == expected_version
+
+
+@pytest.mark.asyncio
 async def test_update_without_a_version_leaves_the_pinned_one(monkeypatch):
     """An edit carries the fields it changes, so an absent version means
     unchanged. Resolving one here would write today's default over what the

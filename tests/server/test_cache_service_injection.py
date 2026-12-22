@@ -179,6 +179,50 @@ async def test_resolve_injects_for_running_managed_instance():
 
 
 @pytest.mark.asyncio
+async def test_resolve_injects_cann_vllm_with_grpc_and_legacy_ipc():
+    """CANN vLLM workers >= 0.34.0 receive gRPC transport and
+    lmcache.mp.use_vmm_api=false; older versions degrade cleanly."""
+    cann_worker = SimpleNamespace(
+        id=2,
+        ip="10.0.0.5",
+        deleted_at=None,
+        status=SimpleNamespace(gpu_devices=[SimpleNamespace(type="cann")]),
+    )
+    model = shared_cache_model()
+    model.backend_version = "0.34.0"
+    with patch_lookups(managed_cache_service(provider_version="0.5.9")):
+        snapshot = await resolve_instance_cache_config(
+            MagicMock(), model, worker=cann_worker
+        )
+
+    assert snapshot is not None
+    assert snapshot.injected is True
+    assert snapshot.env == {"PYTHONHASHSEED": "0"}
+    assert snapshot.args[0] == "--kv-transfer-config"
+    assert json.loads(snapshot.args[1]) == {
+        "kv_connector": "LMCacheMPConnector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "lmcache.mp.host": "grpc://10.0.0.5",
+            "lmcache.mp.port": 9000,
+            "lmcache.mp.mp_transfer_mode": "auto",
+            "lmcache.mp.use_vmm_api": False,
+        },
+    }
+    assert snapshot.args[2:] == ["--shutdown-timeout", "20"]
+
+    older = shared_cache_model()
+    older.backend_version = "0.32.0"
+    with patch_lookups(managed_cache_service(provider_version="0.5.9")):
+        degraded = await resolve_instance_cache_config(
+            MagicMock(), older, worker=cann_worker
+        )
+    assert degraded is not None
+    assert degraded.injected is False
+    assert ">=0.34.0" in degraded.reason
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "family,version,shared_argument",
     [

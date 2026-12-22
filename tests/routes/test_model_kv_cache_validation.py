@@ -1119,3 +1119,52 @@ async def test_cache_floor_waiver_never_grants_access_to_a_foreign_service(monke
         await models_route.validate_shared_kv_cache(
             MagicMock(), model, OWNER_PRINCIPAL, 1
         )
+
+
+@pytest.mark.asyncio
+async def test_builtin_lmcache_allows_cann_vllm_0_34_and_rejects_older_or_sglang(
+    monkeypatch,
+):
+    from gpustack.server.cache_provider_catalog import asset_providers
+
+    lmcache = next(p for p in asset_providers() if p.name == "LMCache")
+    monkeypatch.setattr(
+        models_route.CacheService, "one_by_id", AsyncMock(return_value=_service())
+    )
+    monkeypatch.setattr(models_route, "get_cache_provider", _fake_lookup(lmcache))
+    monkeypatch.setattr(
+        models_route.Worker,
+        "all_by_fields",
+        AsyncMock(return_value=[_worker("cann")]),
+    )
+
+    await models_route.validate_shared_kv_cache(
+        MagicMock(),
+        _model_in(_shared_ext(), backend="vLLM", backend_version="0.34.0"),
+        OWNER_PRINCIPAL,
+        1,
+    )
+    await models_route.validate_shared_kv_cache(
+        MagicMock(),
+        _model_in(_shared_ext(), backend="vLLM", backend_version=None),
+        OWNER_PRINCIPAL,
+        1,
+    )
+
+    with pytest.raises(BadRequestException) as older_exc:
+        await models_route.validate_shared_kv_cache(
+            MagicMock(),
+            _model_in(_shared_ext(), backend="vLLM", backend_version="0.32.0"),
+            OWNER_PRINCIPAL,
+            1,
+        )
+    assert ">=0.34.0" in older_exc.value.message
+
+    with pytest.raises(BadRequestException) as sglang_exc:
+        await models_route.validate_shared_kv_cache(
+            MagicMock(),
+            _model_in(_shared_ext(), backend="SGLang", backend_version="1.0.0"),
+            OWNER_PRINCIPAL,
+            1,
+        )
+    assert "cann" in sglang_exc.value.message

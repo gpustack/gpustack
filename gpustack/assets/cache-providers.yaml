@@ -83,7 +83,11 @@
   # Held to what has been run: the wheel is in the ROCm images too, and
   # whether the engine attaches and the transfer path works there is not
   # something a probe can answer.
-  runner_frameworks: [cuda]
+  runner_frameworks: [cuda, cann]
+  # The managed server launch template uses the v0.5.2+ storage-manager
+  # argument group; older in-process wheels (such as 0.4.4 in legacy CANN
+  # images) lack those flags and are excluded from the derived release line.
+  runner_dependency_versions: ">=0.5.2"
   components:
     # Peer discovery for P2P: cache servers register with it and poll it
     # for peers. It holds no cache and no GPU — an in-memory registry,
@@ -570,6 +574,32 @@
           # the VRAM with the instance — best-effort: a lowered
           # termination grace (e.g. k8s terminationGracePeriodSeconds)
           # can still SIGKILL first. User parameters may override.
+          - "--shutdown-timeout"
+          - "20"
+    # Ascend NPU images ship LMCache >= 0.5.9 with LMCache-Ascend, where the
+    # MP server defaults to gRPC transport (tcp:// selects the deprecated ZMQ
+    # client) and vLLM rejects the connector's default VMM extensible KV cache
+    # path on NPU; setting lmcache.mp.use_vmm_api to false selects the
+    # supported IPC path.
+    - backend: vLLM
+      frameworks: [cann]
+      # Floor set by the first CANN vLLM runner release carrying the MP
+      # LMCache + LMCache-Ascend pair (v0.34.0 / vllm-ascend v0.34.0rc1).
+      versions: ">=0.34.0"
+      injection:
+        env:
+          PYTHONHASHSEED: "0"
+        locality_params:
+          node_local: { mp_transfer_mode: auto }
+        kv_transfer_config:
+          kv_connector: LMCacheMPConnector
+          kv_role: kv_both
+          kv_connector_extra_config:
+            lmcache.mp.host: "grpc://{{host}}"
+            lmcache.mp.port: "{{port}}"
+            lmcache.mp.mp_transfer_mode: "{{mp_transfer_mode}}"
+            lmcache.mp.use_vmm_api: false
+        args:
           - "--shutdown-timeout"
           - "20"
     # SGLang attaches through --enable-lmcache with a YAML config file
