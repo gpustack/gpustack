@@ -64,7 +64,7 @@ from gpustack.gateway.ext_auth import (
     ext_auth_reconcile_spec_diff,
     ext_auth_resource_name,
 )
-from gpustack.gateway.utils import ensure_wasm_plugin, route_ingress_names_for_plugins
+from gpustack.gateway.utils import ensure_wasm_plugin
 from gpustack.schemas.api_keys import ApiKey, PermissionScope
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.schemas.model_routes import AccessPolicyEnum, ModelRoute
@@ -84,18 +84,18 @@ logger = logging.getLogger(__name__)
 # Rendered sizes, measured against a real CR rather than estimated: a key entry
 # with a truncated digest (``"<16 hex ak>":{"digest":"s128$...","user_id":N}``)
 # came out at 112 bytes, ``"unrestricted":true`` adds about 20 more, and one
-# match rule (two ingress names plus the access policy) at 169. All are rounded
-# up here, and a refs entry is far smaller than a key entry, so sizing every
-# entry as a key entry that carries the flag errs toward leaving room -- which
-# is the direction that matters, since the cost of underestimating is a refused
-# write rather than a smaller table. The two policy values render to the same
-# width, so one rule size covers both. The key figure also covers a request
-# priority: ``"priority":2147483647`` is the widest it can render.
+# route id in the flattened policy lists (``"<13-digit id>",``) at 16. All are
+# rounded up here, and a refs entry is far smaller than a key entry, so sizing
+# every entry as a key entry that carries the flag errs toward leaving room --
+# which is the direction that matters, since the cost of underestimating is a
+# refused write rather than a smaller table. The key figure also covers a
+# request priority: ``"priority":2147483647`` is the widest it can render.
 KEY_ENTRY_BYTES = 160
-MATCH_RULE_BYTES = 170
+ROUTE_ID_BYTES = 16
 
 # The route policies whose authorization verdict the gateway can reproduce from
-# what it already holds, and so the only values that may reach a match rule.
+# what it already holds, and so the only values that may reach the route policy
+# lists.
 # PUBLIC first: the order is the order the budget serves them in, and the two
 # are not worth the same -- see :func:`split_cr_budget`.
 #
@@ -104,7 +104,7 @@ MATCH_RULE_BYTES = 170
 # authorization proper and stays on the server.
 SKIPPABLE_ROUTE_POLICIES = (AccessPolicyEnum.PUBLIC, AccessPolicyEnum.AUTHED)
 
-# The same order, as the wire values a rule carries, for sorting by.
+# The same order, as the wire values the policy lists group by, for sorting by.
 _POLICY_RANK = {
     policy.value: rank for rank, policy in enumerate(SKIPPABLE_ROUTE_POLICIES)
 }
@@ -115,22 +115,22 @@ _WATCH_RETRY_MAX_SECONDS = 30
 
 
 def split_cr_budget(budget: int, public_route_count: int) -> Tuple[int, int]:
-    """``(PUBLIC rules to keep, key entries that then fit)`` -- the first two
-    of the three claims on one budget.
+    """``(PUBLIC route ids to keep, key entries that then fit)`` -- the first
+    two of the three claims on one budget.
 
-    One budget rather than independent caps. The key tables and the match rules
-    share a single CR and therefore a single etcd object limit; capping them
-    separately means the sum can still overrun it, and overrunning it is not a
-    partial failure -- the write is refused, the tables freeze, and revocations
-    stop propagating.
+    One budget rather than independent caps. The key tables and the route
+    policy lists share a single CR and therefore a single etcd object limit;
+    capping them separately means the sum can still overrun it, and overrunning
+    it is not a partial failure -- the write is refused, the tables freeze, and
+    revocations stop propagating.
 
-    The order is **PUBLIC rules, then key entries, then AUTHED rules** (the
+    The order is **PUBLIC routes, then key entries, then AUTHED routes** (the
     third served by :func:`authed_rules_budget` from whatever the first two
-    leave). Serving *all* rules first, as this did when PUBLIC was the only
-    policy that got one, rested on there being orders of magnitude fewer routes
-    than keys. AUTHED is the default policy, so that premise is gone: at ~170
-    bytes a rule against the default 1.1 MB budget, 2000 routes cut the key
-    table by about 30% and ~6800 reduce it to nothing.
+    leave). Flattening the policies into id lists changed the arithmetic that
+    once made this order load-bearing: a ``matchRules`` entry cost ~170 bytes,
+    so 2000 routes cut the key table by about 30% and ~6800 reduced it to
+    nothing, while a route id now renders at 8-16 bytes and practically the
+    whole budget goes to keys. The order is kept for the one exception below.
 
     What settles the order is that the two overflows are not equivalent:
 
@@ -141,11 +141,11 @@ def split_cr_budget(budget: int, public_route_count: int) -> Tuple[int, int]:
       its requests carries a credential to the server.
 
     PUBLIC is the exception that goes first, because a public route with no
-    rule needs a live server even for anonymous traffic -- nothing else in the
-    chain can name that caller.
+    route id needs a live server even for anonymous traffic -- nothing else in
+    the chain can name that caller.
     """
-    public_rules = min(public_route_count, budget // MATCH_RULE_BYTES)
-    entries = max(0, (budget - public_rules * MATCH_RULE_BYTES) // KEY_ENTRY_BYTES)
+    public_rules = min(public_route_count, budget // ROUTE_ID_BYTES)
+    entries = max(0, (budget - public_rules * ROUTE_ID_BYTES) // KEY_ENTRY_BYTES)
     return public_rules, entries
 
 
@@ -159,8 +159,8 @@ def authed_rules_budget(budget: int, public_rules: int, key_entries: int) -> int
     a third return value: the real count is only known once the tables are
     built.
     """
-    spent = public_rules * MATCH_RULE_BYTES + key_entries * KEY_ENTRY_BYTES
-    return max(0, (budget - spent) // MATCH_RULE_BYTES)
+    spent = public_rules * ROUTE_ID_BYTES + key_entries * KEY_ENTRY_BYTES
+    return max(0, (budget - spent) // ROUTE_ID_BYTES)
 
 
 def gateway_digest_publishable(is_custom: bool, digest: Optional[str]) -> bool:
@@ -369,8 +369,8 @@ async def build_local_auth_tables(
     key past the cap still works, it just asks the server on every request.
     ``None`` means no cap; zero is a real cap and must stay distinguishable
     from it, because :func:`split_cr_budget` returns zero for a budget that the
-    match rules have already spent -- read as "no cap" that would publish
-    every key in the deployment, which is the exact opposite.
+    route policy lists have already spent -- read as "no cap" that would
+    publish every key in the deployment, which is the exact opposite.
     """
     now = datetime.now(timezone.utc)
     # Columns rather than entities. This runs on a timer over every key in the
@@ -587,30 +587,6 @@ async def build_skippable_routes(session: AsyncSession) -> List[Tuple[int, str]]
     return routes
 
 
-def route_rule_ingresses(
-    routes: List[Tuple[int, str]], cfg: Config
-) -> List[Tuple[List[str], str]]:
-    """``(ingress names, policy)`` per route, main and fallback together.
-
-    Both names, always: the fallback trip re-runs the filter chain under the
-    fallback route's name, and listing only the main one would drop it to the
-    catch-all rule at the exact moment its credential is gone.
-    """
-    return [
-        (
-            list(
-                route_ingress_names_for_plugins(
-                    model_route_id=route_id,
-                    resource_namespace=cfg.get_namespace(),
-                    gateway_namespace=cfg.gateway_namespace,
-                )
-            ),
-            policy,
-        )
-        for route_id, policy in routes
-    ]
-
-
 def _policy_rule_value(policy: Any) -> Optional[str]:
     """The rule value an access policy off an event payload would render as.
 
@@ -629,7 +605,7 @@ def _policy_rule_value(policy: Any) -> Optional[str]:
 
 
 class GatewayAuthReconciler:
-    """Writes the key tables and the per-route rules into the ext-auth CR."""
+    """Writes the key tables and flattened route policy lists into the CR."""
 
     def __init__(self, cfg: Config):
         self._config = cfg
@@ -875,7 +851,8 @@ class GatewayAuthReconciler:
                 "server per request."
             )
         routes = public_routes[:public_kept] + authed_routes[:authed_kept]
-        rule_ingresses = route_rule_ingresses(routes, self._config)
+        public_ids = [route_id for route_id, _ in public_routes[:public_kept]]
+        authed_ids = [route_id for route_id, _ in authed_routes[:authed_kept]]
 
         # ``ensure_wasm_plugin`` compares the rendered spec and skips the write
         # when nothing moved, so an unchanged recomputation costs no CR write,
@@ -889,7 +866,8 @@ class GatewayAuthReconciler:
                 ext_auth_reconcile_spec_diff,
                 keys=keys,
                 refs=refs,
-                route_rules=rule_ingresses,
+                public_route_ids=public_ids,
+                authed_route_ids=authed_ids,
                 cfg=self._config,
                 # Only used to rebuild a CR that has gone missing, but it has
                 # to be passed in: this module can import the gateway package,
