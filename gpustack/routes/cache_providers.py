@@ -140,7 +140,8 @@ async def _reject_taking_away_a_provider_in_use(
     }
     blocked: List[str] = []
     for (name, version), services in sorted(
-        (await _services_by_pinned_provider(session)).items()
+        (await _services_by_pinned_provider(session)).items(),
+        key=lambda item: (item[0][0], item[0][1] or ""),
     ):
         used_by = f"(used by: {', '.join(sorted(services))})"
         provider = catalog.get(name)

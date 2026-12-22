@@ -447,24 +447,26 @@ def _runtime_worker(worker_id: int, devices):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "devices,expected_version",
+    "devices,requested_version,expected_version",
     [
-        ([SimpleNamespace(type="cuda", arch_family=None)], "0.5.7"),
-        ([SimpleNamespace(type="cann", arch_family="Ascend910B2")], "0.5.9"),
-        ([SimpleNamespace(type="cann", arch_family="Ascend910_9392")], "0.5.9"),
+        ([SimpleNamespace(type="cuda", arch_family=None)], None, "0.5.7"),
+        ([SimpleNamespace(type="cann", arch_family="Ascend910B2")], None, "0.5.9"),
+        ([SimpleNamespace(type="cann", arch_family="Ascend910_9392")], None, "0.5.9"),
         (
             [
                 SimpleNamespace(type="cann", arch_family="Ascend950"),
                 SimpleNamespace(type="cann", arch_family="Ascend910B2"),
             ],
+            None,
             "0.5.9",
         ),
-        ([], "0.5.7"),
-        (None, None),
+        ([], None, "0.5.7"),
+        (None, None, None),
+        (None, "", None),
     ],
 )
 async def test_create_resolves_omitted_version_per_cluster_runtime(
-    monkeypatch, devices, expected_version
+    monkeypatch, devices, requested_version, expected_version
 ):
     """When a provider's accelerator families sit on different package
     versions, omitting provider_version pins the newest version compatible
@@ -487,7 +489,9 @@ async def test_create_resolves_omitted_version_per_cluster_runtime(
     created = await cache_services_route.create_cache_service(
         session=MagicMock(),
         ctx=_user_ctx(),
-        cache_service_in=_managed_create(worker_id=None),
+        cache_service_in=_managed_create(
+            worker_id=None, provider_version=requested_version
+        ),
     )
 
     assert created.provider_version == expected_version
