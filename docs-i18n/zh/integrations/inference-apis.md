@@ -17,6 +17,7 @@ GPUStack Server 代理音频转录、图片编辑等 multipart 推理请求时�
 支持以下 API 端点：
 
 - [x] [列出模型](https://platform.openai.com/docs/api-reference/models/list)
+- [x] [获取模型](https://platform.openai.com/docs/api-reference/models/retrieve)
 - [x] [创建补全](https://platform.openai.com/docs/api-reference/completions/create)
 - [x] [创建对话补全](https://platform.openai.com/docs/api-reference/chat/create)
 - [x] [创建响应](https://platform.openai.com/docs/api-reference/responses/create)

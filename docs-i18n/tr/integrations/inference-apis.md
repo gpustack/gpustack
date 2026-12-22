@@ -17,6 +17,7 @@ GPUStack Server, ses transkripsiyonu ve görsel düzenleme gibi multipart çıka
 Aşağıdaki API uç noktaları desteklenir:
 
 - [x] [Modelleri Listele](https://platform.openai.com/docs/api-reference/models/list)
+- [x] [Modeli Getir](https://platform.openai.com/docs/api-reference/models/retrieve)
 - [x] [Tamamlama Oluştur](https://platform.openai.com/docs/api-reference/completions/create)
 - [x] [Sohbet Tamamlama Oluştur](https://platform.openai.com/docs/api-reference/chat/create)
 - [x] [Yanıt Oluştur](https://platform.openai.com/docs/api-reference/responses/create)
