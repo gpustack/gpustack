@@ -1395,6 +1395,42 @@ class TestImagePullSecret:
         assert "would be discarded" in error
 
 
+@pytest.mark.parametrize(
+    "overrides,nvidia,mthreads",
+    [
+        ([], "nvidia", "mthreads"),
+        (["--set", "global.manufacturers.nvidia.runtimeName=runc"], "runc", "mthreads"),
+        (
+            ["--set", "gpustack-operator.global.manufacturers.mthreads.runtimeName=mt"],
+            "nvidia",
+            "mt",
+        ),
+    ],
+)
+def test_worker_runtime_classes_match_operator(overrides, nvidia, mthreads):
+    docs = render(
+        "--set",
+        "worker.enabled=true,worker.gpuVendors={nvidia,mthreads,amd}",
+        *overrides,
+    )
+    pods = {
+        doc["metadata"]["name"]: doc["spec"]["template"]["spec"]
+        for doc in docs
+        if doc["kind"] == "DaemonSet"
+    }
+    classes = {
+        doc["metadata"]["name"]: doc["handler"]
+        for doc in docs
+        if doc["kind"] == "RuntimeClass"
+    }
+    for vendor, expected in (("nvidia", nvidia), ("mthreads", mthreads)):
+        runtime = pods[f"gpustack-worker-{vendor}"]["runtimeClassName"]
+        assert runtime == expected
+        assert classes[runtime] == expected
+    assert "runtimeClassName" not in pods["gpustack-worker"]
+    assert "runtimeClassName" not in pods["gpustack-worker-amd"]
+
+
 class TestWorkerEnvironment:
     """The worker's environment is a contract with the runtime, not a detail.
 

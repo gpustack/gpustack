@@ -431,8 +431,8 @@ worker:
   # cluster to schedule workers for multiple runtimes side-by-side.
   # Controls per-DaemonSet driver volume mounts and runtimeClassName.
   # Supported values (per entry):
-  #   nvidia    - NVIDIA GPU; sets runtimeClassName to "nvidia"
-  #   mthreads  - Moore Threads GPU; sets runtimeClassName to "mthreads"
+  #   nvidia    - NVIDIA GPU; uses global.manufacturers.nvidia.runtimeName (default "nvidia")
+  #   mthreads  - Moore Threads GPU; uses global.manufacturers.mthreads.runtimeName (default "mthreads")
   #   amd       - AMD GPU (ROCm); mounts /opt/rocm and /opt/rocm/lib
   #   ascend    - Huawei Ascend NPU; mounts /usr/local/Ascend/driver and /usr/local/Ascend/ascend-toolkit
   #   hygon     - Hygon DCU; mounts /opt/hyhal, /opt/dtk and /etc/dmi_mig_config
