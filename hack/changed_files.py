@@ -17,6 +17,8 @@ SPECIAL_TEST_MAP = {
     "gpustack/codegen": ["tests/client/test_codegen_freshness.py"],
     "gpustack/client": ["tests/client"],
     "gpustack/migrations": ["tests/migrations"],
+    "gpustack/schemas": ["tests/schemas"],
+    "gpustack/mixins": ["tests/mixins"],
     "charts": ["tests/charts", "tests/k8s"],
     "pack": ["tests/pack"],
     "hack": ["tests/hack"],

@@ -48,7 +48,7 @@ help:
 	#
 	#   * [dev] `make lint-changed`, check style and bugbear rules on changed files only.
 	#
-	#   * [dev] `make guardrails`, run migration, codegen, and changed-file bugbear guardrails.
+	#   * [dev] `make guardrails`, run migration, codegen, AST security, and changed-file bugbear guardrails.
 	#
 	#   * [dev] `make test`, execute unit testing.
 	#
