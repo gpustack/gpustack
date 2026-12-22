@@ -67,10 +67,7 @@ from gpustack.monitoring.time_range import (
     collect_monitoring_capabilities,
     monitoring_interval,
 )
-from gpustack.schemas.inference_backend import (
-    is_built_in_backend,
-    is_custom_backend,
-)
+from gpustack.schemas.inference_backend import is_custom_backend
 from gpustack.schemas.models import (
     CategoryEnum,
     ModelInstance,
@@ -4029,13 +4026,9 @@ async def _confirm_pd_model_update(
     if effective.distributed_inference_across_workers is None:
         from gpustack.utils.inference_backend import resolve_backend_family_name
 
-        backend = get_backend(effective)
-        family = (
-            canonical_builtin_backend_name(backend)
-            if is_built_in_backend(backend)
-            else await resolve_backend_family_name(
-                session, backend, model.owner_principal_id, cached=False
-            )
+        backend = canonical_builtin_backend_name(get_backend(effective))
+        family = await resolve_backend_family_name(
+            session, backend, model.owner_principal_id, cached=False
         )
         _default_distributed_inference(model_in, effective, family, model)
     confirm_options = {"probe": pd_probe} if pd_probe is not None else {}
