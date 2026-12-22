@@ -83,6 +83,14 @@ def vllm_executor_backend(
     return resolve_executor_backend(None, backend_version, image_name)
 
 
+def ray_dp_requires_rpc_port(parameters: List[str]) -> bool:
+    """Whether normalized vLLM arguments need a separate RPC port on multi-node Ray."""
+    dp = find_last_int_parameter(
+        parameters, ["data-parallel-size", "dp"], tokenized=True
+    )
+    return dp is not None and dp > 1
+
+
 def manual_dp_enabled(env: Optional[Dict[str, str]]) -> bool:
     """Whether the operator owns the ordinary vLLM deployment's DP group."""
     return str((env or {}).get('GPUSTACK_MANUAL_DP', '')).strip().lower() in {
