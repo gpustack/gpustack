@@ -3,7 +3,7 @@
 
 Checks:
 - Single Alembic head across gpustack/migrations/versions/.
-- Released migration revisions (present in the latest stable release tag) are
+- Released migration revisions (present in any stable vX.Y.Z release tag) are
   never modified, renamed, or deleted.
 - Newly added or edited migration files define downgrade() with either a real
   body or an explicit comment/docstring explaining irreversibility.
@@ -17,7 +17,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 from alembic.config import Config
 from alembic.script import ScriptDirectory
@@ -47,8 +47,8 @@ def _parse_stable_tag(tag: str) -> Optional[Tuple[int, int, int]]:
     return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
 
-def find_latest_stable_tag(repo_root: Path) -> Optional[str]:
-    """Return the highest semantic stable release tag (vX.Y.Z), or None."""
+def list_stable_tags(repo_root: Path) -> List[str]:
+    """Return all semantic stable release tags (vX.Y.Z) in ascending order."""
     result = subprocess.run(
         ["git", "tag", "--list", "v*.*.*"],
         cwd=repo_root,
@@ -61,10 +61,27 @@ def find_latest_stable_tag(repo_root: Path) -> Optional[str]:
         parsed = _parse_stable_tag(line)
         if parsed is not None:
             candidates.append((parsed, line.strip()))
-    if not candidates:
-        return None
     candidates.sort(key=lambda item: item[0])
-    return candidates[-1][1]
+    return [tag for _, tag in candidates]
+
+
+def find_latest_stable_tag(repo_root: Path) -> Optional[str]:
+    """Return the highest semantic stable release tag (vX.Y.Z), or None."""
+    tags = list_stable_tags(repo_root)
+    return tags[-1] if tags else None
+
+
+def collect_released_files_by_tag(
+    repo_root: Path,
+    tags: Iterable[str],
+    rel_dir: str,
+) -> Dict[str, str]:
+    """Map every migration path present in any stable release tag to a release tag."""
+    released: Dict[str, str] = {}
+    for tag in tags:
+        for rel_path in list_files_at_ref(repo_root, tag, rel_dir):
+            released.setdefault(rel_path, tag)
+    return released
 
 
 def list_files_at_ref(repo_root: Path, ref: str, rel_dir: str) -> Set[str]:
@@ -156,15 +173,23 @@ def collect_changed_migration_paths(
 
 def check_released_immutability(
     changed_entries: Iterable[Tuple[str, str]],
-    released_files: Set[str],
-    release_tag: str,
+    released_files: Union[Set[str], Dict[str, str]],
+    release_tag: Optional[str] = None,
 ) -> List[str]:
-    """Fail if any migration file already shipped in release_tag was altered."""
+    """Fail if any migration file already shipped in a stable release tag was altered."""
     errors: List[str] = []
     for status, rel_path in changed_entries:
-        if rel_path in released_files:
+        if isinstance(released_files, dict):
+            origin_tag = released_files.get(rel_path)
+            if origin_tag is not None:
+                errors.append(
+                    f"{rel_path}: released migration (present in {origin_tag}) must not be "
+                    f"modified or deleted (git status: {status})."
+                )
+        elif rel_path in released_files:
+            tag_label = release_tag or "a released tag"
             errors.append(
-                f"{rel_path}: released migration (present in {release_tag}) must not be "
+                f"{rel_path}: released migration (present in {tag_label}) must not be "
                 f"modified or deleted (git status: {status})."
             )
     return errors
@@ -252,7 +277,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--released-tag",
-        help="Explicit release tag for immutability check (defaults to latest vX.Y.Z tag).",
+        help=(
+            "Explicit release tag for immutability check (defaults to the union "
+            "of all stable vX.Y.Z tags)."
+        ),
     )
     parser.add_argument(
         "--require-release-tag",
@@ -274,18 +302,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ROOT, args.base_ref, include_working_tree=args.include_working_tree
         )
         if changed:
-            release_tag = args.released_tag or find_latest_stable_tag(ROOT)
-            if release_tag:
-                released_files = list_files_at_ref(
-                    ROOT, release_tag, MIGRATIONS_REL_DIR
+            if args.released_tag:
+                released_files = collect_released_files_by_tag(
+                    ROOT, [args.released_tag], MIGRATIONS_REL_DIR
                 )
-                errors.extend(
-                    check_released_immutability(changed, released_files, release_tag)
-                )
-            elif args.require_release_tag:
-                errors.append(
-                    "no stable vX.Y.Z release tag found; cannot verify released migration immutability."
-                )
+                errors.extend(check_released_immutability(changed, released_files))
+            else:
+                stable_tags = list_stable_tags(ROOT)
+                if stable_tags:
+                    released_files = collect_released_files_by_tag(
+                        ROOT, stable_tags, MIGRATIONS_REL_DIR
+                    )
+                    errors.extend(check_released_immutability(changed, released_files))
+                elif args.require_release_tag:
+                    errors.append(
+                        "no stable vX.Y.Z release tag found; cannot verify released migration immutability."
+                    )
 
             for status, rel_path in changed:
                 if status == "D":

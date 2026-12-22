@@ -1,11 +1,62 @@
 """Migration diff guardrails catch released edits and undocumented no-op downgrades."""
 
+from pathlib import Path
+import subprocess
+
 import pytest
 
 from hack.check_migrations import (
+    MIGRATIONS_REL_DIR,
     check_released_immutability,
+    collect_released_files_by_tag,
+    list_stable_tags,
     validate_migration_source,
 )
+
+
+def _git(repo: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip()
+
+
+def test_collect_released_files_covers_diverged_maintenance_tags(tmp_path):
+    _git(tmp_path, "init", "-b", "main")
+    _git(tmp_path, "config", "user.email", "test@example.com")
+    _git(tmp_path, "config", "user.name", "Test")
+    mig_dir = tmp_path / MIGRATIONS_REL_DIR
+    mig_dir.mkdir(parents=True)
+
+    (mig_dir / "2026_01_01_0000-base_init.py").write_text("revision = 'base'\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "base")
+    _git(tmp_path, "tag", "v2.3.0")
+
+    _git(tmp_path, "checkout", "-b", "v2.3-dev")
+    (mig_dir / "2026_02_01_0000-patch_only.py").write_text("revision = 'patch'\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "patch")
+    _git(tmp_path, "tag", "v2.3.1")
+
+    _git(tmp_path, "checkout", "main")
+    (mig_dir / "2026_03_01_0000-minor_next.py").write_text("revision = 'minor'\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "minor")
+    _git(tmp_path, "tag", "v2.4.0")
+
+    tags = list_stable_tags(tmp_path)
+    assert tags == ["v2.3.0", "v2.3.1", "v2.4.0"]
+    released = collect_released_files_by_tag(tmp_path, tags, MIGRATIONS_REL_DIR)
+    patch_rel = f"{MIGRATIONS_REL_DIR}/2026_02_01_0000-patch_only.py"
+    assert released[patch_rel] == "v2.3.1"
+    errors = check_released_immutability([("M", patch_rel)], released)
+    assert len(errors) == 1
+    assert "v2.3.1" in errors[0]
 
 
 def test_released_immutability_blocks_modified_and_deleted_released_files():

@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import logging
 import gzip
@@ -366,6 +367,31 @@ def match_model_scope_file_paths(
     return matching_paths
 
 
+_MAX_REPO_JSON_BYTES = 32 * 1024 * 1024  # 32 MiB
+
+
+def _read_stream_bounded(stream: Any, max_bytes: int) -> bytes:
+    """Read binary stream up to max_bytes, raising ValueError if larger."""
+    chunks: List[bytes] = []
+    remaining = max_bytes + 1
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    data = b"".join(chunks)
+    if len(data) > max_bytes:
+        raise ValueError(f"Content exceeds maximum allowed size of {max_bytes} bytes")
+    return data
+
+
+def _decompress_gzip_bounded(data: bytes, max_bytes: int) -> bytes:
+    """Decompress gzip payload while enforcing a maximum uncompressed byte size."""
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
+        return _read_stream_bounded(gz, max_bytes)
+
+
 def read_repo_file_content(  # noqa: C901
     model: Model,
     file_path: str,
@@ -394,14 +420,18 @@ def read_repo_file_content(  # noqa: C901
             hffs = HfFileSystem(token=token)
             repo_path = f"{model.huggingface_repo_id}/{file_path}"
             with hffs.open(repo_path, "rb") as f:
-                content = f.read()
+                content = _read_stream_bounded(f, _MAX_REPO_JSON_BYTES)
                 if (
                     content
                     and content.startswith(b"\x1f\x8b")
                     and not file_path.endswith(".gz")
                 ):
                     try:
-                        content = gzip.decompress(content)
+                        content = _decompress_gzip_bounded(
+                            content, _MAX_REPO_JSON_BYTES
+                        )
+                    except ValueError:
+                        raise
                     except Exception as e:
                         logger.warning(
                             f"Failed to decompress gzip content for {file_path}: {e}"

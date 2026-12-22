@@ -36,7 +36,11 @@ hack/             the scripts behind every make target
 ## Code style
 
 Formatting and linting are enforced by pre-commit; run `make lint` before you finish
-(or `make lint-changed` during iteration to check only changed files).
+(or `make lint-changed` and `make guardrails` during iteration to check changed files,
+migrations, codegen freshness, and AST security rules). Guardrails and invariant tests
+verify route wiring, schema exposure, static migration rules, and AST security patterns;
+they do not substitute for runtime tenant-isolation tests or multi-dialect migration
+testing across PostgreSQL, openGauss, MySQL, and OceanBase.
 
 - **black**, line length 88, `skip-string-normalization = true`. Do not convert `'…'` to
   `"…"` (or back) as a side effect — leave existing quoting alone.
