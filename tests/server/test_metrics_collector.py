@@ -7,6 +7,7 @@ import pytest
 
 from types import SimpleNamespace
 
+from gpustack.server import metrics_collector as mc
 from gpustack.schemas.model_usage import USAGE_QUANTITY_MAX, ModelUsage, OperationEnum
 from gpustack.schemas.models import Model
 from gpustack.schemas.principals import PrincipalType, platform_principal_id
@@ -144,6 +145,9 @@ def test_consumer_api_key_path_ignores_org_header():
 
 @pytest.fixture(autouse=True)
 def clear_buffer():
+    mc._SPILL_OVERFLOW_THROTTLE.reset()
+    mc._SPILL_WRITE_FAILURE_THROTTLE.reset()
+    mc._SPILL_REPLAY_FAILURE_THROTTLE.reset()
     gateway_metrics_buffer.clear()
     gateway_details_buffer.clear()
     yield

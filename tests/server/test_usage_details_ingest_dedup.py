@@ -175,6 +175,29 @@ async def test_a_report_repeated_beside_a_buffered_one_is_stored_once(db):
 
 
 @pytest.mark.asyncio
+async def test_a_fallback_pass_reusing_the_request_id_is_dropped_in_the_window(
+    db,
+):
+    # A fallback pass is an internal redirect of one downstream request and
+    # reports again under the same id, with different token counts. The
+    # second report is dropped while the first is still buffered, so neither
+    # the audit trail nor the rollup records the pass.
+    await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
+    await accumulate_gateway_metrics(
+        [_metric(request_id=REQUEST_ID, input_token=3, output_token=4)]
+    )
+    await flush_gateway_metrics()
+
+    rows = await _details(db)
+    assert len(rows) == 1
+    assert rows[0].request_id == REQUEST_ID
+    (rollup,) = await _rollups(db)
+    assert rollup.request_count == 1
+    assert rollup.prompt_token_count == 10
+    assert rollup.completion_token_count == 5
+
+
+@pytest.mark.asyncio
 async def test_a_report_repeated_while_the_write_is_in_flight_is_stored_once(
     db, monkeypatch
 ):
@@ -222,6 +245,7 @@ async def test_a_failed_flush_rebuffers_the_batch_without_duplicating_it(
     await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
     await flush_gateway_metrics()
     assert len(gateway_details_buffer) == 1
+    assert gateway_details_request_ids == {REQUEST_ID}
 
     await flush_gateway_metrics()
     assert len(await _details(db)) == 1
@@ -275,6 +299,28 @@ async def test_an_unusable_request_id_is_not_a_dedup_key(db, request_id):
     await flush_gateway_metrics()
 
     assert len(await _details(db)) == 2
+
+
+@pytest.mark.asyncio
+async def test_an_overlong_request_id_is_reported_once_per_write(db, caplog):
+    # The id is examined while buffering, while draining and while the row is
+    # built, but the warning belongs to the write: one line, not one per pass.
+    mc._oversized_reported_id_warned_at.clear()
+    mc._oversized_reported_id_suppressed.clear()
+    overlong = "a" * 256
+
+    with caplog.at_level("WARNING"):
+        await accumulate_gateway_metrics([_metric(request_id=overlong)])
+        await flush_gateway_metrics()
+
+    warnings = [
+        record
+        for record in caplog.records
+        if "carried a request_id" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    rows = await _details(db)
+    assert [row.request_id for row in rows] == [None]
 
 
 @pytest.mark.asyncio
@@ -339,10 +385,12 @@ async def test_a_duplicate_is_dropped_before_it_reaches_the_rollup(db):
 
 
 @pytest.mark.asyncio
-async def test_an_evicted_report_can_be_accepted_again(db, monkeypatch):
-    # A row dropped from the buffer was never written, so its id must stop
-    # answering for it — a retry of it has to be accepted again, even though
-    # the rollup then counts that request a second time.
+async def test_an_evicted_report_can_be_accepted_again_when_spill_is_unavailable(
+    db, monkeypatch
+):
+    # Without a spill directory the row is gone for good, so its id must stop
+    # answering for it: a retry has to be accepted again, even though the
+    # rollup then counts that request a second time.
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
     await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
     await accumulate_gateway_metrics([_metric(request_id=OTHER_REQUEST_ID)])
@@ -356,3 +404,18 @@ async def test_an_evicted_report_can_be_accepted_again(db, monkeypatch):
 
     assert [metric.request_id for metric in gateway_details_buffer] == [REQUEST_ID]
     assert gateway_details_request_ids == {REQUEST_ID}
+
+
+@pytest.mark.asyncio
+async def test_batch_and_buffer_duplicates_are_reported_separately(caplog):
+    mc._BATCH_DUPLICATE_REPORT_THROTTLE.reset()
+    mc._BUFFER_DUPLICATE_REPORT_THROTTLE.reset()
+
+    with caplog.at_level("WARNING"):
+        await accumulate_gateway_metrics(
+            [_metric(request_id=REQUEST_ID), _metric(request_id=REQUEST_ID)]
+        )
+        await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
+
+    assert "repeated a request_id already seen in the same batch" in caplog.text
+    assert "already buffered or being written" in caplog.text

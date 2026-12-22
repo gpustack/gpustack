@@ -631,6 +631,24 @@ USAGE_DETAILS_BUFFER_MAX_SIZE = int(
     os.getenv("GPUSTACK_USAGE_DETAILS_BUFFER_MAX_SIZE", 100000)
 )
 
+# Audit rows evicted from ``gateway_details_buffer`` are written to this
+# directory as JSON lines and replayed into ``model_usage_details`` once the
+# database accepts writes again, so a buffer cap does not cost the audit
+# trail. Empty by default: the process that owns the buffer resolves it
+# against its data directory at startup (see
+# ``metrics_collector.configure_usage_details_spill``).
+USAGE_DETAILS_SPILL_DIR = os.getenv("GPUSTACK_USAGE_DETAILS_SPILL_DIR", "").strip()
+# Ring-buffer cap on the total size of the spill files. When a new file would
+# push the total past it, the oldest files are deleted to make room.
+USAGE_DETAILS_SPILL_MAX_BYTES = int(
+    os.getenv("GPUSTACK_USAGE_DETAILS_SPILL_MAX_BYTES", 1024 * 1024 * 1024)
+)
+# Rows replayed into the database per attempt, so one attempt stays bounded
+# even when the backlog is large.
+USAGE_DETAILS_REPLAY_BATCH_SIZE = max(
+    1, int(os.getenv("GPUSTACK_USAGE_DETAILS_REPLAY_BATCH_SIZE", 1000))
+)
+
 # ``resource_events`` hot/cold archival — same shape as the model_usage_details
 # pair above. The events table grows much slower (lifecycle events, not per
 # request), so the defaults are conservative.

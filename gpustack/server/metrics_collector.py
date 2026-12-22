@@ -1,8 +1,13 @@
 import asyncio
 import logging
+import os
+import re
+import shutil
 import time
+from dataclasses import dataclass
 from datetime import date, datetime, timezone, tzinfo
-from typing import Any, Dict, List, Optional, Set, Tuple
+from pathlib import Path
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from pydantic import BaseModel, field_validator
 from sqlalchemy import insert, text
@@ -88,12 +93,88 @@ _MISSING_ROUTE_ID_WARN_INTERVAL_SECONDS = 60.0
 _missing_route_id_last_warned_at: float = 0.0
 _missing_route_id_suppressed: int = 0
 
-# Throttle state for the "duplicate request_id" warning, on the same terms as
-# the one above: a plugin that retries a whole batch floods one warning per
-# report, and the count is what an operator needs rather than the lines.
-_DUPLICATE_REPORT_WARN_INTERVAL_SECONDS = 60.0
-_duplicate_report_last_warned_at: float = 0.0
-_duplicate_report_suppressed: int = 0
+# ---------------------------------------------------------------------------
+# Spill of evicted usage-detail rows
+# ---------------------------------------------------------------------------
+#
+# ``gateway_details_buffer`` is capped, and the cap is reached exactly when
+# flushes keep failing: the failure path re-buffers what it drained, so new
+# ingest piles up on top. Evicted rows used to be dropped, which traded memory
+# for a hole in the audit trail. They are now appended to a JSON-lines file
+# under the data directory and replayed into ``model_usage_details`` after a
+# successful flush.
+#
+# Replay deliberately bypasses ``accumulate_gateway_metrics``: the rollup
+# counted the report when it was first accepted, and routing the replay
+# through accumulation would count the request a second time.
+#
+# Spill is disabled until the process that owns the buffer configures a
+# directory; until then trimming falls back to dropping. A write failure
+# (full disk, permissions) also falls back to dropping, with a throttled
+# critical log, because the buffer cap still has to hold.
+#
+# The directory is per process in the default deployment. Replicas that share
+# a data directory must point ``GPUSTACK_USAGE_DETAILS_SPILL_DIR`` at a
+# per-replica path, or they will replay each other's files.
+_SPILL_DIR_NAME = "usage-details-spill"
+_SPILL_FILE_RE = re.compile(r"^spill-(\d+)\.jsonl$")
+_SPILL_TMP_SUFFIX = ".jsonl.tmp"
+
+
+@dataclass
+class _SpillFile:
+    seq: int
+    path: Path
+    size: int
+    # ``None`` when the file was left by an earlier run and its ids have not
+    # been read; a frozenset for a file this process wrote.
+    request_ids: Optional[FrozenSet[str]] = None
+    # Set while a replay batch from this file is being written, so the
+    # ring-buffer eviction cannot delete it under the write.
+    in_use: bool = False
+
+
+class _LogThrottle:
+    """Collapse a repeating event to one log line per interval.
+
+    ``hit`` counts the event and returns the number suppressed since the last
+    line when one is due, or ``None`` inside the interval. The count includes
+    the event that triggered the line.
+    """
+
+    def __init__(self, interval_seconds: float) -> None:
+        self.interval = interval_seconds
+        self._last = -float("inf")
+        self._suppressed = 0
+
+    def hit(self) -> Optional[int]:
+        self._suppressed += 1
+        now = time.monotonic()
+        if now - self._last < self.interval:
+            return None
+        self._last = now
+        count = self._suppressed
+        self._suppressed = 0
+        return count
+
+    def reset(self) -> None:
+        """Forget the interval and the suppressed count, for tests."""
+        self._last = -float("inf")
+        self._suppressed = 0
+
+
+_SPILL_OVERFLOW_THROTTLE = _LogThrottle(60.0)
+_SPILL_WRITE_FAILURE_THROTTLE = _LogThrottle(60.0)
+_SPILL_REPLAY_FAILURE_THROTTLE = _LogThrottle(60.0)
+_BATCH_DUPLICATE_REPORT_THROTTLE = _LogThrottle(60.0)
+_BUFFER_DUPLICATE_REPORT_THROTTLE = _LogThrottle(60.0)
+
+# Configured once by the process that owns ``gateway_details_buffer``. While
+# ``None`` the buffer cap drops evicted rows instead of spilling them.
+_usage_details_spill_dir: Optional[Path] = None
+# Spill files in replay order, oldest seq first.
+_spill_files: List[_SpillFile] = []
+_spill_next_seq: int = 1
 
 
 # Maximum UnixMilli representable across all IANA timezone offsets (UTC-12 to
@@ -138,8 +219,11 @@ class ModelUsageMetrics(BaseModel):
     # ``completed`` (see ``_resolve_status_code``).
     status_code: Optional[int] = None
     # Envoy's ``x-request-id``, echoed to the caller by the gateway plugin so
-    # there is an id to quote. Not unique per row: a fallback pass is an
-    # internal redirect of one downstream request and reports twice.
+    # there is an id to quote. Ingest deduplicates on it while the report is
+    # in this process's buffer or write in flight, so a fallback pass — an
+    # internal redirect of one downstream request that reports twice — lands
+    # one row inside that window. A retry after the window can still add a
+    # second row.
     request_id: Optional[str] = None
     # The request's URI path as the proxy saw it (``/v1/chat/completions``).
     # The fact ``operation`` is classified from: a report carrying a path but
@@ -201,7 +285,40 @@ class ModelUsageMetrics(BaseModel):
 _MAX_REPORTED_ID_CHARS = 255
 
 
-def _bounded_reported_id(value: Optional[str], field: str) -> Optional[str]:
+_OVERSIZED_REPORTED_ID_WARN_INTERVAL_SECONDS = 60.0
+# Per-field throttle state: the same over-long id is examined once per buffer
+# pass and once when the row is built, so an unthrottled warning would repeat
+# several times for one report.
+_oversized_reported_id_warned_at: Dict[str, float] = {}
+_oversized_reported_id_suppressed: Dict[str, int] = {}
+
+
+def _warn_oversized_reported_id(field: str, length: int) -> None:
+    """Warn about an over-long reported id at most once per field per interval."""
+    now = time.monotonic()
+    if now - _oversized_reported_id_warned_at.get(field, -float("inf")) < (
+        _OVERSIZED_REPORTED_ID_WARN_INTERVAL_SECONDS
+    ):
+        _oversized_reported_id_suppressed[field] = (
+            _oversized_reported_id_suppressed.get(field, 0) + 1
+        )
+        return
+    total = _oversized_reported_id_suppressed.pop(field, 0) + 1
+    _oversized_reported_id_warned_at[field] = now
+    logger.warning(
+        "Gateway usage report carried a %s of %d characters, over the %d the "
+        "column holds; storing it as absent (%d in the last ~%ds).",
+        field,
+        length,
+        _MAX_REPORTED_ID_CHARS,
+        total,
+        int(_OVERSIZED_REPORTED_ID_WARN_INTERVAL_SECONDS),
+    )
+
+
+def _bounded_reported_id(
+    value: Optional[str], field: str, *, warn: bool = True
+) -> Optional[str]:
     """A reported id, or ``None`` if it could not be stored.
 
     ``upstream_response_id`` is copied verbatim out of a third-party response
@@ -212,16 +329,15 @@ def _bounded_reported_id(value: Optional[str], field: str) -> Optional[str]:
     documented absent case, and they exist to be looked up by. A truncated id
     is indistinguishable from a real one to whoever is doing the looking, so it
     would answer a question wrongly where absence answers it honestly.
+
+    ``warn`` is off on the read-only passes that only need the stored value:
+    the same report is examined while buffering and while flushing, and the
+    warning belongs to the write.
     """
     if value is None or len(value) <= _MAX_REPORTED_ID_CHARS:
         return value
-    logger.warning(
-        "Gateway usage report carried a %s of %d characters, over the %d the "
-        "column holds; storing it as absent.",
-        field,
-        len(value),
-        _MAX_REPORTED_ID_CHARS,
-    )
+    if warn:
+        _warn_oversized_reported_id(field, len(value))
     return None
 
 
@@ -499,7 +615,7 @@ def _dedup_request_id(metric: ModelUsageMetrics) -> Optional[str]:
     names no request, and every report carrying one would collapse into a
     single buffered report.
     """
-    return _bounded_reported_id(metric.request_id, "request_id") or None
+    return _bounded_reported_id(metric.request_id, "request_id", warn=False) or None
 
 
 async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
@@ -515,7 +631,8 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
     # gateway doesn't flood logs.
     missing_route_id_count = 0
     missing_route_id_sample: Optional[ModelUsageMetrics] = None
-    duplicate_count = 0
+    batch_duplicate_count = 0
+    buffer_duplicate_count = 0
 
     # Deduplication, first layer: a report repeated inside the batch it
     # arrived in.
@@ -525,7 +642,7 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
         request_id = _dedup_request_id(incoming)
         if request_id is not None:
             if request_id in batch_request_ids:
-                duplicate_count += 1
+                batch_duplicate_count += 1
                 continue
             batch_request_ids.add(request_id)
         unique.append((incoming, request_id))
@@ -575,7 +692,7 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
                 # downstream request within a flush window, instead of one per
                 # filter-chain run.
                 if request_id in gateway_details_request_ids:
-                    duplicate_count += 1
+                    buffer_duplicate_count += 1
                     continue
                 gateway_details_request_ids.add(request_id)
             gateway_details_buffer.append(detail)
@@ -590,7 +707,7 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
                 _merge_rollup(existing, detail)
         _trim_details_buffer_locked()
         _maybe_warn_missing_route_id(missing_route_id_count, missing_route_id_sample)
-        _maybe_warn_duplicate_reports(duplicate_count)
+        _maybe_warn_duplicate_reports(batch_duplicate_count, buffer_duplicate_count)
 
 
 def _merge_rollup(rollup: ModelUsageMetrics, incoming: ModelUsageMetrics) -> None:
@@ -613,9 +730,9 @@ def _trim_details_buffer_locked() -> None:
     The flush failure path restores pending details so transient errors
     don't lose the audit trail, but persistent failures (DB down, schema
     drift, constraint violation) would let the buffer grow unbounded as new
-    ingest piles on. Drop oldest entries past the cap and log once per
-    overflow event so operators notice. Caller must hold
-    ``gateway_buffers_lock``.
+    ingest piles on. Oldest entries past the cap are spilled to disk and
+    replayed after the next successful flush; only a spill write failure
+    drops them. Caller must hold ``gateway_buffers_lock``.
     """
     cap = envs.USAGE_DETAILS_BUFFER_MAX_SIZE
     overflow = len(gateway_details_buffer) - cap
@@ -623,20 +740,452 @@ def _trim_details_buffer_locked() -> None:
         return
     dropped = gateway_details_buffer[:overflow]
     del gateway_details_buffer[:overflow]
-    # The dropped rows were never written, so their ids stop counting as
-    # recorded here: a retry of one of them has to be accepted again. A retry
-    # that arrives after an eviction is therefore counted a second time in the
-    # rollup, while the audit row it duplicates is already gone — accepted,
-    # because keeping the id would drop the retry's usage for good.
-    gateway_details_request_ids.difference_update(
-        _dedup_request_id(metric) for metric in dropped
+    if _usage_details_spill_dir is None:
+        # Without a spill directory the rows are gone, so their ids stop
+        # answering for them: a retry has to be accepted again, even though the
+        # rollup then counts that request a second time.
+        gateway_details_request_ids.difference_update(
+            _dedup_request_id(metric) for metric in dropped
+        )
+        if (count := _SPILL_OVERFLOW_THROTTLE.hit()) is not None:
+            logger.warning(
+                "gateway_details_buffer exceeded cap (%d) %d time(s) in the "
+                "last ~%ds; the latest overflow dropped %d oldest detail rows. "
+                "Likely cause: persistent flush failure to "
+                "model_usage_details.",
+                cap,
+                count,
+                int(_SPILL_OVERFLOW_THROTTLE.interval),
+                overflow,
+            )
+        return
+
+    spilled_count, spilled_ids = _spill_dropped_details(dropped)
+    # A spilled row is durable on disk, so its id stays in the dedup window: a
+    # retry is dropped rather than counted again, and replay brings the audit
+    # row back. Only a row that could not be spilled is truly gone, and only
+    # its id is released so a retry can still be accepted.
+    for metric in dropped:
+        request_id = _dedup_request_id(metric)
+        if request_id is not None and request_id not in spilled_ids:
+            gateway_details_request_ids.discard(request_id)
+    if spilled_count == len(dropped):
+        if (count := _SPILL_OVERFLOW_THROTTLE.hit()) is not None:
+            logger.warning(
+                "gateway_details_buffer exceeded cap (%d) %d time(s) in the "
+                "last ~%ds; the latest overflow spilled %d oldest detail rows "
+                "to %s (%d file(s), %d bytes). Likely cause: persistent flush "
+                "failure to model_usage_details.",
+                cap,
+                count,
+                int(_SPILL_OVERFLOW_THROTTLE.interval),
+                spilled_count,
+                _usage_details_spill_dir,
+                len(_spill_files),
+                sum(spill_file.size for spill_file in _spill_files),
+            )
+    elif (count := _SPILL_WRITE_FAILURE_THROTTLE.hit()) is not None:
+        logger.critical(
+            "gateway_details_buffer exceeded cap (%d) and %d of %d evicted "
+            "detail rows could not be spilled to %s (%d failures in the last "
+            "~%ds); they are dropped. Likely cause: full disk or an "
+            "unwritable data directory.",
+            cap,
+            len(dropped) - spilled_count,
+            len(dropped),
+            _usage_details_spill_dir,
+            count,
+            int(_SPILL_WRITE_FAILURE_THROTTLE.interval),
+        )
+
+
+def configure_usage_details_spill(data_dir: Optional[str]) -> bool:
+    """Point the details-buffer spill at a directory and scan what is there.
+
+    Called once by the process that owns ``gateway_details_buffer``, with its
+    data directory. ``GPUSTACK_USAGE_DETAILS_SPILL_DIR`` overrides the default
+    location under it.
+
+    Returns:
+        Whether spill is usable. While it is not, the buffer cap drops
+        evicted rows instead of writing them.
+    """
+    global _usage_details_spill_dir, _spill_files, _spill_next_seq
+    configured = envs.USAGE_DETAILS_SPILL_DIR
+    if configured:
+        spill_dir = Path(configured)
+    elif data_dir:
+        spill_dir = Path(data_dir) / _SPILL_DIR_NAME
+    else:
+        _usage_details_spill_dir = None
+        _spill_files = []
+        _spill_next_seq = 1
+        return False
+    try:
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        files = _scan_spill_dir(spill_dir)
+    except OSError as e:
+        _usage_details_spill_dir = None
+        _spill_files = []
+        logger.critical(
+            "Cannot use the usage-details spill directory %s (%s: %s); "
+            "evicted detail rows will be dropped.",
+            spill_dir,
+            type(e).__name__,
+            e,
+        )
+        return False
+    _usage_details_spill_dir = spill_dir
+    _spill_files = files
+    _spill_next_seq = max((spill_file.seq for spill_file in files), default=0) + 1
+    if files:
+        logger.info(
+            "Usage-details spill holds %d file(s), %d bytes to replay.",
+            len(files),
+            sum(spill_file.size for spill_file in files),
+        )
+    return True
+
+
+def _scan_spill_dir(spill_dir: Path) -> List[_SpillFile]:
+    """List replayable spill files, deleting incomplete ``.tmp`` writes."""
+    spill_files: List[_SpillFile] = []
+    for entry in spill_dir.iterdir():
+        try:
+            if not entry.is_file():
+                continue
+            name = entry.name
+            if name.endswith(_SPILL_TMP_SUFFIX):
+                # The write never reached its rename, and the rows were
+                # already removed from the buffer, so nothing can be
+                # replayed from it.
+                entry.unlink()
+                logger.warning(
+                    "Removed an incomplete usage-details spill file: %s", entry
+                )
+                continue
+            match = _SPILL_FILE_RE.match(name)
+            if match is None:
+                continue
+            spill_files.append(
+                _SpillFile(
+                    seq=int(match.group(1)),
+                    path=entry,
+                    size=entry.stat().st_size,
+                )
+            )
+        except OSError:
+            logger.warning(
+                "Could not inspect usage-details spill entry %s",
+                entry,
+                exc_info=True,
+            )
+    spill_files.sort(key=lambda spill_file: spill_file.seq)
+    return spill_files
+
+
+def _spill_dropped_details(
+    dropped: List[ModelUsageMetrics],
+) -> Tuple[int, FrozenSet[str]]:
+    """Append ``dropped`` to the spill ring buffer.
+
+    Returns:
+        The number of rows written and the dedup ids among them. A row that
+        cannot be serialized is not written and its id is not returned, so the
+        caller releases that id.
+    """
+    global _spill_next_seq
+    if _usage_details_spill_dir is None or not dropped:
+        return 0, frozenset()
+    lines: List[bytes] = []
+    request_ids: Set[str] = set()
+    for metric in dropped:
+        try:
+            lines.append(metric.model_dump_json().encode("utf-8") + b"\n")
+        except Exception:
+            logger.warning(
+                "Could not serialize an evicted usage-detail row for spill; "
+                "dropping it.",
+                exc_info=True,
+            )
+            continue
+        request_id = _dedup_request_id(metric)
+        if request_id is not None:
+            request_ids.add(request_id)
+    if not lines:
+        return 0, frozenset()
+    payload = b"".join(lines)
+    if not _make_spill_room_locked(len(payload)):
+        return 0, frozenset()
+    seq = _spill_next_seq
+    _spill_next_seq += 1
+    final = _usage_details_spill_dir / f"spill-{seq}.jsonl"
+    tmp = _usage_details_spill_dir / f"spill-{seq}{_SPILL_TMP_SUFFIX}"
+    try:
+        with open(tmp, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, final)
+        _fsync_dir(_usage_details_spill_dir)
+    except OSError:
+        _unlink_quietly(tmp)
+        return 0, frozenset()
+    _spill_files.append(
+        _SpillFile(
+            seq=seq,
+            path=final,
+            size=len(payload),
+            request_ids=frozenset(request_ids),
+        )
     )
-    logger.warning(
-        "gateway_details_buffer exceeded cap (%d); dropped %d oldest detail "
-        "rows. Likely cause: persistent flush failure to model_usage_details.",
-        cap,
-        overflow,
+    return len(lines), frozenset(request_ids)
+
+
+def _make_spill_room_locked(needed_bytes: int) -> bool:
+    """Drop oldest spill files until ``needed_bytes`` fit under the cap.
+
+    Returns whether the new payload fits. A file whose batch is being
+    replayed is skipped, so eviction cannot pull the file out from under the
+    write.
+    """
+    max_bytes = envs.USAGE_DETAILS_SPILL_MAX_BYTES
+    if needed_bytes > max_bytes:
+        return False
+    total = sum(spill_file.size for spill_file in _spill_files)
+    dropped = 0
+    while total + needed_bytes > max_bytes:
+        index = next(
+            (i for i, spill_file in enumerate(_spill_files) if not spill_file.in_use),
+            None,
+        )
+        if index is None:
+            break
+        victim = _spill_files.pop(index)
+        total -= victim.size
+        _discard_spill_file(victim)
+        dropped += 1
+    if dropped:
+        logger.warning(
+            "Usage-details spill reached its %d-byte cap; deleted %d oldest "
+            "spill file(s) to make room for %d more bytes.",
+            max_bytes,
+            dropped,
+            needed_bytes,
+        )
+    return total + needed_bytes <= max_bytes
+
+
+def _discard_spill_file(spill_file: _SpillFile) -> None:
+    """Delete a spill file and release the dedup ids it carried."""
+    request_ids = spill_file.request_ids
+    if request_ids is None:
+        request_ids = _read_spill_request_ids(spill_file.path)
+    _unlink_quietly(spill_file.path)
+    gateway_details_request_ids.difference_update(request_ids)
+
+
+def _read_spill_request_ids(path: Path) -> FrozenSet[str]:
+    """The dedup ids in a spill file, for a file left by an earlier run."""
+    request_ids: Set[str] = set()
+    try:
+        with open(path, "rb") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                try:
+                    metric = ModelUsageMetrics.model_validate_json(line)
+                except Exception:
+                    continue
+                request_id = _dedup_request_id(metric)
+                if request_id is not None:
+                    request_ids.add(request_id)
+    except OSError:
+        logger.warning(
+            "Could not read usage-details spill file %s", path, exc_info=True
+        )
+    return frozenset(request_ids)
+
+
+def _unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.warning(
+            "Could not remove usage-details spill file %s", path, exc_info=True
+        )
+
+
+def _fsync_dir(path: Path) -> None:
+    """Persist a rename in ``path`` so a crash cannot lose the file name."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _read_spill_batch(
+    path: Path,
+) -> Tuple[List[ModelUsageMetrics], FrozenSet[str], Optional[int], int]:
+    """Read up to one replay batch from the head of ``path``.
+
+    Returns:
+        The parsed rows, their dedup ids, the byte offset where the
+        unconsumed remainder starts (``None`` at end of file), and the number
+        of malformed lines skipped. A bad line is consumed: it cannot be
+        replayed, and leaving it in the file would fail the same way forever.
+    """
+    batch: List[ModelUsageMetrics] = []
+    request_ids: Set[str] = set()
+    bad_lines = 0
+    offset = 0
+    remainder_offset: Optional[int] = None
+    batch_size = envs.USAGE_DETAILS_REPLAY_BATCH_SIZE
+    with open(path, "rb") as handle:
+        while len(batch) < batch_size:
+            line = handle.readline()
+            if not line:
+                break
+            line_end = offset + len(line)
+            if line.strip():
+                try:
+                    metric = ModelUsageMetrics.model_validate_json(line)
+                except Exception:
+                    bad_lines += 1
+                else:
+                    batch.append(metric)
+                    request_id = _dedup_request_id(metric)
+                    if request_id is not None:
+                        request_ids.add(request_id)
+            offset = line_end
+        else:
+            remainder_offset = offset
+    return batch, frozenset(request_ids), remainder_offset, bad_lines
+
+
+def _finish_spill_batch(
+    spill_file: _SpillFile,
+    consumed_ids: FrozenSet[str],
+    remainder_offset: Optional[int],
+) -> None:
+    """Drop the consumed head of a spill file after its rows were written.
+
+    The remainder is rewritten through a temporary file so a crash cannot
+    leave a half-truncated file. The consumed ids leave the dedup window once
+    the write they belong to has resolved.
+    """
+    gateway_details_request_ids.difference_update(consumed_ids)
+    spill_file.in_use = False
+    if remainder_offset is None or remainder_offset >= spill_file.size:
+        _spill_files.remove(spill_file)
+        _unlink_quietly(spill_file.path)
+        return
+    tmp = spill_file.path.with_name(spill_file.path.name + _SPILL_TMP_SUFFIX)
+    try:
+        with open(spill_file.path, "rb") as src, open(tmp, "wb") as dst:
+            src.seek(remainder_offset)
+            shutil.copyfileobj(src, dst, length=1024 * 1024)
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(tmp, spill_file.path)
+        _fsync_dir(_usage_details_spill_dir)
+    except OSError:
+        _unlink_quietly(tmp)
+        # The rows are already written. Leaving the file means the next pass
+        # writes them again, which is the documented crash-window duplication.
+        logger.warning(
+            "Could not truncate the usage-details spill file %s after a "
+            "successful replay; its rows may be written again.",
+            spill_file.path,
+            exc_info=True,
+        )
+        spill_file.request_ids = None
+        return
+    spill_file.size = spill_file.path.stat().st_size
+    if spill_file.request_ids is not None:
+        spill_file.request_ids = frozenset(spill_file.request_ids - consumed_ids)
+
+
+async def replay_usage_details_spill() -> int:
+    """Write one batch of spilled detail rows, oldest file first.
+
+    Called after a successful flush: the database just accepted a write, so
+    the batch has a chance, and a failure leaves the file for the next tick.
+    Only ``model_usage_details`` is written; the rollup already counted the
+    report when it was first accepted.
+
+    Returns:
+        The number of rows written.
+    """
+    if _usage_details_spill_dir is None:
+        return 0
+    async with gateway_buffers_lock:
+        if not _spill_files:
+            return 0
+        spill_file = _spill_files[0]
+        spill_file.in_use = True
+        try:
+            batch, consumed_ids, remainder_offset, bad_lines = _read_spill_batch(
+                spill_file.path
+            )
+        except OSError:
+            spill_file.in_use = False
+            logger.error(
+                "Could not read usage-details spill file %s; leaving it for "
+                "the next pass.",
+                spill_file.path,
+                exc_info=True,
+            )
+            return 0
+        if not batch and bad_lines == 0:
+            spill_file.in_use = False
+            return 0
+    try:
+        if batch:
+            await store_usage_metrics([], batch)
+    except asyncio.CancelledError:
+        async with gateway_buffers_lock:
+            spill_file.in_use = False
+        raise
+    except Exception as e:
+        async with gateway_buffers_lock:
+            spill_file.in_use = False
+        if (count := _SPILL_REPLAY_FAILURE_THROTTLE.hit()) is not None:
+            logger.error(
+                "Could not replay usage-details spill file %s (%s: %s); "
+                "retrying after the next flush (%d failures in the last ~%ds).",
+                spill_file.path,
+                type(e).__name__,
+                e,
+                count,
+                int(_SPILL_REPLAY_FAILURE_THROTTLE.interval),
+            )
+        return 0
+    async with gateway_buffers_lock:
+        # Eviction skips a file marked in use, so it is still here; the
+        # identity check only keeps a future caller from resurrecting one.
+        if bad_lines:
+            logger.warning(
+                "Skipped %d malformed line(s) in usage-details spill file %s.",
+                bad_lines,
+                spill_file.path,
+            )
+        if any(candidate is spill_file for candidate in _spill_files):
+            _finish_spill_batch(spill_file, consumed_ids, remainder_offset)
+        else:
+            gateway_details_request_ids.difference_update(consumed_ids)
+    logger.debug(
+        "Replayed %d usage-detail row(s) from %s.", len(batch), spill_file.path
     )
+    return len(batch)
 
 
 def _maybe_warn_missing_route_id(
@@ -679,71 +1228,77 @@ def _maybe_warn_missing_route_id(
         )
 
 
-def _maybe_warn_duplicate_reports(batch_duplicates: int) -> None:
-    """Emit at most one 'duplicate request_id' warning per interval.
+def _maybe_warn_duplicate_reports(
+    batch_duplicates: int, buffer_duplicates: int
+) -> None:
+    """Emit at most one warning per duplicate source per interval.
 
-    Accumulates the suppressed count across batches and flushes it the next
-    time the interval has elapsed, so a plugin retrying a batch shows up as
-    one log line per minute with the running total rather than one per report.
-    Caller must hold ``gateway_buffers_lock``.
+    A repeat inside one batch and a repeat of something already buffered are
+    different signals — the first is a plugin sending the same report twice,
+    the second a retry racing the flush — so each gets its own count and line.
+    Suppressed counts accumulate and are reported with the next line. Caller
+    must hold ``gateway_buffers_lock``.
     """
-    global _duplicate_report_last_warned_at, _duplicate_report_suppressed
-    if batch_duplicates <= 0:
-        return
-    _duplicate_report_suppressed += batch_duplicates
-    now = time.monotonic()
-    if now - _duplicate_report_last_warned_at < _DUPLICATE_REPORT_WARN_INTERVAL_SECONDS:
-        return
-    total = _duplicate_report_suppressed
-    _duplicate_report_last_warned_at = now
-    _duplicate_report_suppressed = 0
-    logger.warning(
-        "Dropped %d gateway usage report(s) in the last ~%ds whose "
-        "request_id was already buffered.",
-        total,
-        int(_DUPLICATE_REPORT_WARN_INTERVAL_SECONDS),
-    )
+    if batch_duplicates > 0 and (count := _BATCH_DUPLICATE_REPORT_THROTTLE.hit()):
+        logger.warning(
+            "Dropped %d gateway usage report(s) in the last ~%ds that "
+            "repeated a request_id already seen in the same batch.",
+            count,
+            int(_BATCH_DUPLICATE_REPORT_THROTTLE.interval),
+        )
+    if buffer_duplicates > 0 and (count := _BUFFER_DUPLICATE_REPORT_THROTTLE.hit()):
+        logger.warning(
+            "Dropped %d gateway usage report(s) in the last ~%ds whose "
+            "request_id was already buffered or being written.",
+            count,
+            int(_BUFFER_DUPLICATE_REPORT_THROTTLE.interval),
+        )
 
 
 async def flush_gateway_metrics():
     async with gateway_buffers_lock:
-        if not gateway_metrics_buffer and not gateway_details_buffer:
-            return
         pending_rollups = gateway_metrics_buffer.copy()
         pending_details = list(gateway_details_buffer)
         gateway_metrics_buffer.clear()
         gateway_details_buffer.clear()
         pending_request_ids = {_dedup_request_id(metric) for metric in pending_details}
 
-    try:
-        await store_usage_metrics(list(pending_rollups.values()), pending_details)
-    except BaseException as e:
-        # The buffers were drained above, so whatever happens next has to put
-        # the batch back or it is lost -- including a cancellation at shutdown,
-        # which does not go through ``except Exception``.
-        if isinstance(e, Exception):
-            logger.error(f"Error flushing gateway metrics to DB: {e}")
+    if pending_rollups or pending_details:
+        try:
+            await store_usage_metrics(list(pending_rollups.values()), pending_details)
+        except BaseException as e:
+            # The buffers were drained above, so whatever happens next has to
+            # put the batch back or it is lost -- including a cancellation at
+            # shutdown, which does not go through ``except Exception``.
+            if isinstance(e, Exception):
+                logger.error(f"Error flushing gateway metrics to DB: {e}")
+            else:
+                logger.warning(
+                    "Gateway metrics flush was interrupted; re-buffering %d "
+                    "rollup and %d detail reports.",
+                    len(pending_rollups),
+                    len(pending_details),
+                )
+            async with gateway_buffers_lock:
+                # Rollups include usage whose audit rows may already have
+                # been evicted.
+                for key, rollup in pending_rollups.items():
+                    newer = gateway_metrics_buffer.get(key)
+                    if newer is not None:
+                        _merge_rollup(rollup, newer)
+                    gateway_metrics_buffer[key] = rollup
+                # Reports accepted during the write are newer than the
+                # drained batch.
+                gateway_details_buffer[:0] = pending_details
+                _trim_details_buffer_locked()
+            if not isinstance(e, Exception):
+                raise
         else:
-            logger.warning(
-                "Gateway metrics flush was interrupted; re-buffering %d rollup "
-                "and %d detail reports.",
-                len(pending_rollups),
-                len(pending_details),
-            )
-        async with gateway_buffers_lock:
-            # Rollups include usage whose audit rows may already have been evicted.
-            for key, rollup in pending_rollups.items():
-                newer = gateway_metrics_buffer.get(key)
-                if newer is not None:
-                    _merge_rollup(rollup, newer)
-                gateway_metrics_buffer[key] = rollup
-            # Reports accepted during the write are newer than the drained batch.
-            gateway_details_buffer[:0] = pending_details
-            _trim_details_buffer_locked()
-        if not isinstance(e, Exception):
-            raise
-    else:
-        await _release_request_ids(pending_request_ids)
+            await _release_request_ids(pending_request_ids)
+    # A successful flush means the database is accepting writes, so the spill
+    # backlog gets one batch before the next tick. An empty buffer still
+    # reaches this: after a restart the backlog is the only thing pending.
+    await replay_usage_details_spill()
 
 
 async def _release_request_ids(request_ids: Set[Optional[str]]) -> None:

@@ -128,7 +128,9 @@ async def _populate_request_metrics(
     for request_id, ttft, completed, input_tokens, output_tokens in await session.exec(
         statement
     ):
-        # A gateway fallback can report multiple observations under one ID.
+        # One downstream request can still land more than one observation
+        # under an ID: a retry after ingest's per-process dedup window, or a
+        # report on another replica. Neither can be attributed to one entry.
         if request_id in metrics or (ttft is None and not completed):
             metrics[request_id] = None
         else:

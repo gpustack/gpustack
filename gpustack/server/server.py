@@ -105,7 +105,10 @@ from gpustack.server.system_load import SystemLoadCollector
 from gpustack.server.sources.probe import SourceRefresher
 from gpustack.server.update_check import UpdateChecker
 from gpustack.server.worker_status_buffer import flush_worker_status_to_db
-from gpustack.server.metrics_collector import flush_gateway_metrics_to_db
+from gpustack.server.metrics_collector import (
+    configure_usage_details_spill,
+    flush_gateway_metrics_to_db,
+)
 from gpustack.server.usage_details_archiver import UsageDetailsArchiver
 from gpustack.server.resource_event_logger import ResourceEventLogger
 from gpustack.server.resource_usage_collector import ResourceUsageCollector
@@ -599,6 +602,7 @@ class Server:
         # Always start — both the gateway report endpoint and the in-process
         # ModelUsageMiddleware feed the same buffer, so the flusher must run
         # even when the external gateway is disabled.
+        configure_usage_details_spill(self._config.data_dir)
         self._create_supervised_task(
             "flush_gateway_metrics_to_db", flush_gateway_metrics_to_db
         )

@@ -151,10 +151,12 @@ class ModelUsageDetails(SQLModel, BaseModelMixin, table=True):
     # echoes it downstream under ``X-GPUStack-Request-Id`` so the user has it
     # to quote.
     #
-    # Indexed, never constrained unique. It identifies a *downstream* request
-    # while a row is written per filter-chain run, and a fallback pass is an
-    # internal redirect of the same downstream request — so two rows can
-    # legitimately carry one value.
+    # Indexed, never constrained unique. It identifies a *downstream* request,
+    # and ingest drops a repeat while the first report is still in this
+    # process's buffer or write in flight — so a fallback pass, which is an
+    # internal redirect of the same downstream request, no longer lands a
+    # second row inside that window. A retry that arrives after the window,
+    # or on another replica, can still produce two rows under one value.
     request_id: Optional[str] = Field(default=None, index=True)
     # The model's own id for this response (``chatcmpl-…``, ``resp_…``,
     # ``msg_…``, ``embd-…``), taken verbatim from whatever the upstream put

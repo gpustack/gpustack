@@ -15,6 +15,7 @@ from gpustack.schemas.config import GatewayModeEnum
 from gpustack.server.init_db import connect_db
 from gpustack.server.metrics_collector import (
     FLUSH_INTERVAL_SECONDS,
+    configure_usage_details_spill,
     flush_gateway_metrics,
     gateway_details_buffer,
     gateway_metrics_buffer,
@@ -62,6 +63,9 @@ def create_usage_ingest_app(cfg: Config) -> FastAPI:
     runs none of the control plane: the point of the process is that usage
     accounting never shares the server's event loop.
     """
+    # This process owns one of the details buffers, so it owns a spill
+    # directory under the data directory as well.
+    configure_usage_details_spill(cfg.data_dir)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
