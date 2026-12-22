@@ -34,6 +34,7 @@ from gpustack.client import ClientSet
 from gpustack.config import registration
 from gpustack.config.config import Config
 from gpustack.schemas.cache_providers import (
+    ASCEND_DEFAULT_VARIANT,
     CPU_BACKEND,
     CUSTOM_VERSION,
     DEFAULT_PORT_NAME,
@@ -75,12 +76,6 @@ from gpustack.utils.runtime import set_container_rdma, transform_workload_plan
 logger = logging.getLogger(__name__)
 
 HEALTH_PROBE_TIMEOUT_SECONDS = 2
-
-ASCEND_DEFAULT_VARIANT = "910b"
-"""The generation an Ascend node is served when its SoC matches no known
-variant, which is the inference path's own default (see ``_resolve_image``
-in worker/backends). Sharing the guess is the point: the cache server and
-the engines it serves land on one generation's build."""
 
 MAX_CONSECUTIVE_RESTARTS = 5
 """Consecutive crashes tolerated before the instance is parked in ERROR."""

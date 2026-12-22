@@ -780,6 +780,8 @@ def test_runner_dependency_versions_filters_incompatible_package_lines():
         == "0.5.9"
     )
     assert derived.default_version_for_runtimes([(CPU_BACKEND, None)]) == "0.5.7"
+    assert derived.default_version_for_runtimes([(None, None)]) == "0.5.7"
+    assert derived.default_version_for_runtimes([("", None)]) == "0.5.7"
     assert derived.default_version_for_runtimes([("cann", "950")]) == "0.5.9"
 
     with pytest.raises(ValidationError, match="runner_dependency_versions"):

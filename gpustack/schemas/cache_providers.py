@@ -21,6 +21,12 @@ CPU_BACKEND = "cpu"
 platform spells it — the framework token a worker with no GPU is matched
 against when its inference backend picks an image."""
 
+ASCEND_DEFAULT_VARIANT = "910b"
+"""The generation an Ascend node is served when its SoC matches no known
+variant, which is the inference path's own default (see ``_resolve_image``
+in worker/backends). Sharing the guess keeps server-side version selection
+and worker-side image resolution on the same generation's build."""
+
 LocalizedText = Union[str, Dict[str, str]]
 """A user-facing string, either bare or keyed by locale.
 
@@ -1421,7 +1427,9 @@ class CacheProvider(BaseModel):
             return self.default_version
 
         unique = list(
-            dict.fromkeys((backend, variant) for backend, variant in runtimes)
+            dict.fromkeys(
+                (backend or CPU_BACKEND, variant) for backend, variant in runtimes
+            )
         )
 
         def score(config: CacheProviderVersionConfig) -> Tuple[int, int]:

@@ -512,6 +512,7 @@ def test_lmcache_provider_declaration():
     # render empty and drop while the feature is off.
     assert coordinator.enabled_by == "enable_p2p"
     assert coordinator.gpu_access is False
+    assert coordinator.env == {"TORCH_DEVICE_BACKEND_AUTOLOAD": "0"}
     assert server.depends_on == "coordinator"
     assert server.enabled_ports({}) == ["port", "metrics"]
     assert server.enabled_ports({"enable_p2p": True}) == ["port", "metrics", "p2p"]
@@ -893,11 +894,10 @@ def test_meshfusion_provider_is_a_branded_lmcache_clone():
     assert meshfusion.runner_dependency is None
 
     # Every integration is framework-scoped — the catalog is the single
-    # accelerator gate. MeshFusion diverges from LMCache only by the
-    # extra cann-scoped vLLM entry (an assumed placeholder for XSKY;
-    # vllm-ascend trails vLLM, so its attachable range is declared
-    # separately). The connector settings mirror LMCache's, while MeshFusion
-    # omits the non-hybrid manager flag because its image owns that setup.
+    # accelerator gate. Both providers declare cuda and cann vLLM entries,
+    # with different cann version floors and connector settings. MeshFusion's
+    # connector settings mirror LMCache's cuda entry, while MeshFusion omits
+    # the non-hybrid manager flag because its image owns that setup.
     vllm_entries = [
         c for c in meshfusion.inference_backend_integrations if c.backend == "vLLM"
     ]
