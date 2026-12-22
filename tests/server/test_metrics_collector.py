@@ -651,6 +651,102 @@ async def test_lock_connection_is_retired_when_cancellation_hits_after_get_lock(
     fake.connection.close.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    "cap,pending,arrivals,expected_details",
+    [
+        (1, "A", "B", "B"),
+        (1, "AB", "", "B"),
+        (1, "AB", "C", "C"),
+        (4, "AB", "CD", "ABCD"),
+        (0, "AB", "C", ""),
+    ],
+)
+@pytest.mark.asyncio
+async def test_failed_flush_retries_all_usage_and_newest_details(
+    monkeypatch, cap, pending, arrivals, expected_details
+):
+    from gpustack.server import metrics_collector as mc
+
+    def reports(ids):
+        return [
+            ModelUsageMetrics(
+                model="m",
+                model_route_id=1,
+                request_id=key,
+                completed=True,
+                completed_at=1757548800000,
+                input_token=10,
+            )
+            for key in ids
+        ]
+
+    async def fail_during_ingest(rollups, details):
+        await accumulate_gateway_metrics(reports(arrivals))
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", cap)
+    await accumulate_gateway_metrics(reports(pending))
+    monkeypatch.setattr(mc, "store_usage_metrics", fail_during_ingest)
+    await mc.flush_gateway_metrics()
+
+    retry = AsyncMock()
+    monkeypatch.setattr(mc, "store_usage_metrics", retry)
+    await mc.flush_gateway_metrics()
+    retry.assert_awaited_once()
+    (rollup,), details = retry.await_args.args
+    assert [row.request_id for row in details] == list(expected_details)
+    count = len(pending) + len(arrivals)
+    assert (rollup.request_count, rollup.input_token) == (count, 10 * count)
+    assert not gateway_metrics_buffer and not gateway_details_buffer
+
+
+@pytest.mark.asyncio
+async def test_cancelled_flush_merges_only_matching_rollups(monkeypatch):
+    from gpustack.server import metrics_collector as mc
+
+    report = ModelUsageMetrics(
+        model="m",
+        model_route_id=1,
+        organization_id="shared",
+        completed=True,
+        completed_at=1757548800000,
+        input_token=10,
+        output_token=5,
+        total_token=15,
+        input_cached_token=2,
+        image_count=USAGE_QUANTITY_MAX - 1,
+        image_pixel_count=USAGE_QUANTITY_MAX - 1,
+    )
+    other = report.model_copy(update={"organization_id": "pending"})
+    newer = report.model_copy(update={"organization_id": "new"})
+
+    async def cancelled_store(rollups, details):
+        await accumulate_gateway_metrics([report, newer])
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+    monkeypatch.setattr(mc, "store_usage_metrics", cancelled_store)
+    await accumulate_gateway_metrics([report, other])
+    with pytest.raises(asyncio.CancelledError):
+        await mc.flush_gateway_metrics()
+
+    by_org = {row.organization_id: row for row in gateway_metrics_buffer.values()}
+    assert by_org["pending"] == other
+    assert by_org["new"] == newer
+    assert by_org["shared"] == report.model_copy(
+        update={
+            "request_count": 2,
+            "input_token": 20,
+            "output_token": 10,
+            "total_token": 30,
+            "input_cached_token": 4,
+            "image_count": USAGE_QUANTITY_MAX,
+            "image_pixel_count": USAGE_QUANTITY_MAX,
+        }
+    )
+    assert gateway_details_buffer == [newer]
+
+
 @pytest.mark.asyncio
 async def test_interrupted_flush_puts_the_drained_batch_back(monkeypatch, caplog):
     """The flush drains the buffers before writing. A cancellation at shutdown

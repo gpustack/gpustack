@@ -497,9 +497,8 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
                 missing_route_id_sample = incoming
         # Take ownership once per incoming item before any in-place work:
         # ``_estimate_partial_usage`` and tag bounding mutate fields directly,
-        # and the caller's instance must remain untouched. The rollup buffer
-        # clones lazily on first key insertion so large re-buffering batches
-        # (e.g. DB flush retry) do not hold two copies of every detail row.
+        # and the caller's instance must remain untouched. Only the first
+        # detail in each bucket needs a separate copy for the rollup.
         detail = incoming.model_copy()
         _sanitize_image_units(detail)
         # Tags are caller-controlled text, so they are bounded here, before
@@ -530,26 +529,29 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
                 rollup.attributes = None
                 gateway_metrics_buffer[key] = rollup
             else:
-                existing.input_token += detail.input_token
-                existing.output_token += detail.output_token
-                existing.total_token += detail.total_token
-                existing.input_cached_token += detail.input_cached_token
-                existing.request_count += detail.request_count
-                existing.image_count = _saturating_add(
-                    existing.image_count, detail.image_count
-                )
-                existing.image_pixel_count = _saturating_add(
-                    existing.image_pixel_count, detail.image_pixel_count
-                )
+                _merge_rollup(existing, detail)
         _trim_details_buffer_locked()
         _maybe_warn_missing_route_id(missing_route_id_count, missing_route_id_sample)
+
+
+def _merge_rollup(rollup: ModelUsageMetrics, incoming: ModelUsageMetrics) -> None:
+    """Add a report or another rollup from the same bucket in place."""
+    rollup.input_token += incoming.input_token
+    rollup.output_token += incoming.output_token
+    rollup.total_token += incoming.total_token
+    rollup.input_cached_token += incoming.input_cached_token
+    rollup.request_count += incoming.request_count
+    rollup.image_count = _saturating_add(rollup.image_count, incoming.image_count)
+    rollup.image_pixel_count = _saturating_add(
+        rollup.image_pixel_count, incoming.image_pixel_count
+    )
 
 
 def _trim_details_buffer_locked() -> None:
     """Cap ``gateway_details_buffer`` to bound memory under persistent flush
     failure.
 
-    The flush failure path re-accumulates pending details so transient errors
+    The flush failure path restores pending details so transient errors
     don't lose the audit trail, but persistent failures (DB down, schema
     drift, constraint violation) would let the buffer grow unbounded as new
     ingest piles on. Drop oldest entries past the cap and log once per
@@ -613,13 +615,13 @@ async def flush_gateway_metrics():
     async with gateway_buffers_lock:
         if not gateway_metrics_buffer and not gateway_details_buffer:
             return
-        pending_rollups = list(gateway_metrics_buffer.values())
+        pending_rollups = gateway_metrics_buffer.copy()
         pending_details = list(gateway_details_buffer)
         gateway_metrics_buffer.clear()
         gateway_details_buffer.clear()
 
     try:
-        await store_usage_metrics(pending_rollups, pending_details)
+        await store_usage_metrics(list(pending_rollups.values()), pending_details)
     except BaseException as e:
         # The buffers were drained above, so whatever happens next has to put
         # the batch back or it is lost -- including a cancellation at shutdown,
@@ -633,9 +635,16 @@ async def flush_gateway_metrics():
                 len(pending_rollups),
                 len(pending_details),
             )
-        # Re-buffering raw details restores both buffers via the same
-        # aggregation logic as the original ingest path.
-        await accumulate_gateway_metrics(pending_details)
+        async with gateway_buffers_lock:
+            # Rollups include usage whose audit rows may already have been evicted.
+            for key, rollup in pending_rollups.items():
+                newer = gateway_metrics_buffer.get(key)
+                if newer is not None:
+                    _merge_rollup(rollup, newer)
+                gateway_metrics_buffer[key] = rollup
+            # Reports accepted during the write are newer than the drained batch.
+            gateway_details_buffer[:0] = pending_details
+            _trim_details_buffer_locked()
         if not isinstance(e, Exception):
             raise
 
