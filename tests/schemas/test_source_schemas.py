@@ -479,6 +479,19 @@ def test_normalize_backend_yaml_validates():
             )
 
 
+@pytest.mark.parametrize("name", [" vllm ", "SGLang ", " MiNdIe"])
+def test_community_source_rejects_padded_engine_names_on_write(name):
+    cards = [_backend(n, {"v1": "img:v1"}) for n in (name, "vendor-vllm")]
+    raw = yaml.safe_dump(cards)
+    with pytest.raises(ValueError, match="built-in engine"):
+        normalize_backend_yaml(raw, strict=True)
+
+    # Reconciliation must still read all cards in a previously stored source.
+    stored = SourceContent("custom", SourceTypeEnum.URL, raw)
+    versions = {(name, "v1"), ("vendor-vllm", "v1")}
+    assert compute_disappearing_backend_versions([stored], versions) == set()
+
+
 @pytest.mark.parametrize("family", ["vLLM", "SGLang", None])
 def test_normalize_backend_yaml_keeps_family(family):
     card = _backend("foo", {"nightly": "img:nightly"}, backend_family=family)

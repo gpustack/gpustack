@@ -16,7 +16,7 @@ from gpustack.schemas.inference_backend import (
     is_built_in_backend,
     is_built_in_pd_router,
 )
-from gpustack.schemas.models import BackendSourceEnum
+from gpustack.schemas.models import BackendSourceEnum, canonical_builtin_backend_name
 from gpustack.schemas.source import (
     SourceContent,
     SourceMixin,
@@ -149,7 +149,9 @@ def _accept_community_backend_name(name: str, *, strict: bool) -> bool:
     return False
 
 
-def _parse_backend_yaml(raw: Optional[str], strict: bool = False) -> List[dict]:
+def _parse_backend_yaml(
+    raw: Optional[str], strict: bool = False, *, stored: bool = False
+) -> List[dict]:
     """Parse and validate community-backend YAML, returning the backend config
     dicts. Raises ``ValueError`` on any problem (→ HTTP 400, source not stored).
 
@@ -179,7 +181,10 @@ def _parse_backend_yaml(raw: Optional[str], strict: bool = False) -> List[dict]:
         name = config.get("backend_name")
         if not name:
             raise ValueError(f"entry #{index} is missing backend_name")
-        if not _accept_community_backend_name(name, strict=strict):
+        # New sources must reserve the same names as deployment specs, even
+        # for lenient URL fetches. Reconcile existing cards by their stored names.
+        lookup_name = name if stored else canonical_builtin_backend_name(name)
+        if not _accept_community_backend_name(lookup_name, strict=strict):
             continue
         version_configs = config.get("version_configs")
         if not version_configs or not isinstance(version_configs, dict):
@@ -300,7 +305,7 @@ def _merge_backend_sources(
     skipped: List[str] = []
     for source in sources:
         try:
-            configs = _parse_backend_yaml(source.content)
+            configs = _parse_backend_yaml(source.content, stored=True)
         except ValueError as e:
             logger.error(f"Skipping unreadable backend source {source.name}: {e}")
             skipped.append(source.name)
