@@ -1,4 +1,5 @@
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -6,9 +7,11 @@ from prometheus_client import CollectorRegistry, generate_latest
 from prometheus_client.core import GaugeMetricFamily
 import pytest
 
+from gpustack.policies.base import Allocated
 from gpustack.utils.task import run_periodically
 from gpustack.worker import exporter as exporter_module
 from gpustack.worker.exporter import MetricExporter
+from tests.utils.model import new_model_instance
 
 
 def _exporter(cache=None):
@@ -86,6 +89,100 @@ def test_worker_metric_families_use_the_gpustack_prefix():
     gpu_info = families["gpustack:worker_node_gpu"]
     assert [s.name for s in gpu_info.samples] == ["gpustack:worker_node_gpu_info"]
     assert gpu_info.samples[0].labels["gpu_name"] == "NVIDIA A100"
+
+
+def _status_with_gpu():
+    gpu = SimpleNamespace(
+        index=0,
+        name="NVIDIA A100",
+        core=None,
+        temperature=None,
+        power=None,
+        power_used=None,
+        memory=SimpleNamespace(total=1000, used=400),
+    )
+    return SimpleNamespace(
+        os=None,
+        kernel=None,
+        uptime=None,
+        cpu=SimpleNamespace(total=8, utilization_rate=20),
+        memory=SimpleNamespace(total=10000, used=2000),
+        gpu_devices=[gpu],
+        filesystem=None,
+    )
+
+
+def test_allocated_gpu_memory_is_exported_when_lookup_completes():
+    instance = new_model_instance(
+        1,
+        "instance",
+        1,
+        worker_id=1,
+        gpu_indexes=[0],
+        computed_resource_claim=Allocated(ram=0, vram={0: 512}),
+    )
+    clientset = SimpleNamespace(
+        model_instances=SimpleNamespace(list=lambda: SimpleNamespace(items=[instance]))
+    )
+    exporter = MetricExporter(
+        cfg=SimpleNamespace(worker_metrics_port=10151, disable_openapi_docs=False),
+        collector=SimpleNamespace(
+            timed_collect=lambda clientset=None: SimpleNamespace(
+                status=_status_with_gpu()
+            )
+        ),
+        worker_name_getter=lambda: "w",
+        worker_ip_getter=lambda: "10.0.0.1",
+        worker_id_getter=lambda: 1,
+        clientset_getter=lambda: clientset,
+    )
+
+    families = {m.name: m for m in exporter.collect_worker_metrics()}
+
+    allocated = families["gpustack:worker_node_gram_allocated_bytes"]
+    assert [s.value for s in allocated.samples] == [512]
+
+
+def test_stalled_allocation_lookup_does_not_block_local_metrics(monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+
+    def stalled_list():
+        started.set()
+        release.wait(5)
+        return SimpleNamespace(items=[])
+
+    clientset = SimpleNamespace(model_instances=SimpleNamespace(list=stalled_list))
+    exporter = MetricExporter(
+        cfg=SimpleNamespace(worker_metrics_port=10151, disable_openapi_docs=False),
+        collector=SimpleNamespace(
+            timed_collect=lambda clientset=None: SimpleNamespace(
+                status=_status_with_gpu()
+            )
+        ),
+        worker_name_getter=lambda: "w",
+        worker_ip_getter=lambda: "10.0.0.1",
+        worker_id_getter=lambda: 1,
+        clientset_getter=lambda: clientset,
+    )
+    monkeypatch.setattr(exporter_module, "ALLOCATED_VRAM_LOOKUP_TIMEOUT_SECONDS", 0.05)
+
+    try:
+        began = time.monotonic()
+        families = {m.name: m for m in exporter.collect_worker_metrics()}
+        elapsed = time.monotonic() - began
+    finally:
+        release.set()
+        for _ in range(100):
+            if not exporter._allocated_vram_lookup_in_flight:
+                break
+            time.sleep(0.01)
+
+    assert started.is_set()
+    assert elapsed < 0.5
+    assert families["gpustack:worker_node_cpu_cores"].samples[0].value == 8
+    assert families["gpustack:worker_node_gram_used_bytes"].samples[0].value == 400
+    assert not families["gpustack:worker_node_gram_allocated_bytes"].samples
 
 
 @pytest.fixture

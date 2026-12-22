@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from math import isfinite
-from threading import Lock
+from threading import Event, Lock, Thread
 import time
 from typing import Callable
 
@@ -33,6 +33,7 @@ from fastapi import FastAPI, Response
 
 logger = logging.getLogger(__name__)
 HARDWARE_IDENTITY_TTL_SECONDS = 30.0
+ALLOCATED_VRAM_LOOKUP_TIMEOUT_SECONDS = 0.5
 
 unified_registry = CollectorRegistry()
 raw_registry = CollectorRegistry()
@@ -142,6 +143,8 @@ class MetricExporter(Collector):
         self._hardware_identity = None
         self._hardware_identity_lock = Lock()
         self._hardware_identity_refresh_lock = Lock()
+        self._allocated_vram_lock = Lock()
+        self._allocated_vram_lookup_in_flight = False
         self._collectors_registered = False
 
     def collect(self):
@@ -334,16 +337,7 @@ class MetricExporter(Collector):
         # (compute_worker_allocated against the ModelInstance table). We
         # recompute here purely to keep the Prometheus metric working,
         # using the same helper to guarantee identical math.
-        allocated_vram: dict[int, int] = {}
-        try:
-            clientset = self._clientset_getter()
-            if clientset is not None:
-                model_instances = clientset.model_instances.list()
-                allocated_vram = compute_worker_allocated(
-                    model_instances.items, self._worker_id_getter()
-                ).vram
-        except Exception as e:
-            logger.error(f"Failed to compute allocated GPU memory for metrics: {e}")
+        allocated_vram = self._collect_allocated_vram()
 
         if status.gpu_devices is not None:
             for i, d in enumerate(status.gpu_devices):
@@ -444,6 +438,47 @@ class MetricExporter(Collector):
         yield filesystem_total
         yield filesystem_used
         yield filesystem_utilization_rate
+
+    def _fetch_allocated_vram(self) -> dict[int, int]:
+        if self._clientset_getter is None:
+            return {}
+        clientset = self._clientset_getter()
+        if clientset is None:
+            return {}
+        model_instances = clientset.model_instances.list()
+        return compute_worker_allocated(
+            model_instances.items, self._worker_id_getter()
+        ).vram
+
+    def _collect_allocated_vram(self) -> dict[int, int]:
+        if self._clientset_getter is None:
+            return {}
+        with self._allocated_vram_lock:
+            if self._allocated_vram_lookup_in_flight:
+                return {}
+            self._allocated_vram_lookup_in_flight = True
+        result: dict[int, int] = {}
+        finished = Event()
+
+        def lookup():
+            nonlocal result
+            try:
+                result = self._fetch_allocated_vram()
+            except Exception as e:
+                logger.error(f"Failed to compute allocated GPU memory for metrics: {e}")
+            finally:
+                finished.set()
+                with self._allocated_vram_lock:
+                    self._allocated_vram_lookup_in_flight = False
+
+        Thread(target=lookup, daemon=True).start()
+        if not finished.wait(ALLOCATED_VRAM_LOOKUP_TIMEOUT_SECONDS):
+            logger.debug(
+                "Timed out computing allocated GPU memory for metrics; omitting "
+                "allocated GPU memory until the Server responds."
+            )
+            return {}
+        return result
 
     def _worker_registration(self):
         if self._worker_uuid_getter is None:
