@@ -711,6 +711,38 @@ async def test_auto_matching_mode():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config, supported",
+    [
+        (VersionConfig(custom_framework="CUDA"), True),
+        (VersionConfig(custom_framework=" CuDa "), True),
+        (VersionConfig(built_in_frameworks=["rocm", " CUDA "]), True),
+        (VersionConfig(custom_framework=" CPU "), True),
+        (VersionConfig(built_in_frameworks=["RoCm"]), False),
+        (VersionConfig(custom_framework=" ", built_in_frameworks=[]), False),
+        (VersionConfig(), False),
+    ],
+)
+async def test_declared_frameworks_match_cuda_worker(config, supported):
+    model = create_model(backend="vendor-custom", backend_version="v1-custom")
+    backend = create_inference_backend(
+        backend_name=model.backend, version_configs={model.backend_version: config}
+    )
+    with patch(
+        "gpustack.policies.worker_filters.backend_framework_filter.merged_service_runners",
+        return_value=[],
+    ) as runners:
+        result = await BackendFrameworkFilter(model)._has_supported_runners(
+            [backend], [], "cuda", model.backend_version, None
+        )
+    assert result is supported
+    if supported:
+        runners.assert_not_called()
+    else:
+        runners.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_has_supported_runners_with_merged_service_runners():
     """
     Test 13: Test _has_supported_runners method when using merged_service_runners.

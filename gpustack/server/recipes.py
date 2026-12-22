@@ -76,6 +76,7 @@ from gpustack.server.catalog import (
 )
 from gpustack.server.recipe_titles import title_variants
 from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStateEnum
+from gpustack.utils.inference_backend import version_config_supports_framework
 from gpustack.utils.model_catalog import filter_specs_by_gpu
 from gpustack.utils.recipes import (
     MAINTAINED_RECIPE_SOURCE,
@@ -1285,12 +1286,7 @@ class BackendCatalog:
                 ):
                     configs.update(row.version_configs.root or {})
         for version, config in configs.items():
-            frameworks = config.built_in_frameworks or []
-            if (
-                gpu_type in frameworks
-                or config.custom_framework in (gpu_type, "cpu")
-                or "cpu" in frameworks
-            ):
+            if version_config_supports_framework(config, gpu_type):
                 versions.add(version)
         return versions
 

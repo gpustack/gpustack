@@ -15,6 +15,7 @@ from gpustack.schemas.runner_source import (
     merged_service_runners,
 )
 from gpustack.server.db import async_session
+from gpustack.utils.inference_backend import version_config_supports_framework
 from gpustack.utils.motor_kv_conductor import (
     MOTOR_IMAGE_PLATFORM,
     MOTOR_PROGRAM_VERSION,
@@ -127,20 +128,7 @@ class BackendFrameworkFilter(WorkerFilter):
             if backend_version and backend_version != version:
                 continue
 
-            # Check if gpu_type is supported by custom_framework
-            is_custom_supported = version_config.custom_framework and (
-                version_config.custom_framework == "cpu"
-                or gpu_type == version_config.custom_framework
-            )
-
-            # Check if gpu_type is supported by built_in_frameworks
-            is_built_in_supported = version_config.built_in_frameworks and (
-                "cpu" in version_config.built_in_frameworks
-                or gpu_type in version_config.built_in_frameworks
-            )
-
-            # GPU is supported if either custom or built-in framework supports it
-            if is_custom_supported or is_built_in_supported:
+            if version_config_supports_framework(version_config, gpu_type):
                 return True
 
         kwargs = {
