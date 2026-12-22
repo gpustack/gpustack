@@ -48,6 +48,8 @@ jobs:
               if not path.is_dir() or path.name.startswith(".") or path.name in ignored:
                   continue
               source = path / "spec.yaml"
+              if not source.is_file():
+                  raise SystemExit(f"Missing backend spec: {source}")
               with source.open() as stream:
                   spec = yaml.safe_load(stream)
               if not isinstance(spec, dict) or not spec.get("backend_name"):

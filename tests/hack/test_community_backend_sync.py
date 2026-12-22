@@ -21,6 +21,7 @@ def _run_step(job, step_id, cwd, **env):
     return subprocess.run(
         ["bash", "-e", "-c", step["run"]],
         cwd=cwd,
+        # Only pass the inputs for this step so it cannot inherit CI credentials.
         env={
             "PATH": f"{cwd}:{Path(sys.executable).parent}:{os.environ['PATH']}",
             **env,
@@ -43,7 +44,11 @@ def test_partial_catalog_is_rejected_until_backend_directory_is_removed(tmp_path
     if spec is not None:
         (other / "spec.yaml").write_text(spec)
 
-    assert _run_step("bundle", "verify", tmp_path).returncode != 0
+    result = _run_step("bundle", "verify", tmp_path)
+    assert result.returncode != 0
+    if spec is None:
+        assert result.stderr.strip() == "Missing backend spec: two/spec.yaml"
+
     (other / "spec.yaml").unlink(missing_ok=True)
     other.rmdir()
     result = _run_step("bundle", "verify", tmp_path)
