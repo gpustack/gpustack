@@ -816,9 +816,7 @@ def _resolve_kv_cache_mode(
     if backend_family == BackendEnum.VLLM:
         params = backend_parameters or []
         if not tokenized:
-            params = [
-                token for item in params for token in split_command_arguments(item)
-            ]
+            params = flatten_to_argv(list(params))
         explicit_disable = _vllm_explicit_disable_hybrid_kv_cache_manager(params)
         allow_hybrid_sliding = explicit_disable is not True
         allow_chunked = explicit_disable is False

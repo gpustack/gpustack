@@ -1227,6 +1227,29 @@ def test_hybrid_disable_flags_follow_last_wins_semantics():
         )
         == swa_kv
     )
+    # A separate value remains one token even if it contains a flag name.
+    assert (
+        estimate_request_kv_cache_bytes_per_gpu(
+            hybrid,
+            seq_len,
+            backend_family=BackendEnum.VLLM,
+            backend_parameters=[
+                "--response-role",
+                "a --disable-hybrid-kv-cache-manager",
+            ],
+        )
+        == swa_kv
+    )
+    # A line continuation within a packed parameter introduces a real flag.
+    assert (
+        estimate_request_kv_cache_bytes_per_gpu(
+            hybrid,
+            seq_len,
+            backend_family=BackendEnum.VLLM,
+            backend_parameters=["--tp 2 \\\n--disable-hybrid-kv-cache-manager"],
+        )
+        == full_kv
+    )
     assert (
         estimate_request_kv_cache_bytes_per_gpu(
             hybrid,
