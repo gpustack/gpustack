@@ -441,6 +441,7 @@ worker:
   #   intel     - Intel XPU (Arc / Battlemage); uses operator device plugin by
   #               default (Auto), falling back to ZE_AFFINITY_MASK (see `intel`)
   #   cambricon - Cambricon MLU; mounts /usr/bin/cnmon and /usr/local/neuware
+  #   denglin   - Denglin GPU; uses global.manufacturers.denglin.runtimeName (default "dlrt")
   #   thead     - T-Head PPU; mounts /usr/local/PPU_SDK
   #
   # A CPU worker DaemonSet (`<release>-worker`) is rendered alongside these

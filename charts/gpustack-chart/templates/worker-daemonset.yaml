@@ -389,11 +389,14 @@ spec:
       hostIPC: true
       serviceAccountName: {{ $.Release.Name }}-worker
       dnsPolicy: ClusterFirstWithHostNet
-      {{- if or (eq $w.runtime "nvidia") (eq $w.runtime "mthreads") }}
+      {{- /*
+        Like the device-manager, the worker needs the runtime only when it
+        injects the driver libraries (for example, DLML via Denglin's dlrt).
+        Device injection alone is a requirement of the model workload.
+      */}}
       {{- $manufacturer := index $manufacturers $w.runtime | default dict }}
-      {{- with $manufacturer.runtimeName }}
-      runtimeClassName: {{ . | quote }}
-      {{- end }}
+      {{- if and $w.runtime $manufacturer.runtimeInjectsDriver $manufacturer.runtimeName }}
+      runtimeClassName: {{ $manufacturer.runtimeName | quote }}
       {{- end }}
   updateStrategy:
     rollingUpdate:

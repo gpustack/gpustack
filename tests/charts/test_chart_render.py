@@ -1396,23 +1396,32 @@ class TestImagePullSecret:
 
 
 @pytest.mark.parametrize(
-    "overrides,nvidia,mthreads",
+    "override,nvidia,mthreads,denglin",
     [
-        ([], "nvidia", "mthreads"),
-        (["--set", "global.manufacturers.nvidia.runtimeName=runc"], "runc", "mthreads"),
+        (None, "nvidia", "mthreads", "dlrt"),
+        ("global.manufacturers.nvidia.runtimeName=runc", "runc", "mthreads", "dlrt"),
         (
-            ["--set", "gpustack-operator.global.manufacturers.mthreads.runtimeName=mt"],
+            "gpustack-operator.global.manufacturers.mthreads.runtimeName=mt",
             "nvidia",
             "mt",
+            "dlrt",
         ),
-        (["--set", "global.manufacturers.nvidia.runtimeName="], None, "mthreads"),
-        (["--set", "global.manufacturers.mthreads=null"], "nvidia", None),
+        ("global.manufacturers.denglin.runtimeName=dl", "nvidia", "mthreads", "dl"),
+        ("global.manufacturers.nvidia.runtimeName=", None, "mthreads", "dlrt"),
+        ("global.manufacturers.mthreads=null", "nvidia", None, "dlrt"),
+        (
+            "global.manufacturers.nvidia.runtimeInjectsDriver=false",
+            None,
+            "mthreads",
+            "dlrt",
+        ),
     ],
 )
-def test_worker_runtime_classes_match_operator(overrides, nvidia, mthreads):
+def test_worker_runtime_classes_match_operator(override, nvidia, mthreads, denglin):
+    overrides = ["--set", override] if override else []
     docs = render(
         "--set",
-        "worker.enabled=true,worker.gpuVendors={nvidia,mthreads,amd}",
+        "worker.enabled=true,worker.gpuVendors={nvidia,mthreads,denglin,amd,ascend}",
         *overrides,
     )
     pods = {
@@ -1425,7 +1434,11 @@ def test_worker_runtime_classes_match_operator(overrides, nvidia, mthreads):
         for doc in docs
         if doc["kind"] == "RuntimeClass"
     }
-    for vendor, expected in (("nvidia", nvidia), ("mthreads", mthreads)):
+    for vendor, expected in (
+        ("nvidia", nvidia),
+        ("mthreads", mthreads),
+        ("denglin", denglin),
+    ):
         pod = pods[f"gpustack-worker-{vendor}"]
         if expected is None:
             assert vendor not in classes
@@ -1436,6 +1449,8 @@ def test_worker_runtime_classes_match_operator(overrides, nvidia, mthreads):
         assert classes[runtime] == expected
     assert "runtimeClassName" not in pods["gpustack-worker"]
     assert "runtimeClassName" not in pods["gpustack-worker-amd"]
+    assert "ascend" in classes
+    assert "runtimeClassName" not in pods["gpustack-worker-ascend"]
 
 
 class TestWorkerEnvironment:
@@ -1471,6 +1486,24 @@ class TestWorkerEnvironment:
         }
         assert env.get("NVIDIA_MIG_CONFIG_DEVICES") == "all"
         assert env.get("NVIDIA_MIG_MONITOR_DEVICES") == "all"
+
+    def test_the_denglin_worker_runs_under_the_dlrt_class(self):
+        # Denglin's container runtime handler is registered as the dlrt class,
+        # the operator's vendor identity names it, and it injects the node's
+        # DLML (libdlml.so) into every pod naming the class — the same
+        # injection the operator's denglin device manager relies on. The
+        # worker pod needs that injection to load the detector, so the vendor
+        # carries a runtime class instead of a hostPath library mount.
+        docs = render(
+            "--set", "worker.enabled=true", "--set", "worker.gpuVendors={denglin}"
+        )
+        vendor = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker-denglin"
+        )
+        assert vendor["spec"]["template"]["spec"]["runtimeClassName"] == "dlrt"
 
     def test_the_intel_worker_uses_class_scoped_nfd_rule_by_default(self):
         # NFD's generic pci-8086.present matches Intel NICs (class 02xx) on
