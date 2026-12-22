@@ -984,6 +984,7 @@ async def _resolve_and_validate_provider_version(
 
     if runtime_split:
         if not runtimes:
+            cache_service_in.provider_version = None
             return
         resolved = provider.default_version_for_runtimes(runtimes)
         if resolved:
@@ -1559,7 +1560,6 @@ async def create_cache_service(
     _validate_cache_service_config(cache_service_in, provider)
     _validate_management_url(cache_service_in, provider)
     _validate_fields(cache_service_in, provider)
-    _validate_resource_claims(cache_service_in, provider)
     _validate_cache_service_l2_storage(cache_service_in, provider)
     _validate_cache_service_worker_selector(cache_service_in)
     _reject_placeholder_secrets(cache_service_in, provider)
@@ -1567,6 +1567,7 @@ async def create_cache_service(
     await _resolve_and_validate_provider_version(
         session, cache_service_in, provider, omitted_version=omitted_version
     )
+    _validate_resource_claims(cache_service_in, provider)
     await _validate_cache_service_memory(session, cache_service_in, provider)
 
     cache_service_dict = cache_service_in.model_dump()
