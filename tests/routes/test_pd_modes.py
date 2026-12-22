@@ -140,8 +140,9 @@ def _resolve_preview(request):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('backend', ['vllm', ' vLlM '])
 async def test_confirm_pd_update_derives_distributed_default_from_canonical_backend(
-    monkeypatch,
+    monkeypatch, backend
 ):
     from gpustack.routes import models
     from gpustack.schemas.models import (
@@ -169,7 +170,7 @@ async def test_confirm_pd_update_derives_distributed_default_from_canonical_back
     update = ModelUpdate.model_validate(
         {
             **model.model_dump(),
-            'backend': 'vllm',
+            'backend': backend,
             'distributed_inference_across_workers': None,
             'pd_plan_commit': {'preview_token': 'tok'},
         }
@@ -787,6 +788,26 @@ async def test_deployment_preview_checks_cluster_visibility_before_loading_facts
     with pytest.raises(NotFoundException):
         await pd_modes.resolve_pd_deployment(None, ctx, request)
     resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'backend,canonical,expected',
+    [
+        ('vllm', 'vLLM', 'vllm-nixl'),
+        ('sglang', 'SGLang', 'sglang-mooncake'),
+        (' vLlM ', 'vLLM', 'vllm-nixl'),
+    ],
+)
+async def test_resolve_matches_canonical_builtin_backend(backend, canonical, expected):
+    from gpustack.routes import pd_modes
+
+    ctx = SimpleNamespace(current_principal_id=12)
+    result = await pd_modes.resolve(None, ctx, backend=backend, vendor='nvidia')
+    assert result.mode == expected
+    assert result == await pd_modes.resolve(
+        None, ctx, backend=canonical, vendor='nvidia'
+    )
 
 
 @pytest.mark.asyncio

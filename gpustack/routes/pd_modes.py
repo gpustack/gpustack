@@ -9,6 +9,7 @@ from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.common import DatabaseId, PaginatedList, Pagination
 from gpustack.schemas.models import (
     Model,
+    canonical_builtin_backend_name,
     canonicalize_model_backend_names,
     shared_cache_service_ids_by_role,
 )
@@ -217,7 +218,7 @@ async def resolve(
             or platform_principal_id()
         )
         backend = await resolve_backend_family_name(
-            session, backend, owner_id, cached=False
+            session, canonical_builtin_backend_name(backend), owner_id, cached=False
         )
     vendors = await cluster_vendors(session, cluster_id)
     return resolve_pd_mode(backend, vendors, vendor=vendor)
