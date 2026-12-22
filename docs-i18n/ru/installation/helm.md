@@ -301,8 +301,8 @@ global:
 2. Остановите собственные контроллеры оператора, но оставьте версию установленной, чтобы контроллеры Kueue продолжали работать — именно они завершают удаление на следующем этапе. Пока `gpustack-operator-worker` и `gpustack-operator-device-manager-*` DaemonSets работают, они воссоздают `LocalQueue`, `ClusterQueue` и `gpustack-node-devices` AdmissionCheck, как только вы их удаляете, поэтому счетчики никогда не достигают нуля:
 
     ```bash
-    kubectl -n gpustack-system scale deploy/gpustack-operator-worker --replicas=0
-    kubectl -n gpustack-system get ds -l app.kubernetes.io/name=gpustack-operator-device-manager -o name | xargs -I {} \
+    kubectl -n gpustack-system scale deploy -l app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=operator --replicas=0
+    kubectl -n gpustack-system get ds -l app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=device-manager -o name | xargs -I {} \
       kubectl -n gpustack-system patch {} -p '{"spec":{"template":{"spec":{"nodeSelector":{"gpustack.ai/uninstall-pause":"true"}}}}}'
     ```
 
