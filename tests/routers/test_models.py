@@ -1585,6 +1585,85 @@ async def test_enabling_pd_canonicalizes_legacy_backend_on_write(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_enabling_pd_preserves_inherited_distributed_setting(monkeypatch):
+    from gpustack.schemas.models import DisaggregationSpec
+    from gpustack.validation.pd.common import effective_model_spec
+
+    def legacy_model():
+        return Model(
+            id=1,
+            name="legacy",
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="org/legacy",
+            backend="vllm",
+            distributed_inference_across_workers=False,
+            owner_principal_id=CUSTOM_ORG_ID,
+            cluster_id=CLUSTER_ID,
+            disaggregation=None,
+            roles=None,
+            replicas=0,
+        )
+
+    def incoming(**fields):
+        return ModelUpdate.model_validate(
+            {
+                "name": "legacy",
+                "source": "huggingface",
+                "huggingface_repo_id": "org/legacy",
+                "disaggregation": DisaggregationSpec(mode="vllm-nixl"),
+                "roles": [
+                    {"name": "prefill"},
+                    {"name": "decode"},
+                ],
+                **fields,
+            }
+        )
+
+    seen = {}
+
+    async def validate(
+        session,
+        model_in,
+        *,
+        stored=None,
+        backend_canonicalized_only=False,
+        **kwargs,
+    ):
+        seen["backend_canonicalized_only"] = backend_canonicalized_only
+        effective = effective_model_spec(model_in, stored)
+        models_route._default_distributed_inference(
+            model_in,
+            effective,
+            "vLLM",
+            stored,
+            backend_canonicalized_only=backend_canonicalized_only,
+        )
+        return {}
+
+    monkeypatch.setattr(models_route, "validate_model_in", validate)
+
+    patch = await _capture_update_patch(monkeypatch, legacy_model(), incoming())
+    assert seen["backend_canonicalized_only"] is True
+    assert "distributed_inference_across_workers" not in patch.model_fields_set
+
+    patch = await _capture_update_patch(
+        monkeypatch, legacy_model(), incoming(backend="vLLM")
+    )
+    assert seen["backend_canonicalized_only"] is False
+    assert patch.distributed_inference_across_workers is True
+    assert "distributed_inference_across_workers" in patch.model_fields_set
+
+    patch = await _capture_update_patch(
+        monkeypatch,
+        legacy_model(),
+        incoming(distributed_inference_across_workers=None),
+    )
+    assert seen["backend_canonicalized_only"] is True
+    assert patch.distributed_inference_across_workers is True
+    assert "distributed_inference_across_workers" in patch.model_fields_set
+
+
+@pytest.mark.asyncio
 async def test_import_preserves_unchanged_legacy_backend_spelling(
     engine, no_gpu_lookup
 ):

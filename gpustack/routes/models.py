@@ -1036,6 +1036,7 @@ async def validate_model_in(
     for_evaluation: bool = False,
     validation_warnings: Optional[List[str]] = None,
     pd_plan: Optional[object] = None,
+    backend_canonicalized_only: bool = False,
 ) -> Mapping[str, str]:
     from gpustack.validation.pd.common import effective_model_spec
 
@@ -1065,7 +1066,13 @@ async def validate_model_in(
         backend_families=backend_families,
         backend_seeds=backend_seeds,
     )
-    _default_distributed_inference(model_in, effective, family, stored)
+    _default_distributed_inference(
+        model_in,
+        effective,
+        family,
+        stored,
+        backend_canonicalized_only=backend_canonicalized_only,
+    )
     generic_custom = is_custom_backend(effective.backend) and family not in (
         BackendEnum.VLLM,
         BackendEnum.SGLANG,
@@ -1261,13 +1268,16 @@ def _default_distributed_inference(
     effective: ModelSpecBase,
     family: str,
     stored: Optional[Model] = None,
+    *,
+    backend_canonicalized_only: bool = False,
 ) -> None:
     field = "distributed_inference_across_workers"
     if field in model_in.model_fields_set:
         if model_in.distributed_inference_across_workers is not None:
             return
     elif stored is not None and (
-        "backend" not in model_in.model_fields_set
+        backend_canonicalized_only
+        or "backend" not in model_in.model_fields_set
         or model_in.backend is None
         or model_in.backend == stored.backend
     ):
@@ -3518,8 +3528,11 @@ def _engine_command_changed(before: Dict[str, Any], model_in: ModelUpdate) -> bo
             continue
         old, new = before.get(field), getattr(model_in, field)
         if field == "backend":
-            old = canonical_builtin_backend_name(old)
-            new = canonical_builtin_backend_name(new)
+            # Match what the write persists: canonicalize a changed incoming
+            # spelling, but keep the stored legacy spelling when the request
+            # only echoes it back unchanged.
+            if old != new:
+                new = canonical_builtin_backend_name(new)
         else:
             old, new = old or None, new or None
         if old != new:
@@ -3532,8 +3545,8 @@ def _engine_command_changed(before: Dict[str, Any], model_in: ModelUpdate) -> bo
         for field in _ENGINE_COMMAND_FIELDS:
             old, new = prior.get(field), getattr(role, field, None)
             if field == "backend":
-                old = canonical_builtin_backend_name(old)
-                new = canonical_builtin_backend_name(new)
+                if old != new:
+                    new = canonical_builtin_backend_name(new)
             elif field != "backend_parameters":
                 old, new = old or None, new or None
             if old != new:
@@ -4090,16 +4103,21 @@ def _validate_scaling_schedule_update(model_in: ModelUpdate, stored: Model) -> N
 
 def _canonicalize_pd_enabling_backends(
     model: Model, model_in: ModelUpdate, fields_set: set[str]
-) -> None:
+) -> bool:
     if (
         model.disaggregation is not None
         or "disaggregation" not in fields_set
         or model_in.disaggregation is None
     ):
-        return
-    source_backend = model_in.backend if "backend" in fields_set else model.backend
+        return False
+    caller_set_backend = "backend" in fields_set
+    source_backend = model_in.backend if caller_set_backend else model.backend
     canonical_backend = canonical_builtin_backend_name(source_backend)
+    backend_canonicalized_only = False
     if canonical_backend != model.backend:
+        backend_canonicalized_only = (
+            not caller_set_backend or source_backend == model.backend
+        )
         model_in.backend = canonical_backend
         model_in.model_fields_set.add("backend")
     source_roles = model_in.roles if "roles" in fields_set else model.roles
@@ -4107,6 +4125,7 @@ def _canonicalize_pd_enabling_backends(
     if canonical_roles != model.roles:
         model_in.roles = canonical_roles
         model_in.model_fields_set.add("roles")
+    return backend_canonicalized_only
 
 
 async def _apply_model_update(
@@ -4138,7 +4157,9 @@ async def _apply_model_update(
         model_in.backend = canonical_builtin_backend_name(model_in.backend)
     if "roles" in fields_set:
         model_in.roles = canonicalize_changed_role_backends(model_in.roles, model.roles)
-    _canonicalize_pd_enabling_backends(model, model_in, fields_set)
+    canonicalized_pd_backend = _canonicalize_pd_enabling_backends(
+        model, model_in, fields_set
+    )
     backend_switched = (
         "backend" in fields_set
         and model_in.backend is not None
@@ -4188,7 +4209,10 @@ async def _apply_model_update(
     _merge_scaling_schedule_update(
         model_in, model, allow_pause_override=user_kind != PrincipalType.SYSTEM
     )
-    validation = {"plan_verified": True} if plan_verified else {}
+    validation = {
+        "plan_verified": plan_verified,
+        "backend_canonicalized_only": canonicalized_pd_backend,
+    }
     if pd_plan is not None:
         validation["pd_plan"] = pd_plan
     backend_families = await validate_model_in(

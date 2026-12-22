@@ -559,6 +559,36 @@ def test_engine_command_changed_ignores_builtin_backend_case_only():
     assert _engine_command_changed(before, changed)
 
 
+def test_engine_command_changed_detects_legacy_to_canonical_backend():
+    from gpustack.routes.models import _engine_command_changed
+
+    before = {
+        "backend": "vllm",
+        "roles": [{"name": "prefill", "backend": "vllm"}],
+    }
+    promoted = ModelUpdate.model_validate(
+        {
+            "name": "test-model",
+            "source": "local_path",
+            "local_path": "/model",
+            "backend": "vLLM",
+            "roles": [{"name": "prefill", "backend": "vLLM"}],
+        }
+    )
+    assert _engine_command_changed(before, promoted)
+
+    echo = ModelUpdate.model_validate(
+        {
+            "name": "test-model",
+            "source": "local_path",
+            "local_path": "/model",
+            "backend": "vllm",
+            "roles": [{"name": "prefill", "backend": "vllm"}],
+        }
+    )
+    assert not _engine_command_changed(before, echo)
+
+
 def test_update_preserves_legacy_backend_echo_for_round_trips():
     payload = {
         "name": "legacy-model",
