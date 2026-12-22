@@ -54,7 +54,6 @@ from gpustack.utils.command import (
     find_parameter,
     find_last_parameter,
     find_bool_parameter,
-    find_last_int_parameter,
     extend_args_no_exist,
     engine_version_schedules_by_priority,
     extend_vllm_priority_scheduling_arguments,
@@ -83,6 +82,7 @@ from gpustack.utils.vllm_topology import (
     MultinodeUserParallelism,
     VLLM_MP_CONNECTING_PORT_COUNT,
     parse_user_parallelism,
+    ray_dp_requires_rpc_port,
     validate_multinode_topology,
     external_lb_parallelism,
     managed_lb_parallelism,
@@ -1886,7 +1886,8 @@ class VLLMServer(InferenceServer):
         is_omni = is_omni_model(self._model, backend_family=self._backend_family)
         # Engine flags in a rendered command precede user overrides. Inspect
         # the original tokens so quoted values cannot introduce extra flags.
-        parameters = normalize_vllm_parameters(self._model.backend_parameters)
+        planned_parameters = normalize_vllm_parameters(self._model.backend_parameters)
+        parameters = planned_parameters
         disaggregation = getattr(self._model, "disaggregation", None)
         use_command = (
             not uses_default_command
@@ -1899,6 +1900,20 @@ class VLLMServer(InferenceServer):
                 [*(entrypoint or []), *arguments, *user_arguments], tokenized=True
             )
         executor_backend = self._executor_backend()
+        # Without a planned DP RPC port, ports[1] may already be VLLM_PORT.
+        if (
+            use_command
+            and is_distributed
+            and executor_backend == "ray"
+            and ray_dp_requires_rpc_port(parameters)
+            and not ray_dp_requires_rpc_port(planned_parameters)
+        ):
+            raise ValueError(
+                "Distributed vLLM on Ray needs a dedicated DP RPC port. Set "
+                "--data-parallel-size (--dp) to a literal integer in "
+                "backend_parameters to reserve it. Remove the flag from "
+                "run_command if present."
+            )
         topology: Optional[MultinodeTopology] = None
         if (
             is_distributed
@@ -2018,12 +2033,7 @@ class VLLMServer(InferenceServer):
         if vllm_executor_parameter(self._model.backend_parameters) is None:
             arguments.extend(["--distributed-executor-backend", "ray"])
         parameters = normalize_vllm_parameters(self._model.backend_parameters)
-        dps = find_last_int_parameter(
-            parameters,
-            ["data-parallel-size", "dp"],
-            tokenized=True,
-        )
-        if dps and dps > 1:
+        if ray_dp_requires_rpc_port(parameters):
             dpb = find_last_parameter(
                 parameters, ["data-parallel-backend", "dpb"], tokenized=True
             )

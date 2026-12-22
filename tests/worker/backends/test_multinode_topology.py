@@ -428,6 +428,61 @@ def test_command_cannot_enable_dp_without_its_reserved_ports(reserved):
     assert "--tensor-parallel-size" not in argv
 
 
+@pytest.mark.parametrize("command", ["--dp=2", "--data_parallel_size {{DP}}"])
+def test_ray_rejects_command_dp_without_a_reserved_rpc_port(command):
+    server = _vllm_server("ray", 1)
+    server._model.backend_parameters = ["--distributed-executor-backend=ray"]
+    server._model.run_command = "{{model_path}} --tp=1 " + command
+    server._model.env = {"DP": "2"}
+    mi = server._model_instance
+    mi.ports = [40000, 40004]
+
+    with pytest.raises(
+        ValueError, match="RPC port.*literal integer in backend_parameters"
+    ):
+        server._build_command_args(
+            mi.port, True, deployment_metadata=mi.get_deployment_metadata(1)
+        )
+
+
+@pytest.mark.parametrize(
+    "command,parameter,ports,rpc_port",
+    [
+        ("--dp=2", "--data_parallel_size=1", [40000, 40004], None),
+        ("--dp=1", "--dp=2", [40000, 40001, 40004], "40001"),
+        ("--served-model-name='model --dp=2'", "--tp=2", [40000, 40004], None),
+    ],
+)
+def test_ray_dp_uses_effective_parallelism(command, parameter, ports, rpc_port):
+    server = _vllm_server("ray", 1)
+    server._model.backend_parameters = ["--distributed-executor-backend=ray", parameter]
+    server._model.run_command = "{{model_path}} " + command
+    mi = server._model_instance
+    mi.ports = ports
+
+    argv, _ = server._build_command_args(
+        mi.port, True, deployment_metadata=mi.get_deployment_metadata(1)
+    )
+    assert _argument_value(argv, "--data-parallel-rpc-port") == rpc_port
+    assert _argument_value(argv, "--data-parallel-backend") == (
+        "ray" if rpc_port else None
+    )
+
+
+def test_single_node_ray_command_dp_needs_no_cross_worker_port():
+    server = _vllm_server("ray", 1)
+    server._model.backend_parameters = ["--distributed-executor-backend=ray"]
+    server._model.run_command = "{{model_path}} --tp=1 --dp=2"
+    mi = server._model_instance
+    mi.distributed_servers = None
+    mi.gpu_indexes = [0, 1]
+    mi.ports = [mi.port]
+
+    argv, _ = server._build_command_args(mi.port, False)
+    assert "--dp=2" in argv
+    assert "--data-parallel-rpc-port" not in argv
+
+
 def test_follower_gets_headless_by_default():
     assert "--headless" in _dp_only_mp_arguments([])
 
