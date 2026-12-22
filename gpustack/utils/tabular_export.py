@@ -297,13 +297,15 @@ class _ZipWriter:
 
     def open_member(self, name: str) -> bytes:
         with self._lock:
-            assert self._archive is not None
+            if self._archive is None:
+                return b""
             self._member = self._archive.open(name, mode="w")
             return self._buffer.drain()
 
     def write_member(self, data: bytes) -> bytes:
         with self._lock:
-            assert self._member is not None
+            if self._member is None:
+                return b""
             self._member.write(data)
             return self._buffer.drain()
 
@@ -336,6 +338,7 @@ async def _stream_zip_member(
     chunks: AsyncIterator[bytes],
 ) -> AsyncIterator[bytes]:
     """Deflate one archive member on worker threads, yielding compressed output."""
+    member_closed = False
     try:
         async with _closing(chunks):
             header = await asyncio.to_thread(writer.open_member, name)
@@ -361,10 +364,12 @@ async def _stream_zip_member(
                 if payload:
                     yield payload
         payload = await asyncio.to_thread(writer.close_member)
+        member_closed = True
         if payload:
             yield payload
     finally:
-        writer.close_member()
+        if not member_closed:
+            await asyncio.to_thread(writer.close_member)
 
 
 async def stream_zip(
@@ -392,6 +397,7 @@ async def stream_zip(
     writer = _ZipWriter()
     if not hasattr(members, "__aiter__"):
         members = _as_async_iterator(members)
+    archive_closed = False
     try:
         async with _closing(members) as member_stream:
             async for name, chunks in member_stream:
@@ -401,10 +407,12 @@ async def stream_zip(
                     async for payload in member_payloads:
                         yield payload
         tail = await asyncio.to_thread(writer.close_archive)
+        archive_closed = True
         if tail:
             yield tail
     finally:
-        writer.close_archive()
+        if not archive_closed:
+            await asyncio.to_thread(writer.close_archive)
 
 
 # Enough for "2026-08-12" and "2026-08-12 10:30:00" plus Excel's cell padding.
@@ -477,20 +485,42 @@ def _write_row(worksheet, row_index, row, date_format, datetime_format) -> None:
             worksheet.write_string(row_index, index, str(value))
 
 
-def _write_xlsx_rows(
-    worksheet,
-    start_row: int,
-    rows: Sequence[Sequence[Any]],
-    date_format,
-    datetime_format,
-    lock: threading.Lock,
-) -> int:
-    with lock:
-        row_index = start_row
-        for row in rows:
-            _write_row(worksheet, row_index, row, date_format, datetime_format)
-            row_index += 1
-        return row_index
+class _WorkbookWriter:
+    """Thread-safe sequential writer over an ``xlsxwriter.Workbook``.
+
+    Row batch writes and ``close()`` share ``_lock`` and ``_closed`` so
+    cancellation while a worker thread is scheduled or running never races
+    with teardown and never blocks the event loop waiting on the lock.
+    """
+
+    def __init__(self, workbook: Any) -> None:
+        self._workbook = workbook
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def write_rows(
+        self,
+        worksheet: Any,
+        start_row: int,
+        rows: Sequence[Sequence[Any]],
+        date_format: Any,
+        datetime_format: Any,
+    ) -> int:
+        with self._lock:
+            if self._closed:
+                return start_row
+            row_index = start_row
+            for row in rows:
+                _write_row(worksheet, row_index, row, date_format, datetime_format)
+                row_index += 1
+            return row_index
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._workbook.close()
 
 
 async def build_xlsx(
@@ -532,8 +562,7 @@ async def build_xlsx(
     date_format = workbook.add_format({"num_format": "yyyy-mm-dd"})
     datetime_format = workbook.add_format({"num_format": "yyyy-mm-dd hh:mm:ss"})
     taken: set = set()
-    lock = threading.Lock()
-    in_flight = False
+    writer = _WorkbookWriter(workbook)
     try:
         for name, columns, rows in sheets:
             worksheet = workbook.add_worksheet(_unique_sheet_name(name, taken))
@@ -557,41 +586,31 @@ async def build_xlsx(
                 async for row in _chain_first(first_row, rows):
                     batch.append(row)
                     if len(batch) >= _XLSX_BATCH_ROWS:
-                        in_flight = True
                         row_index = await asyncio.to_thread(
-                            _write_xlsx_rows,
+                            writer.write_rows,
                             worksheet,
                             row_index,
                             batch,
                             date_format,
                             datetime_format,
-                            lock,
                         )
-                        in_flight = False
                         batch = []
             if batch:
-                in_flight = True
                 row_index = await asyncio.to_thread(
-                    _write_xlsx_rows,
+                    writer.write_rows,
                     worksheet,
                     row_index,
                     batch,
                     date_format,
                     datetime_format,
-                    lock,
                 )
-                in_flight = False
     finally:
-        if in_flight:
-            with lock:
-                pass
         # ``close()`` is where the workbook is actually built: it reads back
         # every temporary file, deflates it and assembles the zip, all
-        # synchronously. On a 100k-row export that is seconds during which the
-        # event loop cannot run anything else — every other request on this
-        # process would wait — so it goes to a worker thread. Nothing else
-        # touches the workbook at this point, so the handoff is safe.
-        await asyncio.to_thread(workbook.close)
+        # synchronously. Running it via ``writer.close`` on a worker thread
+        # avoids blocking the event loop both during assembly and while
+        # waiting for any in-flight batch write on cancellation.
+        await asyncio.to_thread(writer.close)
     return buffer.getvalue()
 
 

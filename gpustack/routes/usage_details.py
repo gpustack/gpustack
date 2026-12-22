@@ -1028,6 +1028,14 @@ async def _stream_rows(
     rows_out = 0
     batches = 0
 
+    if total <= 0:
+        logger.info(
+            "%s export streamed: rows=0 batches=0 %s",
+            label,
+            timer.summary(),
+        )
+        return
+
     @contextlib.asynccontextmanager
     async def _enricher():
         if enrich is None:

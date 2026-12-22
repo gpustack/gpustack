@@ -7,6 +7,7 @@ is a cell. The route tests above them check which values are chosen.
 import asyncio
 import csv
 import io
+import threading
 import time
 import re
 import zipfile
@@ -353,7 +354,7 @@ async def test_workbook_is_assembled_off_the_event_loop():
     with patch.object(tabular_export.asyncio, "to_thread", spy):
         payload = await build_xlsx([("Sheet", ["A"], _rows([[1], [2]]))])
 
-    assert "_write_xlsx_rows" in calls
+    assert "write_rows" in calls
     assert "close" in calls
     assert zipfile.ZipFile(io.BytesIO(payload)).testzip() is None
 
@@ -436,17 +437,17 @@ async def test_stream_zip_compresses_off_the_event_loop_and_yields_to_other_task
 
 @pytest.mark.asyncio
 async def test_stream_zip_closes_cleanly_when_cancelled_mid_write():
-    """Cancelling while a member write is in flight closes member and archive safely."""
-    started = asyncio.Event()
-    release = asyncio.Event()
+    """Cancelling while a worker holds the zip lock keeps the loop responsive."""
+    worker_entered = threading.Event()
+    allow_worker_exit = threading.Event()
     closed_member_source = False
-    real_to_thread = asyncio.to_thread
+    real_write_member = tabular_export._ZipWriter.write_member
 
-    async def slow_to_thread(func, *args, **kwargs):
-        if getattr(func, "__name__", "") == "write_member":
-            started.set()
-            await release.wait()
-        return await real_to_thread(func, *args, **kwargs)
+    def blocking_write_member(self, data: bytes) -> bytes:
+        with self._lock:
+            worker_entered.set()
+            allow_worker_exit.wait(timeout=5)
+        return real_write_member(self, data)
 
     async def chunks():
         nonlocal closed_member_source
@@ -457,14 +458,75 @@ async def test_stream_zip_closes_cleanly_when_cancelled_mid_write():
             closed_member_source = True
 
     async def consume():
-        with patch.object(tabular_export.asyncio, "to_thread", slow_to_thread):
-            async for _ in stream_zip([("part.csv", chunks())]):
-                pass
+        async for _ in stream_zip([("part.csv", chunks())]):
+            pass
 
-    task = asyncio.create_task(consume())
-    await started.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    with patch.object(tabular_export._ZipWriter, "write_member", blocking_write_member):
+        task = asyncio.create_task(consume())
+        while not worker_entered.is_set():
+            await asyncio.sleep(0.005)
+        task.cancel()
+        # Let cancellation enter finally; the loop must keep ticking while
+        # cleanup waits off-thread for the in-flight worker to release the lock.
+        ticks = 0
+        for _ in range(5):
+            ticks += 1
+            await asyncio.sleep(0.005)
+        allow_worker_exit.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
 
+    assert ticks == 5
     assert closed_member_source
+
+
+def test_zip_writer_ignores_late_calls_after_close():
+    """Late worker calls after teardown return empty bytes instead of failing."""
+    writer = tabular_export._ZipWriter()
+    writer.open_member("part.csv")
+    writer.close_member()
+    assert writer.write_member(b"late") == b""
+    writer.close_archive()
+    assert writer.open_member("late.csv") == b""
+    assert writer.write_member(b"late") == b""
+
+
+@pytest.mark.asyncio
+async def test_build_xlsx_closes_cleanly_when_cancelled_mid_write():
+    """Cancelling while a worker holds the workbook lock keeps the loop responsive."""
+    worker_entered = threading.Event()
+    allow_worker_exit = threading.Event()
+    real_write_rows = tabular_export._WorkbookWriter.write_rows
+    captured_writer = []
+
+    def blocking_write_rows(self, worksheet, start_row, rows, date_fmt, dt_fmt):
+        captured_writer.append(self)
+        with self._lock:
+            worker_entered.set()
+            allow_worker_exit.wait(timeout=5)
+        return real_write_rows(self, worksheet, start_row, rows, date_fmt, dt_fmt)
+
+    row_count = tabular_export._XLSX_BATCH_ROWS + 2
+
+    async def source():
+        for i in range(row_count):
+            yield [i]
+
+    with patch.object(
+        tabular_export._WorkbookWriter, "write_rows", blocking_write_rows
+    ):
+        task = asyncio.create_task(build_xlsx([("Sheet", ["N"], source())]))
+        while not worker_entered.is_set():
+            await asyncio.sleep(0.005)
+        task.cancel()
+        ticks = 0
+        for _ in range(5):
+            ticks += 1
+            await asyncio.sleep(0.005)
+        allow_worker_exit.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert ticks == 5
+    # A late-starting batch write after close is a safe no-op.
+    assert real_write_rows(captured_writer[0], None, 1, [[99]], None, None) == 1

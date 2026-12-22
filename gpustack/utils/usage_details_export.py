@@ -7,9 +7,10 @@ expands to ``<dim>_id`` / ``<dim>_name`` (the ``id`` being the only stable
 join key once an entity is renamed or deleted), and every number is written
 raw so a reconciliation script can sum it.
 
-The row builder takes the same :class:`UsageDetailsItem` the list endpoint
-returns, so an exported number is produced by exactly the code that produced
-the one on screen.
+The module exposes both ``details_export_row`` (from a :class:`UsageDetailsItem`)
+and ``details_export_row_from_record`` (directly from a projected query row
+using the same field rules), so streaming exports match the audit list without
+per-row Pydantic instantiation.
 """
 
 import json
