@@ -267,6 +267,64 @@ async def test_all_zero_weight_targets_still_yield_destinations():
 
 
 @pytest.mark.asyncio
+async def test_fallback_target_stays_out_of_main_destinations():
+    """A fallback target is entered only after the main tier fails.
+
+    The main ingress's destinations are what Envoy load-balances over, so a
+    fallback target listed there takes a share of every healthy request --
+    and while it is down, a share of the route's 503s. It belongs to the
+    fallback destination list alone.
+    """
+    main_model = _model(MODEL_ID)
+    fallback_model = _model(MODEL_ID + 1)
+
+    async def model_by_id(session, id, **kwargs):
+        return {MODEL_ID: main_model, MODEL_ID + 1: fallback_model}.get(id)
+
+    async def instances_by_model(session, field, value, **kwargs):
+        if value == MODEL_ID:
+            return [_running_instance(1)]
+        return [_running_instance(2, model_id=MODEL_ID + 1)]
+
+    main_target = _target(1, weight=0)
+    fallback_target = _target(2, weight=0, model_id=MODEL_ID + 1)
+    fallback_target.fallback_status_codes = ["5xx"]
+
+    with (
+        patch(
+            "gpustack.server.controllers.ModelRouteTarget.all_by_field",
+            AsyncMock(return_value=[main_target, fallback_target]),
+        ),
+        patch(
+            "gpustack.server.controllers.Model.one_by_id",
+            AsyncMock(side_effect=model_by_id),
+        ),
+        patch(
+            "gpustack.server.controllers.Cluster.one_by_id",
+            AsyncMock(return_value=_cluster()),
+        ),
+        patch(
+            "gpustack.server.controllers.ModelInstance.all_by_field",
+            AsyncMock(side_effect=instances_by_model),
+        ),
+        patch(
+            "gpustack.server.controllers.Worker.all_by_fields",
+            AsyncMock(return_value=[]),
+        ),
+    ):
+        destinations, fallback = await calculate_destinations(
+            session=None, model_route=ModelRoute(id=1, name="base")
+        )
+
+    assert [registry.get_service_name() for _, _, registry in destinations] == [
+        f"model-{MODEL_ID}-1.static"
+    ]
+    assert [registry.get_service_name() for _, _, registry in fallback] == [
+        f"model-{MODEL_ID + 1}-2.static"
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "changed_field, should_notify",
     [

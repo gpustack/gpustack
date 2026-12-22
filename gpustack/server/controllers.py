@@ -6161,10 +6161,16 @@ async def calculate_destinations(
             and len(target.fallback_status_codes) > 0
         )
         count = sum([count for count, _, _ in to_extend])
-        weight_to_count.append((target.weight, count, to_extend))
+        # A fallback target is the fallback tier, not a share of normal
+        # traffic. Its registries belong to the fallback ingress only: the
+        # main ingress's destinations are what Envoy load-balances over, so
+        # listing a fallback target there hands it a share of every healthy
+        # request and, while it is down, a share of the route's 503s.
         if is_fallback_target:
             fallback_weight_to_count.append((target.weight, count, to_extend))
-    if len(weight_to_count) == 0:
+        else:
+            weight_to_count.append((target.weight, count, to_extend))
+    if len(weight_to_count) == 0 and len(fallback_weight_to_count) == 0:
         return [], []
 
     # All-zero weights are the LB scoring / round-robin mode: candidate
@@ -6175,10 +6181,14 @@ async def calculate_destinations(
     # the same trick the fallback list already uses for its zero-weight
     # members. Dropping them (a plain flatten) deletes the route's
     # ingress entirely.
-    all_zero = all(weight == 0 or weight is None for weight, _, _ in weight_to_count)
-    flatten_registry_list = flatten_destinations(
-        weight_to_count, max_weight=1 if all_zero else 0
-    )
+    flatten_registry_list: mcp_handler.DestinationTupleList = []
+    if len(weight_to_count) > 0:
+        all_zero = all(
+            weight == 0 or weight is None for weight, _, _ in weight_to_count
+        )
+        flatten_registry_list = flatten_destinations(
+            weight_to_count, max_weight=1 if all_zero else 0
+        )
     fallback_registry_list = []
     if len(fallback_weight_to_count) > 0:
         # fallback might have 0 weight, so set max_weight to 1
