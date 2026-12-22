@@ -5,6 +5,7 @@ from urllib.parse import urlencode, urlparse
 from sqlalchemy.orm import selectinload
 from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse, StreamingResponse
+from gpustack_runtime.detector.ascend import get_ascend_cann_variant
 
 from gpustack.policies.worker_filters.label_matching_filter import label_matching
 from gpustack.api.streaming import tenant_streaming
@@ -21,6 +22,7 @@ from gpustack.api.tenant import (
 )
 from gpustack.routes.models import assert_cluster_belongs_to_org
 from gpustack.schemas.cache_providers import (
+    CPU_BACKEND,
     CUSTOM_VERSION,
     CacheProvider,
     CacheProviderL2Backend,
@@ -846,6 +848,73 @@ async def _validate_cache_service_memory(
             )
 
 
+_ASCEND_DEFAULT_VARIANT = "910b"
+
+
+def _worker_runtime(worker: Worker) -> Tuple[str, Optional[str]]:
+    """Derive a worker's (backend, variant) coordinate for version matching."""
+    devices = (worker.status.gpu_devices if worker.status else None) or []
+    backend = next((device.type for device in devices if device.type), None)
+    if not backend:
+        return CPU_BACKEND, None
+    variant = None
+    if backend == "cann":
+        resolved = (
+            get_ascend_cann_variant(getattr(device, "arch_family", None))
+            for device in devices
+            if getattr(device, "arch_family", None)
+        )
+        variant = next((name.lower() for name in resolved if name), None)
+        if not variant:
+            variant = _ASCEND_DEFAULT_VARIANT
+    return backend, variant
+
+
+async def _resolve_default_provider_version(
+    session: SessionDep,
+    cache_service_in: CacheServiceCreate,
+    provider: Optional[CacheProvider],
+) -> None:
+    """Resolve an omitted provider_version against the target workers' runtimes.
+
+    A derived provider whose accelerator families sit on different package
+    versions has a single global default_version that may carry no image for
+    some clusters. Pinning to the newest version that supports the cluster's
+    target workers avoids creating a service that cannot start on its nodes.
+    """
+    if (
+        provider is None
+        or cache_service_in.provider_version
+        or len(provider.versions) <= 1
+    ):
+        return
+    default_config, _ = provider.get_version_config(None)
+    if default_config is None or not default_config.runtime_images:
+        return
+
+    workers = await Worker.all_by_fields(
+        session,
+        {"cluster_id": cache_service_in.cluster_id},
+        extra_conditions=[Worker.deleted_at.is_(None)],
+    )
+    if cache_service_in.worker_id is not None:
+        workers = [w for w in workers if w.id == cache_service_in.worker_id]
+    if cache_service_in.worker_selector:
+        workers = [
+            w
+            for w in workers
+            if label_matching(cache_service_in.worker_selector, w.labels or {})
+        ]
+    if not workers:
+        return
+
+    resolved = provider.default_version_for_runtimes(
+        [_worker_runtime(worker) for worker in workers]
+    )
+    if resolved:
+        cache_service_in.provider_version = resolved
+
+
 def _validate_cache_service_provider(
     cache_service_in: CacheServiceCreate,
     provider: Optional[CacheProvider],
@@ -1390,6 +1459,7 @@ async def create_cache_service(
     # Resolved once and handed to every check below: they all judge the same
     # declaration, and the catalog is a table now.
     provider = await get_cache_provider(session, cache_service_in.provider_name)
+    await _resolve_default_provider_version(session, cache_service_in, provider)
     _validate_cache_service_provider(cache_service_in, provider)
     _validate_cache_service_custom_version(cache_service_in, provider)
     _validate_cache_service_config(cache_service_in, provider)

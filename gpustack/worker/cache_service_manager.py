@@ -587,15 +587,16 @@ class CacheServiceManager:
                 )
             return version_config, CUSTOM_VERSION, image
 
-        version_config, resolved_version = provider.get_version_config(
-            cache_service.provider_version
+        backend, runtime_version, variant = self._detect_runtime()
+        target_version = cache_service.provider_version or (
+            provider.default_version_for_runtimes([(backend, variant)])
         )
+        version_config, resolved_version = provider.get_version_config(target_version)
         if version_config is None:
             raise ValueError(
                 f"Unknown version '{resolved_version}' for cache provider "
                 f"{cache_service.provider_name}"
             )
-        backend, runtime_version, variant = self._detect_runtime()
         # Fail fast on an unsupported accelerator: falling back to the
         # plain image (built for another accelerator family) would only
         # crash-loop the container without ever naming the real cause.
