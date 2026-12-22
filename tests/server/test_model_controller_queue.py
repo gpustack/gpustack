@@ -452,7 +452,9 @@ async def test_id_only_delete_preserves_model_reconciliation(monkeypatch):
 # --- the one pass this controller books for itself ------------------------- #
 
 
-async def _reconcile_once(controller, drain_due, recovery_due=None):
+async def _reconcile_once(
+    controller, drain_due, recovery_due=None, *, status_elapsed=0
+):
     """Drive one `_reconcile` with everything after `sync_replicas` stubbed.
 
     `_reconcile` swallows its own exceptions, so a half-built harness would
@@ -473,7 +475,19 @@ async def _reconcile_once(controller, drain_due, recovery_due=None):
     async def _session():
         yield MagicMock(commit=AsyncMock())
 
+    # Advance only the controller's clock, leaving the real event loop running.
+    now = 100.0
+    loop = SimpleNamespace(time=lambda: now)
+
+    async def _sync_status(_session, _model):
+        nonlocal now
+        now += status_elapsed
+
     with (
+        patch(
+            "gpustack.server.controllers.asyncio",
+            SimpleNamespace(get_running_loop=lambda: loop),
+        ),
         patch("gpustack.server.controllers.async_session", _session),
         patch(
             "gpustack.server.controllers.sync_replicas",
@@ -483,7 +497,7 @@ async def _reconcile_once(controller, drain_due, recovery_due=None):
             "gpustack.server.controllers.Model.one_by_id",
             AsyncMock(return_value=model),
         ),
-        patch("gpustack.server.controllers.sync_model_status", AsyncMock()),
+        patch("gpustack.server.controllers.sync_model_status", _sync_status),
         patch("gpustack.server.controllers.notify_model_route_target", AsyncMock()),
         patch("gpustack.server.controllers.sync_categories_and_meta", AsyncMock()),
         patch.object(controller, "_ensure_model_mcp_bridge", AsyncMock()),
@@ -618,7 +632,7 @@ async def test_an_open_drain_window_books_its_own_reap():
 
     add_after.assert_called_once()
     booked_event, delay = add_after.call_args[0]
-    assert delay == pytest.approx(42.0, abs=0.1)
+    assert delay == 42.0
     assert booked_event.keys == (1,)
 
 
@@ -1712,14 +1726,14 @@ async def test_managed_recovery_keeps_legacy_and_empty_manifest_distinct(
 async def test_model_pass_books_managed_backoff_even_without_a_drain():
     controller = _controller()
     add_after = await _reconcile_once(controller, drain_due=None, recovery_due=17)
-    assert add_after.call_args.args[1] == pytest.approx(17, abs=0.1)
+    assert add_after.call_args.args[1] == 17
 
 
 @pytest.mark.asyncio
 async def test_managed_retry_and_drain_share_the_earliest_model_timer():
     controller = _controller()
     add_after = await _reconcile_once(controller, drain_due=8, recovery_due=17)
-    assert add_after.call_args.args[1] == pytest.approx(8, abs=0.1)
+    assert add_after.call_args.args[1] == 8
 
 
 @pytest.mark.asyncio
@@ -3202,8 +3216,16 @@ async def test_smg_worker_disconnect_preserves_processes_and_recovers(
 @pytest.mark.asyncio
 async def test_unreleased_drain_retry_has_a_nonzero_delay():
     add_after = await _reconcile_once(_controller(), drain_due=0)
-    delay = add_after.call_args.args[1]
-    assert 0.8 < delay <= 1
+    assert add_after.call_args.args[1] == 1.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("elapsed,expected", [(0.25, 0.75), (1.25, 0.0)])
+async def test_drain_retry_accounts_for_time_spent_syncing_status(elapsed, expected):
+    add_after = await _reconcile_once(
+        _controller(), drain_due=0, status_elapsed=elapsed
+    )
+    assert add_after.call_args.args[1] == expected
 
 
 @pytest.mark.asyncio
