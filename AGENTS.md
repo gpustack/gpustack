@@ -38,9 +38,11 @@ hack/             the scripts behind every make target
 Formatting and linting are enforced by pre-commit; run `make lint` before you finish
 (or `make lint-changed` and `make guardrails` during iteration to check changed files,
 migrations, codegen freshness, and AST security rules). Guardrails and invariant tests
-verify route wiring, schema exposure, static migration rules, and AST security patterns;
-they do not substitute for runtime tenant-isolation tests or multi-dialect migration
-testing across PostgreSQL, openGauss, MySQL, and OceanBase.
+verify route wiring, handler `TenantContext` coverage, cross-tenant CRUD/watch isolation
+across tenant-owned tables (`tests/routes/test_tenant_isolation_*.py`), schema exposure,
+static migration rules, and AST security patterns; they do not substitute for
+endpoint-specific cross-Org foreign-key tests or multi-dialect migration testing across
+PostgreSQL, openGauss, MySQL, and OceanBase.
 
 - **black**, line length 88, `skip-string-normalization = true`. Do not convert `'…'` to
   `"…"` (or back) as a side effect — leave existing quoting alone.
