@@ -1288,6 +1288,10 @@ def generate_mcp_server_ingress(
         "higress.io/ignore-path-case": "false",
         **(tls_protocol_annotations or {}),
     }
+    if registry.type == "dns" and registry.domain:
+        # Envoy forwards the downstream Host (the gateway's address) unless
+        # told otherwise, which a name-virtualized upstream rejects with 404.
+        annotations["higress.io/upstream-vhost"] = registry.domain
     if upstream_path:
         annotations["higress.io/rewrite-target"] = upstream_path
     metadata = k8s_client.V1ObjectMeta(
