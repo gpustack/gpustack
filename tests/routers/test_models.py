@@ -2436,6 +2436,55 @@ async def test_import_stamps_the_callers_org_and_refuses_foreign_clusters(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["backend", "roles"])
+@pytest.mark.parametrize("change_parameters", [False, True])
+async def test_rollback_restores_the_previewed_backend_spelling(
+    engine, field, change_parameters
+):
+    from gpustack.routes.model_revisions import preview_model_rollback, rollback_model
+    from gpustack.schemas.deployment_document import deployment_config_view
+    from gpustack.schemas.model_revisions import ModelRollbackRequest
+    from gpustack.server.model_revisions import append_revision, deployment_spec
+
+    ctx = _ctx(DEFAULT_ORG_ID, accessible_cluster_ids={1})
+    model = _model_row(
+        "legacy",
+        backend="vllm" if field == "backend" else "vLLM",
+        roles=[RoleSpec(name="decode", backend="vllm")] if field == "roles" else None,
+        replicas=0,
+        distributed_inference_across_workers=False,
+        backend_parameters=["--tp", "2"],
+    )
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed(
+            session, Cluster(id=1, name="c1", owner_principal_id=DEFAULT_ORG_ID), model
+        )
+        target = await append_revision(session, model, 1)
+        model.backend = "vLLM"
+        if model.roles:
+            model.roles = [RoleSpec(name="decode", backend="vLLM")]
+        if change_parameters:
+            model.backend_parameters = ["--tp", "1"]
+        await append_revision(session, model, 2)
+        await session.commit()
+
+        request = ModelRollbackRequest(target_revision=1)
+        preview = await preview_model_rollback(session, ctx, model.id, request)
+        assert preview.changed
+        assert field in {change.field for change in preview.changes}
+        assert preview.desired == deployment_config_view(target.spec)
+        await rollback_model(session, ctx, model.id, request)
+
+    async with AsyncSession(engine) as session:
+        restored = await session.get(Model, model.id)
+        assert deployment_spec(restored) == target.spec
+        statement = select(ModelRevision).order_by(ModelRevision.revision)
+        revisions = (await session.exec(statement)).all()
+        assert [revision.revision for revision in revisions] == [1, 2, 3]
+        assert revisions[-1].spec == revisions[0].spec == target.spec
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("family", [BackendEnum.VLLM, BackendEnum.SGLANG])
 async def test_sparse_update_validates_family_in_stored_owner_scope(
     monkeypatch, family

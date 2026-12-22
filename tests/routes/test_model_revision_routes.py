@@ -363,6 +363,30 @@ def test_history_is_mounted_only_in_user_management_routes():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["backend", "roles"])
+async def test_rollback_restarts_when_legacy_spelling_changes_the_engine(
+    setup, save_boundary, monkeypatch, field
+):
+    setup.model.request_priority_mode = RequestPriorityModeEnum.AUTO
+    setup.model.backend = "vLLM"
+    if field == "roles":
+        setup.model.roles = [RoleSpec(name="decode", backend="vLLM")]
+    setup.target.spec = deployment_spec(setup.model)
+    if field == "roles":
+        setup.target.spec["roles"][0]["backend"] = "vllm"
+    else:
+        setup.target.spec["backend"] = "vllm"
+    restart = AsyncMock()
+    monkeypatch.setattr(model_routes, "_restart_after_save", restart)
+
+    await routes.rollback_model(
+        setup.session, setup.ctx, 1, ModelRollbackRequest(target_revision=1)
+    )
+
+    restart.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_noop_rollback_still_uses_update_validation(setup, monkeypatch):
     setup.target.spec = deployment_spec(setup.model)
     save = AsyncMock(return_value=setup.model)
