@@ -51,6 +51,7 @@ from gpustack.api.exceptions import (
     NotFoundException,
     PreconditionFailedException,
 )
+from gpustack.scheduler.pd_artifact_platform import worker_for_bound_engine
 from gpustack.schemas.workers import PD_CONFIGURED_KV_CONDUCTOR, Worker
 from gpustack.schemas.model_revisions import PDExecutionConfig
 from gpustack.schemas.clusters import Cluster
@@ -84,6 +85,7 @@ from gpustack.schemas.models import (
     RoleNameEnum,
     RouterCPURejection,
     ServeLogOptionsResponse,
+    frozen_backend_family,
     get_backend,
     role_effective_model,
     require_backend_family,
@@ -321,6 +323,11 @@ async def get_pd_execution_config(
     if instance.role not in config.plan.roles:
         raise ConflictException(
             message="The bound PD plan does not define the member's role"
+        )
+    engine = config.plan.roles[instance.role]
+    if engine.backend_family and worker_for_bound_engine(worker, engine) is None:
+        raise ConflictException(
+            message="The assigned Worker does not support the planned engine family or image framework"
         )
     features = getattr(getattr(worker, 'status', None), 'pd_execution_features', None)
     roles = config.spec.get('roles') or []
@@ -1984,13 +1991,11 @@ async def _validate_workload_layout(session, instance, workloads) -> None:
         )
     model = role_effective_model(model, instance.role)
     backend = get_backend(model)
-    family = (
-        backend
-        if instance.role == 'router'
-        else await resolve_backend_family_name(
+    family = backend
+    if instance.role != 'router':
+        family = frozen_backend_family(model) or await resolve_backend_family_name(
             session, backend, model.owner_principal_id, cached=False
         )
-    )
     if (
         family == BackendEnum.VLLM
         and vllm_lb_mode(model.backend_parameters) == "hybrid"

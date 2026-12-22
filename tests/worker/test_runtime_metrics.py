@@ -664,6 +664,80 @@ async def test_worker_shares_backend_watch_with_runtime_metrics(monkeypatch):
     )
 
 
+def test_bound_vendor_metrics_keep_the_launch_engine_and_ignore_image_keys():
+    from gpustack.schemas.models import RoleSpec
+    from tests.utils.model import make_model
+
+    name = "vendor-custom"
+    instance = _managed_instance(
+        [_rank_task(2, 0)],
+        role="prefill",
+        pd_revision_id=9,
+        backend=name,
+        backend_version="99.0.0",
+        api_detected_backend_version=None,
+    )
+    model = make_model(backend=name, roles=[RoleSpec(name="prefill")])
+    aggregator, client = _source_aggregator(instance, model=model)
+    aggregator._inference_backend_manager = Mock()
+    aggregator._inference_backend_manager.get_backend_by_name.return_value = (
+        SimpleNamespace(backend_name=name, backend_family="vLLM")
+    )
+    read = Mock(
+        return_value=SimpleNamespace(
+            plan=SimpleNamespace(
+                roles={
+                    "prefill": SimpleNamespace(backend=name, backend_family="SGLang")
+                }
+            )
+        )
+    )
+    client.model_instances.get_pd_execution_config = read
+    for _ in range(2):
+        _, sources, _ = aggregator._find_active_model_endpoints(
+            2, get_builtin_metrics_config()
+        )
+        (context,) = sources.values()
+        assert context.runtime == name
+        assert context.runtime_family == "SGLang"
+    read.assert_called_once_with(id=instance.id)
+    aggregator._metrics_client.fetch_runtime_versions = Mock(return_value={})
+    versions = aggregator._fetch_source_versions(sources, {ep: True for ep in sources})
+    assert versions[instance.id] is None
+
+
+def test_bound_router_metrics_ignore_pending_switch_to_builtin_engine():
+    from gpustack.schemas.models import RoleSpec
+    from tests.utils.model import make_model
+
+    instance = _managed_instance(
+        role="router",
+        backend="sgl-router",
+        pd_revision_id=11,
+        port=40020,
+        ports=[40020, 40000],
+        named_ports={"prometheus": {"base": 40000}},
+    )
+    model = make_model(
+        backend="vLLM",
+        roles=[RoleSpec(name=name) for name in ("prefill", "decode", "router")],
+    )
+    aggregator, client = _source_aggregator(instance, worker_id=1, model=model)
+    roles = {
+        name: SimpleNamespace(backend="vendor-custom", backend_family="SGLang")
+        for name in ("prefill", "decode")
+    }
+    read = Mock(return_value=SimpleNamespace(plan=SimpleNamespace(roles=roles)))
+    client.model_instances.get_pd_execution_config = read
+    for _ in range(2):
+        _, sources, _ = aggregator._find_active_model_endpoints(
+            1, get_builtin_metrics_config()
+        )
+        (context,) = sources.values()
+        assert context.runtime_family == "SGLang"
+    read.assert_called_once_with(id=instance.id)
+
+
 def test_independent_role_metrics_follow_scoped_backend_watch():
     from gpustack.schemas.models import ModelInstanceStateEnum, RoleSpec
     from gpustack.server.bus import Event, EventType

@@ -30,6 +30,7 @@ from gpustack.server.pd.mode_resolver import (
 )
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.server.pd.plan_commit import pd_commit_context
+from gpustack.utils.inference_backend import resolve_backend_family_name
 from gpustack.validation.pd.common import effective_model_spec
 from gpustack.validation.volume_mounts import (
     apply_pd_resolution_volume_mount_validation,
@@ -197,6 +198,7 @@ async def resolve(
     (Docker / Kubernetes), which is the infrastructure provider, not the
     accelerator vendor.
     """
+    cluster = None
     if cluster_id is not None:
         # The catalog itself carries no tenant data, but the accelerators a
         # cluster reports do: answering for an id the caller cannot see would
@@ -207,6 +209,15 @@ async def resolve(
         cluster = await Cluster.one_by_id(session, cluster_id)
         assert_cluster_visible(
             ctx, cluster, not_found_message=f"cluster {cluster_id} not found"
+        )
+    if backend:
+        owner_id = (
+            ctx.current_principal_id
+            or (cluster.owner_principal_id if cluster else None)
+            or platform_principal_id()
+        )
+        backend = await resolve_backend_family_name(
+            session, backend, owner_id, cached=False
         )
     vendors = await cluster_vendors(session, cluster_id)
     return resolve_pd_mode(backend, vendors, vendor=vendor)

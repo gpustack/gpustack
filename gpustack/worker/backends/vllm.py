@@ -1359,7 +1359,7 @@ class VLLMServer(InferenceServer):
         variable = "VLLM_SSM_CONV_STATE_LAYOUT"
         role = self._model_instance.role
         disaggregation = self._model.disaggregation
-        version = self._model.backend_version
+        version = get_engine_version(self._model)
         if (
             variable in env
             or role not in (RoleNameEnum.PREFILL, RoleNameEnum.DECODE)

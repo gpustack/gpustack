@@ -60,6 +60,10 @@ from gpustack.utils.pd_router_launch import (
     UPSTREAM_NATIVE_VLLM_ROUTER_AMD64_IMAGE,
     native_vllm_router_image_version,
 )
+from gpustack.utils.inference_backend import (
+    backend_family_from_definition,
+    version_config_frameworks,
+)
 from gpustack.utils.version import version_in_range
 from gpustack.validation.pd.effective import (
     PDRoleConflict,
@@ -469,14 +473,14 @@ def resolve_engine_role(
     model: ModelSpecBase,
     role: RoleSpec,
     recipe: PDRecipe,
-    backends: Dict[str, InferenceBackend],
+    backend: Optional[InferenceBackend],
     runner_catalog: Dict[str, List[Runner]],
     *,
     features: Optional[List[str]] = None,
     issues: Optional[List[PDResolutionReason]] = None,
 ) -> Tuple[PDResolvedRole, bool]:
-    name = role_backend_field(role, 'backend', get_backend(model))
-    backend = backends.get(name)
+    name = get_backend(model, role)
+    family = backend_family_from_definition(name, backend)
     runners = runner_catalog.get(role.name, runner_catalog.get(name, []))
     requested = role_backend_field(role, 'backend_version', model.backend_version)
     role_image = role_backend_field(role, 'image_name', model.image_name)
@@ -495,7 +499,8 @@ def resolve_engine_role(
         backend,
         image_runner.service_version if image_runner else requested,
         runners,
-        version_range,
+        # A vendor version identifies an image configuration and can be arbitrary.
+        version_range if family == name else None,
     )
     image = role_image or config.image_name
     if image_runner:
@@ -518,6 +523,12 @@ def resolve_engine_role(
         required['--kv-transfer-config'] = 'recipe'
     resolved = PDResolvedRole(
         backend=name,
+        backend_family=family if family != name else None,
+        backend_frameworks=(
+            sorted(version_config_frameworks(config))
+            if family != name and not role_image
+            else []
+        ),
         backend_version=selected,
         image_name=artifact.image_name if artifact else None,
         image_source=(
@@ -535,7 +546,7 @@ def resolve_engine_role(
     )
     editable_nixl = (
         recipe.mode_spec.name == 'vllm-nixl'
-        and name == 'vLLM'
+        and family == 'vLLM'
         and role.name in ('prefill', 'decode')
         and bool(settings and settings.connector)
     )
@@ -558,7 +569,7 @@ def resolve_engine_role(
         and recipe.mode_spec.router.sglang_kv_events
     ):
         _check_sglang_events_engine(role, resolved, issues=issues)
-    return resolved, not role_image or image_runner is not None
+    return resolved, family == name and (not role_image or image_runner is not None)
 
 
 def refresh_resolved_engine_role(
@@ -591,7 +602,7 @@ def refresh_resolved_engine_role(
     )
     if (
         recipe.mode_spec.name == 'vllm-nixl'
-        and resolved.backend == 'vLLM'
+        and (resolved.backend_family or resolved.backend) == 'vLLM'
         and role.name in ('prefill', 'decode')
         and bool(settings and settings.connector)
     ):

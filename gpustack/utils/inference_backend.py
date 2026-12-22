@@ -1,11 +1,12 @@
 """Resolve backend definitions within the deployment owner's scope."""
 
-from typing import Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.inference_backend import (
     InferenceBackend,
+    VersionConfig,
     VersionConfigDict,
     is_built_in_backend,
 )
@@ -14,6 +15,7 @@ from gpustack.schemas.models import (
     BackendEnum,
     ModelSpecBase,
     RoleNameEnum,
+    frozen_backend_family,
     get_backend,
     role_backend_field,
 )
@@ -29,6 +31,28 @@ _IDENTITY_FIELDS = {
     'updated_at',
     'deleted_at',
 }
+
+
+def version_config_frameworks(config: VersionConfig) -> Set[str]:
+    """Return the accelerator frameworks required by a configured image."""
+    frameworks = {
+        value.strip().lower()
+        for value in [config.custom_framework, *(config.built_in_frameworks or [])]
+        if value and value.strip()
+    }
+    # CPU images and images without a declaration can run on any Worker.
+    return set() if "cpu" in frameworks else frameworks
+
+
+def version_config_matches_worker_gpu_types(
+    version_config: VersionConfig,
+    worker_gpu_types: Optional[Set[str]],
+) -> bool:
+    """Keep all versions until a Worker has reported its inventory."""
+    if worker_gpu_types is None:
+        return True
+    frameworks = version_config_frameworks(version_config)
+    return not frameworks or not frameworks.isdisjoint(worker_gpu_types)
 
 
 def merge_backend_definitions(
@@ -138,6 +162,19 @@ def backend_family_from_definition(
     if definition is None or definition.backend_name != backend_name:
         return backend_name
     return definition.backend_family or backend_name
+
+
+def backend_family_for_launch(
+    model: ModelSpecBase,
+    definition: Optional[InferenceBackend],
+    *,
+    role: Optional[str] = None,
+) -> str:
+    """Use the bound engine on a role projection, even after a catalog refresh."""
+    if role not in (RoleNameEnum.ROUTER, RoleNameEnum.KV_CONDUCTOR):
+        if frozen := frozen_backend_family(model):
+            return frozen
+    return backend_family_from_definition(get_backend(model), definition, role=role)
 
 
 async def resolve_backend_family_name(

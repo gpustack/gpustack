@@ -198,6 +198,13 @@ class PDImageArtifact(BaseModel):
 
 class PDResolvedRole(BaseModel):
     backend: Optional[str] = None
+    # Omit unused fields so existing plans compare equal on a no-op save.
+    backend_family: Optional[Literal["vLLM", "SGLang"]] = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    backend_frameworks: List[str] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
     backend_version: Optional[str] = None
     image_name: Optional[str] = None
     run_command: Optional[str] = None

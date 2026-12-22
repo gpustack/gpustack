@@ -54,6 +54,37 @@ def _custom_execution(topology, prefill):
     )
 
 
+@pytest.mark.parametrize("live_family", ["SGLang", None])
+def test_bound_family_controls_worker_launch_after_backend_edit(live_family):
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import get_backend_family
+    from gpustack.worker.serve_manager import ServeManager, _instance_server_class
+    from gpustack.worker.backends.vllm import VLLMServer
+
+    bound = _custom_execution(
+        "pd",
+        {"backend": "vendor", "backend_family": "vLLM", "backend_version": "nightly"},
+    )
+    model = role_effective_model(bound, "prefill")
+    instance = SimpleNamespace(role="prefill", pd_revision_id=2)
+    manager = object.__new__(ServeManager)
+    manager._inference_backend_manager = Mock()
+    manager._inference_backend_manager.get_backend_by_name.return_value = (
+        InferenceBackend(backend_name="vendor", backend_family=live_family)
+    )
+    family = manager._get_engine_family(instance, model)
+    assert _instance_server_class(None, instance, family) is VLLMServer
+    assert get_backend_family(model, {}) == "vLLM"
+    assert model.backend == "vendor"
+    assert model.backend_version == "nightly"
+    assert "_frozen_pd_engine_roles" not in model.model_dump()
+
+    manager._inference_backend_manager.get_backend_by_name.return_value = None
+    definition = manager._get_engine_backend(instance, model)
+    assert definition.backend_name == "vendor"
+    assert definition.backend_family == "vLLM"
+
+
 @pytest.mark.parametrize("topology", ["pd", "epd"])
 def test_custom_engine_ports_are_reserved_without_injecting_connectors(topology):
     from gpustack.schemas.models import PortBand

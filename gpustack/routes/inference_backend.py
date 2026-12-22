@@ -70,6 +70,7 @@ from gpustack.server.db import async_session
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.schemas.source import SourceContent, SourceTypeEnum
 from gpustack.server.sources.routes import SourceConfigSpec
+from gpustack.utils.inference_backend import version_config_matches_worker_gpu_types
 from gpustack_runtime.detector.ascend import get_ascend_cann_variant
 from gpustack_runtime.detector import ManufacturerEnum
 
@@ -416,39 +417,6 @@ def _collect_worker_gpu_types(workers: List[Worker]) -> Optional[Set[str]]:
     return gpu_types
 
 
-def _version_config_matches_worker_gpu_types(
-    version_config: VersionConfig,
-    worker_gpu_types: Optional[Set[str]],
-) -> bool:
-    """Return True if a version config is compatible with the workers' GPU types.
-
-    Mirrors ``BackendFrameworkFilter._has_supported_runners``:
-    - If ``worker_gpu_types`` is ``None`` (no worker inventory available), keep all versions.
-    - Versions declaring neither ``custom_framework`` nor ``built_in_frameworks``
-      are unrestricted and kept visible.
-    - ``"cpu"`` is compatible with any worker.
-    - Otherwise, at least one declared framework must match a GPU type present
-      in ``worker_gpu_types``.
-    """
-    if worker_gpu_types is None:
-        return True
-    custom_fw = (version_config.custom_framework or "").strip().lower()
-    built_in_fws = {
-        fw.strip().lower()
-        for fw in (version_config.built_in_frameworks or [])
-        if fw and fw.strip()
-    }
-    if not custom_fw and not built_in_fws:
-        return True
-    if custom_fw and (custom_fw == "cpu" or custom_fw in worker_gpu_types):
-        return True
-    if built_in_fws and (
-        "cpu" in built_in_fws or not built_in_fws.isdisjoint(worker_gpu_types)
-    ):
-        return True
-    return False
-
-
 def _resolve_default_version(
     backend: InferenceBackend,
     root_configs: Optional[Dict[str, VersionConfig]],
@@ -670,7 +638,7 @@ async def list_backend_configs(  # noqa: C901
             rejected_versions: Set[str] = set()
             if root_configs:
                 for version, version_config in root_configs.items():
-                    if _version_config_matches_worker_gpu_types(
+                    if version_config_matches_worker_gpu_types(
                         version_config, worker_gpu_types
                     ):
                         versions.append(

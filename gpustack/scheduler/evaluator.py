@@ -135,6 +135,7 @@ from gpustack.server.worker_selector import WorkerPathCheckError, WorkerSelector
 
 from gpustack.utils.gpu import (
     all_gpu_match,
+    copy_worker_with_gpu_devices,
     any_gpu_match,
     find_one_gpu,
     compare_compute_capability,
@@ -2094,7 +2095,7 @@ class VLLMLocalCacheFilter(WorkerFilter):
             if not devices:
                 continue
             if len(devices) != len(worker.status.gpu_devices):
-                worker = scheduler._copy_worker_with_gpu_devices(worker, devices)
+                worker = copy_worker_with_gpu_devices(worker, devices)
             kept.append(worker)
         return kept, [] if kept else sorted(reasons)
 

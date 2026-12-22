@@ -317,6 +317,7 @@ class Maintenance(BaseModel):
 
 
 PD_CONFIGURED_KV_CONDUCTOR = "configured_kv_conductor"
+PD_FROZEN_BACKEND_FAMILY = "frozen_backend_family"
 PD_SGLANG_TOKENIZER_ONLY = "sglang_tokenizer_only"
 
 

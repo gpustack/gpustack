@@ -1,5 +1,4 @@
 import asyncio
-import copy
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -101,6 +100,7 @@ from gpustack.scheduler.pd_artifact_platform import (
     filter_pd_artifact_workers,
     role_artifact_platform,
     worker_matches_artifact_platform,
+    worker_for_bound_engine,
     worker_matches_kv_conductor,
 )
 from gpustack.policies.worker_filters.status_filter import StatusFilter
@@ -180,7 +180,7 @@ from gpustack.utils.command import (
     find_parameter,
 )
 from gpustack.utils.envs import should_skip_model_evaluation
-from gpustack.utils.gpu import group_gpu_ids_by_worker
+from gpustack.utils.gpu import copy_worker_with_gpu_devices, group_gpu_ids_by_worker
 from gpustack.utils.diffusion import diffusion_model_category
 from gpustack.utils.inference_backend import (
     ScopedBackendFamilies,
@@ -1267,6 +1267,7 @@ def _describe_candidate_platform_failure(
     for identity, candidate in candidates.items():
         role = role_by_id.get(identity)
         expected_platform = role_artifact_platform(model, role)
+        engine = getattr(model, "_frozen_pd_engine_roles", {}).get(role)
         for wid in _candidate_worker_ids((candidate,)):
             w = indexed[wid]
             if not worker_matches_artifact_platform(w, expected_platform):
@@ -1280,6 +1281,11 @@ def _describe_candidate_platform_failure(
                 return (
                     f"worker {getattr(w, 'name', wid)} lacks KV Conductor support "
                     f"for instance {identity}"
+                )
+            if engine and worker_for_bound_engine(w, engine) is None:
+                return (
+                    f"worker {getattr(w, 'name', wid)} lacks engine family or framework "
+                    f"support for instance {identity}"
                 )
             if identity in bound_ids and PD_EXECUTION_SCHEMA_VERSION not in (
                 getattr(getattr(w, "status", None), "pd_execution_versions", None) or []
@@ -2516,22 +2522,6 @@ def _filter_pd_role_gpu_memory_homogeneity(
     return kept, placed_bands, []
 
 
-def _copy_worker_with_gpu_devices(worker: Worker, devices: List) -> Worker:
-    status = worker.status
-    new_status = (
-        status.model_copy(update={"gpu_devices": devices})
-        if hasattr(status, "model_copy")
-        else copy.copy(status)
-    )
-    if not hasattr(status, "model_copy"):
-        new_status.gpu_devices = devices
-    if hasattr(worker, "model_copy"):
-        return worker.model_copy(update={"status": new_status})
-    copied = copy.copy(worker)
-    copied.status = new_status
-    return copied
-
-
 def _narrow_workers_for_gpu_memory_bands(
     workers: List[Worker],
     placed_bands: Sequence[Tuple[int, int]],
@@ -2555,7 +2545,7 @@ def _narrow_workers_for_gpu_memory_bands(
         if len(matched) == len(devices):
             narrowed.append(worker)
         elif matched:
-            narrowed.append(_copy_worker_with_gpu_devices(worker, matched))
+            narrowed.append(copy_worker_with_gpu_devices(worker, matched))
     return narrowed
 
 

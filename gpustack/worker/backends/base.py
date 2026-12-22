@@ -51,6 +51,7 @@ from gpustack.schemas.runner_source import (
 )
 from gpustack.schemas.models import (
     member_worker_ids,
+    frozen_backend_family,
     get_backend,
     role_container_resources,
     role_takes_no_accelerator,
@@ -102,7 +103,7 @@ from gpustack.utils.unit import BYTES_TO_GIB, BYTES_TO_MIB, byte_to_gib
 from gpustack.utils import platform
 from gpustack.observability.trace_proxy import configure_engine_trace_proxy_env
 from gpustack.utils.version import pick_runtime_version
-from gpustack.utils.inference_backend import backend_family_from_definition
+from gpustack.utils.inference_backend import backend_family_for_launch
 from gpustack.utils.runtime import transform_workload_plan
 from gpustack.validation.pd.effective import NIXL_DEVICE_ENV, suppressed_environment
 from gpustack.worker.log_export import pod_log_labels
@@ -509,9 +510,8 @@ class InferenceServer(ABC):
         # `{data_dir}` substitution, which they would miss the other way
         # round.
         model = role_effective_model(model, self._model_instance.role)
-        backend = get_backend(model)
-        self._backend_family = backend_family_from_definition(
-            backend, definition, role=self._model_instance.role
+        self._backend_family = backend_family_for_launch(
+            model, definition, role=self._model_instance.role
         )
         if needs_recovery_launch_check(
             self._model_instance, self._model_spec, backend_family=self._backend_family
@@ -1225,13 +1225,19 @@ class InferenceServer(ABC):
 
     def _uses_backend_family(self) -> bool:
         """Check whether this engine is using an independent backend definition."""
+        name = getattr(self._model, "backend", None)
+        if frozen_backend_family(self._model):
+            return True
         definition = getattr(self, "inference_backend", None)
         return bool(
             getattr(definition, "backend_family", None)
-            and definition.backend_name == getattr(self._model, "backend", None)
+            and definition.backend_name == name
         )
 
     def _family_backend_env(self) -> Dict[str, str]:
+        # A bound plan has already applied version defaults and role suppressions.
+        if getattr(getattr(self, "_model_spec", None), "_frozen_pd_mode", None):
+            return {}
         if not self._uses_backend_family():
             return {}
         definition = self.inference_backend

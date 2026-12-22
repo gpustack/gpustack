@@ -141,6 +141,7 @@ from gpustack.monitoring.benchmark_access import (
     require_benchmark_monitoring_user,
 )
 from gpustack.server.benchmark_run_identity import assert_benchmark_run
+from gpustack.server.controllers import serving_model
 from gpustack.schemas.model_metrics import MetricRole, MetricSection, MetricView
 from gpustack.monitoring.benchmarks import (
     capture_benchmark_run,
@@ -1860,7 +1861,7 @@ async def get_benchmark_snapshot(
     if model.id is not None and model.cluster_id is not None:
         snapshot = await capture_benchmark_run(
             snapshot,
-            model,
+            await serving_model(session, model, members) or model,
             members,
             session,
             workers=workers,

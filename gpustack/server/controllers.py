@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from importlib.resources import files
 from functools import partial
 from typing import (
+    AsyncIterator,
     Mapping,
     Any,
     Dict,
@@ -58,6 +59,7 @@ from gpustack.schemas.model_files import (
     ModelFileStateEnum,
     tokenizer_only_source_index,
 )
+from gpustack.schemas.model_revisions import ModelRevision
 from gpustack.schemas.model_routes import (
     ModelRoute,
     ModelRouteTarget,
@@ -249,6 +251,7 @@ from gpustack.server.pd.runtime import (
     bound_members_stale,
     execution_revision_id,
     load_pd_execution_model,
+    pd_execution_model_from_revision,
     pd_state_after_reconcile,
 )
 from gpustack.server.services import (
@@ -1149,6 +1152,29 @@ async def _sync_cache_instances_worker_states(
         )
 
 
+def _serving_revision_id(model: Model, instances: List[ModelInstance]) -> Optional[int]:
+    members = [
+        instance for instance in instances if getattr(instance, "group_id", None)
+    ]
+    return execution_revision_id(model, members)
+
+
+async def serving_model(
+    session: AsyncSession, model: Model, instances: Optional[List[ModelInstance]] = None
+) -> Optional[ModelBase]:
+    """Read the generation serving traffic while a saved edit may be pending."""
+    if getattr(model, "pd_revision_state", None) is None:
+        return model
+    if instances is None:
+        instances = await ModelInstance.all_by_field(session, "model_id", model.id)
+    try:
+        return await load_pd_execution_model(
+            session, model, _serving_revision_id(model, instances)
+        )
+    except ConflictException:
+        return None
+
+
 class CacheServiceController:
     """
     Reconciles managed cache services onto their desired CacheServiceInstance
@@ -1341,6 +1367,49 @@ class CacheServiceController:
             instance.cache_config = snapshot
         return changed
 
+    @staticmethod
+    async def _cache_refresh_targets(
+        session: AsyncSession, models: List[Model]
+    ) -> AsyncIterator[Tuple[ModelBase, List[ModelInstance]]]:
+        """Read instances and their serving revisions once per cache refresh."""
+        by_model = defaultdict(list)
+        model_ids = [model.id for model in models]
+        for instance in await ModelInstance.all_by_fields(
+            session, extra_conditions=[ModelInstance.model_id.in_(model_ids)]
+        ):
+            by_model[instance.model_id].append(instance)
+
+        targets = []
+        revision_ids = set()
+        for model in models:
+            instances = by_model.get(model.id)
+            if not instances:
+                continue
+            try:
+                revision_id = _serving_revision_id(model, instances)
+            except ConflictException:
+                continue
+            if revision_id is not None:
+                revision_ids.add(revision_id)
+            targets.append((model, instances, revision_id))
+
+        revisions = {}
+        if revision_ids:
+            statement = select(ModelRevision).where(
+                ModelRevision.id.in_(revision_ids),
+                ModelRevision.model_id.in_(model_ids),
+            )
+            revisions = {row.id: row for row in (await session.exec(statement)).all()}
+        for model, instances, revision_id in targets:
+            if revision_id is not None:
+                try:
+                    model = pd_execution_model_from_revision(
+                        model, revisions.get(revision_id)
+                    )
+                except ConflictException:
+                    continue
+            yield model, instances
+
     async def _refresh_attached_snapshots(
         self, session: AsyncSession, service: CacheService
     ):
@@ -1367,15 +1436,14 @@ class CacheServiceController:
             fields={"cluster_id": service.cluster_id},
             extra_conditions=[Model.deleted_at.is_(None)],
         )
-        cache_services_by_model = {
-            model.id: shared_cache_service_ids_by_role(model) for model in models
-        }
-        attached = [
+        # A pending edit can remove a cache still used by the serving revision.
+        candidates = [
             model
             for model in models
-            if service.id in cache_services_by_model[model.id].values()
+            if getattr(model, "pd_revision_state", None) is not None
+            or service.id in shared_cache_service_ids_by_role(model).values()
         ]
-        if not attached:
+        if not candidates:
             return
         workers_by_id = {
             worker.id: worker
@@ -1385,15 +1453,10 @@ class CacheServiceController:
                 extra_conditions=[Worker.deleted_at.is_(None)],
             )
         }
-        for model in attached:
-            instances = await ModelInstance.all_by_fields(
-                session, {"model_id": model.id}
-            )
+        async for model, instances in self._cache_refresh_targets(session, candidates):
+            cache_ids = shared_cache_service_ids_by_role(model)
             for mi in instances:
-                if (
-                    mi.worker_id is None
-                    or cache_services_by_model[model.id].get(mi.role) != service.id
-                ):
+                if mi.worker_id is None or cache_ids.get(mi.role) != service.id:
                     # Refresh only scheduled members referencing this service.
                     # Pre-scheduling instances resolve at placement.
                     continue
@@ -5893,46 +5956,20 @@ async def sync_model_ai_proxy(
         if live_targets:
             service_names = await calculate_model_ai_proxy_services(session, model)
             if service_names:
-                backend_families = await load_model_backend_families(session, model)
-                # Read only where the gateway translates: a deployment on
-                # OFF is left alone, and nothing is loaded for it.
-                translates = model.request_priority_mode != RequestPriorityModeEnum.OFF
-                # A versioned PD deployment's engines run on its frozen plan,
-                # not on the backend definitions as they stand. Reading the
-                # live defaults here would move the gateway's translation --
-                # SGLang's direction among them -- without moving the running
-                # engines, so the target is read off the execution the worker
-                # actually started, whose roles already carry the plan's
-                # resolved commands and parameters and need no seed composed
-                # from the definitions. A plain or unversioned deployment has
-                # no such plan and is read from the live words as before.
-                priority_model = model
-                if translates and model.pd_revision_state is not None:
-                    instances = await ModelInstance.all_by_field(
-                        session, "model_id", model_id
-                    )
-                    members = [
-                        instance
-                        for instance in instances
-                        if getattr(instance, "group_id", None)
-                    ]
-                    try:
-                        priority_model = await load_pd_execution_model(
-                            session, model, execution_revision_id(model, members)
-                        )
-                    except ConflictException:
-                        priority_model = model
-                backend_seeds = (
-                    None
-                    if priority_model is not model
-                    else (
-                        await load_model_backend_seeds(session, model)
-                        if translates
-                        else None
-                    )
+                # The engine dialect and priority direction must describe the same
+                # running generation, even when priority translation is disabled.
+                execution_model = await serving_model(session, model) or model
+                backend_families = await load_model_backend_families(
+                    session, execution_model
                 )
+                backend_seeds = None
+                if (
+                    execution_model is model
+                    and model.request_priority_mode != RequestPriorityModeEnum.OFF
+                ):
+                    backend_seeds = await load_model_backend_seeds(session, model)
                 mcp_handler.log_request_priority_warnings(
-                    priority_model, backend_families, backend_seeds
+                    execution_model, backend_families, backend_seeds
                 )
                 group = mcp_handler.ModelAIProxyGroup(
                     model_id=model.id,
@@ -5940,9 +5977,11 @@ async def sync_model_ai_proxy(
                         session, model.cluster_id
                     ),
                     native_anthropic_api=model.native_anthropic_api,
-                    engine=mcp_handler.model_ai_proxy_engine(model, backend_families),
+                    engine=mcp_handler.model_ai_proxy_engine(
+                        execution_model, backend_families
+                    ),
                     request_priority_target=mcp_handler.request_priority_target(
-                        priority_model, backend_families, backend_seeds
+                        execution_model, backend_families, backend_seeds
                     ),
                 )
                 group.service_names.update(service_names)
