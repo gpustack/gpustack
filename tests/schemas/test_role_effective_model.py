@@ -514,6 +514,51 @@ def test_specs_reject_non_string_backend(schema):
         )
 
 
+def test_canonicalize_helpers_preserve_unchanged_fields_set():
+    from gpustack.schemas.models import (
+        canonicalize_model_backend_names,
+        canonicalize_role_backends,
+    )
+
+    role = RoleSpec(name="decode")
+    roles = [role]
+    assert canonicalize_role_backends(roles) is roles
+    assert "backend" not in role.model_fields_set
+
+    model = _model(backend="vLLM", roles=[role])
+    assert canonicalize_model_backend_names(model) is model
+
+
+def test_engine_command_changed_ignores_builtin_backend_case_only():
+    from gpustack.routes.models import _engine_command_changed
+
+    before = {
+        "backend": "vLLM",
+        "roles": [{"name": "prefill", "backend": "vLLM"}],
+    }
+    update = ModelUpdate.model_validate(
+        {
+            "name": "test-model",
+            "source": "local_path",
+            "local_path": "/model",
+            "backend": "vllm",
+            "roles": [{"name": "prefill", "backend": "vllm"}],
+        }
+    )
+    assert not _engine_command_changed(before, update)
+
+    changed = ModelUpdate.model_validate(
+        {
+            "name": "test-model",
+            "source": "local_path",
+            "local_path": "/model",
+            "backend": "SGLang",
+            "roles": [{"name": "prefill", "backend": "vllm"}],
+        }
+    )
+    assert _engine_command_changed(before, changed)
+
+
 def test_update_preserves_legacy_backend_echo_for_round_trips():
     payload = {
         "name": "legacy-model",

@@ -1206,23 +1206,28 @@ def canonicalize_role_backends(
 ) -> Optional[List[RoleSpec]]:
     if roles is None:
         return None
-    return [
-        role.model_copy(
-            update={"backend": canonical_builtin_backend_name(role.backend)}
-        )
-        for role in roles
-    ]
+    canonical_roles = []
+    changed = False
+    for role in roles:
+        backend = canonical_builtin_backend_name(role.backend)
+        if backend != role.backend:
+            role = role.model_copy(update={"backend": backend})
+            changed = True
+        canonical_roles.append(role)
+    return canonical_roles if changed else roles
 
 
 def canonicalize_model_backend_names(model: "ModelSpecBase") -> "ModelSpecBase":
     """Return a view with canonical built-in backend and role names."""
+    update = {}
     backend = canonical_builtin_backend_name(getattr(model, "backend", None))
-    roles = canonicalize_role_backends(getattr(model, "roles", None))
-    if backend == getattr(model, "backend", None) and roles == getattr(
-        model, "roles", None
-    ):
-        return model
-    return model.model_copy(update={"backend": backend, "roles": roles})
+    if backend != getattr(model, "backend", None):
+        update["backend"] = backend
+    roles = getattr(model, "roles", None)
+    canonical_roles = canonicalize_role_backends(roles)
+    if canonical_roles != roles:
+        update["roles"] = canonical_roles
+    return model.model_copy(update=update) if update else model
 
 
 def canonicalize_changed_role_backends(
@@ -1237,9 +1242,9 @@ def canonicalize_changed_role_backends(
     for role in roles:
         stored_role = stored_by_name.get(role.name)
         if stored_role is None or role.backend != stored_role.backend:
-            role = role.model_copy(
-                update={"backend": canonical_builtin_backend_name(role.backend)}
-            )
+            backend = canonical_builtin_backend_name(role.backend)
+            if backend != role.backend:
+                role = role.model_copy(update={"backend": backend})
         canonical_roles.append(role)
     return canonical_roles
 

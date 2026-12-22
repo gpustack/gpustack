@@ -79,6 +79,7 @@ from gpustack.schemas.models import (
     canonical_builtin_backend_name,
     canonicalize_changed_role_backends,
     canonicalize_model_backend_names,
+    canonicalize_role_backends,
     get_backend,
     get_backend_family,
     get_engine_version,
@@ -3512,12 +3513,17 @@ def _engine_command_changed(before: Dict[str, Any], model_in: ModelUpdate) -> bo
     deployment's parameters and an empty list clears them, so a role moving
     from one to the other changes the engine's command too.
     """
-    if any(
-        field in model_in.model_fields_set
-        and (before.get(field) or None) != (getattr(model_in, field) or None)
-        for field in _ENGINE_COMMAND_FIELDS
-    ):
-        return True
+    for field in _ENGINE_COMMAND_FIELDS:
+        if field not in model_in.model_fields_set:
+            continue
+        old, new = before.get(field), getattr(model_in, field)
+        if field == "backend":
+            old = canonical_builtin_backend_name(old)
+            new = canonical_builtin_backend_name(new)
+        else:
+            old, new = old or None, new or None
+        if old != new:
+            return True
     if "roles" not in model_in.model_fields_set or model_in.roles is None:
         return False
     stored = {role.get("name"): role for role in before.get("roles") or []}
@@ -3525,7 +3531,10 @@ def _engine_command_changed(before: Dict[str, Any], model_in: ModelUpdate) -> bo
         prior = stored.get(role.name) or {}
         for field in _ENGINE_COMMAND_FIELDS:
             old, new = prior.get(field), getattr(role, field, None)
-            if field != "backend_parameters":
+            if field == "backend":
+                old = canonical_builtin_backend_name(old)
+                new = canonical_builtin_backend_name(new)
+            elif field != "backend_parameters":
                 old, new = old or None, new or None
             if old != new:
                 return True
@@ -4002,7 +4011,7 @@ async def _confirm_pd_model_update(
 
         backend = get_backend(effective)
         family = (
-            backend
+            canonical_builtin_backend_name(backend)
             if is_built_in_backend(backend)
             else await resolve_backend_family_name(
                 session, backend, model.owner_principal_id, cached=False
@@ -4079,6 +4088,27 @@ def _validate_scaling_schedule_update(model_in: ModelUpdate, stored: Model) -> N
         raise BadRequestException(message=str(e))
 
 
+def _canonicalize_pd_enabling_backends(
+    model: Model, model_in: ModelUpdate, fields_set: set[str]
+) -> None:
+    if (
+        model.disaggregation is not None
+        or "disaggregation" not in fields_set
+        or model_in.disaggregation is None
+    ):
+        return
+    source_backend = model_in.backend if "backend" in fields_set else model.backend
+    canonical_backend = canonical_builtin_backend_name(source_backend)
+    if canonical_backend != model.backend:
+        model_in.backend = canonical_backend
+        model_in.model_fields_set.add("backend")
+    source_roles = model_in.roles if "roles" in fields_set else model.roles
+    canonical_roles = canonicalize_role_backends(source_roles)
+    if canonical_roles != model.roles:
+        model_in.roles = canonical_roles
+        model_in.model_fields_set.add("roles")
+
+
 async def _apply_model_update(
     session: AsyncSession,
     ctx: TenantContext,
@@ -4108,6 +4138,7 @@ async def _apply_model_update(
         model_in.backend = canonical_builtin_backend_name(model_in.backend)
     if "roles" in fields_set:
         model_in.roles = canonicalize_changed_role_backends(model_in.roles, model.roles)
+    _canonicalize_pd_enabling_backends(model, model_in, fields_set)
     backend_switched = (
         "backend" in fields_set
         and model_in.backend is not None

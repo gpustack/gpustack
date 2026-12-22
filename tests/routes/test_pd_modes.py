@@ -140,6 +140,59 @@ def _resolve_preview(request):
 
 
 @pytest.mark.asyncio
+async def test_confirm_pd_update_derives_distributed_default_from_canonical_backend(
+    monkeypatch,
+):
+    from gpustack.routes import models
+    from gpustack.schemas.models import (
+        DisaggregationSpec,
+        Model,
+        ModelUpdate,
+        PDCommitContext,
+        RoleSpec,
+        SourceEnum,
+    )
+
+    model = Model(
+        id=7,
+        name='pd',
+        source=SourceEnum.LOCAL_PATH,
+        local_path='/model',
+        backend='vLLM',
+        owner_principal_id=12,
+        cluster_id=None,
+        replicas=0,
+        disaggregation=DisaggregationSpec(mode='vllm-nixl'),
+        roles=[RoleSpec(name='prefill'), RoleSpec(name='decode')],
+        distributed_inference_across_workers=None,
+    )
+    update = ModelUpdate.model_validate(
+        {
+            **model.model_dump(),
+            'backend': 'vllm',
+            'distributed_inference_across_workers': None,
+            'pd_plan_commit': {'preview_token': 'tok'},
+        }
+    )
+    seen = {}
+
+    async def confirm(_session, deployment, _context, **_kwargs):
+        seen['deployment'] = deployment
+        return SimpleNamespace(model_dump=lambda mode='json': {})
+
+    monkeypatch.setattr(models, 'assert_cluster_belongs_to_org', AsyncMock())
+    monkeypatch.setattr(
+        models, 'pd_commit_context', AsyncMock(return_value=PDCommitContext())
+    )
+    monkeypatch.setattr(models, 'confirm_pd_plan', confirm)
+
+    await models._confirm_pd_model_update(None, SimpleNamespace(), model, update)
+
+    assert update.distributed_inference_across_workers is True
+    assert seen['deployment'].distributed_inference_across_workers is True
+
+
+@pytest.mark.asyncio
 async def test_deployment_preview_token_verifies_for_create_spec(config, monkeypatch):
     from gpustack.routes import pd_modes
     from gpustack.schemas.models import ModelCreate
