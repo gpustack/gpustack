@@ -33,14 +33,26 @@ _IDENTITY_FIELDS = {
 }
 
 
-def version_config_frameworks(config: VersionConfig) -> Set[str]:
-    """Return the accelerator frameworks required by a configured image."""
-    frameworks = {
+def _declared_frameworks(config: VersionConfig) -> Set[str]:
+    return {
         value.strip().lower()
         for value in [config.custom_framework, *(config.built_in_frameworks or [])]
         if value and value.strip()
     }
-    # CPU images and images without a declaration can run on any Worker.
+
+
+def version_config_supports_framework(
+    config: VersionConfig, gpu_type: Optional[str]
+) -> bool:
+    """Require explicit runtime support when selecting a Worker or recipe version."""
+    frameworks = _declared_frameworks(config)
+    return "cpu" in frameworks or (gpu_type or "").strip().lower() in frameworks
+
+
+def version_config_frameworks(config: VersionConfig) -> Set[str]:
+    """Return the accelerator frameworks required by a configured image."""
+    frameworks = _declared_frameworks(config)
+    # CPU images and unspecified frameworks impose no catalog or PD restriction.
     return set() if "cpu" in frameworks else frameworks
 
 

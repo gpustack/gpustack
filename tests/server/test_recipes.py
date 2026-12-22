@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.model_evaluations import ModelEvaluationResult
 from gpustack.schemas.model_sets import ModelSet, ModelSetPublic, ModelSpec
 from gpustack.schemas.models import ModelSource, SourceEnum
@@ -1023,6 +1024,29 @@ def test_the_highest_available_version_the_variant_admits_is_chosen(
 ):
     available = {"0.29.0", "0.31.0", "0.33.0", "not-a-version"}
     assert service.resolve_version(specifier, available) == expected
+
+
+def test_recipe_versions_match_declared_frameworks():
+    backend = InferenceBackend.model_validate(
+        {
+            "backend_name": "vendor-custom",
+            "version_configs": {
+                "v1-custom": {"custom_framework": " CUDA "},
+                "v2-custom": {"built_in_frameworks": ["RoCm", "CuDa"]},
+                "v3-custom": {"built_in_frameworks": [" CPU "]},
+                "v4-custom": {"custom_framework": "rocm"},
+                "v5-custom": {},
+            },
+        }
+    )
+    backends = service.BackendCatalog([backend], runners(("cuda", "vllm", "0.31.0")))
+
+    assert backends.versions(backend.backend_name, [gpu()]) == {
+        "v1-custom",
+        "v2-custom",
+        "v3-custom",
+    }
+    assert backends.versions(backend.backend_name, []) == {"v3-custom"}
 
 
 def test_versions_are_read_for_the_cards_the_variant_runs_on():
