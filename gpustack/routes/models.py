@@ -68,7 +68,6 @@ from gpustack.monitoring.time_range import (
 )
 from gpustack.schemas.inference_backend import (
     is_built_in_backend,
-    canonical_builtin_backend_name,
     is_custom_backend,
 )
 from gpustack.schemas.models import (
@@ -77,6 +76,10 @@ from gpustack.schemas.models import (
     ModelInstanceStateEnum,
     ModelInstancesPublic,
     BackendEnum,
+    canonical_builtin_backend_name,
+    canonicalize_changed_role_backends,
+    canonicalize_model_backend_names,
+    canonicalize_role_backends,
     get_backend,
     get_backend_family,
     get_engine_version,
@@ -111,6 +114,7 @@ from gpustack.schemas.deployment_document import (
     entry_document_form,
     entry_label,
     load_deployments,
+    preserve_unchanged_import_backends,
 )
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.gpu_instance_types import GPUInstanceType
@@ -1032,6 +1036,7 @@ async def validate_model_in(
     for_evaluation: bool = False,
     validation_warnings: Optional[List[str]] = None,
     pd_plan: Optional[object] = None,
+    backend_canonicalized_only: bool = False,
 ) -> Mapping[str, str]:
     from gpustack.validation.pd.common import effective_model_spec
 
@@ -1061,7 +1066,13 @@ async def validate_model_in(
         backend_families=backend_families,
         backend_seeds=backend_seeds,
     )
-    _default_distributed_inference(model_in, effective, family, stored)
+    _default_distributed_inference(
+        model_in,
+        effective,
+        family,
+        stored,
+        backend_canonicalized_only=backend_canonicalized_only,
+    )
     generic_custom = is_custom_backend(effective.backend) and family not in (
         BackendEnum.VLLM,
         BackendEnum.SGLANG,
@@ -1257,13 +1268,16 @@ def _default_distributed_inference(
     effective: ModelSpecBase,
     family: str,
     stored: Optional[Model] = None,
+    *,
+    backend_canonicalized_only: bool = False,
 ) -> None:
     field = "distributed_inference_across_workers"
     if field in model_in.model_fields_set:
         if model_in.distributed_inference_across_workers is not None:
             return
     elif stored is not None and (
-        "backend" not in model_in.model_fields_set
+        backend_canonicalized_only
+        or "backend" not in model_in.model_fields_set
         or model_in.backend is None
         or model_in.backend == stored.backend
     ):
@@ -2906,12 +2920,13 @@ async def _prepare_import_pd_plan(
     ):
         return None
     if request.versioned_pd and request.dry_run:
+        resolution_input = canonicalize_model_backend_names(deployment)
         resolve_options = {"stored": stored} if stored is not None else {}
         resolution = await load_pd_deployment_resolution(
             session,
-            deployment,
+            resolution_input,
             owner_principal_id=owner_id,
-            cluster_id=deployment.cluster_id,
+            cluster_id=resolution_input.cluster_id,
             **resolve_options,
         )
         entry.pd_preview = resolution
@@ -2921,13 +2936,13 @@ async def _prepare_import_pd_plan(
             )
 
             target_cluster = (
-                await Cluster.one_by_id(session, deployment.cluster_id)
-                if deployment.cluster_id is not None
+                await Cluster.one_by_id(session, resolution_input.cluster_id)
+                if resolution_input.cluster_id is not None
                 else None
             )
             apply_pd_resolution_volume_mount_validation(
                 resolution,
-                deployment,
+                resolution_input,
                 cluster=target_cluster,
                 require_cluster=True,
             )
@@ -2935,10 +2950,10 @@ async def _prepare_import_pd_plan(
         if resolution.can_commit:
             resolution.commit_context = await pd_commit_context(session, stored)
             resolution.preview_token = prepare_pd_preview_token(
-                deployment,
+                resolution_input,
                 resolution.plan,
                 owner_principal_id=owner_id,
-                cluster_id=deployment.cluster_id,
+                cluster_id=resolution_input.cluster_id,
                 model_id=stored.id if stored else None,
                 context=resolution.commit_context,
                 resolution=resolution,
@@ -3015,6 +3030,12 @@ async def _plan_import(
         )
         if cluster_error is not None:
             plan.errors.append(cluster_error)
+        preserve_unchanged_import_backends(
+            model_in,
+            raw_backend=entry.raw_backend,
+            raw_role_backends=entry.raw_role_backends,
+            stored=existing,
+        )
 
         # Before the snapshot, so an adjusted count shows up in the diff and
         # is what gets written -- the preview and the write read the same
@@ -3502,12 +3523,20 @@ def _engine_command_changed(before: Dict[str, Any], model_in: ModelUpdate) -> bo
     deployment's parameters and an empty list clears them, so a role moving
     from one to the other changes the engine's command too.
     """
-    if any(
-        field in model_in.model_fields_set
-        and (before.get(field) or None) != (getattr(model_in, field) or None)
-        for field in _ENGINE_COMMAND_FIELDS
-    ):
-        return True
+    for field in _ENGINE_COMMAND_FIELDS:
+        if field not in model_in.model_fields_set:
+            continue
+        old, new = before.get(field), getattr(model_in, field)
+        if field == "backend":
+            # Match what the write persists: canonicalize a changed incoming
+            # spelling, but keep the stored legacy spelling when the request
+            # only echoes it back unchanged.
+            if old != new:
+                new = canonical_builtin_backend_name(new)
+        else:
+            old, new = old or None, new or None
+        if old != new:
+            return True
     if "roles" not in model_in.model_fields_set or model_in.roles is None:
         return False
     stored = {role.get("name"): role for role in before.get("roles") or []}
@@ -3515,7 +3544,10 @@ def _engine_command_changed(before: Dict[str, Any], model_in: ModelUpdate) -> bo
         prior = stored.get(role.name) or {}
         for field in _ENGINE_COMMAND_FIELDS:
             old, new = prior.get(field), getattr(role, field, None)
-            if field != "backend_parameters":
+            if field == "backend":
+                if old != new:
+                    new = canonical_builtin_backend_name(new)
+            elif field != "backend_parameters":
                 old, new = old or None, new or None
             if old != new:
                 return True
@@ -3992,7 +4024,7 @@ async def _confirm_pd_model_update(
 
         backend = get_backend(effective)
         family = (
-            backend
+            canonical_builtin_backend_name(backend)
             if is_built_in_backend(backend)
             else await resolve_backend_family_name(
                 session, backend, model.owner_principal_id, cached=False
@@ -4069,6 +4101,33 @@ def _validate_scaling_schedule_update(model_in: ModelUpdate, stored: Model) -> N
         raise BadRequestException(message=str(e))
 
 
+def _canonicalize_pd_enabling_backends(
+    model: Model, model_in: ModelUpdate, fields_set: set[str]
+) -> bool:
+    if (
+        model.disaggregation is not None
+        or "disaggregation" not in fields_set
+        or model_in.disaggregation is None
+    ):
+        return False
+    caller_set_backend = "backend" in fields_set
+    source_backend = model_in.backend if caller_set_backend else model.backend
+    canonical_backend = canonical_builtin_backend_name(source_backend)
+    backend_canonicalized_only = False
+    if canonical_backend != model.backend:
+        backend_canonicalized_only = (
+            not caller_set_backend or source_backend == model.backend
+        )
+        model_in.backend = canonical_backend
+        model_in.model_fields_set.add("backend")
+    source_roles = model_in.roles if "roles" in fields_set else model.roles
+    canonical_roles = canonicalize_role_backends(source_roles)
+    if canonical_roles != model.roles:
+        model_in.roles = canonical_roles
+        model_in.model_fields_set.add("roles")
+    return backend_canonicalized_only
+
+
 async def _apply_model_update(
     session: AsyncSession,
     ctx: TenantContext,
@@ -4096,6 +4155,11 @@ async def _apply_model_update(
     fields_set = model_in.model_fields_set
     if "backend" in fields_set and model_in.backend != model.backend:
         model_in.backend = canonical_builtin_backend_name(model_in.backend)
+    if "roles" in fields_set:
+        model_in.roles = canonicalize_changed_role_backends(model_in.roles, model.roles)
+    canonicalized_pd_backend = _canonicalize_pd_enabling_backends(
+        model, model_in, fields_set
+    )
     backend_switched = (
         "backend" in fields_set
         and model_in.backend is not None
@@ -4145,7 +4209,10 @@ async def _apply_model_update(
     _merge_scaling_schedule_update(
         model_in, model, allow_pause_override=user_kind != PrincipalType.SYSTEM
     )
-    validation = {"plan_verified": True} if plan_verified else {}
+    validation = {
+        "plan_verified": plan_verified,
+        "backend_canonicalized_only": canonicalized_pd_backend,
+    }
     if pd_plan is not None:
         validation["pd_plan"] = pd_plan
     backend_families = await validate_model_in(

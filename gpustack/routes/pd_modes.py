@@ -7,7 +7,11 @@ from gpustack.api.tenant import assert_cluster_visible, assert_resource_visible
 from gpustack.schemas.cache_services import CacheService
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.common import DatabaseId, PaginatedList, Pagination
-from gpustack.schemas.models import Model, shared_cache_service_ids_by_role
+from gpustack.schemas.models import (
+    Model,
+    canonicalize_model_backend_names,
+    shared_cache_service_ids_by_role,
+)
 from gpustack.schemas.pd_mode_resolution import (
     PDDeploymentResolution,
     PDDeploymentResolveRequest,
@@ -75,7 +79,9 @@ async def resolve_pd_deployment(
     if request.model_id is not None:
         stored = await Model.one_by_id(session, request.model_id)
         assert_resource_visible(ctx, stored, not_found_message='Model not found')
-    deployment = effective_model_spec(request.deployment, stored)
+    deployment = canonicalize_model_backend_names(
+        effective_model_spec(request.deployment, stored)
+    )
     cluster_id = deployment.cluster_id
     cluster = None
     if cluster_id is not None:

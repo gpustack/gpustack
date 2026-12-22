@@ -1549,6 +1549,160 @@ async def test_export_omits_scheduler_placement(engine, no_gpu_lookup):
 
 
 @pytest.mark.asyncio
+async def test_enabling_pd_canonicalizes_legacy_backend_on_write(monkeypatch):
+    from gpustack.schemas.models import DisaggregationSpec
+
+    model = Model(
+        id=1,
+        name="legacy",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/legacy",
+        backend="vllm",
+        owner_principal_id=CUSTOM_ORG_ID,
+        cluster_id=CLUSTER_ID,
+        disaggregation=None,
+        roles=None,
+        replicas=0,
+    )
+    incoming = ModelUpdate.model_validate(
+        {
+            "name": "legacy",
+            "source": "huggingface",
+            "huggingface_repo_id": "org/legacy",
+            "disaggregation": DisaggregationSpec(mode="vllm-nixl"),
+            "roles": [
+                {"name": "prefill"},
+                {"name": "decode"},
+            ],
+        }
+    )
+    monkeypatch.setattr(models_route, "validate_model_in", AsyncMock(return_value={}))
+    patch = await _capture_update_patch(monkeypatch, model, incoming)
+
+    assert patch.backend == "vLLM"
+    assert "backend" in patch.model_fields_set
+    assert "roles" in patch.model_fields_set
+
+
+@pytest.mark.asyncio
+async def test_enabling_pd_preserves_inherited_distributed_setting(monkeypatch):
+    from gpustack.schemas.models import DisaggregationSpec
+    from gpustack.validation.pd.common import effective_model_spec
+
+    def legacy_model():
+        return Model(
+            id=1,
+            name="legacy",
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="org/legacy",
+            backend="vllm",
+            distributed_inference_across_workers=False,
+            owner_principal_id=CUSTOM_ORG_ID,
+            cluster_id=CLUSTER_ID,
+            disaggregation=None,
+            roles=None,
+            replicas=0,
+        )
+
+    def incoming(**fields):
+        return ModelUpdate.model_validate(
+            {
+                "name": "legacy",
+                "source": "huggingface",
+                "huggingface_repo_id": "org/legacy",
+                "disaggregation": DisaggregationSpec(mode="vllm-nixl"),
+                "roles": [
+                    {"name": "prefill"},
+                    {"name": "decode"},
+                ],
+                **fields,
+            }
+        )
+
+    seen = {}
+
+    async def validate(
+        session,
+        model_in,
+        *,
+        stored=None,
+        backend_canonicalized_only=False,
+        **kwargs,
+    ):
+        seen["backend_canonicalized_only"] = backend_canonicalized_only
+        effective = effective_model_spec(model_in, stored)
+        models_route._default_distributed_inference(
+            model_in,
+            effective,
+            "vLLM",
+            stored,
+            backend_canonicalized_only=backend_canonicalized_only,
+        )
+        return {}
+
+    monkeypatch.setattr(models_route, "validate_model_in", validate)
+
+    patch = await _capture_update_patch(monkeypatch, legacy_model(), incoming())
+    assert seen["backend_canonicalized_only"] is True
+    assert "distributed_inference_across_workers" not in patch.model_fields_set
+
+    patch = await _capture_update_patch(
+        monkeypatch, legacy_model(), incoming(backend="vLLM")
+    )
+    assert seen["backend_canonicalized_only"] is False
+    assert patch.distributed_inference_across_workers is True
+    assert "distributed_inference_across_workers" in patch.model_fields_set
+
+    patch = await _capture_update_patch(
+        monkeypatch,
+        legacy_model(),
+        incoming(distributed_inference_across_workers=None),
+    )
+    assert seen["backend_canonicalized_only"] is True
+    assert patch.distributed_inference_across_workers is True
+    assert "distributed_inference_across_workers" in patch.model_fields_set
+
+
+@pytest.mark.asyncio
+async def test_import_preserves_unchanged_legacy_backend_spelling(
+    engine, no_gpu_lookup
+):
+    ctx = _ctx(DEFAULT_ORG_ID)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed(
+            session,
+            Cluster(id=1, name="c1", owner_principal_id=DEFAULT_ORG_ID),
+            _model_row(
+                "legacy",
+                backend="vllm",
+                distributed_inference_across_workers=False,
+                roles=[RoleSpec(name="decode", backend="vllm")],
+            ),
+        )
+        document = """
+- name: legacy
+  source: huggingface
+  huggingface_repo_id: org/legacy
+  backend: vllm
+  distributed_inference_across_workers: false
+  roles:
+  - name: decode
+    backend: vllm
+"""
+        result = await _import(session, ctx, document, dry_run=True)
+        assert _plan(result) == [("legacy", "unchanged", [])]
+        assert result.valid
+
+        await _stop_all(session)
+        updated = document + "  description: changed\n"
+        await _import(session, ctx, updated, overwrite=["legacy"])
+        row = await Model.one_by_field(session, "name", "legacy")
+        assert row.backend == "vllm"
+        assert row.roles[0].backend == "vllm"
+        assert row.description == "changed"
+
+
+@pytest.mark.asyncio
 async def test_import_round_trips_an_export(engine, no_gpu_lookup):
     ctx = _ctx(DEFAULT_ORG_ID)
     async with AsyncSession(engine, expire_on_commit=False) as session:

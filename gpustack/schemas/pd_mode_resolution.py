@@ -3,7 +3,13 @@ from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from gpustack.schemas.models import ModelSpecBase, PDCommitContext, RoleResources
+from gpustack.schemas.models import (
+    ModelSpecBase,
+    PDCommitContext,
+    RoleResources,
+    canonical_builtin_backend_name,
+    canonicalize_role_backends,
+)
 from gpustack.schemas.pd_modes import PDMode, PDPortSpec, PDRecipeFeature
 
 PD_EXECUTION_SCHEMA_VERSION = 1
@@ -131,6 +137,16 @@ class PDModeResolution(BaseModel):
 
 class PDDeploymentSpec(ModelSpecBase):
     cluster_id: Optional[int] = Field(default=None, ge=1)
+
+    @field_validator("backend", mode="before")
+    @classmethod
+    def _canonicalize_backend(cls, v):
+        return canonical_builtin_backend_name(v)
+
+    @field_validator("roles")
+    @classmethod
+    def _canonicalize_role_backends(cls, v):
+        return canonicalize_role_backends(v)
 
     @model_validator(mode="after")
     def set_defaults(self):
