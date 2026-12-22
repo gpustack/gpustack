@@ -602,7 +602,7 @@ class Server:
         # Always start — both the gateway report endpoint and the in-process
         # ModelUsageMiddleware feed the same buffer, so the flusher must run
         # even when the external gateway is disabled.
-        configure_usage_details_spill(self._config.data_dir)
+        configure_usage_details_spill(self._config.data_dir, "server")
         self._create_supervised_task(
             "flush_gateway_metrics_to_db", flush_gateway_metrics_to_db
         )

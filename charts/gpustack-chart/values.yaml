@@ -198,10 +198,11 @@ server:
     # seconds; it carries no request path. Sized for that, not for inference.
     #
     # /var/lib/gpustack is an emptyDir, and usage-detail spill files live
-    # under it while the database is unreachable. A pod recreation drops
-    # whatever has not been replayed; point GPUSTACK_USAGE_DETAILS_SPILL_DIR
-    # at a persistent volume to keep it. Report deduplication is per process,
-    # so each replica also deduplicates only against its own buffer.
+    # under usage-details-spill/usage-ingest in it while the database is
+    # unreachable. A pod recreation drops whatever has not been replayed;
+    # point GPUSTACK_USAGE_DETAILS_SPILL_DIR at a persistent volume to keep
+    # it. Report deduplication is per process, so each replica also
+    # deduplicates only against its own buffer.
     resources:
       requests:
         cpu: 100m

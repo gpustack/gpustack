@@ -634,9 +634,12 @@ USAGE_DETAILS_BUFFER_MAX_SIZE = int(
 # Audit rows evicted from ``gateway_details_buffer`` are written to this
 # directory as JSON lines and replayed into ``model_usage_details`` once the
 # database accepts writes again, so a buffer cap does not cost the audit
-# trail. Empty by default: the process that owns the buffer resolves it
-# against its data directory at startup (see
-# ``metrics_collector.configure_usage_details_spill``).
+# trail. Empty by default: the process that owns the buffer resolves it to
+# ``<data_dir>/usage-details-spill/<process>`` at startup, where ``process``
+# is ``server`` or ``usage-ingest``, because the two share a data directory in
+# the embedded deployment and must not replay each other's files (see
+# ``metrics_collector.configure_usage_details_spill``). An explicit value is
+# used exactly as given.
 USAGE_DETAILS_SPILL_DIR = os.getenv("GPUSTACK_USAGE_DETAILS_SPILL_DIR", "").strip()
 # Ring-buffer cap on the total size of the spill files. When a new file would
 # push the total past it, the oldest files are deleted to make room.

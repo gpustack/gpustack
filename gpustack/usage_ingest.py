@@ -90,7 +90,7 @@ def create_usage_ingest_app(cfg: Config) -> FastAPI:
     """
     # This process owns one of the details buffers, so it owns a spill
     # directory under the data directory as well.
-    configure_usage_details_spill(cfg.data_dir)
+    configure_usage_details_spill(cfg.data_dir, "usage-ingest")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
