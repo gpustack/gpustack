@@ -28,7 +28,7 @@ GPUStack, NVIDIA, AMD, Ascend NPU'lar, Hygon DCU'lar, Moore Threads, Iluvatar, M
 
     İlgili belgeler:
 
-    **vLLM**:[Dağıtılmış Çıkarım ve Sunma](https://docs.vllm.ai/en/latest/serving/distributed_serving.html)
+    **vLLM**:[Dağıtılmış Çıkarım ve Sunma](https://docs.vllm.ai/en/latest/serving/parallelism_scaling/)
 
     **SGLang**:[Çoklu Düğümlü Dağıtım](https://docs.sglang.io/references/multi_node_deployment/multi_node_index.html)
 
