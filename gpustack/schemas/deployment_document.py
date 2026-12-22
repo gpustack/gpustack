@@ -404,8 +404,12 @@ def preserve_unchanged_import_backends(
     raw_role_backends: Optional[Dict[str, Any]],
     stored: Optional[Model],
 ) -> None:
-    """Keep stored backend spellings for unchanged document values."""
+    """Keep stored backend spellings for unchanged values unless enabling PD."""
     if stored is None:
+        return
+    # A new PD plan must use the same canonical engine names for preview,
+    # role validation and persistence, including roles that inherit the backend.
+    if stored.disaggregation is None and entry.disaggregation is not None:
         return
     if raw_backend is not None and raw_backend == stored.backend:
         entry.backend = stored.backend
