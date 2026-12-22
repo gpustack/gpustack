@@ -1405,6 +1405,8 @@ class TestImagePullSecret:
             "nvidia",
             "mt",
         ),
+        (["--set", "global.manufacturers.nvidia.runtimeName="], None, "mthreads"),
+        (["--set", "global.manufacturers.mthreads=null"], "nvidia", None),
     ],
 )
 def test_worker_runtime_classes_match_operator(overrides, nvidia, mthreads):
@@ -1424,7 +1426,12 @@ def test_worker_runtime_classes_match_operator(overrides, nvidia, mthreads):
         if doc["kind"] == "RuntimeClass"
     }
     for vendor, expected in (("nvidia", nvidia), ("mthreads", mthreads)):
-        runtime = pods[f"gpustack-worker-{vendor}"]["runtimeClassName"]
+        pod = pods[f"gpustack-worker-{vendor}"]
+        if expected is None:
+            assert vendor not in classes
+            assert "runtimeClassName" not in pod
+            continue
+        runtime = pod["runtimeClassName"]
         assert runtime == expected
         assert classes[runtime] == expected
     assert "runtimeClassName" not in pods["gpustack-worker"]

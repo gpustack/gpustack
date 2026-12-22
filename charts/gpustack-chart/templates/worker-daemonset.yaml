@@ -2,7 +2,7 @@
 {{- $vendors := include "gpustack.sortedVendors" . | fromJsonArray }}
 {{- $base := include "gpustack.workerBaseNodeSelectorJson" . | fromJson }}
 {{- $pciIds := include "gpustack.pciVendorIds" . | fromJson }}
-{{- $manufacturers := (index .Subcharts "gpustack-operator").Values.global.manufacturers }}
+{{- $manufacturers := (index .Subcharts "gpustack-operator").Values.global.manufacturers | default dict }}
 {{- $dsBasename := printf "%s-worker" .Release.Name }}
 
 {{- /*
@@ -390,7 +390,8 @@ spec:
       serviceAccountName: {{ $.Release.Name }}-worker
       dnsPolicy: ClusterFirstWithHostNet
       {{- if or (eq $w.runtime "nvidia") (eq $w.runtime "mthreads") }}
-      {{- with (index $manufacturers $w.runtime).runtimeName }}
+      {{- $manufacturer := index $manufacturers $w.runtime | default dict }}
+      {{- with $manufacturer.runtimeName }}
       runtimeClassName: {{ . | quote }}
       {{- end }}
       {{- end }}
