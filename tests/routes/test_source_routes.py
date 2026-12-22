@@ -1000,6 +1000,23 @@ class TestBackendSourceConfig:
         _install_fake_url_fetch(monkeypatch)
 
     @pytest.mark.asyncio
+    async def test_padded_engine_name_cannot_replace_community_source(self, session):
+        valid = _backends("vendor-vllm", "v1")
+        await _configure_community(session, valid)
+        original = await _configured_content(session)
+
+        with pytest.raises(BadRequestException) as rejected:
+            await _configure_community(session, _backends(" vLlM ", "nightly"))
+        assert "built-in engine" in rejected.value.message
+        assert await _configured_content(session) == original
+
+        _REMOTE["doc"] = _backends("SGLang ", "nightly")
+        with pytest.raises(BadRequestException) as rejected:
+            await reload_source_config(session, _COMMUNITY_BACKEND_SPEC, None)
+        assert "built-in engine" in rejected.value.message
+        assert await _configured_content(session) == original
+
+    @pytest.mark.asyncio
     async def test_family_refresh_preserves_deployed_backend_identity(self, session):
         document = yaml.safe_load(_backends("my-community", "v1"))
         document[0]["backend_family"] = "vLLM"
