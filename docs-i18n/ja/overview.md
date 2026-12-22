@@ -124,6 +124,9 @@ GPUStack は、AI 推論用のさまざまなアクセラレーターに対応�
     <div class="logo-tile" data-tooltip="T-Head PPU">
         <img src="../assets/logos/thead.png" alt="T-Head" class="off-glb">
     </div>
+    <div class="logo-tile" data-tooltip="Intel GPU">
+        <img src="../assets/logos/intel.png" alt="Intel" class="off-glb">
+    </div>
 </div>
 
 要件とセットアップ手順の詳細は、[インストール要件](installation/requirements.md)をご覧ください。

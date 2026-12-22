@@ -122,12 +122,14 @@ from gpustack.validation.pd.roles import (
     EPD_ENGINE_ROLES,
     validate_roles,
 )
+from gpustack.validation.scheduler import skip_legacy_pairing
 
 logger = logging.getLogger(__name__)
 
 _TOKEN_TTL_SECONDS = 15 * 60
 
 _PD_ADVISORY_CODES = {
+    'engine_validation_warning',
     'image_input_unsupported',
     'image_input_unconfirmed',
 }
@@ -634,7 +636,10 @@ def _resolve_recipe(
         _validate_feature_requirements(
             recipe, features, roles, known_versions, upstream, issues
         )
-        _validate_resolved_pairing(deployment, roles)
+        for warning in _validate_resolved_pairing(deployment, roles):
+            issues.append(
+                PDResolutionReason(code="engine_validation_warning", message=warning)
+            )
         if recipe.topology == 'epd' and (
             advisory := _epd_image_input_advisory(deployment.meta)
         ):
@@ -889,7 +894,7 @@ def _validate_feature_requirements(
                 )
 
 
-def _validate_resolved_pairing(deployment, roles) -> None:
+def _validate_resolved_pairing(deployment, roles) -> List[str]:
     projected = [
         role.model_copy(
             update={
@@ -909,7 +914,13 @@ def _validate_resolved_pairing(deployment, roles) -> None:
         for role in deployment.roles
         if role.name in _engine_role_names(deployment.disaggregation.topology)
     ]
-    validate_role_pairing(deployment.model_copy(update={'roles': projected}))
+    warnings = []
+    validate_role_pairing(
+        deployment.model_copy(update={'roles': projected}),
+        skip_compatibility=skip_legacy_pairing(deployment),
+        warnings=warnings,
+    )
+    return warnings
 
 
 def _ordered_choices(choices, requested, router_role):

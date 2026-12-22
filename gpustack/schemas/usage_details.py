@@ -14,7 +14,7 @@ from typing import Dict, List, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from gpustack.schemas.common import Pagination
+from gpustack.schemas.common import DatabaseId, Pagination
 from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.model_usage_details import (
     USAGE_DETAILS_STATUSES,
@@ -168,17 +168,17 @@ class ExportShapeValidators:
 class UsageDetailsFilters(UsageDetailsScopeParams, RequestAttributeValidators):
     """The entity filters the list and the export narrow the rows with."""
 
-    route_id: Optional[int] = None
-    api_key_id: Optional[int] = None
+    route_id: Optional[DatabaseId] = None
+    api_key_id: Optional[DatabaseId] = None
     # Only meaningful in ``all`` scope; rejected in ``self`` scope.
-    user_id: Optional[int] = None
+    user_id: Optional[DatabaseId] = None
     # The deployment that served the request, by its name snapshot. The id
     # is optional on the row (a provider may be served without one), so the
     # name is the key that is always present.
     model_name: Optional[str] = None
     # The external provider, if the route fell through to one.
-    provider_id: Optional[int] = None
-    cluster_id: Optional[int] = None
+    provider_id: Optional[DatabaseId] = None
+    cluster_id: Optional[DatabaseId] = None
     # Exact match on the gateway's ``x-request-id`` — the id a user quotes
     # to ask about one request.
     request_id: Optional[str] = None

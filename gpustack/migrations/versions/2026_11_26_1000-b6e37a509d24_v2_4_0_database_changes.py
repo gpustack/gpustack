@@ -57,25 +57,37 @@ Bundles the pre-release schema changes for v2.4.0:
    itself is v2.2's, built under the same name on both tables, so this
    revision neither creates nor drops it.
 
-7. Versioned PD deployments and image-backed benchmarks: the nullable
-   columns ``model_revisions.plan``, ``models.pd_revision_state``,
-   ``model_instances.pd_revision_id``, ``model_instances.adapter_state``,
-   ``runner_override_entries.artifact`` and ``benchmarks.dataset_image``,
-   and the two tables that resolve a PD router image —
-   ``router_image_sources`` and ``router_override_entries``.
+7. ``request_priority`` on ``principals`` and ``api_keys``: a user's default
+   inference request priority, and the per-key grant that overrides it. Each
+   is nullable, where NULL means "nothing configured", so a key with none
+   inherits its owner's default. A build of this release that kept the grant
+   in its own table has it folded onto the key. Superseded within the
+   release by step 7b, and added here no longer: a database without them
+   has nothing to convert. Where a build of this release left them, the
+   startup sync turns each number into the class of that value once the
+   classes are seeded -- which a migration cannot wait for -- and then
+   drops the column, so that a class an administrator clears afterwards is
+   not handed back on the next start. A downgrade writes each grant back
+   as its number, onto that column where it is still there and onto one
+   added for it where the startup sync dropped it.
 
-   The columns that interim v2.4 builds accepted are inputs here, not part
-   of the schema: the runner artifact written across
-   ``image_manifest_digest`` / ``image_index_digest`` / ``dependency_probe``
-   / ``bundles`` is folded into ``artifact``, and the Motor state in
-   ``model_instances.motor_membership_state`` into ``adapter_state``, under
-   its ``motor_v1`` namespace. The old columns are dropped once their rows
-   are carried over. A ``bundles`` entry whose version is the one the
-   dependencies pin names that dependency instead of repeating the version.
-   Downgrade discards the consolidated state with the columns it lives in;
-   v2.3 has no reader for it.
+7b. ``request_priority_class_id`` on ``principals`` and ``api_keys``, and
+   ``request_priority_policy`` on ``principals``: the priority as a class
+   (step 9), which is what a user is granted and what a key may name within
+   the user's policy (``FIXED`` / ``DECREASE_ONLY`` / ``CEILING``; a plain
+   string column, for the four databases' sake).
 
-8. ``model_route_targets.groups``: the names of the route-level LB groups
+8. ``models.request_priority_mode``: whether the gateway takes charge of a
+   request's priority on the deployment, and in which direction the engine
+   reads one. NOT NULL and defaulting to ``OFF``: a deployment that predates
+   it has the gateway leave the priority alone, as it did before.
+
+9. ``request_priority_classes``: what a grant of a priority names and what a
+   recorded request's value is shown as. ``name`` and ``value`` are each
+   unique; ``builtin`` marks the fixed rows, which the server seeds at
+   startup.
+
+9. ``model_route_targets.groups``: the names of the route-level LB groups
    a target belongs to (JSON array of strings; NULL and [] both mean "in
    no group"). The group definitions themselves ride
    ``ModelRoute.meta["lb"]`` and need no column. Same storage shape as
@@ -91,6 +103,18 @@ Bundles the pre-release schema changes for v2.4.0:
     a payload hash on catalog entries, and custom recipes scoped by owner
     and model with optimistic concurrency control.
 
+11. ``model_routes.owner_principal_id`` of LoRA child routes: the route a
+    deployment creates for each of its adapters belongs to the deployment's
+    Org, as the deployment's own route does, so the Org manages it and
+    addresses it as ``<org>/<deployment>:<adapter>``. Rows that sit in
+    another principal (the platform Org, which a route written without an
+    owner falls back to) are moved to the deployment's Org. Data only and
+    not reversed by the downgrade: the previous release serves a LoRA route
+    in either Org, and moving one back would put it outside the Org of the
+    deployment it targets again.
+12. Nullable scheduler validation preference on models and the placement
+    decision on instances. Role preferences live in the roles JSON.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -98,10 +122,11 @@ Create Date: 2026-11-26 10:00:00.000000
 """
 
 from typing import Sequence, Union
+import logging
 
 from alembic import op
 import sqlalchemy as sa
-from sqlalchemy.dialects import mysql
+from sqlalchemy.dialects import mysql, postgresql
 import sqlmodel
 
 import gpustack
@@ -111,6 +136,8 @@ revision: str = 'b6e37a509d24'
 down_revision: Union[str, None] = 'f8c4a291bd65'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
+
+logger = logging.getLogger(__name__)
 
 CATALOG_SOURCES = 'catalog_sources'
 # Each catalog source keeps its recipe document beside the catalog document,
@@ -136,6 +163,20 @@ _USAGE_TABLES = (
 )
 _IMAGE_USAGE_COLUMNS = ('image_count', 'image_pixel_count')
 
+# A user's default inference request priority, and the per-key grant that
+# overrides it. Each is a nullable column where NULL means "nothing
+# configured", so a key with none inherits its owner's default.
+_REQUEST_PRIORITY_COLUMN_TABLES = ('principals', 'api_keys')
+# Builds of this release before the grant became a column kept it here.
+_FORMER_GRANT_TABLE = 'api_key_request_priorities'
+# The priority as a class: on both tables, next to the number it replaces.
+_REQUEST_PRIORITY_CLASS_COLUMN_TABLES = ('principals', 'api_keys')
+_REQUEST_PRIORITY_POLICY_DEFAULT = 'DECREASE_ONLY'
+
+# The values of ``models.request_priority_mode``: a type of its own on
+# PostgreSQL and openGauss, inlined into the column on MySQL and OceanBase.
+_REQUEST_PRIORITY_MODE_VALUES = ('OFF', 'AUTO', 'INCREASE', 'DECREASE')
+
 # The two per-request tables: the hot one and the one the archiver moves
 # rows into. They have to stay column-identical.
 _DETAIL_TABLES = ('model_usage_details', 'model_usage_details_archive')
@@ -147,6 +188,9 @@ _JSON = sa.JSON(none_as_null=True)
 _VERSIONED_DEPLOYMENT_COLUMNS = (
     ('model_revisions', 'plan', _JSON),
     ('models', 'pd_revision_state', _JSON),
+    ('models', 'scheduler_validation', sa.String(6)),
+    ('models', 'volume_mounts', _JSON),
+    ('model_instances', 'scheduler_validation_result', _JSON),
     ('model_instances', 'pd_revision_id', sa.Integer()),
     ('model_instances', 'adapter_state', _JSON),
     ('runner_override_entries', 'artifact', _JSON),
@@ -334,6 +378,11 @@ def upgrade() -> None:
             'workers', sa.Column('gpu_device_configs', sa.JSON(), nullable=True)
         )
 
+    _fold_former_grant_table()
+    _upgrade_request_priority_classes_on_callers()
+    _upgrade_request_priority_mode()
+    _create_request_priority_classes()
+    _settle_request_priority_users()
     _upgrade_image_usage_columns()
     _upgrade_usage_details_status_code()
     _upgrade_usage_details_request_path()
@@ -342,6 +391,7 @@ def upgrade() -> None:
     _upgrade_usage_details_indexes()
 
     _upgrade_lb_target_groups()
+    _upgrade_lora_route_owners()
 
     _upgrade_versioned_deployment_columns()
     _consolidate_runner_artifacts()
@@ -392,6 +442,246 @@ def upgrade() -> None:
         )
 
 
+def _upgrade_request_priority_classes_on_callers() -> None:
+    """The class a user is granted and a key may name, beside the number."""
+    for table in _REQUEST_PRIORITY_CLASS_COLUMN_TABLES:
+        if table_exists(table) and not column_exists(
+            table, 'request_priority_class_id'
+        ):
+            op.add_column(
+                table,
+                sa.Column('request_priority_class_id', sa.Integer(), nullable=True),
+            )
+    table = 'principals'
+    if table_exists(table) and not column_exists(table, 'request_priority_policy'):
+        # NOT NULL with a default: on each of the four databases, adding a
+        # column with a default fills the existing rows with it.
+        op.add_column(
+            table,
+            sa.Column(
+                'request_priority_policy',
+                sa.String(32),
+                nullable=False,
+                server_default=_REQUEST_PRIORITY_POLICY_DEFAULT,
+            ),
+        )
+
+
+def _downgrade_request_priority_classes_on_callers() -> None:
+    # What a grant is worth survives the classes going: where a build of this
+    # release still reads the plain number, each grant is written back as
+    # one before the column that names its class is dropped.
+    # The caller columns and the classes table are created by the same
+    # upgrade but not atomically, so a caller column can name classes that
+    # were never there: with no rows to read, the ids resolve to nothing and
+    # there is nothing to write back.
+    has_classes = table_exists('request_priority_classes')
+    for table in _REQUEST_PRIORITY_CLASS_COLUMN_TABLES:
+        if not table_exists(table) or not column_exists(
+            table, 'request_priority_class_id'
+        ):
+            continue
+        if not column_exists(table, 'request_priority'):
+            op.add_column(
+                table, sa.Column('request_priority', sa.Integer(), nullable=True)
+            )
+        if has_classes:
+            op.execute(
+                'UPDATE ' + table + ' SET request_priority = ('
+                'SELECT c.value FROM request_priority_classes c '
+                'WHERE c.id = ' + table + '.request_priority_class_id) '
+                'WHERE request_priority IS NULL '
+                'AND request_priority_class_id IS NOT NULL'
+            )
+        op.drop_column(table, 'request_priority_class_id')
+    if table_exists('principals') and column_exists(
+        'principals', 'request_priority_policy'
+    ):
+        op.drop_column('principals', 'request_priority_policy')
+
+
+def _fold_former_grant_table() -> None:
+    """Carry grants of an earlier build of this release onto their keys."""
+    if not table_exists(_FORMER_GRANT_TABLE):
+        return
+    # The table predates the per-key number, and a database upgraded from
+    # that build has the grants but nowhere to carry them to.
+    if not column_exists('api_keys', 'request_priority'):
+        op.add_column(
+            'api_keys', sa.Column('request_priority', sa.Integer(), nullable=True)
+        )
+    # A correlated subquery rather than UPDATE ... JOIN, which the four
+    # supported databases spell differently. A revoked grant was a soft
+    # deleted row, so only live ones are carried over. The subquery
+    # aggregates: nothing in that table kept a key to one live grant, and a
+    # scalar subquery with two rows would abort the upgrade on PostgreSQL
+    # and openGauss. Of several, the least urgent one is carried -- a grant
+    # never grows in the fold.
+    op.execute(
+        'UPDATE api_keys SET request_priority = ('
+        'SELECT MIN(g.priority) FROM api_key_request_priorities g '
+        'WHERE g.api_key_id = api_keys.id AND g.deleted_at IS NULL)'
+    )
+    op.drop_table(_FORMER_GRANT_TABLE)
+
+
+def _create_request_priority_classes() -> None:
+    """The request priority classes. The built-in rows are seeded by the
+    server at startup rather than here, so a database created by
+    ``create_all`` and one upgraded to this revision hold the same rows."""
+    table = 'request_priority_classes'
+    preexisting = table_exists(table)
+    if preexisting:
+        # Folded in after the table first shipped in this release: the
+        # default, on a database that already holds the table.
+        if not column_exists(table, 'is_default'):
+            op.add_column(
+                table,
+                sa.Column(
+                    'is_default', sa.Boolean(), server_default=sa.false(), nullable=False
+                ),
+            )
+        _create_request_priority_class_indexes(table, preexisting)
+        return
+    op.create_table(
+        table,
+        sa.Column('created_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+        sa.Column('updated_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+        sa.Column('deleted_at', gpustack.schemas.common.UTCDateTime(), nullable=True),
+        sa.Column('name', sqlmodel.sql.sqltypes.AutoString(length=32), nullable=False),
+        sa.Column('value', sa.Integer(), nullable=False),
+        sa.Column('description', sqlmodel.sql.sqltypes.AutoString(), nullable=True),
+        sa.Column('builtin', sa.Boolean(), server_default=sa.false(), nullable=False),
+        sa.Column('is_default', sa.Boolean(), server_default=sa.false(), nullable=False),
+        sa.Column('id', sa.Integer(), nullable=False),
+        sa.PrimaryKeyConstraint('id'),
+    )
+    _create_request_priority_class_indexes(table, preexisting)
+
+
+def _settle_request_priority_users() -> None:
+    """Name the default class for the users this revision introduces it to.
+
+    A database upgraded from before the feature holds existing users and no
+    class to name, and the server seeds the built-in classes at startup --
+    after this revision, so it cannot be the one to settle them without a
+    marker that says an administrator has since cleared them on purpose.
+    Alembic runs this revision exactly once per database, so the settle lives
+    here and needs no column to record it: it points the classless users at
+    an inserted anchor row, which the startup seed then finds already there
+    and leaves. A user an administrator clears after the upgrade stays
+    cleared, because no later start repeats this.
+
+    The anchor is whatever already fills the baseline slot: a database an
+    earlier build of this release seeded carries the row under its earlier
+    name ``normal`` (value 0), which the startup sync renames in place -- so
+    this settles onto that row rather than inserting a second value-0 the
+    unique index would reject. Only a database that carries no value-0 row at
+    all gets the insert. The update names a single id in a subquery on a
+    different table, so all four databases accept it.
+    """
+    classes = 'request_priority_classes'
+    if not table_exists(classes) or not table_exists('principals'):
+        return
+    if not column_exists('principals', 'request_priority_class_id'):
+        return
+    if column_exists('principals', 'request_priority'):
+        # A database an earlier build of this release left the number on: the
+        # startup conversion names each user's class from that number, and it
+        # is the conversion -- not this blanket settle -- that must place the
+        # default. Stepping in here would give a legacy 40 the baseline.
+        return
+    bind = op.get_bind()
+    anchor = bind.execute(
+        sa.text(
+            "SELECT id FROM request_priority_classes "
+            "WHERE name = 'baseline' OR value = 0"
+        )
+    ).first()
+    if anchor is None:
+        bind.execute(
+            sa.text(
+                "INSERT INTO request_priority_classes "
+                "(created_at, updated_at, name, value, builtin, is_default) "
+                "VALUES (CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'baseline', 0, "
+                "true, true)"
+            )
+        )
+        anchor = bind.execute(
+            sa.text(
+                "SELECT id FROM request_priority_classes WHERE name = 'baseline'"
+            )
+        ).first()
+    bind.execute(
+        sa.text(
+            "UPDATE principals SET request_priority_class_id = :anchor "
+            "WHERE kind = 'USER' AND request_priority_class_id IS NULL"
+        ),
+        {"anchor": anchor[0]},
+    )
+
+
+def _create_request_priority_class_indexes(table: str, preexisting: bool) -> None:
+    # A name and a value each belong to one class: both are looked up. A
+    # table from an earlier build of this release may have come without
+    # them, so the lookup is asked, not assumed.
+    for index, column in (
+        ('ix_request_priority_classes_name', 'name'),
+        ('ix_request_priority_classes_value', 'value'),
+    ):
+        if not preexisting or not index_exists(table, index):
+            _create_router_index(table, index, [column], unique=True)
+
+
+def _drop_request_priority_classes() -> None:
+    if table_exists('request_priority_classes'):
+        op.drop_table('request_priority_classes')
+
+
+def _request_priority_mode_enum() -> sa.Enum:
+    return sa.Enum(*_REQUEST_PRIORITY_MODE_VALUES, name='requestprioritymodeenum')
+
+
+def _upgrade_request_priority_mode() -> None:
+    if not table_exists('models') or column_exists('models', 'request_priority_mode'):
+        return
+    mode = _request_priority_mode_enum()
+    bind = op.get_bind()
+    if bind.dialect.name in ('postgresql', 'mysql'):
+        mode.create(bind, checkfirst=True)
+    column_type = mode
+    if bind.dialect.name == 'postgresql':
+        # The type exists by now. The reference tells the batch operation not
+        # to emit a second CREATE TYPE with the column, which would fail on
+        # the type the line above just made. MySQL and OceanBase inline the
+        # enum per column and have no separate type to collide with.
+        column_type = postgresql.ENUM(
+            *_REQUEST_PRIORITY_MODE_VALUES,
+            name='requestprioritymodeenum',
+            create_type=False,
+        )
+    with op.batch_alter_table('models', schema=None) as batch_op:
+        # NOT NULL, the default filling the rows that already exist: each
+        # keeps the gateway away from its requests' priority, as before.
+        batch_op.add_column(
+            sa.Column(
+                'request_priority_mode',
+                column_type,
+                nullable=False,
+                server_default='OFF',
+            )
+        )
+
+
+def _downgrade_request_priority_mode() -> None:
+    if table_exists('models') and column_exists('models', 'request_priority_mode'):
+        with op.batch_alter_table('models', schema=None) as batch_op:
+            batch_op.drop_column('request_priority_mode')
+        bind = op.get_bind()
+        if bind.dialect.name in ('postgresql', 'mysql'):
+            _request_priority_mode_enum().drop(bind, checkfirst=True)
+
+
 def downgrade() -> None:
     if table_exists(CATALOG_MODEL_ENTRIES) and column_exists(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH):
         op.drop_column(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH)
@@ -407,6 +697,9 @@ def downgrade() -> None:
     _drop_router_source_tables()
     _downgrade_versioned_deployment_columns()
 
+    # LoRA child route owners (step 11) stay with the deployment's Org: the
+    # previous release serves the route there, and nothing tells a moved row
+    # apart from one created in that Org after the upgrade.
     _downgrade_lb_target_groups()
     _downgrade_usage_details_indexes()
     _downgrade_usage_details_tags()
@@ -417,6 +710,11 @@ def downgrade() -> None:
 
     if table_exists('workers') and column_exists('workers', 'gpu_device_configs'):
         op.drop_column('workers', 'gpu_device_configs')
+    # The plain number columns stay, where they are: they are what a build
+    # of this release reads, and the grants were just written back as one.
+    _downgrade_request_priority_classes_on_callers()
+    _drop_request_priority_classes()
+    _downgrade_request_priority_mode()
     if table_exists('benchmarks') and column_exists('benchmarks', 'env'):
         op.drop_column('benchmarks', 'env')
     if table_exists('inference_backends') and column_exists('inference_backends', 'backend_family'):
@@ -629,6 +927,111 @@ def _downgrade_lb_target_groups() -> None:
         'model_route_targets', 'groups'
     ):
         op.drop_column('model_route_targets', 'groups')
+
+
+def _upgrade_lora_route_owners() -> None:
+    """Move each LoRA child route into the Org of the deployment it serves.
+
+    Only a row that is unambiguously such a route moves: one a deployment
+    created (``created_model_id``), named ``<deployment>:<adapter>`` after
+    it, owned by another principal than the deployment, and whose every live
+    target is that deployment. A row whose name the deployment's Org already
+    holds stays where it is, since route names are unique per Org.
+
+    API key allowlists (``api_keys.allowed_model_names``) are deliberately
+    left untouched. A moved route is published as
+    ``<org>/<deployment>:<adapter>``, and allowlists compare model IDs as
+    exact strings, so an entry naming the bare ``<deployment>:<adapter>`` no
+    longer admits it. The column decides what a key may call, and a bare
+    entry cannot be attributed to the moved route with certainty: the key's
+    user may belong to several Orgs, and the bare name now resolves in the
+    ``default`` Org. Operators update both the model IDs their clients send
+    and the allowlists of affected keys.
+    """
+    if not (
+        table_exists('model_routes')
+        and table_exists('models')
+        and table_exists('model_route_targets')
+        and column_exists('model_routes', 'created_model_id')
+        and column_exists('model_routes', 'owner_principal_id')
+        and column_exists('models', 'owner_principal_id')
+    ):
+        return
+    conn = op.get_bind()
+    routes = sa.table(
+        'model_routes',
+        sa.column('id', sa.Integer()),
+        sa.column('name', sa.String()),
+        sa.column('created_model_id', sa.Integer()),
+        sa.column('owner_principal_id', sa.Integer()),
+        sa.column('deleted_at', sa.DateTime()),
+    )
+    models = sa.table(
+        'models',
+        sa.column('id', sa.Integer()),
+        sa.column('name', sa.String()),
+        sa.column('owner_principal_id', sa.Integer()),
+    )
+    targets = sa.table(
+        'model_route_targets',
+        sa.column('route_id', sa.Integer()),
+        sa.column('model_id', sa.Integer()),
+        sa.column('deleted_at', sa.DateTime()),
+    )
+    candidates = conn.execute(
+        sa.select(
+            routes.c.id,
+            routes.c.name,
+            models.c.id,
+            models.c.name,
+            models.c.owner_principal_id,
+        )
+        .select_from(routes.join(models, models.c.id == routes.c.created_model_id))
+        .where(
+            routes.c.deleted_at.is_(None),
+            routes.c.owner_principal_id != models.c.owner_principal_id,
+        )
+        .order_by(routes.c.id)
+    ).fetchall()
+    for route_id, route_name, model_id, model_name, model_owner in candidates:
+        # The suffix rules out the deployment's own route, named exactly
+        # after it, and anything not named as one of its adapters.
+        if not route_name.startswith(f'{model_name}:'):
+            continue
+        other_target = conn.execute(
+            sa.select(targets.c.route_id)
+            .where(
+                targets.c.route_id == route_id,
+                targets.c.deleted_at.is_(None),
+                sa.or_(targets.c.model_id.is_(None), targets.c.model_id != model_id),
+            )
+            .limit(1)
+        ).first()
+        if other_target is not None:
+            continue
+        # Soft-deleted rows count too: the per-Org unique constraint does.
+        taken = conn.execute(
+            sa.select(routes.c.id)
+            .where(
+                routes.c.owner_principal_id == model_owner,
+                routes.c.name == route_name,
+            )
+            .limit(1)
+        ).first()
+        if taken is not None:
+            logger.warning(
+                "LoRA model route %s (%r) keeps its current owner: the Org of "
+                "its deployment already has model route %s of that name.",
+                route_id,
+                route_name,
+                taken[0],
+            )
+            continue
+        conn.execute(
+            sa.update(routes)
+            .where(routes.c.id == route_id)
+            .values(owner_principal_id=model_owner)
+        )
 
 
 def _batches(connection, query, identifier):

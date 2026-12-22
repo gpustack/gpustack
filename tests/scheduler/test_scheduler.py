@@ -1,4 +1,6 @@
 import json
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -12,7 +14,7 @@ from gpustack.policies.candidate_selectors import (
 from gpustack.policies.utils import should_skip_gpu_count_check
 from gpustack.scheduler.evaluator import evaluate_model_metadata
 from gpustack.scheduler import evaluator, scheduler
-from tests.utils.model import make_model, new_model
+from tests.utils.model import make_model, new_model, new_model_instance
 from gpustack.scheduler.scheduler import (
     UNSUPPORTED_MODEL_REMEDY,
     evaluate_pretrained_config,
@@ -844,3 +846,474 @@ def test_independent_sglang_uses_engine_selector_and_world_size(config, category
     assert selector.should_skip_candidate_func(
         selector.find_multi_worker_multi_gpu_candidates
     ) is (category == CategoryEnum.IMAGE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mandate,expected", [(None, True), ("strict", False), ("warn", True)]
+)
+async def test_architecture_policy_precedes_legacy_metadata_fallback(
+    config, monkeypatch, mandate, expected
+):
+    model = ModelSpec(
+        source="huggingface",
+        huggingface_repo_id="google-t5/t5-base",
+        backend=BackendEnum.VLLM,
+        env={"GPUSTACK_SKIP_MODEL_EVALUATION": "1"},
+    )
+    original = evaluator.make_hashable_key(model, [])
+    monkeypatch.setattr(config, "scheduler_validation", mandate)
+    assert (original == evaluator.make_hashable_key(model, [])) == (mandate is None)
+    compatible, messages = await evaluate_model_metadata(config, model, [])
+    assert compatible is expected
+    assert bool(messages) == (mandate is not None)
+    if messages:
+        assert "T5ForConditionalGeneration" in messages[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides,read_error,compatible",
+    [
+        ({}, False, False),
+        ({"backend_version": "custom"}, False, True),
+        ({"image_name": "example/engine:latest"}, False, True),
+        ({"backend_parameters": ["--tokenizer-mode=mistral"]}, False, True),
+        ({}, True, True),
+    ],
+)
+async def test_unselected_backend_architecture_exemptions(
+    config, monkeypatch, overrides, read_error, compatible
+):
+    model = ModelSpec(
+        source="huggingface", huggingface_repo_id="google-t5/t5-base", **overrides
+    )
+    monkeypatch.setattr(
+        scheduler,
+        "get_pretrained_config_with_workers",
+        AsyncMock(
+            return_value=SimpleNamespace(architectures=[]),
+            side_effect=ValueError("unreadable config") if read_error else None,
+        ),
+    )
+    actual, messages = await evaluate_model_metadata(config, model, [])
+    assert model.backend is None
+    assert actual is compatible
+    if compatible:
+        assert messages == []
+    else:
+        assert "Unrecognized architecture" in messages[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "preference,mandate,compatible",
+    [
+        (None, None, True),
+        ("strict", None, False),
+        ("warn", None, True),
+        ("warn", "strict", False),
+        ("strict", "warn", True),
+    ],
+)
+async def test_pd_architecture_policy_with_replaced_prefill_env(
+    config, monkeypatch, preference, mandate, compatible
+):
+    monkeypatch.setattr(config, "scheduler_validation", mandate)
+    model = ModelSpec(
+        source="huggingface",
+        huggingface_repo_id="google-t5/t5-base",
+        backend=BackendEnum.VLLM,
+        env={"GPUSTACK_SKIP_MODEL_EVALUATION": "1"},
+        disaggregation={"mode": "vllm-nixl", "topology": "pd"},
+        roles=[
+            {
+                "name": "prefill",
+                "env_mode": "replace",
+                "env": {},
+                "scheduler_validation": preference,
+            },
+            {"name": "decode"},
+            {"name": "router"},
+        ],
+    )
+    actual, messages = await evaluate_model_metadata(config, model, [])
+    assert actual is compatible
+    if mandate or preference:
+        assert "T5ForConditionalGeneration" in messages[0]
+    else:
+        assert messages == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend,params,version,architectures,preference,mandate,legacy,preview_ok,enqueued",
+    [
+        ("Custom", [], None, [], None, "strict", False, True, True),
+        ("VoxBox", [], None, [], None, "strict", False, True, True),
+        (
+            "vLLM",
+            ["--tokenizer-mode=mistral"],
+            None,
+            [],
+            None,
+            "strict",
+            False,
+            True,
+            True,
+        ),
+        ("community-vllm", [], None, [], None, "strict", False, True, True),
+        ("vLLM", [], "custom", [], None, "strict", False, True, True),
+        ("vLLM", [], None, [], None, None, False, False, True),
+        ("vLLM", [], None, ["NewArchitecture"], None, None, False, False, True),
+        ("vLLM", [], None, ["NewArchitecture"], "strict", None, False, False, False),
+        ("vLLM", [], None, [], None, None, True, True, True),
+        ("vLLM", [], None, [], "warn", "strict", True, False, False),
+        ("vLLM", [], None, [], "strict", "warn", True, True, True),
+    ],
+)
+async def test_metadata_policy_at_preview_and_enqueue(
+    config,
+    monkeypatch,
+    backend,
+    params,
+    version,
+    architectures,
+    preference,
+    mandate,
+    legacy,
+    preview_ok,
+    enqueued,
+):
+    from gpustack.schemas.models import Model, ModelInstance
+
+    monkeypatch.setattr(config, "scheduler_validation", mandate)
+    pretrained = SimpleNamespace(architectures=architectures)
+    monkeypatch.setattr(
+        scheduler,
+        "get_pretrained_config_with_workers",
+        AsyncMock(return_value=pretrained),
+    )
+    monkeypatch.setattr(
+        scheduler, "evaluate_diffusion_model", AsyncMock(return_value=False)
+    )
+    spec = ModelSpec(
+        source="huggingface",
+        huggingface_repo_id="org/model",
+        backend=backend,
+        backend_version=version,
+        backend_parameters=params,
+        scheduler_validation=preference,
+        env={"GPUSTACK_SKIP_MODEL_EVALUATION": "0"} if legacy else {},
+    )
+    families = {"community-vllm": "vLLM"}
+    monkeypatch.setattr(evaluator, "is_repo_cached", lambda *_: True)
+    compatible, messages = await evaluate_model_metadata(
+        config, spec, [], backend_families=families
+    )
+    assert compatible is preview_ok
+    assert bool(messages) is (not preview_ok or mandate == "warn")
+
+    model = Model.model_validate({**spec.model_dump(), "name": "test", "id": 1})
+    instance = new_model_instance(1, "test-0", 1)
+    instance.updated_at = instance.created_at = datetime.now(timezone.utc)
+    db = SimpleNamespace(commit=AsyncMock())
+
+    @asynccontextmanager
+    async def session():
+        yield db
+
+    monkeypatch.setattr(scheduler, "async_session", session)
+    monkeypatch.setattr(Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(ModelInstance, "one_by_id", AsyncMock(return_value=instance))
+    monkeypatch.setattr(scheduler.Worker, "all", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        scheduler, "prioritize_workers_with_model_files", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        scheduler, "load_model_backend_families", AsyncMock(return_value=families)
+    )
+    monkeypatch.setattr(scheduler.ModelService, "update", AsyncMock())
+    instance_update = AsyncMock()
+    monkeypatch.setattr(scheduler.ModelInstanceService, "update", instance_update)
+    runner = scheduler.Scheduler(config)
+    await runner._enqueue_event_instance(instance)
+
+    assert runner._queue.qsize() == int(enqueued)
+    assert instance_update.await_args.args == (instance,)
+    if enqueued:
+        assert instance.state == "analyzing"
+        decision = scheduler._placement_validation(
+            model,
+            instance,
+            model,
+            SimpleNamespace(pretrained_config=pretrained),
+            families,
+        )
+        assert decision.warnings == (messages if mandate == "warn" else [])
+    else:
+        assert instance.state == "error"
+        assert instance.state_message == messages[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", ["auto", "manual", "manual_with_width"])
+async def test_mindie_engine_refusal_is_retryable_for_all_gpu_selections(
+    config, monkeypatch, selection
+):
+    from gpustack.policies.candidate_selectors import base_candidate_selector
+    from tests.fixtures.workers.fixtures import linux_ascend_1_910b_64gx8
+    from tests.utils.mock import mock_async_session
+
+    worker = linux_ascend_1_910b_64gx8(return_device=3)
+    model = make_model(
+        3 if selection == "manual_with_width" else None,
+        [f"{worker.name}:cann:{i}" for i in range(3)] if selection != "auto" else None,
+        backend=BackendEnum.ASCEND_MINDIE,
+        backend_parameters=["--tensor-parallel-size=3"],
+        scheduler_validation="strict",
+        cluster_id=worker.cluster_id,
+    )
+    instance = new_model_instance(1, "mindie-0", model.id)
+    instance.updated_at = instance.created_at = datetime.now(timezone.utc)
+    metadata = AsyncMock(
+        return_value=PretrainedConfig(
+            architectures=["LlamaForCausalLM"], num_attention_heads=16
+        )
+    )
+    for module in (scheduler, base_candidate_selector):
+        monkeypatch.setattr(module, "get_pretrained_config_with_workers", metadata)
+    monkeypatch.setattr(scheduler, "async_session", mock_async_session)
+    monkeypatch.setattr(scheduler.Model, "one_by_id", AsyncMock(return_value=model))
+    monkeypatch.setattr(
+        scheduler.ModelInstance, "one_by_id", AsyncMock(return_value=instance)
+    )
+    monkeypatch.setattr(
+        scheduler.ModelInstance, "all", AsyncMock(return_value=[instance])
+    )
+    monkeypatch.setattr(scheduler.Worker, "all", AsyncMock(return_value=[worker]))
+    monkeypatch.setattr(
+        scheduler,
+        "prioritize_workers_with_model_files",
+        AsyncMock(return_value=[worker]),
+    )
+    monkeypatch.setattr(
+        scheduler.BackendFrameworkFilter,
+        "filter",
+        AsyncMock(return_value=([worker], [])),
+    )
+    monkeypatch.setattr(
+        scheduler,
+        "load_resource_view",
+        AsyncMock(return_value=scheduler.ResourceView([])),
+    )
+    monkeypatch.setattr(scheduler.ModelInstanceService, "update", AsyncMock())
+    monkeypatch.setattr(scheduler.ModelService, "update", AsyncMock())
+    monkeypatch.setattr(scheduler.envs, "SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE", 0)
+
+    runner = scheduler.Scheduler(config)
+    await runner._enqueue_event_instance(instance)
+    assert runner._queue.qsize() == 1, instance.state_message
+    await runner._schedule_one(await runner._queue.get())
+    assert instance.state == "pending"
+    assert "must be the power of 2" in instance.state_message
+    assert "Failed to find candidate" not in instance.state_message
+
+
+@pytest.mark.parametrize(
+    "backend,selector_class",
+    [
+        (BackendEnum.VLLM, VLLMResourceFitSelector),
+        (BackendEnum.SGLANG, SGLangResourceFitSelector),
+    ],
+)
+def test_fixed_width_keeps_legacy_count_but_enforces_policy(
+    config, monkeypatch, backend, selector_class
+):
+    from gpustack.policies.base import ModelInstanceScheduleCandidate
+    from gpustack.policies.resource_view import ResourceView
+
+    model = make_model(
+        None, _MANUAL_8_GPU_IDS[:3], backend=backend, scheduler_validation="warn"
+    )
+    assert scheduler.model_gpus_per_replica(model) == 2
+    model.env = {"GPUSTACK_SKIP_GPU_COUNT_CHECK": "1"}
+    assert scheduler.model_gpus_per_replica(model) == 3
+    model.gpu_selector.gpus_per_replica = 3
+    for mandate, accepted in [("strict", False), ("warn", True)]:
+        monkeypatch.setattr(config, "scheduler_validation", mandate)
+        selector = selector_class(config, model, [], resource_view=ResourceView([]))
+        selector._vision_num_attention_heads = 16
+        candidate = ModelInstanceScheduleCandidate(
+            None, [0, 1, 2], ComputedResourceClaim()
+        )
+        assert selector._fits_parallelism(candidate) is accepted
+        assert bool(candidate.validation_warnings) == accepted
+
+    # The count exception is still restricted to manual GPU IDs.
+    model.gpu_selector = None
+    selector = selector_class(config, model, [], resource_view=ResourceView([]))
+    selector._vision_num_attention_heads = 16
+    assert not selector._allows_tp_width(3)
+    assert selector._allows_tp_width(4)
+    assert not selector._validation.warnings
+
+
+def test_rejected_candidate_does_not_leak_a_waiver_into_the_winner(config, monkeypatch):
+    from gpustack.policies.base import ModelInstanceScheduleCandidate
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.schemas.model_evaluations import ModelEvaluationResult
+    from gpustack.utils.context_length import CandidateParallelism
+
+    model = make_model(
+        backend="vLLM",
+        backend_parameters=["--tp=3", "--dp=2"],
+        scheduler_validation="warn",
+    )
+    selector = VLLMResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    selector._vision_num_attention_heads = 16
+    selector._vram_claim = 99
+    rejected, winner = [
+        ModelInstanceScheduleCandidate(
+            None, list(range(6)), ComputedResourceClaim(vram={i: 10 for i in range(6)})
+        )
+        for _ in range(2)
+    ]
+    # Both layouts use six cards. Only the first has two copies of the weights.
+    layouts = iter([CandidateParallelism(3, 1, 2), CandidateParallelism(2, 3)])
+    monkeypatch.setattr(
+        "gpustack.policies.candidate_selectors.base_candidate_selector.placement_parallelism",
+        lambda *args: next(layouts),
+    )
+    assert not selector._fits_parallelism(rejected)
+    assert rejected.validation_warnings
+    assert selector._fits_parallelism(winner)
+    result = ModelEvaluationResult()
+    evaluator._record_validation_warnings(result, {"decode": [winner]}, [])
+    assert result.validation_warnings == []
+    assert winner.parallelism == {"tp": 2, "pp": 3, "dp": 1}
+
+
+def test_sglang_compatibility_does_not_hide_topology_or_memory_parameters(config):
+    from gpustack.policies.resource_view import ResourceView
+
+    model = make_model(
+        backend="SGLang",
+        scheduler_validation="warn",
+        backend_parameters=[
+            "--nnodes=2",
+            "--tp=4",
+            "--dp=2",
+            "--mem-fraction-static=0.75",
+        ],
+    )
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    selector._validate_and_set_arguments()
+    assert selector._gpu_count == 8
+    assert selector._param_mem_fraction_static == 0.75
+    assert "multi-node data parallel" in selector._validation.warnings[0]
+    model.backend_parameters = ["--nnodes=0"]
+    with pytest.raises(ValueError, match="positive"):
+        selector._validate_and_set_arguments()
+    model.backend_parameters = ["--tp=0"]
+    with pytest.raises(ValueError, match="positive"):
+        SGLangResourceFitSelector(config, model, [], resource_view=ResourceView([]))
+
+
+@pytest.mark.asyncio
+async def test_waiver_cannot_promote_overcommit_or_swallow_parse_errors():
+    trial = SimpleNamespace(validation_warnings=["engine rule"], overcommit=True)
+    good = SimpleNamespace(validation_warnings=[], overcommit=False)
+    selector = SimpleNamespace(select_candidates=AsyncMock(return_value=[trial, good]))
+    placement = dict(allow_overcommit=False, placed_bands=[], all_workers=[], role=None)
+    messages = []
+    selected = await scheduler._select_candidates(
+        selector, [], False, messages, **placement
+    )
+    assert selected == [good]
+    assert not messages
+    selector.select_candidates.return_value = [trial]
+    assert not await scheduler._select_candidates(
+        selector, [], False, messages, **placement
+    )
+    assert len(messages) == 1
+    assert "overcommit" in messages[0]
+    assert "engine compatibility" in messages[0]
+    selector.select_candidates.side_effect = ValueError("invalid numeric argument")
+    with pytest.raises(ValueError, match="invalid numeric argument"):
+        await scheduler._select_candidates(selector, [], False, [], **placement)
+
+
+@pytest.mark.parametrize(
+    "params,gpu_count,reason",
+    [
+        (["--tp=1", "--dp=2"], 4, "divisible by nnodes"),
+        (["--tp=3"], 4, "divisible by nnodes"),
+        (["--tp=2", "--pp-size=3"], 6, "must divide one another"),
+    ],
+)
+def test_sglang_declared_node_ranks_are_hard_in_warn_mode(
+    config, params, gpu_count, reason
+):
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.validation.scheduler import EngineCompatibilityError
+
+    model = make_model(
+        None,
+        [f"node{node}:cuda:{i}" for node in (1, 2) for i in range(gpu_count // 2)],
+        backend="SGLang",
+        scheduler_validation="warn",
+        backend_parameters=["--nnodes=2", *params],
+        env={"GPUSTACK_SKIP_GPU_COUNT_CHECK": "1"},
+    )
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    with pytest.raises(ValueError, match=reason) as exc:
+        selector._validate_and_set_arguments()
+    assert not isinstance(exc.value, EngineCompatibilityError)
+
+
+@pytest.mark.parametrize("preference", [None, "warn"])
+@pytest.mark.parametrize(
+    "tp,local_indexes,reason",
+    [(3, [0, 1], "divisible by nnodes (2)"), (4, [0], "needs 2 GPUs on each")],
+)
+def test_sglang_actual_worker_topology_is_checked_before_gpu_count_waiver(
+    config,
+    preference,
+    tp,
+    local_indexes,
+    reason,
+):
+    from gpustack.policies.base import ModelInstanceScheduleCandidate
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.schemas.models import ModelInstanceSubordinateWorker
+
+    model = make_model(
+        None,
+        ["node1:cuda:0", "node1:cuda:1", "node2:cuda:0", "node2:cuda:1"],
+        backend="SGLang",
+        scheduler_validation=preference,
+        backend_parameters=[f"--tp={tp}"],
+        env={"GPUSTACK_SKIP_GPU_COUNT_CHECK": "1"},
+    )
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    selector._validate_and_set_arguments()
+    distributed = ModelInstanceScheduleCandidate(
+        None,
+        local_indexes,
+        ComputedResourceClaim(),
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(worker_id=2, gpu_indexes=[0, 1])
+        ],
+    )
+    assert not selector._fits_parallelism(distributed)
+    assert reason in selector.get_messages()[0]
+    assert not distributed.validation_warnings

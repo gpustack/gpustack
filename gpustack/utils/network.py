@@ -67,6 +67,47 @@ def is_ipaddress(ip_str: str) -> bool:
         return False
 
 
+def format_url_host(host: str) -> str:
+    """
+    Format a host for the authority component of a URL.
+
+    An IPv6 literal is wrapped in brackets so its colons are not mistaken for
+    the port separator. Hostnames, IPv4 addresses and already-bracketed
+    literals are returned unchanged.
+
+    Args:
+        host: A hostname or IP address.
+
+    Returns:
+        The host, ready to be followed by ``:port`` in a URL.
+    """
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return f"[{host}]" if address.version == 6 else host
+
+
+def host_cidr(ip: str) -> str:
+    """
+    Return the single-host CIDR for an address.
+
+    An IPv6 address gets a ``/128`` prefix. Anything else gets ``/32``, the
+    single-host prefix for IPv4.
+
+    Args:
+        ip: The address to describe.
+
+    Returns:
+        The address with its single-host prefix length, e.g. ``10.0.0.1/32``.
+    """
+    try:
+        prefixlen = ipaddress.ip_address(ip).max_prefixlen
+    except ValueError:
+        prefixlen = 32
+    return f"{ip}/{prefixlen}"
+
+
 def _egress_allowlist_parts(
     allowlist: List[str],
 ) -> Tuple[List[Union[ipaddress.IPv4Network, ipaddress.IPv6Network]], List[str]]:

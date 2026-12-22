@@ -1,15 +1,28 @@
 import argparse
+import sys
 from multiprocessing import freeze_support
 
-from gpustack.cmd import setup_start_cmd
-from gpustack.cmd.db_migration import setup_migrate_cmd
-from gpustack.cmd.download_tools import setup_download_tools_cmd
-from gpustack.cmd.images import setup_images_cmd
-from gpustack.cmd.reset_admin_password import setup_reset_admin_password_cmd
+from gpustack.cmd.info import setup_info_cmd
 from gpustack.cmd.version import setup_version_cmd
-from gpustack.cmd.reload_config import setup_reload_config_cmd
-from gpustack.cmd.prerun import setup_prerun_cmd
-from gpustack.cmd.usage_ingest import setup_usage_ingest_cmd
+
+
+def _setup_runtime_commands(subparsers: argparse._SubParsersAction) -> None:
+    from gpustack.cmd import setup_start_cmd, setup_reload_config_cmd
+    from gpustack.cmd.db_migration import setup_migrate_cmd
+    from gpustack.cmd.download_tools import setup_download_tools_cmd
+    from gpustack.cmd.images import setup_images_cmd
+    from gpustack.cmd.reset_admin_password import setup_reset_admin_password_cmd
+    from gpustack.cmd.prerun import setup_prerun_cmd
+    from gpustack.cmd.usage_ingest import setup_usage_ingest_cmd
+
+    setup_start_cmd(subparsers)
+    setup_reload_config_cmd(subparsers)
+    setup_download_tools_cmd(subparsers)
+    setup_migrate_cmd(subparsers)
+    setup_images_cmd(subparsers)
+    setup_prerun_cmd(subparsers)
+    setup_usage_ingest_cmd(subparsers)
+    setup_reset_admin_password_cmd(subparsers)
 
 
 def main():
@@ -23,17 +36,13 @@ def main():
     )
     subparsers = parser.add_subparsers(
         help="sub-command help",
-        metavar='{start,reload-config,list-images,save-images,copy-images,load-images,reset-admin-password,version}',
+        metavar='{start,reload-config,list-images,save-images,copy-images,load-images,reset-admin-password,info,version}',
     )
 
-    setup_start_cmd(subparsers)
-    setup_reload_config_cmd(subparsers)
-    setup_download_tools_cmd(subparsers)
-    setup_migrate_cmd(subparsers)
-    setup_images_cmd(subparsers)
-    setup_prerun_cmd(subparsers)
-    setup_usage_ingest_cmd(subparsers)
-    setup_reset_admin_password_cmd(subparsers)
+    # Local diagnostics need plugin discovery but no server or worker imports.
+    if len(sys.argv) < 2 or sys.argv[1] not in {"info", "version"}:
+        _setup_runtime_commands(subparsers)
+    setup_info_cmd(subparsers)
     setup_version_cmd(subparsers)
 
     args = parser.parse_args()

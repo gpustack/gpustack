@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 import logging
+import math
 import time
 from typing import (
     AsyncGenerator,
@@ -14,16 +15,19 @@ from typing import (
 )
 
 import aiohttp
+from aiohttp.http_exceptions import ContentLengthError, TransferEncodingError
 from fastapi import status
 
 from gpustack import envs
+from gpustack.api.exceptions import ErrorResponse
+from gpustack.api.responses import StreamInterrupted
 from gpustack.observability.tracing import (
     set_http_status,
     worker_request_span,
 )
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker
-from gpustack.utils.network import use_proxy_env_for_url
+from gpustack.utils.network import format_url_host, use_proxy_env_for_url
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +99,43 @@ def format_log_stream_exception(
 
 class WorkerTunnelDisconnected(aiohttp.ClientConnectionError):
     """A tunnel-mode worker whose tunnel is not connected right now."""
+
+
+def raise_for_log_tunnel_disconnect(
+    worker: Worker, resp: aiohttp.ClientResponse
+) -> None:
+    """Recognize the tunnel proxy's plain 502 without masking Worker JSON errors."""
+    if (
+        resp.status == status.HTTP_502_BAD_GATEWAY
+        and worker.get_proxy_address()
+        and resp.content_type == "text/plain"
+    ):
+        raise WorkerTunnelDisconnected("Worker tunnel request failed")
+
+
+def classify_log_connection_error(exc: Exception) -> Optional[ErrorResponse]:
+    """Map worker transport failures to safe model log errors before streaming."""
+    # aiohttp's connect and read timeouts are also ClientConnectionError.
+    if isinstance(exc, TimeoutError):
+        return ErrorResponse(
+            code=status.HTTP_504_GATEWAY_TIMEOUT,
+            reason="GatewayTimeout",
+            message="The worker timed out while serving logs. Please retry.",
+            details={"code": "worker_timeout"},
+        )
+    # A disconnect after the worker sent headers can surface as an incomplete
+    # body. Other payload failures (such as decompression) are not disconnects.
+    if isinstance(exc, (aiohttp.ClientConnectionError, ConnectionError)) or (
+        isinstance(exc, aiohttp.ClientPayloadError)
+        and isinstance(exc.__cause__, (ContentLengthError, TransferEncodingError))
+    ):
+        return ErrorResponse(
+            code=status.HTTP_502_BAD_GATEWAY,
+            reason="BadGateway",
+            message="Unable to reach the worker to read logs. Please retry.",
+            details={"code": "worker_unreachable"},
+        )
+    return None
 
 
 def _ensure_dialable(worker: Worker) -> None:
@@ -173,7 +214,7 @@ def _build_url(worker: Worker, path: str) -> str:
         if worker.advertise_address and not worker.get_proxy_address()
         else worker.ip
     )
-    return f"http://{hostname}:{worker.port}/{path.lstrip('/')}"
+    return f"http://{format_url_host(hostname)}:{worker.port}/{path.lstrip('/')}"
 
 
 def _convert_params(params: Optional[Dict]) -> Optional[Dict]:
@@ -335,6 +376,8 @@ async def stream_to_worker(
         Callable[[Exception, aiohttp.ClientTimeout], Tuple[str, int]]
     ] = None,
     raw: bool = False,
+    *,
+    classify_log_connection_errors: bool = False,
 ) -> AsyncGenerator[Tuple[Union[bytes, str], dict, int], None]:
     """
     Stream a request to a worker and yield response chunks.
@@ -361,7 +404,24 @@ async def stream_to_worker(
             the exception is raised.
         raw: If True, yield raw bytes without SSE line formatting (use for log streams).
             If False (default), format each line as SSE (use for OpenAI-compatible streams).
+        classify_log_connection_errors: Return model log connection failures as JSON
+            before the first chunk and interrupt the response on a later disconnect.
+            A configured follow deadline still ends with the normal timeout hint.
     """
+    follow_deadline = None
+    if (
+        classify_log_connection_errors
+        and params
+        and params.get("follow") is True
+        and timeout is not None
+        and timeout.total is not None
+        and timeout.total > 0
+    ):
+        # Match aiohttp's total timer, including whole-second rounding.
+        follow_deadline = asyncio.get_running_loop().time() + timeout.total
+        if timeout.total >= timeout.ceil_threshold:
+            follow_deadline = math.ceil(follow_deadline)
+    produced = False
     try:
         async with _request_to_worker(
             worker=worker,
@@ -376,32 +436,56 @@ async def stream_to_worker(
             raise_on_error=False,
         ) as resp:
             if resp.status >= 400:
+                if classify_log_connection_errors:
+                    raise_for_log_tunnel_disconnect(worker, resp)
                 body = await resp.read()
+                produced = True
                 yield body, dict(resp.headers), resp.status
                 return
 
-            if raw:
-                produced = False
-                async for chunk in resp.content.iter_any():
-                    produced = True
-                    yield chunk, dict(resp.headers), resp.status
-                if not produced:
-                    # A log that exists but holds nothing yet is an ordinary
-                    # answer, and a caller reading only the chunks cannot tell
-                    # it from a worker that never answered: an empty iterator
-                    # reaches StreamingResponseWithStatusCode as a 503. Say the
-                    # status out loud instead. An SSE stream (raw=False) that
-                    # produced nothing really is anomalous, so it keeps the 503.
-                    yield b"", dict(resp.headers), resp.status
-            else:
-                async for chunk in _stream_response_chunks(resp):
-                    yield chunk, dict(resp.headers), resp.status
+            chunks = resp.content.iter_any() if raw else _stream_response_chunks(resp)
+            async for chunk in chunks:
+                produced = True
+                yield chunk, dict(resp.headers), resp.status
+            if raw and not produced:
+                # An empty log is valid. An empty SSE stream still reaches
+                # StreamingResponseWithStatusCode as a 503.
+                produced = True
+                yield b"", dict(resp.headers), resp.status
     except Exception as e:
         logger.error(
             f"Worker stream failed: {worker.id} {method} {path}: "
             f"{_format_exception(e)}",
             exc_info=True,
         )
+        if classify_log_connection_errors and not produced:
+            error = classify_log_connection_error(e)
+            if error is not None:
+                yield (
+                    error.model_dump_json(),
+                    {"content-type": "application/json"},
+                    error.code,
+                )
+                return
+        elif classify_log_connection_errors and isinstance(
+            e,
+            (
+                aiohttp.ClientConnectionError,
+                aiohttp.ClientPayloadError,
+                ConnectionError,
+                TimeoutError,
+            ),
+        ):
+            # aiohttp's total timer raises a bare TimeoutError. Socket timeouts
+            # are subclasses and still indicate an incomplete response.
+            expired = (
+                follow_deadline is not None
+                and type(e) is TimeoutError
+                and not e.args
+                and asyncio.get_running_loop().time() >= follow_deadline
+            )
+            if not expired:
+                raise StreamInterrupted("Worker log stream interrupted") from e
         if on_exception is not None:
             error_msg, status_code = on_exception(e, timeout)
             yield error_msg, {}, status_code

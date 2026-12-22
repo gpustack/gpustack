@@ -279,7 +279,7 @@ class TestHooks:
         provider = _provider(provider_id=9, endpoint="http://jev.internal:8010")
         provider.deleted_at = 1
 
-        async def one_by_id(cls, session, provider_id, for_update=False):
+        async def one_by_id(cls, session, provider_id, for_update=False, **kwargs):
             return provider
 
         monkeypatch.setattr(ModelProvider, "one_by_id", classmethod(one_by_id))

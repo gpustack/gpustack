@@ -637,9 +637,28 @@ async def test_manual_diffusion_across_workers_reports_single_worker_limit(
     assert 'one worker' in '\n'.join(selector.get_messages())
 
 
+@pytest.fixture
+def manual_sglang_metadata(monkeypatch):
+    from gpustack.policies.candidate_selectors import base_candidate_selector
+
+    monkeypatch.setattr(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                num_attention_heads=28, max_position_embeddings=32768
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "gpustack.policies.utils.get_model_weight_size", lambda *args: 14 << 30
+    )
+
+
 @pytest.mark.asyncio
 async def test_manual_schedule_to_2_worker_4_gpu_select_main_with_most_gpus(
     config,
+    manual_sglang_metadata,
 ):
     """Test manual GPU selection with 2 workers and 4 GPUs, selecting main worker with most GPUs"""
     workers = [
@@ -664,8 +683,138 @@ async def test_manual_schedule_to_2_worker_4_gpu_select_main_with_most_gpus(
         backend_parameters=[],
     )
     m.backend = BackendEnum.SGLANG
-    mis = []
+    selector = SGLangResourceFitSelector(config, m, [], resource_view=ResourceView([]))
+    assert await selector.select_candidates(workers) == []
+    assert "SGLang needs 2 GPUs on each of its 2 nodes." in selector.get_messages()
 
+    # The 3-GPU worker leads the proposed allocation, but its peer cannot
+    # host both local ranks required by the four pipeline stages.
+    expected_candidates = [
+        {
+            "worker_id": 5,
+            "worker_name": "host-4-4080",
+            "gpu_indexes": [0, 1, 2],
+            "is_unified_memory": False,
+            "vram": {
+                0: 12586695262,
+                1: 12586695262,
+                2: 12586695262,
+            },
+            "subordinate_workers": [
+                ModelInstanceSubordinateWorker(
+                    worker_id=2,
+                    worker_ip="192.168.50.3",
+                    total_gpus=1,
+                    gpu_indexes=[0],
+                    computed_resource_claim=ComputedResourceClaim(
+                        vram={0: 19069120020},
+                        vram_utilization=0.733,
+                    ),
+                )
+            ],
+        },
+    ]
+
+    compare_candidates(
+        selector.find_manual_gpu_selection_candidates(workers), expected_candidates
+    )
+
+
+@pytest.mark.asyncio
+async def test_manual_schedule_to_3_workers_4_gpus(
+    config,
+    manual_sglang_metadata,
+):
+    """Test manual GPU selection with 3 workers and 4 GPUs"""
+
+    workers = [
+        linux_nvidia_5_a100_80gx2(),
+        linux_nvidia_6_a100_80gx2(),
+        linux_nvidia_7_a100_80gx2(),
+    ]
+
+    m = new_model(
+        1,
+        "test_name",
+        1,
+        huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct",
+        cpu_offloading=False,
+        gpu_selector=GPUSelector(
+            gpu_ids=[
+                "llm01-A100:cuda:0",
+                "llm01-A100:cuda:1",
+                "llm02-A100:cuda:0",
+                "llm03-A100:cuda:0",
+            ]
+        ),
+        backend_parameters=[],
+    )
+    m.backend = BackendEnum.SGLANG
+    selector = SGLangResourceFitSelector(config, m, [], resource_view=ResourceView([]))
+    assert await selector.select_candidates(workers) == []
+    assert "TP × PP (1 × 4) must be divisible by nnodes (3)." in selector.get_messages()
+
+    # All four GPUs fit the resource claim before the rank check.
+    expected_candidates = [
+        {
+            "worker_id": 8,
+            "worker_name": "llm01-A100",
+            "gpu_indexes": [0, 1],
+            "is_unified_memory": False,
+            "vram": {
+                0: 71124658421,
+                1: 71124658421,
+            },
+            "subordinate_workers": [
+                ModelInstanceSubordinateWorker(
+                    worker_id=9,
+                    worker_ip="192.168.50.11",
+                    total_gpus=1,
+                    gpu_indexes=[0],
+                    computed_resource_claim=ComputedResourceClaim(
+                        vram={0: 71124658421},
+                        vram_utilization=0.828,
+                    ),
+                ),
+                ModelInstanceSubordinateWorker(
+                    worker_id=10,
+                    worker_ip="192.168.50.12",
+                    total_gpus=1,
+                    gpu_indexes=[0],
+                    computed_resource_claim=ComputedResourceClaim(
+                        vram={0: 71124658421},
+                        vram_utilization=0.828,
+                    ),
+                ),
+            ],
+        },
+    ]
+
+    compare_candidates(
+        selector.find_manual_gpu_selection_candidates(workers), expected_candidates
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nodes", [2, 3])
+async def test_manual_schedule_with_equal_gpus_per_worker(
+    config, manual_sglang_metadata, nodes
+):
+    workers = [
+        linux_nvidia_5_a100_80gx2(),
+        linux_nvidia_6_a100_80gx2(),
+        linux_nvidia_7_a100_80gx2(),
+    ][:nodes]
+    gpu_ids = [
+        f"{worker.name}:cuda:{index}" for worker in workers for index in range(2)
+    ]
+    m = make_model(
+        gpus_per_replica=len(gpu_ids),
+        gpu_ids=gpu_ids,
+        backend=BackendEnum.SGLANG,
+        backend_parameters=[],
+        cpu_offloading=False,
+    )
     with (
         patch(
             'gpustack.scheduler.scheduler.BackendFrameworkFilter._has_supported_runners',
@@ -690,133 +839,18 @@ async def test_manual_schedule_to_2_worker_4_gpu_select_main_with_most_gpus(
     ):
 
         candidate, _ = await scheduler.find_candidate(
-            None, config, m, workers, mis, resource_view=ResourceView(mis)
+            None, config, m, workers, [], resource_view=ResourceView([])
         )
 
-        expected_candidates = [
-            {
-                "worker_id": 5,
-                "worker_name": "host-4-4080",
-                "gpu_indexes": [0, 1, 2],
-                "is_unified_memory": False,
-                "vram": {
-                    0: 12586695262,
-                    1: 12586695262,
-                    2: 12586695262,
-                },
-                "subordinate_workers": [
-                    ModelInstanceSubordinateWorker(
-                        worker_id=2,
-                        worker_ip="192.168.50.3",
-                        total_gpus=1,
-                        gpu_indexes=[0],
-                        computed_resource_claim=ComputedResourceClaim(
-                            vram={0: 19069120020},
-                            vram_utilization=0.733,
-                        ),
-                    )
-                ],
-            },
-        ]
-
-        compare_candidates([candidate], expected_candidates)
-
-
-@pytest.mark.asyncio
-async def test_manual_schedule_to_3_workers_4_gpus(
-    config,
-):
-    """Test manual GPU selection with 3 workers and 4 GPUs"""
-
-    def workers():
-        return [
-            linux_nvidia_5_a100_80gx2(),
-            linux_nvidia_6_a100_80gx2(),
-            linux_nvidia_7_a100_80gx2(),
-        ]
-
-    m = new_model(
-        1,
-        "test_name",
-        1,
-        huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct",
-        cpu_offloading=False,
-        gpu_selector=GPUSelector(
-            gpu_ids=[
-                "llm01-A100:cuda:0",
-                "llm01-A100:cuda:1",
-                "llm02-A100:cuda:0",
-                "llm03-A100:cuda:0",
-            ]
-        ),
-        backend_parameters=[],
-    )
-    m.backend = BackendEnum.SGLANG
-    mis = []
-
-    with (
-        patch(
-            'gpustack.scheduler.scheduler.BackendFrameworkFilter._has_supported_runners',
-            return_value=True,
-        ),
-        patch(
-            'gpustack.schemas.workers.Worker.all',
-            return_value=workers(),
-        ),
-        patch(
-            'gpustack.policies.worker_filters.backend_framework_filter.async_session',
-            return_value=mock_async_session(),
-        ),
-        patch(
-            'gpustack.policies.scorers.placement_scorer.async_session',
-            return_value=mock_async_session(),
-        ),
-        patch(
-            'gpustack.policies.scorers.model_file_locality_scorer.async_session',
-            return_value=mock_async_session(),
-        ),
-    ):
-
-        candidate, _ = await scheduler.find_candidate(
-            None, config, m, workers(), mis, resource_view=ResourceView(mis)
-        )
-
-        expected_candidates = [
-            {
-                "worker_id": 8,
-                "worker_name": "llm01-A100",
-                "gpu_indexes": [0, 1],
-                "is_unified_memory": False,
-                "vram": {
-                    0: 71124658421,
-                    1: 71124658421,
-                },
-                "subordinate_workers": [
-                    ModelInstanceSubordinateWorker(
-                        worker_id=9,
-                        worker_ip="192.168.50.11",
-                        total_gpus=1,
-                        gpu_indexes=[0],
-                        computed_resource_claim=ComputedResourceClaim(
-                            vram={0: 71124658421},
-                            vram_utilization=0.828,
-                        ),
-                    ),
-                    ModelInstanceSubordinateWorker(
-                        worker_id=10,
-                        worker_ip="192.168.50.12",
-                        total_gpus=1,
-                        gpu_indexes=[0],
-                        computed_resource_claim=ComputedResourceClaim(
-                            vram={0: 71124658421},
-                            vram_utilization=0.828,
-                        ),
-                    ),
-                ],
-            },
-        ]
-
-        compare_candidates([candidate], expected_candidates)
+    assert candidate is not None
+    assert candidate.gpu_indexes == [0, 1]
+    assert candidate.parallelism == {"tp": 2, "pp": nodes, "dp": 1}
+    followers = candidate.subordinate_workers
+    assert len(followers) == nodes - 1
+    assert all(worker.gpu_indexes == [0, 1] for worker in followers)
+    assert {candidate.worker.id, *(worker.worker_id for worker in followers)} == {
+        worker.id for worker in workers
+    }
 
 
 @pytest.mark.asyncio

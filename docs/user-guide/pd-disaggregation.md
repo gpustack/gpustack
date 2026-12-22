@@ -438,9 +438,10 @@ evaluation errors. A catalog model spec can supply this value as a default.
 Deployment previews still validate inputs, report which roles must span
 machines, and estimate resources when possible.
 
-For PD, the flag skips the early accelerator type check and the P/D pairing
-checks during preview, save, and scheduler analysis. GPUStack still validates
-the deployment structure. Actual scheduling checks worker eligibility and
+For PD, the flag skips the early accelerator type check. It also skips the
+P/D pairing checks when no [engine validation policy](../environment-variables.md#engine-compatibility-checks)
+is configured. With a policy, both roles must allow warnings to defer an
+engine compatibility check. GPUStack still validates the deployment structure. Actual scheduling checks worker eligibility and
 allocates resources and ports.
 
 By default, GPUStack checks these settings when saving a deployment.

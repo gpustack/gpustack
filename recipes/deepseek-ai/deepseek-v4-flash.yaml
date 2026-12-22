@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=../schema.json
+- backend: vLLM
+  # vLLM labels this mixed checkpoint FP8. Its MoE expert weights use FP4.
+  quantization: fp8
+  hardware:
+  - 810e
+  - m890
+  gpu_count: 4
+  backend_parameters:
+  - --tensor-parallel-size=1
+  - --pipeline-parallel-size=4
+  - --kv-cache-dtype=fp8
+  - --block-size=256
+  - --max-model-len=65536
+  - --tokenizer-mode=deepseek_v4
+  - --enable-auto-tool-choice
+  - --tool-call-parser=deepseek_v4
+  - --reasoning-parser=deepseek_v4

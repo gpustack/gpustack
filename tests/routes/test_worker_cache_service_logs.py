@@ -128,6 +128,10 @@ async def test_follow_uses_the_selected_restart(tmp_path, log_kind, previous):
     try:
         assert await asyncio.wait_for(anext(stream), 3) == f"startup-{selected}\n"
         assert await asyncio.wait_for(anext(stream), 3) == f"container-{selected}\n"
+        if previous and log_kind == "serve":
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(anext(stream), 2)
+            return
         with paths[selected].with_name("container.log").open("a") as output:
             output.write("more output\n")
         assert await asyncio.wait_for(anext(stream), 3) == "more output\n"

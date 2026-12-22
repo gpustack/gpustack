@@ -127,8 +127,8 @@ def providers_from_documents(
 
 
 @locked_cached(key=CATALOG_CACHE_KEY)
-async def _get_catalog_revision() -> str:
-    """Apply the shared cache's TTL and distributed invalidation to the snapshot."""
+async def cache_provider_catalog_revision() -> str:
+    """Identify the provider definitions used by snapshots and model evaluations."""
     return uuid4().hex
 
 
@@ -154,11 +154,11 @@ async def _get_catalog(
         # another pool slot. Read its transaction's view even when the shared
         # cache is warm, and keep that view out of the shared snapshot.
         return await _load_catalog(session)
-    revision = await _get_catalog_revision()
+    revision = await cache_provider_catalog_revision()
     if revision == _catalog_revision:
         return _catalog
     async with _catalog_lock:
-        revision = await _get_catalog_revision()
+        revision = await cache_provider_catalog_revision()
         if revision != _catalog_revision:
             # A fresh session keeps callers' transaction snapshots and pending
             # writes out of the shared catalog.

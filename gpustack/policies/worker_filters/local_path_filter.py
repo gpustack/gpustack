@@ -3,7 +3,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
 import logging
-from typing import List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
 from gpustack.policies.base import WorkerFilter
@@ -17,9 +17,14 @@ _path_checks = ContextVar("placement_path_checks", default=None)
 
 
 @contextmanager
-def reuse_path_checks():
+def reuse_path_checks(checks: Optional[Dict[Any, Optional[bool]]] = None):
     """Reuse worker replies only while evaluating one placement snapshot."""
-    token = _path_checks.set({})
+    if checks is not None and _path_checks.get() is not None:
+        # Preserve an outer snapshot (such as evaluation diagnostics) so
+        # nested placement calls still record failed checks into it.
+        yield
+        return
+    token = _path_checks.set({} if checks is None else checks)
     try:
         yield
     finally:

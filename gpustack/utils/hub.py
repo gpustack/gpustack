@@ -10,7 +10,9 @@ from typing import Callable, Dict, Iterable, List, Optional, Any, Tuple
 from pathlib import Path
 import fnmatch
 from threading import Lock, local
+from weakref import WeakValueDictionary
 from functools import cache
+from cachetools import TTLCache
 from huggingface_hub import HfFileSystem
 from huggingface_hub.utils import validate_repo_id
 
@@ -41,6 +43,12 @@ from gpustack.utils.diffusion import normalize_diffusers_model_index
 logger = logging.getLogger(__name__)
 
 LIST_REPO_CACHE_DIR = "repo-skeleton"
+# Only a successful hub listing can confirm a miss. Limit retries for that
+# pattern while allowing other uploads in the same repo to be discovered.
+_repo_listing_misses = TTLCache(maxsize=1024, ttl=120)
+_repo_listing_state_lock = Lock()
+# Keep locks alive only while callers are refreshing or waiting for a listing.
+_repo_listing_locks: WeakValueDictionary[str, Lock] = WeakValueDictionary()
 SAFETENSORS_TENSORS_CACHE_DIR = "safetensors-tensors"
 SAFETENSORS_INDEX = "model.safetensors.index.json"
 # The first range covers most headers, as huggingface_hub does.
@@ -211,27 +219,80 @@ def is_repo_cached(repo_id: str, source: str) -> bool:
     )
 
 
+def _listing_matches(files: List[Dict[str, Any]], pattern: Optional[str]) -> bool:
+    return not pattern or any(
+        fnmatch.fnmatch(f.get("name", ""), pattern) for f in files
+    )
+
+
+def _cached_repo_listing(
+    cache_key: str, cache_expiration: Optional[int], required_filename: Optional[str]
+) -> Optional[List[Dict[str, Any]]]:
+    cached, ok = load_cache(LIST_REPO_CACHE_DIR, cache_key, cache_expiration)
+    if not ok:
+        return None
+
+    files = json.loads(cached)
+    if not isinstance(files, list):
+        return None
+    if _listing_matches(files, required_filename):
+        return files
+    with _repo_listing_state_lock:
+        if (cache_key, required_filename) in _repo_listing_misses:
+            return files
+    return None
+
+
 def list_repo(
     repo_id: str,
     source: str,
     token: Optional[str] = None,
     cache_expiration: Optional[int] = None,
     root_dir_only: bool = False,
-) -> List[Dict[str, any]]:
+    *,
+    required_filename: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     cache_key = _list_repo_cache_key(repo_id, source, root_dir_only)
-    cached_result, is_succ = load_cache(
-        LIST_REPO_CACHE_DIR, cache_key, cache_expiration
-    )
-    if is_succ:
-        result = json.loads(cached_result)
-        if isinstance(result, list):
-            return result
+    cached = _cached_repo_listing(cache_key, cache_expiration, required_filename)
+    if cached is not None:
+        return cached
 
+    with _repo_listing_state_lock:
+        refresh_lock = _repo_listing_locks.setdefault(cache_key, Lock())
+    with refresh_lock:
+        # Another caller may have refreshed the listing or confirmed a miss.
+        cached = _cached_repo_listing(cache_key, cache_expiration, required_filename)
+        if cached is not None:
+            return cached
+
+        files = _fetch_repo_listing(
+            repo_id, source, token, root_dir_only, required_filename
+        )
+        if not save_cache(LIST_REPO_CACHE_DIR, cache_key, json.dumps(files)):
+            logger.info(f"Saved cache {LIST_REPO_CACHE_DIR} {cache_key} fail")
+
+        if not _listing_matches(files, required_filename):
+            with _repo_listing_state_lock:
+                _repo_listing_misses[(cache_key, required_filename)] = True
+        return files
+
+
+def _fetch_repo_listing(
+    repo_id: str,
+    source: str,
+    token: Optional[str],
+    root_dir_only: bool,
+    required_filename: Optional[str],
+) -> List[Dict[str, Any]]:
     if source == SourceEnum.HUGGING_FACE:
         validate_repo_id(repo_id)
         hffs = HfFileSystem(token=token)
         file_info = []
-        for file in hffs.ls(repo_id, recursive=not root_dir_only):
+        # HfFileSystem can reuse its own directory cache across lookups. A
+        # required filename must be checked against a fresh listing on a miss.
+        for file in hffs.ls(
+            repo_id, recursive=not root_dir_only, refresh=bool(required_filename)
+        ):
             if not isinstance(file, dict):
                 continue
             relative_path = Path(file["name"]).relative_to(repo_id).as_posix()
@@ -261,9 +322,6 @@ def list_repo(
             )
     else:
         raise ValueError(f"Invalid source: {source}")
-
-    if not save_cache(LIST_REPO_CACHE_DIR, cache_key, json.dumps(file_info)):
-        logger.info(f"Saved cache {LIST_REPO_CACHE_DIR} {cache_key} fail")
 
     return file_info
 
@@ -448,6 +506,56 @@ def sum_weight_file_sizes(files: Iterable[Tuple[str, int]]) -> int:
         for name, size in sizes.items()
         if not (has_safetensors and name.endswith(".bin"))
     )
+
+
+_SHARD_SUFFIX_PATTERN = re.compile(r"-\d+-of-\d+")
+
+
+def _diffusers_weight_variant(name: str) -> Optional[str]:
+    """
+    Get the diffusers variant of a weight file name, e.g. "fp16" for
+    diffusion_pytorch_model.fp16.safetensors, model.fp16-00001-of-00002.safetensors
+    and model-00001-of-00002.fp16.safetensors, or None for the default weights.
+    """
+    stem = _SHARD_SUFFIX_PATTERN.sub("", os.path.splitext(name)[0])
+    parts = stem.split(".", 1)
+    return parts[1] if len(parts) == 2 else None
+
+
+def sum_diffusion_component_weight_sizes(files: Iterable[Tuple[str, int]]) -> int:
+    """
+    Sum the sizes of the weight files that a diffusers pipeline loads for one
+    component, such as unet or text_encoder.
+
+    A component directory often ships the same weights several times, and diffusers
+    loads only one copy:
+    - variants such as *.fp16.safetensors or *.non_ema.bin are loaded only when the
+      variant is requested, so the default weights count when there are any, and the
+      largest variant otherwise.
+    - openvino_*.bin and the files in nested directories such as onnx/ or
+      openvino/ are exports for other runtimes, and training_args.bin is not weights.
+    - safetensors win over bin, see sum_weight_file_sizes.
+    Example: https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0
+
+    Args:
+        files: The (file path relative to the component directory, size) pairs.
+    Returns:
+        int: The size of the component weights
+    """
+    variants: Dict[Optional[str], List[Tuple[str, int]]] = {}
+    for name, size in files:
+        if (
+            "/" in name
+            or name.startswith("openvino_")
+            or name == "training_args.bin"
+            or not name.endswith((".safetensors", ".bin", ".pt", ".pth"))
+        ):
+            continue
+        variants.setdefault(_diffusers_weight_variant(name), []).append((name, size))
+
+    if None in variants:
+        return sum_weight_file_sizes(variants[None])
+    return max((sum_weight_file_sizes(group) for group in variants.values()), default=0)
 
 
 def _compile_tensor_matcher(
@@ -766,15 +874,14 @@ def get_model_weight_size(model: Model, token: Optional[str] = None) -> int:
 def get_diffusion_model_weight_size(model: Model, token: Optional[str] = None) -> int:
     """
     Get the size of the diffusion model weights.
-    This is the sum of all weight files with extensions .safetensors, .bin, .pt, or .pth located in the root directory
-    and also specified in the model_index.
+    This is the sum of the weights the pipeline loads for each component specified in the model_index,
+    see sum_diffusion_component_weight_sizes for which files count.
     Args:
         model: Model to get the weight size for
         token: Optional Hugging Face API token
     Returns:
         int: The size of the model weights
     """
-    weight_file_extensions = (".safetensors", ".bin", ".pt", ".pth")
     if model.source == SourceEnum.HUGGING_FACE:
         repo_id = model.huggingface_repo_id
     elif model.source == SourceEnum.MODEL_SCOPE:
@@ -793,19 +900,20 @@ def get_diffusion_model_weight_size(model: Model, token: Optional[str] = None) -
     if isinstance(pipeline_data, list) and len(pipeline_data) > 0:
         pipeline_data = pipeline_data[0]
 
-    sum_size = 0
+    component_files: Dict[str, List[Tuple[str, int]]] = {}
     repo_file_infos = list_repo(repo_id, model.source, token=token, root_dir_only=False)
     for file_info in repo_file_infos:
         name_split = file_info.get("name", "").split("/", 1)
-        if (
-            len(name_split) <= 1
-            or pipeline_data.get(name_split[0], None) is None
-            or not name_split[1].endswith(weight_file_extensions)
-        ):
+        if len(name_split) <= 1 or pipeline_data.get(name_split[0], None) is None:
             continue
-        sum_size += file_info.get("size", 0)
+        component_files.setdefault(name_split[0], []).append(
+            (name_split[1], file_info.get("size", 0))
+        )
 
-    return sum_size
+    return sum(
+        sum_diffusion_component_weight_sizes(files)
+        for files in component_files.values()
+    )
 
 
 def get_pretrained_config(model: Model, **kwargs):

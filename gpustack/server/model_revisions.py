@@ -25,6 +25,7 @@ from gpustack.schemas.deployment_document import (
     DeploymentChange,
     deployment_config_view,
 )
+from gpustack.validation.scheduler import server_validation
 
 # An explicit projection keeps new runtime fields out of saved configuration.
 REVISION_FIELDS = (
@@ -45,11 +46,14 @@ REVISION_FIELDS = (
     "backend",
     "backend_version",
     "backend_parameters",
+    "scheduler_validation",
     "image_name",
     "run_command",
     "native_anthropic_api",
     "generic_proxy",
+    "request_priority_mode",
     "env",
+    "volume_mounts",
     "restart_on_error",
     "extended_kv_cache",
     "speculative_config",
@@ -76,7 +80,14 @@ def deployment_spec(model: ModelBase) -> Dict[str, Any]:
 def _normalize_spec(
     data: Dict[str, Any], model_name: str, inherited: bool = False
 ) -> None:
-    for field in ("worker_selector", "env", "backend_parameters", "lora_list", "roles"):
+    for field in (
+        "worker_selector",
+        "env",
+        "volume_mounts",
+        "backend_parameters",
+        "lora_list",
+        "roles",
+    ):
         if not inherited and field in data and not data[field]:
             data[field] = None
     gpu_selector = data.get("gpu_selector")
@@ -91,11 +102,36 @@ def _normalize_spec(
 
 
 def rollback_spec(current: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, Any]:
-    # Absent fields carry no historical value; preserve their live configuration.
-    return {
+    # Absent fields carry no historical value; preserve their live configuration,
+    # except volume_mounts which historical snapshots omitted before it existed.
+    # Defaulting missing volume_mounts to None prevents live deployment mounts
+    # from leaking onto restored roles and aligns preview diffs with current specs.
+    desired = {
         **current,
         **{field: spec[field] for field in REVISION_FIELDS if field in spec},
     }
+    if "volume_mounts" not in spec:
+        desired["volume_mounts"] = None
+    # Match preserve_validation_preferences without validating historical
+    # snapshots or changing the stored revision during preview.
+    locked = server_validation() is not None
+    if locked:
+        desired["scheduler_validation"] = current.get("scheduler_validation")
+    if isinstance(spec.get("roles"), list):
+        previous = {
+            role["name"]: role.get("scheduler_validation")
+            for role in current.get("roles") or []
+        }
+        desired["roles"] = deepcopy(spec["roles"])
+        for role in desired["roles"]:
+            if not isinstance(role, dict):
+                continue
+            name = role.get("name")
+            if isinstance(name, str) and (locked or "scheduler_validation" not in role):
+                role["scheduler_validation"] = previous.get(name)
+            if "volume_mounts" not in role:
+                role["volume_mounts"] = None
+    return desired
 
 
 def build_rollback_preview(
@@ -180,6 +216,7 @@ _NON_EXECUTION_FIELDS = frozenset(
         "native_anthropic_api",
         "generic_proxy",
         "scaling_schedule",
+        "scheduler_validation",
     }
 )
 
@@ -189,11 +226,22 @@ def execution_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
     executable = {
         key: value for key, value in spec.items() if key not in _NON_EXECUTION_FIELDS
     }
+    if not executable.get("volume_mounts"):
+        executable.pop("volume_mounts", None)
     if spec.get("roles"):
-        executable["roles"] = [
-            {key: value for key, value in role.items() if key != "replicas"}
-            for role in spec["roles"]
-        ]
+        roles = []
+        for role in spec["roles"]:
+            entry = {
+                key: value
+                for key, value in role.items()
+                if key not in ("replicas", "scheduler_validation")
+            }
+            # Historical snapshots omit volume_mounts; treat missing and None
+            # identically while preserving an explicit empty list [] override.
+            if entry.get("volume_mounts") is None:
+                entry.pop("volume_mounts", None)
+            roles.append(entry)
+        executable["roles"] = roles
     return executable
 
 

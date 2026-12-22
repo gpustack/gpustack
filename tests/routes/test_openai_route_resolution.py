@@ -1,4 +1,5 @@
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -7,12 +8,30 @@ from starlette.datastructures import State
 from fastapi import FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
-from gpustack.api.exceptions import NotFoundException, ServiceUnavailableException
+from gpustack.api.exceptions import (
+    BadRequestException,
+    NotFoundException,
+    ServiceUnavailableException,
+)
 from gpustack.routes import openai as openai_route
 from tests.utils.mock import mock_async_session
 
+_SOFT_DELETED_ROUTE = object()
 
-def _stub_resolution(monkeypatch, *, route):
+
+class _RecordingSpan:
+    def __init__(self, recording=True):
+        self.attributes = {}
+        self.recording = recording
+
+    def is_recording(self):
+        return self.recording
+
+    def set_attribute(self, name, value):
+        self.attributes[name] = value
+
+
+def _stub_resolution(monkeypatch, *, route, targets=(), recording=True):
     """Wire proxy_request_by_model up to the point of route resolution.
 
     ``resolve_route_targets`` always comes back empty here (the branch under
@@ -20,11 +39,6 @@ def _stub_resolution(monkeypatch, *, route):
     the caller sees 404 or 503.
     """
     monkeypatch.setattr(openai_route, "async_session", lambda: mock_async_session())
-    monkeypatch.setattr(
-        openai_route,
-        "parse_request_body",
-        AsyncMock(return_value=("qwen3", False, {"model": "qwen3"}, None)),
-    )
     monkeypatch.setattr(
         openai_route.UserService,
         "model_allowed_for_user",
@@ -40,12 +54,26 @@ def _stub_resolution(monkeypatch, *, route):
         "get_by_name",
         AsyncMock(return_value=route),
     )
+    get_live_target_model_ids = AsyncMock(
+        return_value=list(dict.fromkeys(target.model_id for target in targets))
+    )
+    monkeypatch.setattr(
+        openai_route.ModelRouteService,
+        "get_live_target_model_ids",
+        get_live_target_model_ids,
+    )
+    span = _RecordingSpan(recording=recording)
+    monkeypatch.setattr(openai_route, "current_inference_span", lambda: span)
+    return span, get_live_target_model_ids
 
 
 def _request():
     request = MagicMock()
     request.state = State()
     request.url.path = "/v1-openai/chat/completions"
+    request.method = "POST"
+    request.headers = {"Content-Type": "application/json"}
+    request.json = AsyncMock(return_value={"model": "qwen3"})
     request.receive = AsyncMock(side_effect=asyncio.Event().wait)
     return request
 
@@ -53,7 +81,7 @@ def _request():
 @pytest.mark.asyncio
 async def test_unknown_model_name_is_not_found(monkeypatch):
     """No route by that name really is a 404."""
-    _stub_resolution(monkeypatch, route=None)
+    span, get_live_target_model_ids = _stub_resolution(monkeypatch, route=None)
 
     with pytest.raises(NotFoundException) as exc:
         await openai_route.proxy_request_by_model(
@@ -62,10 +90,70 @@ async def test_unknown_model_name_is_not_found(monkeypatch):
 
     assert exc.value.status_code == 404
     assert exc.value.message == "Model not found"
+    assert "gpustack.model_id" not in span.attributes
+    get_live_target_model_ids.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_deployed_model_with_no_active_target_is_unavailable(monkeypatch):
+@pytest.mark.parametrize(
+    'targets,lookup_side_effect,recording,expected_model_id',
+    [
+        pytest.param(
+            [SimpleNamespace(model_id=42), SimpleNamespace(model_id=42)],
+            None,
+            True,
+            42,
+            id='same-model-twice',
+        ),
+        pytest.param(
+            [SimpleNamespace(model_id=42), SimpleNamespace(model_id=43)],
+            None,
+            True,
+            None,
+            id='two-models',
+        ),
+        pytest.param(
+            [SimpleNamespace(model_id=42), SimpleNamespace(model_id=None)],
+            None,
+            True,
+            None,
+            id='local-and-provider',
+        ),
+        pytest.param(
+            [SimpleNamespace(model_id=None)],
+            None,
+            True,
+            None,
+            id='provider-only',
+        ),
+        pytest.param([], None, True, None, id='no-targets'),
+        pytest.param(
+            [], RuntimeError('database unavailable'), True, None, id='lookup-error'
+        ),
+        pytest.param(
+            [SimpleNamespace(model_id=42)],
+            None,
+            False,
+            None,
+            id='not-recording',
+        ),
+        pytest.param(
+            [SimpleNamespace(model_id=42)],
+            _SOFT_DELETED_ROUTE,
+            True,
+            None,
+            id='soft-deleted-route',
+        ),
+    ],
+)
+async def test_deployed_model_with_no_active_target_is_unavailable(
+    monkeypatch,
+    caplog,
+    targets,
+    lookup_side_effect,
+    recording,
+    expected_model_id,
+):
     """A route whose targets have all gone UNAVAILABLE must not read as a
     missing model.
 
@@ -74,7 +162,20 @@ async def test_deployed_model_with_no_active_target_is_unavailable(monkeypatch):
     ``resolve_route_targets``. Returning 404 there tells the client a deployed
     model no longer exists and that retrying is pointless. It has to be 503.
     """
-    _stub_resolution(monkeypatch, route=SimpleNamespace(id=7, name="qwen3"))
+    route_deleted = lookup_side_effect is _SOFT_DELETED_ROUTE
+    route = SimpleNamespace(
+        id=7,
+        name="qwen3",
+        deleted_at="deleted" if route_deleted else None,
+    )
+    span, get_live_target_model_ids = _stub_resolution(
+        monkeypatch,
+        route=route,
+        targets=targets,
+        recording=recording,
+    )
+    if lookup_side_effect is not None and not route_deleted:
+        get_live_target_model_ids.side_effect = lookup_side_effect
 
     with pytest.raises(ServiceUnavailableException) as exc:
         await openai_route.proxy_request_by_model(
@@ -83,6 +184,16 @@ async def test_deployed_model_with_no_active_target_is_unavailable(monkeypatch):
 
     assert exc.value.status_code == 503
     assert exc.value.message == "No running instances available"
+    if expected_model_id is None:
+        assert "gpustack.model_id" not in span.attributes
+    else:
+        assert span.attributes["gpustack.model_id"] == expected_model_id
+    if recording and not route_deleted:
+        get_live_target_model_ids.assert_awaited_once_with(7)
+    else:
+        get_live_target_model_ids.assert_not_awaited()
+    if isinstance(lookup_side_effect, RuntimeError):
+        assert "Failed to load targets for unavailable model route 7" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -95,7 +206,7 @@ async def test_proxy_preserves_api_path_and_selects_rank_owner(
     from gpustack.utils.model_instance_workers import ModelInstanceEndpoint
     from tests.utils.model import new_model_instance
 
-    _stub_resolution(monkeypatch, route=SimpleNamespace(id=7, name='qwen3'))
+    span, _ = _stub_resolution(monkeypatch, route=SimpleNamespace(id=7, name='qwen3'))
     target = SimpleNamespace(weight=100, model_id=1, overridden_model_name=None)
     monkeypatch.setattr(
         openai_route.ModelRouteService,
@@ -165,6 +276,7 @@ async def test_proxy_preserves_api_path_and_selects_rank_owner(
                 request=_request(), user=SimpleNamespace(id=1)
             )
         assert error.value.message == f"Worker with ID {2 if managed else 1} not found"
+        assert span.attributes["gpustack.model_id"] == 1
         forward.assert_not_awaited()
         return
     caplog.set_level('DEBUG', logger=openai_route.__name__)
@@ -174,6 +286,7 @@ async def test_proxy_preserves_api_path_and_selects_rank_owner(
     expected_port = 41001 if managed else 41000
     assert f'Worker {2 if managed else 1} at 10.0.0.2:{expected_port}' in caplog.text
     assert '10.0.0.1:41000' not in caplog.text
+    assert span.attributes["gpustack.model_id"] == 1
     assert forward.call_args.kwargs['path'] == 'v1/chat/completions'
     assert forward.call_args.kwargs['headers'][openai_route.router_header_key] == (
         'model-1-7-w2.static'
@@ -190,10 +303,10 @@ async def test_proxy_preserves_api_path_and_selects_rank_owner(
     'component,status',
     [('sglang_smg', 200), ('sglang_smg', 422), ('vllm_hybrid', 200), (None, 200)],
 )
+@pytest.mark.parametrize("stream", [False, "false", None])
 async def test_server_proxy_sends_component_specific_payload(
-    monkeypatch, component, status
+    monkeypatch, component, status, stream
 ):
-    import json
     from aiohttp import ClientSession, web
     from gpustack.schemas.models import ModelInstance
     from gpustack.schemas.workers import Worker
@@ -207,12 +320,8 @@ async def test_server_proxy_sends_component_specific_payload(
         'prompt': '你好',
         'routed_dp_rank': 9,
         'data_parallel_rank': 8,
+        'stream': False,
     }
-    monkeypatch.setattr(
-        openai_route,
-        'parse_request_body',
-        AsyncMock(return_value=('qwen3', False, payload, None)),
-    )
     monkeypatch.setattr(
         openai_route.ModelRouteService,
         'resolve_route_targets',
@@ -263,7 +372,7 @@ async def test_server_proxy_sends_component_specific_payload(
             openai_route.WorkerService, 'get_by_id', AsyncMock(return_value=worker)
         )
         request = _request()
-        request.method = 'POST'
+        request.json = AsyncMock(return_value={**payload, 'stream': stream})
         request.headers = {
             'Content-Type': 'application/json',
             'X-Data-Parallel-Rank': '9',
@@ -275,7 +384,9 @@ async def test_server_proxy_sends_component_specific_payload(
             response = await openai_route.proxy_request_by_model(
                 request, SimpleNamespace(id=1)
             )
+    assert request.state.stream is False
     assert response.status_code == status
+    assert int(response.headers['content-length']) == len(response.body)
     assert json.loads(response.body) == {'message': 'native response'}
     data, headers, raw, path = received[0]
     assert path == '/v1/chat/completions'
@@ -283,6 +394,49 @@ async def test_server_proxy_sends_component_specific_payload(
     assert headers.get('X-Data-Parallel-Rank') == '9'
     assert headers.get('X-SMG-Routing-Key') == 'conversation-123'
     assert int(headers['Content-Length']) == len(raw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("false", False),
+        ("False", False),
+        ("0", False),
+        ("true", True),
+        ("t", True),
+        ("y", True),
+        (None, False),
+        (False, False),
+        (True, True),
+    ],
+)
+async def test_json_stream_matches_forwarded_body(value, expected):
+    request = _request()
+    request.json = AsyncMock(return_value={"model": "qwen3", "stream": value})
+
+    _, stream, body, form = await openai_route.parse_request_body(request)
+    _, data = openai_route._prepare_proxy_request(
+        request, body, form, add_stream_options=stream
+    )
+
+    forwarded = json.loads(data)
+    assert stream is expected
+    assert forwarded["stream"] is expected
+    assert ("stream_options" in forwarded) is expected
+
+
+@pytest.mark.asyncio
+async def test_invalid_json_stream_is_rejected_before_routing(monkeypatch):
+    _stub_resolution(monkeypatch, route=None)
+    request = _request()
+    request.json = AsyncMock(return_value={"model": "qwen3", "stream": "treu"})
+
+    with pytest.raises(BadRequestException) as exc:
+        await openai_route.proxy_request_by_model(request, SimpleNamespace(id=1))
+
+    assert exc.value.status_code == 400
+    openai_route.ModelRouteService.resolve_route_targets.assert_not_awaited()
 
 
 @pytest.mark.asyncio

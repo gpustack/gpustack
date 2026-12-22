@@ -31,6 +31,7 @@ from gpustack.utils.gpu import (
     group_gpu_indexes_by_gpu_type_and_worker,
 )
 from gpustack.policies.resource_view import ResourceView
+from gpustack.validation.scheduler import EngineValidation, server_validation
 from gpustack.policies.base import (
     Allocatable,
     MemberResourceClaim,
@@ -309,6 +310,7 @@ class ScheduleCandidatesSelector(ABC):
         resource_view: ResourceView,
     ):
         self._config = config
+        self._validation = EngineValidation.for_model(model, config=config)
         self._model = model
         self._backend_family = require_backend_family(
             get_backend(model), backend_family
@@ -467,12 +469,51 @@ class ScheduleCandidatesSelector(ABC):
             self._gpu_count <= per_node or self._gpu_count % per_node
         ):
             return False
-        return self._explicit_parallelism or self._is_tp_size_divisible(per_node)
+        return self._explicit_parallelism or self._allows_tp_width(per_node)
+
+    def _can_waive_tp_divisibility(self) -> bool:
+        # Free search must keep looking for a compatible width. Only the final
+        # placement knows the actual TP (which may differ from the card count).
+        return bool(self._gpu_count) and self._validation.mode == "warn"
+
+    def _allows_tp_width(self, width: int) -> bool:
+        return self._can_waive_tp_divisibility() or self._is_tp_size_divisible(width)
+
+    def _single_worker_tp_error(self, available_count: int) -> Optional[str]:
+        if self._can_waive_tp_divisibility():
+            return None
+        width = (
+            self._gpu_count
+            if self._gpu_count and not self._explicit_parallelism
+            else available_count
+        )
+        return self._check_tp_size_divisibility(width)
+
+    def _fits_tp(self, candidate: ModelInstanceScheduleCandidate, tp: int) -> bool:
+        message = self._check_tp_size_divisibility(tp)
+        if not message:
+            return True
+        if not self._can_waive_tp_divisibility():
+            self._add_message(message)
+            return False
+        if message not in candidate.validation_warnings:
+            candidate.validation_warnings.append(message)
+        return True
+
+    def _attach_validation(self, candidate: ModelInstanceScheduleCandidate) -> None:
+        for warning in self._validation.warnings:
+            if warning not in candidate.validation_warnings:
+                candidate.validation_warnings.append(warning)
 
     def _fits_parallelism(self, candidate: ModelInstanceScheduleCandidate) -> bool:
         """Check a physical vLLM or SGLang allocation against its launch parameters."""
-        if should_skip_gpu_count_check(
+        skip_count = should_skip_gpu_count_check(
             self._model, backend_family=self._backend_family
+        )
+        if skip_count and not (
+            server_validation()
+            or self._model.scheduler_validation
+            or getattr(self._config, "scheduler_validation", None)
         ):
             return True
         counts = [
@@ -482,19 +523,23 @@ class ScheduleCandidatesSelector(ABC):
         try:
             layout = placement_parallelism(self._model, self._backend_family, counts)
         except ValueError as error:
-            if self._selected_gpu_workers and candidate.subordinate_workers:
+            if skip_count or (
+                self._selected_gpu_workers and candidate.subordinate_workers
+            ):
                 # The backend validates execution topology for explicit placements.
                 return True
             self._add_message(str(error))
             return False
+        if skip_count:
+            # Manual DP and the count opt-out own physical width, not engine rules.
+            return self._fits_tp(candidate, layout.tp)
         required = layout.weight_shards * layout.dp * layout.pcp
         if sum(counts) != required:
             self._add_message(
                 f"Parallelism requires {required} GPUs, but the allocation has {sum(counts)}."
             )
             return False
-        if message := self._check_tp_size_divisibility(layout.tp):
-            self._add_message(message)
+        if not self._fits_tp(candidate, layout.tp):
             return False
         # DP and prefill-CP duplicate dense weights. Expert placement can
         # shard the weights differently, so the dense bound does not apply.

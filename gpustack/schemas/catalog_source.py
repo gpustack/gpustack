@@ -13,7 +13,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.mixins import BaseModelMixin
 from gpustack.server.cache import delete_cache_by_key, evaluation_defaults_revision
-from .models import Model
+from .models import Model, SourceEnum
 from .model_sets import Catalog, DraftModel, ModelSet, ModelSpec
 from .recipes import Recipe, RecipeDocument, RecipeVariant
 from .source import (
@@ -298,6 +298,14 @@ def normalize_catalog_yaml(raw: Optional[str], strict: bool = False) -> str:
         sort_keys=True,
         allow_unicode=True,
     )
+
+
+def catalog_hubs(content: str) -> Set[SourceEnum]:
+    """Remote hubs used by the readable model specs and drafts in a catalog."""
+    catalog = _load_catalog(content)
+    sources = {spec.source for card in catalog.model_sets for spec in card.specs}
+    sources.update(draft.source for draft in catalog.draft_models)
+    return sources - {SourceEnum.LOCAL_PATH}
 
 
 def layers_on_platform(content: Optional[str]) -> bool:

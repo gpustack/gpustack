@@ -3,7 +3,8 @@
 Cached at one key per worker (``WorkerAllocated.worker.{id}``) so that a
 single ModelInstance write only invalidates the workers actually bound to
 that instance — heartbeats from unrelated workers still hit cache without
-triggering recompute.
+triggering recompute. Lists load missing entries in batches, sharing
+the same keys and invalidations as individual reads.
 
 Invalidation point is ModelInstanceService's mutation methods — every
 create / update / delete (and their batch variants) calls
@@ -31,18 +32,26 @@ by node heartbeats.
 
 import asyncio
 import logging
-from typing import Dict, Iterable, Optional, Set
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
+from typing import Dict, Iterable, List, Optional, Set
 from uuid import uuid4
 
+from sqlalchemy.orm import load_only
 from sqlmodel import select, or_
 
 from gpustack.policies.base import Allocated
-from gpustack.policies.resource_view import compute_worker_allocated
+from gpustack.policies.resource_view import compute_workers_allocated
 from gpustack.schemas.models import ModelInstance
 from gpustack.server.cache import delete_cache_by_key, locked_cached
 from gpustack.server.db import async_session
 
 logger = logging.getLogger(__name__)
+
+# Bound the number of parameters in each IN clause on large fleets.
+_ALLOCATION_BATCH_SIZE = 1000
+_model_cache = locked_cached()
+_entry_lock = asyncio.Lock()
 
 CACHE_RAM_KEY = "CacheServiceInstance.worker_ram"
 _cache_ram_lock = asyncio.Lock()
@@ -63,36 +72,109 @@ def _cache_key_for(worker_id: int) -> str:
     return f"WorkerAllocated.worker.{worker_id}"
 
 
-def _key_builder(_f, *args, **kwargs):
-    worker_id = kwargs.get("worker_id")
-    if worker_id is None and args:
-        worker_id = args[0]
-    return _cache_key_for(worker_id)
+@dataclass(slots=True)
+class _AllocationEntry:
+    value: Optional[Allocated] = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
-@locked_cached(key=_key_builder)
-async def _get_model_worker_allocated(worker_id: int) -> Allocated:
-    """Return the cached ``Allocated`` for a single worker. On miss,
-    aggregates current ModelInstance bindings for this worker (main +
-    distributed subordinate)."""
-    async with async_session() as session:
-        # main: cheap indexed filter.
-        # distributed subordinates live inside the distributed_servers JSON
-        # column which can't be filtered portably across PG/MySQL/
-        # OceanBase/openGauss for a specific worker_id, so fall back to
-        # fetching all distributed instances and letting the helper pick
-        # out the relevant ones in Python.
-        rows = (
-            await session.exec(
-                select(ModelInstance).where(
-                    or_(
-                        ModelInstance.worker_id == worker_id,
-                        ModelInstance.distributed_servers.is_not(None),
-                    )
-                )
+async def _allocation_entries(worker_ids: Iterable[int]) -> Dict[int, _AllocationEntry]:
+    keys = {wid: _cache_key_for(wid) for wid in worker_ids}
+    if not keys:
+        return {}
+
+    # Publish empty entries together before any database I/O. Invalidation
+    # detaches an entry, so an in-flight read cannot repopulate a stale key.
+    # The in-process cache stores entries by reference and performs no I/O.
+    # Avoid scheduling timeout tasks while the publication lock is held.
+    async with _entry_lock:
+        values = await _model_cache.cache.multi_get(list(keys.values()), timeout=0)
+        entries = dict(zip(keys, values))
+        new = []
+        for wid, key in keys.items():
+            if entries.get(wid) is None:
+                entries[wid] = _AllocationEntry()
+                new.append((key, entries[wid]))
+        if new:
+            await _model_cache.cache.multi_set(new, ttl=_model_cache.ttl, timeout=0)
+        return entries
+
+
+async def _query_model_allocations(worker_ids: List[int]) -> Dict[int, Allocated]:
+    # A subordinate can be on this page even if its primary is not. Its binding
+    # lives in JSON, so match it in the portable aggregation step.
+    statement = (
+        select(ModelInstance)
+        .where(
+            or_(
+                ModelInstance.worker_id.in_(worker_ids),
+                ModelInstance.distributed_servers.is_not(None),
             )
-        ).all()
-    return compute_worker_allocated(rows, worker_id)
+        )
+        .options(
+            load_only(
+                ModelInstance.worker_id,
+                ModelInstance.computed_resource_claim,
+                ModelInstance.gpu_type,
+                ModelInstance.gpu_indexes,
+                ModelInstance.role,
+                ModelInstance.deleted_at,
+                ModelInstance.distributed_servers,
+            )
+        )
+    )
+    async with async_session() as session:
+        rows = (await session.exec(statement)).all()
+    return compute_workers_allocated(rows, worker_ids)
+
+
+async def _fill_model_allocations(
+    entries: Dict[int, _AllocationEntry], worker_ids: List[int]
+) -> None:
+    async with AsyncExitStack() as stack:
+        missing = []
+        # Overlapping pages and single-worker reads share locks in ID order.
+        for worker_id in sorted(worker_ids):
+            entry = entries[worker_id]
+            await stack.enter_async_context(entry.lock)
+            if entry.value is None:
+                missing.append(worker_id)
+        if not missing:
+            return
+
+        values = await _query_model_allocations(missing)
+        for worker_id, value in values.items():
+            entries[worker_id].value = value
+
+
+async def _get_model_workers_allocated(
+    worker_ids: Iterable[int], *, allow_partial: bool = False
+) -> Dict[int, Allocated]:
+    entries = await _allocation_entries(worker_ids)
+    missing = [wid for wid, entry in entries.items() if entry.value is None]
+    for start in range(0, len(missing), _ALLOCATION_BATCH_SIZE):
+        batch = missing[start : start + _ALLOCATION_BATCH_SIZE]
+        try:
+            await _fill_model_allocations(entries, batch)
+        except Exception:
+            if not allow_partial:
+                raise
+            logger.exception("Could not read allocations for %d workers", len(batch))
+    return {
+        wid: entry.value for wid, entry in entries.items() if entry.value is not None
+    }
+
+
+async def _get_model_worker_allocated(worker_id: int) -> Allocated:
+    # Watch events only need one worker. Avoid a batch and its lock on a hit.
+    entry = await _model_cache.get_from_cache(_cache_key_for(worker_id))
+    if entry is not None:
+        if entry.value is not None:
+            return entry.value
+        async with entry.lock:
+            if entry.value is not None:
+                return entry.value
+    return (await _get_model_workers_allocated([worker_id]))[worker_id]
 
 
 @locked_cached(key=CACHE_RAM_KEY)
@@ -130,6 +212,14 @@ async def get_worker_vram_allocated(worker_id: int) -> Dict[int, int]:
     return dict((await _get_model_worker_allocated(worker_id)).vram)
 
 
+async def get_workers_vram_allocated(
+    worker_ids: Iterable[int],
+) -> Dict[int, Dict[int, int]]:
+    """Return VRAM by worker and device without reading cache-service RAM."""
+    models = await _get_model_workers_allocated(worker_ids)
+    return {wid: dict(model.vram) for wid, model in models.items()}
+
+
 async def get_worker_allocated(worker_id: int) -> Allocated:
     """Combine cached model allocations with committed cache reservations."""
     model_allocated = await _get_model_worker_allocated(worker_id)
@@ -147,23 +237,18 @@ async def get_workers_allocated(worker_ids: Iterable[int]) -> Dict[int, Allocate
     Workers whose model allocations cannot be read are omitted, so callers can
     conservatively report their capacity as unavailable.
     """
-    worker_ids = list(set(worker_ids))
-    if not worker_ids:
+    models = await _get_model_workers_allocated(worker_ids, allow_partial=True)
+    if not models:
         return {}
     cache_ram = await _get_cache_workers_ram()
-    allocated = {}
-    for worker_id in worker_ids:
-        try:
-            model_allocated = await _get_model_worker_allocated(worker_id)
-        except Exception:
-            logger.exception("Could not read allocation for worker %s", worker_id)
-            continue
-        allocated[worker_id] = Allocated(
-            ram=model_allocated.ram + cache_ram.get(worker_id, 0),
-            vram=dict(model_allocated.vram),
-            cpu_millicores=model_allocated.cpu_millicores,
+    return {
+        wid: Allocated(
+            ram=model.ram + cache_ram.get(wid, 0),
+            vram=dict(model.vram),
+            cpu_millicores=model.cpu_millicores,
         )
-    return allocated
+        for wid, model in models.items()
+    }
 
 
 async def invalidate_workers_allocated(instances: Iterable[ModelInstance]) -> None:

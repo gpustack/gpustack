@@ -1,6 +1,7 @@
 import pytest
 import logging
 import re
+import copy
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
@@ -22,6 +23,8 @@ from gpustack.api.auth import (
     GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
+    GATEWAY_HOP_HEADER,
+    GATEWAY_REQUEST_PRIORITY_HEADER,
 )
 from gpustack.gateway import (
     ai_statistics_override,
@@ -68,6 +71,9 @@ def make_cfg(
         name: GatewayPluginEntry.model_validate(entry)
         for name, entry in (gateway_plugin or {}).items()
     }
+    cfg.get_namespace.return_value = "higress-system"
+    cfg.gateway_namespace = "higress-system"
+    cfg.get_derived_gateway_hop_marker.return_value = "gateway-hop-marker"
     return cfg
 
 
@@ -413,6 +419,9 @@ class TestTransformerPlugin:
         cfg = MagicMock()
         cfg.gateway_plugin = {}
         cfg.gateway_plugin_server_url = "http://127.0.0.1"
+        cfg.get_namespace.return_value = "higress-system"
+        cfg.gateway_namespace = "higress-system"
+        cfg.get_derived_gateway_hop_marker.return_value = "gateway-hop-marker"
         _, spec = transformer_plugin(cfg=cfg)
         return spec
 
@@ -447,7 +456,61 @@ class TestTransformerPlugin:
             GATEWAY_AUTH_TOKEN_HEADER,
             GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
             GATEWAY_ASSERTED_KEY_REF_HEADER,
+            GATEWAY_REQUEST_PRIORITY_HEADER,
+            GATEWAY_HOP_HEADER,
         } <= removed
+
+    @pytest.mark.parametrize(
+        ("gateway_mode", "namespace", "gateway_namespace", "expected_ingress"),
+        [
+            (
+                GatewayModeEnum.embedded,
+                "higress-system",
+                "higress-system",
+                "gpustack",
+            ),
+            (
+                GatewayModeEnum.external,
+                "higress-system",
+                "higress-system",
+                "gpustack",
+            ),
+            (
+                GatewayModeEnum.incluster,
+                "gpustack-system",
+                "higress-system",
+                "gpustack-system/gpustack",
+            ),
+        ],
+    )
+    def test_adds_hop_marker_only_on_the_mirror_ingress(
+        self, gateway_mode, namespace, gateway_namespace, expected_ingress
+    ):
+        cfg = make_cfg("http://127.0.0.1", gateway_mode=gateway_mode)
+        cfg.get_namespace.return_value = namespace
+        cfg.gateway_namespace = gateway_namespace
+
+        _, spec = transformer_plugin(cfg=cfg)
+
+        default_rules = spec.defaultConfig["reqRules"]
+        assert not any(
+            rule["operate"] == "add"
+            and any(
+                header.get("key") == GATEWAY_HOP_HEADER for header in rule["headers"]
+            )
+            for rule in default_rules
+        )
+        (mirror_rule,) = spec.matchRules
+        assert mirror_rule.ingress == [expected_ingress]
+        assert mirror_rule.configDisable is False
+        scoped_rules = mirror_rule.config["reqRules"]
+        assert scoped_rules[:-1] == default_rules
+        assert scoped_rules[:-1] is not default_rules
+        assert scoped_rules[-1] == {
+            "operate": "add",
+            "headers": [{"key": GATEWAY_HOP_HEADER, "value": "gateway-hop-marker"}],
+        }
+        assert copy.deepcopy(default_rules) == spec.defaultConfig["reqRules"]
 
     def test_runs_before_ext_auth(self):
         # Higress runs higher priority first within a phase, so removal must

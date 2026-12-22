@@ -19,6 +19,7 @@ from gpustack.schemas.models import (
     ModelUpdate,
     DisaggregationSpec,
     PDRevisionState,
+    RoleSpec,
     GPUSelector,
     GPUTypeSelector,
     LoraListEntry,
@@ -514,6 +515,99 @@ async def test_sparse_pause_update_persists_derived_replicas(
     await routes._apply_model_update(session, ctx, model, incoming)
     assert 'replicas' in incoming.model_fields_set
     assert updates[-1]['replicas'] == model.replicas == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case,scheduled,policy,error",
+    [
+        ("dpa", False, "strict", "0.5.22"),
+        ("dpa", True, None, "0.5.22"),
+        ("diffusion", False, None, "0.5.5"),
+        ("diffusion", True, "strict", "0.5.5"),
+        ("pd", False, "strict", "different dtype"),
+        ("legacy", False, "strict", "different context lengths"),
+    ],
+)
+async def test_stop_after_engine_policy_tightens(
+    unavailable_placement, config, monkeypatch, case, scheduled, policy, error
+):
+    session, ctx, updates, _, _ = unavailable_placement
+    pd = case in ("pd", "legacy")
+    model = deployment(
+        backend="vLLM" if pd else "SGLang",
+        replicas=1,
+        scaling_schedule=schedule() if scheduled else None,
+    )
+    if pd:
+        model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+        prefill, decode = "--dtype=float16", "--dtype=bfloat16"
+        if case == "legacy":
+            model.env = {"GPUSTACK_SKIP_MODEL_EVALUATION": "1"}
+            prefill, decode = "--max-model-len=4096", "--max-model-len=2048"
+        model.roles = [
+            RoleSpec(name="prefill", backend_parameters=[prefill]),
+            RoleSpec(name="decode", backend_parameters=[decode]),
+        ]
+        model.pd_revision_state = PDRevisionState(
+            running_revision_id=1, execution_id="pd"
+        )
+    elif case == "diffusion":
+        model.categories = ["image"]
+        model.backend_version = "0.5.4"
+    else:
+        model.backend_version = "0.5.21"
+        model.backend_parameters = ["--attn-dp-size=2"]
+    latest = ModelRevision(
+        id=1,
+        model_id=model.id,
+        revision=1,
+        spec=deployment_spec(model),
+        plan={"recipe_revision": 1} if pd else None,
+    )
+    monkeypatch.setattr(routes, "lock_model", AsyncMock(return_value=model))
+    monkeypatch.setattr(routes, "ensure_baseline", AsyncMock(return_value=latest))
+    record = AsyncMock(return_value=latest)
+    monkeypatch.setattr(routes, "record_update", record)
+    monkeypatch.setattr(
+        config, "scheduler_validation", None if case == "legacy" else "warn"
+    )
+    warnings = []
+    await validate_model_in(
+        session,
+        edit(model),
+        stored=model,
+        plan_verified=bool(latest.plan),
+        validation_warnings=warnings,
+    )
+    if case != "legacy":
+        assert any(error in warning for warning in warnings)
+    monkeypatch.setattr(config, "scheduler_validation", policy)
+    values = {**ModelPublic.model_validate(model).model_dump(), "replicas": 0}
+    if scheduled:
+        values["scaling_schedule"] = schedule(paused=True)
+    edited = ModelUpdate.model_validate(values)
+    edited.backend_parameters = [*(model.backend_parameters or []), "--tp=2"]
+    with pytest.raises(BadRequestException) as exc:
+        await routes.update_model(session, ctx, model.id, edited)
+    assert error in exc.value.message
+    assert not updates
+    await routes.update_model(
+        session, ctx, model.id, ModelUpdate.model_validate(values)
+    )
+    assert model.replicas == 0
+    if scheduled:
+        assert model.scaling_schedule.paused
+    if latest.plan:
+        assert record.await_args.kwargs["plan"] == latest.plan
+
+    resume = (
+        {"scaling_schedule": schedule(paused=False)} if scheduled else {"replicas": 1}
+    )
+    with pytest.raises(BadRequestException) as exc:
+        await routes.update_model(session, ctx, model.id, edit(model, **resume))
+    assert error in exc.value.message
+    assert model.replicas == 0
 
 
 @pytest.mark.asyncio

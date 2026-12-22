@@ -18,9 +18,22 @@ from gpustack.schemas.models import (
     Model,
     ModelUpdate,
     ModelCreate,
+    RequestPriorityModeEnum,
     SourceEnum,
 )
 from gpustack.server.deps import get_session, get_tenant_context
+
+
+@pytest.fixture(autouse=True)
+def no_seeded_run_commands(monkeypatch):
+    """The commands the backend versions seed are a database read; here the
+    deployment's own words are all the gateway reads, as where none is
+    loaded."""
+
+    async def none(session, model, owner_principal_id=None, *, cached=True):
+        return {}
+
+    monkeypatch.setattr(models_routes, "load_model_backend_seeds", none)
 
 
 @pytest.mark.asyncio
@@ -888,3 +901,121 @@ async def test_stored_count_only_gpu_selector_allows_sparse_updates_and_rejects_
     with pytest.raises(BadRequestException) as exc_info:
         await models.validate_model_in(MagicMock(), changed, stored=stored)
     assert "gpu_selector.gpu_ids" in exc_info.value.message
+
+
+def _priority_spec(**values) -> dict:
+    return {
+        "name": "prio",
+        "source": "huggingface",
+        "huggingface_repo_id": "org/moe",
+        **values,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend, parameters, mode",
+    [
+        # vLLM reads the lower value as the more urgent one, SGLang the higher.
+        ("vLLM", ["--scheduling-policy", "priority"], "INCREASE"),
+        ("SGLang", ["--enable-priority-scheduling"], "DECREASE"),
+        # No translation exists for an engine the gateway cannot name.
+        ("custom", [], "AUTO"),
+        # An inverted SGLang reads a priority the other way round: AUTO
+        # follows it, the direction it does not read is refused.
+        ("SGLang", ["--schedule-low-priority-values-first"], "INCREASE"),
+    ],
+)
+async def test_a_request_priority_mode_no_parameter_would_put_right_is_rejected(
+    monkeypatch, backend, parameters, mode
+):
+    monkeypatch.setattr(models, "validate_pd_config", AsyncMock())
+    model = ModelCreate(
+        backend=backend,
+        backend_parameters=parameters,
+        request_priority_mode=mode,
+        **{k: v for k, v in _priority_spec().items()},
+    )
+
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), model)
+    assert "request_priority_mode" in error.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend, mode",
+    [
+        ("vLLM", "AUTO"),
+        ("vLLM", "DECREASE"),
+        ("SGLang", "AUTO"),
+        ("SGLang", "INCREASE"),
+        # OFF translates nothing, so it fits every engine.
+        ("vLLM", "OFF"),
+        ("custom", "OFF"),
+    ],
+)
+async def test_a_request_priority_mode_the_engine_reads_is_accepted(
+    monkeypatch, backend, mode
+):
+    """Accepted though the engine is not started on priority scheduling yet:
+    that parameter is the operator's to add afterwards, and the gateway says
+    so in its log rather than the request being refused."""
+    monkeypatch.setattr(models, "validate_pd_config", AsyncMock())
+    model = ModelCreate(
+        backend=backend,
+        request_priority_mode=mode,
+        **{k: v for k, v in _priority_spec().items()},
+    )
+
+    await models.validate_model_in(MagicMock(), model)
+
+
+@pytest.mark.asyncio
+async def test_a_sparse_update_is_judged_against_the_stored_mode(monkeypatch):
+    """An update that omits the mode inherits the stored one, so what it does
+    change -- here, the engine's direction -- is judged against that."""
+    monkeypatch.setattr(models, "validate_pd_config", AsyncMock())
+    inverted = _priority_spec(
+        backend_parameters=["--schedule-low-priority-values-first"]
+    )
+
+    async def judged(mode):
+        stored = Model(
+            id=1,
+            backend="SGLang",
+            request_priority_mode=mode,
+            **_priority_spec(),
+        )
+        await models.validate_model_in(
+            MagicMock(), ModelUpdate.model_validate(inverted), stored=stored
+        )
+
+    # INCREASE stored: the update makes the engine read the other way.
+    with pytest.raises(BadRequestException):
+        await judged(RequestPriorityModeEnum.INCREASE)
+    # AUTO stored: it follows the engine, so the update is fine.
+    await judged(RequestPriorityModeEnum.AUTO)
+
+    left_alone = ModelUpdate.model_validate(
+        {**inverted, "request_priority_mode": "OFF"}
+    )
+    await models.validate_model_in(MagicMock(), left_alone, stored=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend, mode", [("vLLM", "AUTO"), ("SGLang", "AUTO")])
+async def test_the_seeded_commands_are_read_in_the_callers_scope_with_families_preloaded(
+    monkeypatch, backend, mode
+):
+    """The import path preloads the backend families, which used to leave the
+    owner unresolved for the seeded commands' scope; a priority deployment
+    must validate there as it does on the plain path."""
+    monkeypatch.setattr(models, "validate_pd_config", AsyncMock())
+    model = ModelCreate(
+        backend=backend,
+        request_priority_mode=mode,
+        **{k: v for k, v in _priority_spec().items()},
+    )
+
+    await models.validate_model_in(MagicMock(), model, backend_families={})

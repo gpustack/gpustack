@@ -120,7 +120,9 @@ Tempo removes expired blocks during periodic cleanup. Retention controls block a
 
 Estimate the space for retained blocks by multiplying the ingested trace rate by the average on-disk block bytes per trace and the retention duration in seconds. For a worked example, assume 10 requests per second, 100% sampling, one trace per sampled request, and 1,000 on-disk block bytes per trace. That gives about 864 MB of blocks per day, or 6.05 GB over seven days. Adding an illustrative 50% headroom brings the estimate to about 9.1 GB. Measure block bytes per trace and peak space for WAL, compaction, and pending deletions under a representative workload to size the volume and its headroom.
 
-The `Request Tracing` tab in deployment details initially searches the last 24 hours. Viewing traces requires the organization Owner role or platform administrator access. GPUStack applies the same model visibility rules as deployment metrics. Page through the results or paste the Request ID or Trace ID as it appears in GPUStack or Tempo. When log export is configured, copy the Request ID from the request detail and search for it in your log backend. For external Tempo, set the query endpoint using `GPUSTACK_TRACE_QUERY_URL` or `tracing.queryURL`.
+The `Request Tracing` tab in deployment details initially searches the last 24 hours. Viewing traces requires the organization Owner role or platform administrator access. GPUStack applies the same model visibility rules as deployment metrics. Page through the results or paste the Request ID or Trace ID as it appears in GPUStack or Tempo. A 503 response from a single-model route, where every target points to the same model, appears here as an error without engine metrics. When log export is configured, copy the Request ID from the request detail and search for it in your log backend. For external Tempo, set the query endpoint using `GPUSTACK_TRACE_QUERY_URL` or `tracing.queryURL`.
+
+The default **Platform requests** scope shows one row per model entry. A fallback can appear under both models. Choose **Router calls** or **Engine calls** to inspect individual downstream calls, including separate prefill and decode executions. HTTP status filters apply to platform and Router requests. A stream that disconnects after receiving HTTP 200 can match both **2xx** and **Disconnected**. Open the row to check the final outcome, retries and engine timings.
 
 When using external Tempo, give each GPUStack installation its own Tempo instance or tenant. If multiple installations use one Tempo cluster, configure their ingest and query endpoints to select the tenant assigned to each installation. Model IDs are local to GPUStack, so sharing a tenant can expose requests from another installation with the same model ID.
 
@@ -161,7 +163,7 @@ Changing `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` does not disable mutual TL
 
 The bundled Higress gateway writes JSON access logs by default. To change its format, set `higress-core.meshConfig.accessLogEncoding` and `higress-core.meshConfig.accessLogFormat` in the Helm values.
 
-The Tempo and Alloy images use `global.hub`, which defaults to `docker.io`. For private mirrors, keep the `grafana/tempo` and `grafana/alloy` repository paths.
+The Tempo and Alloy images use `global.hub`, which defaults to `docker.io`. For private mirrors, keep the `gpustack/mirrored-tempo` and `gpustack/mirrored-alloy` repository paths.
 
 The Chart runs Tempo separately from the Server Pods and mounts an `emptyDir` at `/var/tempo` by default. Replacing the Tempo Pod discards traces stored on this volume. To persist traces across Pod replacements, set `tracing.tempo.existingClaim` to an existing PVC in the release namespace. The volume must be writable by UID or group `10001`. To change block retention, set `tracing.tempo.retention` and upgrade the release. An empty or invalid retention value uses `168h`.
 
@@ -370,6 +372,11 @@ These metrics are mapped from various runtime engines (vLLM, SGLang, MindIE) as 
 | gpustack:model_instance_status              | Gauge | Status of each model instance (with state label).             |
 | gpustack:model_instance_restart_count       | Gauge | Model instance restart count.                                 |
 | gpustack:model_instance_latest_restart_time | Gauge | Model instance latest restart time as Unix timestamp seconds. |
+| gpustack:server_gc_full_duration_seconds    | Histogram | Duration of full (generation 2) garbage collections in seconds. |
+
+On large clusters, frequent full collections can delay API requests. With server metrics enabled, use `100 * rate(gpustack:server_gc_full_duration_seconds_sum[15m])` to estimate the percentage of time each server spends in full collections. Compare it with request latency and process RSS.
+
+By default, the server keeps Python's GC thresholds. To test less frequent full collections, set [`GPUSTACK_SERVER_GC_THRESHOLD2=500`](../environment-variables.md#server-garbage-collection) on the server and restart it. The `2` in `threshold2` refers to Python's oldest generation. Python checks how many generation 1 collections have run since the last full collection, along with other [GC conditions](https://docs.python.org/3.11/library/gc.html#gc.set_threshold). Workers keep their own thresholds. A higher value can retain unreachable objects longer and increase memory use. It does not limit the duration of a single collection. Remove the variable and restart the server to revert.
 
 ### Event Bus Metrics
 

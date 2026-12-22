@@ -22,6 +22,8 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from gpustack.utils.command import is_parameter_key, safe_split
 
+MAINTAINED_RECIPE_SOURCE = "gpustack-recipes"
+
 # The fields that decide a model's shape. A fine-tune keeps all of them, a
 # different size of the same family changes at least one.
 FINGERPRINT_FIELDS = (

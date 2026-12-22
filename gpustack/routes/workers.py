@@ -75,6 +75,7 @@ from gpustack.schemas.clusters import (
     Credential,
     ClusterStateEnum,
 )
+from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.config import (
@@ -91,6 +92,7 @@ from gpustack.security import (
     API_KEY_PREFIX,
 )
 from gpustack.server.services import ClusterService, WorkerService
+from gpustack.server.worker_tunnel import publish_worker_tunnel_release
 from gpustack.cloud_providers.common import key_bytes_to_openssh_pem
 from gpustack.utils.grafana import resolve_grafana_base_url
 from gpustack.utils.labels import LabelFilter
@@ -254,7 +256,7 @@ async def get_workers(
     search: str = None,
     uuid: str = None,
     me: Optional[bool] = None,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
     label: Annotated[
         Optional[
             List[Annotated[str, StringConstraints(pattern=r"^$|^[^=]+=[\s\S]*$")]]
@@ -351,7 +353,7 @@ async def get_workers(
 async def get_worker_label_options(
     ctx: TenantContextDep,
     session: SessionDep,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
 ) -> List[WorkerLabelOption]:
     """Return existing label keys and values for the worker filter dropdown.
 
@@ -1171,11 +1173,28 @@ async def delete_worker(
     # Free them now, or a re-registered worker on the same address is rejected
     # as a foreign claim until the server restarts.
     handler = getattr(request.app.state, "message_server_handler", None)
-    try:
-        if handler is not None:
-            await handler.release_client(uuid.UUID(worker_uuid))
-    except Exception as e:
-        logger.error(f"Failed to release tunnel claims for worker {worker_uuid}: {e}")
+    if handler is not None:
+        if not worker_uuid:
+            logger.warning(
+                f"Skipping tunnel claim release for deleted worker {id}: "
+                "worker has no worker_uuid"
+            )
+        else:
+            # Tell every replica first: the tunnel may be held by another
+            # one, which only learns of the delete through the bus.
+            try:
+                await publish_worker_tunnel_release(worker_uuid)
+            except Exception as e:
+                logger.error(
+                    f"Failed to announce tunnel release for worker "
+                    f"{worker_uuid}: {e}"
+                )
+            try:
+                await handler.force_release(uuid.UUID(worker_uuid))
+            except Exception as e:
+                logger.error(
+                    f"Failed to release tunnel claims for worker {worker_uuid}: {e}"
+                )
 
 
 async def create_worker_status(user: CurrentUserDep, input: WorkerStatusStored):

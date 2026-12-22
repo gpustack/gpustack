@@ -6,17 +6,25 @@ consumed inside the patch scope: past the first answer a single stream needs
 for its length, it only talks to the workers once iterated.
 """
 
+import asyncio
 import contextlib
 import io
+import json
 import sys
 import zipfile
 from types import SimpleNamespace
 from typing import Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
-from fastapi import HTTPException
+import pytest_asyncio
+from fastapi import FastAPI, HTTPException
 
+from gpustack.api.exceptions import register_handlers
+from gpustack.api.tenant import get_tenant_context
+from gpustack.routes import model_instances
+from gpustack.routes.worker import logs as worker_logs
 from gpustack.routes.model_instances import (
     _worker_log_chunks,
     _worker_log_download,
@@ -148,7 +156,7 @@ async def _serve_logs(instance, *, follow, chunks, status_code=200, consume=True
         patch(f"{MODULE}.fetch_model_instance", AsyncMock(return_value=instance)),
         patch(
             f"{MODULE}.fetch_worker",
-            AsyncMock(return_value=SimpleNamespace(id=1, name="worker-a")),
+            AsyncMock(return_value=_target(1, "worker-a")[2]),
         ),
         patch(f"{MODULE}.stream_to_worker", fake_stream),
     ):
@@ -270,7 +278,9 @@ class _FakeWorkerResponse:
         return b"".join(self._chunks)
 
 
-async def _serve_logs_for_real(instance, *, chunks, status_code=200):
+async def _serve_logs_for_real(
+    instance, *, chunks, status_code=200, headers=None, restart_count=None, options=None
+):
     """Run the endpoint over the real stream_to_worker, faking only the HTTP hop.
 
     The guarantee under test lives inside stream_to_worker, so a test that
@@ -279,24 +289,591 @@ async def _serve_logs_for_real(instance, *, chunks, status_code=200):
 
     @contextlib.asynccontextmanager
     async def fake_request(**_kwargs):
-        yield _FakeWorkerResponse(status_code, chunks)
+        response = _FakeWorkerResponse(status_code, chunks)
+        response.headers.update(headers or {})
+        yield response
 
     with (
         patch(f"{MODULE}.async_session", _fake_async_session),
         patch(f"{MODULE}.fetch_model_instance", AsyncMock(return_value=instance)),
         patch(
             f"{MODULE}.fetch_worker",
-            AsyncMock(return_value=SimpleNamespace(id=1, name="worker-a")),
+            AsyncMock(return_value=_target(1, "worker-a")[2]),
         ),
         patch.object(worker_request, "_request_to_worker", fake_request),
     ):
+        request = MagicMock()
+        request.app.state.server_config.log_stream_timeout_seconds = 1800
         response = await get_serving_logs(
-            request=MagicMock(),
+            request=request,
             ctx=MagicMock(),
             id=7,
-            log_options=LogOptions(tail=-1, follow=False),
+            log_options=options or LogOptions(),
+            restart_count=restart_count,
         )
         return await _send_asgi(response)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options", [LogOptions(tail=1), LogOptions(follow=True), LogOptions(offset=0)]
+)
+@pytest.mark.parametrize("headers", [{}, {"x-log-restart-count": "1"}])
+async def test_explicit_round_rejects_unconfirmed_success(options, headers):
+    instance = _instance()
+    instance.restart_count = 1
+    status, body = await _serve_logs_for_real(
+        instance,
+        chunks=[b"wrong round\n"],
+        restart_count=0,
+        headers=headers,
+        options=options,
+    )
+    assert status == 502
+    assert json.loads(body)["code"] == 502
+    assert b"wrong round" not in body
+
+
+@pytest_asyncio.fixture
+async def log_viewer(monkeypatch):
+    from gpustack.schemas.models import DistributedServers
+
+    instance = _instance()
+    instance.distributed_servers = DistributedServers(
+        subordinate_workers=[dict(worker_id=2)]
+    )
+    targets = [_target(1, "main"), _target(2, "follower")]
+    app = FastAPI()
+    app.include_router(model_instances.router, prefix="/v2/model-instances")
+    register_handlers(app)
+    app.dependency_overrides[get_tenant_context] = lambda: MagicMock()
+    app.state.server_config = SimpleNamespace(log_stream_timeout_seconds=1800)
+    app.state.http_client = app.state.http_client_no_proxy = None
+    monkeypatch.setattr(model_instances, "async_session", _fake_async_session)
+    monkeypatch.setattr(
+        model_instances, "fetch_model_instance", AsyncMock(return_value=instance)
+    )
+    monkeypatch.setattr(
+        model_instances,
+        "fetch_worker",
+        AsyncMock(side_effect=lambda _, wid: targets[wid - 1][2]),
+    )
+    monkeypatch.setattr(
+        model_instances,
+        "resolve_instance_log_worker_targets",
+        AsyncMock(return_value=targets),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app),
+        base_url="http://server/v2/model-instances/7/",
+    ) as client:
+        yield client, instance
+
+
+@pytest.fixture
+def follower_logs(tmp_path, monkeypatch):
+    return _mount_log_worker(tmp_path, monkeypatch, 2)
+
+
+def _mount_log_worker(tmp_path, monkeypatch, worker_id):
+    app = FastAPI()
+    app.state.config = SimpleNamespace(log_dir=tmp_path)
+    app.state.serve_manager = SimpleNamespace(_worker_id=worker_id)
+    app.include_router(worker_logs.router)
+    register_handlers(app)
+
+    @contextlib.asynccontextmanager
+    async def worker_request_context(**kwargs):
+        assert kwargs["worker"].id == worker_id
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app), base_url="http://worker"
+        ) as client:
+            result = await client.get(kwargs["path"], params=kwargs["params"])
+        response = _FakeWorkerResponse(result.status_code, [result.content])
+        response.headers = dict(result.headers)
+        yield response
+
+    monkeypatch.setattr(worker_request, "_request_to_worker", worker_request_context)
+    directory = tmp_path / "serve"
+    directory.mkdir()
+    return directory
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [0, 1])
+async def test_absolute_selection_through_worker_http_and_server_stream(
+    follower_logs, restart, log_viewer
+):
+    client, instance = log_viewer
+    instance.restart_count = 1
+    params = dict(worker_id=2, container_name="ray-head", restart_count=restart)
+    response = await client.get("logs", params=dict(params, follow=True))
+    assert response.status_code == 404
+    assert response.json()["details"]["code"] == (
+        "logs_not_ready" if restart else "historical_logs_unavailable"
+    )
+    for n in (0, 1):
+        (follower_logs / f"7.container.ray-head.{n}.log").write_text(f"round {n}\n")
+    for options in (dict(tail=1), dict(offset=0, limit=1)):
+        response = await client.get("logs", params={**params, **options})
+        assert response.status_code == 200
+        assert response.headers["x-log-restart-count"] == str(restart)
+        assert response.content == f"round {restart}\n".encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", ["default", "absolute", "source"])
+@pytest.mark.parametrize(
+    "options", [dict(tail=1), dict(follow=True), dict(offset=0, limit=1)]
+)
+async def test_current_empty_log_is_retryable_until_first_write(
+    follower_logs, log_viewer, selection, options
+):
+    from gpustack.worker.log_sources import main_log_path, list_log_sources
+
+    client, instance = log_viewer
+    instance.state = ModelInstanceStateEnum.STARTING
+    path = main_log_path(follower_logs, instance.name, instance.id, 0)
+    path.parent.mkdir(parents=True)
+    path.touch()
+    params = dict(worker_id=2)
+    if selection == "source":
+        params["source"] = list_log_sources(follower_logs, 7, 2, 0)[0].descriptor.id
+    elif selection == "absolute":
+        params["restart_count"] = 0
+    response = await asyncio.wait_for(
+        client.get("logs", params={**params, **options}), 2
+    )
+    assert response.status_code == 404
+    assert response.json()["details"] == {"code": "logs_not_ready"}
+    path.write_bytes(b"starting\n")
+    response = await client.get("logs", params=dict(params, tail=1))
+    assert response.status_code == 200
+    assert response.content == b"starting\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_source", [False, True])
+@pytest.mark.parametrize(
+    "state",
+    [
+        ModelInstanceStateEnum.ERROR,
+        ModelInstanceStateEnum.UNREACHABLE,
+        ModelInstanceStateEnum.RUNNING,
+    ],
+)
+async def test_empty_terminal_or_historical_log_keeps_empty_page(
+    follower_logs, log_viewer, state, by_source
+):
+    from gpustack.worker.log_sources import main_log_path, list_log_sources
+
+    client, instance = log_viewer
+    instance.state = state
+    instance.restart_count = int(state == ModelInstanceStateEnum.RUNNING)
+    path = main_log_path(follower_logs, instance.name, 7, 0)
+    path.parent.mkdir(parents=True)
+    path.touch()
+    params = dict(worker_id=2)
+    if by_source:
+        params["source"] = list_log_sources(
+            follower_logs, 7, 2, instance.restart_count
+        )[0].descriptor.id
+    else:
+        params["restart_count"] = 0
+    response = await client.get("logs", params=dict(params, offset=0, limit=1))
+    assert response.status_code == 200 and response.content == b""
+    assert response.headers["x-log-total-lines"] == "0"
+    response = await asyncio.wait_for(
+        client.get("logs", params=dict(params, follow=True)), 2
+    )
+    assert response.status_code == 200 and response.content == b""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("main_exists", [False, True])
+async def test_preparation_can_read_download_before_startup_output(
+    follower_logs, log_viewer, main_exists
+):
+    from gpustack.worker.log_sources import list_log_sources, write_log_sources
+    from tests.utils.model import new_model_instance
+
+    client, instance = log_viewer
+    instance.state = ModelInstanceStateEnum.DOWNLOADING
+    instance.model_files = [SimpleNamespace(id=9, state="downloading")]
+    directory = write_log_sources(
+        follower_logs, new_model_instance(7, instance.name, 1, 2), 2
+    )
+    if main_exists:
+        (directory / "main.log").touch()
+    (follower_logs / "model_file_9.download.log").write_text("downloading\n")
+    preparation = next(
+        s.descriptor.id
+        for s in list_log_sources(follower_logs, 7, 2, 0)
+        if s.descriptor.kind == "preparation"
+    )
+    for params in (dict(source=preparation), dict(restart_count=0)):
+        response = await client.get("logs", params=dict(params, worker_id=2, tail=1))
+        assert response.status_code == 200
+        assert response.content == b"downloading\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expiration", ["restart", "delete"])
+async def test_unlisted_physical_source_cannot_identify_the_requested_round(
+    log_viewer, tmp_path, monkeypatch, expiration
+):
+    from gpustack.worker.log_sources import container_log_path
+
+    client, instance = log_viewer
+    instance.restart_count = 1
+    directory = _mount_log_worker(tmp_path, monkeypatch, 1)
+    monkeypatch.setattr(
+        model_instances,
+        "resolve_instance_log_worker_targets",
+        AsyncMock(return_value=[_target(1, "main")]),
+    )
+    old = container_log_path(directory, "model", 7, 0)
+    old.parent.mkdir(parents=True)
+    output = "".join(f"qa-round0-line{n:04d}\n" for n in range(1, 2106))
+    old.write_text(output)
+    current = container_log_path(directory, "model", 7, 1)
+    current.parent.mkdir()
+    current.write_text("round 1\n")
+    options = (await client.get("log-options")).json()
+    previous = next(r for r in options["workers"][0]["restarts"] if r["previous"])
+    source = previous["sources"][0]["id"]
+    params = dict(follow=False, limit=1, offset=0, source=source, tail=0, worker_id=1)
+    if expiration == "restart":
+        probe = await client.get("logs", params=params)
+        assert probe.status_code == 200
+        assert probe.headers["x-log-total-lines"] == "2105"
+        params.update(limit=1000)
+        page = await client.get("logs", params=dict(params, offset=2000))
+        assert page.status_code == 200
+        assert page.text.splitlines()[0] == "qa-round0-line2001"
+        instance.restart_count = 2
+        latest = container_log_path(directory, "model", 7, 2)
+        latest.parent.mkdir()
+        latest.write_text("round 2\n")
+    else:
+        old.unlink()
+
+    # No descriptor or manifest now ties the opaque selector to this instance.
+    with patch.object(model_instances, "stream_to_worker") as stream:
+        missing = await client.get("logs", params=params)
+        unknown = await client.get("logs", params=dict(params, source="unknown"))
+        assert missing.status_code == unknown.status_code == 404
+        assert (
+            missing.json()
+            == unknown.json()
+            == {
+                "code": 404,
+                "reason": "NotFound",
+                "message": "Log source is unavailable",
+            }
+        )
+        stream.assert_not_called()
+
+    if expiration == "restart":
+        assert old.read_text() == output
+    else:
+        assert not list(old.parent.iterdir())
+
+    params.pop("source")
+    numbered = await client.get("logs", params=dict(params, restart_count=0))
+    assert numbered.status_code == 404
+    assert numbered.json()["details"] == {"code": "historical_logs_unavailable"}
+
+
+@pytest.mark.asyncio
+async def test_historical_container_removed_during_page_planning(
+    follower_logs, log_viewer, monkeypatch
+):
+    client, instance = log_viewer
+    instance.restart_count = 1
+    selected = follower_logs / "7.container.a.0.log"
+    selected.write_text("old a\n")
+    (follower_logs / "7.container.b.0.log").write_text("old b\n")
+    plan = worker_logs.plan_line_window
+
+    def retire(*args):
+        selected.unlink()
+        return plan(*args)
+
+    monkeypatch.setattr(worker_logs, "plan_line_window", retire)
+    response = await client.get(
+        "logs", params=dict(worker_id=2, container_name="a", restart_count=0, offset=1)
+    )
+    assert response.status_code == 404
+    assert response.json()["details"] == {"code": "historical_logs_unavailable"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_source", [False, True])
+async def test_historical_page_keeps_the_exact_engine_after_cleanup(
+    follower_logs, log_viewer, by_source
+):
+    from gpustack.schemas.models import DistributedServers, ModelInstanceWorkload
+    from gpustack.worker.log_sources import (
+        list_log_sources,
+        write_log_sources,
+        engine_log_targets,
+    )
+    from tests.utils.model import new_model_instance_workload
+
+    client, instance = log_viewer
+    instance.distributed_servers = DistributedServers(
+        subordinate_workers=[dict(worker_id=2)],
+        workloads=[
+            ModelInstanceWorkload.model_validate(
+                new_model_instance_workload(
+                    name=f"engine-{rank}",
+                    worker_id=2,
+                    dp_rank_placements=[
+                        dict(
+                            dp_rank=rank,
+                            node_rank=0,
+                            gpu_indexes=[rank],
+                            api_port=40000 + rank,
+                        )
+                    ],
+                )
+            )
+            for rank in (0, 1)
+        ],
+    )
+    directory = write_log_sources(follower_logs, instance, 2)
+    container = engine_log_targets(instance, 2)[1][1]
+    selected = directory / f"container.{container}.log"
+    selected.write_text("one\ntwo\n")
+    (directory / "container.log").write_text("other engine\n")
+    instance.restart_count = 1
+    current = directory.parent / "1"
+    current.mkdir()
+    (current / selected.name).write_text("new round\n")
+    params = dict(worker_id=2, offset=1, limit=1)
+    if by_source:
+        params["source"] = next(
+            s.descriptor.id
+            for s in list_log_sources(follower_logs, 7, 2, 1)
+            if s.descriptor.previous and s.descriptor.container_name == container
+        )
+    else:
+        params.update(restart_count=0, container_name=container)
+    response = await client.get("logs", params=params)
+    assert response.status_code == 200
+    assert response.content == b"two\n"
+    assert response.headers["x-log-offset"] == "1"
+    assert response.headers["x-log-total-lines"] == "2"
+    eof = await client.get("logs", params=dict(params, offset=2))
+    assert eof.status_code == 200 and eof.content == b""
+    selected.unlink()
+    for offset in (1, 2):
+        missing = await client.get("logs", params=dict(params, offset=offset))
+        assert missing.status_code == 404
+        assert missing.json()["details"] == {"code": "historical_logs_unavailable"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [None, 0, 1])
+async def test_unassigned_visible_instance_reports_log_availability(restart):
+    from gpustack.api.exceptions import NotFoundException
+
+    instance = _instance()
+    instance.restart_count = 1
+    instance.worker_id = None
+    with (
+        patch(f"{MODULE}.async_session", _fake_async_session),
+        patch.object(
+            model_instances.ModelInstance,
+            "one_by_id_with_model_files",
+            AsyncMock(return_value=instance),
+        ),
+        patch(f"{MODULE}.assert_resource_visible") as visible,
+        pytest.raises(NotFoundException) as raised,
+    ):
+        await get_serving_logs(
+            MagicMock(), MagicMock(), 7, LogOptions(), restart_count=restart
+        )
+    visible.assert_called_once()
+    assert raised.value.details["code"] == (
+        "historical_logs_unavailable" if restart == 0 else "logs_not_ready"
+    )
+
+
+@pytest.mark.asyncio
+async def test_options_only_advertise_rounds_confirmed_by_each_worker(log_viewer):
+    client, _ = log_viewer
+    payloads = [
+        {"current_restart_count": 0, "restarts": [{"restart_count": 0}]},
+        {"restart_counts": [0]},
+    ]
+    with patch(
+        f"{MODULE}.request_to_worker",
+        AsyncMock(
+            side_effect=[
+                (SimpleNamespace(status=200), json.dumps(payload).encode())
+                for payload in payloads
+            ]
+        ),
+    ):
+        result = await client.get("log-options")
+    assert result.status_code == 200
+    assert [
+        (w["current_restart_count"], w["restarts"][0]["restart_count"])
+        for w in result.json()["workers"]
+    ] == [(0, 0), (None, None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selector", [{"source": "opaque"}, {"restart_count": 0}])
+@pytest.mark.parametrize(
+    "error,status,code",
+    [
+        (ConnectionRefusedError, 502, "worker_unreachable"),
+        (TimeoutError, 504, "worker_timeout"),
+    ],
+)
+async def test_log_viewer_connection_failures(
+    log_viewer, monkeypatch, selector, error, status, code
+):
+    client, _ = log_viewer
+
+    @contextlib.asynccontextmanager
+    async def disconnected(**kwargs):
+        assert kwargs["path"] == (
+            "serveLogOptions/7" if "source" in selector else "serveLogs/7"
+        )
+        raise error("private-host")
+        yield
+
+    monkeypatch.setattr(worker_request, "_request_to_worker", disconnected)
+    response = await client.get("logs", params=dict(worker_id=1, **selector))
+    assert response.status_code == status
+    assert response.json()["details"] == {"code": code}
+    assert "private-host" not in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params,status",
+    [
+        (dict(restart_count=-1), 422),
+        (dict(restart_count=1), 400),
+        (dict(restart_count=0, previous=True), 400),
+        (dict(restart_count=0, source="opaque", worker_id=1), 400),
+        (dict(restart_count=0, worker_id=3), 404),
+    ],
+)
+async def test_log_round_validation_precedes_worker_rpc(log_viewer, params, status):
+    client, _ = log_viewer
+    with patch.object(worker_request, "_request_to_worker") as rpc:
+        response = await client.get("logs", params=params)
+    assert response.status_code == status
+    rpc.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"worker_id": 2, "restart_count": 1},
+        {"worker_id": 2, "previous": True},
+        {"worker_id": 2, "source": "opaque"},
+    ],
+)
+async def test_log_viewer_rejects_cross_cluster_worker_before_rpc(log_viewer, params):
+    client, instance = log_viewer
+    instance.restart_count = 1
+    instance.cluster_id = 99
+    with (
+        patch(f"{MODULE}.fetch_serve_log_options_from_worker") as options,
+        patch(f"{MODULE}.stream_to_worker") as stream,
+    ):
+        response = await client.get("logs", params=params)
+    assert response.status_code == 404
+    assert response.json()["message"] == "Log Worker does not belong to this cluster"
+    options.assert_not_called()
+    stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params, live",
+    [
+        ({}, True),
+        ({"previous": True}, False),
+        ({"restart_count": 0}, False),
+        ({"restart_count": 1}, True),
+        ({"source": "current"}, True),
+        ({"source": "previous"}, False),
+    ],
+)
+async def test_log_viewer_uses_snapshot_timeout_for_history(
+    log_viewer, follower_logs, params, live
+):
+    from gpustack.worker.log_sources import list_log_sources, main_log_path
+
+    client, instance = log_viewer
+    instance.restart_count = 1
+    if "source" in params:
+        restart = 0 if params["source"] == "previous" else 1
+        path = main_log_path(follower_logs, instance.name, 7, restart)
+        path.parent.mkdir(parents=True)
+        path.write_text("output")
+        params = {"source": list_log_sources(follower_logs, 7, 2, 1)[0].descriptor.id}
+
+    async def stream():
+        yield b"output", {"x-log-restart-count": str(params.get("restart_count"))}, 200
+
+    with patch(f"{MODULE}.stream_to_worker", return_value=stream()) as proxy:
+        response = await client.get(
+            "logs", params=dict(params, worker_id=2, follow=True)
+        )
+    assert response.status_code == 200
+    assert response.content == b"output"
+    captured = proxy.call_args.kwargs
+    assert captured["params"]["follow"] is live
+    assert captured["params"].get("check_log_readiness", False) is live
+    assert captured["timeout"] == worker_request.build_log_stream_timeout(live, 1800)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", ["previous", "absolute", "source"])
+async def test_historical_follow_does_not_bypass_range_validation(
+    log_viewer, follower_logs, selection
+):
+    from gpustack.worker.log_sources import list_log_sources, main_log_path
+
+    client, instance = log_viewer
+    instance.restart_count = 1
+    archive = main_log_path(follower_logs, instance.name, 7, 0)
+    archive.parent.mkdir(parents=True)
+    archive.write_text("old first\nold last\n")
+    params = dict(worker_id=2)
+    if selection == "source":
+        params["source"] = list_log_sources(follower_logs, 7, 2, 1)[0].descriptor.id
+    elif selection == "absolute":
+        params["restart_count"] = 0
+    else:
+        params["previous"] = True
+
+    invalid = await client.get("logs", params=dict(params, offset=0, follow=True))
+    assert invalid.status_code == 400
+    assert invalid.json()["message"] == "offset cannot be combined with tail or follow"
+
+    page = await client.get(
+        "logs", params=dict(params, offset=1, limit=1, follow=False)
+    )
+    assert page.status_code == 200
+    assert page.content == b"old last\n"
+    assert page.headers["x-log-total-lines"] == "2"
+    snapshot = await asyncio.wait_for(
+        client.get("logs", params=dict(params, follow=True)), 2
+    )
+    assert snapshot.status_code == 200
+    assert snapshot.content == archive.read_bytes()
 
 
 @pytest.mark.asyncio
@@ -1397,6 +1974,15 @@ async def test_hybrid_selected_logs_bind_worker_current_or_previous_generation(
             MagicMock(), instance, worker, 'opaque'
         )
         assert descriptor == source
+        source.available = False
+        with pytest.raises(NotFoundException) as raised:
+            await _resolve_visible_log_source(
+                MagicMock(), instance, worker, 'opaque', for_view=True
+            )
+        assert raised.value.details["code"] == (
+            "historical_logs_unavailable" if previous else "logs_not_ready"
+        )
+        source.available = True
         for changes in (
             {'worker_id': 9},
             {'restart_count': 0},
@@ -1404,7 +1990,8 @@ async def test_hybrid_selected_logs_bind_worker_current_or_previous_generation(
         ):
             invalid = source.model_copy(update=changes)
             payload.restarts[0].sources = [invalid]
-            with pytest.raises(NotFoundException):
+            with pytest.raises(NotFoundException) as hidden:
                 await _resolve_visible_log_source(
-                    MagicMock(), instance, worker, 'opaque'
+                    MagicMock(), instance, worker, 'opaque', for_view=True
                 )
+            assert hidden.value.details is None

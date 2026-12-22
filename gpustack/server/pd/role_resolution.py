@@ -1231,6 +1231,16 @@ def _select_catalog_router_image(
         if isinstance(exc, NoCompatibleRoleImage) and 'standalone' in str(exc):
             variant = 'no_standalone'
         elif isinstance(exc, NoCompatibleRoleImage):
+            # None leaves placement open. An empty set rules out every image
+            # because no eligible Router Worker supplied a supported platform.
+            if platforms is not None and not platforms:
+                raise PDRoleConflict(
+                    'worker_unconfirmed',
+                    'No ready Worker in this placement can run the Router. '
+                    'Check the Worker selector, Worker and Server versions, '
+                    'PD execution schema support and CPU architecture.',
+                    role.name,
+                ) from exc
             variant = 'no_compatible'
         else:
             variant = 'multiple'

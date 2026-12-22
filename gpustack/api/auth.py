@@ -7,6 +7,7 @@ import ipaddress
 import logging
 from fastapi import Depends, Request, WebSocket
 from starlette.datastructures import Headers
+from starlette.types import Scope
 from gpustack.config.config import Config, get_global_config
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.server.db import async_session
@@ -40,6 +41,7 @@ from gpustack.api.exceptions import (
 )
 from gpustack.schemas.api_keys import ApiKey, PermissionScope
 from gpustack.schemas.users import User
+from gpustack.schemas.workers import Worker
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.security import (
     JWTManager,
@@ -75,12 +77,18 @@ SSO_LOGIN_COOKIE_NAME = "gpustack_sso_login"
 SYSTEM_USER_PREFIX = "system/"
 SYSTEM_WORKER_USER_PREFIX = "system/worker/"
 GATEWAY_AUTH_TOKEN_HEADER = "X-GPUStack-Auth-Token"
+GATEWAY_HOP_HEADER = "X-GPUStack-Gateway-Hop"
 # Identity the gateway plugin says it has already verified locally, sent
 # *instead of* the credential. Both are request headers a client must never be
 # able to set: the transformer plugin strips them at priority 810, before
 # ext-auth injects the trusted values at 360 in the same AUTHN phase.
 GATEWAY_ASSERTED_ACCESS_KEY_HEADER = "X-GPUStack-Access-Key"
 GATEWAY_ASSERTED_KEY_REF_HEADER = "X-GPUStack-Key-Ref"
+# The inference request priority the server answers ``/token-auth`` with, for
+# a caller the gateway could not resolve from its own tables. The gateway
+# relays it to ai-proxy, which turns it into the engine's scheduling input.
+# Server-produced like the consumer: the gateway strips any client copy.
+GATEWAY_REQUEST_PRIORITY_HEADER = "X-GPUStack-Request-Priority"
 # The client connection the gateway plugin observed for this request, used to
 # bind an auth-cache marker to it. The server never derives this -- only the
 # plugin can read source.address -- so it embeds whatever the plugin sends at
@@ -144,6 +152,15 @@ def gateway_token_auth(
     cfg: Config = request.app.state.server_config
     if token != cfg.get_derived_gateway_token():
         raise UnauthorizedException(message="Invalid gateway token")
+
+
+def is_trusted_gateway_hop(scope: Scope, cfg: Config) -> bool:
+    """Return whether exactly one valid tracing-only hop marker is present."""
+    values = Headers(scope=scope).getlist(GATEWAY_HOP_HEADER)
+    if len(values) != 1 or not values[0]:
+        return False
+    expected = cfg.get_derived_gateway_hop_marker()
+    return hmac.compare_digest(values[0].encode("utf-8"), expected.encode("utf-8"))
 
 
 def client_ip_getter(request: Request) -> str:
@@ -1181,10 +1198,22 @@ class BearerTokenAuthenticator(WebsocketAuthenticator):
                 f"Authenticated user {user.id} with bearer token but it is not associated with any worker"
             )
             return False
-        if websocket.headers.get("x-client-id") != user.worker.worker_uuid:
+        # The principal and its worker come from a cache that outlives a
+        # change of the worker's address, so the worker row bound to the
+        # principal is read again: the tunnel may only claim the addresses
+        # the worker has now.
+        async with async_session() as session:
+            worker = await Worker.one_by_field(session, "system_principal_id", user.id)
+        if worker is None:
             logger.debug(
-                f"Authenticated worker {user.worker.id} with bearer token but client_id {websocket.headers.get('x-client-id')} does not match worker_uuid {user.worker.worker_uuid}"
+                f"Authenticated user {user.id} with bearer token but it is no longer bound to a worker"
+            )
+            return False
+        if websocket.headers.get("x-client-id") != worker.worker_uuid:
+            logger.debug(
+                f"Authenticated worker {worker.id} with bearer token but client_id {websocket.headers.get('x-client-id')} does not match worker_uuid {worker.worker_uuid}"
             )
             return False
         websocket.scope["user"] = user
+        websocket.scope["worker"] = worker
         return True

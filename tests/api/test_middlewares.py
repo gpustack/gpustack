@@ -9,7 +9,7 @@ usage flush batch.
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
 
 import pytest
@@ -22,7 +22,8 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from gpustack.api import middlewares
-from gpustack.api.auth import get_current_user
+from gpustack.api import auth
+from gpustack.api.auth import GATEWAY_HOP_HEADER, get_current_user
 from gpustack.api.exceptions import ForbiddenException, NotFoundException
 from gpustack.logging import _ApplicationLogFormatter
 from gpustack.schemas.config import GatewayModeEnum
@@ -379,22 +380,22 @@ def test_unhandled_inference_error_correlates_response_log_and_trace(
 @pytest.mark.parametrize(
     "log_endpoint", [None, "http://collector/v1/logs", "http://collector:4318"]
 )
-def test_inference_access_requires_native_observability(
+def test_inference_access_matches_observability_mode(
     config, gateway_mode, trace_endpoint, log_endpoint, monkeypatch, caplog
 ):
     monkeypatch.delenv("GPUSTACK_RUN_DIR", raising=False)
     origin = "https://client.example.com"
-    app = create_app(
-        config.model_copy(
-            update={
-                "gateway_mode": gateway_mode,
-                "enable_cors": True,
-                "allow_origins": [origin],
-                "trace_otlp_endpoint": trace_endpoint,
-                "log_otlp_endpoint": log_endpoint,
-            }
-        )
+    cfg = config.model_copy(
+        update={
+            "gateway_mode": gateway_mode,
+            "enable_cors": True,
+            "allow_origins": [origin],
+            "trace_otlp_endpoint": trace_endpoint,
+            "log_otlp_endpoint": log_endpoint,
+        }
     )
+    app = create_app(cfg)
+    app.state.server_config = cfg
 
     async def reject():
         raise HTTPException(status_code=401, detail="Authentication required")
@@ -408,16 +409,234 @@ def test_inference_access_requires_native_observability(
     assert response.status_code == 401
     assert response.headers["access-control-allow-origin"] == origin
     valid_logs = log_endpoint == "http://collector/v1/logs"
-    enabled = gateway_mode == GatewayModeEnum.disabled and bool(
+    native_enabled = gateway_mode == GatewayModeEnum.disabled and bool(
         trace_endpoint or valid_logs
     )
     exposed_headers = response.headers.get("access-control-expose-headers", "")
-    assert ("x-gpustack-request-id" in exposed_headers.lower()) is enabled
-    assert ("x-gpustack-request-id" in response.headers) is enabled
+    assert ("x-gpustack-request-id" in exposed_headers.lower()) is native_enabled
+    assert ("x-gpustack-request-id" in response.headers) is native_enabled
     assert Exception not in app.exception_handlers
     assert sum(r.name == "gpustack.inference.access" for r in caplog.records) == (
         gateway_mode == GatewayModeEnum.disabled and valid_logs
     )
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        (["valid-marker"], True),
+        (["wrong-marker"], False),
+        ([""], False),
+        ([], False),
+        (["valid-marker", "valid-marker"], False),
+    ],
+)
+def test_gateway_hop_marker_verifier(values, expected):
+    cfg = SimpleNamespace(get_derived_gateway_hop_marker=lambda: "valid-marker")
+    scope = {
+        "type": "http",
+        "headers": [
+            (GATEWAY_HOP_HEADER.lower().encode(), value.encode()) for value in values
+        ],
+    }
+
+    with patch.object(
+        auth.hmac, "compare_digest", wraps=auth.hmac.compare_digest
+    ) as compare:
+        assert auth.is_trusted_gateway_hop(scope, cfg) is expected
+
+    if len(values) == 1 and values[0]:
+        compare.assert_called_once_with(values[0].encode("utf-8"), b"valid-marker")
+    else:
+        compare.assert_not_called()
+
+
+@pytest.mark.parametrize("trusted", [False, True])
+def test_gateway_hop_marker_is_stripped_before_handler(trusted):
+    cfg = SimpleNamespace(get_derived_gateway_hop_marker=lambda: "valid-marker")
+    app = FastAPI()
+    app.state.server_config = cfg
+    app.add_middleware(
+        middlewares.InferenceAccessMiddleware,
+        paths={"/v1/chat/completions"},
+        gateway_downstream=True,
+    )
+    app.add_middleware(middlewares.GatewayHopMiddleware, cfg=cfg)
+
+    @app.post("/v1/chat/completions")
+    async def infer(request: Request):
+        return JSONResponse(
+            {
+                "hop": request.headers.get(GATEWAY_HOP_HEADER),
+                "traceparent": request.headers.get("traceparent"),
+                "request_id": request.headers.get("X-Request-Id"),
+            }
+        )
+
+    supplied_trace = f"00-{'a' * 32}-{'b' * 16}-01"
+    response = TestClient(app).post(
+        "/v1/chat/completions",
+        headers={
+            GATEWAY_HOP_HEADER: "valid-marker" if trusted else "wrong-marker",
+            "traceparent": supplied_trace,
+            "tracestate": "vendor=value",
+            "baggage": "private=value",
+            "X-Request-Id": "gateway-request-id",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["hop"] is None
+    assert response.json()["traceparent"] == (supplied_trace if trusted else None)
+    if trusted:
+        assert response.json()["request_id"] == "gateway-request-id"
+    if not trusted:
+        assert response.json()["request_id"] != "gateway-request-id"
+        assert UUID(response.json()["request_id"]).version == 4
+    assert "X-GPUStack-Request-Id" not in response.headers
+
+
+def test_inference_gateway_trust_defaults_false_without_boundary_state():
+    app = FastAPI()
+    app.add_middleware(
+        middlewares.InferenceAccessMiddleware,
+        paths={"/v1/chat/completions"},
+        gateway_downstream=True,
+    )
+
+    @app.post("/v1/chat/completions")
+    async def infer(request: Request):
+        return {
+            "traceparent": request.headers.get("traceparent"),
+            "request_id": request.headers.get("X-Request-Id"),
+        }
+
+    supplied_trace = f"00-{'a' * 32}-{'b' * 16}-01"
+    response = TestClient(app).post(
+        "/v1/chat/completions",
+        headers={
+            GATEWAY_HOP_HEADER: "valid-marker",
+            "traceparent": supplied_trace,
+            "X-Request-Id": "gateway-request-id",
+        },
+    )
+
+    assert response.json()["traceparent"] is None
+    assert response.json()["request_id"] != "gateway-request-id"
+    assert UUID(response.json()["request_id"]).version == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("values", "trusted"),
+    [
+        (["valid-marker"], True),
+        (["wrong-marker"], False),
+        ([""], False),
+        ([], False),
+        (["valid-marker", "valid-marker"], False),
+    ],
+)
+async def test_gateway_hop_middleware_sets_trust_and_removes_all_markers(
+    values, trusted
+):
+    observed = {}
+
+    async def handler(scope, receive, send):
+        observed.update(scope)
+
+    cfg = SimpleNamespace(get_derived_gateway_hop_marker=lambda: "valid-marker")
+    app = middlewares.GatewayHopMiddleware(handler, cfg=cfg)
+    scope = {
+        "type": "http",
+        "headers": [
+            (GATEWAY_HOP_HEADER.lower().encode(), value.encode()) for value in values
+        ],
+    }
+
+    await app(scope, AsyncMock(), AsyncMock())
+
+    assert observed["state"][middlewares.GATEWAY_HOP_TRUSTED_STATE] is trusted
+    assert GATEWAY_HOP_HEADER.lower().encode() not in {
+        name for name, _ in observed["headers"]
+    }
+
+
+@pytest.mark.asyncio
+async def test_gateway_hop_middleware_strips_websocket_scope():
+    observed = {}
+
+    async def handler(scope, receive, send):
+        observed.update(scope)
+
+    cfg = SimpleNamespace(get_derived_gateway_hop_marker=lambda: "valid-marker")
+    app = middlewares.GatewayHopMiddleware(handler, cfg=cfg)
+    scope = {
+        "type": "websocket",
+        "headers": [(GATEWAY_HOP_HEADER.lower().encode(), b"valid-marker")],
+    }
+
+    await app(scope, AsyncMock(), AsyncMock())
+
+    assert observed["state"][middlewares.GATEWAY_HOP_TRUSTED_STATE] is True
+    assert observed["headers"] == []
+
+
+@pytest.mark.parametrize(
+    "gateway_mode",
+    [
+        GatewayModeEnum.embedded,
+        GatewayModeEnum.incluster,
+        GatewayModeEnum.external,
+    ],
+)
+def test_gateway_hop_is_stripped_without_trace_export(config, gateway_mode):
+    cfg = config.model_copy(
+        update={"gateway_mode": gateway_mode, "trace_otlp_endpoint": None}
+    )
+    app = create_app(cfg)
+
+    async def echo(request: Request):
+        return {
+            "hop": request.headers.get(GATEWAY_HOP_HEADER),
+            "trusted": getattr(request.state, "gateway_hop_trusted", None),
+        }
+
+    app.add_api_route("/_test/gateway-hop", echo, methods=["GET"])
+    app.add_api_route("/v1/chat/completions", echo, methods=["POST"])
+    # Put the test inference handler before the product route with the same path.
+    app.router.routes.insert(0, app.router.routes.pop())
+
+    client = TestClient(app)
+    headers = {GATEWAY_HOP_HEADER: cfg.get_derived_gateway_hop_marker()}
+    get_response = client.get("/_test/gateway-hop", headers=headers)
+    post_response = client.post("/v1/chat/completions", headers=headers)
+
+    assert get_response.json() == {"hop": None, "trusted": True}
+    assert post_response.json() == {"hop": None, "trusted": True}
+
+
+def test_native_mode_leaves_gateway_hop_untouched(config):
+    cfg = config.model_copy(
+        update={
+            "gateway_mode": GatewayModeEnum.disabled,
+            "trace_otlp_endpoint": None,
+        }
+    )
+    app = create_app(cfg)
+
+    @app.get("/_test/gateway-hop")
+    async def echo(request: Request):
+        return {
+            "hop": request.headers.get(GATEWAY_HOP_HEADER),
+            "trusted": getattr(request.state, "gateway_hop_trusted", None),
+        }
+
+    response = TestClient(app).get(
+        "/_test/gateway-hop", headers={GATEWAY_HOP_HEADER: "client-value"}
+    )
+
+    assert response.json() == {"hop": "client-value", "trusted": None}
 
 
 @pytest.mark.asyncio
@@ -571,6 +790,47 @@ async def test_inference_errors_do_not_send_another_response(started, error):
         assert messages[1]["more_body"] is True
     else:
         assert messages == []
+
+
+@pytest.mark.asyncio
+async def test_gateway_inference_error_after_response_start(caplog):
+    messages = []
+
+    async def fail_mid_stream(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        raise RuntimeError("stream interrupted")
+
+    async def send(message):
+        messages.append(message)
+
+    app = middlewares.InferenceAccessMiddleware(
+        fail_mid_stream,
+        paths={"/v1/chat/completions"},
+        log_access=True,
+        gateway_downstream=True,
+    )
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "headers": [],
+        "app": SimpleNamespace(state=SimpleNamespace(inference_tracer=None)),
+    }
+    with caplog.at_level("INFO", logger="gpustack.inference.access"):
+        with pytest.raises(RuntimeError, match="stream interrupted"):
+            await app(scope, AsyncMock(), send)
+
+    assert [message["type"] for message in messages] == ["http.response.start"]
+    assert messages[0]["status"] == 200
+    assert middlewares.GPUSTACK_REQUEST_ID_HEADER.lower().encode() not in {
+        name.lower() for name, _ in messages[0]["headers"]
+    }
+    (record,) = [
+        record
+        for record in caplog.records
+        if record.name == "gpustack.inference.access"
+    ]
+    assert record.response_code == 200
 
 
 @pytest.mark.asyncio
@@ -1107,3 +1367,68 @@ async def test_model_usage_middleware_flushes_start_before_pathsend(monkeypatch)
         "http.response.pathsend",
     ]
     collect.assert_awaited_once()
+
+
+def _chat_chunk_line(content, *, finish_reason=None, usage=None):
+    chunk = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "m",
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"content": content},
+                "finish_reason": finish_reason,
+            }
+        ],
+    }
+    if usage is not None:
+        chunk["usage"] = usage
+    return f"data: {json.dumps(chunk)}\n\n".encode()
+
+
+async def _process_chat_chunk(raw):
+    from datetime import datetime, timezone
+
+    from openai.types.chat import ChatCompletionChunk
+
+    from gpustack.schemas.model_usage import OperationEnum
+
+    request = SimpleNamespace(
+        state=SimpleNamespace(start_time=datetime.now(timezone.utc))
+    )
+    out = b"".join(
+        [
+            part
+            async for part in middlewares.process_chunk(
+                raw, request, ChatCompletionChunk, OperationEnum.CHAT_COMPLETION
+            )
+        ]
+    )
+    return request, out
+
+
+@pytest.mark.asyncio
+async def test_stream_chunk_quoting_done_sentinel_is_forwarded():
+    raw = _chat_chunk_line("The stream ends with `data: [DONE]`.")
+
+    request, out = await _process_chat_chunk(raw)
+
+    assert out == raw
+    assert not getattr(request.state, "stream_done", False)
+
+
+@pytest.mark.asyncio
+async def test_stream_usage_chunk_quoting_data_field_is_recorded(monkeypatch):
+    record = AsyncMock()
+    monkeypatch.setattr(middlewares, "record_model_usage", record)
+    usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    raw = _chat_chunk_line("prefix data: suffix", finish_reason="stop", usage=usage)
+
+    _, out = await _process_chat_chunk(raw)
+
+    record.assert_awaited_once()
+    assert record.await_args.args[1].total_tokens == 5
+    payload = json.loads(out.decode().removeprefix("data: "))
+    assert payload["choices"][0]["delta"]["content"] == "prefix data: suffix"

@@ -30,11 +30,12 @@ PAYLOAD = dict(
 )
 
 
-def _row(cluster_id=1, owner_id=10, id=2):
+def _row(cluster_id=1, owner_id=10, id=2, worker_id=11):
     now = datetime.now(timezone.utc)
     return ModelInstance(
         id=id,
         **PAYLOAD,
+        worker_id=worker_id,
         cluster_id=cluster_id,
         owner_principal_id=owner_id,
         created_at=now,

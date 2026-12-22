@@ -14,6 +14,7 @@ from gpustack_runtime.deployer import (
     WorkloadPlan,
     create_workload,
     ContainerMount,
+    ContainerMountModeEnum,
     ContainerPort,
     ContainerRestartPolicyEnum,
     ContainerFile,
@@ -55,12 +56,16 @@ from gpustack.utils.command import (
     find_bool_parameter,
     find_last_int_parameter,
     extend_args_no_exist,
+    engine_version_schedules_by_priority,
+    extend_vllm_priority_scheduling_arguments,
     format_backend_parameters,
+    request_priority_injection_enabled,
     resolve_executor_backend,
 )
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.hybrid_attention import is_hybrid_attention
 from gpustack.utils.unit import byte_to_gib
+from gpustack.validation.scheduler import EngineValidation
 from gpustack.utils.vllm_kv_cache import (
     supports_vllm_pipeline_offload,
     is_vllm_local_kv_cache_vendor_supported,
@@ -400,12 +405,21 @@ class VLLMServer(InferenceServer):
         # ray-head sidecar is required.
         sidecar_container = None
         if deployment_metadata.distributed_leader and executor_backend == "ray":
-            run_container.mounts.append(
-                ContainerMount(
-                    path="/tmp",
-                    volume="tmp-volume",
-                ),
+            existing_tmp = next(
+                (m for m in run_container.mounts if m.path.rstrip("/") == "/tmp"),
+                None,
             )
+            if existing_tmp is None:
+                run_container.mounts.append(
+                    ContainerMount(
+                        path="/tmp",
+                        volume="tmp-volume",
+                    ),
+                )
+            elif existing_tmp.mode == ContainerMountModeEnum.ROX:
+                raise ValueError(
+                    "Distributed Ray vLLM deployments require a writable '/tmp' mount."
+                )
 
             ray_command, ray_command_args, ray_ports = self._build_ray_configuration(
                 is_leader=True,
@@ -1715,6 +1729,21 @@ class VLLMServer(InferenceServer):
             self._model.backend_parameters,
         )
 
+        # The deployment's request priority switch reaches the engine here:
+        # priority scheduling on, unless the deployment set the policy itself.
+        # An omni model is not known to take a priority.
+        if (
+            request_priority_injection_enabled(self._model)
+            and not ctx.is_omni
+            # An engine from before the flag would not start with it.
+            and engine_version_schedules_by_priority(
+                "vllm", get_engine_version(self._model)
+            )
+        ):
+            extend_vllm_priority_scheduling_arguments(
+                arguments, self._model.backend_parameters
+            )
+
         # Inject user-defined backend parameters
         if (
             env is not None
@@ -2121,12 +2150,18 @@ class VLLMServer(InferenceServer):
             [*(extra_arguments or []), *user_arguments], tokenized=True
         )
         prefix_caching_disabled = is_vllm_prefix_caching_disabled(None, argv)
+        validation = EngineValidation.for_launch(self._model_instance)
         reason = vllm_local_kv_cache_unsupported_reason(
             vendor,
             arch_family,
             version,
             prefix_caching_disabled=prefix_caching_disabled,
+            validation=validation,
         )
+        for message in validation.warnings:
+            logger.warning(
+                "Instance %s: %s", getattr(self._model_instance, "name", None), message
+            )
         if reason:
             if not disaggregation or vllm_local_kv_cache_unsupported_reason(
                 vendor,

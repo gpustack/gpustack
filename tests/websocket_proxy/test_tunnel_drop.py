@@ -9,6 +9,8 @@ Verified here:
 - On the worker, a slow dial to a local target does not hold up the other
   sessions, and a session the server ends while it is still dialing is not
   served.
+- A worker whose CIDRs change while its tunnel is being dialed replaces that
+  connection, so the server never keeps the stale routes.
 """
 
 import asyncio
@@ -373,3 +375,56 @@ async def test_cancelling_the_client_closes_its_sessions(monkeypatch):
     await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 1)
 
     assert closed.is_set()
+
+
+class _ClosableSocket:
+    """A connected WebSocket that delivers nothing until it is closed."""
+
+    def __init__(self):
+        self.close_code = None
+        self.send = AsyncMock()
+        self._closed = asyncio.Event()
+
+    async def close(self, code=1000, reason=""):
+        self.close_code = code
+        self._closed.set()
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        await self._closed.wait()
+        raise StopAsyncIteration
+
+
+@pytest.mark.asyncio
+async def test_cidr_update_during_dial_reconnects_with_new_cidrs(monkeypatch):
+    """A connection dialed with CIDRs that changed meanwhile is replaced at
+    once, without serving it or waiting for the reconnect backoff."""
+    dialing, finish_dial = asyncio.Event(), asyncio.Event()
+    stale = _ClosableSocket()
+    dialed_cidrs = []
+
+    async def fake_connect(*_args, additional_headers, **_kwargs):
+        dialed_cidrs.append(additional_headers["x-cidrs"])
+        if len(dialed_cidrs) == 1:
+            dialing.set()
+            await finish_dial.wait()
+            return stale
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(message_client, "connect", fake_connect)
+    monkeypatch.setattr(message_client, "INITIAL_RECONNECT_DELAY", 60.0)
+    client = message_client.MessageClient(
+        "http://127.0.0.1:1", uuid.uuid4(), cidrs=["10.0.0.4/32"]
+    )
+
+    task = asyncio.create_task(client.run())
+    await asyncio.wait_for(dialing.wait(), 1)
+    await client.update_cidrs(["10.0.0.5/32"])
+    finish_dial.set()
+    await asyncio.wait_for(task, 1)
+
+    assert stale.close_code == 1008
+    stale.send.assert_not_awaited()
+    assert dialed_cidrs == ["10.0.0.4/32", "10.0.0.5/32"]

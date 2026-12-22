@@ -153,6 +153,8 @@ Rules:
   when the keyword directly precedes an issue reference.
 - Open an issue first for a large feature or a complex bug fix; small fixes can go
   straight to a PR (`docs/contributing.md`).
+- When creating an issue, set its type using GitHub's **Issue Type** field.
+  Do not use labels such as `bug` or `enhancement` to indicate the issue type.
 - Target `main`. Backports to `v*-dev` happen by labelling a merged PR
   `backport/<branch>`.
 - PR description: what changed, why, how it was verified. Call out schema migrations,

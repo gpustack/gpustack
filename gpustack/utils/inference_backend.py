@@ -1,6 +1,6 @@
 """Resolve backend definitions within the deployment owner's scope."""
 
-from typing import Dict, Iterable, List, Mapping, Optional
+from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -9,11 +9,13 @@ from gpustack.schemas.inference_backend import (
     VersionConfigDict,
     is_built_in_backend,
 )
+from gpustack.utils.command import BackendSeed
 from gpustack.schemas.models import (
     BackendEnum,
     ModelSpecBase,
     RoleNameEnum,
     get_backend,
+    role_backend_field,
 )
 
 ScopedBackendFamilies = Mapping[Optional[int], Mapping[str, str]]
@@ -175,6 +177,78 @@ async def load_model_backend_families(
         for definition in definitions
         if definition is not None and definition.backend_family is not None
     }
+
+
+async def load_model_backend_seeds(
+    session: AsyncSession,
+    model: ModelSpecBase,
+    owner_principal_id: Optional[int] = None,
+    *,
+    cached: bool = True,
+) -> Dict[Tuple[str, Optional[str]], BackendSeed]:
+    """What each backend version of the deployment seeds, by name.
+
+    What the worker starts the engine with where the deployment has no run
+    command of its own: the gateway reads the same words, so the two cannot
+    disagree about a scheduling policy a backend version names. The default
+    parameters ride along for the PD plan to resolve into each role's words
+    -- a plain launcher applies none -- and both halves are what the seed
+    holds, whoever consumes them. A backend whose definition is not found is
+    left out.
+    """
+    owner = (
+        owner_principal_id
+        if owner_principal_id is not None
+        else getattr(model, "owner_principal_id", None)
+    )
+    roles = [
+        role
+        for role in (getattr(model, "roles", None) or [])
+        if role.name not in (RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value)
+    ]
+    seeds: Dict[Tuple[str, Optional[str]], BackendSeed] = {}
+    for role in roles or [None]:
+        name = get_backend(model, role)
+        version = (
+            role_backend_field(role, "backend_version", model.backend_version)
+            if role is not None
+            else model.backend_version
+        )
+        if (name, version) in seeds:
+            continue
+        definition = await load_backend_definition(session, name, owner, cached=cached)
+        if definition is None:
+            continue
+        configs = definition.version_configs.root
+        if version and version not in configs:
+            # A version the definition carries no configuration for -- a
+            # runner-selected one, or one a catalog refresh removed after the
+            # deployment was set. ``build_versioned_command_args`` resolves
+            # such a plain engine strictly: it reads ``root.get(version)``,
+            # finds nothing, and falls to the backend's default command (or
+            # the image entrypoint), never to another version's command.
+            # ``get_run_command`` would instead return the latest version's,
+            # which could name a scheduling policy the running engine never
+            # got -- so the seed matches the strict resolution here.
+            command = definition.default_run_command or None
+        else:
+            try:
+                command = definition.get_run_command(version) or None
+            except Exception:  # noqa: BLE001 -- no default version to resolve
+                command = definition.default_run_command or None
+        defaults = definition.default_backend_param or []
+        # The container entrypoint the worker prepends to the arguments: the
+        # same call ``_get_configured_entrypoint`` makes, so a scheduling flag
+        # written there -- the version's or the backend default -- is read
+        # here too rather than missed.
+        entrypoint = definition.get_container_entrypoint(version) or []
+        if command or defaults or entrypoint:
+            seeds[(name, version)] = BackendSeed(
+                run_command=command,
+                parameters=list(defaults),
+                entrypoint=list(entrypoint),
+            )
+    return seeds
 
 
 async def load_scoped_backend_families(

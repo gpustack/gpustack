@@ -303,7 +303,7 @@ model_sets:
       model_scope_model_id: Qwen/Qwen3-30B-A3B-Instruct-2507-FP8
       backend: SGLang
       backend_parameters:
-        - --tool-call-parser=qwen25
+        - --tool-call-parser=qwen
         - --context-length=32768
     - mode: throughput
       quantization: FP8
@@ -362,7 +362,7 @@ model_sets:
       backend: SGLang
       backend_parameters:
         - --reasoning-parser=deepseek-r1
-        - --tool-call-parser=qwen25
+        - --tool-call-parser=qwen
         - --context-length=32768
     - mode: throughput
       quantization: FP8
@@ -1287,7 +1287,6 @@ model_sets:
         - --kv-cache-dtype=fp8_e4m3
         - --reasoning-parser=glm45
         - --tool-call-parser=glm47
-        - --enable-auto-tool-choice
     # Standard fallback (FP8, vLLM)
     - mode: standard
       quantization: FP8
@@ -1634,8 +1633,7 @@ model_sets:
         - --enable-dp-attention
         - --context-length=65536
         - --reasoning-parser=deepseek-v3
-        - --tool-call-parser=deepseek_v32
-        - --chat-template={data_dir}/chat_templates/tool_chat_template_deepseekv32.jinja
+        - --tool-call-parser=deepseekv32
     - mode: standard
       quantization: FP8
       source: model_scope
@@ -2015,8 +2013,8 @@ model_sets:
       model_scope_model_id: MiniMax/MiniMax-M2.7
       backend: SGLang
       backend_parameters:
-        - --reasoning-parser=minimax_m2_append_think
-        - --tool-call-parser=minimax_m2
+        - --reasoning-parser=minimax-append-think
+        - --tool-call-parser=minimax-m2
         - --context-length=65536
         - --trust-remote-code
     - mode: standard

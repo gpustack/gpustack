@@ -27,6 +27,7 @@ from gpustack.routes.models import (
 )
 from gpustack.routes.model_common import ModelStateFilterEnum
 from gpustack.schemas.clusters import Cluster
+from gpustack.schemas.common import ListParams
 from gpustack.schemas.deployment_document import (
     ENTRY_FIELDS,
     OVERWRITABLE_FIELDS,
@@ -401,13 +402,16 @@ def _stored_model(backend, image_name=None, run_command=None, backend_version=No
     model.gpu_type_selector = None
     model.gpu_selector = None
     model.roles = None
+    model.scheduler_validation = None
     model.scaling_schedule = None
     model.disaggregation = None
     return model
 
 
-async def _capture_update_patch(monkeypatch, model, model_in, *, apply_schedule=False):
-    """Drive update_model past validation and return what ModelService saw."""
+async def _capture_update_patch(
+    monkeypatch, model, model_in, *, apply_schedule=False, worker=False
+):
+    """Return the validated patch passed to ModelService."""
     captured = {}
 
     class _Service:
@@ -451,8 +455,14 @@ async def _capture_update_patch(monkeypatch, model, model_in, *, apply_schedule=
     session.rollback = AsyncMock()
     session.exec = AsyncMock(return_value=MagicMock(first=lambda: None))
 
-    await _apply_model_update(session, _ctx(CUSTOM_ORG_ID), model, model_in)
-    return captured["source"]
+    ctx = _ctx(CUSTOM_ORG_ID)
+    if worker:
+        ctx.user.kind = PrincipalType.SYSTEM
+        ctx.user.worker = MagicMock(cluster_id=model.cluster_id)
+        await models_route.save_model_update(session, ctx, model, model_in)
+    else:
+        await _apply_model_update(session, ctx, model, model_in)
+    return captured.get("source")
 
 
 def _scaling_schedule(enabled=True, baseline=1):
@@ -1182,10 +1192,13 @@ def test_entry_fields_are_pinned():
         "backend",
         "backend_version",
         "backend_parameters",
+        "scheduler_validation",
         "image_name",
         "run_command",
         "native_anthropic_api",
+        "request_priority_mode",
         "env",
+        "volume_mounts",
         "restart_on_error",
         "distributable",
         "extended_kv_cache",
@@ -1533,6 +1546,160 @@ async def test_export_omits_scheduler_placement(engine, no_gpu_lookup):
             "gpu_ids": ["worker-1:cuda:0", "worker-1:cuda:1"],
             "gpus_per_replica": 2,
         }
+
+
+@pytest.mark.asyncio
+async def test_enabling_pd_canonicalizes_legacy_backend_on_write(monkeypatch):
+    from gpustack.schemas.models import DisaggregationSpec
+
+    model = Model(
+        id=1,
+        name="legacy",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/legacy",
+        backend="vllm",
+        owner_principal_id=CUSTOM_ORG_ID,
+        cluster_id=CLUSTER_ID,
+        disaggregation=None,
+        roles=None,
+        replicas=0,
+    )
+    incoming = ModelUpdate.model_validate(
+        {
+            "name": "legacy",
+            "source": "huggingface",
+            "huggingface_repo_id": "org/legacy",
+            "disaggregation": DisaggregationSpec(mode="vllm-nixl"),
+            "roles": [
+                {"name": "prefill"},
+                {"name": "decode"},
+            ],
+        }
+    )
+    monkeypatch.setattr(models_route, "validate_model_in", AsyncMock(return_value={}))
+    patch = await _capture_update_patch(monkeypatch, model, incoming)
+
+    assert patch.backend == "vLLM"
+    assert "backend" in patch.model_fields_set
+    assert "roles" in patch.model_fields_set
+
+
+@pytest.mark.asyncio
+async def test_enabling_pd_preserves_inherited_distributed_setting(monkeypatch):
+    from gpustack.schemas.models import DisaggregationSpec
+    from gpustack.validation.pd.common import effective_model_spec
+
+    def legacy_model():
+        return Model(
+            id=1,
+            name="legacy",
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="org/legacy",
+            backend="vllm",
+            distributed_inference_across_workers=False,
+            owner_principal_id=CUSTOM_ORG_ID,
+            cluster_id=CLUSTER_ID,
+            disaggregation=None,
+            roles=None,
+            replicas=0,
+        )
+
+    def incoming(**fields):
+        return ModelUpdate.model_validate(
+            {
+                "name": "legacy",
+                "source": "huggingface",
+                "huggingface_repo_id": "org/legacy",
+                "disaggregation": DisaggregationSpec(mode="vllm-nixl"),
+                "roles": [
+                    {"name": "prefill"},
+                    {"name": "decode"},
+                ],
+                **fields,
+            }
+        )
+
+    seen = {}
+
+    async def validate(
+        session,
+        model_in,
+        *,
+        stored=None,
+        backend_canonicalized_only=False,
+        **kwargs,
+    ):
+        seen["backend_canonicalized_only"] = backend_canonicalized_only
+        effective = effective_model_spec(model_in, stored)
+        models_route._default_distributed_inference(
+            model_in,
+            effective,
+            "vLLM",
+            stored,
+            backend_canonicalized_only=backend_canonicalized_only,
+        )
+        return {}
+
+    monkeypatch.setattr(models_route, "validate_model_in", validate)
+
+    patch = await _capture_update_patch(monkeypatch, legacy_model(), incoming())
+    assert seen["backend_canonicalized_only"] is True
+    assert "distributed_inference_across_workers" not in patch.model_fields_set
+
+    patch = await _capture_update_patch(
+        monkeypatch, legacy_model(), incoming(backend="vLLM")
+    )
+    assert seen["backend_canonicalized_only"] is False
+    assert patch.distributed_inference_across_workers is True
+    assert "distributed_inference_across_workers" in patch.model_fields_set
+
+    patch = await _capture_update_patch(
+        monkeypatch,
+        legacy_model(),
+        incoming(distributed_inference_across_workers=None),
+    )
+    assert seen["backend_canonicalized_only"] is True
+    assert patch.distributed_inference_across_workers is True
+    assert "distributed_inference_across_workers" in patch.model_fields_set
+
+
+@pytest.mark.asyncio
+async def test_import_preserves_unchanged_legacy_backend_spelling(
+    engine, no_gpu_lookup
+):
+    ctx = _ctx(DEFAULT_ORG_ID)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed(
+            session,
+            Cluster(id=1, name="c1", owner_principal_id=DEFAULT_ORG_ID),
+            _model_row(
+                "legacy",
+                backend="vllm",
+                distributed_inference_across_workers=False,
+                roles=[RoleSpec(name="decode", backend="vllm")],
+            ),
+        )
+        document = """
+- name: legacy
+  source: huggingface
+  huggingface_repo_id: org/legacy
+  backend: vllm
+  distributed_inference_across_workers: false
+  roles:
+  - name: decode
+    backend: vllm
+"""
+        result = await _import(session, ctx, document, dry_run=True)
+        assert _plan(result) == [("legacy", "unchanged", [])]
+        assert result.valid
+
+        await _stop_all(session)
+        updated = document + "  description: changed\n"
+        await _import(session, ctx, updated, overwrite=["legacy"])
+        row = await Model.one_by_field(session, "name", "legacy")
+        assert row.backend == "vllm"
+        assert row.roles[0].backend == "vllm"
+        assert row.description == "changed"
 
 
 @pytest.mark.asyncio
@@ -2570,3 +2737,190 @@ async def test_import_resolves_family_before_preview_and_insert(
         None,
         CUSTOM_ORG_ID,
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("per_page", [0, -1])
+async def test_get_model_instances_treats_page_size_below_one_as_unpaginated(
+    monkeypatch, per_page
+):
+    timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    instance = ModelInstance(
+        id=1,
+        name="m1-0",
+        model_id=1,
+        model_name="m1",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/repo",
+        created_at=timestamp,
+        updated_at=timestamp,
+    )
+    session = MagicMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(models_route, "async_session", lambda: session)
+    monkeypatch.setattr(
+        models_route.Model,
+        "one_by_id",
+        AsyncMock(return_value=SimpleNamespace(instances=[instance])),
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.models.assert_resource_visible", lambda *a, **k: None
+    )
+
+    result = await models_route.get_model_instances(
+        ctx=_ctx(DEFAULT_ORG_ID), id=1, params=ListParams(perPage=per_page)
+    )
+
+    assert [item.name for item in result.items] == ["m1-0"]
+    assert result.pagination.total == 1
+    assert result.pagination.totalPage == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("instance_count", [0, 3])
+@pytest.mark.parametrize("per_page", [1, 2])
+async def test_get_model_instances_pagination_metadata_matches_the_unsliced_items(
+    monkeypatch, per_page, instance_count
+):
+    timestamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    instances = [
+        ModelInstance(
+            id=index,
+            name=f"m1-{index}",
+            model_id=1,
+            model_name="m1",
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="org/repo",
+            created_at=timestamp,
+            updated_at=timestamp,
+        )
+        for index in range(instance_count)
+    ]
+    session = MagicMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    monkeypatch.setattr(models_route, "async_session", lambda: session)
+    monkeypatch.setattr(
+        models_route.Model,
+        "one_by_id",
+        AsyncMock(return_value=SimpleNamespace(instances=instances)),
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.models.assert_resource_visible", lambda *a, **k: None
+    )
+
+    result = await models_route.get_model_instances(
+        ctx=_ctx(DEFAULT_ORG_ID), id=1, params=ListParams(perPage=per_page)
+    )
+
+    assert [item.name for item in result.items] == [
+        f"m1-{index}" for index in range(instance_count)
+    ]
+    assert result.pagination.total == instance_count
+    assert result.pagination.totalPage == int(instance_count > 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mandate", ["strict", "warn"])
+@pytest.mark.parametrize(
+    "payload", [{}, {"scheduler_validation": None}, {"scheduler_validation": "strict"}]
+)
+async def test_server_policy_protects_saved_preference_on_update(
+    config, monkeypatch, mandate, payload
+):
+    model = _stored_model("vLLM")
+    model.scheduler_validation = "warn"
+    monkeypatch.setattr(config, "scheduler_validation", mandate)
+    patch = await _capture_update_patch(monkeypatch, model, _model_update(**payload))
+    assert patch.scheduler_validation == "warn"
+    monkeypatch.setattr(config, "scheduler_validation", None)
+    patch = await _capture_update_patch(
+        monkeypatch, model, _model_update(scheduler_validation=None)
+    )
+    assert (
+        patch.scheduler_validation is None
+        and "scheduler_validation" in patch.model_fields_set
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mandate,preference,expected",
+    [
+        (None, {}, {"roles": ["strict", None, "warn"]}),
+        (
+            None,
+            {"scheduler_validation": None},
+            {"model": None, "roles": ["strict", None, "warn"]},
+        ),
+        (
+            "strict",
+            {"scheduler_validation": None},
+            {"model": "warn", "roles": ["strict", "warn", None]},
+        ),
+    ],
+)
+async def test_sparse_update_writes_preferences_by_role_name(
+    config,
+    monkeypatch,
+    mandate,
+    preference,
+    expected,
+):
+    model = _stored_model("vLLM")
+    model.scheduler_validation = "warn"
+    model.roles = [
+        RoleSpec(name="decode", scheduler_validation="warn"),
+        RoleSpec(name="prefill", scheduler_validation="strict"),
+    ]
+    # The write boundary owns preference persistence after deployment validation.
+    monkeypatch.setattr(models_route, "validate_model_in", AsyncMock(return_value={}))
+    monkeypatch.setattr(config, "scheduler_validation", mandate)
+    patch = await _capture_update_patch(
+        monkeypatch,
+        model,
+        _model_update(
+            roles=[
+                {"name": "prefill"},
+                {"name": "decode", "scheduler_validation": None},
+                {"name": "encoder", "scheduler_validation": "warn"},
+            ],
+            **preference,
+        ),
+    )
+    fields = patch.model_dump(exclude_unset=True)
+    assert ("scheduler_validation" in fields) == ("model" in expected)
+    assert fields.get("scheduler_validation") == expected.get("model")
+    assert [role.scheduler_validation for role in patch.roles] == expected["roles"]
+
+
+@pytest.mark.asyncio
+async def test_unbound_worker_model_echo_preserves_validation_preferences(
+    config, monkeypatch
+):
+    model = Model(
+        id=1,
+        name="m1",
+        source="huggingface",
+        huggingface_repo_id="org/model",
+        backend="vLLM",
+        cluster_id=CLUSTER_ID,
+        owner_principal_id=CUSTOM_ORG_ID,
+        scheduler_validation="warn",
+        roles=[RoleSpec(name="prefill", scheduler_validation="strict")],
+    )
+    echo = ModelUpdate.model_validate(
+        {
+            **model.model_dump(),
+            "meta": {"max_model_len": 8192},
+            "scheduler_validation": None,
+            "roles": [{"name": "prefill", "scheduler_validation": "warn"}],
+        }
+    )
+    monkeypatch.setattr(models_route, "validate_model_in", AsyncMock(return_value={}))
+    monkeypatch.setattr(config, "scheduler_validation", None)
+    patch = await _capture_update_patch(monkeypatch, model, echo, worker=True)
+    assert patch == {"meta": {"max_model_len": 8192}}
+    assert model.scheduler_validation == "warn"
+    assert model.roles[0].scheduler_validation == "strict"

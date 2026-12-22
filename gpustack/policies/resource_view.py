@@ -187,17 +187,20 @@ class ResourceView:
         )
 
         if is_unified_memory:
+            # Per-GPU capacity above counts only claims of the requested type,
+            # but VRAM committed on every GPU type draws from the shared memory.
+            committed = allocated if gpu_type is None else self.allocated(worker.id)
             allocatable.ram = max(
                 allocatable.ram
                 - worker.system_reserved.vram
-                - sum(allocated.vram.values()),
+                - sum(committed.vram.values()),
                 0,
             )
 
-            # For UMA, we need to set the gpu memory to the minimum of
-            # the calculated with max allow gpu memory and the allocatable memory.
-            if allocatable.vram:
-                allocatable.vram[0] = min(allocatable.ram, allocatable.vram[0])
+            # UMA GPU memory comes out of shared host memory, so every reported
+            # GPU is capped by what remains of it.
+            for gpu_index, vram in allocatable.vram.items():
+                allocatable.vram[gpu_index] = min(allocatable.ram, vram)
 
         logger.debug(
             f"Worker {worker.name} gpu_type {gpu_type}, "

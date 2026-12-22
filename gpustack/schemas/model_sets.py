@@ -1,11 +1,13 @@
 from datetime import date
 from enum import Enum
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from gpustack.schemas.models import (
     ModelSource,
     ModelSpecBase,
+    canonical_builtin_backend_name,
+    canonicalize_role_backends,
 )
 from gpustack.schemas.source import SourceTypeEnum
 from gpustack.schemas.gpu_filters import GPUFilters
@@ -17,6 +19,17 @@ __all__ = ["GPUFilters"]
 
 class ModelSpec(ModelSpecBase):
     name: Optional[str] = None
+
+    @field_validator("backend", mode="before")
+    @classmethod
+    def _canonicalize_backend(cls, v):
+        return canonical_builtin_backend_name(v)
+
+    @field_validator("roles")
+    @classmethod
+    def _canonicalize_role_backends(cls, v):
+        return canonicalize_role_backends(v)
+
     quantization: Optional[str] = None
     mode: Optional[str] = "standard"
     gpu_filters: Optional[GPUFilters] = None

@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+from contextlib import contextmanager
 from contextvars import ContextVar
 import dataclasses
 import json
@@ -9,7 +10,7 @@ import os
 import subprocess
 from dataclasses import dataclass
 import time
-from typing import List, Optional, Dict, Tuple, Any
+from typing import List, Optional, Dict, Tuple, Any, Iterator
 from dataclasses_json import dataclass_json
 
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
@@ -17,6 +18,7 @@ from gpustack.config.config import get_global_config
 from gpustack.policies.worker_filters.gpu_matching_filter import GPUMatchingFilter
 from gpustack.policies.worker_filters.label_matching_filter import LabelMatchingFilter
 from gpustack.policies.worker_filters.local_path_filter import LocalPathFilter
+from gpustack.scheduler.metadata_errors import gguf_parser_error
 from gpustack.schemas.models import (
     BackendEnum,
     Model,
@@ -40,6 +42,7 @@ from gpustack.utils.hub import (
     get_pretrained_config,
     get_diffusers_model_index,
     read_repo_file_content,
+    sum_diffusion_component_weight_sizes,
     sum_weight_file_sizes,
 )
 from gpustack.utils.model_config import safe_pretrained_config_from_dict
@@ -724,6 +727,34 @@ async def _try_parse_on_workers(
 _CACHED_PRETRAINED_CONFIG: ContextVar[Optional[Tuple[Any, Any]]] = ContextVar(
     "_CACHED_PRETRAINED_CONFIG", default=None
 )
+_PRETRAINED_CONFIGS: ContextVar[Optional[Dict[Any, Any]]] = ContextVar(
+    "_PRETRAINED_CONFIGS", default=None
+)
+
+
+@contextmanager
+def reuse_pretrained_configs(configs: Dict[Any, Any]) -> Iterator[None]:
+    """Share successful model configuration reads during a group placement."""
+    token = _PRETRAINED_CONFIGS.set(configs)
+    try:
+        yield
+    finally:
+        _PRETRAINED_CONFIGS.reset(token)
+
+
+def _pretrained_config_cache_key(model: Model) -> Optional[Tuple[Any, str]]:
+    source = getattr(model, "source", None)
+    if source == SourceEnum.HUGGING_FACE:
+        identifier = getattr(model, "huggingface_repo_id", None)
+    elif source == SourceEnum.MODEL_SCOPE:
+        identifier = getattr(model, "model_scope_model_id", None)
+    elif source == SourceEnum.LOCAL_PATH:
+        identifier = getattr(model, "local_path", None)
+    else:
+        return None
+    if not identifier:
+        return None
+    return (source, identifier)
 
 
 async def get_pretrained_config_with_workers(
@@ -761,6 +792,10 @@ async def get_pretrained_config_with_workers(
 
     pretrained_config = None
     timeout_in_seconds = 15
+    configs = _PRETRAINED_CONFIGS.get()
+    cache_key = _pretrained_config_cache_key(model)
+    if configs is not None and cache_key and cache_key in configs:
+        return configs[cache_key]
 
     try:
         if model.source == SourceEnum.LOCAL_PATH and not os.path.exists(
@@ -780,6 +815,8 @@ async def get_pretrained_config_with_workers(
                 asyncio.to_thread(get_pretrained_config, model),
                 timeout=timeout_in_seconds,
             )
+        if configs is not None and cache_key and pretrained_config is not None:
+            configs[cache_key] = pretrained_config
     except Exception as e:
         if should_fallback_load_config_json(e, model, backend_family=backend_family):
             config_dict = await asyncio.wait_for(
@@ -792,7 +829,10 @@ async def get_pretrained_config_with_workers(
                 timeout=timeout_in_seconds,
             )
             if config_dict:
-                return safe_pretrained_config_from_dict(config_dict)
+                pretrained_config = safe_pretrained_config_from_dict(config_dict)
+                if configs is not None and cache_key and pretrained_config is not None:
+                    configs[cache_key] = pretrained_config
+                return pretrained_config
 
             # If config_dict is None for LOCAL_PATH, provide a clearer error message
             if model.source == SourceEnum.LOCAL_PATH:
@@ -902,20 +942,20 @@ async def get_diffusers_model_index_with_workers(
                 timeout=_DIFFUSERS_INDEX_TIMEOUT_SECONDS,
             )
         return normalize_diffusers_model_index(data)
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as e:
         logger.warning(
-            "Timed out inspecting Diffusers metadata for model %s (%s)",
+            "Timed out inspecting Diffusers metadata for model %s (%s): %s",
             getattr(model, "id", None),
             model.readable_source,
-            exc_info=True,
+            type(e).__name__,
         )
         raise
-    except Exception:
+    except Exception as e:
         logger.warning(
-            "Could not inspect Diffusers metadata for model %s (%s)",
+            "Could not inspect Diffusers metadata for model %s (%s): %s",
             getattr(model, "id", None),
             model.readable_source,
-            exc_info=True,
+            type(e).__name__,
         )
         raise
 
@@ -1212,9 +1252,7 @@ async def calculate_gguf_model_resource_claim(
     env = _gguf_parser_env(model)
     try:
         start_time = time.time()
-        logger.trace(
-            f"Running parser for model {model.name} with command: {' '.join(map(str, command))}"
-        )
+        logger.trace("Running GGUF parser for model %s", model.name)
 
         process = await asyncio.create_subprocess_exec(
             *command,
@@ -1257,15 +1295,12 @@ async def calculate_gguf_model_resource_claim(
             resource_architecture=claim.architecture,
         )
     except subprocess.CalledProcessError as e:
-        logger.error(
-            f"Failed to execute {command}, error: {e}, "
-            + f"stderr: {e.stderr.decode()}, "
-            + f"stdout: {e.stdout.decode()}"
-        )
-        raise Exception(e.stderr.decode() if stderr else e.stdout.decode()) from e
+        # Parser output can contain signed URLs and private network addresses.
+        logger.error("GGUF parser exited with status %s", e.returncode)
+        raise gguf_parser_error(e.stderr or e.stdout or b"") from None
     except Exception as e:
         raise Exception(
-            f"Failed to parse the output of {command}, error: {e}",
+            f"Failed to parse the output of the GGUF parser, error: {e}",
         )
 
 
@@ -1325,13 +1360,14 @@ async def _gguf_parser_command_args_from_source(model: Model, **kwargs) -> List[
                     model.source,
                     global_config.huggingface_token,
                     cache_expiration,
+                    required_filename=file_name,
                 ),
                 timeout=fetch_file_timeout_in_seconds,
             )
             repo_files = [file.get("name", "") for file in repo_file_infos]
             model_filename = filter_filename(file_name, repo_files)
             if len(model_filename) == 0:
-                raise ValueError(f"File {model_filename} not found in {repo_id}")
+                raise ValueError(f"File {file_name} not found in {repo_id}")
 
             args.extend([file_arg, model_filename[0]])
 
@@ -1425,7 +1461,8 @@ def calculate_diffusion_model_weight_size(path: str) -> int:
     Logic:
     1. Read model_index.json to get pipeline components
     2. Scan subdirectories defined in pipeline
-    3. Sum up weight files (.safetensors, .bin, .pt, .pth)
+    3. Sum up the weight files the pipeline loads, see
+       sum_diffusion_component_weight_sizes
 
     Args:
         path: Directory path containing model_index.json
@@ -1444,8 +1481,6 @@ def calculate_diffusion_model_weight_size(path: str) -> int:
 
     if not os.path.isdir(path):
         raise NotADirectoryError(f"The specified path '{path}' is not a directory.")
-
-    weight_file_extensions = (".safetensors", ".bin", ".pt", ".pth")
 
     # Read pipeline definition
     pipeline_data = read_model_index_json(path)
@@ -1471,9 +1506,11 @@ def calculate_diffusion_model_weight_size(path: str) -> int:
         # Scan files in component directory
         try:
             with os.scandir(component_path) as entries:
-                for entry in entries:
-                    if entry.is_file() and entry.name.endswith(weight_file_extensions):
-                        total_size += entry.stat().st_size
+                total_size += sum_diffusion_component_weight_sizes(
+                    (entry.name, entry.stat().st_size)
+                    for entry in entries
+                    if entry.is_file()
+                )
         except PermissionError:
             logger.error(f"Permission denied scanning directory: {component_path}")
             raise

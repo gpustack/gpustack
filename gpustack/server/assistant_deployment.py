@@ -16,7 +16,6 @@ from gpustack.policies.worker_filters.label_matching_filter import label_matchin
 from gpustack.routes import models as model_routes
 from gpustack.scheduler.scheduler import model_gpus_per_replica
 from gpustack.schemas.assistant import AssistantAction, AssistantDeploymentPayload
-from gpustack.schemas.inference_backend import canonical_builtin_backend_name
 from gpustack.schemas.models import (
     BackendEnum,
     GPUSelector,
@@ -25,6 +24,7 @@ from gpustack.schemas.models import (
     ModelWriteBase,
     PDModeEnum,
     SourceEnum,
+    canonical_builtin_backend_name,
     role_effective_model,
 )
 from gpustack.server.assistant_config import (

@@ -89,12 +89,12 @@ If you need to customize Higress parameters, refer to the [Higress documentation
 ### Observability
 
 Setting `logging.endpoint` enables the release's Alloy Deployment using
-`grafana/alloy:v1.22.0`. The chart mounts the Alloy ConfigMap at
+`gpustack/mirrored-alloy:v1.22.0`. The chart mounts the Alloy ConfigMap at
 `/etc/gpustack/logging`. Alloy stores Kubernetes log read positions in an
 `emptyDir`. Replacing its Pod can replay logs that Kubernetes still retains.
 
 With tracing enabled and `tracing.endpoint` empty, the Server release runs a
-separate `grafana/tempo:2.10.10` Deployment. It reads the mounted ConfigMap at
+separate `gpustack/mirrored-tempo:2.10.10` Deployment. It reads the mounted ConfigMap at
 `/etc/tempo/config.yaml` and stores the WAL and blocks under `/var/tempo`.
 By default, Tempo uses an `emptyDir` and replacing its Pod discards traces stored
 there. Set `tracing.tempo.existingClaim` to an existing PVC in the
@@ -185,6 +185,8 @@ create a new Secret, and update the Helm value to roll the Tempo and Server Pods
 | higressPlugins.image.pullPolicy          | IfNotPresent                      | Higress plugins image pull policy                                         |
 | higressPlugins.resources                 | limits 2000m / 1024Mi             | Plugin-server pod resources; the limits carry the gateway start-up wasm download burst |
 | worker.gpuVendors                        | [nvidia]                          | List of GPU vendors; `[]` renders the CPU worker DaemonSet only           |
+| worker.intel.nodeSelector                | {}                                | `intel` vendor only: replaces the class-scoped NFD GPU label and skips the bundled `NodeFeatureRule` |
+| worker.intel.injectionPolicy             | ""                                | `intel` vendor only: how model Pods get their cards (`Env`, `Auto`, `KDP`); empty leaves it to the runtime (`Auto`) |
 | worker.cpuEnabled                        | true                              | Render the CPU worker DaemonSet; `false` requires a GPU vendor            |
 | worker.nodeSelector                      | {}                                | Base worker nodeSelector; replaces `global.nodeSelector` when non-empty   |
 | worker.port                              | 10150                             | Worker service port                                                       |
@@ -244,8 +246,8 @@ helm install -n gpustack-system gpustack-server oci://registry-1.docker.io/gpust
 The `image.repository` values include the namespace (e.g. `gpustack/gpustack`), so `global.hub` only needs the registry host. Mirrors that flatten namespaces are not covered by it: those need the per-image `repository` values overridden individually.
 
 Tempo and Alloy also use `global.hub`, which defaults to `docker.io`. For a
-private registry, mirror `grafana/tempo:2.10.10` and `grafana/alloy:v1.22.0` under
-their existing `grafana` namespace.
+private registry, mirror `gpustack/mirrored-tempo:2.10.10` and
+`gpustack/mirrored-alloy:v1.22.0` under the `gpustack` namespace.
 
 > `global.hub` reaches the `gpustack-operator` sub-chart tree through an alias that chart added in **0.8.7**. When this chart is pinned to an older operator — check the dependency version in `Chart.yaml` — a mirrored install with `worker.enabled=true` needs one more value, or the operator, Kueue, NFD and the CSI drivers keep pulling from Docker Hub:
 >

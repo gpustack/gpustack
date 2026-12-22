@@ -376,6 +376,12 @@ Desteklenen parametrelerin tam listesi için lütfen [Çıkarım Arka Uçları](
 
 Modeli çalıştırırken kullanılan ortam değişkenleri. Bu değişkenler başlangıçta arka uç işlemine aktarılır.
 
+### Birim Bağlama { #volume-mounts }
+
+!!! warning
+
+    `volume_mounts` ayarını yapılandırmadan önce bu dağıtımı çalıştırabilecek tüm Worker düğümlerini Server ile aynı sürüme yükseltin. Eski Worker sürümleri bağlama ayarlarını uyarı vermeden yok sayabilir ve verileri konteynerin geçici depolama alanına yazabilir. Bu durumda konteyner silindiğinde veriler kaybolabilir.
+
 ### LoRA Adaptörleri { #lora-adapters }
 
 LoRA (Düşük Sıralı Uyarlama), tüm ağırlıkları yeniden eğitmek yerine küçük bağdaştırıcı dosyaları yükleyerek temel modeli belirli bir alana uyarlayan, parametre açısından verimli bir ince ayar yöntemidir. GPUStack, birden fazla LoRA bağdaştırıcısını tek bir konuşlandırılmış temel LLM'ye bağlamanıza olanak tanır ve bağdaştırıcı başına otomatik olarak bir Model Rota oluşturur.

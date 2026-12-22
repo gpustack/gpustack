@@ -1819,6 +1819,55 @@ def test_sglang_cache_report_arguments(backend_parameters, backend_version, expe
 
 
 @pytest.mark.parametrize(
+    "backend_parameters, present",
+    [
+        # GPUStack leaves the engine on its own scheduling policy. The flag
+        # is the operator's to pass, and is never added for them.
+        ([], False),
+        (["--scheduling-policy", "priority"], True),
+    ],
+)
+def test_the_launch_command_carries_the_priority_policy_only_if_the_user_passed_it(
+    backend_parameters, present
+):
+    """A priority is carried into a request only where the deployment turned
+    the policy on itself; the command line adds nothing it was not given."""
+    backend = VLLMServer.__new__(VLLMServer)
+    backend.inference_backend = None
+    backend._model_path = "/models/llm"
+    backend._worker = types.SimpleNamespace(ip="192.168.50.10")
+    backend._model_instance = types.SimpleNamespace(
+        model_name="llm",
+        distributed_servers=None,
+        gpu_indexes=[],
+        ports=[4000],
+        computed_resource_claim=None,
+        mounted_loras=None,
+    )
+    backend._model = types.SimpleNamespace(
+        name="llm",
+        backend=BackendEnum.VLLM,
+        backend_parameters=backend_parameters,
+        backend_version="0.11.1",
+        image_name=None,
+        categories=[],
+        extended_kv_cache=None,
+        speculative_config=None,
+    )
+    backend._backend_family = None
+    backend._derive_max_model_len = lambda: None
+    backend._get_speculative_arguments = lambda: []
+    backend._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(vendor="NVIDIA", arch_family=None)
+    ]
+
+    arguments, injected = backend._build_command_args(port=4000, is_distributed=False)
+
+    assert ("--scheduling-policy" in arguments) is present
+    assert "--scheduling-policy" not in injected
+
+
+@pytest.mark.parametrize(
     "backend_name, backend_version, expected_error, expected_message",
     [
         (BackendEnum.SGLANG, None, RuntimeError, "workload setup reached"),
@@ -6542,6 +6591,62 @@ def test_managed_distributed_sglang_dpa_keeps_primary_address_and_node_rank(lead
     assert find_parameter(args, ['node-rank']) == ('0' if leader else '1')
 
 
+@pytest.mark.parametrize("leader", [True, False])
+@pytest.mark.parametrize("explicit", [True, False])
+def test_sglang_candidate_topology_reaches_worker_argv(config, leader, explicit):
+    from gpustack.policies.base import ModelInstanceScheduleCandidate
+    from gpustack.policies.candidate_selectors import SGLangResourceFitSelector
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.schemas.models import ComputedResourceClaim
+    from gpustack.utils.command import find_last_int_parameter
+
+    backend = _managed_sglang_backend(worker_id=1 if leader else 2)
+    backend._model.backend_parameters = ["--tp=4", "--nnodes=2"] if explicit else []
+    backend._model.scheduler_validation = "warn"
+    instance = backend._model_instance
+    instance.gpu_indexes = [0, 1]
+    subordinate = ModelInstanceSubordinateWorker(
+        worker_id=2, worker_ip="10.0.0.2", gpu_indexes=[0, 1]
+    )
+    instance.distributed_servers.subordinate_workers = [subordinate]
+    selector = SGLangResourceFitSelector(
+        config, backend._model, [], resource_view=ResourceView([])
+    )
+    selector._validate_and_set_arguments()
+    candidate = ModelInstanceScheduleCandidate(
+        None,
+        instance.gpu_indexes,
+        ComputedResourceClaim(),
+        subordinate_workers=[subordinate],
+    )
+    assert selector._fits_parallelism(candidate)
+    assert candidate.parallelism == {
+        "tp": 4 if explicit else 2,
+        "pp": 1 if explicit else 2,
+        "dp": 1,
+    }
+    assert not candidate.validation_warnings
+
+    backend._model_path = "/model"
+    backend.build_versioned_command_args = lambda args: (args, True)
+    backend._get_model_architecture = lambda: []
+    backend._get_selected_gpu_devices = lambda: []
+    backend._flatten_backend_param = lambda: backend._model.backend_parameters
+    backend._get_injected_backend_parameters = lambda *args: []
+    argv, _ = backend._build_command_args(instance.port, True, leader)
+    assert (
+        find_last_int_parameter(argv, ["tp", "tp-size"], tokenized=True)
+        == candidate.parallelism["tp"]
+    )
+    assert (
+        find_last_int_parameter(argv, ["pp-size"], tokenized=True) or 1
+    ) == candidate.parallelism["pp"]
+    assert find_last_int_parameter(argv, ["nnodes"], tokenized=True) == 2
+    assert find_last_int_parameter(argv, ["node-rank"], tokenized=True) == (
+        0 if leader else 1
+    )
+
+
 @pytest.mark.parametrize('worker_index', [0, 1])
 @pytest.mark.parametrize('vendor', ['NVIDIA', 'Huawei'])
 @pytest.mark.parametrize('shutdown_flag', ['--shutdown-timeout', '--shutdown_timeout'])
@@ -7626,3 +7731,65 @@ def test_external_engine_trace_settings_keep_tls_choice(tmp_path, engine, local_
     )
     assert all(launch["env"][key] == value for key, value in env.items())
     assert "OTEL_EXPORTER_OTLP_TRACES_HEADERS" not in launch["env"]
+
+
+def test_cache_waiver_respects_automatic_offload_guards():
+    from gpustack.validation.scheduler import EngineValidation
+
+    backend = _vllm_backend_with_kv_cache(
+        ExtendedKVCacheConfig(enabled=True, ram_size=20),
+        backend_version="0.20.0",
+    )
+    backend._model_instance.scheduler_validation_result = EngineValidation(mode="warn")
+    args = backend._build_local_kv_cache_arguments("ascend", "Ascend910B3")
+    assert "SimpleCPUOffloadConnector" in args[1]
+    assert not backend._build_local_kv_cache_arguments("ascend", "Ascend310P3")
+    for version in ("0.20.0", "0.34.0"):
+        backend._model.backend_version = version
+        for flag in ("--no-enable-prefix-caching", "--pp=2"):
+            backend._model.backend_parameters = [flag]
+            assert not backend._build_local_kv_cache_arguments("ascend", "Ascend910B3")
+
+
+def test_sglang_worker_rechecks_resolved_version_with_server_mode(config, caplog):
+    from gpustack.validation.scheduler import EngineValidation
+    from gpustack.routes.models import _validate_sglang_smg_policy
+
+    backend = _managed_sglang_backend()
+    backend._model.backend_version = "0.5.21"
+    backend._model.backend_parameters = ["--tp=8", "--attn-dp-size=8"]
+    backend._model.scheduler_validation = "warn"
+    warnings = []
+    _validate_sglang_smg_policy(backend._model, validation_warnings=warnings)
+    assert len(warnings) == 1 and "0.5.22" in warnings[0]
+    backend._model_instance.scheduler_validation_result = EngineValidation(mode="warn")
+    backend._model.scheduler_validation = "strict"
+    backend._get_deployment_metadata = lambda: types.SimpleNamespace(
+        distributed=False, distributed_leader=True
+    )
+    backend._get_configured_env = lambda **kwargs: {}
+    backend._get_configured_image = lambda: "runner:auto"
+    backend._resolved_image_dependencies = {"sglang-router": "0.3.2"}
+    backend._get_configured_entrypoint = lambda _: ["sglang", "serve"]
+    backend._get_serving_command_script = lambda env: None
+    backend._get_serving_port = lambda: 40000
+    backend._model_path = "/models/sg"
+    backend._config = config
+    backend._model_spec = backend._model
+    backend.inference_backend = None
+    backend._get_model_architecture = lambda: []
+    backend._get_selected_gpu_devices = lambda: []
+    backend._model_instance.named_ports["_sglang_connecting"] = PortBand(
+        base=40001, count=14
+    )
+    backend._update_model_instance = lambda *args, **kwargs: None
+    commands = []
+    backend._create_workload = lambda **kwargs: commands.append(kwargs["command_args"])
+    backend._start()
+    assert "--attn-dp-size=8" in commands[0]
+    assert "0.5.22" in caplog.text
+    backend._model.scheduler_validation = "warn"
+    for decision in (EngineValidation(mode="strict"), None):
+        backend._model_instance.scheduler_validation_result = decision
+        with pytest.raises(ValueError, match="0.5.22"):
+            backend._start()

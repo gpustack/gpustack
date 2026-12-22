@@ -15,6 +15,7 @@ from gpustack_runtime.deployer.__utils__ import compare_versions
 from gpustack_runtime.detector import ManufacturerEnum, manufacturer_to_backend
 from gpustack_runtime.detector.ascend import get_ascend_cann_variant
 
+from gpustack.validation.scheduler import EngineValidation
 from gpustack.utils.command import _FALSY_VALUES, _iter_param_pairs
 from gpustack.utils.gpu import make_gpu_id
 from gpustack.utils.gpu_config import get_gpu_labels, is_gpu_in_maintenance
@@ -286,6 +287,7 @@ def vllm_local_kv_cache_unsupported_reason(
     *,
     prefix_caching_disabled: bool = False,
     advisory_version_floor: bool = False,
+    validation: Optional[EngineValidation] = None,
 ) -> Optional[str]:
     """Why local extended KV cache cannot run on this vLLM target.
 
@@ -299,6 +301,8 @@ def vllm_local_kv_cache_unsupported_reason(
         arch_family: SoC name of the target device, e.g. ``"Ascend910B3"``.
         backend_version: Comparable vLLM or vLLM Ascend version, or None if unknown.
         prefix_caching_disabled: Whether prefix caching is explicitly disabled.
+        validation: Optional policy for the Ascend version floor. Hardware and
+            prefix-caching requirements still apply.
         advisory_version_floor: When True (PD mode), treat the general Ascend
             version floor as advisory while still enforcing hardware limits
             and prefix-caching conflicts.
@@ -333,10 +337,12 @@ def vllm_local_kv_cache_unsupported_reason(
         and release
         and compare_versions(release, ASCEND_LOCAL_KV_CACHE_MIN_VERSION) < 0
     ):
-        return (
+        reason = (
             f"Extended KV cache with the vLLM backend requires vLLM Ascend "
             f"{ASCEND_LOCAL_KV_CACHE_MIN_VERSION} or later, "
             f"but version {backend_version} is selected."
         )
+        if validation is None or not validation.warn(reason):
+            return reason
 
     return None

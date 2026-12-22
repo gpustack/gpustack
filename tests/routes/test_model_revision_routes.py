@@ -23,9 +23,11 @@ from gpustack.schemas.models import (
     DisaggregationSpec,
     Model,
     ModelCreate,
+    RequestPriorityModeEnum,
     ModelUpdate,
     PDRevisionState,
     PDRevisionStatus,
+    RoleSpec,
 )
 from gpustack.schemas.principals import PrincipalType
 from gpustack.server.model_revisions import deployment_spec
@@ -684,12 +686,19 @@ async def test_worker_runtime_write_does_not_create_history(
     setup, save_boundary, monkeypatch
 ):
     setup.ctx.user.kind = PrincipalType.SYSTEM
+    setup.ctx.user.worker = SimpleNamespace(id=5, cluster_id=setup.model.cluster_id)
+    save_boundary.meta = {"max_model_len": 8192}
+    service = SimpleNamespace(update=AsyncMock())
+    monkeypatch.setattr(model_routes, "ModelService", lambda session: service)
     projection = AsyncMock(
         side_effect=AssertionError("runtime writes need no snapshot")
     )
     monkeypatch.setattr(model_routes, "deployment_spec", projection)
     await model_routes.save_model_update(
         setup.session, setup.ctx, setup.model, save_boundary
+    )
+    service.update.assert_awaited_once_with(
+        setup.model, {"meta": save_boundary.meta}, auto_commit=False
     )
     model_routes.ensure_baseline.assert_not_awaited()
     model_routes.record_update.assert_not_awaited()
@@ -698,7 +707,16 @@ async def test_worker_runtime_write_does_not_create_history(
 
 
 @pytest.mark.asyncio
-async def test_import_update_records_before_route_side_effects(setup, monkeypatch):
+@pytest.mark.parametrize("mandate", [None, "strict"])
+async def test_import_update_records_before_route_side_effects(
+    config, setup, monkeypatch, mandate
+):
+    monkeypatch.setattr(config, "scheduler_validation", mandate)
+    setup.model.scheduler_validation = "warn"
+    setup.model.roles = [
+        RoleSpec(name="prefill", scheduler_validation="warn"),
+        RoleSpec(name="decode", scheduler_validation="strict"),
+    ]
     monkeypatch.setattr(
         model_routes, "ensure_baseline", AsyncMock(return_value=setup.latest)
     )
@@ -712,16 +730,25 @@ async def test_import_update_records_before_route_side_effects(setup, monkeypatc
     service = SimpleNamespace(update=AsyncMock(side_effect=update))
     monkeypatch.setattr(model_routes, "ModelService", lambda _: service)
     monkeypatch.setattr(model_routes, "_own_model_routes", AsyncMock(return_value=[]))
-    from gpustack.schemas.models import ModelCreate
-
-    request = ModelCreate.model_validate(
-        {**setup.model.model_dump(), "env": {"EXAMPLE": "new"}}
+    entry = setup.model.model_dump(exclude={"scheduler_validation"})
+    entry.update(
+        env={"EXAMPLE": "new"},
+        roles=[
+            {"name": "decode", "scheduler_validation": None},
+            {"name": "prefill"},
+            {"name": "encoder", "scheduler_validation": "warn"},
+        ],
     )
+    request = ModelCreate.model_validate(entry)
     before = deepcopy(deployment_spec(setup.model))
     await model_routes._persist_model_update(setup.session, setup.model, request, 99)
     assert record.await_args.args[2] == before
     assert record.await_args.args[4] == 99
     assert setup.model.env == {"EXAMPLE": "new"}
+    assert setup.model.scheduler_validation == ("warn" if mandate else None)
+    assert [role.scheduler_validation for role in setup.model.roles] == (
+        ["strict", "warn", None] if mandate else [None, None, "warn"]
+    )
     setup.session.commit.assert_not_awaited()
 
 
@@ -739,6 +766,8 @@ async def test_worker_report_on_bound_plan_only_updates_metadata(
     setup.model.pd_revision_state = PDRevisionState(
         running_revision_id=2, target_revision_id=3, execution_id="qa"
     )
+    setup.model.scheduler_validation = "warn"
+    setup.model.roles = [RoleSpec(name="prefill", scheduler_validation="warn")]
     setup.model.meta = {
         'user_note': 'saved after the worker read the model',
         DECISION_IMAGE_INPUT_META_KEY: 'images',
@@ -755,6 +784,8 @@ async def test_worker_report_on_bound_plan_only_updates_metadata(
         {
             **setup.model.model_dump(),
             "backend_version": "reported",
+            "scheduler_validation": "strict",
+            "roles": [{"name": "prefill", "scheduler_validation": None}],
             "meta": {"max_model_len": 2048, DECISION_IMAGE_INPUT_META_KEY: "assets"},
         }
     )
@@ -768,6 +799,8 @@ async def test_worker_report_on_bound_plan_only_updates_metadata(
             {"meta": {**setup.model.meta, "max_model_len": 2048}},
             auto_commit=False,
         )
+        assert setup.model.scheduler_validation == "warn"
+        assert setup.model.roles[0].scheduler_validation == "warn"
         setup.session.commit.assert_awaited_once()
     else:
         with pytest.raises(ForbiddenException) as forbidden:
@@ -894,3 +927,154 @@ async def test_update_model_rolls_back_pre_lock_probe_snapshot_before_locking(
     without_commit = ModelUpdate.model_validate(setup.model.model_dump())
     await model_routes.update_model(setup.session, setup.ctx, 1, without_commit)
     assert events == ["probe", "lock_model", "save_model_update"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "before_mode, after_mode, restarts",
+    [
+        (RequestPriorityModeEnum.OFF, RequestPriorityModeEnum.AUTO, True),
+        (RequestPriorityModeEnum.AUTO, RequestPriorityModeEnum.OFF, True),
+        # Not named by the edit, or named as it stands: nothing to restart for.
+        (RequestPriorityModeEnum.OFF, None, False),
+        (RequestPriorityModeEnum.AUTO, RequestPriorityModeEnum.AUTO, False),
+    ],
+)
+async def test_a_changed_request_priority_mode_restarts_the_deployment(
+    setup, save_boundary, monkeypatch, before_mode, after_mode, restarts
+):
+    """The mode reaches the engine's command. An instance started under the
+    old mode and a gateway translating under the new one disagree in a way
+    that fails requests, so the change restarts rather than waiting for the
+    stale members to be retired in turn."""
+    setup.model.replicas = 1
+    setup.model.request_priority_mode = before_mode
+    if after_mode is not None:
+        save_boundary.request_priority_mode = after_mode
+    restart_after_save = AsyncMock()
+    monkeypatch.setattr(model_routes, "_restart_after_save", restart_after_save)
+
+    await model_routes.save_model_update(
+        setup.session, setup.ctx, setup.model, save_boundary
+    )
+
+    assert restart_after_save.await_count == (1 if restarts else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode, edit, restarts",
+    [
+        # With the mode on, an edit to the engine's command may turn
+        # priority scheduling on or off while the gateway begins translating
+        # from the saved words.
+        (RequestPriorityModeEnum.AUTO, ["--scheduling-policy", "priority"], True),
+        # Off, the gateway translates nothing, so the edit is an ordinary one.
+        (RequestPriorityModeEnum.OFF, ["--scheduling-policy", "priority"], False),
+        # Named as it stands: nothing changed in the command.
+        (RequestPriorityModeEnum.AUTO, None, False),
+    ],
+)
+async def test_an_edit_to_the_engine_command_restarts_with_the_mode_on(
+    setup, save_boundary, monkeypatch, mode, edit, restarts
+):
+    setup.model.replicas = 1
+    setup.model.request_priority_mode = mode
+    save_boundary.request_priority_mode = mode
+    setup.model.backend_parameters = ["--scheduling-policy", "fcfs"].copy()
+    save_boundary.backend_parameters = (
+        edit if edit is not None else list(setup.model.backend_parameters)
+    )
+    restart_after_save = AsyncMock()
+    monkeypatch.setattr(model_routes, "_restart_after_save", restart_after_save)
+
+    await model_routes.save_model_update(
+        setup.session, setup.ctx, setup.model, save_boundary
+    )
+
+    assert restart_after_save.await_count == (1 if restarts else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode, edit, restarts",
+    [
+        # A disaggregated deployment is entered through its router, which
+        # only forwards, so a role's own words start its own engine: an edit
+        # to them is an edit to the engine's command.
+        (RequestPriorityModeEnum.AUTO, ["--scheduling-policy", "priority"], True),
+        # An override removed by the wholesale rewrite changes the engine's
+        # command too -- the role falls back to the deployment's words.
+        (RequestPriorityModeEnum.AUTO, [], True),
+        # Off, the gateway translates nothing, so the edit is an ordinary one.
+        (RequestPriorityModeEnum.OFF, ["--scheduling-policy", "priority"], False),
+        # Named as it stands: nothing changed in any role's command.
+        (RequestPriorityModeEnum.AUTO, None, False),
+    ],
+)
+async def test_an_edit_to_a_roles_engine_command_restarts_with_the_mode_on(
+    setup, save_boundary, monkeypatch, mode, edit, restarts
+):
+    from gpustack.schemas.models import RoleSpec
+
+    setup.model.replicas = 1
+    setup.model.request_priority_mode = mode
+    save_boundary.request_priority_mode = mode
+    setup.model.roles = [
+        RoleSpec(name="prefill", backend_parameters=["--scheduling-policy", "fcfs"]),
+        RoleSpec(name="decode", backend_parameters=["--scheduling-policy", "fcfs"]),
+    ]
+    roles = [role.model_copy(deep=True) for role in setup.model.roles]
+    if edit is not None:
+        for role in roles:
+            role.backend_parameters = list(edit)
+    save_boundary.roles = roles
+    restart_after_save = AsyncMock()
+    monkeypatch.setattr(model_routes, "_restart_after_save", restart_after_save)
+
+    await model_routes.save_model_update(
+        setup.session, setup.ctx, setup.model, save_boundary
+    )
+
+    assert restart_after_save.await_count == (1 if restarts else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parameters, restarts",
+    [
+        # A role that never wrote parameters inherits the deployment's own,
+        # the FCFS policy included. An empty list does not inherit: it
+        # clears, the engine loses fcfs, GPUStack's injection takes over,
+        # and the gateway follows -- the command changed, so restart.
+        ([], True),
+        # Naming the absence as it stands keeps the inheritance.
+        (None, False),
+    ],
+)
+async def test_a_role_clearing_its_inherited_parameters_restarts(
+    setup, save_boundary, monkeypatch, parameters, restarts
+):
+    """The two spellings of nothing on a role differ where the deployment
+    says something: unset inherits the deployment's parameters and an empty
+    list opts out of them, which is an edit to the engine's command."""
+    from gpustack.schemas.models import RoleSpec
+
+    setup.model.replicas = 1
+    setup.model.request_priority_mode = RequestPriorityModeEnum.AUTO
+    setup.model.backend_parameters = ["--scheduling-policy", "fcfs"]
+    setup.model.roles = [RoleSpec(name="prefill"), RoleSpec(name="decode")]
+    save_boundary.request_priority_mode = RequestPriorityModeEnum.AUTO
+    save_boundary.backend_parameters = list(setup.model.backend_parameters)
+    save_boundary.roles = [
+        RoleSpec(name="prefill", backend_parameters=parameters),
+        RoleSpec(name="decode", backend_parameters=parameters),
+    ]
+    restart_after_save = AsyncMock()
+    monkeypatch.setattr(model_routes, "_restart_after_save", restart_after_save)
+
+    await model_routes.save_model_update(
+        setup.session, setup.ctx, setup.model, save_boundary
+    )
+
+    assert restart_after_save.await_count == (1 if restarts else 0)

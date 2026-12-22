@@ -48,6 +48,23 @@ The **Applies to** column indicates where the environment variable should be set
 | --- | --- | --- | --- |
 | `GPUSTACK_DEBUG_ENABLE_TRACEMALLOC` | Enable Python memory allocation tracing at startup. Independent of `--debug`; tracing adds CPU and memory overhead. Restart GPUStack after changing this setting. | `false` | Server & Worker |
 
+### Server Garbage Collection
+
+| Variable | Description | Default | Applies to |
+| --- | --- | --- | --- |
+| `GPUSTACK_SERVER_GC_THRESHOLD2` | The server calls `gc.set_threshold()` to set Python's generation 2 threshold. Use a positive integer. Invalid values log a warning and leave the thresholds unchanged. | Unset (Python's current threshold) | Server |
+
+Raising this value (for example, to `500`) can reduce the frequency of full collections and increase memory use. Restart the server after setting or removing the variable. Monitor full GC pauses and memory use in [server metrics](user-guide/observability.md#server-metrics).
+
+### Built-in Prometheus
+
+| Variable | Description | Default | Applies to |
+| --- | --- | --- | --- |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_TIME` | Maximum age of stored metrics, e.g. `90d` (`--storage.tsdb.retention.time`). | (empty) | Server |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_SIZE` | Storage limit for metrics, e.g. `80GB` (`--storage.tsdb.retention.size`). | (empty) | Server |
+
+Set these on the server container and restart it. Empty values leave the corresponding flags unset. If both limits are set, Prometheus applies whichever it reaches first. Leave room on disk for the write-ahead log and temporary files.
+
 ### Database Configuration
 
 | Variable                   | Description                                  | Default | Applies to |
@@ -189,18 +206,61 @@ warning.
 
 | Variable                                   | Description                                                                                                                                                                                                                                                                                                                 | Default | Applies to |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | ---------- |
+| `GPUSTACK_MODEL_CATALOG_SOURCE` | Select the model hub for the packaged and official OTA catalogs. Set `modelscope` or `huggingface` to skip connectivity checks. With `auto`, the server uses ModelScope only when it can reach ModelScope but cannot reach Hugging Face. An explicit `--model-catalog-file` overrides the packaged catalog. | `auto` | Server |
 | `GPUSTACK_BOOTSTRAP_WITH_EMBEDDED_SOURCES` | Bring every content kind (model catalog, community backends, built-in backend versions, cache providers) up on its embedded content instead of the published documents, so nothing is fetched from the OTA server. This sets the starting point only: a kind put in service afterwards stays there. Useful where the OTA server is unreachable, or to keep content pinned to the installed version. | `false` (`true` on a development build; an empty value counts as unset) | Server     |
 
 ### Scheduler Configuration
 
 | Variable                                            | Description                                                                 | Default | Applies to |
 | --------------------------------------------------- | --------------------------------------------------------------------------- | ------- | ---------- |
+| `GPUSTACK_SCHEDULER_VALIDATION` | Enforce `strict` or `warn` for engine compatibility checks across all deployments. Leave unset to honor model and role preferences. | (unset) | Server |
 | `GPUSTACK_SCHEDULER_SCALE_UP_PLACEMENT_MAX_SCORE`   | Max placement score used by the scheduler placement scorer.                 | `100`   | Server     |
 | `GPUSTACK_SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE`    | Max locality score added to placement score when model files already exist. | `5`     | Server     |
 | `GPUSTACK_SCHEDULER_SCALE_DOWN_STATUS_MAX_SCORE`    | Scale-down max contribution for status scorer (normalized).                 | `100`   | Server     |
 | `GPUSTACK_SCHEDULER_SCALE_DOWN_OFFLOAD_MAX_SCORE`   | Scale-down max contribution for offload scorer (normalized).                | `10`    | Server     |
 | `GPUSTACK_SCHEDULER_SCALE_DOWN_PLACEMENT_MAX_SCORE` | Scale-down max contribution for placement scorer (normalized).              | `1`     | Server     |
 | `GPUSTACK_SCALING_SCHEDULER_INTERVAL`               | Interval in seconds at which scheduled scaling recomputes each model's replica count from its windows. The reconcile is level-triggered, so this bounds only how long a window boundary can go unnoticed, never correctness. Clamped to a minimum of `1` second. | `30`    | Server     |
+
+#### Engine compatibility checks
+
+Set `scheduler_validation` to `warn` on a model or in an entry of `roles` to try
+a configuration your inference engine supports. For example, an engine that
+pads vision attention heads may accept `--tensor-parallel-size=3` with 16
+vision heads. GPUStack keeps the requested width and reports the mismatch.
+Automatic GPU sizing still searches for a compatible width.
+
+The server option `--scheduler-validation` overrides both preferences. An empty
+or whitespace-only environment value falls back to YAML. A blank YAML value
+leaves the server policy unset. While it is set, writes preserve existing
+preferences and new deployments have no local preference. After removing it,
+a role inherits the model setting unless it specifies its own. Set a preference
+to `null` to clear it. Both roles must allow warnings for a check involving a pair.
+
+When no server, model or role policy applies, GPUStack defaults to `strict`
+and keeps the following behaviors for backward compatibility.
+
+- The scheduler can still queue a model whose architecture the preview
+  reports as unknown or unsupported. Explicit `strict` blocks it at enqueue.
+- `GPUSTACK_SKIP_MODEL_EVALUATION=1` can skip architecture and prefill/decode
+  compatibility checks. An explicit policy applies to these checks even with
+  the flag set.
+- With manually selected GPUs, `GPUSTACK_SKIP_GPU_COUNT_CHECK=1` or vLLM's
+  `GPUSTACK_MANUAL_DP=1` can also skip the final tensor parallelism (TP)
+  divisibility check. An explicit policy keeps the GPU count exemption and
+  checks TP divisibility when the layout is known.
+
+In `strict` mode, manual GPU selection can still allow a single replica to
+exceed estimated capacity. In `warn` mode, the scheduler rejects overcommitted
+placements even when no engine warning has been reported yet.
+
+The evaluation response lists waived rules in `results[].validation_warnings`.
+Check `compatible` and `error` before proceeding. Automatic placement still
+enforces GPU capacity. Both modes enforce port reservations, worker eligibility,
+permissions, rank allocation and required configuration structure. An engine
+may reject arguments at startup or when the roles first exchange data.
+Inspect the instance's
+`scheduler_validation_result` for its placement mode and warnings, and the
+engine log for startup errors.
 
 #### Multi-Role Group Scheduling
 
@@ -266,7 +326,7 @@ These weights and windows apply to deployments that declare roles — a prefill-
 | `GPUSTACK_MODEL_RAM_CLAIM`                                | User-declared RAM requirement (in Byte) for the model, used by the scheduler for capacity planning.                                                                                                                                                                                                                         | (empty) | Model          |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | User-declared VRAM requirement (in Byte) for the model, used by the scheduler for capacity planning.                                                                                                                                                                                                                        | (empty) | Model          |
 | `GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES`                 | Apply Qwen3 reranker templates to the request body. See instructions in https://huggingface.co/Qwen/Qwen3-Reranker-0.6B.                                                                                                                                                                                                    | (empty) | Model          |
-| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | Set a non-empty value such as `1` in the deployment's top-level `env` to continue the preview after model metadata evaluation errors. Catalog model specs can supply this value as a default. The preview still validates inputs and estimates resources when possible. For PD, the flag also skips P/D pairing checks and the early accelerator type check. Actual scheduling and startup checks still apply. | (empty) | Model          |
+| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | Set a non-empty value such as `1` in the deployment's top-level `env` to continue the preview after model metadata evaluation errors. Catalog model specs can supply this value as a default. The preview still validates inputs and estimates resources when possible. For PD, the flag skips the early accelerator type check and skips P/D pairing checks only when no validation policy is set. Actual scheduling and startup checks still apply. | (empty) | Model          |
 | `GPUSTACK_MANUAL_DP`                                      | Added after GPUStack 2.3.1. Set to `1` to preserve manual DP across separate deployments with newer vLLM MP versions.                                                                                                                                                                                                       | `0`     | Model          |
 | `GPUSTACK_SKIP_GPU_COUNT_CHECK`                           | Skips the validation that the manually selected GPU count must equal the parallelism world size (tp×pp×dp). Only takes effect when GPUs are manually selected; auto-scheduling is never affected. Use for manual single-node deployments where the parallelism parameters intentionally differ from the selected GPU count. | (empty) | Model          |
 | `GPUSTACK_DISABLE_METRICS`                                | Disables metric expose and collection for the model.                                                                                                                                                                                                                                                                        | (empty) | Model          |
@@ -316,7 +376,7 @@ They are only usable within workers. Please set the environment variables in the
 
 | Variable                                           | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Default                                 |
 | -------------------------------------------------- |--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------| --------------------------------------- |
-| `GPUSTACK_RUNTIME_DETECT`                          | Detector to use. Options: Auto, AMD, ASCEND, CAMBRICON, HYGON, ILUVATAR, METAX, MTHREADS, NVIDIA.                                                                                                                                                                                                                                                                                                                                                                                                                                          | `Auto`                                  |
+| `GPUSTACK_RUNTIME_DETECT`                          | Detector to use. Options: Auto, AMD, ASCEND, CAMBRICON, HYGON, ILUVATAR, INTEL, METAX, MTHREADS, NVIDIA.                                                                                                                                                                                                                                                                                                                                                                                                                                          | `Auto`                                  |
 | `GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK`             | Enable no PCI check during detection. Useful for WSL environments.                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | (empty)                                 |
 | `GPUSTACK_RUNTIME_DETECT_PCI_CLASS_PREFIXES`       | The PCI class prefixes to check during detection. When `GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK` is false, the detector will check if the PCI class of the device starts with any of the given prefixes.                                                                                                                                                                                                                                                                                                                                      | 02,03,0b,12                             |
 | `GPUSTACK_RUNTIME_DETECT_BACKEND_MAP_RESOURCE_KEY` | The detected backend mapping to resource keys, e.g `{"cuda": "nvidia.com/devices", "rocm": "amd.com/devices"}`. Used to map the gpustack-runner's backend name to the corresponding resource key.                                                                                                                                                                                                                                                                                                                                          | The default values named by each vendor |

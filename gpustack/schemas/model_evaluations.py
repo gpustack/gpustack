@@ -92,6 +92,7 @@ class ModelEvaluationRequest(BaseModel):
 class ModelEvaluationResult(BaseModel):
     placement_preview: Optional[PlacementPreview] = None
     compatible: bool = True
+    validation_warnings: List[str] = Field(default_factory=list)
     compatibility_messages: Optional[List[str]] = []
     scheduling_messages: Optional[List[str]] = []
     default_spec: Optional[ModelSpec] = None

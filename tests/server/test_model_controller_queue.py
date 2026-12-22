@@ -683,6 +683,20 @@ async def test_replica_lock_is_released_before_the_status_pass():
     assert order[:3] == ["sync_replicas", "commit", "sync_model_status"]
 
 
+def _freeze_service_clock(
+    monkeypatch, now: datetime = datetime(2026, 1, 1, tzinfo=timezone.utc)
+) -> datetime:
+    from gpustack.server import services
+
+    class _FrozenDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.replace(tzinfo=None) if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr(services, "datetime", _FrozenDateTime)
+    return now
+
+
 @pytest.fixture
 def managed_recovery(monkeypatch):
     model = Model(
@@ -762,6 +776,7 @@ async def test_managed_pd_retry_obeys_running_plan_and_allows_unbound_v23(
     managed_recovery, monkeypatch, binding
 ):
     from gpustack.server.pd import runtime as pd_runtime
+    from gpustack.validation.scheduler import EngineValidation
 
     ctx = managed_recovery
     ctx.model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
@@ -776,6 +791,8 @@ async def test_managed_pd_retry_obeys_running_plan_and_allows_unbound_v23(
     )
     ctx.instance.group_id = "1-running"
     ctx.instance.role = "prefill"
+    decision = EngineValidation(mode="warn", warnings=["placement rule"])
+    ctx.instance.scheduler_validation_result = decision.model_copy(deep=True)
     if binding != "unbound":
         ctx.instance.pd_revision_id = 11
         ctx.model.stale = True
@@ -789,6 +806,7 @@ async def test_managed_pd_retry_obeys_running_plan_and_allows_unbound_v23(
 
     await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
 
+    assert ctx.instance.scheduler_validation_result == decision
     if binding == "active":
         load.assert_awaited_once_with(ctx.session, ctx.model, 11)
         assert ctx.instance.state == ModelInstanceStateEnum.SCHEDULED
@@ -1417,15 +1435,16 @@ async def test_entering_group_recovery_waits_for_every_old_member(legacy_recover
     'blocked', ['restart_off', 'draining', 'model_restart', 'stopped', 'backoff']
 )
 async def test_legacy_recovery_keeps_existing_policy_and_persisted_backoff(
-    legacy_recovery, blocked
+    legacy_recovery, monkeypatch, blocked
 ):
     from uuid import uuid4
     from gpustack.schemas.models import ModelInstanceLegacyStop
 
+    now = _freeze_service_clock(monkeypatch)
     ctx = legacy_recovery
     ctx.instance.state = ModelInstanceStateEnum.ERROR
     ctx.instance.restart_count = 2
-    ctx.instance.last_restart_time = datetime.now(timezone.utc)
+    ctx.instance.last_restart_time = now
     ctx.instance.distributed_servers.legacy_stop = ModelInstanceLegacyStop(
         token=uuid4(),
         restart_count=2,
@@ -1436,9 +1455,9 @@ async def test_legacy_recovery_keeps_existing_policy_and_persisted_backoff(
     if blocked == 'restart_off':
         ctx.model.restart_on_error = False
     elif blocked == 'draining':
-        ctx.instance.draining_since = datetime.now(timezone.utc)
+        ctx.instance.draining_since = now
     elif blocked == 'model_restart':
-        ctx.model.restarting_since = datetime.now(timezone.utc)
+        ctx.model.restarting_since = now
     elif blocked == 'stopped':
         ctx.model.replicas = 0
     due = await ModelInstanceService(ctx.session).reconcile_managed_instance(
@@ -1447,7 +1466,7 @@ async def test_legacy_recovery_keeps_existing_policy_and_persisted_backoff(
     assert ctx.instance.restart_count == 2
     ctx.write.assert_not_awaited()
     if blocked == 'backoff':
-        assert due == pytest.approx(20, abs=0.2)
+        assert due == 20
         ctx.instance.last_restart_time -= timedelta(seconds=21)
         await ModelInstanceService(ctx.session).reconcile_managed_instance(
             ctx.instance.id, 2
@@ -1640,27 +1659,28 @@ async def test_managed_failure_requests_cleanup_even_with_automatic_restart_off(
     [(0, 0), (1, 10), (2, 20), (3, 40), (4, 80), (5, 160), (6, 300), (1000, 300)],
 )
 async def test_managed_restart_backoff_survives_a_new_service(
-    managed_recovery, restart_count, delay
+    managed_recovery, monkeypatch, restart_count, delay
 ):
+    now = _freeze_service_clock(monkeypatch)
     ctx = managed_recovery
     ctx.instance.state = ModelInstanceStateEnum.ERROR
     ctx.instance.restart_count = restart_count
     ctx.instance.distributed_servers.workloads = []
     ctx.instance.distributed_servers.orchestration_mode = "managed"
-    ctx.instance.last_restart_time = datetime.now(timezone.utc) - timedelta(seconds=1)
+    ctx.instance.last_restart_time = now - timedelta(seconds=1)
 
     due = await ModelInstanceService(ctx.session).reconcile_managed_instance(
         ctx.instance.id, restart_count
     )
 
     if delay:
-        assert due == pytest.approx(delay - 1, abs=0.2)
+        assert due == delay - 1
         ctx.write.assert_not_awaited()
-        ctx.instance.updated_at = datetime.now(timezone.utc)
+        ctx.instance.updated_at = now
         repeated_due = await ctx.service.reconcile_managed_instance(
             ctx.instance.id, restart_count
         )
-        assert repeated_due == pytest.approx(due, abs=0.2)
+        assert repeated_due == due
         ctx.instance.last_restart_time -= timedelta(seconds=delay)
         await ModelInstanceService(ctx.session).reconcile_managed_instance(
             ctx.instance.id, restart_count
@@ -2594,17 +2614,18 @@ async def test_engine_failure_takes_priority_over_smg_recovery(smg_recovery):
 
 
 @pytest.mark.asyncio
-async def test_smg_backoff_survives_service_restart(smg_recovery):
+async def test_smg_backoff_survives_service_restart(smg_recovery, monkeypatch):
+    now = _freeze_service_clock(monkeypatch)
     ctx = smg_recovery
     smg = ctx.instance.distributed_servers.workloads[-1]
     smg.state = ModelInstanceWorkloadStateEnum.STOPPED
     smg.component.stop_requested = True
     smg.component.attempt = 2
-    smg.component.last_restart_time = datetime.now(timezone.utc)
+    smg.component.last_restart_time = now
     due = await ModelInstanceService(ctx.session).reconcile_managed_instance(
         ctx.instance.id, 0
     )
-    assert 18 < due <= 20
+    assert due == 20
     assert ctx.instance.distributed_servers.workloads[-1].component.attempt == 2
     ctx.instance.distributed_servers.workloads[
         -1
@@ -2655,7 +2676,10 @@ async def test_smg_readiness_requires_complete_engine_and_current_smg(
 
 
 @pytest.mark.asyncio
-async def test_controller_resumes_smg_backoff_and_unknown_observation(smg_recovery):
+async def test_controller_resumes_smg_backoff_and_unknown_observation(
+    smg_recovery, monkeypatch
+):
+    now = _freeze_service_clock(monkeypatch)
     ctx = smg_recovery
     smg = ctx.instance.distributed_servers.workloads[-1]
     smg.state = ModelInstanceWorkloadStateEnum.UNKNOWN
@@ -2671,9 +2695,9 @@ async def test_controller_resumes_smg_backoff_and_unknown_observation(smg_recove
         smg = ctx.instance.distributed_servers.workloads[-1]
         smg.state = ModelInstanceWorkloadStateEnum.STOPPED
         smg.component.attempt = 1
-        smg.component.last_restart_time = datetime.now(timezone.utc)
+        smg.component.last_restart_time = now
         due = await _controller()._sync_managed_model_instances(ctx.session, ctx.model)
-        assert 8 < due <= 10
+        assert due == 10
     assert ctx.instance.restart_count == 0
 
 
@@ -3400,6 +3424,7 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
     from gpustack.schemas.cache_services import CacheConfigSnapshot
     from gpustack.schemas.workers import Worker
     from gpustack.server import controllers
+    from gpustack.validation.scheduler import EngineValidation
     from sqlalchemy.orm.attributes import set_committed_value
 
     ctx = managed_recovery
@@ -3433,6 +3458,9 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
     ctx.instance.spec_digest = await controllers.model_spec_digest(
         ctx.session, ctx.model
     )
+    decision = EngineValidation(mode="warn", warnings=["old configuration"])
+    ctx.instance.scheduler_validation_result = decision.model_copy(deep=True)
+    ctx.model.scheduler_validation = "strict"
     old_files = [
         ModelFile(
             id=wid,
@@ -3485,6 +3513,7 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
         ctx.session, ctx.model
     )
     if not edited:
+        assert ctx.instance.scheduler_validation_result == decision
         assert ctx.instance.model_files == old_files
         assert ctx.instance.resolved_path == '/models/primary-A'
         ctx.session.execute.assert_not_awaited()
@@ -3500,12 +3529,15 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
     assert ctx.instance.draft_model_download_progress is None
     assert ctx.instance.cache_config is None
     assert ctx.instance.model_config_snapshot is None
+    assert ctx.instance.scheduler_validation_result == EngineValidation(mode="strict")
+    assert EngineValidation.for_launch(ctx.instance).mode == "strict"
     cache_config.assert_awaited_once_with(
         ctx.session,
         ctx.model,
         worker=worker,
         spans_workers=True,
         backend_family=BackendEnum.VLLM,
+        validation=ctx.instance.scheduler_validation_result,
     )
     assert ctx.instance.model_files == []
     assert ctx.instance.draft_model_files == []

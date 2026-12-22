@@ -25,9 +25,7 @@ from gpustack.observability.tracing import (
     set_engine_trace_service_name,
 )
 from gpustack.scheduler.model_registry import is_multimodal_model
-from gpustack.schemas.inference_backend import is_built_in_backend_custom_version
 from gpustack.schemas.models import (
-    BackendEnum,
     get_engine_version,
     LoraListEntry,
     ModelInstance,
@@ -44,7 +42,10 @@ from gpustack.utils.command import (
     find_bool_parameter,
     find_parameter,
     extend_args_no_exist,
+    engine_version_schedules_by_priority,
+    extend_sglang_priority_scheduling_arguments,
     format_backend_parameters,
+    request_priority_injection_enabled,
 )
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.runtime import set_container_rdma
@@ -63,6 +64,7 @@ from gpustack.worker.backends.base import (
     read_lora_max_rank,
 )
 
+from gpustack.validation.scheduler import EngineValidation
 from gpustack.utils.model_instance_workers import (
     sglang_algorithm_name,
     get_model_instance_workloads,
@@ -70,6 +72,7 @@ from gpustack.utils.model_instance_workers import (
     sglang_smg_mode,
     sglang_parallelism,
     validate_sglang_dpa_version,
+    validate_sglang_diffusion_version,
 )
 
 
@@ -303,7 +306,12 @@ class SGLangServer(InferenceServer):
         if not image:
             raise ValueError("Can't find compatible SGLang image")
 
-        validate_sglang_dpa_version(self._model, backend_family=self._backend_family)
+        validation = EngineValidation.for_launch(self._model_instance)
+        validate_sglang_dpa_version(
+            self._model, backend_family=self._backend_family, validation=validation
+        )
+        for message in validation.warnings:
+            logger.warning("Instance %s: %s", self._model_instance.name, message)
 
         if managed:
             self._smg_router_version = resolve_sglang_smg_router_version(
@@ -366,19 +374,12 @@ class SGLangServer(InferenceServer):
         env: Dict[str, str],
         image: str,
     ):
-        engine_version = get_engine_version(self._model) if self.is_diffusion else None
-        if (
-            engine_version is not None
-            and not is_built_in_backend_custom_version(
-                BackendEnum.SGLANG,
-                self._model.backend_version,
-                self._model.image_name,
-            )
-            and version_in_range(engine_version, "<0.5.5") is True
-        ):
-            raise ValueError(
-                "SGLang versions <= 0.5.5 do not support Diffusion models."
-            )
+        if self.is_diffusion:
+            instance = getattr(self, "_model_instance", None)
+            validation = EngineValidation.for_launch(instance)
+            validate_sglang_diffusion_version(self._model, validation)
+            for message in validation.warnings:
+                logger.warning("Instance %s: %s", instance.name, message)
 
         command, command_args = self._override_entrypoint(
             command, command_args, command_script
@@ -668,6 +669,18 @@ class SGLangServer(InferenceServer):
             self._model_instance.mounted_loras,
             self._model.backend_parameters,
         )
+
+        # The deployment's request priority switch reaches the engine here:
+        # priority scheduling on, unless the deployment set the flag itself.
+        if request_priority_injection_enabled(self._model) and (
+            # An engine from before the flag would not start with it.
+            engine_version_schedules_by_priority(
+                "sglang", get_engine_version(self._model)
+            )
+        ):
+            extend_sglang_priority_scheduling_arguments(
+                arguments, self._model.backend_parameters
+            )
 
         # Add platform-specific parameters before user params so they appear in injected slice.
         if is_ascend(self._get_selected_gpu_devices()):

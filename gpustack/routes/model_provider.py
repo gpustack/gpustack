@@ -347,9 +347,6 @@ async def update_model_provider(
     id: int,
     input: ModelProviderUpdate,
 ):
-    # Unlocked, deliberately: the cascade below deletes target rows while
-    # this row would be held, the reverse of the target write path's order
-    # (target rows, then provider reads); locking here would deadlock.
     provider = await ModelProvider.one_by_id(session=session, id=id)
     assert_resource_visible(
         ctx,
@@ -357,6 +354,18 @@ async def update_model_provider(
         not_found_message=f"provider {id} not found",
     )
     validate_provider(input)
+    # The provider row is locked before its targets, the order documented on
+    # ``_lock_route`` in routes/model_routes.py. Target writers hold the same
+    # lock while they validate a target's model against the provider, so a
+    # target cannot name a model this write removes once its targets are
+    # deleted below. The commit ends the visibility read's transaction, so
+    # the lock is the first statement of a new one.
+    await session.commit()
+    provider = await ModelProvider.one_by_id(
+        session=session, id=id, for_update=True, refresh=True
+    )
+    if provider is None:
+        raise NotFoundException(message=f"provider {id} not found")
     # Rename check: if the caller is changing ``name``, make sure the
     # new name doesn't collide with another provider under the same
     # owner. The composite UNIQUE on the table would catch this at
@@ -410,19 +419,17 @@ async def update_model_provider(
                 existing_tokens=provider.api_tokens or [],
                 api_tokens=input.api_tokens or [],
             )
+        if len(deleted_models) > 0:
+            targets = await ModelRouteTarget.all_by_field(
+                session=session, field="provider_id", value=id, for_update=True
+            )
+            for target in targets:
+                if target.overridden_model_name in deleted_models:
+                    await target.delete(session=session, auto_commit=False)
         await provider.update(
             session=session, source=input_dict, auto_commit=len(deleted_models) == 0
         )
         if len(deleted_models) > 0:
-            routes = await ModelRouteTarget.all_by_fields(
-                session=session,
-                fields={"provider_id": id},
-                extra_conditions=[
-                    ModelRouteTarget.overridden_model_name.in_(deleted_models)
-                ],
-            )
-            for route in routes:
-                await route.delete(session=session, auto_commit=False)
             await session.commit()
     except Exception as e:
         raise InternalServerErrorException(
@@ -489,18 +496,36 @@ async def _refresh_routes_decision_image_input_best_effort(
     "/{id}",
 )
 async def delete_model_provider(session: SessionDep, ctx: TenantContextDep, id: int):
-    existing = await ModelProvider.one_by_id(
-        session=session,
-        id=id,
-        for_update=True,
-        options=[selectinload(ModelProvider.model_route_targets)],
-    )
+    existing = await ModelProvider.one_by_id(session=session, id=id)
     if not existing or existing.deleted_at is not None:
         raise NotFoundException(message=f"provider {id} not found")
     assert_resource_visible(
         ctx,
         existing,
         not_found_message=f"provider {id} not found",
+    )
+    # Ends the transaction of the visibility read, so on MySQL's REPEATABLE
+    # READ the reference checks below read a snapshot taken after the locks,
+    # which includes what a route write committed while this one waited.
+    await session.commit()
+    # The provider row is locked before the target rows the cascade deletes,
+    # the order documented on ``_lock_route`` in routes/model_routes.py.
+    existing = await ModelProvider.one_by_id(
+        session=session, id=id, for_update=True, refresh=True
+    )
+    if not existing or existing.deleted_at is not None:
+        raise NotFoundException(message=f"provider {id} not found")
+    await ModelRouteTarget.all_by_field(
+        session=session, field="provider_id", value=id, for_update=True
+    )
+    # Reloaded with the targets the cascade deletes once they are locked, so
+    # a target another writer deleted before the lock is not deleted again.
+    existing = await ModelProvider.one_by_id(
+        session=session,
+        id=id,
+        for_update=True,
+        options=[selectinload(ModelProvider.model_route_targets)],
+        refresh=True,
     )
     # A decision-service provider pinned by a route's decision policy would
     # leave the route rendering a dangling providerId after deletion. The

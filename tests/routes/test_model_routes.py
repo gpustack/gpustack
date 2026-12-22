@@ -1166,6 +1166,84 @@ async def test_update_model_route_notifies_created_model_targets(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_update_route_rename_without_targets_keeps_targets(monkeypatch):
+    # A PUT carrying only a new name keeps the existing targets and moves
+    # them to the renamed route.
+    _capture_target_updates(monkeypatch)
+    route = SimpleNamespace(
+        id=1,
+        name="r1",
+        targets=1,
+        ready_targets=1,
+        owner_principal_id=None,
+        deleted_at=None,
+        meta=None,
+    )
+    target = ModelRouteTarget(
+        id=1,
+        name="r1-abcde",
+        route_name="r1",
+        route_id=1,
+        model_id=5,
+        weight=1,
+        state=TargetStateEnum.ACTIVE,
+    )
+    monkeypatch.setattr(model_routes, "assert_resource_visible", lambda *a, **k: None)
+    monkeypatch.setattr(
+        model_routes, "revoke_model_access_cache", AsyncMock(return_value=None)
+    )
+
+    async def fake_one_by_fields(session, fields, **kw):
+        return None
+
+    async def fake_one_by_id(session=None, id=None, **kw):
+        return route
+
+    async def fake_all_by_field(session=None, field=None, value=None, **kw):
+        return [target]
+
+    async def fake_dispatch(action, route_, plugins, session):
+        return None
+
+    monkeypatch.setattr(ModelRoute, "one_by_fields", fake_one_by_fields)
+    monkeypatch.setattr(ModelRoute, "one_by_id", fake_one_by_id)
+    monkeypatch.setattr(ModelRouteTarget, "all_by_field", fake_all_by_field)
+    monkeypatch.setattr(model_routes, "dispatch_route_hooks", fake_dispatch)
+    monkeypatch.setattr(
+        model_routes.ModelRouteService, "update", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        model_routes, "_route_with_fresh_lb_mode", AsyncMock(return_value=route)
+    )
+    events = []
+    session = MagicMock(commit=AsyncMock(side_effect=lambda: events.append("commit")))
+
+    async def fake_evict(self, route_, *old_names):
+        events.append(("evict", old_names))
+
+    monkeypatch.setattr(
+        model_routes.ModelRouteService, "evict_route_caches", fake_evict
+    )
+
+    result = await model_routes.update_model_route(
+        id=1,
+        session=session,
+        ctx=MagicMock(),
+        input=ModelRouteUpdate(name="r2"),
+    )
+    assert result is route
+    # The old and new names are evicted after the commit that writes the
+    # rename (taking the route lock commits earlier reads first).
+    assert events[-2:] == ["commit", ("evict", ("r1",))]
+    assert target.route_name == "r2"
+    assert target.model_id == 5
+    # A name-only update leaves the target's configuration as it is, so a
+    # ready target stays ACTIVE and the route stays ready under its new name.
+    assert target.state == TargetStateEnum.ACTIVE
+    assert (route.targets, route.ready_targets) == (1, 1)
+
+
+@pytest.mark.asyncio
 async def test_batch_rejects_mixed_weights(monkeypatch):
     """A write that would leave some targets weighted and others not is
     rejected at the API on the post-write ROW state: LB cannot render
@@ -1639,6 +1717,9 @@ async def test_add_targets_commits_recounted_route_counters(monkeypatch):
     monkeypatch.setattr(model_routes, "_refresh_route_lb_mode", AsyncMock())
     monkeypatch.setattr(model_routes, "_apply_target_plugin_sections", AsyncMock())
     monkeypatch.setattr(ModelRoute, "one_by_id", AsyncMock(return_value=route))
+    monkeypatch.setattr(
+        model_routes, "_route_write_provider_ids", AsyncMock(return_value=set())
+    )
     monkeypatch.setattr(model_routes, "assert_resource_visible", lambda *a, **k: None)
 
     await model_routes.add_model_route_targets(
@@ -1759,6 +1840,9 @@ async def test_update_target_keeps_groups_the_request_does_not_set(monkeypatch):
 
     monkeypatch.setattr(ModelRouteTarget, "one_by_id", AsyncMock(return_value=existing))
     monkeypatch.setattr(ModelRoute, "one_by_id", AsyncMock(return_value=route))
+    monkeypatch.setattr(
+        model_routes, "_route_write_provider_ids", AsyncMock(return_value=set())
+    )
     monkeypatch.setattr(ModelRouteTarget, "all_by_field", fake_all_by_field)
     monkeypatch.setattr(model_routes, "validate_targets", AsyncMock(return_value=None))
     monkeypatch.setattr(model_routes.ModelRouteService, "update", fake_service_update)
@@ -1846,6 +1930,9 @@ async def test_delete_target_recounts_route_counters(monkeypatch):
         committed["ready_targets"] = model_route.ready_targets
 
     monkeypatch.setattr(ModelRouteTarget, "one_by_id", AsyncMock(return_value=deleted))
+    monkeypatch.setattr(
+        ModelRoute, "one_by_id", AsyncMock(return_value=deleted.model_route)
+    )
     monkeypatch.setattr(ModelRouteTarget, "all_by_field", fake_all_by_field)
     monkeypatch.setattr(ModelRouteTarget, "delete", AsyncMock())
     monkeypatch.setattr(model_routes, "dispatch_target_hooks", AsyncMock())

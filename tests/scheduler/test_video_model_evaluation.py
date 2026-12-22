@@ -166,7 +166,8 @@ async def test_metadata_failure_without_a_model_id_keeps_its_diagnostic(
     with pytest.raises(ConnectionError, match="hub unavailable"):
         await calculator.get_diffusers_model_index_with_workers(model)
     assert "org/model" in caplog.text
-    assert "hub unavailable" in caplog.text
+    assert "ConnectionError" in caplog.text
+    assert "hub unavailable" not in caplog.text
 
 
 @pytest.mark.asyncio

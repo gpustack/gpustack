@@ -10,6 +10,7 @@ import logging
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from openai.types import Model as OAIModel
 from openai.pagination import SyncPage
+from pydantic import TypeAdapter
 from sqlmodel import or_, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from starlette.datastructures import UploadFile
@@ -68,6 +69,8 @@ from gpustack.gateway.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+_STREAM_BOOL = TypeAdapter(bool)
 
 
 # A worker that is down or unroutable fails the connect quickly; the total
@@ -267,6 +270,28 @@ async def _capture_image_request_params(
     )
 
 
+async def _attribute_unavailable_route(
+    model_route_service: ModelRouteService, model_route: ModelRoute
+) -> None:
+    """Attribute an unavailable route when it has exactly one local model."""
+    span = current_inference_span()
+    if not span.is_recording() or getattr(model_route, "deleted_at", None) is not None:
+        return
+
+    try:
+        model_ids = await model_route_service.get_live_target_model_ids(model_route.id)
+    except Exception:
+        logger.warning(
+            "Failed to load targets for unavailable model route %s",
+            model_route.id,
+            exc_info=True,
+        )
+        return
+
+    if len(model_ids) == 1 and model_ids[0] is not None:
+        span.set_attribute("gpustack.model_id", model_ids[0])
+
+
 async def proxy_request_by_model(
     request: Request,
     user: CurrentUserDep,
@@ -313,11 +338,13 @@ async def proxy_request_by_model(
             # misses /healthz does that to every model on it; a group with a
             # role at zero ready members does it too). 404 would tell the
             # caller a deployed model is gone and not to retry, so split them.
-            if await model_route_service.get_by_name(model_name) is None:
+            model_route = await model_route_service.get_by_name(model_name)
+            if model_route is None:
                 raise NotFoundException(
                     message="Model not found",
                     is_openai_exception=True,
                 )
+            await _attribute_unavailable_route(model_route_service, model_route)
             raise ServiceUnavailableException(
                 message="No running instances available",
                 is_openai_exception=True,
@@ -563,6 +590,12 @@ async def parse_json_body(request: Request):
         body_json = await request.json()
         model_name = body_json.get("model")
         stream = body_json.get("stream", False)
+        if stream is None:
+            # OpenAI clients can send null, but some engines require a boolean.
+            stream = body_json["stream"] = False
+        elif isinstance(stream, str):
+            # Match the engine's boolean aliases when choosing the SSE relay.
+            stream = body_json["stream"] = _STREAM_BOOL.validate_python(stream)
         return body_json, model_name, stream
     except Exception as e:
         raise BadRequestException(
@@ -742,6 +775,7 @@ def filter_headers(headers, *, internal_inference: bool = False):
         "authorization",
         "x-api-key",
         "cookie",
+        "x-gpustack-gateway-hop",
     }
     if not internal_inference:
         # The Worker leg gets its trace context from the platform.

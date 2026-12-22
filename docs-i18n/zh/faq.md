@@ -8,7 +8,7 @@ translation_status: translated
 
 ### 异构集群支持 { #hybrid-cluster-support }
 
-GPUStack 支持由 NVIDIA、AMD、昇腾 NPU、海光 DCU、摩尔线程、天数智芯、沐曦、寒武纪和平头哥 PPU 组成的异构集群，同时支持 AMD64 和 ARM64 架构。
+GPUStack 支持由 NVIDIA、AMD、昇腾 NPU、海光 DCU、摩尔线程、天数智芯、沐曦、寒武纪、平头哥 PPU 和 Intel GPU 组成的异构集群，同时支持 AMD64 和 ARM64 架构。
 
 ### 分布式推理支持 { #distributed-inference-support }
 

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Query
 from gpustack.api.exceptions import NotFoundException
 from gpustack.api.tenant import assert_cluster_visible, tenant_list_conditions
 from gpustack.schemas.clusters import Cluster
-from gpustack.schemas.common import PaginatedList, Pagination
+from gpustack.schemas.common import DatabaseId, PaginatedList, Pagination
 from gpustack.schemas.gpu_devices import GPUDevice
 from gpustack.server.catalog import (
     ModelSetPublic,
@@ -104,7 +104,7 @@ async def get_model_specs(
     ctx: TenantContextDep,
     id: int,
     params: ListParamsDep,
-    cluster_id: Optional[int] = Query(
+    cluster_id: Optional[DatabaseId] = Query(
         None, description="Filter specs compatible with the given cluster ID."
     ),
 ):
@@ -125,7 +125,9 @@ async def get_model_specs(
     specs = filter_specs_by_gpu(gpus or [], specs)
 
     count = len(specs)
-    total_page = math.ceil(count / params.perPage)
+    # The route returns the whole collection; the page size only shapes the
+    # metadata, so totalPage describes the payload rather than a slice.
+    total_page = int(count > 0)
     pagination = Pagination(
         page=params.page,
         perPage=params.perPage,

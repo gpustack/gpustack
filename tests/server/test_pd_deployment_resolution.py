@@ -316,6 +316,57 @@ def test_worker_requires_reported_execution_schema_and_role_platform():
     assert [reason.role for reason in result.reasons] == ['router']
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'worker_version, schemas, router_version, expected_error',
+    [
+        ('v0.0.0', [], None, 'worker_unconfirmed'),
+        ('v2.3.1', [1], None, 'worker_unconfirmed'),
+        ('v0.0.0', [1], '9.9.9', 'router_catalog_image_unavailable'),
+        ('v0.0.0', [1], None, None),
+    ],
+)
+async def test_router_preview_distinguishes_worker_and_image_compatibility(
+    monkeypatch, worker_version, schemas, router_version, expected_error
+):
+    from gpustack.schemas.workers import KernelInfo
+    from gpustack.server.pd import mode_resolver
+    from tests.fixtures.workers.fixtures import linux_nvidia_22_H100_80gx8
+    from tests.pd_role_catalog import role_catalog
+
+    monkeypatch.setattr(mode_resolver, '__version__', 'v0.0.0')
+    worker = linux_nvidia_22_H100_80gx8()
+    worker.worker_version = worker_version
+    worker.status.kernel = KernelInfo(name='Linux', architecture='x86_64')
+    worker.status.pd_execution_versions = schemas
+    context = mode_resolver.PDResolutionContext(
+        workers_by_cluster={1: [worker]},
+        backends_by_scope={},
+        overrides=[],
+        role_catalog=role_catalog(),
+    )
+    result = await mode_resolver.load_pd_deployment_resolution(
+        None,
+        deployment(backend='vLLM Router', backend_version=router_version),
+        owner_principal_id=1,
+        cluster_id=1,
+        resolution_context=context,
+        skip_remote_probes=True,
+    )
+
+    if expected_error is None:
+        assert result.plan is not None, result.reasons
+        assert result.plan.roles['router'].artifact.platform == 'linux/amd64'
+        return
+    assert result.status == 'mismatch'
+    assert result.plan is None
+    reason = result.reasons[0]
+    assert (reason.code, reason.role) == (expected_error, 'router')
+    if expected_error == 'worker_unconfirmed':
+        assert reason.setting is None
+    assert result.candidates[0].reasons[0] == reason
+
+
 def test_preview_suppression_preserves_user_values_and_catalog_defaults():
     from gpustack.schemas.pd_mode_resolution import PDImageArtifact
     from gpustack.schemas.role_images import RoleImageCatalog
@@ -378,10 +429,15 @@ def test_nixl_preview_preserves_recipe_templates_with_editable_connector_and_env
         ({'kv_connector': 'NixlConnector', 'kv_role': 'kv_consumer'}, 'kv_role'),
     ],
 )
-def test_nixl_connector_override_cannot_change_transport_or_role(descriptor, setting):
+@pytest.mark.parametrize('legacy_skip', [False, True])
+def test_nixl_connector_override_cannot_change_transport_or_role(
+    descriptor, setting, legacy_skip
+):
     from gpustack.server.pd.mode_resolver import resolve_pd_deployment
 
     model = deployment()
+    if legacy_skip:
+        model.env = {"GPUSTACK_SKIP_MODEL_EVALUATION": "1"}
     model.roles[0].backend_parameters = ['--kv-transfer-config', json.dumps(descriptor)]
     result = resolve_pd_deployment(model, {'nvidia'}, {}, {})
 
@@ -2853,3 +2909,40 @@ def test_resolve_pd_deployment_skips_feature_probing_when_base_plan_is_none(
     assert res.plan is None
     assert res.available_features == []
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "legacy_skip,server,model,prefill,expected_reason",
+    [
+        (False, None, None, None, "invalid_configuration"),
+        (False, None, "warn", None, "engine_validation_warning"),
+        (False, "strict", "warn", None, "invalid_configuration"),
+        (True, None, None, None, None),
+        (True, "strict", None, None, "invalid_configuration"),
+        (True, None, "strict", None, "invalid_configuration"),
+        (True, None, None, "strict", "invalid_configuration"),
+        (True, None, "warn", None, "engine_validation_warning"),
+    ],
+)
+def test_resolved_pairing_respects_legacy_skip_and_explicit_policies(
+    config, monkeypatch, legacy_skip, server, model, prefill, expected_reason
+):
+    from gpustack.server.pd.mode_resolver import (
+        resolve_pd_deployment,
+        resolution_can_commit,
+    )
+
+    monkeypatch.setattr(config, "scheduler_validation", server)
+    draft = deployment()
+    if legacy_skip:
+        draft.env = {"GPUSTACK_SKIP_MODEL_EVALUATION": "1"}
+    draft.roles[0].backend_parameters = ["--dtype=float16"]
+    draft.roles[1].backend_parameters = ["--dtype=bfloat16"]
+    draft.scheduler_validation = model
+    draft.roles[0].scheduler_validation = prefill
+    result = resolve_pd_deployment(draft, {"nvidia"}, {}, {})
+    assert resolution_can_commit(result) is (expected_reason != "invalid_configuration")
+    dtype_reasons = [
+        reason.code for reason in result.reasons if "different dtype" in reason.message
+    ]
+    assert dtype_reasons == ([expected_reason] if expected_reason else [])

@@ -4,6 +4,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import aiohttp
 import pytest
 
 from gpustack.api.exceptions import ServiceUnavailableException
@@ -670,9 +671,15 @@ async def test_detail_resolves_unnamed_vllm_from_reported_resource_metadata(
 
 
 @pytest.mark.asyncio
-async def test_unavailable_tempo_does_not_report_empty_results():
-    with pytest.raises(ServiceUnavailableException):
-        await _trace_rows(_client({}, status=503))
+@pytest.mark.parametrize("failure", [None, aiohttp.ClientConnectionError, TimeoutError])
+async def test_unavailable_tempo_does_not_report_empty_results(failure):
+    client = _client({}, status=503)
+    if failure:
+        client.http.get.side_effect = failure
+    with pytest.raises(ServiceUnavailableException) as error:
+        await _trace_rows(client)
+    assert error.value.status_code == 503
+    assert error.value.details is None
 
 
 @pytest.mark.asyncio
@@ -1581,6 +1588,7 @@ async def test_oversized_trace_does_not_block_other_requests(monkeypatch, lookup
     with pytest.raises(ServiceUnavailableException) as error:
         await get_request_trace(client, "http://tempo", 42, "3", None)
     assert error.value.status_code == 503
+    assert error.value.details is None
 
 
 @pytest.mark.asyncio
@@ -1589,6 +1597,16 @@ async def test_oversized_search_response_still_fails_the_page(monkeypatch):
     with pytest.raises(ServiceUnavailableException) as error:
         await _trace_rows(_client({"traces": [_candidate(1, 101 * _NS)]}))
     assert error.value.status_code == 503
+    assert error.value.details == {"code": "trace_search_limit"}
+
+
+@pytest.mark.asyncio
+async def test_search_candidate_limit_reports_a_query_limit_error(monkeypatch):
+    monkeypatch.setattr(request_traces, "_MAX_SEARCH_LIMIT", 1)
+    with pytest.raises(ServiceUnavailableException) as error:
+        await _trace_rows(_client({"traces": [_candidate(1, 101 * _NS)]}))
+    assert error.value.status_code == 503
+    assert error.value.details == {"code": "trace_search_limit"}
 
 
 @pytest.mark.asyncio

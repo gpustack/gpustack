@@ -25,6 +25,8 @@ from gpustack.schemas.workers import (
     Worker,
     WorkerStatus,
 )
+from gpustack.server.catalog_recipes import load_recipe_document, read_packaged_recipes
+from gpustack.server.recipes import render_variant
 
 GiB = 1024**3
 MiB = 1024**2
@@ -177,21 +179,37 @@ async def test_qwen3_tts_claims_stage_fraction_on_32g_card(config):
 
 
 @pytest.mark.asyncio
-async def test_qwen3_tts_respects_weight_floor_on_small_gpu(config):
-    """On a small GPU where 60% of card is below weight estimate, weight floor wins."""
-    worker = _make_worker(1, "worker-8g", [8 * GiB])
-    model = _make_model(
-        "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
-        [CategoryEnum.TEXT_TO_SPEECH],
-    )
-    weight_claim = int(5.61 * GiB)
+@pytest.mark.parametrize(
+    "repo_id,card_gib,weight_gib,expect_fit",
+    [
+        ("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", 16, 11.21, False),
+        ("Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", 24, 11.21, True),
+        ("Qwen/Qwen3-TTS-12Hz-0.6B-Base", 16, 5.61, True),
+        ("Qwen/Qwen3-TTS-12Hz-0.6B-Base", 8, 5.61, False),
+    ],
+)
+async def test_qwen3_tts_enforces_stage_budget_against_vram_claim(
+    config, repo_id, card_gib, weight_gib, expect_fit
+):
+    """Admission requires the 60% stage VRAM budget to cover the model VRAM claim."""
+    worker = _make_worker(1, f"worker-{card_gib}g", [card_gib * GiB])
+    model = _make_model(repo_id, [CategoryEnum.TEXT_TO_SPEECH])
+    weight_claim = int(weight_gib * GiB)
 
-    _, candidates = await _run_omni_selector(
+    selector, candidates = await _run_omni_selector(
         config, model, [worker], weight_vram=weight_claim
     )
 
-    assert len(candidates) == 1
-    assert candidates[0].computed_resource_claim.vram == {0: weight_claim}
+    if expect_fit:
+        assert len(candidates) == 1
+        assert candidates[0].computed_resource_claim.vram == {
+            0: int(card_gib * GiB * 0.6)
+        }
+    else:
+        assert candidates == []
+        combined = " ".join(selector.get_messages())
+        assert "stage utilization" in combined
+        assert "--stage-overrides" in combined
 
 
 @pytest.mark.asyncio
@@ -724,6 +742,41 @@ async def test_explicit_tp_flag_derives_gpu_count_for_omni_selector(config):
     _, c2 = await _run_omni_selector(config, model, [worker_2g], weight_vram=24 * GiB)
     assert len(c2) == 1
     assert c2[0].gpu_indexes == [0, 1]
+
+
+@pytest.fixture(scope="module")
+def wan_recipe():
+    document = load_recipe_document(read_packaged_recipes())
+    return next(
+        r for r in document.recipes if r.name == "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card", ["810e", "m890"])
+async def test_wan_ppu_recipe_schedules_both_tp_ranks(config, wan_recipe, card):
+    variant = next(
+        v for v in wan_recipe.variants if v.hardware and v.hardware.id == card
+    )
+    rendered = render_variant(wan_recipe, variant, {})
+    assert "--tensor-parallel-size=2" in rendered.backend_parameters
+    model = _make_model(
+        variant.repo_id,
+        [CategoryEnum.VIDEO],
+        backend_parameters=rendered.backend_parameters,
+    )
+    # The weights fit on one card, so only the stage topology requires both.
+    worker = _make_worker(
+        1, card, [variant.hardware.memory_gb * GiB] * 2, vendor="thead", gpu_type="hggc"
+    )
+    _, candidates = await _run_omni_selector(
+        config,
+        model,
+        [worker],
+        weight_vram=60 * GiB,
+        model_index={"_class_name": "WanPipeline"},
+    )
+    assert [candidate.gpu_indexes for candidate in candidates] == [[0, 1]]
 
 
 @pytest.mark.asyncio
@@ -1931,3 +1984,338 @@ async def test_estimate_diffusion_model_vram_propagates_timeout_and_avoids_dupli
     )
     await policy_utils.estimate_diffusion_model_vram(local_model, None, [])
     assert rpc_calls == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "card_sizes,override_json,expected_indexes,expected_vram",
+    [
+        (
+            [16 * GiB],
+            '{"0": {"gpu_memory_utilization": 0.55}, "1": {"gpu_memory_utilization": 0.2}}',
+            [0],
+            {0: int(16 * GiB * 0.75)},
+        ),
+        (
+            [16 * GiB, 16 * GiB],
+            '{"0": {"devices": "0", "gpu_memory_utilization": 0.6}, '
+            '"1": {"devices": "1", "gpu_memory_utilization": 0.3}}',
+            [0, 1],
+            {0: int(16 * GiB * 0.6), 1: int(16 * GiB * 0.3)},
+        ),
+    ],
+)
+async def test_qwen3_tts_stage_overrides_satisfy_budget_on_16g_gpus(
+    config, card_sizes, override_json, expected_indexes, expected_vram
+):
+    """Asymmetric or split-GPU --stage-overrides admit 1.7B TTS on 16 GiB GPUs."""
+    worker = _make_worker(1, "worker-16g", card_sizes)
+    model = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni", f"--stage-overrides={override_json}"],
+    )
+
+    _, candidates = await _run_omni_selector(
+        config, model, [worker], weight_vram=int(11.21 * GiB)
+    )
+
+    assert len(candidates) == 1
+    assert candidates[0].gpu_indexes == expected_indexes
+    assert candidates[0].computed_resource_claim.vram == expected_vram
+
+
+@pytest.mark.asyncio
+async def test_qwen3_tts_flat_gmu_overcommit_message_guides_to_stage_overrides(config):
+    """Multi-stage >100% rejection explains flat --gpu-memory-utilization expansion."""
+    worker = _make_worker(1, "worker-16g", [16 * GiB])
+    model = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni", "--gpu-memory-utilization=0.8"],
+    )
+
+    selector, candidates = await _run_omni_selector(
+        config, model, [worker], weight_vram=int(11.21 * GiB)
+    )
+
+    assert candidates == []
+    combined = " ".join(selector.get_messages())
+    assert "exceeds 100% VRAM utilization" in combined
+    assert "Flat --gpu-memory-utilization applies to each stage" in combined
+    assert "--stage-overrides" in combined
+    assert "of total VRAM" not in combined
+
+
+@pytest.mark.asyncio
+async def test_qwen3_tts_manual_selection_marks_stage_budget_shortfall_as_overcommit(
+    config,
+):
+    """Manual selection with insufficient stage budget warns for 1 replica and rejects >1."""
+    worker = _make_worker(1, "worker-16g", [16 * GiB])
+    single = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        gpu_ids=["worker-16g:cuda:0"],
+        replicas=1,
+    )
+
+    sel_single, cands_single = await _run_omni_selector(
+        config, single, [worker], weight_vram=int(11.21 * GiB)
+    )
+    assert len(cands_single) == 1
+    assert cands_single[0].overcommit is True
+    combined = " ".join(sel_single.get_messages())
+    assert "stage utilization" in combined
+    assert "--stage-overrides" in combined
+
+    multi = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        gpu_ids=["worker-16g:cuda:0"],
+        replicas=2,
+    )
+    _, cands_multi = await _run_omni_selector(
+        config, multi, [worker], weight_vram=int(11.21 * GiB)
+    )
+    assert cands_multi == []
+
+
+@pytest.mark.asyncio
+async def test_multi_gpu_stage_budget_rejects_under_budget_and_picks_fitting_pair(
+    config,
+):
+    """Multi-GPU fraction-capped profiles enforce aggregate budget across selected GPUs."""
+    model = _make_model("Qwen/Qwen2.5-Omni-7B", [CategoryEnum.LLM])
+    pretrained = SimpleNamespace(
+        model_type="qwen2_5_omni",
+        architectures=["Qwen2_5OmniForConditionalGeneration"],
+    )
+
+    # 2x8 GiB gives 0.95*8 + 0.8*8 = 14.0 GiB < 16 GiB claim -> rejected
+    worker_small = _make_worker(1, "worker-2x8g", [8 * GiB, 8 * GiB])
+    sel_small, cands_small = await _run_omni_selector(
+        config,
+        model,
+        [worker_small],
+        weight_vram=16 * GiB,
+        pretrained_config=pretrained,
+    )
+    assert cands_small == []
+    assert "stage utilization" in " ".join(sel_small.get_messages())
+
+    # Mixed-size worker (8 GiB, 16 GiB, 16 GiB): GPUs 1+2 meet 16 GiB budget (28 GiB).
+    worker_mixed = _make_worker(2, "worker-mixed", [8 * GiB, 16 * GiB, 16 * GiB])
+    _, cands_mixed = await _run_omni_selector(
+        config,
+        model,
+        [worker_mixed],
+        weight_vram=24 * GiB,
+        pretrained_config=pretrained,
+    )
+    assert len(cands_mixed) == 1
+    assert cands_mixed[0].gpu_indexes == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_hybrid_ar_diffusion_profile_is_not_rejected_by_llm_fraction_alone(
+    config,
+):
+    """Co-located unbounded diffusion stage keeps weight-floor admission on the card."""
+    worker = _make_worker(1, "worker-24g", [24 * GiB])
+    model = _make_model("ByteDance-Seed/BAGEL-7B-MoT", [CategoryEnum.IMAGE])
+    pretrained = SimpleNamespace(model_type="bagel")
+
+    # BAGEL has stage 0 llm (0.48) + stage 1 diffusion (None) on GPU 0.
+    # 0.48 * 24 = 11.52 GiB < 14 GiB total weight, but diffusion allocates outside LLM.
+    _, candidates = await _run_omni_selector(
+        config,
+        model,
+        [worker],
+        weight_vram=14 * GiB,
+        pretrained_config=pretrained,
+    )
+    assert len(candidates) == 1
+    assert candidates[0].computed_resource_claim.vram == {0: 14 * GiB}
+
+
+@pytest.mark.asyncio
+async def test_stage_id_partial_stage_is_not_rejected_by_full_model_vram_claim(config):
+    """Running a single filtered stage with --stage-id bypasses full-repo budget caps."""
+    worker = _make_worker(1, "worker-16g", [16 * GiB])
+    model = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni", "--stage-id=1"],
+    )
+
+    _, candidates = await _run_omni_selector(
+        config, model, [worker], weight_vram=int(11.21 * GiB)
+    )
+    assert len(candidates) == 1
+    assert candidates[0].gpu_indexes == [0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "parallel_flag",
+    [
+        "--data-parallel-size=2",
+        "--tensor-parallel-size=2",
+    ],
+)
+async def test_open_topology_parallel_enforces_per_rank_budget_on_mixed_gpus(
+    config, parallel_flag
+):
+    """Open-topology DP/TP rejects mixed-VRAM pairs where one rank cannot hold its share."""
+    model = _make_model(
+        "org/Unknown-Omni-LLM",
+        [CategoryEnum.LLM],
+        backend_parameters=["--omni", parallel_flag],
+    )
+    # 40 GiB model: DP=2 needs 40 GiB/rank, TP=2 needs 20 GiB/rank.
+    # On [80 GiB, 16 GiB] at 90%, GPU 1 only gets 14.4 GiB -> must reject.
+    worker_mixed_bad = _make_worker(1, "worker-80-16", [80 * GiB, 16 * GiB])
+    sel_bad, cands_bad = await _run_omni_selector(
+        config, model, [worker_mixed_bad], weight_vram=40 * GiB
+    )
+    assert cands_bad == []
+    combined = " ".join(sel_bad.get_messages())
+    assert "per-GPU requirement" in combined
+    assert "across all GPUs" in combined
+
+    # Manual selection on the same mixed pair flags overcommit with budget warning.
+    manual_model = _make_model(
+        "org/Unknown-Omni-LLM",
+        [CategoryEnum.LLM],
+        backend_parameters=["--omni", parallel_flag],
+        gpu_ids=["worker-80-16:cuda:0", "worker-80-16:cuda:1"],
+    )
+    sel_man, cands_man = await _run_omni_selector(
+        config, manual_model, [worker_mixed_bad], weight_vram=40 * GiB
+    )
+    assert len(cands_man) == 1
+    assert cands_man[0].overcommit is True
+    assert "stage utilization" in " ".join(sel_man.get_messages())
+
+    # On [80 GiB, 48 GiB] at 90%, GPU 1 gets 43.2 GiB >= 40 GiB -> admitted.
+    worker_mixed_ok = _make_worker(2, "worker-80-48", [80 * GiB, 48 * GiB])
+    _, cands_ok = await _run_omni_selector(
+        config, model, [worker_mixed_ok], weight_vram=40 * GiB
+    )
+    assert len(cands_ok) == 1
+    assert cands_ok[0].gpu_indexes == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_multi_gpu_budget_diagnostics_use_physical_capacity_accurately(config):
+    """Physical budget checks avoid cross-worker suppression and busy-GPU misattribution."""
+    model_omni = _make_model("Qwen/Qwen2.5-Omni-7B", [CategoryEnum.LLM])
+    pretrained = SimpleNamespace(
+        model_type="qwen2_5_omni",
+        architectures=["Qwen2_5OmniForConditionalGeneration"],
+    )
+    # Worker 1 is idle and under-budget (2x8 GiB -> 14 GiB < 16 GiB).
+    # Worker 2 is also under-budget (2x8 GiB) and has low RAM.
+    # Worker 2's RAM failure must not suppress Worker 1's budget-shortfall diagnostic.
+    w_idle = _make_worker(1, "w-idle", [8 * GiB, 8 * GiB], ram_total=128 * GiB)
+    w_low_ram = _make_worker(2, "w-low-ram", [8 * GiB, 8 * GiB], ram_total=1 * GiB)
+    sel_cross, cands_cross = await _run_omni_selector(
+        config,
+        model_omni,
+        [w_idle, w_low_ram],
+        weight_vram=16 * GiB,
+        pretrained_config=pretrained,
+    )
+    assert cands_cross == []
+    assert "stage utilization" in " ".join(sel_cross.get_messages())
+
+    # Open-topology 4x8 GiB worker with 2 GPUs busy (0 free) and 2 GPUs free (8 GiB).
+    # Physically 3-4 GPUs satisfy the 18 GiB budget (21.6 / 28.8 GiB), so failure is
+    # allocatable VRAM shortage rather than a 2-GPU stage budget shortfall.
+    open_model = _make_model("org/Unknown-Omni-LLM", [CategoryEnum.LLM])
+    w_busy = _make_worker(3, "w-4x8g", [8 * GiB] * 4)
+    sel_busy, cands_busy = await _run_omni_selector(
+        config,
+        open_model,
+        [w_busy],
+        weight_vram=18 * GiB,
+        allocatable_override=lambda w, gpu_type=None: SimpleNamespace(
+            ram=128 * GiB, vram={0: 0, 1: 0, 2: 8 * GiB, 3: 8 * GiB}
+        ),
+    )
+    assert cands_busy == []
+    busy_msg = " ".join(sel_busy.get_messages())
+    assert "allocatable VRAM across 4 GPUs" in busy_msg
+    assert "below the estimated" not in busy_msg
+
+
+@pytest.mark.asyncio
+async def test_manual_multi_gpu_overcommit_preserves_exact_stage_fractions(config):
+    """Manual overcommit on explicit multi-GPU stages keeps exact per-slot fractions."""
+    worker = _make_worker(1, "worker-2x16g", [16 * GiB, 16 * GiB])
+    override = (
+        '{"0": {"devices": "0", "gpu_memory_utilization": 0.6}, '
+        '"1": {"devices": "1", "gpu_memory_utilization": 0.3}}'
+    )
+    model = _make_model(
+        "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        [CategoryEnum.TEXT_TO_SPEECH],
+        backend_parameters=["--omni", f"--stage-overrides={override}"],
+        gpu_ids=["worker-2x16g:cuda:0", "worker-2x16g:cuda:1"],
+    )
+    # Trigger overcommit via insufficient host RAM while GPU 1 has 5 GiB free
+    # (> 0.3*16 = 4.8 GiB, < uniform weight_share = 5.6 GiB).
+    _, candidates = await _run_omni_selector(
+        config,
+        model,
+        [worker],
+        weight_vram=int(11.21 * GiB),
+        allocatable_override=lambda w, gpu_type=None: SimpleNamespace(
+            ram=1 * GiB, vram={0: 16 * GiB, 1: 5 * GiB}
+        ),
+    )
+    assert len(candidates) == 1
+    assert candidates[0].overcommit is True
+    assert candidates[0].computed_resource_claim.vram == {
+        0: int(16 * GiB * 0.6),
+        1: int(16 * GiB * 0.3),
+    }
+
+
+@pytest.mark.asyncio
+async def test_single_stage_explicit_multi_gpu_profile_enforces_per_rank_budget(config):
+    """Single-stage multi-GPU explicit profiles (e.g. step_audio_2_asr) require per-rank budget."""
+    model = _make_model("stepfun-ai/Step-Audio-2-ASR", [CategoryEnum.SPEECH_TO_TEXT])
+    pretrained = SimpleNamespace(model_type="step_audio_2_asr")
+
+    # step_audio_2_asr: 1 stage across devices 0,1 @ 0.8 -> 40 GiB model needs 20 GiB/rank.
+    # [80 GiB, 16 GiB] gives 64 + 12.8 = 76.8 GiB total, but GPU 1 only gets 12.8 < 20 GiB.
+    worker_bad = _make_worker(1, "worker-80-16", [80 * GiB, 16 * GiB])
+    sel_bad, cands_bad = await _run_omni_selector(
+        config, model, [worker_bad], weight_vram=40 * GiB, pretrained_config=pretrained
+    )
+    assert cands_bad == []
+    assert "per-GPU requirement" in " ".join(sel_bad.get_messages())
+
+    # [80 GiB, 32 GiB] gives 64 GiB and 25.6 GiB (>= 20 GiB each) -> admitted.
+    worker_ok = _make_worker(2, "worker-80-32", [80 * GiB, 32 * GiB])
+    _, cands_ok = await _run_omni_selector(
+        config, model, [worker_ok], weight_vram=40 * GiB, pretrained_config=pretrained
+    )
+    assert len(cands_ok) == 1
+    assert cands_ok[0].gpu_indexes == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_multi_gpu_budget_shortfall_prefers_closest_fitting_slot_count(config):
+    """Equal-card open-topology diagnostics report the slot count with smallest deficit."""
+    worker = _make_worker(1, "worker-3x8g", [8 * GiB] * 3)
+    model = _make_model("org/Unknown-Omni-LLM", [CategoryEnum.LLM])
+    # 25 GiB model on 3x8 GiB @ 90%: 2-GPU needs 12.5 GiB/rank, 3-GPU needs 8.33 GiB/rank.
+    # Both have 7.2 GiB per-card budget; 3-GPU layout is closer and should be reported.
+    sel, cands = await _run_omni_selector(config, model, [worker], weight_vram=25 * GiB)
+    assert cands == []
+    msg = " ".join(sel.get_messages())
+    assert "3-GPU layout" in msg
+    assert "8.33 GiB per-GPU requirement" in msg

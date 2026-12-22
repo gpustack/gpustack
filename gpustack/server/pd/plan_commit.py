@@ -9,6 +9,7 @@ from gpustack.schemas.models import (
     Model,
     ModelWriteBase,
     PDCommitContext,
+    canonicalize_model_backend_names,
 )
 from gpustack.schemas.pd_mode_resolution import PDDeploymentPlan
 from gpustack.server.model_revisions import pd_revision_status
@@ -48,6 +49,7 @@ async def confirm_pd_plan(
     probe: Optional[PDModelProbe] = None,
 ) -> PDDeploymentPlan:
     """Recompute the authorized plan under the same transaction as the write."""
+    deployment = canonicalize_model_backend_names(deployment)
     commit = deployment.pd_plan_commit
     expected = PDCommitContext.model_validate(
         commit.model_dump(include=set(PDCommitContext.model_fields))
