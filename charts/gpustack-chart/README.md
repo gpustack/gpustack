@@ -206,7 +206,7 @@ When `worker.gpuVendors` lists one or more vendors, the chart renders a per-vend
 
 Workers use the bundled operator's RuntimeClass when the runtime injects the vendor's driver libraries (`runtimeInjectsDriver: true`). The defaults are `nvidia` for NVIDIA, `mthreads` for Moore Threads, and `dlrt` for Denglin. CPU workers and workers that only need device injection omit `runtimeClassName`. A worker also omits the field if the operator's effective configuration has no entry for its vendor or the entry has an empty `runtimeName`.
 
-Set `global.manufacturers.<vendor>.runtimeName` to the runtime handler configured on the nodes. For example, if NVIDIA nodes use `runc` with `nvidia-container-runtime`, pass `--set global.manufacturers.nvidia.runtimeName=runc`. By default, the operator creates a RuntimeClass named `runc` with handler `runc` if it is absent, and the NVIDIA worker requests that class.
+Set `global.manufacturers.<vendor>.runtimeName` to the runtime handler configured on the nodes. For example, if NVIDIA nodes use `runc` with `nvidia-container-runtime`, override the `nvidia` default with `--set global.manufacturers.nvidia.runtimeName=runc`. With this override, the NVIDIA worker requests `runc`. If RuntimeClass creation is enabled and the class is absent, the operator creates it with name and handler `runc`.
 
 > **Prerequisite:** The PCI-presence labels are advertised by [Node Feature Discovery (NFD)](https://kubernetes-sigs.github.io/node-feature-discovery/). NFD must be installed in the cluster for worker pods to schedule onto GPU nodes. Without NFD, no nodes will carry the required labels and all worker pods will remain Pending.
 
