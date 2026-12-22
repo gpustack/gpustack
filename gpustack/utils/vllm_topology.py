@@ -72,9 +72,11 @@ def vllm_executor_backend(
     backend: Optional[str],
     backend_version: Optional[str],
     image_name: Optional[str],
+    *,
+    tokenized: bool = False,
 ) -> ExecutorBackend:
     """Use the same launcher for resolved command parameters and stored models."""
-    explicit = vllm_executor_parameter(parameters)
+    explicit = vllm_executor_parameter(parameters, tokenized=tokenized)
     if explicit is not None:
         return "mp" if explicit == "mp" else "ray"
     if backend and backend != BackendEnum.VLLM:
