@@ -16,6 +16,7 @@ import logging
 from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import AsyncMock, MagicMock
+from urllib.parse import urlparse
 
 import aiohttp
 import pytest
@@ -510,8 +511,10 @@ async def _proxy(
     error=None,
     headers=None,
     worker_overrides=None,
+    request_path="/v1/chat/completions",
 ):
     request = _request()
+    request.url.path = request_path
     worker = _stub_pipeline(monkeypatch)
     for key, value in (worker_overrides or {}).items():
         setattr(worker, key, value)
@@ -529,6 +532,25 @@ async def _proxy(
     return await openai_route.proxy_request_by_model(
         request=request, user=SimpleNamespace(id=1)
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_path",
+    ["/v1/tokenize", "/tokenize", "/v1/detokenize", "/detokenize"],
+)
+async def test_tokenize_requests_are_proxied_to_the_worker_root(
+    monkeypatch, request_path
+):
+    await _proxy(
+        monkeypatch,
+        status_code=200,
+        body=b"{}",
+        request_path=request_path,
+    )
+
+    url = _proxy.session.request.await_args.kwargs["url"]
+    assert urlparse(url).path == request_path.replace("/v1", "", 1)
 
 
 @pytest.mark.asyncio

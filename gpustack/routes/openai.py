@@ -129,6 +129,16 @@ load_balancer = LoadBalancer()
 # stays on the generic model proxy.
 _server_managed_elsewhere = {"/rerank", "/videos"}
 
+# vLLM serves these at the worker root rather than under /v1. The gateway
+# strips the version for both spellings; the direct worker proxy must do the
+# same when it rebuilds the upstream path.
+_root_model_endpoints = {
+    prefix.lstrip("/")
+    for route_prefix in openai_model_prefixes
+    if route_prefix.strip_version
+    for prefix in route_prefix.prefixes
+}
+
 
 def get_api_router() -> APIRouter:
     """Full OpenAI-compatible endpoint set, mounted at /v1."""
@@ -304,7 +314,7 @@ async def proxy_request_by_model(
     after the initial lookups, preventing long-lived streaming inference
     responses from holding a database connection.
     """
-    endpoint = re.sub(r"^.*/(?:v1|v1-openai)/", "", request.url.path)
+    endpoint = re.sub(r"^.*/(?:v1|v1-openai)/", "", request.url.path).lstrip("/")
     model_name, stream, body_json, form_data = await parse_request_body(request)
     await _capture_image_request_params(request, endpoint, body_json)
 
@@ -406,7 +416,7 @@ async def proxy_request_by_model(
             else f"{model_instance_prefix(instance)}.static"
         ),
     }
-    path = f"v1/{endpoint}"
+    path = endpoint if endpoint in _root_model_endpoints else f"v1/{endpoint}"
     logger.debug(
         "Proxying instance %s to Worker %s at %s:%s",
         instance.id,
