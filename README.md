@@ -8,7 +8,7 @@
 <p align="center">
     <a href="https://docs.gpustack.ai" target="_blank">
         <img alt="Documentation" src="https://img.shields.io/badge/Docs-GPUStack-blue?logo=readthedocs&logoColor=white"></a>
-    <a href="./LICENSE" target="_blank">
+    <a href="https://github.com/gpustack/gpustack/blob/main/LICENSE" target="_blank">
         <img alt="License" src="https://img.shields.io/github/license/gpustack/gpustack?logo=github&logoColor=white&label=License&color=blue"></a>
     <a href="https://discord.gg/VXYJzuaqwD" target="_blank">
         <img alt="Discord" src="https://img.shields.io/badge/Discord-GPUStack-blue?logo=discord&logoColor=white"></a>
@@ -18,9 +18,9 @@
 <br>
 
 <p align="center">
-  <a href="./README.md">English</a> |
-  <a href="./README_CN.md">简体中文</a> |
-  <a href="./README_JP.md">日本語</a>
+  <a href="https://github.com/gpustack/gpustack/blob/main/README.md">English</a> |
+  <a href="https://github.com/gpustack/gpustack/blob/main/README_CN.md">简体中文</a> |
+  <a href="https://github.com/gpustack/gpustack/blob/main/README_JP.md">日本語</a>
 </p>
 
 <br>
@@ -43,25 +43,25 @@ GPUStack enables development teams, IT organizations, and service providers to d
 
 The figure below illustrates how a single GPUStack server can manage multiple GPU clusters across both on-premises and cloud environments. The GPUStack scheduler allocates GPUs to maximize resource utilization and selects the appropriate inference engines for optimal performance. Administrators also gain full visibility into system health and metrics through integrated Grafana and Prometheus dashboards.
 
-![gpustack-v2-architecture](docs/assets/gpustack-v2-architecture.png)
+![gpustack-v2-architecture](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/gpustack-v2-architecture.png)
 
 ## Cluster Visibility at a Glance
 
 The GPU Cluster Topology view in [GPUStack Enterprise](https://gpustack.ai/enterprise/) provides a live, bird's-eye view of your entire fleet — every worker, GPU, and model deployment in one place, with real-time utilization, allocation, and health status.
 
-![gpustack-cluster-topology](docs/assets/cluster-topology.png)
+![gpustack-cluster-topology](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/cluster-topology.png)
 
 ## Optimized Inference Performance
 
 GPUStack's automated engine selection and parameter optimization deliver strong inference performance out of the box. The following figure shows throughput improvements over default vLLM configurations:
 
-![h200-throughput-comparison](docs/assets/h200-throughput-comparison.png)
+![h200-throughput-comparison](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/h200-throughput-comparison.png)
 
 For detailed benchmarking methods and results, visit our [Inference Performance Lab](https://docs.gpustack.ai/latest/performance-lab/overview/).
 
 Discover what your deployment can handle with GPUStack's built-in benchmarking. **Auto Tune** adaptively adjusts load to uncover peak throughput or find the highest concurrency that meets your service-level objectives (SLOs), with detailed throughput and latency charts to guide capacity planning.
 
-![gpustack-benchmark](docs/assets/benchmark.png)
+![gpustack-benchmark](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/benchmark.png)
 
 ## Supported Accelerators
 
@@ -76,6 +76,7 @@ GPUStack supports a wide range of accelerators for AI inference:
 - **MetaX GPU**
 - **Cambricon MLU**
 - **T-Head PPU**
+- **Intel GPU**
 
 For detailed requirements and setup instructions, see the [Installation Requirements](https://docs.gpustack.ai/latest/installation/requirements/) documentation.
 
@@ -165,17 +166,17 @@ Open your browser and navigate to `http://your_host_ip` to access the GPUStack U
 
 2. Select the `Qwen3.5-0.8B` model from the list of available models.
 
-![deploy qwen3 from catalog](docs/assets/quick-start/quick-start-qwen3.png)
+![deploy qwen3 from catalog](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/quick-start/quick-start-qwen3.png)
 
 3. After the deployment compatibility checks pass, click the `Save` button to deploy the model.
 
 4. GPUStack will start downloading the model files and deploying the model. When the deployment status shows `Running`, the model has been deployed successfully.
 
-![model is running](docs/assets/quick-start/model-running.png)
+![model is running](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/quick-start/model-running.png)
 
 5. Click `Playground - Chat` in the navigation menu, check that the model `qwen3.5-0.8b` is selected from the top-right `Model` dropdown. Now you can chat with the model in the UI playground.
 
-![quick chat](docs/assets/quick-start/quick-chat.png)
+![quick chat](https://raw.githubusercontent.com/gpustack/gpustack/main/docs/assets/quick-start/quick-chat.png)
 
 ### Use the model via API
 
@@ -226,7 +227,9 @@ Any issues or have suggestions, feel free to join our [Community](https://discor
 
 ## Contributing
 
-Please read the [Contributing Guide](./docs/contributing.md) if you're interested in contributing to GPUStack.
+Please read the [Contributing Guide](https://github.com/gpustack/gpustack/blob/main/docs/contributing.md) if you're interested in contributing to GPUStack.
+
+To add hardware support for a model, [contribute a deployment recipe](https://github.com/gpustack/gpustack/blob/main/recipes/CONTRIBUTING.md).
 
 Thanks to all of our contributors!
 
@@ -240,7 +243,7 @@ Copyright (c) 2024-2026 The GPUStack authors
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
-You may obtain a copy of the License at [LICENSE](./LICENSE) file for details.
+You may obtain a copy of the License at [LICENSE](https://github.com/gpustack/gpustack/blob/main/LICENSE) file for details.
 
 Unless required by applicable law or agreed to in writing, software
 distributed under the License is distributed on an "AS IS" BASIS,

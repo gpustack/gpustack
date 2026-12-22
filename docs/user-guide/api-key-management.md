@@ -68,6 +68,47 @@ GPUStack supports authentication using API keys. Each GPUStack user can generate
 
     Changes will take effect within one minute.
 
+## Request Priority
+
+A request carries an **inference request priority**: a value from -100 to 100 where a larger value means more urgent, 0 being the baseline and a negative value below it. It lets latency-sensitive or business-critical callers go ahead of background work that shares the same model. The value is that of a **request priority class** — `urgent`, `elevated`, `baseline`, `deferred`, or one an administrator adds — and who may name which class is decided by the owner's policy (see [User Management](user-management.md#request-priority)).
+
+- A user's class and policy are set by a platform admin.
+- An API key can carry a class of its own, `request_priority_class_id`, set through the key's own create and update. The owner may name one only within their policy: never under `FIXED`, and only a class at or below the user's class otherwise. Whoever edits the key, an administrator included, is held to that line; to put a key higher, raise the user. The bound holds at run time too: a key whose class is above its owner's -- a user lowered since, or a class re-valued -- runs at the user's class.
+- A key without a class runs at the user's class — or at `baseline` under `CEILING`.
+- A key's class is returned with the key, as `request_priority_class_id`; `null` means the key inherits.
+- With no class configured for the user, a request is scheduled on the engine's own baseline, as before.
+
+Priority applies to vLLM and SGLang deployments, and only where the deployment turns it on with `request_priority_mode`. The console offers it as one switch, off or on; on is stored as `AUTO`.
+
+- `OFF`, the default: the gateway leaves a request's priority alone. It translates none, a `priority` sent in the request body reaches the engine as sent, and the engine is started as the deployment specifies.
+- `AUTO`: the gateway overwrites the request's priority with the caller's own, and GPUStack starts every vLLM and SGLang engine of the deployment on priority scheduling: vLLM with `--scheduling-policy priority` (vLLM 0.9.2 and later), SGLang with `--enable-priority-scheduling` (SGLang 0.5.3 and later). A policy the deployment sets itself is kept -- a vLLM given `--scheduling-policy fcfs` runs with it -- and the priority then has no effect on that engine; GPUStack logs a warning naming the deployment. The gateway follows whichever direction each engine reads a priority in, an SGLang started with `--schedule-low-priority-values-first` included.
+- `INCREASE` / `DECREASE`: the same overwrite with the direction stated rather than followed, for the API. Each is refused where the engine does not read a priority that way.
+
+Any mode other than `OFF` requires every engine of the deployment to be vLLM or SGLang. Other backends ignore a priority. An engine version from before its priority scheduling flag -- vLLM older than 0.9.2, SGLang older than 0.5.3 -- is started without the flag and gets no priority either.
+
+Turning the mode on or off restarts the instances of a running deployment, since with the mode on GPUStack starts every engine on priority scheduling, and reconfigures the gateway from the same change.
+
+A deployment that is already running keeps its previous scheduling until its instances are restarted, so restart them after adding the parameter.
+
+A priority decides only the order in which waiting requests are scheduled. It never grants access to a model, and it does not preempt requests that are already running beyond what the engine's own scheduler does.
+
+```bash
+# Give a user the class `elevated` and let their keys choose up to it.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v2/users/2 \
+  -d '{"username": "alice", "full_name": "Alice", "is_admin": false, "is_active": true, "request_priority_class_id": 2, "request_priority_policy": "DECREASE_ONLY"}'
+
+# Give one of their API keys a class of its own, below the owner's.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v2/api-keys/42 \
+  -d '{"request_priority_class_id": 4}'
+
+# Clear it; the key goes back to inheriting.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v2/api-keys/42 \
+  -d '{"request_priority_class_id": null}'
+```
+
 ## Delete API Key
 
 1. Navigate to the `Access Control` > `API Keys` page.

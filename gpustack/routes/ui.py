@@ -302,5 +302,8 @@ def register(app: FastAPI):
         # re-download.
         return FileResponse(
             os.path.join(ui_dir, "index.html"),
-            headers={"Cache-Control": CACHE_REVALIDATE},
+            headers={
+                "Cache-Control": CACHE_REVALIDATE,
+                "Link": '</llms.txt>; rel="describedby"',
+            },
         )

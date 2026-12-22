@@ -52,6 +52,23 @@ GPUStack は、設定用のさまざまな環境変数をサポートします�
 | --- | --- | --- | --- |
 | `GPUSTACK_DEBUG_ENABLE_TRACEMALLOC` | 起動時に Python のメモリ割り当て追跡を有効にします。`--debug` とは独立しています。追跡には CPU とメモリの追加負荷がかかります。変更後は GPUStack の再起動が必要です。 | `false` | Server と Worker |
 
+### サーバーのガベージコレクション { #server-garbage-collection }
+
+| 変数 | 説明 | 既定値 | 適用対象 |
+| --- | --- | --- | --- |
+| `GPUSTACK_SERVER_GC_THRESHOLD2` | サーバーは `gc.set_threshold()` で Python の第 2 世代のガベージコレクションのしきい値を設定します。正の整数を指定してください。値が無効な場合、サーバーは警告を記録し、現在のしきい値を維持します。 | 未設定（Python の現在のしきい値） | サーバー |
+
+しきい値を高くすると（例 `500`）、フル GC の頻度が下がる一方で、メモリ使用量が増えることがあります。変数の設定または削除後にサーバーを再起動し、[サーバーのメトリクス](user-guide/observability.md#server-metrics)でフル GC の停止時間とメモリ使用量を確認してください。
+
+### 組み込み Prometheus { #built-in-prometheus }
+
+| 変数 | 説明 | デフォルト | 適用先 |
+| --- | --- | --- | --- |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_TIME` | メトリクスの最大保持期間。例：`90d`（`--storage.tsdb.retention.time`）。 | （空） | サーバー |
+| `GPUSTACK_BUILTIN_PROMETHEUS_RETENTION_SIZE` | メトリクスの保存容量の上限。例：`80GB`（`--storage.tsdb.retention.size`）。 | （空） | サーバー |
+
+サーバーコンテナに設定して再起動します。空の場合、対応するフラグは渡されません。両方を設定した場合、Prometheus は先に達した上限を適用します。先行書き込みログと一時ファイル用のディスク容量も確保してください。
+
 ### データベース設定 { #database-configuration }
 
 | 変数 | 説明 | デフォルト | 適用先 |
@@ -71,8 +88,9 @@ GPUStack は、設定用のさまざまな環境変数をサポートします�
 | `GPUSTACK_PROXY_TIMEOUT_SECONDS`               | プロキシする推論リクエストの絶対的な時間上限（秒）。 | `1800`  | サーバーとワーカー |
 | `GPUSTACK_LOG_STREAM_TIMEOUT_SECONDS` | Worker へのリアルタイムログリクエストの合計時間上限（秒）。モデルインスタンス、ベンチマーク、KV Cache に適用されます。`0` を指定すると合計時間の上限が無効になりますが、出力のないアイドルストリームは引き続き `GPUSTACK_PROXY_TIMEOUT_SECONDS`（デフォルトは `1800`）でタイムアウトします。 | `GPUSTACK_PROXY_TIMEOUT_SECONDS` (デフォルトは `1800`) | サーバー |
 | `GPUSTACK_PROXY_TTFT_TIMEOUT_SECONDS`          | ストリーミング応答の最初のチャンクを待つ時間の上限（秒）。キュー待ちとプリフィルを含むため、余裕のある値にします。 | `300`   | サーバーとワーカー |
-| `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | ストリーミング応答開始後のチャンク間の最大間隔（秒）。本文が最後にまとめて届く非ストリーミング応答には適用しません。 | `60`    | サーバーとワーカー |
+| `GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS`   | ストリーミング応答開始後のチャンク間の最大間隔（秒）。本文が最後にまとめて届く非ストリーミング応答には適用しません。長いツール呼び出しの引数を生成している間は何も送信しないバックエンドがあるため、小さすぎない値にしてください。`0` にするとこのチェックを無効化し、`GPUSTACK_PROXY_TIMEOUT_SECONDS` のみが適用されます。 | `300`    | サーバーとワーカー |
 | `GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS` | Higress のアップストリーム接続プールのアイドルタイムアウト（秒）。アイドル接続を回収する設定で、リクエストの継続時間を制限するものではありません。 | `3`     | サーバー |
+| `GPUSTACK_TUNNEL_COALESCE_MS` | ワーカーがトンネルセッションの応答を転送してから次のチャンクを読み取るまでの待機時間（ミリ秒）。連続して届くチャンクを 1 つのトンネルメッセージにまとめます。ストリーミング応答にはバッチごとに最大でこの時間の遅延が加わりますが、無通信の後の最初のチャンクは遅延しません。トンネルプロキシモードのワーカーにのみ適用されます。`0` で無効になります。 | `5` | ワーカー |
 | `GPUSTACK_TCP_CONNECTOR_LIMIT`                 | HTTP クライアントの TCP コネクター上限。 | `1000`  | サーバーとワーカー |
 | `GPUSTACK_SKIP_RESERVE_EPHEMERAL_PORTS` | 起動時に GPUStack の設定済みポート範囲を `/proc/sys/net/ipv4/ip_local_reserved_ports` に書き込む処理をスキップします。ホスト側で予約を管理している場合や、予約によりエフェメラルポートが不足する場合に使用します。 | `false` | ワーカー |
 
@@ -132,6 +150,9 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | `GPUSTACK_TRACE_ADVERTISE_ENDPOINT` | 新しく生成するワーカー登録コマンドに含める外部 OTLP/gRPC レシーバーの `host:port`。組み込み Tempo を使用する場合など、サーバーのトレース取り込み API が有効なときは、GPUStack はこの設定を無視します。 | — | サーバー |
 | `GPUSTACK_TRACE_QUERY_URL` | デプロイの詳細画面でトレースを検索するための Tempo の HTTP(S) ベース URL。 | — | サーバー |
 | `GPUSTACK_LOG_OTLP_ENDPOINT` | OTLP/HTTP の完全なログ取り込み URL。例は `http://<collector-host>:4318/v1/logs` です。設定すると構造化ログのエクスポートが有効になります。 | — | サーバー & ワーカー |
+| `GPUSTACK_LOG_QUERY_URL` | `GET /v2/system/logs` およびアシスタント/MCP の `query_system_logs` ツールでエクスポート済みプラットフォームログを検索するための Loki の HTTP(S) ベース URL。[システムヘルスとエクスポートログの検索](user-guide/observability.md#system-health-and-exported-log-queries)を参照してください。 | — | サーバー |
+| `GPUSTACK_LOG_QUERY_AUTHORIZATION` | HTTPS の Loki ログ検索に使用する `Authorization` ヘッダー値。`GPUSTACK_LOG_QUERY_URL` に `https://` を使用している必要があります。 | — | サーバー |
+| `GPUSTACK_LOG_QUERY_CA_FILE` | HTTPS の Loki ログ検索を検証するためのカスタム CA バンドルのパス。`GPUSTACK_LOG_QUERY_URL` に `https://` を使用している必要があります。 | — | サーバー |
 | `GPUSTACK_LOG_REDACT_PATTERNS` | エクスポートするログの一致箇所をマスクするための、空でない RE2 正規表現の JSON 配列です。[エクスポートするログのマスキング](user-guide/observability.md#redact-exported-logs)を参照してください。 | `[]` | サーバー & ワーカー |
 
 ### トレースストレージの設定 { #trace-storage-configuration }
@@ -189,18 +210,36 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 
 | 変数 | 説明 | デフォルト | 適用先 |
 | ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | ---------- |
+| `GPUSTACK_MODEL_CATALOG_SOURCE` | 同梱カタログと公式 OTA カタログのモデル取得元を指定します。`modelscope` または `huggingface` を指定すると接続確認を省略します。`auto` では、サーバーから ModelScope に接続でき、Hugging Face に接続できない場合のみ ModelScope を使用します。`--model-catalog-file` の指定は同梱カタログより優先されます。 | `auto` | サーバー |
 | `GPUSTACK_BOOTSTRAP_WITH_EMBEDDED_SOURCES` | すべての種類のコンテンツ（モデルカタログ、コミュニティバックエンド、組み込みバックエンドバージョン、キャッシュプロバイダー）を、公開ドキュメントではなく組み込みコンテンツで開始し、OTA サーバーから取得しないようにします。開始時点だけを決める設定で、後から有効にしたソースは維持されます。OTA サーバーに接続できない場合や、インストールしたバージョンにコンテンツを固定する場合に便利です。 | `false`（開発ビルドは `true`。空の値は未設定として扱う） | サーバー |
 
 ### スケジューラー設定 { #scheduler-configuration }
 
 | 変数 | 説明 | デフォルト | 適用先 |
 | --------------------------------------------------- | --------------------------------------------------------------------------- | ------- | ---------- |
+| `GPUSTACK_SCHEDULER_VALIDATION` | すべてのデプロイでエンジンの互換性チェックに `strict` または `warn` を適用します。モデルやロールの設定を使用する場合は未設定にします。 | （未設定） | サーバー |
 | `GPUSTACK_SCHEDULER_SCALE_UP_PLACEMENT_MAX_SCORE`   | スケジューラーの配置スコアラーが使用する最大配置スコア。 | `100`   | サーバー |
 | `GPUSTACK_SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE`    | モデルファイルが存在する場合、配置スコアに加える最大ローカリティスコア。 | `5`     | サーバー |
 | `GPUSTACK_SCHEDULER_SCALE_DOWN_STATUS_MAX_SCORE`    | スケールダウン時の状態スコアラーの最大寄与（正規化済み）。 | `100`   | サーバー |
 | `GPUSTACK_SCHEDULER_SCALE_DOWN_OFFLOAD_MAX_SCORE`   | スケールダウン時のオフロードスコアラーの最大寄与（正規化済み）。 | `10`    | サーバー |
 | `GPUSTACK_SCHEDULER_SCALE_DOWN_PLACEMENT_MAX_SCORE` | スケールダウン時の配置スコアラーの最大寄与（正規化済み）。 | `1`     | サーバー |
 | `GPUSTACK_SCALING_SCHEDULER_INTERVAL`               | スケジュールされたスケーリングが各モデルのレプリカ数をウィンドウから再計算する間隔（秒）。調整はレベル駆動で、正確性ではなく、境界の検出までの遅延だけを制限します。最小 `1` 秒に制限されます。 | `30`    | サーバー |
+
+#### エンジンの互換性チェック { #engine-compatibility-checks }
+
+推論エンジンがサポートしている構成を試すには、モデルまたは `roles` の各エントリで `scheduler_validation` を `warn` に設定します。たとえば、ビジョンモデルのアテンションヘッド数をパディングできるエンジンなら、ヘッド数が 16 でも `--tensor-parallel-size=3` を受け付ける場合があります。GPUStack は指定された並列度を維持し、不一致を警告します。GPU 数を自動で決める場合は、引き続き互換性のある並列度を探します。
+
+サーバーの `--scheduler-validation` オプションは、モデルとロールの両方の設定より優先されます。環境変数が空または空白のみの場合は YAML の値を使用します。YAML の値も空の場合、サーバーのポリシーは未設定になります。サーバーのポリシーが有効な間は、デプロイを更新しても既存の設定が保持され、新規デプロイには個別の設定が保存されません。サーバーのポリシーを解除すると、独自の設定がないロールはモデルの設定を継承します。設定を解除するには `null` を指定します。ロール間の互換性チェックでは、両方のロールで警告による続行が許可されている場合に限り、不一致があっても処理を続行します。
+
+サーバー、モデル、ロールのいずれにも適用されるポリシーがない場合、GPUStack は既定の `strict` を使用し、後方互換性のために以下の動作を維持します。
+
+- プレビューでアーキテクチャが不明または未対応と判定されても、スケジューラーはモデルをキューに追加できます。`strict` を明示すると、キューへの追加時に拒否されます。
+- `GPUSTACK_SKIP_MODEL_EVALUATION=1` を設定すると、アーキテクチャのチェックと Prefill/Decode 間の互換性チェックを省略できます。ポリシーを明示した場合は、この変数を設定していてもポリシーに従ってチェックします。
+- GPU を手動で選択する場合、`GPUSTACK_SKIP_GPU_COUNT_CHECK=1` または vLLM の `GPUSTACK_MANUAL_DP=1` により、テンソル並列数（TP）で割り切れるかどうかの最終チェックも省略できます。ポリシーを明示した場合も GPU 数のチェックは免除されますが、並列構成が判明している場合は TP で割り切れるかをチェックします。
+
+`strict` モードでは、GPU を手動で選択すると、レプリカが 1 つの場合に推定容量を超える配置が許可されることがあります。`warn` モードでは、エンジンに関する警告がまだ出ていなくても、スケジューラーは容量を超える配置を拒否します。
+
+評価結果の `results[].validation_warnings` に、警告として扱われたルールが表示されます。続行する前に `compatible` と `error` を確認してください。自動配置では引き続き GPU 容量をチェックします。どちらのモードでも、予約済みポート、ワーカーの適格性、権限、ランクの割り当て、必須の設定構造に関する制約が適用されます。エンジンは起動時やロール間で初めてデータを交換するときに引数を拒否する場合があります。配置時のモードと警告はインスタンスの `scheduler_validation_result` で、起動エラーはエンジンログで確認してください。
 
 #### 複数ロールのグループスケジューリング { #multi-role-group-scheduling }
 
@@ -266,14 +305,14 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | `GPUSTACK_MODEL_RAM_CLAIM`                                | ユーザーが申告するモデルの RAM 要件（バイト）。スケジューラーの容量計画に使用します。 | （空） | モデル |
 | `GPUSTACK_MODEL_VRAM_CLAIM`                               | ユーザーが申告するモデルの VRAM 要件（バイト）。スケジューラーの容量計画に使用します。 | （空） | モデル |
 | `GPUSTACK_APPLY_QWEN3_RERANKER_TEMPLATES`                 | リクエスト本文に Qwen3 リランカーのテンプレートを適用します。https://huggingface.co/Qwen/Qwen3-Reranker-0.6B の手順を参照。 | （空） | モデル |
-| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | デプロイのトップレベルの `env` に `1` などの空でない値を設定すると、モデルのメタデータ評価でエラーが発生してもプレビューを続行します。カタログのモデル仕様でこの値を既定値として指定できます。プレビューでは引き続き入力を検証し、可能な場合はリソースを見積もります。PD では P/D ペアのチェックとアクセラレータ種別の事前確認も省略します。実際のスケジューリングと起動時のチェックは引き続き行います。 | （空） | モデル |
+| `GPUSTACK_SKIP_MODEL_EVALUATION`                          | デプロイのトップレベルの `env` に `1` などの空でない値を設定すると、モデルのメタデータ評価でエラーが発生してもプレビューを続行します。カタログのモデル仕様でこの値を既定値として指定できます。プレビューでは引き続き入力を検証し、可能な場合はリソースを見積もります。PD ではアクセラレータ種別の事前確認を省略し、検証ポリシーが未設定の場合に限り P/D ペアのチェックも省略します。実際のスケジューリングと起動時のチェックは引き続き行います。 | （空） | モデル |
 | `GPUSTACK_MANUAL_DP` | GPUStack 2.3.1 より後に追加。`1` に設定すると、新しい vLLM MP バージョンでも複数の独立したデプロイメントで DP を手動構成できます。 | `0` | モデル |
 | `GPUSTACK_SKIP_GPU_COUNT_CHECK`                           | 手動選択した GPU 数と並列処理の world size（tp×pp×dp）の一致チェックを省略します。GPU を手動選択した場合のみ有効で、自動スケジューリングには影響しません。並列パラメーターと選択 GPU 数を意図的に変える単一ノードの手動デプロイに使用します。 | （空） | モデル |
 | `GPUSTACK_DISABLE_METRICS`                                | モデルのメトリクス公開と収集を無効化。 | （空） | モデル |
 | `GPUSTACK_MODEL_HEALTH_CHECK_PATH`                        | モデルが公開する HTTP ヘルスチェックパスを指定。 | （空） | モデル |
 | `GPUSTACK_MODEL_RUNTIME_UID`                              | コンテナー内で動くプロセスのユーザー権限を制御。 | （空） | モデル |
 | `GPUSTACK_MODEL_RUNTIME_GID`                              | コンテナー内で動くプロセスのグループ権限を制御。 | （空） | モデル |
-| `GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB`                     | コンテナーの共有メモリーサイズ（GiB）。 | `10.0`  | モデル |
+| `GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB`                     | コンテナーの共有メモリー（`/dev/shm`）サイズ（GiB）。デフォルトはワーカーの割り当て可能 RAM の 50% です（コンテナーにメモリー制限がある場合はその 50% を上限とし、ワーカーのメモリー情報を取得できない場合は `10.0` GiB にフォールバックします）。host IPC が有効な場合（`GPUSTACK_HOST_IPC=true` またはキャッシュサービスに接続されている場合）は無視されます。 | `50% RAM` | モデル |
 | `GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_ENABLED`           | このモデルの推論ヘルスチェックを有効化。有効時は、GPUStack が最小限の推論要求を定期的に送り、正常な応答を確認します。 | `false` | モデル |
 | `GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_INTERVAL`          | 推論ヘルスチェック間隔（秒、最小 `60`）。この期間内に成功した推論トラフィックがあれば、能動的なチェックを省略します。 | `300`   | モデル |
 | `GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_TIMEOUT`           | 各定期推論ヘルスチェック要求のタイムアウト（秒）。デフォルトは SGLang PD エンジンロールで 25、それ以外で 15 です。明示した値を優先します。 | `15/25` | モデル |
@@ -316,7 +355,7 @@ GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED=1
 
 | 変数 | 説明 | デフォルト |
 | -------------------------------------------------- |--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------| --------------------------------------- |
-| `GPUSTACK_RUNTIME_DETECT`                          | 使用する検出器。選択肢：Auto、AMD、ASCEND、CAMBRICON、HYGON、ILUVATAR、METAX、MTHREADS、NVIDIA。 | `Auto`                                  |
+| `GPUSTACK_RUNTIME_DETECT`                          | 使用する検出器。選択肢：Auto、AMD、ASCEND、CAMBRICON、HYGON、ILUVATAR、INTEL、METAX、MTHREADS、NVIDIA。 | `Auto`                                  |
 | `GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK`             | 検出時の PCI チェックを省略します。WSL 環境で便利です。 | （空） |
 | `GPUSTACK_RUNTIME_DETECT_PCI_CLASS_PREFIXES`       | 検出時にチェックする PCI クラスの接頭辞。`GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK` が false の場合、デバイスの PCI クラスが指定したいずれかの接頭辞で始まるかを確認します。 | 02,03,0b,12                             |
 | `GPUSTACK_RUNTIME_DETECT_BACKEND_MAP_RESOURCE_KEY` | 検出バックエンドからリソースキーへのマッピング。例：`{"cuda": "nvidia.com/devices", "rocm": "amd.com/devices"}`。gpustack-runner のバックエンド名を対応リソースキーに対応付けます。 | 各ベンダーが定義するデフォルト値 |

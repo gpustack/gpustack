@@ -10,6 +10,9 @@ DEBUG_ENABLE_TRACEMALLOC = (
     os.getenv("GPUSTACK_DEBUG_ENABLE_TRACEMALLOC", "false").lower() == "true"
 )
 
+# Only the server parses this setting. Workers keep their interpreter thresholds.
+SERVER_GC_THRESHOLD2 = os.getenv("GPUSTACK_SERVER_GC_THRESHOLD2")
+
 # Database configuration
 DB_ECHO = os.getenv("GPUSTACK_DB_ECHO", "false").lower() == "true"
 # Diagnostic: when non-empty, every executed SQL whose text contains this
@@ -55,12 +58,22 @@ DB_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_SECONDS = int(
 # a long prompt, so the bound has to stay generous; after it, a healthy engine
 # emits tokens continuously and a gap of tens of seconds means the upstream is
 # wedged. A single idle value cannot express both.
+#
+# The inter-chunk budget still has to be generous: some backends emit nothing
+# at all while they generate a long tool-call argument, so a healthy stream can
+# go silent for minutes. 0 disables it, leaving PROXY_TIMEOUT as the only bound.
 PROXY_TIMEOUT = int(os.getenv("GPUSTACK_PROXY_TIMEOUT_SECONDS", 1800))
 # Backstop on the wait for the first body chunk of a streaming response.
 PROXY_TTFT_TIMEOUT = int(os.getenv("GPUSTACK_PROXY_TTFT_TIMEOUT_SECONDS", 300))
+# How long a worker holds a tunnel session's response before reading the next
+# chunk, so the chunks that arrive meanwhile travel as one tunnel message. A
+# streaming engine writes every token separately, and the server-side cost of
+# the tunnel is per message. The first chunk after a quiet spell is never
+# held: only output already arriving back to back is batched. 0 disables it.
+TUNNEL_COALESCE_MS = float(os.getenv("GPUSTACK_TUNNEL_COALESCE_MS", 5))
 # Inter-chunk budget, applied only once a streaming response has started.
 PROXY_STREAM_IDLE_TIMEOUT = int(
-    os.getenv("GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS", 60)
+    os.getenv("GPUSTACK_PROXY_STREAM_IDLE_TIMEOUT_SECONDS", 300)
 )
 # Unrelated to request duration: this maps to the upstream cluster's
 # connection-pool reaping (common_http_protocol_options.idle_timeout) in the
@@ -739,6 +752,11 @@ SCALING_SCHEDULER_INTERVAL = max(
     1, int(os.getenv("GPUSTACK_SCALING_SCHEDULER_INTERVAL", 30))
 )  # in seconds
 
+# The packaged catalog and its official OTA copy must use the same model hub.
+MODEL_CATALOG_SOURCE = (
+    os.getenv("GPUSTACK_MODEL_CATALOG_SOURCE", "auto").strip().lower()
+)
+
 # Whether a content kind's OFFICIAL slot is created out of service, leaving the
 # embedded content — what this build ships — to serve.
 #
@@ -755,3 +773,8 @@ BOOTSTRAP_WITH_EMBEDDED_SOURCES: Optional[bool] = (
     if _bootstrap_with_embedded_sources is None
     else _bootstrap_with_embedded_sources.lower() == "true"
 )
+
+# Optional regular expression matching safetensors tensor names that belong to
+# offloaded PLE / Engram lookup tables. When empty, GPUStack uses the built-in
+# vLLM lookup-table tensor pattern.
+LOOKUP_TABLE_TENSOR_PATTERN = os.getenv("GPUSTACK_LOOKUP_TABLE_TENSOR_PATTERN", "")

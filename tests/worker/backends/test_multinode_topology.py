@@ -26,6 +26,7 @@ from gpustack.utils.vllm_topology import (
     ValidatedTopology,
     validate_multinode_topology,
 )
+from gpustack.worker.backends.base import cal_distributed_parallelism_arguments
 from gpustack.worker.backends.vllm import (
     MultinodeTopology,
     VLLMServer,
@@ -50,6 +51,19 @@ def _instance(g_main, *subordinate_gs):
         sub.append(s)
     mi.distributed_servers.subordinate_workers = sub
     return mi
+
+
+@pytest.mark.parametrize("subordinate_count, expected", [(4, (4, 2)), (2, (1, 6))])
+def test_distributed_parallelism_warns_on_uneven_gpu_counts(
+    caplog, subordinate_count, expected
+):
+    assert (
+        cal_distributed_parallelism_arguments(_instance(4, subordinate_count))
+        == expected
+    )
+    assert ("Falling back to pipeline parallelism" in caplog.text) == (
+        subordinate_count != 4
+    )
 
 
 def _argument_value(arguments, key):
@@ -1354,6 +1368,7 @@ async def test_manual_dp_candidate_preserves_partial_global_world(
 ):
     from unittest.mock import AsyncMock
     from types import SimpleNamespace
+    from gpustack.validation.scheduler import EngineValidation
     from tests.utils.model import make_model
 
     flag = {
@@ -1371,6 +1386,7 @@ async def test_manual_dp_candidate_preserves_partial_global_world(
     )
     selector = VLLMResourceFitSelector.__new__(VLLMResourceFitSelector)
     selector._model = model
+    selector._validation = EngineValidation.for_model(model)
     selector._backend_family = BackendEnum.VLLM
     selector._reserved_vram = 0
     selector._init_model_parameters = AsyncMock()
@@ -1381,9 +1397,11 @@ async def test_manual_dp_candidate_preserves_partial_global_world(
         'gpustack.policies.candidate_selectors.vllm_resource_fit_selector.estimate_model_vram',
         AsyncMock(return_value=0),
     )
+    from gpustack.policies.lookup_table import LookupTableEstimate
+
     monkeypatch.setattr(
-        'gpustack.policies.candidate_selectors.vllm_resource_fit_selector.estimate_offloaded_lookup_bytes',
-        lambda *_, **__: 0,
+        'gpustack.policies.candidate_selectors.vllm_resource_fit_selector.estimate_offloaded_lookup_tables',
+        AsyncMock(return_value=LookupTableEstimate()),
     )
     selector.should_skip_candidate_func = lambda fn: False
     candidate = SimpleNamespace(

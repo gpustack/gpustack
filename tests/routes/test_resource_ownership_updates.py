@@ -81,6 +81,7 @@ def context(actor):
         user=SimpleNamespace(
             id=7,
             kind=PrincipalType.SYSTEM if actor == "worker" else PrincipalType.USER,
+            worker=SimpleNamespace(id=7, cluster_id=10) if actor == "worker" else None,
         ),
         is_platform_admin=actor in ("admin", "admin-in-org"),
         current_principal_id=None if actor == "admin" else 8,
@@ -99,6 +100,7 @@ def api(monkeypatch, resource_type, endpoint, payload):
             "owner_principal_id": 8,
             "cluster_id": 10,
             "model_id": 2,
+            "worker_id": 7,
             **payload,
         }
     )
@@ -179,11 +181,12 @@ async def test_updates_preserve_owner_and_require_write_access(
     api, client, actor, echo_owner, resource_type
 ):
     api.ctx.__dict__.update(context(actor).__dict__)
-    field, value = (
-        ("pid", 42)
-        if isinstance(api.resource, ModelInstance)
-        else ("description", "updated")
-    )
+    if isinstance(api.resource, ModelInstance):
+        field, value = "pid", 42
+    elif actor == "worker" and resource_type is Model:
+        field, value = "meta", {"max_model_len": 8192}
+    else:
+        field, value = "description", "updated"
     payload = {**api.payload, field: value}
     if echo_owner:
         payload["owner_principal_id"] = 8

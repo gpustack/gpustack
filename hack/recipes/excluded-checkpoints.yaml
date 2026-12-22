@@ -1,0 +1,3 @@
+# Exact deployment repository IDs, including configurations kept from earlier syncs.
+# The launch checkpoint (0909) is superseded by DeepSeek-V4.1-Flash-1017.
+- deepseek-ai/DeepSeek-V4.1-Flash

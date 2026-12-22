@@ -5,9 +5,12 @@ Message Server - Handles WebSocket connections and message protocol
 
 import uuid
 import asyncio
+import contextlib
 import ipaddress
 import logging
-from typing import Optional, Dict, List, Callable, Coroutine, Any, TypeAlias
+import time
+from typing import Optional, Dict, List, Set, Tuple, Callable, Coroutine, Any, TypeAlias
+from contextlib import asynccontextmanager
 
 from .patricia_trie import CIDRRegistry
 from fastapi import WebSocket, Depends, APIRouter
@@ -38,6 +41,10 @@ VERSION = "0.1.0"
 ServerInfoGetter: TypeAlias = Callable[[WebSocket], Optional['ServerInfo']]
 RegisteredClientInfoGetter: TypeAlias = Callable[
     [WebSocket], Optional['RegisteredClientInfo']
+]
+# Decides whether a client may register at all, before any claim is looked at.
+RegistrationGuard: TypeAlias = Callable[
+    ['RegisteredClientInfo'], Coroutine[Any, Any, bool]
 ]
 WSCallback: TypeAlias = Callable[
     [Optional['ServerInfo'], Optional['RegisteredClientInfo']],
@@ -74,6 +81,21 @@ MIN_CIDR_PREFIXLEN = 8
 # locations so one client cannot claim another's socket by path.
 UNIX_SOCKET_PREFIXES = ("/var/run/", "/run/", "/tmp/")
 
+# A client that has sent at least one heartbeat is expected to keep the
+# signal flowing; a websocket silent for this long is a half-open tunnel and
+# is reaped. Clients on older versions never heartbeat and are never reaped.
+DEFAULT_CLIENT_READ_TIMEOUT = 45.0
+
+# Bound on the close handshake when the server closes a tunnel websocket
+# itself (a reap or a release). A half-open socket never completes the
+# handshake, so no caller may wait on it for longer than this.
+CLOSE_HANDSHAKE_TIMEOUT = 10.0
+
+# Bound on delivering one client update to one peer. A peer whose write buffer
+# stays full this long is treated as wedged, so it cannot stall the updates
+# queued behind it for the same client on every other peer.
+PEER_SEND_TIMEOUT = 30.0
+
 
 def _valid_cidr_claim(cidr: str) -> bool:
     try:
@@ -97,6 +119,11 @@ def _authorized_host_route(cidr: str, authorized_addresses: List[str]) -> bool:
     overlapped traffic. Subnet claims stay legal in the generic protocol
     module (no authorized addresses); only the production wiring passes
     them in.
+
+    Addresses are compared as parsed IPs, so any spelling of the worker's
+    address (``FD00::10``, ``fd00:0:0:0:0:0:0:10``) matches its host route.
+    An authorized entry that is not an IP address, such as a hostname
+    advertise address, matches nothing.
     """
     try:
         network = ipaddress.ip_network(cidr, strict=False)
@@ -104,7 +131,13 @@ def _authorized_host_route(cidr: str, authorized_addresses: List[str]) -> bool:
         return False
     if network.prefixlen != network.max_prefixlen:
         return False
-    return str(network.network_address) in authorized_addresses
+    for address in authorized_addresses:
+        try:
+            if ipaddress.ip_address(address) == network.network_address:
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def _invalid_client_claims(client_info: 'RegisteredClientInfo') -> List[str]:
@@ -133,6 +166,8 @@ class MessageServerHandler:
         authenticator: Authenticator = None,
         callback_on_connect: Optional[WSCallback] = None,
         callback_on_disconnect: Optional[WSCallback] = None,
+        client_read_timeout: float = DEFAULT_CLIENT_READ_TIMEOUT,
+        registration_guard: Optional[RegistrationGuard] = None,
     ):
         self._server_info = ServerInfo(
             server_id=server_id or uuid.uuid4(),
@@ -142,6 +177,7 @@ class MessageServerHandler:
         )
         self._callback_on_connect = callback_on_connect
         self._callback_on_disconnect = callback_on_disconnect
+        self._registration_guard = registration_guard
 
         # Info extractors - can be overridden for customization
         self._client_info_getter = client_info_getter
@@ -158,6 +194,34 @@ class MessageServerHandler:
         # Generation tracking for disconnect callbacks
         self._client_generations: Dict[uuid.UUID, int] = {}  # client_id -> generation
         self._generation_lock = asyncio.Lock()
+        self._client_read_timeout = client_read_timeout
+
+        # Serializes a client's registration/release together with the peer
+        # broadcast that announces it, so a reconnecting websocket cannot
+        # interleave its "add" with the previous websocket's "remove" in
+        # flight and leave peers with a stale (missing) route. Entries are
+        # reference-counted and dropped once the last user leaves, so worker
+        # churn does not accumulate locks forever.
+        self._client_update_locks: Dict[uuid.UUID, list] = {}
+        self._update_locks_guard = asyncio.Lock()
+
+        # Serializes CIDR ownership checks against claim writes across ALL
+        # clients. The per-client sections cannot do this: two different
+        # clients claiming the same CIDR race through their own locks, and
+        # the later write would silently steal the other's route.
+        self._cidr_claims_lock = asyncio.Lock()
+
+        # Per-client chain of queued peer-update sends. Sends never run under
+        # the per-client section lock (a wedged peer's full write buffer
+        # would then stall registration/release); chaining keeps each
+        # client's updates ordered as produced.
+        self._client_broadcast_chains: Dict[uuid.UUID, asyncio.Task] = {}
+
+        # Receive loop task of each locally owned tunnel, client_id -> task.
+        self._client_receive_tasks: Dict[uuid.UUID, asyncio.Task] = {}
+
+        # Fire-and-forget work started by the handler, kept alive until done.
+        self._background_tasks: Set[asyncio.Task] = set()
 
         # Server federation
         self.peers: Dict[uuid.UUID, ServerPeer] = {}  # Outgoing: servers I connected to
@@ -165,6 +229,35 @@ class MessageServerHandler:
             {}
         )  # Incoming: servers that connected to me
         self.peer_tasks: Dict[uuid.UUID, asyncio.Task] = {}  # server_id -> task
+        # The task serving each incoming peer connection, server_id -> task.
+        # Incoming peers have no task of their own: their handler runs in the
+        # websocket endpoint's task, which is what is recorded here.
+        self._serving_peer_tasks: Dict[uuid.UUID, asyncio.Task] = {}
+
+    @asynccontextmanager
+    async def _client_update_section(self, client_id: uuid.UUID):
+        """Run a critical section serialized against every other
+        registration/release/peer-update for this client.
+
+        The keyed lock is dropped once the last user (including waiters)
+        leaves, so a long-lived server does not accumulate one lock per
+        client id it has ever served.
+        """
+        async with self._update_locks_guard:
+            entry = self._client_update_locks.get(client_id)
+            if entry is None:
+                entry = [asyncio.Lock(), 0]
+                self._client_update_locks[client_id] = entry
+            entry[1] += 1
+            lock = entry[0]
+        try:
+            async with lock:
+                yield
+        finally:
+            async with self._update_locks_guard:
+                entry[1] -= 1
+                if entry[1] == 0 and self._client_update_locks.get(client_id) is entry:
+                    del self._client_update_locks[client_id]
 
     async def _get_next_generation(self, client_id: uuid.UUID) -> int:
         """Get the next generation number for a client (thread-safe)."""
@@ -380,7 +473,9 @@ class MessageServerHandler:
                     logger.trace(f"[Server] Received from peer: {msg.get_type()}")
 
                     if isinstance(msg, ClientUpdateMessage):
-                        await self.handle_peer_client_update(msg)
+                        await self.handle_peer_client_update(
+                            msg, websocket, sender_id=peer_server_id
+                        )
             else:
                 # websockets library WebSocket
                 while True:
@@ -389,78 +484,284 @@ class MessageServerHandler:
                     logger.trace(f"[Server] Received from peer: {msg.get_type()}")
 
                     if isinstance(msg, ClientUpdateMessage):
-                        await self.handle_peer_client_update(msg)
+                        await self.handle_peer_client_update(
+                            msg, websocket, sender_id=peer_server_id
+                        )
 
         except Exception as e:
             logger.debug(f"[Server] Peer connection error: {e}")
         finally:
-            # Clean up peer on disconnect (check both peers and serving_peers)
-            if peer_server_id in self.peers:
-                del self.peers[peer_server_id]
-            if peer_server_id in self.serving_peers:
-                del self.serving_peers[peer_server_id]
-            if peer_server_id in self.peer_tasks:
+            # Drop only what still belongs to this connection. A peer that
+            # reconnected under the same server id has replaced these
+            # entries, and its connection and its clients must survive the
+            # disconnect of the socket it replaced.
+            for peers in (self.peers, self.serving_peers):
+                peer = peers.get(peer_server_id)
+                if peer is not None and peer.websocket is websocket:
+                    del peers[peer_server_id]
+            if self.peer_tasks.get(peer_server_id) is asyncio.current_task():
                 del self.peer_tasks[peer_server_id]
+            if self._serving_peer_tasks.get(peer_server_id) is asyncio.current_task():
+                del self._serving_peer_tasks[peer_server_id]
 
-            # Clean up clients registered through this peer
-            await self._remove_clients_from_peer(peer_server_id)
+            # Clean up clients registered through this peer. Skipped when the
+            # peer has reconnected: its current entry is still registered.
+            await self._remove_clients_from_peer(peer_server_id, websocket)
 
             logger.debug(f"[Server] Peer disconnected: {peer_server_id}")
 
-    def _foreign_cidr_claims(self, client_id: uuid.UUID, cidrs: List[str]) -> List[str]:
-        """Return CIDRs in ``cidrs`` already owned by a different client.
+    def _cidr_claim_owners(
+        self, client_id: uuid.UUID, cidrs: List[str]
+    ) -> List[Tuple[str, uuid.UUID]]:
+        """Return ``(cidr, owner)`` pairs for claims owned by another client.
 
         ``CIDRRegistry.insert`` overwrites an existing mapping, so accepting
         such a claim would silently redirect the owning client's tunneled
         traffic to the caller.
         """
-        foreign = []
+        owned = []
         for cidr in cidrs:
             owner = self._cidr_registry.find_exact(cidr)
             if owner is not None and owner != client_id:
-                foreign.append(cidr)
-        return foreign
+                owned.append((cidr, owner))
+        return owned
 
-    async def release_client(self, client_id: uuid.UUID) -> bool:
+    async def release_client(
+        self, client_id: uuid.UUID, only_if_websocket: Optional[WebSocket] = None
+    ) -> bool:
         """Drop a client's registration and route claims without waiting for its socket.
 
         ``handle_client`` releases these in its ``finally`` block, which only
         runs once the websocket reports a disconnect. A tunnel that is
         half-open — NAT keepalives never reach the server, or the socket was
         never detected as closed — keeps its claims reserved indefinitely, and
-        ``_foreign_cidr_claims`` then rejects the next worker that claims the
+        the claim-owner check then rejects the next worker that claims the
         same CIDR. Callers use this when the client is known to be gone for
         another reason (its worker row was deleted) so the claims are freed
         immediately instead of after an unbounded wait.
 
+        When ``only_if_websocket`` is given, the release is skipped (under the
+        same lock) unless the registration still belongs to that websocket, so
+        a caller's earlier ownership check cannot be invalidated by a
+        reconnect registering in between.
+
         Returns whether anything was registered for ``client_id``.
         """
+        # Shielded: the release is one transaction. A caller cancelled at the
+        # generation bump would otherwise stop between dropping the
+        # registration and closing the socket, leaving the websocket running
+        # under a stale generation, so its disconnect callback could still
+        # write state for a deleted worker.
+        return await asyncio.shield(self._release(client_id, only_if_websocket))
+
+    async def _release(
+        self, client_id: uuid.UUID, only_if_websocket: Optional[WebSocket]
+    ) -> bool:
+        async with self._client_update_section(client_id):
+            released, websocket = await self._release_in_section(
+                client_id, only_if_websocket
+            )
+        # Close outside the section: a hung close handshake on a half-open
+        # socket must not stall the registrations, releases, and peer updates
+        # serialized on this client.
+        if websocket is not None:
+            await self._close_released_socket(client_id, websocket)
+        return released
+
+    @staticmethod
+    def _end_receive_loop(receive_task: Optional[asyncio.Task]) -> None:
+        """End a tunnel's receive loop once its socket was closed.
+
+        ``close()`` only hands the close event to the ASGI server. Whether
+        ``receive()`` then returns a disconnect is up to the server's own
+        close handshake, which a half-open socket never completes, so the
+        loop is ended here and its ``finally`` does the cleanup. A loop
+        releasing its own registration in that ``finally`` is left alone.
+        """
+        if receive_task is not None and receive_task is not asyncio.current_task():
+            receive_task.cancel()
+
+    async def _release_in_section(
+        self, client_id: uuid.UUID, only_if_websocket: Optional[WebSocket] = None
+    ) -> Tuple[bool, Optional[WebSocket]]:
+        """Drop ``client_id``'s local registration; the caller holds its section.
+
+        Returns whether anything was registered, and the websocket of the
+        tunnel this server owned (to close once the section is released).
+        Its receive loop is ended before returning.
+
+        When ``only_if_websocket`` is given, nothing is dropped unless the
+        registration still belongs to that websocket, so a caller's earlier
+        ownership check cannot be invalidated by a reconnect registering in
+        between.
+        """
+        connection_manager = self.connection_managers.get(client_id)
+        if only_if_websocket is not None and (
+            connection_manager is None
+            or connection_manager.websocket is not only_if_websocket
+        ):
+            return False, None
         client_info = self.client_registry.pop(client_id, None)
         connection_manager = self.connection_managers.pop(client_id, None)
         if client_info is None and connection_manager is None:
-            return False
+            return False, None
 
         self._cidr_registry.remove_client(client_id)
+        receive_task = (
+            self._client_receive_tasks.pop(client_id, None)
+            if connection_manager is not None
+            else None
+        )
+        # End the receive loop before the first await. Until it ends, the old
+        # loop is still running under this client id, and a reconnect that
+        # registers meanwhile would have frames from the released socket
+        # dispatched through its connection manager.
+        self._end_receive_loop(receive_task)
+        if connection_manager is not None:
+            # Only the server holding the tunnel announces the removal. A
+            # mirrored entry dropped here was already announced by its owner;
+            # re-announcing it would echo a "remove" through the whole
+            # federation for a route the owner may have since re-registered.
+            cidr_list = client_info.cidrs if client_info else []
+            socket_list = client_info.unix_sockets if client_info else []
+            # Enqueue before the next await: a task cancelled at the
+            # generation bump must not leave peers holding a stale mirrored
+            # entry for an already-released client.
+            self._enqueue_client_update("remove", client_id, cidr_list, socket_list)
+        logger.debug(f"[Server] Released client: {client_id}")
+
         # Advance the generation so the socket's own disconnect path treats
         # its callback as stale: the client is gone on purpose, and writing
         # its state back to the database would resurrect a deleted worker.
         await self._get_next_generation(client_id)
+        websocket = connection_manager.websocket if connection_manager else None
+        return True, websocket
 
-        if connection_manager is not None and connection_manager.websocket is not None:
-            try:
-                await connection_manager.websocket.close()
-            except Exception as e:
-                logger.debug(f"[Server] Error closing released client {client_id}: {e}")
+    def _close_socket_in_background(self, client_id: uuid.UUID, websocket) -> None:
+        """Close a released tunnel's socket without making the caller wait for it."""
+        task = asyncio.create_task(self._close_released_socket(client_id, websocket))
+        # Kept until it finishes: nothing else holds a reference to it.
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
-        cidr_list = client_info.cidrs if client_info else []
-        socket_list = client_info.unix_sockets if client_info else []
-        await self.broadcast_client_update("remove", client_id, cidr_list, socket_list)
-        logger.debug(f"[Server] Released client: {client_id}")
-        return True
+    async def _close_released_socket(self, client_id: uuid.UUID, websocket) -> None:
+        """Close a released tunnel's websocket without waiting on it.
 
-    async def handle_peer_client_update(self, msg: ClientUpdateMessage):
-        """Handle client update from peer"""
+        A half-open socket never completes the close handshake, and the
+        callers (the worker delete route, the peer receive loop) must not
+        wait on it. The registration is already released, so a socket left
+        open here only lingers until its receive loop notices.
+        """
+        try:
+            await asyncio.wait_for(websocket.close(), timeout=CLOSE_HANDSHAKE_TIMEOUT)
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"[Server] Closing released tunnel for client {client_id} did not "
+                f"complete within {CLOSE_HANDSHAKE_TIMEOUT:.0f}s; leaving it to "
+                "its receive loop"
+            )
+        except Exception as e:
+            logger.debug(f"[Server] Error closing released client {client_id}: {e}")
+
+    async def force_release(self, client_id: uuid.UUID) -> bool:
+        """Release a client's tunnel on whatever server replica holds it.
+
+        ``release_client`` only frees state this process knows about. A
+        delete request may land on a replica that is not the tunnel's owner,
+        in which case the local release (at most a mirrored registry entry)
+        must be followed by a ``force_remove`` update so the owning server
+        releases and closes the socket; an ordinary ``remove`` would leave
+        the owner's live websocket and generation untouched.
+
+        The ownership decision, the local release, and the ``force_remove``
+        enqueue run in one per-client section, so a worker reconnecting
+        around the release cannot slip in between them. ``force_remove`` is
+        sent even when this replica held a tunnel: the worker may already
+        have reconnected to another replica, and only that replica holds the
+        live socket. The worker's retry loop re-registers afterwards.
+
+        ``force_remove`` requires every server replica to run this version:
+        an older peer decodes it as ``remove`` and only drops its mirror,
+        leaving the owning replica's live tunnel untouched. A peer running
+        without an authenticator is not trusted with it and ignores it.
+        """
+        # Shielded for the same reason as ``release_client``: a cancelled
+        # caller must not leave the release half done, nor skip the
+        # ``force_remove`` that tells the other replicas.
+        return await asyncio.shield(self._force_release(client_id))
+
+    async def _force_release(self, client_id: uuid.UUID) -> bool:
+        async with self._client_update_section(client_id):
+            released, websocket = await self._release_in_section(client_id)
+            self._enqueue_client_update("force_remove", client_id, [], [])
+        if websocket is not None:
+            await self._close_released_socket(client_id, websocket)
+        return released
+
+    def _peer_connection_is_current(
+        self, server_id: uuid.UUID, websocket, missing_is_current: bool = False
+    ) -> bool:
+        """Whether ``websocket`` is still a connection of peer ``server_id``.
+
+        A peer that reconnects keeps its server id, so an update still queued
+        on its previous websocket is indistinguishable from one sent by the
+        new connection. Delivered late, such an update would overwrite the
+        routes the replacement announced, or remove them.
+
+        Both peer maps are consulted: two servers may be connected in both
+        directions, and an update legitimately arrives on either socket. With
+        no connection registered at all, the answer is
+        ``missing_is_current``: an inbound update on an unregistered socket is
+        stale, while a disconnect cleanup runs after its own entry is gone.
+        """
+        if websocket is None:
+            return True
+        entries = [
+            peers[server_id]
+            for peers in (self.peers, self.serving_peers)
+            if server_id in peers
+        ]
+        if not entries:
+            return missing_is_current
+        return any(entry.websocket is websocket for entry in entries)
+
+    async def handle_peer_client_update(
+        self, msg: ClientUpdateMessage, websocket=None, sender_id=None
+    ):
+        """Handle client update from peer
+
+        ``websocket`` is the connection the update arrived on; an update from
+        a connection the peer has since replaced is dropped. ``sender_id`` is
+        the server id that connection is registered under: a peer speaks only
+        for itself, since updates are never relayed, so an update naming
+        another server id is dropped whatever its action.
+        """
+        if sender_id is not None and msg.server_id != sender_id:
+            logger.warning(
+                f"[Server] Ignoring client update claiming to be from server "
+                f"{msg.server_id} on the connection of peer {sender_id}"
+            )
+            return
         for update in msg.updates:
+            # Route updates are state: a late one from a replaced connection
+            # may be older than what the replacement announced, and is
+            # dropped. force_remove is a command keyed by the client id; its
+            # validity does not depend on which connection carried it, and
+            # the replacement's snapshot does not replay it, so dropping it
+            # would lose the release. A late one tears down a tunnel that a
+            # deleted worker re-registered, which is intended.
+            if (
+                update.action != "force_remove"
+                and not self._peer_connection_is_current(msg.server_id, websocket)
+            ):
+                logger.debug(
+                    f"[Server] Ignoring {update.action} for client "
+                    f"{update.client_id} from a replaced connection of peer "
+                    f"{msg.server_id}"
+                )
+                continue
             if update.action == "add":
                 client_info = RegisteredClientInfo(
                     client_id=update.client_id,
@@ -469,112 +770,379 @@ class MessageServerHandler:
                     server_id=msg.server_id,
                 )
                 invalid = _invalid_client_claims(client_info)
-                invalid += self._foreign_cidr_claims(update.client_id, update.cidrs)
                 if invalid:
                     logger.warning(
                         f"[Server] Dropping client update from peer {msg.server_id}"
-                        f" for client {update.client_id} with out-of-policy claims: {invalid}"
+                        f" for client {update.client_id} with invalid claims: {invalid}"
                     )
                     continue
-                self.client_registry[update.client_id] = client_info
-                # Index CIDRs for efficient lookup
-                for cidr in update.cidrs:
-                    self._cidr_registry.insert(cidr, update.client_id)
+                foreign: List[Tuple[str, uuid.UUID]] = []
+                async with self._client_update_section(update.client_id):
+                    if update.client_id in self.connection_managers:
+                        # This server holds the worker's live tunnel. A peer's
+                        # announcement for the same client is stale (left over
+                        # from before the worker reconnected here) and must
+                        # not replace the local registration with a mirror.
+                        logger.debug(
+                            f"[Server] Ignoring peer update from {msg.server_id} for "
+                            f"locally connected client {update.client_id}"
+                        )
+                        continue
+                    # Check and write in one await-free, registry-wide
+                    # critical section, so a concurrent registration for a
+                    # different client cannot slip a claim in between.
+                    async with self._cidr_claims_lock:
+                        # Re-checked under the lock: the peer may have
+                        # replaced this connection while the locks were waited
+                        # for, and a stale connection must not write.
+                        if not self._peer_connection_is_current(
+                            msg.server_id, websocket
+                        ):
+                            continue
+                        foreign = self._cidr_claim_owners(
+                            update.client_id, update.cidrs
+                        )
+                        if not foreign:
+                            self.client_registry[update.client_id] = client_info
+                            # The update's claim set is authoritative: a
+                            # re-registered client whose address changed must
+                            # not keep its old CIDRs.
+                            self._cidr_registry.update_client(
+                                update.client_id, update.cidrs
+                            )
+                if foreign:
+                    logger.warning(
+                        f"[Server] Dropping client update from peer {msg.server_id}"
+                        f" for client {update.client_id} claiming CIDRs owned by"
+                        " another client: "
+                        + ", ".join(
+                            f"{cidr} (owner {owner})" for cidr, owner in foreign
+                        )
+                    )
+                    continue
                 logger.debug(f"[Server] Added client from peer: {update.client_id}")
+            elif update.action == "force_remove":
+                if isinstance(self._authenticator, NoOpAuthenticator):
+                    # A forced update closes a live tunnel. Without an
+                    # authenticator every federation connection is whatever
+                    # the caller claims to be, so it is not trusted with it.
+                    logger.warning(
+                        f"[Server] Ignoring force_remove from unauthenticated peer "
+                        f"{msg.server_id} for client {update.client_id}"
+                    )
+                    continue
+                # One path covers both cases, entirely under the per-client
+                # lock: on the owning replica this closes the socket, drops
+                # the route, and announces the removal; on a mirror-only
+                # replica it drops the mirrored entry without echoing the
+                # update back to the federation.
+                await self.release_client(update.client_id)
             elif update.action == "remove":
-                # Remove client from local registry
-                if update.client_id in self.client_registry:
+                async with self._client_update_section(update.client_id):
+                    # Re-checked under the section; see the add branch.
+                    if not self._peer_connection_is_current(msg.server_id, websocket):
+                        continue
+                    existing = self.client_registry.get(update.client_id)
+                    # Only drop a route the announcing server owns. A delayed
+                    # "remove" from the worker's previous server, or one echoed
+                    # by a mirror, must not wipe the registration of a tunnel
+                    # this server holds or that another server now owns.
+                    if (
+                        existing is None
+                        or existing.server_id != msg.server_id
+                        or update.client_id in self.connection_managers
+                    ):
+                        continue
                     self._cidr_registry.remove_client(update.client_id)
                     del self.client_registry[update.client_id]
                     logger.debug(
                         f"[Server] Removed client from peer: {update.client_id}"
                     )
 
-    async def _remove_clients_from_peer(self, peer_server_id: uuid.UUID):
-        """Remove all clients that were registered through a peer server."""
+    async def _remove_clients_from_peer(
+        self, peer_server_id: uuid.UUID, websocket=None
+    ) -> None:
+        """Remove all clients that were registered through a peer server.
+
+        Each removal runs under the client's section, like every other
+        registry write. When the peer has already reconnected under the same
+        server id, the disconnect being handled belongs to its replaced
+        socket, and the routes the new connection announced are left alone.
+        """
+        if not self._peer_connection_is_current(
+            peer_server_id, websocket, missing_is_current=True
+        ):
+            logger.debug(
+                f"[Server] Peer {peer_server_id} reconnected; keeping its "
+                "clients from the new connection"
+            )
+            return
+
         clients_to_remove = [
             client_id
-            for client_id, client_info in self.client_registry.items()
+            for client_id, client_info in list(self.client_registry.items())
             if client_info.server_id == peer_server_id
         ]
 
         for client_id in clients_to_remove:
-            self._cidr_registry.remove_client(client_id)
-            del self.client_registry[client_id]
-            logger.debug(
-                f"[Server] Removed client {client_id} from disconnected peer {peer_server_id}"
-            )
-
-    async def send_client_update_to_peer(self, websocket, action: str):
-        """Send client updates to a peer"""
-        updates = []
-        for client_id, client_info in self.client_registry.items():
-            # Only send clients owned by this server
-            if client_info.server_id == self._server_info.server_id:
-                updates.append(
-                    ClientUpdateInfo(
-                        client_id=client_id,
-                        action=action,
-                        cidrs=client_info.cidrs,
-                        unix_sockets=client_info.unix_sockets,
+            async with self._client_update_section(client_id):
+                if not self._peer_connection_is_current(
+                    peer_server_id, websocket, missing_is_current=True
+                ):
+                    # The peer reconnected while this cleanup was running; the
+                    # entries that are left were announced by its new
+                    # connection and stay.
+                    logger.debug(
+                        f"[Server] Peer {peer_server_id} reconnected during its "
+                        "disconnect cleanup; keeping its remaining clients"
                     )
+                    return
+                existing = self.client_registry.get(client_id)
+                if existing is None or existing.server_id != peer_server_id:
+                    continue
+                self._cidr_registry.remove_client(client_id)
+                del self.client_registry[client_id]
+                logger.debug(
+                    f"[Server] Removed client {client_id} from disconnected peer "
+                    f"{peer_server_id}"
                 )
 
-        if updates:
-            msg = ClientUpdateMessage(
-                server_id=self._server_info.server_id, updates=updates
-            )
-            msg_data = pack_message(msg)
-            if hasattr(websocket, 'send_bytes'):
-                await websocket.send_bytes(msg_data)
-            else:
-                await websocket.send(msg_data)
+    async def send_client_update_to_peer(self, websocket, action: str) -> None:
+        """Announce this server's clients to a newly connected peer.
 
-    async def broadcast_client_update(
+        Each client's update is enqueued on its per-client chain instead of
+        being packed into one snapshot send: a release racing the
+        announcement could otherwise deliver a stale snapshot ``add`` after
+        its queued ``remove`` and resurrect an already-released route on the
+        new peer. The announcement targets ``websocket`` only, so the peers
+        that already hold these routes do not re-process them.
+        """
+        for client_id in list(self.client_registry):
+            # Announce under the client's section, re-reading the entry: the
+            # peer already receives this server's broadcasts, so a client
+            # released between the snapshot and its announcement would get a
+            # "remove" here followed by a stale "add".
+            async with self._client_update_section(client_id):
+                client_info = self.client_registry.get(client_id)
+                # Only send clients owned by this server
+                if (
+                    client_info is None
+                    or client_info.server_id != self._server_info.server_id
+                ):
+                    continue
+                self._enqueue_client_update(
+                    action,
+                    client_id,
+                    client_info.cidrs,
+                    client_info.unix_sockets,
+                    target=websocket,
+                )
+
+    def _enqueue_client_update(
         self,
         action: str,
         client_id: uuid.UUID,
         cidrs: List[str],
         unix_sockets: List[str],
-    ):
-        """Broadcast client update to all peers (both outgoing and incoming)"""
+        target: Optional[Any] = None,
+    ) -> None:
+        """Queue a client update to peers without awaiting the sends.
+
+        Registration and release paths call this while holding the client's
+        per-client section. Awaiting the sends there would let one wedged
+        peer websocket (a full write buffer) stall every other operation
+        serialized on that client. The sends run outside the section,
+        chained per client so peers observe a client's updates in the order
+        the server produced them.
+
+        The update goes to every connected peer, or to ``target`` alone when
+        it is given. A targeted update still joins the same chain, so its
+        ordering against the client's other updates is preserved.
+        """
         update = ClientUpdateInfo(
             client_id=client_id,
             action=action,
             cidrs=cidrs,
             unix_sockets=unix_sockets,
         )
-        msg = ClientUpdateMessage(
-            server_id=self._server_info.server_id, updates=[update]
+        msg_data = pack_message(
+            ClientUpdateMessage(server_id=self._server_info.server_id, updates=[update])
         )
+        prior = self._client_broadcast_chains.get(client_id)
 
-        # Broadcast to outgoing peers
-        for peer_id, peer in self.peers.items():
-            if peer.connected and peer.websocket:
-                try:
-                    msg_data = pack_message(msg)
-                    if hasattr(peer.websocket, 'send_bytes'):
-                        await peer.websocket.send_bytes(msg_data)
-                    else:
-                        await peer.websocket.send(msg_data)
-                except Exception as e:
-                    logger.debug(
-                        f"[Server] Error sending update to peer {peer_id}: {e}"
-                    )
+        async def _send_in_order() -> None:
+            if prior is not None and not prior.done():
+                with contextlib.suppress(Exception):
+                    await prior
+            if target is None:
+                await self._send_client_update_to_peers(msg_data)
+            else:
+                await self._send_client_update_to_websocket(
+                    target,
+                    msg_data,
+                    "newly connected peer",
+                    on_wedged=lambda: self._drop_wedged_peer(target),
+                )
 
-        # Broadcast to incoming serving_peers
-        for peer_id, peer in self.serving_peers.items():
-            if peer.connected and peer.websocket:
-                try:
-                    msg_data = pack_message(msg)
-                    if hasattr(peer.websocket, 'send_bytes'):
-                        await peer.websocket.send_bytes(msg_data)
-                    else:
-                        await peer.websocket.send(msg_data)
-                except Exception as e:
-                    logger.debug(
-                        f"[Server] Error sending update to serving_peer {peer_id}: {e}"
-                    )
+        task = asyncio.create_task(_send_in_order())
+        self._client_broadcast_chains[client_id] = task
+
+        def _forget(done: asyncio.Task) -> None:
+            # Retrieving the exception also marks it retrieved, so a failed
+            # send is logged here instead of surfacing only as an
+            # "exception was never retrieved" warning at garbage collection.
+            if not done.cancelled() and done.exception() is not None:
+                logger.error(
+                    f"[Server] Client update broadcast failed for "
+                    f"{client_id}: {done.exception()}"
+                )
+            if self._client_broadcast_chains.get(client_id) is done:
+                del self._client_broadcast_chains[client_id]
+
+        task.add_done_callback(_forget)
+
+    async def _send_client_update_to_websocket(
+        self, websocket, msg_data: bytes, peer_desc: str, on_wedged=None
+    ) -> None:
+        """Send a packed client update to one peer websocket.
+
+        A peer that does not accept the update within ``PEER_SEND_TIMEOUT``
+        is wedged: its socket is closed, bounded, and ``on_wedged`` is told so
+        the peer is dropped rather than paid the same wait on every later
+        update. On a half-open socket the close does not complete either,
+        which is exactly why dropping it may not depend on the close.
+        """
+        try:
+            if hasattr(websocket, 'send_bytes'):
+                send = websocket.send_bytes(msg_data)
+            else:
+                send = websocket.send(msg_data)
+            await asyncio.wait_for(send, timeout=PEER_SEND_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.warning(
+                f"[Server] {peer_desc} did not accept a client update within "
+                f"{PEER_SEND_TIMEOUT:.0f}s, dropping it as wedged"
+            )
+            # A send cancelled mid-frame leaves the websocket in an undefined
+            # state, so it is closed; a reconnecting peer gets a fresh socket.
+            await self._close_socket_quietly(websocket)
+            if on_wedged is not None:
+                on_wedged()
+        except Exception as e:
+            logger.debug(f"[Server] Error sending update to {peer_desc}: {e}")
+
+    def _drop_wedged_peer(self, websocket) -> None:
+        """Forget a peer whose websocket stopped accepting updates.
+
+        Its entries leave both peer maps, so no later update is sent to it,
+        and its handler task is cancelled: the task's own disconnect cleanup
+        removes the routes that were announced through the peer, which its
+        reconnect announces again. The task is the handler of that direction:
+        the endpoint task for an incoming peer, whose socket may be half-open
+        and never report the disconnect on its own.
+        """
+        # Each direction has its own handler task under the server id, so a
+        # stalled socket cancels the task of its own direction only.
+        for peers, tasks in (
+            (self.peers, self.peer_tasks),
+            (self.serving_peers, self._serving_peer_tasks),
+        ):
+            for server_id, peer in list(peers.items()):
+                if peer.websocket is websocket:
+                    peer.connected = False
+                    del peers[server_id]
+                    task = tasks.get(server_id)
+                    if (
+                        task is not None
+                        and task is not asyncio.current_task()
+                        and not task.done()
+                    ):
+                        task.cancel()
+
+    async def registration_allowed(self, client_info) -> bool:
+        """Whether ``client_info`` may register a tunnel on this server.
+
+        The guard is the deployment's say on the client itself, before any
+        claim is examined: the product wiring checks that the worker row
+        still exists. A deleted worker's process may keep running and
+        reconnect, and without that check it takes its address back and the
+        worker that replaced it stays rejected.
+
+        A guard that raises refuses the registration, with an error log. The
+        client reconnects on its own with backoff, so a failing lookup costs
+        a delay; letting the client through would let a deleted worker take
+        its address back for as long as the outage lasts.
+        """
+        if self._registration_guard is None:
+            return True
+        try:
+            return bool(await self._registration_guard(client_info))
+        except Exception as e:
+            logger.error(
+                f"[Server] Registration check failed for client "
+                f"{client_info.client_id}, refusing: {e}",
+                exc_info=True,
+            )
+            return False
+
+    async def _reject_client(
+        self,
+        websocket,
+        client_id: uuid.UUID,
+        reason: str = "invalid client registration claims",
+    ) -> None:
+        """Refuse a registration and close its websocket without waiting on it.
+
+        A rejected client is the one least likely to complete a close
+        handshake, so the same bound applies as everywhere else the server
+        closes a tunnel.
+        """
+        try:
+            await asyncio.wait_for(
+                websocket.close(code=1008, reason=reason),
+                timeout=CLOSE_HANDSHAKE_TIMEOUT,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(
+                f"[Server] Closing rejected client {client_id} did not complete "
+                f"within {CLOSE_HANDSHAKE_TIMEOUT:.0f}s ({e})"
+            )
+
+    async def _close_socket_quietly(self, websocket) -> None:
+        """Close a peer websocket, bounded, ignoring how it fails."""
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(websocket.close(), timeout=CLOSE_HANDSHAKE_TIMEOUT)
+
+    async def _send_client_update_to_peers(self, msg_data: bytes) -> None:
+        """Send a packed client update to every peer (outgoing and incoming)."""
+        # Snapshot the peer sets: a peer connecting or disconnecting while a
+        # send is suspended must not abort the loop with "dictionary changed
+        # size during iteration" and skip the remaining peers.
+        targets = [
+            (peer.websocket, f"peer {peer_id}")
+            for peer_id, peer in list(self.peers.items())
+            if peer.connected and peer.websocket
+        ]
+        targets += [
+            (peer.websocket, f"serving_peer {peer_id}")
+            for peer_id, peer in list(self.serving_peers.items())
+            if peer.connected and peer.websocket
+        ]
+        # Concurrently: one peer that stalls until PEER_SEND_TIMEOUT must not
+        # hold the same update back from every peer after it.
+        await asyncio.gather(
+            *(
+                self._send_client_update_to_websocket(
+                    websocket,
+                    msg_data,
+                    desc,
+                    on_wedged=lambda ws=websocket: self._drop_wedged_peer(ws),
+                )
+                for websocket, desc in targets
+            )
+        )
 
     async def handle_client_connection(
         self,
@@ -596,50 +1164,157 @@ class MessageServerHandler:
 
         client_id = client_info.client_id
         invalid = _invalid_client_claims(client_info)
-        invalid += self._foreign_cidr_claims(client_id, client_info.cidrs)
+        if invalid:
+            logger.warning(
+                f"[Server] Rejecting client {client_id} with invalid claims: {invalid}"
+            )
+            await self._reject_client(websocket, client_id)
+            return
         if authorized_addresses is not None:
-            invalid += [
+            unauthorized = [
                 cidr
                 for cidr in client_info.cidrs
                 if not _authorized_host_route(cidr, authorized_addresses)
             ]
-        if invalid:
-            logger.warning(
-                f"[Server] Rejecting client {client_id} with out-of-policy claims: {invalid}"
-            )
-            await websocket.close(
-                code=1008, reason="invalid client registration claims"
-            )
-            return
+            if unauthorized:
+                logger.warning(
+                    f"[Server] Rejecting client {client_id} claiming CIDRs outside "
+                    f"its addresses: {unauthorized}"
+                )
+                await self._reject_client(websocket, client_id)
+                return
         cidr_list = client_info.cidrs
         socket_list = client_info.unix_sockets
 
-        connection_manager = ConnectionManager(websocket)
-        self.connection_managers[client_id] = connection_manager
-
         # Set server_id so send_client_update_to_peer can filter correctly
         client_info.server_id = self._server_info.server_id
-        self.client_registry[client_id] = client_info
 
-        # Index CIDRs for efficient lookup
-        for cidr in cidr_list:
-            self._cidr_registry.insert(cidr, client_id)
+        # Registration and its "add" broadcast are serialized against the
+        # release path (and its "remove" broadcast) by the per-client lock, so
+        # a reconnecting websocket cannot interleave the two on peers. The
+        # generation is taken under the same lock so generations follow
+        # registration order.
+        registered = False
+        rejected = False
+        reject_reason = "invalid client registration claims"
+        generation: Optional[int] = None
+        superseded_websocket = None
+        foreign: List[Tuple[str, uuid.UUID]] = []
+        try:
+            async with self._client_update_section(client_id):
+                # Inside the section: a delete releases under the same
+                # section once its row is gone, so a registration that passed
+                # this check is followed by that release, and one that comes
+                # after it is refused. Checked before anything is written.
+                if not await self.registration_allowed(client_info):
+                    logger.warning(
+                        f"[Server] Rejecting client {client_id}: "
+                        "its worker is no longer registered"
+                    )
+                    reject_reason = "worker is not registered"
+                    rejected = True
+                # The ownership check and the claim write run in one
+                # await-free critical section guarded registry-wide, so two
+                # different clients claiming the same CIDR cannot both pass
+                # the check and have the later write steal the other's route.
+                async with self._cidr_claims_lock:
+                    foreign = (
+                        []
+                        if rejected
+                        else self._cidr_claim_owners(client_id, cidr_list)
+                    )
+                    if not rejected and not foreign:
+                        # This registration supersedes whatever the client had
+                        # registered before. The previous receive loop is ended
+                        # here, under the section, so it cannot keep running
+                        # with sessions of its own, and a later release of this
+                        # client id reaches the loop that is actually current.
+                        previous = self.connection_managers.get(client_id)
+                        if previous is not None and previous.websocket is not websocket:
+                            superseded_websocket = previous.websocket
+                            self._end_receive_loop(
+                                self._client_receive_tasks.get(client_id)
+                            )
+                        connection_manager = ConnectionManager(websocket)
+                        self.connection_managers[client_id] = connection_manager
+                        # Recorded with the registration so a later release can
+                        # end this receive loop itself: close() only sends the
+                        # ASGI close event, and a half-open socket's receive()
+                        # never returns.
+                        self._client_receive_tasks[client_id] = asyncio.current_task()
+                        self.client_registry[client_id] = client_info
 
-        # Get generation for this connection (used to filter stale disconnect
-        # callbacks). Taken before the next await so generations follow
-        # registration order even when a reconnect registers in between.
-        generation = await self._get_next_generation(client_id)
+                        # The registration's claim set is authoritative: a
+                        # re-registered client whose address changed must not
+                        # keep its old CIDRs.
+                        self._cidr_registry.update_client(client_id, cidr_list)
+                        registered = True
 
-        logger.debug(
-            f"[Server] Client registered via WS: {client_id}, CIDRs: {cidr_list}"
-        )
+                if not registered and not rejected:
+                    # Refused for its claims; a refusal by the guard was
+                    # already logged above.
+                    logger.warning(
+                        f"[Server] Rejecting client {client_id} claiming CIDRs "
+                        "owned by another client: "
+                        + ", ".join(
+                            f"{cidr} (owner {owner})" for cidr, owner in foreign
+                        )
+                    )
+                    rejected = True
+                if registered:
+                    # Get generation for this connection (used to filter
+                    # stale disconnect callbacks).
+                    generation = await self._get_next_generation(client_id)
 
-        # Broadcast new client to peers
-        await self.broadcast_client_update("add", client_id, cidr_list, socket_list)
+                    logger.debug(
+                        f"[Server] Client registered via WS: {client_id}, "
+                        f"CIDRs: {cidr_list}"
+                    )
 
-        if self._callback_on_connect:
-            await self._safe_callback(self._callback_on_connect, None, client_info)
-        await self.handle_client(websocket, client_id, generation)
+                    # Broadcast new client to peers
+                    self._enqueue_client_update(
+                        "add", client_id, cidr_list, socket_list
+                    )
+
+            if rejected:
+                # Close outside the per-client section, like release_client:
+                # a hung close handshake must not stall the operations
+                # serialized on this client.
+                await self._reject_client(websocket, client_id, reject_reason)
+                return
+
+            if superseded_websocket is not None:
+                # The new tunnel is already registered and receiving traffic,
+                # so the socket it replaced is closed in the background: on a
+                # half-open one the handshake takes the whole timeout, which
+                # must not delay the new tunnel's receive loop.
+                self._close_socket_in_background(client_id, superseded_websocket)
+
+            if self._callback_on_connect:
+                await self._safe_callback(self._callback_on_connect, None, client_info)
+            await self.handle_client(
+                websocket, client_id, generation, connection_manager
+            )
+        finally:
+            # Safety net for anything between registration and handle_client
+            # that raises or is cancelled. On the normal disconnect path this
+            # runs AFTER handle_client's own finally (which releases the
+            # registration and fires the disconnect callback), so the
+            # ownership check below simply fails and the generation is left
+            # untouched. Deregistration only happens when this websocket still
+            # owns the registration, checked under the release lock so a
+            # reconnect registering in between cannot be released by mistake.
+            # Shielded so a cancellation of this task cannot abort the cleanup
+            # mid-way.
+            # ``release_client`` shields its own release, so a cancellation
+            # arriving here stops neither it nor the bookkeeping after it.
+            try:
+                await self.release_client(client_id, only_if_websocket=websocket)
+            finally:
+                # Forget this receive loop once it is done, unless a reconnect
+                # has already recorded its own under the same client id.
+                if self._client_receive_tasks.get(client_id) is asyncio.current_task():
+                    del self._client_receive_tasks[client_id]
 
     async def handle_server_federation(
         self,
@@ -670,6 +1345,7 @@ class MessageServerHandler:
             connected=True,
         )
         self.serving_peers[server_info.server_id] = peer
+        self._serving_peer_tasks[server_info.server_id] = asyncio.current_task()
 
         logger.debug(f"[Server] Serving peer connected: {server_info.server_id}")
 
@@ -681,14 +1357,93 @@ class MessageServerHandler:
 
         await self.handle_peer(websocket, server_info.server_id)
 
+    def _idle_before_next_reap_check(self, liveness: dict) -> float:
+        """Seconds to sleep before the staleness check runs again.
+
+        For a client that has proven liveness this is the time left until it
+        has been silent for the whole read timeout, so a stale tunnel is
+        reaped as soon as it crosses the deadline rather than a full timeout
+        later. A client that has never heartbeated is never reaped; it is
+        only re-checked, in case a first heartbeat arrives later.
+        """
+        if not liveness["heartbeat_seen"]:
+            return self._client_read_timeout
+        idle = time.monotonic() - liveness["last_activity"]
+        return max(self._client_read_timeout - idle, 0.0)
+
+    async def _reap_when_stale(
+        self,
+        websocket: WebSocket,
+        client_id: uuid.UUID,
+        liveness: dict,
+        receive_task: Optional[asyncio.Task],
+    ) -> None:
+        """Close the websocket when a heartbeating client has gone silent.
+
+        Only clients that have proven liveness (sent at least one heartbeat)
+        are subject to the idle timeout; clients on older versions never
+        heartbeat and cannot be told from a live silent connection. Reaping
+        closes the socket instead of cancelling ``receive()`` with a timeout:
+        a cancelled receive can discard a frame already being delivered.
+
+        The close handshake is bounded by ``CLOSE_HANDSHAKE_TIMEOUT``. Once
+        the close attempt is over, the receive loop is ended directly:
+        ``close()`` only hands the close event to the ASGI server, and a
+        half-open socket never answers it. Past the idle deadline there is no
+        in-flight frame left to preserve, and otherwise ``handle_client``
+        would stay blocked in ``receive()`` with the tunnel never released.
+        """
+        while True:
+            await asyncio.sleep(self._idle_before_next_reap_check(liveness))
+            if self._idle_before_next_reap_check(liveness) > 0:
+                continue
+            idle = time.monotonic() - liveness["last_activity"]
+            logger.info(
+                f"[Server] Reaping stale tunnel for client {client_id}: "
+                f"no traffic for {idle:.0f}s"
+            )
+            try:
+                await asyncio.wait_for(
+                    websocket.close(), timeout=CLOSE_HANDSHAKE_TIMEOUT
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(
+                    f"[Server] Closing stale tunnel for client {client_id} did not "
+                    f"complete within {CLOSE_HANDSHAKE_TIMEOUT:.0f}s ({e}); "
+                    "abandoning the connection"
+                )
+            # ``close()`` only hands the close event to the ASGI server, and a
+            # half-open socket never answers it, so the receive loop is ended
+            # here and its own cleanup releases the registration.
+            self._end_receive_loop(receive_task)
+            return
+
     async def handle_client(
-        self, websocket: WebSocket, client_id: uuid.UUID, generation: int
+        self,
+        websocket: WebSocket,
+        client_id: uuid.UUID,
+        generation: int,
+        connection_manager: Optional[ConnectionManager] = None,
     ):
-        """Handle a client connection"""
+        """Handle a client connection.
+
+        ``connection_manager`` is the manager registered for this connection.
+        When the connection ends, its open sessions are closed so their readers
+        fail at once instead of waiting out a read timeout.
+        """
+        liveness = {"heartbeat_seen": False, "last_activity": time.monotonic()}
+        watchdog = asyncio.create_task(
+            self._reap_when_stale(
+                websocket, client_id, liveness, asyncio.current_task()
+            )
+        )
         try:
             while True:
                 try:
                     message = await websocket.receive()
+                    liveness["last_activity"] = time.monotonic()
                     if message.get("type") == "websocket.disconnect":
                         break
 
@@ -707,9 +1462,19 @@ class MessageServerHandler:
                     logger.trace(f"[Server] Received: {msg.get_type()}")
 
                     if isinstance(msg, SessionBaseMessage):
-                        if client_id in self.connection_managers:
-                            await self.connection_managers[client_id].dispatch(msg)
+                        # Dispatch only through the manager this connection
+                        # registered, and only while it is still the current
+                        # one: a released socket must not feed frames into the
+                        # connection manager of the worker's reconnect.
+                        manager = connection_manager or self.connection_managers.get(
+                            client_id
+                        )
+                        if manager is not None and (
+                            self.connection_managers.get(client_id) is manager
+                        ):
+                            await manager.dispatch(msg)
                     elif isinstance(msg, HeartbeatMessage):
+                        liveness["heartbeat_seen"] = True
                         response = HeartbeatMessage(timestamp=msg.timestamp)
                         await websocket.send_bytes(pack_message(response))
 
@@ -722,32 +1487,81 @@ class MessageServerHandler:
         except Exception as e:
             logger.debug(f"[Server] Client error: {e}")
         finally:
-            # Get client info before removing
-            client_info = self.client_registry.get(client_id)
-            cidr_list = client_info.cidrs if client_info else []
-            socket_list = client_info.unix_sockets if client_info else []
+            watchdog.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watchdog
 
+            # The cleanup is not optional, and a release may end this loop
+            # while it is already running (it cancels the receive task from
+            # under the section). It therefore runs as its own task, awaited
+            # shielded; a cancellation received meanwhile is honoured only
+            # once the cleanup has finished.
+            cleanup = asyncio.create_task(
+                self._finish_client_connection(
+                    websocket,
+                    client_id,
+                    generation,
+                    connection_manager,
+                    receive_task=asyncio.current_task(),
+                )
+            )
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                logger.debug(
+                    f"[Server] Client {client_id} ended by a release during cleanup"
+                )
+                with contextlib.suppress(asyncio.CancelledError):
+                    await cleanup
+                raise
+
+    async def _finish_client_connection(
+        self,
+        websocket: WebSocket,
+        client_id: uuid.UUID,
+        generation: int,
+        connection_manager: Optional[ConnectionManager],
+        receive_task: Optional[asyncio.Task],
+    ) -> None:
+        """Release a client's registration after its receive loop ended, then tear it down.
+
+        The release and its "remove" broadcast are serialized against
+        registrations (and their "add" broadcast) by the per-client section,
+        and the sends themselves are chained per client, so peers never
+        observe a reconnect's "add" before an in-flight "remove" for the
+        same client.
+        """
+        client_info = None
+        async with self._client_update_section(client_id):
             # A reconnecting client can register a new websocket under the
             # same client_id before this one's close is noticed. Release the
             # registration only while it still belongs to this websocket.
             current = self.connection_managers.get(client_id)
             if current is not None and current.websocket is websocket:
+                client_info = self.client_registry.pop(client_id, None)
+                cidr_list = client_info.cidrs if client_info else []
+                socket_list = client_info.unix_sockets if client_info else []
                 self._cidr_registry.remove_client(client_id)
-                self.client_registry.pop(client_id, None)
                 del self.connection_managers[client_id]
 
                 # Broadcast client disconnection to peers
-                await self.broadcast_client_update(
-                    "remove", client_id, cidr_list, socket_list
-                )
+                self._enqueue_client_update("remove", client_id, cidr_list, socket_list)
+            # Forget this receive loop once it is done, unless a reconnect
+            # has already recorded its own under the same client id.
+            if self._client_receive_tasks.get(client_id) is receive_task:
+                del self._client_receive_tasks[client_id]
 
-            # Call disconnect callback (filtered by generation to avoid stale callbacks)
-            if self._callback_on_disconnect:
-                await self._safe_disconnect_callback(
-                    self._callback_on_disconnect, client_info, generation
-                )
+        # The disconnect callback clears the worker's proxy address. It runs
+        # before the session teardown, which can be slow on a dead tunnel.
+        if self._callback_on_disconnect:
+            await self._safe_disconnect_callback(
+                self._callback_on_disconnect, client_info, generation
+            )
 
-            logger.debug(f"[Server] Client disconnected: {client_id}")
+        if connection_manager is not None:
+            await connection_manager.close_all()
+
+        logger.debug(f"[Server] Client disconnected: {client_id}")
 
 
 def handler_getter(websocket: WebSocket) -> MessageServerHandler:
@@ -770,9 +1584,10 @@ def authenticator_getter(websocket: WebSocket) -> Authenticator:
 def _authenticated_worker_addresses(websocket: WebSocket) -> Optional[List[str]]:
     """Addresses the authenticated worker may register routes for.
 
-    ``BearerTokenAuthenticator`` stores the resolved user on the websocket
-    scope; the worker on it is the identity the bearer token was checked
-    against, so its own addresses are the only routes it may claim.
+    ``BearerTokenAuthenticator`` stores the worker the bearer token is bound
+    to on the websocket scope, read from the database when the connection
+    is authenticated, so its current addresses are the only routes it may
+    claim.
 
     Returns ``None`` only when the connection carries no authenticated
     worker (standalone deployment). An authenticated worker with no
@@ -780,8 +1595,7 @@ def _authenticated_worker_addresses(websocket: WebSocket) -> Optional[List[str]]
     ``None`` would disable the address check entirely and re-open the
     generic protocol policy (subnet claims) to it.
     """
-    user = websocket.scope.get("user")
-    worker = getattr(user, "worker", None)
+    worker = websocket.scope.get("worker")
     if worker is None:
         return None
     return [

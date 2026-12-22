@@ -52,7 +52,13 @@ from gpustack.schemas.principals import (
     PrincipalType,
     platform_principal_id,
 )
-from gpustack.server.services import ModelService, ModelInstanceService, WorkerService
+from gpustack.server.cache import delete_cache_by_key
+from gpustack.server.services import (
+    ModelInstanceService,
+    ModelRouteService,
+    ModelService,
+    WorkerService,
+)
 from gpustack.server.bus import EventType, event_bus
 from tests.utils.model import new_model_instance_workload
 
@@ -155,6 +161,10 @@ async def test_delete_model_removes_the_route_it_created(session):
 @pytest.mark.asyncio
 async def test_delete_model_keeps_a_created_route_other_targets_still_use(session):
     model = await _model_with_created_route(session, "shared")
+    route = await _route(session, "shared")
+    route_service = ModelRouteService(session)
+    await delete_cache_by_key(route_service.get_live_target_model_ids, route.id)
+    assert await route_service.get_live_target_model_ids(route.id) == [model.id]
     other = await Model.create(
         session,
         source=Model(
@@ -164,7 +174,6 @@ async def test_delete_model_keeps_a_created_route_other_targets_still_use(sessio
             owner_principal_id=ORG_ID,
         ),
     )
-    route = await _route(session, "shared")
     await ModelRouteTarget.create(
         session,
         source=ModelRouteTarget(
@@ -183,6 +192,8 @@ async def test_delete_model_keeps_a_created_route_other_targets_still_use(sessio
     assert kept is not None and kept.created_model_id == model.id
     remaining = await ModelRouteTarget.all_by_fields(session, {"route_name": "shared"})
     assert [target.model_id for target in remaining] == [other.id]
+    assert await route_service.get_live_target_model_ids(route.id) == [other.id]
+    await delete_cache_by_key(route_service.get_live_target_model_ids, route.id)
 
 
 @pytest.mark.asyncio

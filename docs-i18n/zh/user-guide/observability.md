@@ -124,7 +124,9 @@ Tempo 会在定期清理时移除过期的块。保留时间控制块的保留�
 
 估算保留块的空间时，用每秒写入的 Trace 数乘以每条 Trace 对应的平均磁盘块字节数，再乘以保留秒数。以演算为例，假设每秒 10 个请求、100% 采样、每个采样请求产生一条 Trace，且每条 Trace 对应的磁盘块平均占 1,000 字节。每天约产生 864 MB 的块，七天约 6.05 GB。若假设再预留 50%，总量约为 9.1 GB。请在有代表性的负载下测量每条 Trace 对应的块字节数，以及 WAL、压缩合并和待删除块的峰值占用，据此确定所需容量和余量。
 
-部署详情中的 `Request Tracing` 标签页初始搜索最近 24 小时。查看 Trace 需要组织 Owner 角色或平台管理员权限。GPUStack 应用与部署指标相同的模型可见性规则。可以逐页查看结果，或粘贴 GPUStack 或 Tempo 中显示的请求 ID 或 Trace ID 进行搜索。如果配置了日志上报，可以从请求详情复制请求 ID 并到日志后端查询。使用外部 Tempo 时，通过 `GPUSTACK_TRACE_QUERY_URL` 或 `tracing.queryURL` 配置查询端点。
+部署详情中的 `Request Tracing` 标签页初始搜索最近 24 小时。查看 Trace 需要组织 Owner 角色或平台管理员权限。GPUStack 应用与部署指标相同的模型可见性规则。可以逐页查看结果，或粘贴 GPUStack 或 Tempo 中显示的请求 ID 或 Trace ID 进行搜索。每个目标均指向同一模型的路由所返回的 503 响应会在此处显示为错误，且不包含引擎指标。如果配置了日志上报，可以从请求详情复制请求 ID 并到日志后端查询。使用外部 Tempo 时，通过 `GPUSTACK_TRACE_QUERY_URL` 或 `tracing.queryURL` 配置查询端点。
+
+默认的**平台请求**范围按模型入口展示记录。发生 fallback 时，两个模型下可能各有一条记录。选择 **Router 调用**或**引擎调用**可查看各次下游调用，包括独立的 Prefill 和 Decode 执行。平台请求和 Router 调用支持按 HTTP 状态筛选。流式请求收到 HTTP 200 后断开，可同时命中 **2xx** 和**已断开**。打开详情可查看最终结果、重试和引擎耗时。
 
 使用外部 Tempo 时，每套 GPUStack 必须使用独立的 Tempo 实例或租户。若多套 GPUStack 共用一个 Tempo 集群，请将每套 GPUStack 的写入端点和查询端点都路由到各自的专属租户。模型 ID 仅在本套 GPUStack 内唯一，共享租户可能导致用户看到另一套 GPUStack 中相同模型 ID 的请求。
 
@@ -165,7 +167,7 @@ Docker 在同一个 GPUStack 容器中启动 Tempo 和 Alloy。Tempo 将 WAL 和
 
 内置 Higress 网关默认写入 JSON 访问日志。若要更改日志格式，请在 Helm values 中设置 `higress-core.meshConfig.accessLogEncoding` 和 `higress-core.meshConfig.accessLogFormat`。
 
-Tempo 和 Alloy 镜像使用 `global.hub`，默认值为 `docker.io`。将镜像同步到私有仓库时，请保留 `grafana/tempo` 和 `grafana/alloy` 仓库路径。
+Tempo 和 Alloy 镜像使用 `global.hub`，默认值为 `docker.io`。将镜像同步到私有仓库时，请保留 `gpustack/mirrored-tempo` 和 `gpustack/mirrored-alloy` 仓库路径。
 
 Chart 将 Tempo 与 Server Pod 独立部署，默认在 `/var/tempo` 挂载 `emptyDir`。替换 Tempo Pod 时，此卷中的历史 Trace 会丢失。若要在 Pod 替换后保留 Trace，请将 `tracing.tempo.existingClaim` 设为 release 所在命名空间中已有的 PVC。存储卷必须允许 UID 或组 `10001` 写入。若要调整块保留时间，请设置 `tracing.tempo.retention` 并升级 release。 保留时间为空或无效时使用 `168h`。
 
@@ -194,7 +196,9 @@ logging:
     - '\b1[3-9][0-9]{9}\b'
 ```
 
-重新创建 Docker 容器或升级 Helm release 以应用规则，并在日志后端按 `request_id` 检查已上报的记录。规则适用于 GPUStack 管理的 Alloy 新上报的日志。通过 `docker logs`、`kubectl logs` 或运行时日志文件仍可访问原始记录。此前已上报的记录和 Trace 不受这些规则影响。无效规则可能导致 Alloy 停止上报日志，GPUStack 仍可处理请求。
+重新创建 Docker 容器或升级 Helm release 以应用规则，并在日志后端按 `request_id` 检查已上报的记录。规则适用于 GPUStack 管理的 Alloy 新上报的日志。通过 `docker logs`、`kubectl logs` 或运行时日志文件仍可访问原始记录。此前已上报的记录和 Trace 不受这些规则影响。
+
+对于 Docker 日志上报，格式错误的 `GPUSTACK_LOG_REDACT_PATTERNS` 会使预运行步骤在 GPUStack 服务启动前退出，因此容器无法完成启动。该值必须是有效的 JSON 数组，且其中每一项都必须是非空字符串。容器日志会报告 `Failed to pre-check the configuration: GPUSTACK_LOG_REDACT_PATTERNS must be a JSON array of strings`，或通过 `GPUSTACK_LOG_REDACT_PATTERNS[<index>] must be a non-empty RE2 expression` 指出有问题的条目。修正 JSON 或所指出的条目，然后重新创建容器。此预运行检查不会编译非空的 RE2 表达式；Alloy 无法编译的表达式仍可能导致日志停止上报，而 GPUStack 继续处理请求。
 
 ### 查询请求 { #look-up-a-request }
 
@@ -231,6 +235,23 @@ logging:
 !!! tip "查找 PD 引擎日志"
 
     对于 SGLang Mooncake，使用 `request_id` 查找两个引擎的日志，并使用 `pd_attempt_id` 区分派发尝试。对于 vLLM NIXL，先按 `request_id` 查找入口日志，再用其中的 `pd_coordinator_id` 查询两端引擎日志。如果入口日志缺少此字段，可按请求时间和实例缩小 Prefill 日志的范围，确认匹配记录后复制其 `pd_coordinator_id`。
+
+### 系统健康与导出日志查询 { #system-health-and-exported-log-queries }
+
+平台管理员可以通过 GPUStack REST API、内置[智能助手](assistant.md)或 [MCP 服务器](../integrations/mcp-server.md)直接检查控制面健康状态并查询导出的 Loki 日志：
+
+- **控制面健康状态**（`GET /v2/system/health`、`inspect_system_health` 工具）：返回数据库探测延迟、Event Bus 订阅者队列饱和度、异常 Worker 与模型实例，以及日志导出、日志查询、链路追踪和追踪查询的配置状态。无需配置日志查询后端即可使用。
+- **导出系统日志**（`GET /v2/system/logs`、`query_system_logs` 工具）：通过有界的结构化过滤条件查询 Loki 中已导出的日志（`service`：`all`、`gpustack.server`、`gpustack.worker`、`higress` 或 `gpustack.engine`；最低日志级别 `severity`（`ERROR`、`WARNING` 或 `INFO`）；`request_id`；`trace_id`；`worker_id`；`model_id`；`model_instance_id`；`keyword`；时间窗口最长 24 小时，默认 `15m`；`limit` 最多 100 条）。返回诊断文本中识别到的凭据会被自动脱敏。
+
+若要启用 `/v2/system/logs` 与 `query_system_logs`，请在 GPUStack Server 上配置 Loki 基础 URL：
+
+- `--log-query-url` / `GPUSTACK_LOG_QUERY_URL`：Loki HTTP(S) 基础 URL（例如 `https://loki.example.com:3100`）。
+- `GPUSTACK_LOG_QUERY_AUTHORIZATION`：可选，用于需要认证的 HTTPS Loki 端点的 `Authorization` 请求头值。
+- `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE`：可选，用于 HTTPS Loki 端点的自定义 CA 证书包路径。
+
+`GPUSTACK_LOG_QUERY_AUTHORIZATION` 与 `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE` 均要求 `GPUSTACK_LOG_QUERY_URL` 使用 `https://`。
+
+命令行参数优先于环境变量，环境变量优先于 YAML。若覆盖配置时改变了 Loki 的协议、主机或端口，请在同一配置来源中重新设置或显式清空继承的授权头和 CA 文件路径，否则服务器会拒绝启动。切换到需要认证的端点时，请用环境变量同时设置 URL 和凭据。
 
 ## 从旧版 Compose 配置迁移 { #migration-from-older-compose-setups }
 
@@ -355,6 +376,11 @@ curl http://<gpustack_server_host>:<gpustack_server_port>/v2/metrics/default-con
 | gpustack:model_instance_status | Gauge | 每个模型实例的状态（包含 state 标签）。 |
 | gpustack:model_instance_restart_count | Gauge | 模型实例重启次数。 |
 | gpustack:model_instance_latest_restart_time | Gauge | 模型实例最近重启时间，以 Unix 时间戳秒数表示。 |
+| gpustack:server_gc_full_duration_seconds    | Histogram | 服务端完整垃圾回收（第 2 代）的耗时，单位为秒。 |
+
+在大规模集群中，频繁的完整垃圾回收可能延迟 API 请求。启用服务端指标后，使用 `100 * rate(gpustack:server_gc_full_duration_seconds_sum[15m])` 估算每个服务端进程花在完整回收上的时间占比（%），并对照请求延迟和进程常驻内存（RSS）。
+
+服务端默认保留 Python 的 GC 阈值。如需试验降低完整回收频率，可在服务端设置 [`GPUSTACK_SERVER_GC_THRESHOLD2=500`](../environment-variables.md#server-garbage-collection) 并重启。`threshold2` 末尾的 `2` 指 Python 最老的第 2 代。阈值以第 1 代回收的次数为单位，是否触发完整回收还取决于 [Python 的其他条件](https://docs.python.org/3.11/library/gc.html#gc.set_threshold)。worker 保持原有设置。较高的阈值可能让不可达对象保留更久，增加内存占用，也无法限制单次回收的时长。移除该环境变量并重启服务端即可还原。
 
 ### 事件总线指标 { #event-bus-metrics }
 

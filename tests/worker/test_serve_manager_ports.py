@@ -6,6 +6,7 @@ cleanly — the second engine crash-loops on bind and the instance sits in
 pool is pinned here.
 """
 
+from datetime import datetime, timezone
 import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -2047,4 +2048,75 @@ def test_hybrid_ports_match_shared_api_and_cross_worker_budget(
     assert len(model_instance_ports(mi, 1)) == (13 if cross_worker else 2)
     assert manager._managed_launcher_available(
         mi, model, backend_family=BackendEnum.VLLM
+    )
+
+
+def _terminating_k8s_workload(name: str, ports: list[int]):
+    return SimpleNamespace(
+        name=name,
+        labels={},
+        _k_pod=SimpleNamespace(
+            metadata=SimpleNamespace(
+                name=name,
+                deletion_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            ),
+            status=SimpleNamespace(phase="Pending"),
+            spec=SimpleNamespace(
+                host_network=True,
+                containers=[
+                    SimpleNamespace(
+                        ports=[
+                            SimpleNamespace(host_port=port, container_port=port)
+                            for port in ports
+                        ]
+                    )
+                ],
+                init_containers=[],
+            ),
+        ),
+    )
+
+
+def test_assign_ports_skips_host_ports_held_by_terminating_k8s_pods(monkeypatch):
+    manager = _manager(port_range="40000-40010")
+    model = new_model(1, "qwen", huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct")
+    mi = _instance(instance_id=2, role=None, cards=1)
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations.KubernetesDeployer.is_supported",
+        staticmethod(lambda: True),
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations._list_kubernetes_workloads",
+        lambda: [
+            _terminating_k8s_workload("old-pod-1", [40000, 40001]),
+            _terminating_k8s_workload("old-pod-2", [40002, 40003]),
+        ],
+    )
+
+    manager._assign_ports(mi, model, BackendEnum.VLLM)
+
+    assert mi.port == 40004
+    assert mi.ports == [40004]
+
+
+def test_assign_ports_waits_when_terminating_k8s_pod_exhausts_range(monkeypatch):
+    manager = _manager(port_range="40000-40000")
+    model = new_model(1, "qwen", huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct")
+    mi = _instance(instance_id=2, role=None, cards=1)
+    snapshots = iter([[_terminating_k8s_workload("old-pod-1", [40000])], []])
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations.KubernetesDeployer.is_supported",
+        staticmethod(lambda: True),
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations._list_kubernetes_workloads",
+        lambda: next(snapshots),
+    )
+    monkeypatch.setattr("gpustack.worker.serve_manager.time.sleep", lambda _: None)
+
+    manager._assign_ports(mi, model, BackendEnum.VLLM)
+
+    assert mi.port == 40000
+    manager._clientset.model_instances.get.assert_called_once_with(
+        id=2, use_cache=False
     )

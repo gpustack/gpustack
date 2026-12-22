@@ -27,6 +27,7 @@ from gpustack.schemas.workers import Worker
 from gpustack.utils.command import flatten_to_argv
 from gpustack.utils.inference_backend import resolve_backend_family_name
 from gpustack.utils.version import version_in_range
+from gpustack.validation.scheduler import EngineValidation
 from gpustack.server.cache_provider_catalog import (
     get_cache_provider,
     render_injection,
@@ -189,6 +190,36 @@ async def _cache_backend(
     return family, version
 
 
+def cache_engine_version_issue(backend, version, integration) -> Optional[str]:
+    required = integration.versions if integration else None
+    if version and required and version_in_range(version, required) is False:
+        return (
+            f"Backend version {version} is outside the "
+            f"cache provider's supported '{backend}' range ({required})"
+        )
+    return None
+
+
+def report_cache_warnings(
+    model: Model,
+    validation: EngineValidation,
+    service_id: int,
+    *,
+    previous: Optional[EngineValidation] = None,
+) -> None:
+    """Report new cache waivers outside scheduling, which emits its own events."""
+    validation.redact_warnings(model)
+    for message in validation.warnings:
+        if previous and message in previous.warnings:
+            continue
+        logger.warning(
+            "Model %s waived the version check for cache service %s: %s",
+            model.id,
+            service_id,
+            message,
+        )
+
+
 async def resolve_instance_cache_config(
     session: AsyncSession,
     model: Model,
@@ -197,6 +228,7 @@ async def resolve_instance_cache_config(
     role: Optional[str] = None,
     *,
     backend_family: Optional[str] = None,
+    validation: Optional[EngineValidation] = None,
 ) -> Optional[CacheConfigSnapshot]:
     """
     Resolve the shared-cache connection snapshot for an instance of the
@@ -225,6 +257,7 @@ async def resolve_instance_cache_config(
 
     Mode/provider recipes decide which roles may attach and which Store
     roles to render. Requirements are rechecked for existing deployments.
+    Callers supplying a validation decision own reporting its warnings.
     """
     if role_takes_no_accelerator(model, role):
         return None
@@ -374,27 +407,23 @@ async def resolve_instance_cache_config(
     # cache, and none of the injection applies (the user owns the whole
     # connector wiring).
     integration = provider.integration_for(backend, framework)
-    # PD engine ranges are advisory: inject the requested cache and let the
-    # engine report unsupported configuration. Standalone cache users retain
-    # the provider integration's version contract.
-    version_range = (
-        integration.versions if integration and not effective.disaggregation else None
+    # PD engine ranges are already advisory. For a standalone deployment,
+    # record only an actual mismatch with the assigned Worker's integration.
+    issue = (
+        None
+        if effective.disaggregation
+        else cache_engine_version_issue(backend, version, integration)
     )
-    version_supported = (
-        version_in_range(version, version_range) if version and version_range else None
-    )
-    if version_supported is False:
+    decision = validation or EngineValidation.for_model(effective)
+    if issue and not decision.warn(issue):
         return CacheConfigSnapshot(
             **snapshot_base,
             endpoint=snapshot_endpoint,
             injected=False,
-            reason=(
-                f"Backend version {version} is outside the "
-                f"cache provider's supported '{backend}' range "
-                f"({version_range}); "
-                "instance starts without shared KV cache"
-            ),
+            reason=f"{issue}; instance starts without shared KV cache",
         )
+    if issue and validation is None:
+        report_cache_warnings(model, decision, service.id)
     provider, _, reason = _pd_cache_configuration(
         effective, provider, backend, framework, role
     )
@@ -457,6 +486,7 @@ async def resolve_instance_cache_config_safe(
     role: Optional[str] = None,
     *,
     backend_family: Optional[str] = None,
+    validation: Optional[EngineValidation] = None,
 ) -> Optional[CacheConfigSnapshot]:
     """
     resolve_instance_cache_config that degrades instead of raising: an
@@ -471,6 +501,7 @@ async def resolve_instance_cache_config_safe(
             spans_workers=spans_workers,
             role=role,
             backend_family=backend_family,
+            validation=validation,
         )
     except Exception as e:
         logger.error(

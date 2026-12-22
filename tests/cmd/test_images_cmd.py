@@ -231,3 +231,19 @@ def test_save_images_includes_pd_cpu_routers_without_db_init(
         assert image in saved_refs
     for image in expected_absent:
         assert image not in saved_refs
+
+
+def test_list_images_uses_gpustack_namespace_for_all_default_images(
+    monkeypatch, capsys
+):
+    """All default exported images must live under gpustack/ for mirror sync."""
+    monkeypatch.delenv("GPUSTACK_IMAGE_REPO", raising=False)
+    parser = _setup_parser()
+
+    args = parser.parse_args(["list-images"])
+    args.func(args).run()
+    listed = capsys.readouterr().out.splitlines()
+
+    assert listed
+    non_gpustack = [img for img in listed if not img.startswith("gpustack/")]
+    assert non_gpustack == []

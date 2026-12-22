@@ -85,6 +85,67 @@ def _engine(**changes):
     )
 
 
+@pytest.mark.parametrize(
+    "image_source,policy",
+    [("runner", "strict"), ("runner", "warn"), ("role", "strict")],
+)
+@pytest.mark.parametrize(
+    "version,categories,parameters,required_version",
+    [
+        ("0.5.21", ["llm"], ["--attn-dp-size=2", "--tp=2"], "0.5.22"),
+        ("0.5.4", ["image"], [], "0.5.5"),
+    ],
+    ids=["dpa", "diffusion"],
+)
+def test_bound_sglang_checks_only_runner_images(
+    config, image_source, policy, version, categories, parameters, required_version
+):
+    from gpustack.policies.candidate_selectors.sglang_resource_fit_selector import (
+        SGLangResourceFitSelector,
+    )
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.schemas.model_revisions import PDExecutionConfig
+    from gpustack.schemas.models import ModelPublic, role_effective_model
+    from gpustack.validation.scheduler import EngineCompatibilityError
+    from gpustack.worker.pd_execution import project_pd_execution_model
+
+    model = _deployment('SGLang Router')
+    model.backend_version = version
+    model.categories = categories
+    model.roles[0].backend_parameters = parameters
+    model.roles[0].scheduler_validation = 'warn'
+    engine = _engine(service_version=version, docker_image=f'example/sglang:{version}')
+    resolution = resolve_pd_deployment(model, {'nvidia'}, {}, {'SGLang': [engine]})
+    assert resolution_can_commit(resolution), resolution.reasons
+    plan = resolution.plan
+    # A user can explicitly select the same image as the Decode Runner.
+    assert plan.roles['decode'].image_source == 'runner'
+    assert plan.roles['prefill'].image_source == 'runner'
+    plan.roles['prefill'].image_source = image_source
+    execution = PDExecutionConfig(revision=1, spec=model.model_dump(), plan=plan)
+    live = ModelPublic.model_validate(
+        model,
+        update={'id': 1, 'created_at': '2026-01-01', 'updated_at': '2026-01-01'},
+    )
+    live.roles[0].scheduler_validation = policy
+    bound = project_pd_execution_model(live, execution)
+    prefill = role_effective_model(bound, 'prefill')
+    assert prefill.image_name == plan.roles['decode'].pull_reference
+    selector = SGLangResourceFitSelector(
+        config, prefill, [], resource_view=ResourceView([])
+    )
+    if image_source == 'runner' and policy == 'strict':
+        with pytest.raises(EngineCompatibilityError, match=required_version):
+            selector._validate_and_set_arguments()
+    else:
+        selector._validate_and_set_arguments()
+        if image_source == 'runner':
+            assert len(selector._validation.warnings) == 1
+            assert required_version in selector._validation.warnings[0]
+        else:
+            assert not selector._validation.warnings
+
+
 def test_sglang_native_only_runner_uses_the_packaged_router_version():
     engine = _engine(
         bundles=None,

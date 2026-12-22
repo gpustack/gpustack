@@ -48,6 +48,7 @@ GPUStack поддерживает различные ускорители общ
 - [x] Графический процессор Илуватара (экспериментальный)
 - [x] Cambricon MLU (экспериментальный)
 - [x] T-Head PPU (экспериментальный)
+- [x] Intel GPU (экспериментальный)
 
 Перед запуском GPUStack убедитесь, что все необходимые драйверы и наборы инструментов установлены.
 
@@ -277,6 +278,50 @@ sudo ppu-smi
 
 - [x] [vLLM](https://github.com/vllm-project/vllm)
 - [x] [SGLang](https://github.com/sgl-project/sglang)
+- [x] Пользовательский
+
+### Intel GPU { #intel-gpu }
+
+Проверено на Intel Arc Pro B60 (Battlemage) в развёртываниях Docker и Kubernetes.
+
+#### Требования { #requirements_9 }
+
+- [Драйвер ядра Intel GPU](https://dgpu-docs.intel.com/driver/installation.html) (`i915` или `xe`), предоставляющий `/dev/dri/card*` и `/dev/dri/renderD*`.
+- **Docker**: Docker с включённым [CDI](https://docs.docker.com/reference/cli/dockerd/#enable-cdi-devices) (`"features": {"cdi": true}` в `/etc/docker/daemon.json` для Docker < 28). Intel не предоставляет отдельный контейнерный рантайм, поэтому устройства пробрасываются через CDI (`intel.com/gpu`). Передайте `-e GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY=CDI` и примонтируйте каталог спецификаций CDI в контейнер воркера (по умолчанию `/var/run/cdi:/var/run/cdi`). Воркер именует устройства так же, как утилита Intel `intel-cdi-specs-generator` (`0000-2b-00-0-0xe211`), и записывает файл с тем же именем (`intel.com-gpu.yaml`), поэтому они заменяют друг друга без конфликтов.
+- **Kubernetes**: Контейнерный `RuntimeClass` не требуется. Воркеры планируются на узлы с Intel GPU через правило NFD `NodeFeatureRule` с фильтрацией по классу (`feature.node.kubernetes.io/pci-03_8086.present=true`). Кластеры, уже публикующие собственные метки NFD от Intel (например, `intel.feature.node.kubernetes.io/gpu=true`), могут привязать воркер через `worker.intel.nodeSelector`.
+
+!!! note "Изоляция в Kubernetes"
+
+    По умолчанию `worker.intel.injectionPolicy` остаётся пустым, передавая выбор рантайму (`Auto`): при управлении картами Intel оператором кластера (v0.13.0+) карты пробрасываются через device plugin (`KDP`), иначе выполняется откат к `Env`. В режиме `Env` Pod-ы моделей работают в привилегированном режиме и выбирают карты с помощью `ZE_AFFINITY_MASK` и `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1`; планировщик Kubernetes не знает, какую карту использует Pod, поэтому не делите карты с нагрузками, запрашивающими их через device plugin или DRA. Чтобы переопределить поведение, явно задайте `worker.intel.injectionPolicy` как `Auto`, `KDP` или `Env`.
+
+Загрузчик Level Zero и пользовательский драйвер Intel GPU встроены в образ воркера GPUStack, поэтому для обнаружения устройств пользовательский драйвер на хосте не требуется. Образы серверов вывода содержат собственную копию.
+
+Для проверки выполните следующую команду:
+
+```bash
+ls /dev/dri/card* /dev/dri/renderD*
+```
+
+!!! note "Запуск воркера без `--privileged`"
+
+    Передавайте устройства через CDI по UUID карты и добавьте возможность `PERFMON`, чтобы воркер мог считывать потребление памяти и загрузку:
+
+    ```bash
+    docker run ... \
+        --device intel.com/gpu=<uuid> \
+        --cap-add PERFMON \
+        ...
+    ```
+
+    Без `PERFMON` (или `CAP_SYS_ADMIN`) драйвер Xe скрывает используемую видеопамять и активность движков, поэтому каждая карта отображается как полностью свободная, загрузка помечается недоступной, а воркер записывает предупреждение. Показатели загрузки и энергопотребления также зависят от того, предоставляет ли платформа счётчики движков и питания, что поддерживается не во всех виртуальных машинах. Воркер отображает только переданные ему карты, поэтому передайте все карты, которыми он должен управлять.
+
+!!! note "Монтирование хостовых библиотек Level Zero вместо встроенных"
+
+    Если вы заменяете встроенные библиотеки монтированием библиотек хоста, динамический компоновщик (`ldconfig` или `LD_LIBRARY_PATH`) должен находить `libze_loader.so.1`. Слишком старые пакеты дистрибутивов (например, `libze-intel-gpu1` 23.43 в Ubuntu 24.04) не могут инициализировать GPU Battlemage; используйте пакеты из релизов Intel [compute-runtime](https://github.com/intel/compute-runtime/releases).
+
+#### Поддерживаемые серверы вывода { #supported-inference-backends_9 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm) (требуется пользовательский образ; встроенного образа раннера пока нет)
 - [x] Пользовательский
 
 ## Требования к сети { #networking-requirements }

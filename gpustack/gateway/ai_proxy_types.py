@@ -59,6 +59,13 @@ class CustomConfig(BaseModel):
     # unknown keys *silently*, so a value that never takes effect looks
     # identical to one that was never set.
     capabilities: Optional[Dict[str, str]] = None
+    # gpustack-model provider only, rendered by GPUStack for its own model
+    # deployments: the protocol families the engine serves natively (openai /
+    # anthropic; an inbound request in an unlisted family is translated), and
+    # the engine behind it (vllm / sglang) for what follows from the engine
+    # itself rather than from a protocol family.
+    upstreamProtocols: Optional[List[str]] = None
+    engine: Optional[str] = None
 
 
 class ActiveConfig(BaseModel):
@@ -77,6 +84,10 @@ class AIProxyDefaultConfig(CustomConfig):
     # ``apiTokens: []``, or ai-proxy stops falling back to the inbound
     # ``Authorization`` header.
     apiTokens: Optional[List[str]] = None
+    # Which engine the provider fronts, and so how ai-proxy delivers the
+    # caller's request priority: ``vllm`` or ``sglang``. Omitted for anything
+    # else, which tells ai-proxy to do nothing with it.
+    requestPriorityTarget: Optional[str] = None
     failover: FailoverConfig = Field(default_factory=FailoverConfig)
     retryOnFailure: EnableState = Field(default_factory=EnableState)
     type: ModelProviderTypeEnum

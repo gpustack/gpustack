@@ -56,6 +56,47 @@ GPUStack 支持使用 API 密钥进行身份验证。每位 GPUStack 用户都�
 
     更改将在一分钟内生效。
 
+## 请求优先级 { #request-priority }
+
+请求可以携带一个**推理请求优先级**：取值 -100 到 100，数值越大越紧急，0 为基线，负值低于基线。它让对延迟敏感或业务关键的调用方排到共享同一模型的后台任务之前。优先级的值来自一个**请求优先级档位**——`urgent`、`elevated`、`baseline`、`deferred`，或管理员新增的档位——谁可以指定哪个档位，由所属用户的策略决定（参见 [用户管理](user-management.md#request-priority)）。
+
+- 用户的档位与策略由平台管理员设置。
+- API 密钥可以通过自身的创建和更新接口携带一个档位（`request_priority_class_id`）。密钥的所属用户只能在策略允许的范围内指定：`FIXED` 下不可指定，其余策略下只能选择不高于用户档位的档位。任何编辑密钥的人（包括平台管理员）都受此约束；要让密钥更高，请先提升用户。该约束在运行时同样成立：密钥档位高于属主时（属主之后被下调，或档位值被调整），按属主档位运行。
+- 未指定档位的密钥以用户档位运行；在 `CEILING` 下则以 `baseline` 运行。
+- 密钥的档位随密钥一起返回，字段为 `request_priority_class_id`；`null` 表示继承。
+- 用户未配置档位时，请求按引擎自身的基线调度，与之前一致。
+
+优先级适用于 vLLM 和 SGLang 部署，且仅当部署通过 `request_priority_mode` 开启时才生效。控制台把它做成一个开关——关闭或开启；开启在后台保存为 `AUTO`。
+
+- `OFF`（默认）：网关不处理请求的优先级，不做转换，请求体里的 `priority` 原样到达引擎，引擎按部署自己的参数启动。
+- `AUTO`：网关用调用方自己的优先级覆盖请求的优先级，并且 GPUStack 会把部署里每一个 vLLM / SGLang 引擎都启动在优先级调度上：vLLM 加 `--scheduling-policy priority`（vLLM 0.9.2 及以上），SGLang 加 `--enable-priority-scheduling`（SGLang 0.5.3 及以上）。部署自己指定的策略会被保留——例如给 vLLM 传了 `--scheduling-policy fcfs` 就按 fcfs 运行——此时优先级对该引擎无效，GPUStack 会记录一条指明部署的警告。网关跟随每个引擎读取优先级的方向，包括用 `--schedule-low-priority-values-first` 启动的 SGLang。
+- `INCREASE` / `DECREASE`：同样的覆盖，但显式声明方向而不是跟随引擎，供 API 使用。引擎不以该方式读取优先级时会被拒绝。
+
+除 `OFF` 以外的模式都要求部署的每个引擎都是 vLLM 或 SGLang。其他后端忽略优先级。早于优先级调度参数的引擎版本（vLLM 低于 0.9.2、SGLang 低于 0.5.3）启动时不加该参数，同样不获得优先级。
+
+开启或关闭会重启运行中部署的实例——开启时 GPUStack 会以优先级调度启动每个引擎——并同时重新配置网关。
+
+已在运行的部署在实例重启之前仍沿用之前的调度策略，因此添加该参数后需要重启实例。
+
+优先级只决定等待中的请求被调度的顺序。它从不授予对模型的访问权限，也不会在引擎自身调度器之外抢占正在运行的请求。
+
+```bash
+# 给用户授予 `elevated` 档位，并允许其密钥在不高于该档位的范围内自行选择。
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v2/users/2 \
+  -d '{"username": "alice", "full_name": "Alice", "is_admin": false, "is_active": true, "request_priority_class_id": 2, "request_priority_policy": "DECREASE_ONLY"}'
+
+# 为其名下的一个 API 密钥指定一个不高于用户档位的档位。
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v2/api-keys/42 \
+  -d '{"request_priority_class_id": 4}'
+
+# 清除；密钥恢复为继承。
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:80/v2/api-keys/42 \
+  -d '{"request_priority_class_id": null}'
+```
+
 ## 删除 API 密钥 { #delete-api-key }
 
 1. 进入 `Access Control` > `API Keys` 页面。

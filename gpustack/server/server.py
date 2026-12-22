@@ -14,9 +14,14 @@ from fastapi import FastAPI
 import logging
 import secrets
 import tenacity
+from typing import Any, Awaitable, Callable
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.gpu_instances import sync_builtin_templates_to_db
+from gpustack.schemas.request_priority_classes import (
+    default_request_priority_class,
+    sync_builtin_request_priority_classes,
+)
 from gpustack.logging import setup_logging, uvicorn_log_config
 from gpustack.schemas.users import (
     User,
@@ -33,7 +38,13 @@ from gpustack.schemas.principals import (
 from gpustack.schemas.models import Model, ModelInstance
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.workers import Worker
-from gpustack.schemas.clusters import Cluster, ClusterProvider, ClusterStateEnum
+from gpustack.schemas.clusters import (
+    Cluster,
+    ClusterProvider,
+    ClusterStateEnum,
+    K8sOptions,
+    build_data_dir_mount,
+)
 from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget
 from gpustack.schemas.model_provider import ModelProvider
 from gpustack.security import (
@@ -108,6 +119,7 @@ from gpustack.server.worker_syncer import WorkerSyncer
 from gpustack.server.scaling_scheduler import ScalingScheduler
 from gpustack.utils.platform import is_inside_kubernetes
 from gpustack.utils.process import add_signal_handlers_in_loop
+from gpustack.utils.task import run_supervised
 from gpustack.config.registration import write_registration_token
 from gpustack.exporter.exporter import MetricExporter
 from gpustack.gateway.utils import (
@@ -150,12 +162,8 @@ from gpustack.api.auth import (
 )
 
 from gpustack.gpu_instances import gateway_client
-from gpustack.gpu_instances.gateway import (
-    reconcile_gpustack_operator_subscription,
-)
-from gpustack.gpu_instances.settings import (
-    reconcile_gpustack_operator_settings,
-)
+from gpustack.gpu_instances.gateway import OperatorSubscriptionReconciler
+from gpustack.gpu_instances.settings import OperatorSettingsReconciler
 
 logger = logging.getLogger(__name__)
 
@@ -279,6 +287,20 @@ class Server:
         task = asyncio.create_task(coro)
         self._async_tasks.append(task)
         return task
+
+    def _create_supervised_task(
+        self, name: str, factory: Callable[[], Awaitable[Any]]
+    ) -> asyncio.Task:
+        """Start a background loop that is restarted whenever it raises.
+
+        Reconcilers, collectors and flushers go through here: a transient
+        error, such as a database blip during a subscription's initial read,
+        must neither take the whole server down through the ``gather`` in
+        ``start`` nor leave the loop dead while the server keeps serving.
+        Listeners whose failure should stop the server use
+        ``_create_async_task`` instead.
+        """
+        return self._create_async_task(run_supervised(name, factory))
 
     @property
     def config(self):
@@ -418,7 +440,7 @@ class Server:
     def _start_default_registry_checker(self):
         registration.determine_default_registry(
             self._config.system_default_container_registry,
-        ),
+        )
 
     def _run_migrations(self):
         logger.info("Running database migration.")
@@ -459,9 +481,9 @@ class Server:
         """Reject a ``--model-catalog-file`` this server cannot read or parse.
 
         The leader seeds the catalog source from it, but a controller task that
-        raises dies without taking the server down — a typo'd path would surface as
-        an empty Model Catalog and one ERROR line. Read here, where a start-up
-        failure still stops the process. Only an explicit file is fatal.
+        raises is retried without taking the server down — a typo'd path would
+        surface as an empty Model Catalog and ERROR lines. Read here, where a
+        start-up failure still stops the process. Only an explicit file is fatal.
         """
         if not self._config.model_catalog_file:
             return
@@ -478,92 +500,55 @@ class Server:
     def _start_scheduler(self):
         """Start the scheduler and return the task."""
         scheduler = Scheduler(self._config)
-        task = asyncio.create_task(scheduler.start())
+        task = self._create_supervised_task("Scheduler", scheduler.start)
         logger.debug("Scheduler started.")
         return task
 
     def _start_controllers(self):
         """Start all controllers and return the list of tasks."""
-        tasks = []
-
-        model_provider_controller = ModelProviderController(self._config)
-        tasks.append(asyncio.create_task(model_provider_controller.start()))
-
-        model_route_target_controller = ModelRouteTargetController(self._config)
-        tasks.append(asyncio.create_task(model_route_target_controller.start()))
-
-        model_route_controller = ModelRouteController(self._config)
-        tasks.append(asyncio.create_task(model_route_controller.start()))
-
-        model_controller = ModelController(self._config)
-        tasks.append(asyncio.create_task(model_controller.start()))
-
-        model_instance_controller = ModelInstanceController(self._config)
-        tasks.append(asyncio.create_task(model_instance_controller.start()))
-
-        worker_controller = WorkerController(self._config)
-        tasks.append(asyncio.create_task(worker_controller.start()))
-
-        model_file_controller = ModelFileController()
-        tasks.append(asyncio.create_task(model_file_controller.start()))
-
-        cluster_controller = ClusterController(self._config)
-        tasks.append(asyncio.create_task(cluster_controller.start()))
-
-        worker_pool_controller = WorkerPoolController()
-        tasks.append(asyncio.create_task(worker_pool_controller.start()))
-
-        inference_backend_controller = InferenceBackendController()
-        tasks.append(asyncio.create_task(inference_backend_controller.start()))
-
-        catalog_source_controller = CatalogSourceController(self._config)
-        tasks.append(asyncio.create_task(catalog_source_controller.start()))
-
         cache_provider_source_controller = CacheProviderSourceController()
-        tasks.append(asyncio.create_task(cache_provider_source_controller.start()))
-
-        # The cache-provider catalog reads the materialized runner overrides,
-        # so it is rebuilt once they are written rather than when the source
-        # they come from changes: both controllers see that event, and nothing
-        # orders two subscribers.
-        runner_source_controller = RunnerSourceController(
-            on_materialized=cache_provider_source_controller.rebuild
-        )
-        tasks.append(asyncio.create_task(runner_source_controller.start()))
-
-        router_source_controller = RouterSourceController()
-        tasks.append(asyncio.create_task(router_source_controller.start()))
-
-        gpu_instance_controller = GPUInstanceController(self._config)
-        tasks.append(asyncio.create_task(gpu_instance_controller.start()))
-
-        gpu_instance_pv_controller = GPUInstancePersistentVolumeController(self._config)
-        tasks.append(asyncio.create_task(gpu_instance_pv_controller.start()))
-
-        gpu_instance_pvt_controller = GPUInstancePersistentVolumeTypeController(
-            self._config
-        )
-        tasks.append(asyncio.create_task(gpu_instance_pvt_controller.start()))
-
-        gpu_instance_type_controller = GPUInstanceTypeController(self._config)
-        tasks.append(asyncio.create_task(gpu_instance_type_controller.start()))
-
-        # Publishes the key tables the gateway authenticates against. Runs
-        # regardless of proxy mode, but no-ops when the gateway is disabled.
-        gateway_auth_reconciler = GatewayAuthReconciler(self._config)
-        tasks.append(asyncio.create_task(gateway_auth_reconciler.start()))
-
-        cache_service_controller = CacheServiceController(self._config)
-        tasks.append(asyncio.create_task(cache_service_controller.start()))
-
-        tasks.append(asyncio.create_task(VideoCategoryReconciler().start()))
+        controllers = [
+            ModelProviderController(self._config),
+            ModelRouteTargetController(self._config),
+            ModelRouteController(self._config),
+            ModelController(self._config),
+            ModelInstanceController(self._config),
+            WorkerController(self._config),
+            ModelFileController(),
+            ClusterController(self._config),
+            WorkerPoolController(),
+            InferenceBackendController(),
+            CatalogSourceController(self._config),
+            cache_provider_source_controller,
+            # The cache-provider catalog reads the materialized runner
+            # overrides, so it is rebuilt once they are written rather than
+            # when the source they come from changes: both controllers see
+            # that event, and nothing orders two subscribers.
+            RunnerSourceController(
+                on_materialized=cache_provider_source_controller.rebuild
+            ),
+            RouterSourceController(),
+            GPUInstanceController(self._config),
+            GPUInstancePersistentVolumeController(self._config),
+            GPUInstancePersistentVolumeTypeController(self._config),
+            GPUInstanceTypeController(self._config),
+            # Publishes the key tables the gateway authenticates against. Runs
+            # regardless of proxy mode, but no-ops when the gateway is disabled.
+            GatewayAuthReconciler(self._config),
+            CacheServiceController(self._config),
+            VideoCategoryReconciler(),
+        ]
+        tasks = [
+            self._create_supervised_task(type(controller).__name__, controller.start)
+            for controller in controllers
+        ]
 
         logger.debug("Controllers started.")
         return tasks
 
     def _start_system_load_collector(self):
         collector = SystemLoadCollector()
-        self._create_async_task(collector.start())
+        self._create_supervised_task("SystemLoadCollector", collector.start)
 
         logger.debug("System load collector started.")
 
@@ -572,12 +557,14 @@ class Server:
             lambda: getattr(app.state, "http_client", None),
             lambda: getattr(app.state, "http_client_no_proxy", None),
         )
-        self._create_async_task(worker_syncer.start())
+        self._create_supervised_task("WorkerSyncer", worker_syncer.start)
 
         logger.debug("Worker syncer started.")
 
     def _start_worker_status_flusher(self):
-        self._create_async_task(flush_worker_status_to_db())
+        self._create_supervised_task(
+            "flush_worker_status_to_db", flush_worker_status_to_db
+        )
 
         logger.debug("Worker status flusher started.")
 
@@ -590,7 +577,8 @@ class Server:
         """
         if shutil.which("gpustack-operator") is None:
             return
-        self._create_async_task(reconcile_gpustack_operator_subscription())
+        reconciler = OperatorSubscriptionReconciler()
+        self._create_supervised_task("OperatorSubscriptionReconciler", reconciler.start)
 
         logger.debug("GPUStack operator subscription started.")
 
@@ -602,7 +590,8 @@ class Server:
         own operator subprocess, while this one writes into the cluster, and one
         writer is enough.
         """
-        self._create_async_task(reconcile_gpustack_operator_settings(self._config))
+        reconciler = OperatorSettingsReconciler(self._config)
+        self._create_supervised_task("OperatorSettingsReconciler", reconciler.start)
 
         logger.debug("GPUStack operator settings reconciler started.")
 
@@ -610,19 +599,23 @@ class Server:
         # Always start — both the gateway report endpoint and the in-process
         # ModelUsageMiddleware feed the same buffer, so the flusher must run
         # even when the external gateway is disabled.
-        self._create_async_task(flush_gateway_metrics_to_db())
+        self._create_supervised_task(
+            "flush_gateway_metrics_to_db", flush_gateway_metrics_to_db
+        )
 
         logger.debug("Gateway metrics flusher started.")
 
     def _start_worker_instance_cleaner(self):
         worker_instance_cleaner = WorkerInstanceCleaner()
-        self._create_async_task(worker_instance_cleaner.start())
+        self._create_supervised_task(
+            "WorkerInstanceCleaner", worker_instance_cleaner.start
+        )
 
         logger.debug("Worker instance cleaner started.")
 
     def _start_scaling_scheduler(self):
         scaling_scheduler = ScalingScheduler()
-        self._create_async_task(scaling_scheduler.start())
+        self._create_supervised_task("ScalingScheduler", scaling_scheduler.start)
 
         logger.debug("Scaling scheduler started.")
 
@@ -644,7 +637,7 @@ class Server:
                 exc_info=True,
             )
             return
-        self._create_async_task(archiver.start())
+        self._create_supervised_task("UsageDetailsArchiver", archiver.start)
 
         logger.debug("Usage details archiver started.")
 
@@ -657,9 +650,18 @@ class Server:
         surface that and skip just the archiver, keeping the logger + collectors
         (and the rest of the leader tasks) running.
         """
-        self._create_async_task(ResourceEventLogger().start())
-        self._create_async_task(ResourceUsageCollector().start())
-        self._create_async_task(StorageUsageCollector().start())
+        # The logger's two subscriptions are supervised apart, so one that fails
+        # is restarted alone and never cancels the other, which would drop the
+        # events still queued for it.
+        event_logger = ResourceEventLogger()
+        self._create_supervised_task(
+            "ResourceEventLogger(instances)", event_logger.start_instances
+        )
+        self._create_supervised_task(
+            "ResourceEventLogger(volumes)", event_logger.start_volumes
+        )
+        for collector in (ResourceUsageCollector(), StorageUsageCollector()):
+            self._create_supervised_task(type(collector).__name__, collector.start)
 
         # Hot/cold archivers for metered_usage + resource_events. Construction can
         # fail on schema drift / bad cron; surface that and skip just the failed
@@ -700,7 +702,7 @@ class Server:
                     exc_info=True,
                 )
             else:
-                self._create_async_task(archiver.start())
+                self._create_supervised_task(f"TableArchiver({name})", archiver.start)
 
         logger.debug("Resource usage metering started.")
 
@@ -709,7 +711,7 @@ class Server:
         if self._config.disable_update_check:
             return
         update_checker = UpdateChecker(update_check_url=self._config.update_check_url)
-        self._create_async_task(update_checker.start())
+        self._create_supervised_task("UpdateChecker", update_checker.start)
         logger.debug("Update checker started.")
 
     def _start_source_probe(self):
@@ -724,7 +726,7 @@ class Server:
         # The status API and the manual trigger reach the refresher through app
         # state; its absence tells them this server isn't the one refreshing.
         self._app.state.source_probe = source_refresher
-        self._create_async_task(source_refresher.start())
+        self._create_supervised_task("SourceRefresher", source_refresher.start)
         logger.debug("Source refresher started.")
 
     async def _monitor_sub_processes(self):
@@ -876,7 +878,9 @@ class Server:
             return
 
         exporter = MetricExporter(cfg=self._config)
-        self._create_async_task(exporter.generate_metrics_cache())
+        self._create_supervised_task(
+            "MetricExporter.generate_metrics_cache", exporter.generate_metrics_cache
+        )
         self._create_async_task(exporter.start())
 
     def _start_query_count_logger(self):
@@ -888,7 +892,7 @@ class Server:
                 count = get_query_count()
                 logger.debug(f"[DB QUERY COUNT] Total queries since startup: {count}")
 
-        self._create_async_task(log_query_count())
+        self._create_supervised_task("log_query_count", log_query_count)
 
     @staticmethod
     def _setup_data_dir(data_dir: str):
@@ -907,6 +911,8 @@ class Server:
         await self._init_authenticated_principal_id(session)
 
         init_data_funcs = [
+            # Before the bootstrap user, which is given the default class.
+            sync_builtin_request_priority_classes,
             self._init_user,
             self._init_default_cluster,
             self._migrate_legacy_token,
@@ -1003,10 +1009,14 @@ class Server:
                         f"to {password_file}: {e}"
                     )
 
+        # What a user created through the API is given: the default class,
+        # so the administrator's own keys may choose one under a policy.
+        default_class = await default_request_priority_class(session)
         user = User(
             name="admin",
             display_name="Default System Admin",
             is_admin=True,
+            request_priority_class_id=default_class.id if default_class else None,
         )
         user = await User.create(session, user, auto_commit=False)
         await set_password(
@@ -1350,8 +1360,16 @@ class Server:
         set_default = user_defined_default_cluster is None
         logger.info("Creating default cluster...")
         provider = ClusterProvider.Docker
+        k8s_options = None
         if DEFAULT_CLUSTER_KUBERNETES:
             provider = ClusterProvider.Kubernetes
+            # The data-dir mount is reserved and server-owned: every write of
+            # k8s_options has to carry it at index 0, so a cluster created
+            # without it can never be edited through the settings form. The
+            # backfill migration cannot seed it here — it runs before this
+            # bootstrap, against a table that is still empty on a fresh
+            # install — so the row is created with the canonical mount.
+            k8s_options = K8sOptions(volume_mounts=[build_data_dir_mount()])
         hashed_suffix = secrets.token_hex(6)
         default_cluster = Cluster(
             name="Default Cluster",
@@ -1362,6 +1380,7 @@ class Server:
             registration_token="",
             is_default=set_default,
             owner_principal_id=platform_principal_id(),
+            k8s_options=k8s_options,
         )
         default_cluster = await Cluster.create(
             session, default_cluster, auto_commit=False
@@ -1660,8 +1679,9 @@ class Server:
             BenchmarkMonitoringArchiver,
         )
 
-        self._benchmark_monitoring_archiver_task = self._create_async_task(
-            BenchmarkMonitoringArchiver(self._config).run()
+        archiver = BenchmarkMonitoringArchiver(self._config)
+        self._benchmark_monitoring_archiver_task = self._create_supervised_task(
+            "BenchmarkMonitoringArchiver", archiver.run
         )
 
     async def _start_leader_only_tasks(self):
@@ -1722,8 +1742,11 @@ class Server:
     def _start_leader_tasks(self):
         """Start tasks that run only on the leader.
 
-        Note: If leadership is lost, the process exits directly (os._exit),
-        so we don't need to track and cancel these tasks.
+        The server's own loops are supervised (``_create_supervised_task``):
+        one that raises is restarted rather than left dead on a leader that
+        keeps renewing its leadership. Plugin tasks are fenced by
+        ``_leader_task_died`` instead. If leadership is lost, the process exits
+        directly (os._exit), so none of these tasks is cancelled here.
         """
         # A standby that was up for a long time may have missed a full outage.
         # Its observation window starts now, so stored heartbeats get the same

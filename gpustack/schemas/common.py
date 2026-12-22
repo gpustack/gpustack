@@ -1,16 +1,32 @@
 from datetime import timezone, datetime
 import json
-from typing import ClassVar, Generic, List, Optional, Tuple, Type, TypeVar
+from typing import (
+    Annotated,
+    Any,
+    ClassVar,
+    Generic,
+    List,
+    Optional,
+    Tuple,
+    Type,
+    TypeVar,
+)
 
 from fastapi import Query
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, TypeAdapter, computed_field, field_validator, Field
 import sqlalchemy as sa
 from sqlalchemy import JSON as SQLAlchemyJSON, TypeDecorator
+from sqlmodel.sql.sqltypes import AutoString
 
 from gpustack.api.exceptions import InvalidException
 
 T = TypeVar("T", bound=BaseModel)
+
+# SQL INTEGER keys are signed 32-bit. Filters treating all nonpositive values
+# as "all" only bind positive IDs to the database.
+DatabaseIdOrAll = Annotated[int, Field(le=2**31 - 1)]
+DatabaseId = Annotated[DatabaseIdOrAll, Field(ge=-(2**31))]
 
 
 class PublicFields:
@@ -126,12 +142,92 @@ class UTCDateTime(sa.TypeDecorator):
         return value
 
 
-def pydantic_column_type(
+class NullToEmptyString(sa.TypeDecorator):
+    """AutoString column that maps SQL NULL back to ``""`` on read.
+
+    openGauss with default ``sql_compatibility = A`` stores empty strings
+    (``""``) as ``NULL``, which violates ``NOT NULL`` constraints on insert and
+    returns ``None`` on select. Pairing this type with ``nullable=True`` lets
+    empty strings persist on openGauss while keeping ORM attributes, Pydantic
+    models, and API payloads as plain ``str`` (``""``) across all dialects.
+
+    Note: columns using this type should not rely on SQL ``= ''`` or ``!= ''``
+    predicates on openGauss A-compatibility (where ``""`` is stored as ``NULL``
+    and equality comparisons evaluate to unknown). Filter in Python or handle
+    ``IS NULL`` explicitly when querying at the SQL layer.
+    """
+
+    impl = AutoString
+
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return ""
+        return value
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return ""
+        return value
+
+
+def _dump_pydantic_column_value(
+    adapter: TypeAdapter,
+    value: Any,
+    pydantic_type: Any,
+    is_direct_type: bool,
+    exclude_defaults: bool,
+    exclude_none: bool,
+    exclude_unset: bool,
+) -> Any:
+    value_to_dump = (
+        value
+        if (is_direct_type and isinstance(value, pydantic_type))
+        else adapter.validate_python(value)
+    )
+    try:
+        if isinstance(value_to_dump, BaseModel):
+            # Use the instance's own serializer so subclass fields are preserved.
+            return value_to_dump.model_dump(
+                mode="json",
+                by_alias=True,
+                exclude_defaults=exclude_defaults,
+                exclude_none=exclude_none,
+                exclude_unset=exclude_unset,
+            )
+        return adapter.dump_python(
+            value_to_dump,
+            mode="json",
+            by_alias=True,
+            exclude_defaults=exclude_defaults,
+            exclude_none=exclude_none,
+            exclude_unset=exclude_unset,
+        )
+    except (TypeError, ValueError):
+        return jsonable_encoder(
+            value_to_dump,
+            exclude_defaults=exclude_defaults,
+            exclude_none=exclude_none,
+            exclude_unset=exclude_unset,
+        )
+
+
+def pydantic_column_type(  # noqa: C901
     pydantic_type: Type[T],
     exclude_defaults: bool = False,
     exclude_none: bool = False,
     exclude_unset: bool = False,
-):  # noqa: C901
+):
+    _adapter: Optional[TypeAdapter] = None
+    _is_direct_type = isinstance(pydantic_type, type)
+
+    def _get_adapter() -> TypeAdapter:
+        nonlocal _adapter
+        if _adapter is None:
+            _adapter = TypeAdapter(pydantic_type)
+        return _adapter
+
     class PydanticJSONType(TypeDecorator, Generic[T]):
         impl = JSON()
 
@@ -148,25 +244,16 @@ def pydantic_column_type(
 
             def process(value: T):
                 if value is not None:
-                    value_to_dump = self._prepare_value_for_dump(value)
-                    value = jsonable_encoder(
-                        value_to_dump,
-                        exclude_defaults=exclude_defaults,
-                        exclude_none=exclude_none,
-                        exclude_unset=exclude_unset,
+                    value = _dump_pydantic_column_value(
+                        _get_adapter(),
+                        value,
+                        pydantic_type,
+                        _is_direct_type,
+                        exclude_defaults,
+                        exclude_none,
+                        exclude_unset,
                     )
-                return (
-                    impl_processor(value)
-                    if impl_processor
-                    else dumps(
-                        jsonable_encoder(
-                            value_to_dump,
-                            exclude_defaults=exclude_defaults,
-                            exclude_none=exclude_none,
-                            exclude_unset=exclude_unset,
-                        )
-                    )
-                )
+                return impl_processor(value) if impl_processor else dumps(value)
 
             return process
 
@@ -178,15 +265,12 @@ def pydantic_column_type(
                     value = impl_processor(value)
                 if value is None:
                     return None
-                return TypeAdapter(pydantic_type).validate_python(value)
+                return _get_adapter().validate_python(value)
 
             return process
 
         def compare_values(self, x, y):
             return x == y
-
-        def _prepare_value_for_dump(self, value):
-            return TypeAdapter(pydantic_type).validate_python(value)
 
         def __repr__(self):
             return "JSON()"

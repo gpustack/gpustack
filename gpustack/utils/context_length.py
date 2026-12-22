@@ -11,6 +11,7 @@ import logging
 import math
 import re
 import shlex
+from dataclasses import dataclass
 from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
 from transformers.integrations.heterogeneity.configuration_utils import (
@@ -20,7 +21,6 @@ from transformers.integrations.heterogeneity.configuration_utils import (
 from gpustack.schemas.models import (
     BackendEnum,
     CategoryEnum,
-    is_audio_model,
     is_image_or_video_model,
     is_omni_model,
 )
@@ -29,20 +29,20 @@ from gpustack.utils.command import (
     find_last_int_parameter,
     find_last_parameter,
     find_parameter,
-    resolve_executor_backend,
 )
 from gpustack.utils.model_config import get_hf_text_config, get_max_model_len
 from gpustack.utils.vllm_topology import (
     managed_lb_parallelism,
     parse_user_parallelism,
     validate_multinode_topology,
-    vllm_executor_parameter,
+    vllm_executor_backend,
     vllm_lb_mode,
 )
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_CONTEXT_LENGTH = 131072
+DEFAULT_SPEECH_TO_TEXT_MAX_CONTEXT_LENGTH = 8192
 FALLBACK_CONTEXT_LENGTH = 8192
 CONTEXT_LENGTH_TIERS: Tuple[int, ...] = (131072, 65536, 32768, 16384, 8192)
 SUB_FALLBACK_CONTEXT_LENGTH_TIERS: Tuple[int, ...] = (4096, 2048, 1024)
@@ -54,9 +54,11 @@ DEFAULT_CHUNKED_PREFILL_TOKENS = 8192
 PER_GPU_OVERHEAD_BYTES = 2 * 1024**3
 WEIGHT_ACTIVATION_OVERHEAD_FACTOR = 1.05
 
-# Inverse of gpustack.policies.utils.estimate_model_vram for LLM models:
-# VRAM = WEIGHT_SIZE * 1.2 + 2 GiB.
+# Inverse of gpustack.policies.utils.estimate_model_vram:
+# LLM: VRAM = WEIGHT_SIZE * 1.2 + 2 GiB
+# Non-LLM (e.g. speech_to_text): VRAM = WEIGHT_SIZE * 1.2 + 512 MiB
 _LLM_VRAM_CLAIM_OVERHEAD_BYTES = 2 * 1024**3
+_NON_LLM_VRAM_CLAIM_OVERHEAD_BYTES = 512 * 1024**2
 _LLM_VRAM_CLAIM_FACTOR = 1.2
 
 _ATTENTION_FREE_MODEL_TYPES = frozenset({"mamba", "mamba2", "falcon_mamba"})
@@ -133,6 +135,19 @@ def resolve_kv_cache_dtype_from_parameters(
     )
 
 
+def default_context_length_cap(model: Any) -> int:
+    """Return the automatic context-length ceiling for a model's modality.
+
+    Speech-to-text models on vLLM (e.g. Qwen3-ASR, Granite-Speech) often inherit
+    64K–128K positional limits from their LLM backbones while audio encoder
+    profiling and short-to-medium transcription workloads need far less context.
+    """
+    categories = getattr(model, "categories", None) or []
+    if CategoryEnum.SPEECH_TO_TEXT in categories and CategoryEnum.LLM not in categories:
+        return DEFAULT_SPEECH_TO_TEXT_MAX_CONTEXT_LENGTH
+    return DEFAULT_MAX_CONTEXT_LENGTH
+
+
 def is_context_length_applicable(
     model: Any,
     backend_family: Optional[str],
@@ -143,14 +158,18 @@ def is_context_length_applicable(
     if backend_family not in CONTEXT_LENGTH_PARAM_BY_FAMILY:
         return False
     categories = getattr(model, "categories", None) or []
-    if categories and CategoryEnum.LLM not in categories:
-        return False
     if categories:
         if (
-            is_audio_model(model)
+            CategoryEnum.TEXT_TO_SPEECH in categories
             or is_image_or_video_model(model)
             or is_omni_model(model, backend_family=backend_family)
         ):
+            return False
+        is_vllm_stt = (
+            backend_family == BackendEnum.VLLM
+            and CategoryEnum.SPEECH_TO_TEXT in categories
+        )
+        if CategoryEnum.LLM not in categories and not is_vllm_stt:
             return False
     if backend_family == BackendEnum.VLLM:
         args = (
@@ -168,16 +187,19 @@ def is_context_length_applicable(
     return True
 
 
-def estimate_weight_bytes_from_vram_claim(vram_claim: Optional[int]) -> Optional[int]:
-    """Recover approximate model weight size from an LLM selector VRAM claim.
+def estimate_weight_bytes_from_vram_claim(
+    vram_claim: Optional[int],
+    *,
+    overhead_bytes: int = _LLM_VRAM_CLAIM_OVERHEAD_BYTES,
+) -> Optional[int]:
+    """Recover approximate model weight size from a selector VRAM claim.
 
-    Returns ``None`` when ``vram_claim`` does not exceed the fixed 2 GiB
-    framework overhead (e.g., when weight-size estimation failed and fell back
-    to overhead-only).
+    Returns ``None`` when ``vram_claim`` does not exceed ``overhead_bytes``
+    (e.g., when weight-size estimation failed and fell back to overhead-only).
     """
-    if vram_claim is None or vram_claim <= _LLM_VRAM_CLAIM_OVERHEAD_BYTES:
+    if vram_claim is None or vram_claim <= overhead_bytes:
         return None
-    return int((vram_claim - _LLM_VRAM_CLAIM_OVERHEAD_BYTES) / _LLM_VRAM_CLAIM_FACTOR)
+    return int((vram_claim - overhead_bytes) / _LLM_VRAM_CLAIM_FACTOR)
 
 
 def candidate_per_gpu_reserved_vram(candidate: Any) -> List[int]:
@@ -210,43 +232,28 @@ def candidate_per_node_gpu_counts(candidate: Any) -> List[int]:
     return counts
 
 
-def _distributed_ray_or_sglang_parallelism(
+@dataclass(frozen=True)
+class CandidateParallelism:
+    """Physical model shards and independent copies for an engine candidate."""
+
+    tp: int
+    pp: int
+    dp: int = 1
+    pcp: int = 1
+    attention_dp: int = 1
+
+    @property
+    def weight_shards(self) -> int:
+        return self.tp * self.pp
+
+
+def distributed_ray_or_sglang_parallelism(
     per_node_gpus: Sequence[int],
 ) -> Tuple[int, int]:
-    """Mirror ``cal_distributed_parallelism_arguments`` for Ray and SGLang multi-node."""
+    """Choose the worker launch defaults from the per-node allocation."""
     if len(set(per_node_gpus)) == 1:
         return max(1, per_node_gpus[0]), len(per_node_gpus)
     return 1, max(1, sum(per_node_gpus))
-
-
-def _resolve_vllm_executor_backend(
-    params: List[str],
-    backend: Optional[str],
-    backend_version: Optional[str],
-    image_name: Optional[str],
-) -> str:
-    """Mirror ``model_executor_backend`` for vLLM distributed launcher selection."""
-    explicit = vllm_executor_parameter(params)
-    if explicit is not None:
-        return "mp" if explicit == "mp" else "ray"
-    if backend and backend != BackendEnum.VLLM:
-        return "mp"
-    return resolve_executor_backend(None, backend_version, image_name)
-
-
-def _resolve_vllm_managed_lb_parallelism(
-    params: List[str],
-    total_gpus: int,
-    per_node_gpus: Optional[Sequence[int]],
-) -> Optional[Tuple[int, int, int]]:
-    try:
-        if vllm_lb_mode(params) == "internal":
-            return None
-        counts = list(per_node_gpus) if per_node_gpus else total_gpus
-        topology = managed_lb_parallelism(params, counts)
-        return topology.tp, topology.pp, max(1, topology.tp * topology.pp)
-    except ValueError:
-        return None
 
 
 def _resolve_vllm_parallelism(
@@ -257,15 +264,21 @@ def _resolve_vllm_parallelism(
     backend_version: Optional[str],
     image_name: Optional[str],
     executor_params: Optional[Sequence[str]] = None,
-) -> Tuple[int, int, int]:
-    managed_lb = _resolve_vllm_managed_lb_parallelism(params, total_gpus, per_node_gpus)
-    if managed_lb is not None:
-        return managed_lb
-
+    *,
+    strict: bool = False,
+) -> CandidateParallelism:
     parsed = parse_user_parallelism(params, last_wins=True)
     pcp = max(1, parsed.pcp or 1)
+    if vllm_lb_mode(params) != "internal":
+        try:
+            counts = list(per_node_gpus) if per_node_gpus else total_gpus
+            topology = managed_lb_parallelism(params, counts)
+            return CandidateParallelism(topology.tp, topology.pp, topology.dp, pcp)
+        except ValueError:
+            if strict:
+                raise
     if per_node_gpus and len(per_node_gpus) > 1:
-        executor = _resolve_vllm_executor_backend(
+        executor = vllm_executor_backend(
             list(executor_params) if executor_params is not None else params,
             backend,
             backend_version,
@@ -274,17 +287,18 @@ def _resolve_vllm_parallelism(
         if executor == "mp":
             try:
                 topology = validate_multinode_topology(list(per_node_gpus), parsed)
-                return topology.tp, topology.pp, max(1, topology.tp * topology.pp)
+                return CandidateParallelism(topology.tp, topology.pp, topology.dp, pcp)
             except ValueError:
-                pass
+                if strict:
+                    raise
         elif (
             parsed.tp is None
             and parsed.pp is None
             and parsed.dp is None
             and parsed.pcp is None
         ):
-            tp, pp = _distributed_ray_or_sglang_parallelism(per_node_gpus)
-            return tp, pp, max(1, tp * pp)
+            tp, pp = distributed_ray_or_sglang_parallelism(per_node_gpus)
+            return CandidateParallelism(tp, pp)
 
     dp = max(1, parsed.dp or 1)
     pp = max(1, parsed.pp or 1)
@@ -296,14 +310,14 @@ def _resolve_vllm_parallelism(
         tp = 1
     else:
         tp = max(1, total_gpus // (dp * pcp * pp))
-    return tp, pp, max(1, tp * pp)
+    return CandidateParallelism(tp, pp, dp, pcp)
 
 
 def _resolve_sglang_parallelism(
     params: List[str],
     total_gpus: int,
     per_node_gpus: Optional[Sequence[int]],
-) -> Tuple[int, int, int]:
+) -> CandidateParallelism:
     dp_raw = find_last_int_parameter(params, ["data-parallel-size", "dp-size", "dp"])
     attn_dp_raw = find_last_int_parameter(
         params, ["attn-dp-size", "attention-data-parallel-size"]
@@ -322,6 +336,7 @@ def _resolve_sglang_parallelism(
         # Legacy DPA syntax: --dp-size specifies attention DP inside the TP group
         # without replicating weights across separate GPU groups.
         attn_dp = dp_flag
+        dp_flag = 1
     else:
         # Outer DP replicates weights across GPU groups; --attn-dp-size only
         # partitions attention KV heads inside each TP group.
@@ -334,19 +349,33 @@ def _resolve_sglang_parallelism(
         and pp_raw is None
         and dp_raw is None
     ):
-        tp, pp = _distributed_ray_or_sglang_parallelism(per_node_gpus)
-        attn_tp = max(1, tp // attn_dp)
-        return attn_tp, pp, max(1, tp * pp)
-
-    if tp_raw is not None:
+        tp, pp = distributed_ray_or_sglang_parallelism(per_node_gpus)
+    elif tp_raw is not None:
         tp = max(1, tp_raw)
     elif dp_raw is not None or pp_raw is not None:
         # Explicit --dp/--pp suppresses worker auto-TP injection in sglang.py.
         tp = 1
     else:
         tp = total_gpus
-    attn_tp = max(1, tp // attn_dp)
-    return attn_tp, pp, max(1, tp * pp)
+    return CandidateParallelism(tp, pp, dp_flag, attention_dp=attn_dp)
+
+
+def placement_parallelism(
+    model, family: str, counts: List[int]
+) -> CandidateParallelism:
+    """Resolve the full launch shape before context sizing clamps it to capacity."""
+    params = model.backend_parameters or []
+    if family == BackendEnum.SGLANG:
+        return _resolve_sglang_parallelism(params, sum(counts), counts)
+    return _resolve_vllm_parallelism(
+        params,
+        sum(counts),
+        counts,
+        model.backend,
+        model.backend_version,
+        model.image_name,
+        strict=True,
+    )
 
 
 def resolve_candidate_parallelism(
@@ -369,7 +398,7 @@ def resolve_candidate_parallelism(
     params = list(backend_parameters or [])
     total_gpus = max(1, num_gpus)
     if backend_family == BackendEnum.VLLM:
-        attn_tp, pp, weight_mp = _resolve_vllm_parallelism(
+        layout = _resolve_vllm_parallelism(
             params,
             total_gpus,
             per_node_gpus,
@@ -379,18 +408,16 @@ def resolve_candidate_parallelism(
             executor_params=executor_parameters,
         )
     elif backend_family == BackendEnum.SGLANG:
-        attn_tp, pp, weight_mp = _resolve_sglang_parallelism(
-            params, total_gpus, per_node_gpus
-        )
+        layout = _resolve_sglang_parallelism(params, total_gpus, per_node_gpus)
     else:
         return total_gpus, 1, total_gpus
 
     # Bound explicit parallelism (e.g., flags from run_command that selectors do
     # not parse) by the GPUs actually allocated to the candidate so weights and
     # KV cache are never divided across more GPUs than exist.
-    weight_mp = max(1, min(weight_mp, total_gpus))
-    attn_tp = max(1, min(attn_tp, total_gpus))
-    pp = max(1, min(pp, max(1, total_gpus // attn_tp)))
+    weight_mp = max(1, min(layout.weight_shards, total_gpus))
+    attn_tp = max(1, min(layout.tp // layout.attention_dp, total_gpus))
+    pp = max(1, min(layout.pp, max(1, total_gpus // attn_tp)))
     return attn_tp, pp, weight_mp
 
 
@@ -540,6 +567,7 @@ def estimate_available_kv_bytes_per_gpu(
     image_name: Optional[str] = None,
     workers: Optional[Sequence[Any]] = None,
     executor_parameters: Optional[Sequence[str]] = None,
+    is_llm: bool = True,
 ) -> Tuple[Optional[int], int, int]:
     """Estimate per-GPU KV cache memory budget and return ``(kv_bytes, tp, pp)``.
 
@@ -601,8 +629,14 @@ def estimate_available_kv_bytes_per_gpu(
         return avail_kv, tp_size, pp_size
 
     if weight_bytes is None:
+        overhead_bytes = (
+            _LLM_VRAM_CLAIM_OVERHEAD_BYTES
+            if is_llm
+            else _NON_LLM_VRAM_CLAIM_OVERHEAD_BYTES
+        )
         weight_bytes = estimate_weight_bytes_from_vram_claim(
-            getattr(candidate, "estimated_vram_claim", None)
+            getattr(candidate, "estimated_vram_claim", None),
+            overhead_bytes=overhead_bytes,
         )
     if weight_bytes is None:
         if explicit_kv_bytes is not None:

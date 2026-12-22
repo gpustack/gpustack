@@ -1,0 +1,13 @@
+# yaml-language-server: $schema=../schema.json
+- backend: vLLM
+  quantization: int4
+  hardware:
+  - 810e
+  - m890
+  gpu_count: 2
+  backend_parameters:
+  - --tensor-parallel-size=2
+  - --max-model-len=65536
+  - --enable-auto-tool-choice
+  - --tool-call-parser=qwen3_coder
+  - --reasoning-parser=qwen3

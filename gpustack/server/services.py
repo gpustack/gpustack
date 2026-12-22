@@ -70,16 +70,25 @@ from gpustack.utils.network import is_heartbeat_offline
 from gpustack.utils.name import router_recovery_workload_name
 from gpustack.server.cache import (
     delete_cache_by_key,
+    invalidate_cache_by_key_sync,
     locked_cached,
 )
-from gpustack.server.cache_services import resolve_instance_cache_config_safe
+from gpustack.mixins.active_record import register_post_commit_hook
+from gpustack.server.bus import Event
+from gpustack.server.db import async_session
+from gpustack.server.cache_services import (
+    report_cache_warnings,
+    resolve_instance_cache_config_safe,
+)
 from gpustack.server.cache_service_resources import cache_ram_by_worker
 from gpustack.server.worker_allocated_cache import (
     invalidate_cache_workers_ram,
+    invalidate_worker_gpu_configs,
     invalidate_workers_allocated,
 )
 from gpustack.utils.usage_snapshots import propagate_user_rename
 from gpustack.utils.inference_backend import resolve_backend_family_name
+from gpustack.validation.scheduler import EngineValidation
 from gpustack.utils.model_instance_workers import (
     requires_group_recovery,
     get_model_instance_workloads,
@@ -255,21 +264,12 @@ class UserService:
 
     @locked_cached()
     async def get_user_accessible_model_names(self, user_id: int) -> Set[str]:
-        # Get all accessible model names for the user. The set holds two
-        # forms per route:
-        #   1. Org-effective name (`<owner-name>/<route>` for
-        #      non-platform Orgs, raw for platform) — matches
-        #      `/v1/models` output and the gateway's ingress header
-        #      matcher.
-        #   2. Raw `route.name` — matches the post-`modelMapping` value
-        #      that Higress's AI proxy hands back via
-        #      `x-higress-llm-model` on the auth callback. Without this
-        #      the callback would deny chat traffic for non-platform
-        #      Orgs even though the gateway already routed it to the
-        #      correct ingress.
-        # Cross-Org collisions on raw names are fine: each user's set is
-        # isolated, and Higress's per-Org ingress already disambiguates
-        # which underlying instance receives the request.
+        # Each accessible route contributes only its Org-effective name
+        # (`<owner-name>/<route>` for non-platform Orgs, the raw name for
+        # the platform Org). That is the name `/v1/models` publishes and the
+        # gateway's ingress matcher routes on. A route's raw name alone
+        # addresses the platform Org's route of that name, so granting it
+        # for another Org's route would authorize a different route.
         user: User = await self.get_by_id(user_id)
         if user is None:
             return set()
@@ -304,7 +304,6 @@ class UserService:
                     getattr(owner, "id", None) == platform_principal_id(),
                 )
             )
-            names.add(r.name)
         return names
 
 
@@ -567,16 +566,33 @@ class APIKeyService:
 
 
 class ClusterService:
-    def __init__(self, session: AsyncSession):
+    def __init__(self, session: Optional[AsyncSession] = None):
         self.session = session
 
-    @locked_cached()
+    @locked_cached(ttl=60)
     async def get_by_id(self, cluster_id: int) -> Optional[Cluster]:
-        result = await Cluster.one_by_id(self.session, cluster_id)
-        if result is None:
-            return None
-        self.session.expunge(result)
-        return result
+        if self.session is not None:
+            result = await Cluster.one_by_id(self.session, cluster_id)
+            if result is None:
+                return None
+            self.session.expunge(result)
+            return result
+        async with async_session() as session:
+            result = await Cluster.one_by_id(session, cluster_id)
+            if result is None:
+                return None
+            session.expunge(result)
+            return result
+
+
+def _invalidate_cluster_cache_on_commit(event: Event) -> None:
+    if event.id is not None:
+        invalidate_cache_by_key_sync(
+            ClusterService.get_by_id, event.id, sync_coordinator=True
+        )
+
+
+register_post_commit_hook("cluster", _invalidate_cluster_cache_on_commit)
 
 
 class PrincipalService:
@@ -602,8 +618,17 @@ class PrincipalService:
         return result
 
 
+def _gpu_configs_history_changed(history) -> bool:
+    attr_history = history.gpu_device_configs.history
+    return bool(attr_history.deleted) or any(
+        val is not None for val in attr_history.added
+    )
+
+
 class WorkerService:
-    def __init__(self, session: AsyncSession):
+    def __init__(self, session: Optional[AsyncSession] = None):
+        """Initialize with a session; ``session=None`` is only supported for
+        lazy-session cached reads via ``get_by_id``."""
         self.session = session
 
     async def get_workers_for_update(
@@ -634,13 +659,23 @@ class WorkerService:
         result = await self.session.exec(statement)
         return list(result.all())
 
-    @locked_cached()
+    # Short TTL bounds cross-instance staleness for high-frequency status and
+    # heartbeat writes that skip coordinator broadcast, while single-node hit
+    # rates remain unchanged because status flushes invalidate every 5s.
+    @locked_cached(ttl=15)
     async def get_by_id(self, worker_id: int) -> Optional[Worker]:
-        result = await Worker.one_by_id(self.session, worker_id)
-        if result is None:
-            return None
-        self.session.expunge(result)
-        return result
+        if self.session is not None:
+            result = await Worker.one_by_id(self.session, worker_id)
+            if result is None:
+                return None
+            self.session.expunge(result)
+            return result
+        async with async_session() as session:
+            result = await Worker.one_by_id(session, worker_id)
+            if result is None:
+                return None
+            session.expunge(result)
+            return result
 
     @locked_cached()
     async def get_by_cluster_id_name(
@@ -666,6 +701,15 @@ class WorkerService:
         self, worker: Worker, source: Union[dict, SQLModel, None] = None, **kwargs
     ):
         history = inspect(worker).attrs
+        gpu_configs_changed = (
+            (isinstance(source, dict) and "gpu_device_configs" in source)
+            or (
+                source is not None
+                and not isinstance(source, dict)
+                and hasattr(source, "gpu_device_configs")
+            )
+            or _gpu_configs_history_changed(history)
+        )
         old_key = (
             (
                 history.cluster_id.history.deleted[0]
@@ -679,27 +723,33 @@ class WorkerService:
             ),
         )
         result = await worker.update(self.session, source, **kwargs)
-        # Worker cache is high-frequency, non-security-critical, skip coordinator sync
-        await delete_cache_by_key(self.get_by_id, worker.id, sync_coordinator=False)
+        await delete_cache_by_key(self.get_by_id, worker.id, sync_coordinator=True)
         await delete_cache_by_key(self.get_by_name, worker.name, sync_coordinator=False)
         for cluster_id, name in {old_key, (worker.cluster_id, worker.name)}:
             await delete_cache_by_key(
                 self.get_by_cluster_id_name, cluster_id, name, sync_coordinator=False
             )
+        if gpu_configs_changed:
+            await invalidate_worker_gpu_configs([worker.id])
         return result
 
     async def batch_update(
         self,
         workers: List[Worker],
         source: Union[dict, SQLModel, None] = None,
+        *,
+        sync_coordinator: bool = True,
         **kwargs,
     ) -> int:
         if not workers:
             return 0
 
         old_keys = []
+        gpu_configs_changed_ids = []
         for worker in workers:
             history = inspect(worker).attrs
+            if _gpu_configs_history_changed(history):
+                gpu_configs_changed_ids.append(worker.id)
             old_keys.append(
                 (
                     (
@@ -717,8 +767,9 @@ class WorkerService:
         updated = await Worker.batch_update(self.session, workers)
 
         for w, old_key in zip(workers, old_keys):
-            # Worker cache is high-frequency, non-security-critical, skip coordinator sync
-            await delete_cache_by_key(self.get_by_id, w.id, sync_coordinator=False)
+            await delete_cache_by_key(
+                self.get_by_id, w.id, sync_coordinator=sync_coordinator
+            )
             await delete_cache_by_key(self.get_by_name, w.name, sync_coordinator=False)
 
             for cluster_id, name in {old_key, (w.cluster_id, w.name)}:
@@ -728,6 +779,9 @@ class WorkerService:
                     name,
                     sync_coordinator=False,
                 )
+
+        if gpu_configs_changed_ids:
+            await invalidate_worker_gpu_configs(gpu_configs_changed_ids)
 
         return updated
 
@@ -776,8 +830,7 @@ class WorkerService:
         if kwargs.get("soft"):
             worker.state = WorkerStateEnum.DELETING
         result = await worker.delete(self.session, **kwargs)
-        # Worker cache is high-frequency, non-security-critical, skip coordinator sync
-        await delete_cache_by_key(self.get_by_id, worker_id, sync_coordinator=False)
+        await delete_cache_by_key(self.get_by_id, worker_id, sync_coordinator=True)
         await delete_cache_by_key(self.get_by_name, worker_name, sync_coordinator=False)
         await delete_cache_by_key(
             self.get_by_cluster_id_name,
@@ -785,7 +838,18 @@ class WorkerService:
             worker_name,
             sync_coordinator=False,
         )
+        await invalidate_worker_gpu_configs([worker_id])
         return result
+
+
+def _invalidate_worker_cache_on_commit(event: Event) -> None:
+    if event.id is not None:
+        invalidate_cache_by_key_sync(
+            WorkerService.get_by_id, event.id, sync_coordinator=False
+        )
+
+
+register_post_commit_hook("worker", _invalidate_worker_cache_on_commit)
 
 
 async def collect_route_cache_names(
@@ -816,39 +880,63 @@ class ModelRouteService:
     def __init__(self, session: AsyncSession):
         self.session = session
 
+    async def _route_by_request_name(self, name: str) -> Optional[ModelRoute]:
+        """Resolve a request model name to the route it addresses.
+
+        Names follow ``effective_route_name``, the scheme the gateway's
+        ingress matcher dispatches on, and resolve exactly as
+        ``resolve_route_targets`` does: ``<owner-name>/<route>`` whose prefix
+        is a live Org addresses that Org's route only. Any other name,
+        including one whose prefix is not a live Org, is a literal name in
+        the platform Org, which is how a platform route whose own name
+        contains ``/`` (a migrated model name such as ``vendor/model``)
+        resolves. A same-named route of any other Org never answers for the
+        name.
+        """
+        owner_name, _, route_name = name.partition("/")
+        if route_name:
+            # Route owners are always ORG principals — USER / SYSTEM / GROUP
+            # never own routes. Scope the lookup accordingly so a same-named
+            # non-ORG principal can't be mis-resolved as the prefix owner.
+            owner = (
+                await self.session.exec(
+                    select(Principal).where(
+                        Principal.name == owner_name,
+                        Principal.kind == PrincipalType.ORG,
+                        Principal.deleted_at.is_(None),
+                    )
+                )
+            ).first()
+            if owner is not None:
+                return await ModelRoute.one_by_fields(
+                    self.session,
+                    {"name": route_name, "owner_principal_id": owner.id},
+                )
+        return await ModelRoute.one_by_fields(
+            self.session,
+            {"name": name, "owner_principal_id": platform_principal_id()},
+        )
+
+    @locked_cached()
+    async def get_live_target_model_ids(self, route_id: int) -> List[Optional[int]]:
+        """Return the distinct model ids of a route's live targets.
+
+        Provider targets contribute None. A list is returned so that empty and
+        mixed results are cached as well (locked_cached skips None).
+        """
+        route_targets = await ModelRouteTarget.all_by_fields(
+            self.session,
+            fields={"route_id": route_id, "deleted_at": None},
+        )
+        return list(dict.fromkeys(target.model_id for target in route_targets))
+
     @locked_cached()
     async def get_model_auth_info_by_name(
         self, name: str
     ) -> Optional[Tuple[AccessPolicyEnum, str]]:
-        # Higress's auth callback may hand us either the Org-effective
-        # name (`<owner-name>/<route>`) or the raw `route.name`
-        # depending on whether `modelMapping` has fired yet. Resolve
-        # both forms.
-        route: Optional[ModelRoute] = None
-        if "/" in name:
-            owner_name, _, rest = name.partition("/")
-            if rest:
-                # Route owners are always ORG principals — USER /
-                # SYSTEM / GROUP never own routes. Scope the lookup
-                # accordingly so a same-named non-ORG principal (e.g.
-                # a GROUP under the partitioned name model) can't be
-                # mis-resolved as the URL prefix owner.
-                owner = (
-                    await self.session.exec(
-                        select(Principal).where(
-                            Principal.name == owner_name,
-                            Principal.kind == PrincipalType.ORG,
-                            Principal.deleted_at.is_(None),
-                        )
-                    )
-                ).first()
-                if owner is not None:
-                    route = await ModelRoute.one_by_fields(
-                        self.session,
-                        {"name": rest, "owner_principal_id": owner.id},
-                    )
-        if route is None:
-            route = await ModelRoute.one_by_field(self.session, "name", name)
+        # The policy must come from the route the gateway routes this name
+        # to, so resolve it by the same owner-scoped scheme.
+        route = await self._route_by_request_name(name)
         if route is None:
             return None
         route_targets = await ModelRouteTarget.all_by_fields(
@@ -951,37 +1039,11 @@ class ModelRouteService:
     async def get_by_name(self, name: str) -> Optional[ModelRoute]:
         """Resolve a request model name to its ``ModelRoute`` row.
 
-        Mirrors the ``<owner-name>/<route>`` prefix handling from
-        :meth:`get_model_auth_info_by_name` so the OpenAI proxy can
-        attribute requests to the route they entered through regardless
-        of whether Higress's ``modelMapping`` has rewritten the name yet.
+        Uses the same owner-scoped resolution as
+        :meth:`get_model_auth_info_by_name` and ``resolve_route_targets``,
+        so attribution resolves to the route the request was routed to.
         """
-        if "/" in name:
-            owner_name, _, rest = name.partition("/")
-            if rest:
-                owner = (
-                    await self.session.exec(
-                        select(Principal).where(
-                            Principal.name == owner_name,
-                            Principal.kind == PrincipalType.ORG,
-                            Principal.deleted_at.is_(None),
-                        )
-                    )
-                ).first()
-                if owner is not None:
-                    route = await ModelRoute.one_by_fields(
-                        self.session,
-                        {"name": rest, "owner_principal_id": owner.id},
-                    )
-                    if route is not None:
-                        return route
-        # An unprefixed name is the platform Org's namespace, matching
-        # resolve_route_targets — so attribution resolves to the same route
-        # the request was actually routed to.
-        return await ModelRoute.one_by_fields(
-            self.session,
-            {"name": name, "owner_principal_id": platform_principal_id()},
-        )
+        return await self._route_by_request_name(name)
 
     async def update(
         self,
@@ -989,15 +1051,31 @@ class ModelRouteService:
         source: Union[dict, SQLModel, None] = None,
         auto_commit: bool = True,
     ):
+        # Read the old name without a query: a query here could autoflush a
+        # route the caller already changed and drop its change history.
+        old_name = model_route.name
         result = await model_route.update(self.session, source, auto_commit=auto_commit)
+        await self.evict_route_caches(model_route, old_name)
+        return result
+
+    async def evict_route_caches(self, model_route: ModelRoute, *old_names: str):
+        """Clear the route caches under the route's name and any former names,
+        raw and Org-prefixed. A caller that commits later (``auto_commit=False``)
+        calls this again after its commit, so a lookup made before the commit
+        cannot leave a stale entry behind."""
         names = await collect_route_cache_names(
             self.session, model_route.id, model_route.name
         )
+        for old_name in old_names:
+            if old_name and old_name != model_route.name:
+                names |= await collect_route_cache_names(
+                    self.session, model_route.id, old_name
+                )
         for name in names:
             await delete_cache_by_key(self.get_model_auth_info_by_name, name)
             await delete_cache_by_key(self.resolve_route_targets, name)
             await delete_cache_by_key(self.get_by_name, name)
-        return result
+        await delete_cache_by_key(self.get_live_target_model_ids, model_route.id)
 
     async def delete(self, model_route: ModelRoute, auto_commit: bool = True):
         # Owner principal must be resolved before the cascade removes the route.
@@ -1009,6 +1087,7 @@ class ModelRouteService:
             await delete_cache_by_key(self.get_model_auth_info_by_name, name)
             await delete_cache_by_key(self.resolve_route_targets, name)
             await delete_cache_by_key(self.get_by_name, name)
+        await delete_cache_by_key(self.get_live_target_model_ids, model_route.id)
         return result
 
 
@@ -1155,13 +1234,21 @@ class ModelService:
             ).all()
         )
         route_names: Set[str] = set()
+        route_ids: Set[int] = set()
         stmt = (
-            select(ModelRouteTarget.route_name, Principal.name, Principal.id)
+            select(
+                ModelRouteTarget.route_name,
+                ModelRouteTarget.route_id,
+                Principal.name,
+                Principal.id,
+            )
             .join(ModelRoute, ModelRoute.id == ModelRouteTarget.route_id)
             .join(Principal, Principal.id == ModelRoute.owner_principal_id)
             .where(ModelRouteTarget.model_id == model.id)
         )
-        for r_name, owner_name, p_id in (await self.session.exec(stmt)).all():
+        for r_name, route_id, owner_name, p_id in (await self.session.exec(stmt)).all():
+            if route_id is not None:
+                route_ids.add(route_id)
             if not r_name:
                 continue
             route_names.add(r_name)
@@ -1217,6 +1304,8 @@ class ModelService:
             await delete_cache_by_key(
                 route_service.get_model_auth_info_by_name, route_name
             )
+        for route_id in route_ids:
+            await delete_cache_by_key(route_service.get_live_target_model_ids, route_id)
 
         return True
 
@@ -2237,13 +2326,18 @@ class ModelInstanceService:
 
         draft_source = await get_draft_model_source(self.session, model)
         worker = await Worker.one_by_id(self.session, instance.worker_id)
+        # Adopting a changed spec starts a new launch decision on the same worker.
+        validation = EngineValidation.for_model(model)
         cache_config = await resolve_instance_cache_config_safe(
             self.session,
             model,
             worker=worker,
             spans_workers=instance.spans_workers,
             backend_family=backend_family,
+            validation=validation,
         )
+        if cache_config is not None:
+            report_cache_warnings(model, validation, cache_config.cache_service_id)
         # Cached files remain reusable; only this instance's old associations go.
         for link in (ModelInstanceModelFileLink, ModelInstanceDraftModelFileLink):
             await self.session.execute(
@@ -2255,6 +2349,7 @@ class ModelInstanceService:
             **model.model_dump(include=set(ModelSource.model_fields)),
             'draft_model_source': draft_source,
             'cache_config': cache_config,
+            'scheduler_validation_result': validation,
             'resolved_path': None,
             'draft_model_resolved_path': None,
             'download_progress': None,
@@ -2412,11 +2507,7 @@ class ModelInstanceService:
         ]
         bindings = {}
         for worker_id in sorted(
-            {
-                worker_id
-                for instance in to_guard
-                for worker_id in member_worker_ids(instance)
-            }
+            {wid for instance in to_guard for wid in member_worker_ids(instance)}
         ):
             worker = await Worker.one_by_id(self.session, worker_id, refresh=True)
             bindings[worker_id] = getattr(worker, "system_principal_id", None)

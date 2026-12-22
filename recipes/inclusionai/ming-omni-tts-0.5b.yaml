@@ -1,0 +1,10 @@
+# yaml-language-server: $schema=../schema.json
+- backend: vLLM
+  quantization: bf16
+  hardware:
+  - ascend_910b
+  - ascend_910c
+  gpu_count: 1
+  backend_parameters:
+  - --omni
+  - '--stage-overrides={"0":{"enforce_eager":true},"1":{"enforce_eager":true}}'

@@ -53,8 +53,10 @@ from gpustack.schemas.links import (
     ModelInstanceModelFileLink,
 )
 from gpustack.utils.name import bounded_follower_name
+from gpustack.utils.recipes import SPECULATIVE_ALGORITHM_PATTERN
 from gpustack.utils.command import find_parameter, find_bool_parameter
 from gpustack.utils.envs import should_skip_model_evaluation
+from gpustack.validation.scheduler import EngineValidation, SchedulerValidation
 from gpustack.schemas.model_routes import (
     ModelRoute,
     ModelRouteTarget,
@@ -106,6 +108,15 @@ class PlacementStrategyEnum(str, Enum):
     BINPACK = "binpack"
 
 
+class RequestPriorityModeEnum(str, Enum):
+    """How the gateway hands a caller's request priority to an engine."""
+
+    OFF = "OFF"
+    AUTO = "AUTO"
+    INCREASE = "INCREASE"
+    DECREASE = "DECREASE"
+
+
 class BackendEnum(str, Enum):
     VLLM = "vLLM"
     VOX_BOX = "VoxBox"
@@ -134,9 +145,34 @@ class GPUSelector(BaseModel):
 
     # format of each element: "worker_name:device:gpu_index", example: "worker1:cuda:0"
     gpu_ids: Optional[List[str]] = None
-    # Number of GPUs allocated per replica from ``gpu_ids``. Requires ``gpu_ids``
-    # unless paired with ``gpu_type_selector``.
+    # Number of GPUs allocated per replica from ``gpu_ids`` or ``label_selector``.
+    # Requires ``gpu_ids`` or ``label_selector`` unless paired with ``gpu_type_selector``.
     gpus_per_replica: Optional[int] = None
+    label_selector: Optional[Dict[str, str]] = None
+
+    @field_validator("label_selector")
+    @classmethod
+    def validate_label_selector(
+        cls, value: Optional[Dict[str, str]]
+    ) -> Optional[Dict[str, str]]:
+        if value is None:
+            return None
+        for key, val in value.items():
+            if not isinstance(key, str) or not key or "=" in key:
+                raise ValueError(
+                    "GPU label selector keys must be non-empty strings and cannot contain '='."
+                )
+            if not isinstance(val, str):
+                raise ValueError("GPU label selector values must be strings.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_mutual_exclusion(self) -> "GPUSelector":
+        if self.gpu_ids and self.label_selector:
+            raise ValueError(
+                "gpu_selector.gpu_ids and gpu_selector.label_selector are mutually exclusive."
+            )
+        return self
 
 
 class GPUTypeSelector(BaseModel):
@@ -491,12 +527,22 @@ class ModelSource(BaseModel):
 
 
 class SpeculativeConfig(BaseModel):
-    """Configuration for speculative decoding."""
+    """Configuration for speculative decoding.
+
+    Further options are backend parameters, e.g. vLLM's
+    --speculative-config.draft_sample_method=probabilistic, which the worker
+    merges with these fields; the parameters win where both set a key.
+    """
 
     enabled: bool = False
     """Whether speculative decoding is enabled."""
-    algorithm: Optional[SpeculativeAlgorithmEnum] = None
-    """The algorithm to use for speculative decoding."""
+    algorithm: Optional[str] = None
+    """The algorithm to use for speculative decoding, lower-cased.
+
+    eagle3, mtp and ngram are mapped to each backend's own name for them; any
+    other is passed on as the backend names it, e.g. dflash, as vLLM's method
+    and, upper-cased, as SGLang's algorithm. Unset with a draft model, vLLM
+    takes the method from the draft model's config."""
     draft_model: Optional[str] = None
     """The draft model to use for speculative decoding.
 
@@ -508,6 +554,24 @@ class SpeculativeConfig(BaseModel):
     """Minimum length of the n-gram to match."""
     ngram_max_match_length: Optional[int] = None
     """Maximum length of the n-gram to match."""
+
+    @field_validator("algorithm", mode="before")
+    @classmethod
+    def _lower_algorithm(cls, value):
+        if isinstance(value, Enum):
+            value = value.value
+        if isinstance(value, str):
+            value = value.strip().lower() or None
+        if value is not None and (
+            not isinstance(value, str)
+            or not SPECULATIVE_ALGORITHM_PATTERN.fullmatch(value)
+        ):
+            raise ValueError(
+                f"{value!r} is not a speculative decoding algorithm. Use a name "
+                "starting with a letter and containing only letters, digits "
+                "and underscores, e.g. eagle3 or deepseek_mtp."
+            )
+        return value
 
 
 # Prefill/decode disaggregation. A Model with `roles` set is a *group*: one
@@ -568,6 +632,54 @@ ROUTER_DEFAULT_CPU = 2.0
 ROUTER_DEFAULT_MEMORY = 2 * 1024**3
 
 
+class VolumeMountTypeEnum(str, Enum):
+    HOST_PATH = "host_path"
+    PVC = "pvc"
+
+
+class VolumeMount(BaseModel):
+    """A deployment-level volume mount attached to inference containers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: VolumeMountTypeEnum = PydanticField(
+        default=VolumeMountTypeEnum.HOST_PATH,
+        description="Volume source type: 'host_path' or 'pvc' (Kubernetes only).",
+    )
+    mount_path: str = PydanticField(
+        description="Absolute target path inside the inference container.",
+    )
+    read_only: bool = PydanticField(
+        default=False,
+        description="Mount the volume read-only inside the container.",
+    )
+    host_path: Optional[str] = PydanticField(
+        default=None,
+        description="Absolute host directory path (required when type is 'host_path').",
+    )
+    claim_name: Optional[str] = PydanticField(
+        default=None,
+        description=(
+            "Existing Kubernetes PersistentVolumeClaim name in the workload "
+            "namespace (required when type is 'pvc')."
+        ),
+    )
+    sub_path: Optional[str] = PydanticField(
+        default=None,
+        description=(
+            "Optional relative sub-path within the PersistentVolumeClaim "
+            "(only valid when type is 'pvc')."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_and_normalize(self):
+        from gpustack.validation.volume_mounts import validate_volume_mount_entry
+
+        validate_volume_mount_entry(self)
+        return self
+
+
 class RoleDefaultSuppressions(BaseModel):
     backend_parameters: List[str] = Field(default_factory=list)
     env: List[str] = Field(default_factory=list)
@@ -621,7 +733,9 @@ class RoleSpec(BaseModel):
         return value.strip() or None if isinstance(value, str) else value
 
     backend_parameters: Optional[List[str]] = None
+    scheduler_validation: Optional[SchedulerValidation] = None
     env: Optional[Dict[str, str]] = None
+    volume_mounts: Optional[List[VolumeMount]] = None
     default_suppressions: Optional[RoleDefaultSuppressions] = None
     env_mode: Optional[Literal["merge", "replace"]] = Field(
         default=None,
@@ -1110,6 +1224,9 @@ class ModelSpecBase(SQLModel, ModelSource):
     backend: Optional[str] = None
     backend_version: Optional[str] = None
     backend_parameters: Optional[List[str]] = Field(sa_type=JSON, default=None)
+    scheduler_validation: Optional[SchedulerValidation] = Field(
+        sa_type=String(6), default=None
+    )
     image_name: Optional[str] = None
     run_command: Optional[str] = Field(sa_type=Text, default=None)
     # Whether this deployment's inference server implements the Anthropic
@@ -1136,7 +1253,38 @@ class ModelSpecBase(SQLModel, ModelSource):
         sa_column_kwargs={"server_default": sa_false()},
     )
 
+    # Whether the gateway takes charge of the request priority on this
+    # deployment, and in which direction the engine reads one. ``OFF``, the
+    # default, leaves a request's priority alone: the gateway translates none,
+    # and one the client put in the body reaches the engine as sent. Every
+    # other value has the gateway overwrite it with the caller's own priority,
+    # in the direction the mode names -- ``AUTO`` being the engine family's
+    # own, larger values more urgent on SGLang and smaller ones first on vLLM.
+    #
+    # It is one switch for the whole chain: with any value but ``OFF`` the
+    # worker also starts the engine on priority scheduling --
+    # ``--scheduling-policy priority`` for vLLM, ``--enable-priority-scheduling``
+    # for SGLang -- unless the deployment's own parameters or run command
+    # already name a policy. So it is an execution field: changing it on a
+    # running deployment starts a new generation, and the instances the
+    # gateway translates a priority into are ones started to take it.
+    #
+    # Not nullable, for the reason ``native_anthropic_api`` is not: a NULL
+    # would be a second spelling of ``OFF``.
+    request_priority_mode: RequestPriorityModeEnum = Field(
+        default=RequestPriorityModeEnum.OFF,
+        nullable=False,
+        sa_column_kwargs={"server_default": RequestPriorityModeEnum.OFF.value},
+    )
+
     env: Optional[Dict[str, str]] = Field(sa_type=JSON, default=None)
+    volume_mounts: Optional[List[VolumeMount]] = Field(
+        default=None,
+        sa_column=Column(
+            pydantic_column_type(List[VolumeMount], exclude_none=True),
+            nullable=True,
+        ),
+    )
     restart_on_error: Optional[bool] = True
     distributable: Optional[bool] = Field(
         default=False,
@@ -1149,7 +1297,9 @@ class ModelSpecBase(SQLModel, ModelSource):
         schema_extra={"json_schema_extra": {"deprecated": True}},
     )
 
-    # Extended KV Cache configuration. Maps to LMCache in vLLM, and to SGLang's native HiCache (LMCache in shared mode).
+    # Extended KV Cache configuration. Maps to vLLM's CPU offload connector in local
+    # mode (or a cache service in shared mode), and to SGLang's native HiCache
+    # (LMCache in shared mode).
     extended_kv_cache: Optional[ExtendedKVCacheConfig] = Field(
         sa_type=pydantic_column_type(ExtendedKVCacheConfig), default=None
     )
@@ -1499,6 +1649,10 @@ class ModelPublic(
     restarting_since: Optional[datetime] = None
     # Populated only by the detail endpoint; None on list responses.
     has_stale_lora_instances: Optional[bool] = None
+    # Detail, write and watch responses bind a confirmation to the saved spec.
+    configuration_fingerprint: Optional[str] = PydanticField(
+        default=None, json_schema_extra={"readOnly": True}
+    )
     pd_revision_status: Optional[PDRevisionStatus] = None
     pd_running_plan: Optional[PDPlanSummary] = None
 
@@ -1559,6 +1713,7 @@ class RoleEffectiveModel(ModelBase):
     _frozen_pd_runner_roles: Dict[str, "PDResolvedRole"] = PrivateAttr(
         default_factory=dict
     )
+    _frozen_pd_runner_image: Optional[str] = PrivateAttr(default=None)
     # None, not False: a projection of a raw `Model` carries no bound plan,
     # and readers then derive the answer from the roles themselves.
     _configured_kv_conductor: Optional[bool] = PrivateAttr(default=None)
@@ -1834,6 +1989,11 @@ def role_effective_model(model, role_name: Optional[str]):
     for name in FROZEN_PD_ATTRS:
         if hasattr(model, name):
             setattr(projected, name, getattr(model, name))
+    # A bound Runner is pinned in image_name just like a user image. Only
+    # the current role can establish its provenance, even if peers use the same tag.
+    if role.image_name:
+        runner = projected._frozen_pd_runner_roles.get(role.name)
+        projected._frozen_pd_runner_image = runner.pull_reference if runner else None
     if projected.disaggregation is not None:
         deployment_flag = getattr(model, "_deployment_skip_model_evaluation", None)
         projected._deployment_skip_model_evaluation = (
@@ -2598,6 +2758,10 @@ class ModelInstance(ModelInstanceBase, BaseModelMixin, table=True):
         "pd_revision_id",
     )
     id: Optional[int] = Field(default=None, primary_key=True)
+    scheduler_validation_result: Optional[EngineValidation] = Field(
+        default=None,
+        sa_column=Column(pydantic_column_type(EngineValidation), nullable=True),
+    )
     adapter_state: Optional[Dict[str, Dict[str, Any]]] = Field(
         sa_column=Column(JSON(none_as_null=True), nullable=True),
         default=None,
@@ -2706,6 +2870,7 @@ class ModelInstancePublic(
 ):
     id: int
     pd_revision_id: Optional[int] = None
+    scheduler_validation_result: Optional[EngineValidation] = None
     image_name: Optional[str] = None
     created_at: datetime
     updated_at: datetime
@@ -2747,6 +2912,7 @@ class ModelInstanceLogSource(BaseModel):
 class ModelInstanceLogRestartEntry(BaseModel):
     """One main serve log session on disk, with optional UX label time."""
 
+    restart_count: Optional[int] = Field(default=None, ge=0)
     sources: List[ModelInstanceLogSource] = Field(default_factory=list)
     previous: bool = False
     started_at: Optional[datetime] = Field(
@@ -2771,6 +2937,9 @@ class ModelInstanceLogWorkerOption(BaseModel):
 
     worker_id: int
     name: str = ""
+    current_restart_count: Optional[int] = Field(
+        default=None, ge=0, description="Set by Workers supporting absolute log rounds."
+    )
     restarts: List[ModelInstanceLogRestartEntry] = Field(default_factory=list)
     error: Optional[str] = Field(
         default=None,
@@ -2781,6 +2950,7 @@ class ModelInstanceLogWorkerOption(BaseModel):
 class ServeLogOptionsResponse(BaseModel):
     """Worker GET /serveLogOptions JSON; also validates that payload when the server proxies."""
 
+    current_restart_count: Optional[int] = Field(default=None, ge=0)
     restarts: List[ModelInstanceLogRestartEntry] = Field(default_factory=list)
 
     @model_validator(mode="before")
@@ -2804,7 +2974,7 @@ class ServeLogOptionsResponse(BaseModel):
         # Map the highest restart_count to previous=False (current),
         # the second highest to previous=True.
         entries = []
-        for i, c in enumerate(counts):
+        for i, _ in enumerate(counts):
             entries.append({"previous": i > 0, "started_at": None})
         return {**data, "restarts": entries}
 

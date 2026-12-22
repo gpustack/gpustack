@@ -4,6 +4,32 @@
   "selection_date": "2026-10-29",
   "models": [
     {
+      "name": "DeepSeek-V4.1-Flash-1214",
+      "release_date": "2026-12-14",
+      "repo_id": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+      "backend": "vLLM",
+      "categories": [
+        "llm"
+      ],
+      "architectures": [
+        "DeepseekV41ForCausalLM"
+      ],
+      "file": "DeepSeek-V4.1-Flash-1214.json",
+      "sha256": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
+      "expected": {
+        "num_hidden_layers": 40,
+        "hidden_size": 5120,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 1,
+        "head_dim": 512,
+        "derived_max_seq_len": 1048576,
+        "vision_num_attention_heads": 16,
+        "moe_num_experts": 384,
+        "hybrid_attention": false
+      }
+    },
+    {
       "name": "Nanbeige4.3-33B",
       "release_date": "2026-10-24",
       "repo_id": "Nanbeige/Nanbeige4.3-33B",
@@ -57,32 +83,6 @@
       }
     },
     {
-      "name": "DeepSeek-V4.1-Flash-1017",
-      "release_date": "2026-10-17",
-      "repo_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-      "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170",
-      "backend": "vLLM",
-      "categories": [
-        "llm"
-      ],
-      "architectures": [
-        "DeepseekV41ForCausalLM"
-      ],
-      "file": "DeepSeek-V4.1-Flash-1017.json",
-      "sha256": "8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
-      "expected": {
-        "num_hidden_layers": 40,
-        "hidden_size": 5120,
-        "num_attention_heads": 64,
-        "num_key_value_heads": 1,
-        "head_dim": 512,
-        "derived_max_seq_len": 1048576,
-        "vision_num_attention_heads": 16,
-        "moe_num_experts": 384,
-        "hybrid_attention": false
-      }
-    },
-    {
       "name": "MiMo-V2.6-Pro-MOPD",
       "release_date": "2026-09-27",
       "repo_id": "XiaomiMiMo/MiMo-V2.6-Pro-MOPD",
@@ -131,7 +131,7 @@
         "derived_max_seq_len": 1048576,
         "vision_num_attention_heads": null,
         "moe_num_experts": 256,
-        "hybrid_attention": true
+        "hybrid_attention": false
       }
     },
     {

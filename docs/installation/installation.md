@@ -38,6 +38,8 @@ sudo docker logs -f gpustack
 
 Once the server is up, open `http://your_host_ip` in a browser to access the GPUStack UI.
 
+The first-login command uses the Docker Compose container name `gpustack-server`. For the `docker run` example above, replace it with `gpustack`. If you chose a different name, use the server container name or ID shown by `docker ps`.
+
 Log in with username `admin` and the default password. Retrieve the initial password with:
 
 ```bash

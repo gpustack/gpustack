@@ -1,11 +1,12 @@
 import logging
+import math
 import os
 import re
 import sys
 import shlex
 import json
 import threading
-from functools import cached_property, lru_cache
+from functools import cached_property
 from pathlib import Path
 from typing import Dict, Optional, List, Tuple, Union
 from abc import ABC, abstractmethod
@@ -17,6 +18,7 @@ from gpustack_runtime.deployer import (
     ContainerResources,
     ContainerMount,
     ContainerMountModeEnum,
+    ContainerMountVolume,
     ContainerPort,
 )
 from gpustack_runtime.deployer.__utils__ import compare_versions
@@ -88,12 +90,15 @@ from gpustack.utils.config import apply_registry_override_to_image
 from gpustack.utils.envs import filter_env_vars
 from gpustack.utils.template import deployment_variables, render, render_values
 from gpustack.utils.hub import get_pretrained_config
+from gpustack.utils.context_length import distributed_ray_or_sglang_parallelism
 from gpustack.utils.model_config import (
     get_hf_text_config,
     get_max_model_len,
     safe_pretrained_config_from_dict,
 )
 from gpustack.utils.profiling import time_decorator
+from gpustack.utils.resource_usage import parse_quantity_to_mib
+from gpustack.utils.unit import BYTES_TO_GIB, BYTES_TO_MIB, byte_to_gib
 from gpustack.utils import platform
 from gpustack.observability.trace_proxy import configure_engine_trace_proxy_env
 from gpustack.utils.version import pick_runtime_version
@@ -120,6 +125,31 @@ PD_CONFIGURATION_CHANGED_MESSAGE = (
 # has to mean that rather than falling back to this server's.
 _INHERIT = object()
 lock = threading.Lock()
+
+DEFAULT_SHM_SIZE_GIB = 10.0
+DEFAULT_SHM_SIZE_RAM_RATIO = 0.5
+
+
+def _is_finite_number(value: object) -> bool:
+    """Return True for finite int/float values, excluding booleans."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _parse_positive_shm_size_gib(raw: Optional[str]) -> Optional[float]:
+    """Parse a positive finite GiB value that converts to at least one byte."""
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        value = float(raw)
+    except (ValueError, TypeError):
+        return None
+    if math.isfinite(value) and value > 0 and int(value * BYTES_TO_GIB) > 0:
+        return value
+    return None
 
 
 class ModelInstanceStateError(Exception):
@@ -1316,14 +1346,15 @@ class InferenceServer(ABC):
         env.setdefault("HCCL_CONNECT_TIMEOUT", "7200")
         # -- Enable RDMA PCIe direct post with no strict mode for better performance.
         env.setdefault("HCCL_RDMA_PCIE_DIRECT_POST_NOSTRICT", "TRUE")
-        if not is_ascend_310p(self._get_selected_gpu_devices()):
+        selected_devices = self._get_selected_gpu_devices()
+        if not is_ascend_310p(selected_devices):
             # -- Disable HCCL execution timeout for better stability.
             env.setdefault("HCCL_EXEC_TIMEOUT", "0")
-            # -- Schedule communication by AI Vector directly with ROCE
-            # instead of AI CPU.
-            env.setdefault("HCCL_OP_EXPANSION_MODE", "AIV")
+            if not is_ascend_a5(selected_devices):
+                # -- Schedule communication by AI Vector directly with ROCE
+                # instead of AI CPU.
+                env.setdefault("HCCL_OP_EXPANSION_MODE", "AIV")
 
-    @lru_cache
     def _get_selected_gpu_devices(self) -> GPUDevicesStatus:
         """
         Get the GPU devices assigned to the model instance.
@@ -1331,6 +1362,9 @@ class InferenceServer(ABC):
         Returns:
             A list of GPU device information assigned to the model instance.
         """
+        cached = getattr(self, "_selected_gpu_devices_cache", None)
+        if cached is not None:
+            return cached
         minstance = self._model_instance
         dservers = minstance.distributed_servers
         gpu_type = None
@@ -1366,6 +1400,7 @@ class InferenceServer(ABC):
                 )
                 if gpu_device:
                     gpu_devices.append(gpu_device)
+        self._selected_gpu_devices_cache = gpu_devices
         return gpu_devices
 
     def _get_device_info(self) -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -1694,30 +1729,78 @@ class InferenceServer(ABC):
     def _get_configured_mounts(self) -> List[ContainerMount]:
         """
         Get the volume mounts for the model instance.
-        If runtime mirrored deployment is enabled, no mounts will be set up.
+        If runtime mirrored deployment is enabled, the automatic model directory
+        mount is skipped while explicit deployment and PD recipe mounts remain.
 
         Returns:
             A list of ContainerMount objects for the model instance.
         """
+        import posixpath
+        from gpustack.schemas.models import VolumeMountTypeEnum
+
         mounts: List[ContainerMount] = []
+        declared = set()
+        declared_explicit = set()
+
+        # Deployment-level (or role-overridden) mounts apply even under mirrored
+        # deployment and take precedence over automatic mounts at the same path.
+        for vm in getattr(self._model, "volume_mounts", None) or []:
+            mode = (
+                ContainerMountModeEnum.ROX
+                if vm.read_only
+                else ContainerMountModeEnum.RWX
+            )
+            target = posixpath.normpath(vm.mount_path)
+            if vm.type == VolumeMountTypeEnum.PVC:
+                mounts.append(
+                    ContainerMount(
+                        path=vm.mount_path,
+                        mode=mode,
+                        volume=ContainerMountVolume(claim_name=vm.claim_name),
+                        subpath=vm.sub_path,
+                    ),
+                )
+            else:
+                mounts.append(
+                    ContainerMount(
+                        path=vm.mount_path,
+                        mode=mode,
+                        volume=ContainerMountVolume(host_path=vm.host_path),
+                    ),
+                )
+            declared.add(target)
+            declared_explicit.add(target)
+
+        pd_injection = self._pd_injection()
+        if declared_explicit and pd_injection and pd_injection.host_files:
+            from gpustack.validation.volume_mounts import (
+                validate_mount_host_file_collisions,
+            )
+
+            validate_mount_host_file_collisions(
+                list(declared_explicit),
+                pd_injection.host_files,
+            )
+
         if (
             self._model_path
             and not runtime_envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT
         ):
-            model_dir = os.path.dirname(self._model_path)
-            mounts.append(
-                ContainerMount(
-                    path=model_dir,
-                ),
-            )
+            model_dir = posixpath.normpath(os.path.dirname(self._model_path))
+            if model_dir not in declared:
+                mounts.append(
+                    ContainerMount(
+                        path=model_dir,
+                    ),
+                )
+                declared.add(model_dir)
 
         # Recipe directories are required even when the worker's own mounts
         # are mirrored. Explicit mounts take precedence over mirrored mounts.
-        pd_injection = self._pd_injection()
         if pd_injection and pd_injection.host_mounts:
-            declared = {m.path for m in mounts}
             for path in pd_injection.host_mounts:
-                if path in declared:
+                norm_path = posixpath.normpath(path)
+                if norm_path in declared:
                     continue
                 mounts.append(
                     ContainerMount(
@@ -1725,6 +1808,7 @@ class InferenceServer(ABC):
                         mode=ContainerMountModeEnum.ROX,
                     ),
                 )
+                declared.add(norm_path)
         return mounts
 
     def _get_configured_files(self) -> List[ContainerFile]:
@@ -1753,8 +1837,28 @@ class InferenceServer(ABC):
             for port in self._model_instance.ports or []
         ]
 
-    @staticmethod
-    def _get_container_env_config(env: Dict[str, str]) -> ContainerEnvConfig:
+    def _get_default_shm_size_bytes(self) -> int:
+        """Compute default /dev/shm size as 50% of worker allocatable RAM.
+
+        Falls back to DEFAULT_SHM_SIZE_GIB when worker memory metadata is
+        unavailable or non-positive.
+        """
+        worker = getattr(self, "_worker", None)
+        status = getattr(worker, "status", None) if worker else None
+        memory = getattr(status, "memory", None) if status else None
+        total_ram = getattr(memory, "total", None) if memory else None
+        if _is_finite_number(total_ram) and total_ram > 0:
+            reserved = getattr(worker, "system_reserved", None)
+            raw_reserved = getattr(reserved, "ram", None) if reserved else None
+            reserved_ram = (
+                max(int(raw_reserved), 0) if _is_finite_number(raw_reserved) else 0
+            )
+            allocatable_ram = max(int(total_ram) - reserved_ram, 0)
+            if allocatable_ram > 0:
+                return max(int(allocatable_ram * DEFAULT_SHM_SIZE_RAM_RATIO), 1)
+        return int(DEFAULT_SHM_SIZE_GIB * BYTES_TO_GIB)
+
+    def _get_container_env_config(self, env: Dict[str, str]) -> ContainerEnvConfig:
         """
         Read container configuration from environment variables passed to the container.
 
@@ -1765,7 +1869,9 @@ class InferenceServer(ABC):
             A ContainerEnvConfig containing container configuration:
             - user: Run as specific UID (int)
             - group: Run as specific GID (int)
-            - shm_size_gib: Shared memory size in GiB (float, default 10.0)
+            - shm_size_gib: Shared memory size in GiB (float; defaults to 50% of
+              worker allocatable RAM, or 10.0 GiB when unavailable)
+            - shm_size_explicit: Whether shm_size_gib came from a valid env override
         """
         config = ContainerEnvConfig()
 
@@ -1790,16 +1896,61 @@ class InferenceServer(ABC):
                 )
 
         # Read shared memory size in GiB
-        shm_str = env.get("GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB", "10")
-        try:
-            config.shm_size_gib = float(shm_str)
-        except ValueError:
-            logger.warning(
-                f"Invalid GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB value: {shm_str}, using default 10.0"
-            )
-            config.shm_size_gib = 10.0
+        default_shm_gib = self._get_default_shm_size_bytes() / BYTES_TO_GIB
+        shm_str = env.get("GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB")
+        if shm_str is not None and str(shm_str).strip() != "":
+            parsed_shm = _parse_positive_shm_size_gib(shm_str)
+            if parsed_shm is not None:
+                config.shm_size_gib = parsed_shm
+                config.shm_size_explicit = True
+            else:
+                logger.warning(
+                    f"Invalid GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB value: {shm_str}, "
+                    "falling back to automatic default"
+                )
+                config.shm_size_gib = default_shm_gib
+        else:
+            config.shm_size_gib = default_shm_gib
 
         return config
+
+    def _resolve_shm_size(
+        self,
+        container_config: ContainerEnvConfig,
+        resources: Optional[ContainerResources] = None,
+        host_ipc: bool = False,
+    ) -> int:
+        """Resolve effective /dev/shm size in bytes for the workload.
+
+        Honors an explicit GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB override. When
+        using the automatic default and the container declares a memory limit,
+        caps /dev/shm to 50% of that memory limit so tmpfs stays within the
+        container's memory budget.
+        """
+        explicit_shm = bool(getattr(container_config, "shm_size_explicit", False))
+        if host_ipc and explicit_shm:
+            logger.warning(
+                "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB is ignored when host_ipc is "
+                "enabled; the container uses the host's /dev/shm."
+            )
+
+        shm_bytes = int(container_config.shm_size_gib * BYTES_TO_GIB)
+        if not explicit_shm and resources:
+            mem_limit_mib = parse_quantity_to_mib(resources.get("memory"))
+            if mem_limit_mib > 0:
+                mem_limit_shm = int(
+                    mem_limit_mib * BYTES_TO_MIB * DEFAULT_SHM_SIZE_RAM_RATIO
+                )
+                if mem_limit_shm > 0:
+                    shm_bytes = min(shm_bytes, mem_limit_shm)
+        return shm_bytes
+
+    @staticmethod
+    def _format_shm_size_for_log(shm_size: int, host_ipc: bool) -> str:
+        """Format /dev/shm sizing for workload launch logs."""
+        if host_ipc:
+            return "host (ignored under host_ipc)"
+        return f"{byte_to_gib(shm_size)} GiB"
 
     def _get_serving_port(self) -> int:
         """
@@ -2345,7 +2496,7 @@ exec "$@"
         """
 
         backend_variant = None
-        service = model.backend.lower()
+        service = get_backend(model).lower()
         # A blank backend version means "Auto", same as None. Legacy/migrated data
         # and API clients can store "", which would otherwise be used as an exact
         # version filter and match no runner at all.
@@ -2570,11 +2721,63 @@ exec "$@"
             # Hand the operator InstanceType name to the runtime; the
             # runtime's Kubernetes deployer owns queue admission from here.
             workload.instance_type = selector.type
+            preferred = self._preferred_vgpu_indexes()
+            if preferred:
+                workload.annotations = {
+                    **(workload.annotations or {}),
+                    "device.gpustack.ai/accelerator.preferred-index": ",".join(
+                        str(index) for index in preferred
+                    ),
+                }
         if get_model_instance_workloads(self._model_instance) is None:
             labels = pod_log_labels(self._config, self._model_instance, self._worker.id)
             if labels:
                 workload.labels = {**(workload.labels or {}), **labels}
         return transform_workload_plan(self._config, workload, self._fallback_registry)
+
+    def _preferred_vgpu_indexes(self) -> Optional[List[int]]:
+        """Return healthy GPU indexes of the instance's GPU type when any matching
+        GPU on this worker is in maintenance mode."""
+        worker = getattr(self, "_worker", None)
+        if worker is None:
+            return None
+        status = getattr(worker, "status", None)
+        devices = (status and status.gpu_devices) or []
+        if not devices:
+            return None
+
+        gpu_type = getattr(self._model_instance, "gpu_type", None)
+        if gpu_type is None:
+            distributed = getattr(self._model_instance, "distributed_servers", None)
+            for sw in getattr(distributed, "subordinate_workers", None) or []:
+                if sw.worker_id == worker.id and getattr(sw, "gpu_type", None):
+                    gpu_type = sw.gpu_type
+                    break
+
+        if gpu_type is None:
+            return None
+
+        same_type = [gpu for gpu in devices if getattr(gpu, "type", None) == gpu_type]
+        if not same_type:
+            return None
+
+        from gpustack.utils.gpu_config import is_gpu_in_maintenance
+
+        eligible: List[int] = []
+        has_maintenance = False
+        for gpu in same_type:
+            in_maintenance = is_gpu_in_maintenance(worker, gpu) or bool(
+                getattr(gpu, "maintenance", None) and gpu.maintenance.enabled
+            )
+            if in_maintenance:
+                has_maintenance = True
+                continue
+            if gpu.index is not None:
+                eligible.append(gpu.index)
+
+        if not has_maintenance or not eligible:
+            return None
+        return eligible
 
 
 def _get_service_version_from_versioned_runner(
@@ -2642,6 +2845,21 @@ def is_ascend_310p(devices: GPUDevicesStatus) -> bool:
     )
 
 
+def is_ascend_a5(devices: GPUDevicesStatus) -> bool:
+    """
+    Check if the model instance is running on Ascend A5 (Ascend 950).
+
+    An empty device list is not a match, for the same reason as
+    :func:`is_ascend_310p`.
+    """
+
+    return bool(devices) and all(
+        gpu.vendor == ManufacturerEnum.ASCEND.value
+        and get_ascend_cann_variant(gpu.arch_family) == "950"
+        for gpu in devices
+    )
+
+
 def is_ascend(devices: GPUDevicesStatus) -> bool:
     """
     Check if all devices are Ascend.
@@ -2658,21 +2876,19 @@ def is_ascend(devices: GPUDevicesStatus) -> bool:
 def cal_distributed_parallelism_arguments(
     model_instance: ModelInstance,
 ) -> tuple[int, int]:
-    pp = len(model_instance.distributed_servers.subordinate_workers) + 1
-    tp = len(model_instance.gpu_indexes) if model_instance.gpu_indexes else 1
-    uneven_pp = tp
-    uneven = False
-    for subordinate_worker in model_instance.distributed_servers.subordinate_workers:
-        num_gpus = len(subordinate_worker.gpu_indexes)
-        uneven_pp += num_gpus
-        if num_gpus != tp:
-            uneven = True
-
-    if uneven:
-        tp = 1
-        pp = uneven_pp
+    counts = [len(model_instance.gpu_indexes or []) or 1]
+    counts.extend(
+        len(worker.gpu_indexes)
+        for worker in model_instance.distributed_servers.subordinate_workers
+    )
+    tp, pp = distributed_ray_or_sglang_parallelism(counts)
+    if len(set(counts)) > 1:
         logger.warning(
-            f"The number of GPUs selected for each worker is not equal: {num_gpus} != {tp}, fallback to using pipeline parallelism."
+            "The number of GPUs selected for each worker is not equal (%s). "
+            "Falling back to pipeline parallelism (TP=%s, PP=%s).",
+            counts,
+            tp,
+            pp,
         )
     return tp, pp
 

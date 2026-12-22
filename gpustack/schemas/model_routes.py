@@ -20,6 +20,7 @@ from sqlmodel import (
 from typing import TYPE_CHECKING
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.common import (
+    DatabaseId,
     ListParams,
     PaginatedList,
     PublicFields,
@@ -124,6 +125,13 @@ class FallbackStatusEnum(str, Enum):
     ERROR_500 = "5xx"
 
 
+# An LB group name is one routing identity used from two sides — the route's
+# group definitions (``meta["lb"]["groups"][].name``) and its targets'
+# membership (``ModelRouteTarget.groups``) — so both validate against this
+# one pattern: lowercase DNS-label style, 1-63 characters, letter-first.
+lb_group_name_pattern = r'^[a-z][a-z0-9\-]{0,62}$'
+
+
 class ModelRouteTargetUpdate(SQLModel):
     overridden_model_name: Optional[str] = Field(default=None, nullable=True)
     weight: int = Field(default=0, nullable=False, ge=0)
@@ -165,6 +173,37 @@ class ModelRouteTargetUpdate(SQLModel):
         if v < 0:
             raise ValueError("max_running_requests must not be negative")
         return v
+
+    # LB target grouping: the route-level group names this target belongs
+    # to. Whether a name is actually defined is checked at render time
+    # against the route's ``meta["lb"]["groups"]`` — the two are edited
+    # independently, so a column-level check could only ever be stale.
+    # None and [] both mean "in no group".
+    groups: Optional[List[str]] = Field(
+        default=None,
+        sa_column=Column(JSON, nullable=True),
+    )
+
+    @field_validator("groups", mode="before")
+    def validate_groups(cls, v):
+        if v is None:
+            return v
+        if isinstance(v, (str, bytes)) or not isinstance(v, (list, tuple, set)):
+            raise ValueError("groups must be an array of group names")
+        names: List[str] = []
+        for name in v:
+            if not isinstance(name, str):
+                raise ValueError("groups entries must be strings")
+            # fullmatch, not match: ``$`` also stops before a trailing
+            # newline, and the plugin compares a name by exact string.
+            if not re.fullmatch(lb_group_name_pattern, name):
+                raise ValueError(
+                    f"Invalid group name {name!r}: use 1-63 lowercase "
+                    "alphanumerics or '-', starting with a letter"
+                )
+            if name not in names:
+                names.append(name)
+        return names
 
     @model_validator(mode="before")
     @classmethod
@@ -298,10 +337,10 @@ ModelRouteTargetsPublic = PaginatedList[ModelRouteTargetPublic]
 
 
 class ModelRouteTargetListParams(ListParams):
-    route_id: Optional[int] = None
+    route_id: Optional[DatabaseId] = None
     route_name: Optional[str] = None
-    model_id: Optional[int] = None
-    provider_id: Optional[int] = None
+    model_id: Optional[DatabaseId] = None
+    provider_id: Optional[DatabaseId] = None
     sortable_fields: ClassVar[List[str]] = [
         "id",
         "created_at",

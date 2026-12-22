@@ -22,6 +22,7 @@ GPUStack 支持 OIDC、SAML 和 CAS 等单点登录（SSO）认证方式，让�
 | `--oidc-client-id` | OIDC 客户端 ID。 |
 | `--oidc-client-secret` | OIDC 客户端密钥。 |
 | `--oidc-redirect-uri` | OIDC 应用中配置的重定向 URI，必须设置为 `<server-url>/auth/oidc/callback`。 |
+| `--oidc-pkce`（可选） | 如果提供商要求使用 PKCE，请启用此选项以使用 `S256`。为兼容旧版提供商，默认关闭。请保留客户端密钥配置。 |
 | `--external-auth-provider-name`（可选） | 登录页 SSO 按钮上显示的身份提供商名称，例如 `Okta`。未设置时默认为 `OIDC`。 |
 | `--external-auth-name`（可选） | OIDC 用户信息到用户名的映射，例如 `preferred_username`。默认使用 `email` 声明（如果可用）。 |
 | `--external-auth-full-name`（可选） | OIDC 用户信息到用户全名的映射。可组合多个元素，例如 `name` 或 `firstName+lastName`。默认使用 `name` 声明。 |
@@ -37,6 +38,7 @@ GPUSTACK_OIDC_CLIENT_ID="your-client-id"
 GPUSTACK_OIDC_CLIENT_SECRET="your-client-secret"
 GPUSTACK_OIDC_REDIRECT_URI="{your-server-url}/auth/oidc/callback"
 # Optional
+GPUSTACK_OIDC_PKCE=true
 GPUSTACK_EXTERNAL_AUTH_PROVIDER_NAME="Okta"
 GPUSTACK_EXTERNAL_AUTH_NAME="email"
 GPUSTACK_EXTERNAL_AUTH_FULL_NAME="name"

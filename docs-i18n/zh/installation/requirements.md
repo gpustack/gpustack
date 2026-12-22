@@ -44,6 +44,7 @@ GPUStack 支持多种通用加速器作为推理后端，包括：
 - [x] 天数智芯 GPU（实验性）
 - [x] 寒武纪 MLU（实验性）
 - [x] 平头哥 PPU（实验性）
+- [x] Intel GPU（实验性）
 
 运行 GPUStack 前，请确保已安装所有所需驱动和工具包。
 
@@ -273,6 +274,50 @@ sudo ppu-smi
 
 - [x] [vLLM](https://github.com/vllm-project/vllm)
 - [x] [SGLang](https://github.com/sgl-project/sglang)
+- [x] 自定义
+
+### Intel GPU { #intel-gpu }
+
+已在 Intel Arc Pro B60（Battlemage）上完成 Docker 和 Kubernetes 部署验证。
+
+#### 要求 { #requirements_9 }
+
+- 暴露 `/dev/dri/card*` 和 `/dev/dri/renderD*` 的 [Intel GPU 内核驱动](https://dgpu-docs.intel.com/driver/installation.html)（`i915` 或 `xe`）。
+- **Docker**：已启用 [CDI](https://docs.docker.com/reference/cli/dockerd/#enable-cdi-devices) 的 Docker（Docker < 28 需在 `/etc/docker/daemon.json` 中配置 `"features": {"cdi": true}`）。Intel 不提供专用容器运行时，设备通过 CDI（`intel.com/gpu`）注入。请传递 `-e GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY=CDI`，并将 CDI 规范目录绑定挂载到 Worker 容器中（默认 `/var/run/cdi:/var/run/cdi`）。Worker 使用与 Intel 官方 `intel-cdi-specs-generator` 相同的设备命名方式（`0000-2b-00-0-0xe211`）并写入同名文件（`intel.com-gpu.yaml`），因此二者会相互覆盖而不会冲突。
+- **Kubernetes**：无需容器 `RuntimeClass`。Worker 通过按类别限定的 NFD `NodeFeatureRule`（`feature.node.kubernetes.io/pci-03_8086.present=true`）调度到 Intel GPU 节点。如果集群已经发布 Intel 自身的 NFD 标签（例如 `intel.feature.node.kubernetes.io/gpu=true`），可通过 `worker.intel.nodeSelector` 固定调度目标。
+
+!!! note "Kubernetes 隔离说明"
+
+    默认情况下 `worker.intel.injectionPolicy` 留空，由运行时按 `Auto` 自动选择：当集群的 Operator 管理 Intel 显卡（v0.13.0+）时通过设备插件（`KDP`）注入显卡，否则回退到 `Env`。在 `Env` 模式下，模型 Pod 以特权模式运行，并通过 `ZE_AFFINITY_MASK` 和 `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1` 选择显卡，Kubernetes 调度器并不知道 Pod 使用了哪张卡，因此不要与通过设备插件或 DRA 申请显卡的工作负载共享这些卡。如需覆盖默认行为，可将 `worker.intel.injectionPolicy` 显式设为 `Auto`、`KDP` 或 `Env`。
+
+Level Zero 加载器和 Intel GPU 用户态驱动已内置在 GPUStack Worker 镜像中，因此宿主机无需安装用户态驱动即可完成设备检测；推理后端镜像自带各自的用户态驱动副本。
+
+运行以下命令验证：
+
+```bash
+ls /dev/dri/card* /dev/dri/renderD*
+```
+
+!!! note "不使用 `--privileged` 运行 Worker"
+
+    通过 CDI 按显卡 UUID 传入设备，并添加 `PERFMON` 权限，使 Worker 能够读取显存占用和利用率：
+
+    ```bash
+    docker run ... \
+        --device intel.com/gpu=<uuid> \
+        --cap-add PERFMON \
+        ...
+    ```
+
+    如果没有 `PERFMON`（或 `CAP_SYS_ADMIN`），Xe 驱动会隐藏已用显存和引擎活动信息，导致每张卡都被上报为完全空闲、利用率不可用，同时 Worker 会输出警告日志。利用率和功耗还依赖平台暴露引擎和功耗计数器，部分虚拟机可能不支持。Worker 只会列出分配给它的显卡，因此请将需要其管理的显卡一并传入。
+
+!!! note "改用挂载宿主机 Level Zero 库"
+
+    如果通过挂载宿主机库替换镜像内置库，动态链接器（`ldconfig` 或 `LD_LIBRARY_PATH`）必须能找到 `libze_loader.so.1`。过于陈旧的发行版软件包（例如 Ubuntu 24.04 的 `libze-intel-gpu1` 23.43）无法初始化 Battlemage GPU；请使用 Intel [compute-runtime](https://github.com/intel/compute-runtime/releases) 发布的软件包。
+
+#### 支持的推理后端 { #supported-inference-backends_9 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm)（需要自定义镜像；暂无内置 runner 镜像）
 - [x] 自定义
 
 ## 网络要求 { #networking-requirements }

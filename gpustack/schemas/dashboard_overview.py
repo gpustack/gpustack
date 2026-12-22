@@ -5,6 +5,7 @@ from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.dashboard import ModelSummary
 
 
@@ -85,7 +86,7 @@ class DashboardQuery(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     period: Literal['24h', '7d', '30d'] = '7d'
-    cluster_id: Optional[int] = Field(default=None, gt=0)
+    cluster_id: Optional[DatabaseId] = Field(default=None, gt=0)
 
 
 class DashboardOverview(BaseModel):

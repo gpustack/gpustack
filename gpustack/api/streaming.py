@@ -1,9 +1,23 @@
 """Tenant-aware entry point for resource watch streams."""
 
 from inspect import isawaitable
-from typing import Any, AsyncGenerator, Awaitable, Callable, List, Optional, Union
+from typing import (
+    Any,
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 
-from gpustack.api.tenant import TenantContext, tenant_stream_filter
+from gpustack.api.tenant import (
+    TenantContext,
+    bypass_tenant_filter,
+    cluster_scoped_system,
+    tenant_stream_filter,
+)
 from gpustack.server.bus import Event
 
 StreamFilter = Callable[[Any], Union[bool, Awaitable[bool]]]
@@ -23,6 +37,36 @@ def _combine_filters(visibility: StreamFilter, business: StreamFilter) -> Stream
         return business(data) if visible else False
 
     return matches
+
+
+def _tenant_route_key(
+    ctx: TenantContext,
+    model: Any,
+    has_custom_visibility: bool,
+) -> Optional[Tuple[str, Any]]:
+    """Derive a safe EventBus routing key from the default tenant policy.
+
+    Custom visibility filters may admit rows outside a single cluster or owner
+    (e.g. shared clusters or global catalog entries), so routing stays
+    unindexed when a caller supplies one.
+    """
+    if has_custom_visibility:
+        return None
+    if cluster_scoped_system(ctx):
+        if (
+            hasattr(model, "cluster_id")
+            and hasattr(model, "owner_principal_id")
+            and ctx.scoped_cluster_id is not None
+        ):
+            return ("cluster_id", ctx.scoped_cluster_id)
+        return None
+    if (
+        not bypass_tenant_filter(ctx)
+        and ctx.current_principal_id is not None
+        and hasattr(model, "owner_principal_id")
+    ):
+        return ("owner_principal_id", ctx.current_principal_id)
+    return None
 
 
 def tenant_streaming(
@@ -58,12 +102,18 @@ def tenant_streaming(
     """
     if ctx is None:
         raise ValueError("Tenant watch streams require a tenant context")
+    has_custom_visibility = visibility_filter is not None
     if visibility_filter is None:
         if not hasattr(model, "owner_principal_id"):
             raise ValueError(f"{model.__name__} requires an explicit visibility filter")
         visibility_filter = tenant_stream_filter(ctx, model)
     if filter_func is not None:
         visibility_filter = _combine_filters(visibility_filter, filter_func)
+    route_key = (
+        None
+        if send_delete_for_previously_delivered
+        else _tenant_route_key(ctx, model, has_custom_visibility)
+    )
     return model.streaming(
         fields=fields,
         fuzzy_fields=fuzzy_fields,
@@ -71,4 +121,5 @@ def tenant_streaming(
         options=options,
         event_transform=event_transform,
         send_delete_for_previously_delivered=send_delete_for_previously_delivered,
+        route_key=route_key,
     )

@@ -66,9 +66,23 @@ async def load_resource_view(
     session: AsyncSession,
     model_instances: List[ModelInstance],
     cluster_id: Optional[int] = None,
+    worker_ids: Optional[List[int]] = None,
 ) -> ResourceView:
-    """Build one accounting view for selection, scoring, and evaluation."""
-    ram = await get_cache_ram_by_worker(session, cluster_id=cluster_id)
+    """Build one accounting view for selection, scoring, and evaluation.
+
+    Args:
+        session: Caller-owned session; reads run in its current transaction.
+        model_instances: Model bindings the view accounts for.
+        cluster_id: Limit cache reservations to one cluster.
+        worker_ids: Limit cache reservations to these Workers; an empty list
+            reads none.
+
+    Returns:
+        A view combining the model bindings with cache-service reservations.
+    """
+    ram = await get_cache_ram_by_worker(
+        session, cluster_id=cluster_id, worker_ids=worker_ids
+    )
     return ResourceView(
         model_instances,
         {worker_id: Allocated(ram=value, vram={}) for worker_id, value in ram.items()},

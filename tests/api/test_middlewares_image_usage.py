@@ -3,25 +3,28 @@
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
-from starlette.responses import Response
 
 from gpustack.api import middlewares
-from gpustack.schemas.images import ImageRequestParams, ImagesResponse
+from gpustack.schemas.images import ImageRequestParams
 from gpustack.schemas.model_usage import OperationEnum
 
 
+def _state(params, *, stream=False):
+    return {
+        "user": SimpleNamespace(id=5),
+        "model": SimpleNamespace(id=9, name="sd-turbo", cluster_id=1),
+        "model_route_id": 21,
+        "start_time": datetime.now(timezone.utc),
+        "stream": stream,
+        "image_request_params": params,
+    }
+
+
 def _request(params):
-    state = SimpleNamespace(
-        user=SimpleNamespace(id=5),
-        model=SimpleNamespace(id=9, name="sd-turbo", cluster_id=1),
-        model_route_id=21,
-        start_time=datetime.now(timezone.utc),
-        stream=False,
-        image_request_params=params,
-    )
-    return SimpleNamespace(state=state, headers={})
+    return SimpleNamespace(state=SimpleNamespace(**_state(params)), headers={})
 
 
 @pytest.fixture
@@ -36,32 +39,73 @@ def captured_metrics(monkeypatch):
 
 
 class _JSONStream:
-    """Stands in for the downstream ``StreamingResponse`` the middleware reads."""
+    """Stands in for a downstream non-streaming JSON image response."""
 
-    def __init__(self, payload):
-        self.headers = {"content-type": "application/json"}
-        self.status_code = 200
-        body = json.dumps(payload).encode()
+    def __init__(self, payload, status_code=200):
+        self.content_type = b"application/json"
+        self.status_code = status_code
+        self.chunks = [json.dumps(payload).encode()]
 
-        async def _iter():
-            yield body
 
-        self.body_iterator = _iter()
+async def _run_image_middleware(
+    params,
+    upstream,
+    *,
+    stream: bool,
+    stop_after: int | None = None,
+):
+    sent = []
+
+    async def inner(scope, receive, send):
+        await send(
+            {
+                "type": "http.response.start",
+                "status": upstream.status_code,
+                "headers": [(b"content-type", upstream.content_type)],
+            }
+        )
+        chunks = list(upstream.chunks)
+        if stop_after is not None:
+            for chunk in chunks[:stop_after]:
+                await send(
+                    {"type": "http.response.body", "body": chunk, "more_body": True}
+                )
+            return
+        for chunk in chunks:
+            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+    async def send(message):
+        sent.append(message)
+
+    app = middlewares.ModelUsageMiddleware(inner)
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/images/generations",
+        "headers": [],
+        "state": _state(params, stream=stream),
+    }
+    await app(scope, AsyncMock(), send)
+    status_code = sent[0]["status"]
+    body_chunks = [
+        m["body"] for m in sent if m["type"] == "http.response.body" and m["body"]
+    ]
+    return status_code, body_chunks
 
 
 @pytest.mark.asyncio
 async def test_non_streaming_response_meters_the_images_returned(captured_metrics):
-    request = _request(ImageRequestParams(n=4, size="512x512"))
     # The backend returned 2 of the 4 requested images.
-    response = _JSONStream(
-        {"created": 1, "data": [{"b64_json": "a"}, {"b64_json": "b"}]}
+    payload = {"created": 1, "data": [{"b64_json": "a"}, {"b64_json": "b"}]}
+    status_code, chunks = await _run_image_middleware(
+        ImageRequestParams(n=4, size="512x512"),
+        _JSONStream(payload),
+        stream=False,
     )
 
-    result = await middlewares.process_request(
-        request, response, ImagesResponse, OperationEnum.IMAGE_GENERATION
-    )
-
-    assert isinstance(result, Response)
+    assert status_code == 200
+    assert json.loads(b"".join(chunks)) == payload
     (metric,) = captured_metrics
     assert metric.operation == OperationEnum.IMAGE_GENERATION
     assert metric.image_count == 2
@@ -100,15 +144,12 @@ class _SSEStream:
     """Stands in for a downstream SSE ``StreamingResponse``."""
 
     def __init__(self, events, status_code=200):
-        self.headers = {"content-type": "text/event-stream"}
+        self.content_type = b"text/event-stream"
         self.status_code = status_code
-
-        async def _iter():
-            for event in events:
-                payload = event if isinstance(event, str) else json.dumps(event)
-                yield f"data: {payload}\n\n".encode()
-
-        self.body_iterator = _iter()
+        self.chunks = [
+            f"data: {event if isinstance(event, str) else json.dumps(event)}\n\n".encode()
+            for event in events
+        ]
 
 
 def _image_event(index, finish_reason=None, progress=50.0):
@@ -127,21 +168,10 @@ def _image_event(index, finish_reason=None, progress=50.0):
     }
 
 
-def _streaming_request(params):
-    request = _request(params)
-    request.state.stream = True
-    return request
-
-
-async def _drain(response):
-    return [chunk async for chunk in response.body_iterator]
-
-
 @pytest.mark.asyncio
 async def test_image_stream_without_usage_event_meters_finished_images(
     captured_metrics,
 ):
-    request = _streaming_request(ImageRequestParams(n=3, size="512x512"))
     upstream = _SSEStream(
         [
             _image_event(0),
@@ -152,10 +182,9 @@ async def test_image_stream_without_usage_event_meters_finished_images(
         ]
     )
 
-    response = await middlewares.process_request(
-        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    await _run_image_middleware(
+        ImageRequestParams(n=3, size="512x512"), upstream, stream=True
     )
-    await _drain(response)
 
     # Two of the three requested images finished.
     (metric,) = captured_metrics
@@ -165,14 +194,12 @@ async def test_image_stream_without_usage_event_meters_finished_images(
 
 @pytest.mark.asyncio
 async def test_image_stream_with_usage_event_is_metered_once(captured_metrics):
-    request = _streaming_request(ImageRequestParams(n=1, size="1024x1024"))
     usage_event = {**_image_event(0, "stop", 100.0), "usage": {"total_tokens": 0}}
     upstream = _SSEStream([_image_event(0), usage_event, "[DONE]"])
 
-    response = await middlewares.process_request(
-        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    await _run_image_middleware(
+        ImageRequestParams(n=1, size="1024x1024"), upstream, stream=True
     )
-    await _drain(response)
 
     (metric,) = captured_metrics
     assert metric.image_count == 1
@@ -181,33 +208,31 @@ async def test_image_stream_with_usage_event_is_metered_once(captured_metrics):
 
 @pytest.mark.asyncio
 async def test_disconnect_after_usage_event_is_not_metered(captured_metrics):
-    request = _streaming_request(ImageRequestParams(n=1, size="512x512"))
     usage_event = {**_image_event(0, "stop", 100.0), "usage": {"total_tokens": 0}}
     upstream = _SSEStream([usage_event, "[DONE]"])
 
-    response = await middlewares.process_request(
-        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    # The client reads the usage event, then goes away before [DONE] / end of stream.
+    await _run_image_middleware(
+        ImageRequestParams(n=1, size="512x512"),
+        upstream,
+        stream=True,
+        stop_after=1,
     )
-    body = response.body_iterator
-    # The client reads the usage event, then goes away before [DONE].
-    await body.__anext__()
-    await body.aclose()
 
     assert captured_metrics == []
 
 
 @pytest.mark.asyncio
 async def test_abandoned_image_stream_is_not_metered(captured_metrics):
-    request = _streaming_request(ImageRequestParams(n=2, size="512x512"))
     upstream = _SSEStream([_image_event(0), _image_event(0, "stop"), "[DONE]"])
 
-    response = await middlewares.process_request(
-        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
-    )
-    body = response.body_iterator
-    await body.__anext__()
     # The client goes away before the stream ends.
-    await body.aclose()
+    await _run_image_middleware(
+        ImageRequestParams(n=2, size="512x512"),
+        upstream,
+        stream=True,
+        stop_after=1,
+    )
 
     assert captured_metrics == []
 
@@ -217,13 +242,9 @@ class _RawStream:
     worker fails before the first chunk and the proxy returns a JSON error."""
 
     def __init__(self, body, status_code):
-        self.headers = {"content-type": "text/event-stream"}
+        self.content_type = b"text/event-stream"
         self.status_code = status_code
-
-        async def _iter():
-            yield body.encode()
-
-        self.body_iterator = _iter()
+        self.chunks = [body.encode()]
 
 
 _STREAM_ERROR = {
@@ -253,19 +274,15 @@ _STREAM_ERROR = {
 async def test_failed_image_stream_without_finished_images_is_not_metered(
     captured_metrics, upstream
 ):
-    request = _streaming_request(ImageRequestParams(n=4, size="1024x1024"))
-
-    response = await middlewares.process_request(
-        request, upstream(), ImagesResponse, OperationEnum.IMAGE_GENERATION
+    await _run_image_middleware(
+        ImageRequestParams(n=4, size="1024x1024"), upstream(), stream=True
     )
-    await _drain(response)
 
     assert captured_metrics == []
 
 
 @pytest.mark.asyncio
 async def test_failed_image_stream_meters_only_finished_images(captured_metrics):
-    request = _streaming_request(ImageRequestParams(n=4, size="1024x1024"))
     upstream = _SSEStream(
         [
             _image_event(0),
@@ -275,10 +292,9 @@ async def test_failed_image_stream_meters_only_finished_images(captured_metrics)
         ]
     )
 
-    response = await middlewares.process_request(
-        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    await _run_image_middleware(
+        ImageRequestParams(n=4, size="1024x1024"), upstream, stream=True
     )
-    await _drain(response)
 
     (metric,) = captured_metrics
     assert metric.image_count == 1
@@ -288,14 +304,12 @@ async def test_failed_image_stream_meters_only_finished_images(captured_metrics)
 
 @pytest.mark.asyncio
 async def test_unterminated_progress_only_stream_is_not_metered(captured_metrics):
-    request = _streaming_request(ImageRequestParams(n=4, size="1024x1024"))
     # The worker closed the connection with a 2xx and no [DONE].
     upstream = _SSEStream([_image_event(0), _image_event(1)])
 
-    response = await middlewares.process_request(
-        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    await _run_image_middleware(
+        ImageRequestParams(n=4, size="1024x1024"), upstream, stream=True
     )
-    await _drain(response)
 
     assert captured_metrics == []
 
@@ -304,13 +318,11 @@ async def test_unterminated_progress_only_stream_is_not_metered(captured_metrics
 async def test_unterminated_stream_meters_finished_images_as_incomplete(
     captured_metrics,
 ):
-    request = _streaming_request(ImageRequestParams(n=4, size="1024x1024"))
     upstream = _SSEStream([_image_event(0, "stop", 100.0), _image_event(1)])
 
-    response = await middlewares.process_request(
-        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    await _run_image_middleware(
+        ImageRequestParams(n=4, size="1024x1024"), upstream, stream=True
     )
-    await _drain(response)
 
     (metric,) = captured_metrics
     assert metric.image_count == 1
@@ -319,15 +331,13 @@ async def test_unterminated_stream_meters_finished_images_as_incomplete(
 
 @pytest.mark.asyncio
 async def test_usage_event_without_done_is_metered(captured_metrics):
-    request = _streaming_request(ImageRequestParams(n=2, size="512x512"))
     usage_event = {**_image_event(1), "usage": {"total_tokens": 7}}
     # Some backends close right after the usage event, with no [DONE].
     upstream = _SSEStream([_image_event(0), usage_event])
 
-    response = await middlewares.process_request(
-        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    await _run_image_middleware(
+        ImageRequestParams(n=2, size="512x512"), upstream, stream=True
     )
-    await _drain(response)
 
     (metric,) = captured_metrics
     assert metric.request_count == 1
@@ -337,29 +347,25 @@ async def test_usage_event_without_done_is_metered(captured_metrics):
 
 @pytest.mark.asyncio
 async def test_streaming_response_keeps_upstream_status(captured_metrics):
-    request = _streaming_request(ImageRequestParams(n=1, size="512x512"))
     upstream = _SSEStream(["[DONE]"], 503)
 
-    response = await middlewares.process_request(
-        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    status_code, _ = await _run_image_middleware(
+        ImageRequestParams(n=1, size="512x512"), upstream, stream=True
     )
-    await _drain(response)
 
-    assert response.status_code == 503
+    assert status_code == 503
 
 
 @pytest.mark.asyncio
 async def test_clean_image_stream_without_image_chunks_meters_requested_n(
     captured_metrics,
 ):
-    request = _streaming_request(ImageRequestParams(n=2, size="512x512"))
     usage_event = {"created": 1, "usage": {"total_tokens": 0}}
     upstream = _SSEStream([usage_event, "[DONE]"])
 
-    response = await middlewares.process_request(
-        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    await _run_image_middleware(
+        ImageRequestParams(n=2, size="512x512"), upstream, stream=True
     )
-    await _drain(response)
 
     (metric,) = captured_metrics
     assert metric.image_count == 2
@@ -368,13 +374,11 @@ async def test_clean_image_stream_without_image_chunks_meters_requested_n(
 
 @pytest.mark.asyncio
 async def test_clean_progress_only_image_stream_meters_requested_n(captured_metrics):
-    request = _streaming_request(ImageRequestParams(n=2, size="512x512"))
     upstream = _SSEStream([_image_event(0), _image_event(1), "[DONE]"])
 
-    response = await middlewares.process_request(
-        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    await _run_image_middleware(
+        ImageRequestParams(n=2, size="512x512"), upstream, stream=True
     )
-    await _drain(response)
 
     (metric,) = captured_metrics
     assert metric.image_count == 2
@@ -392,7 +396,6 @@ async def test_progress_only_image_chunks_are_not_parsed(captured_metrics, monke
         track(request, data)
 
     monkeypatch.setattr(middlewares, "_track_streamed_images", _spy)
-    request = _streaming_request(ImageRequestParams(n=1, size="512x512"))
     progress = {
         "created": 1,
         "object": "image.chunk",
@@ -400,10 +403,9 @@ async def test_progress_only_image_chunks_are_not_parsed(captured_metrics, monke
     }
     upstream = _SSEStream([progress, _image_event(0, "stop", 100.0), "[DONE]"])
 
-    response = await middlewares.process_request(
-        request, upstream, ImagesResponse, OperationEnum.IMAGE_GENERATION
+    await _run_image_middleware(
+        ImageRequestParams(n=1, size="512x512"), upstream, stream=True
     )
-    await _drain(response)
 
     assert len(parsed) == 1
     (metric,) = captured_metrics
@@ -431,11 +433,8 @@ _OMNI_AR_DELTA = {
 
 
 async def _meter(params, events):
-    request = _streaming_request(params)
-    response = await middlewares.process_request(
-        request, _SSEStream(events), ImagesResponse, OperationEnum.IMAGE_GENERATION
-    )
-    return await _drain(response)
+    _, chunks = await _run_image_middleware(params, _SSEStream(events), stream=True)
+    return chunks
 
 
 @pytest.mark.asyncio
@@ -574,3 +573,59 @@ async def test_request_without_any_size_meters_no_pixels(captured_metrics):
     (metric,) = captured_metrics
     assert metric.image_count == 2
     assert metric.image_pixel_count == 0
+
+
+@pytest.mark.asyncio
+async def test_completed_image_stream_with_org_header_is_not_cancelled_on_disconnect(
+    captured_metrics, monkeypatch
+):
+    """Streamed image usage must be recorded before the terminal body frame is
+    forwarded so Starlette's StreamingResponse disconnect listener cannot
+    cancel usage recording while organization resolution awaits."""
+    import asyncio
+    from fastapi.responses import StreamingResponse
+
+    async def slow_resolve_org(request, user, raw_header):
+        for _ in range(3):
+            await asyncio.sleep(0)
+        return raw_header
+
+    monkeypatch.setattr(middlewares, "_resolve_direct_consumer_org", slow_resolve_org)
+
+    response_finished = asyncio.Event()
+    sent = []
+
+    async def receive():
+        await response_finished.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+        if message["type"] == "http.response.body" and not message.get(
+            "more_body", False
+        ):
+            response_finished.set()
+
+    async def inner(scope, inner_receive, inner_send):
+        async def body_iter():
+            yield f"data: {json.dumps(_image_event(0, 'stop', 100.0))}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+
+        response = StreamingResponse(body_iter(), media_type="text/event-stream")
+        await response(scope, inner_receive, inner_send)
+
+    app = middlewares.ModelUsageMiddleware(inner)
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/images/generations",
+        "headers": [(b"x-organization-id", b"7")],
+        "state": _state(ImageRequestParams(n=1, size="512x512"), stream=True),
+    }
+    await app(scope, receive, send)
+
+    assert response_finished.is_set()
+    (metric,) = captured_metrics
+    assert metric.organization_id == "7"
+    assert metric.image_count == 1
+    assert metric.completed is True

@@ -8,7 +8,7 @@ translation_status: translated
 
 ### 異種混在クラスターへの対応 { #hybrid-cluster-support }
 
-GPUStack は NVIDIA、AMD、Ascend NPU、Hygon DCU、Moore Threads、Iluvatar、MetaX、Cambricon、T-head PPU が混在するクラスターに対応し、AMD64 と ARM64 の両アーキテクチャで動作します。
+GPUStack は NVIDIA、AMD、Ascend NPU、Hygon DCU、Moore Threads、Iluvatar、MetaX、Cambricon、T-head PPU、Intel GPU が混在するクラスターに対応し、AMD64 と ARM64 の両アーキテクチャで動作します。
 
 ### 分散推論への対応 { #distributed-inference-support }
 
@@ -112,6 +112,20 @@ sudo docker run -d --name gpustack \
     ...
     gpustack/gpustack
 ```
+
+### 同じホスト上で複数の GPUStack Worker を実行できますか？ { #can-i-run-multiple-gpustack-workers-on-the-same-host }
+
+いいえ。GPUStack は 1 ホストにつき 1 つの Worker のみをサポートします（Docker daemon または Kubernetes ノードごとに 1 つ）。同じホスト上で複数の Worker を実行すること（`--enable-worker` を指定して起動した Server と同じホストでスタンドアロン Worker を実行することを含む）はサポートされておらず、競合を引き起こします。
+
+- **孤立ワークロードのクリーンアップ**: 各 Worker はホスト上で自身に割り当てられていないランタイムワークロードをクリーンアップするため、別の Worker の実行中モデルコンテナーを削除する可能性があります。
+- **リソースの二重計上**: 各 Worker がホストの GPU、CPU、メモリ、ディスクを報告するため、スケジューラーが共有ハードウェアを過剰割り当てします。
+- **ポートの競合**: ポート予約は単一の Worker プロセス内でのみ追跡されるため、ホストネットワークを共有する Worker 間でサービスポート、Ray ポート、エンジンポートが競合する可能性があります。
+
+同じマシン上で Server とスタンドアロン Worker を実行するには、`--enable-worker` なしで Server を起動し、スタンドアロン Worker を 1 つだけ実行してください。ホスト上の特定の GPU を指定するには、1 つの Worker を実行し、モデルデプロイ時に手動で GPU を選択してください。
+
+!!! note
+
+    テスト目的のみ：各 Worker で十分に大きな `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD`（例：`99999`）を設定すると自動の孤立クリーンアップを遅延させることができ、併せて個別のデータディレクトリ、ポート、`GPUSTACK_RUNTIME_DEPLOY_MIRRORED_NAME` を設定する必要があります。猶予期間を超えたワークロードは引き続き削除され、この構成は本番環境ではサポートされていません。
 
 ---
 

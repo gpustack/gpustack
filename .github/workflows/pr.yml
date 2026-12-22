@@ -15,18 +15,73 @@ on:
       - "**.jpg"
       - "**.gif"
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
-jobs:
-  linux-build:
-    timeout-minutes: 30
-    runs-on: ubuntu-latest
+env:
+  PYTHON_VERSION: "3.12"
 
+jobs:
+  lint:
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        name: Checkout code
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Cache uv dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/uv
+          key: ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-${{ hashFiles('**/uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-
+
+      - name: Cache pre-commit environments
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pre-commit
+          key: ${{ runner.os }}-pre-commit-${{ env.PYTHON_VERSION }}-${{ hashFiles('.pre-commit-config.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pre-commit-${{ env.PYTHON_VERSION }}-
+
+      - name: Install Python dependencies
+        run: |
+          command -v uv >/dev/null 2>&1 || pip install uv
+          uv sync --locked
+
+      - name: Run lint
+        run: |
+          make lint
+
+      - name: Run PR guardrails
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.sha }}
+          COMMITTED_ONLY: "true"
+          REQUIRE_RELEASE_TAG: "true"
+        run: |
+          make guardrails
+
+  test:
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.12"]
-        os: [ubuntu-latest]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
         name: Checkout code
@@ -34,17 +89,49 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: ${{ env.PYTHON_VERSION }}
 
-      - name: Cache dependencies
+      - name: Cache uv dependencies
         uses: actions/cache@v4
         with:
           path: |
             ~/.cache/uv
-          key: ${{ runner.os }}-uv-${{ matrix.python-version }}-${{ hashFiles('**/uv.lock') }}
+          key: ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-${{ hashFiles('**/uv.lock') }}
           restore-keys: |
-            ${{ runner.os }}-uv-${{ matrix.python-version }}-
+            ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-
 
-      - name: Run CI build
+      - name: Prepare test dependencies
         run: |
-          make ci
+          DEPS_ONLY=true bash hack/install.sh
+
+      - name: Run unit tests (shard ${{ matrix.shard }}/4)
+        env:
+          TEST_SHARD_INDEX: ${{ matrix.shard }}
+          TEST_SHARD_TOTAL: 4
+        run: |
+          make test
+
+  build:
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        name: Checkout code
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Cache uv dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/uv
+          key: ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-${{ hashFiles('**/uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-
+
+      - name: Build package
+        run: |
+          make build

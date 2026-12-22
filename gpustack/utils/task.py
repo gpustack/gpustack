@@ -3,10 +3,63 @@ from functools import partial
 import logging
 import threading
 import time
-from typing import Callable, Optional
+from typing import Any, Awaitable, Callable, Coroutine, Optional, TypeVar
 from gpustack.utils.process import threading_stop_event
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
+
+
+async def run_supervised(
+    name: str,
+    factory: Callable[[], Awaitable[Any]],
+    initial_delay: float = 1.0,
+    max_delay: float = 60.0,
+) -> None:
+    """Run a long-lived coroutine and restart it whenever it raises.
+
+    ``factory`` is called once per attempt because an awaited coroutine cannot
+    be awaited again. An exception is logged with its traceback and the next
+    attempt starts after a delay that doubles with every consecutive failure, up
+    to ``max_delay``; an attempt that ran for longer than ``max_delay`` before
+    failing starts the sequence over from ``initial_delay``.
+
+    A normal return ends supervision: the loops this runs return only when they
+    are meant to stop, e.g. for a disabled feature. Cancellation is never
+    caught, so cancelling the supervising task still stops the coroutine, also
+    when the cancellation makes the attempt fail with another exception.
+
+    Args:
+        name: Name of the task, used in log messages.
+        factory: Callable returning the coroutine to run on each attempt.
+        initial_delay: Seconds to wait before the first restart.
+        max_delay: Upper bound in seconds for the wait between restarts.
+    """
+    supervisor = asyncio.current_task()
+    delay = initial_delay
+    while True:
+        started_at = time.monotonic()
+        try:
+            # Each attempt runs in its own task. A ``TaskGroup`` whose child
+            # fails cancels the task it runs in and then raises an
+            # ``ExceptionGroup`` even when a shutdown cancelled that task too.
+            # That cancellation stays on the attempt task, so one still
+            # pending on the supervisor can only come from outside.
+            await asyncio.ensure_future(factory())
+        except Exception:
+            if supervisor.cancelling():
+                logger.exception("Background task %s failed while stopping", name)
+                raise asyncio.CancelledError
+            if time.monotonic() - started_at > max_delay:
+                delay = initial_delay
+            logger.exception(
+                "Background task %s failed, restarting in %.1fs", name, delay
+            )
+        else:
+            logger.info("Background task %s returned, not restarting", name)
+            return
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, max_delay)
 
 
 def run_periodically(
@@ -84,3 +137,23 @@ async def run_in_thread(sync_func, timeout: Optional[float] = None, *args, **kwa
         return await task
 
     return await asyncio.wait_for(task, timeout=timeout)
+
+
+def run_asyncio(coro: Coroutine[Any, Any, T]) -> T:
+    """Run a coroutine using uvloop when available, falling back to stdlib asyncio.
+
+    Note:
+        ``uvloop.run()`` delegates to ``asyncio.Runner`` (Python >= 3.11),
+        matching ``asyncio.run()`` signal and debug-mode semantics.
+
+    Args:
+        coro: Coroutine to execute to completion.
+
+    Returns:
+        The return value of the coroutine.
+    """
+    try:
+        import uvloop
+    except ImportError:
+        return asyncio.run(coro)
+    return uvloop.run(coro)

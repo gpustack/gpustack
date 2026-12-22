@@ -246,7 +246,11 @@ async def test_proxy_enforces_management_role_and_workload_scope(
     monkeypatch.setattr(clusters_route.Worker, "all_by_fields", workers)
     forwarded = MagicMock(return_value=iter(()))
     monkeypatch.setattr(clusters_route, "stream_to_worker", forwarded)
-    request = MagicMock(method=method, headers={}, query_params={})
+    request = MagicMock(
+        method=method,
+        headers={"X-GPUStack-Gateway-Hop": "gateway-hop-marker"},
+        query_params={},
+    )
     request.body = AsyncMock(return_value=b'{}')
 
     if scope in {"owner", "admin", "admin-all"} or readable:
@@ -257,6 +261,7 @@ async def test_proxy_enforces_management_role_and_workload_scope(
         forwarded.assert_called_once()
         assert forwarded.call_args.kwargs["method"] == method
         assert forwarded.call_args.kwargs["path"] == f"cluster-proxy/{path}"
+        assert "X-GPUStack-Gateway-Hop" not in forwarded.call_args.kwargs["headers"]
     else:
         with pytest.raises(ForbiddenException):
             await clusters_route.cluster_apiserver_proxy(

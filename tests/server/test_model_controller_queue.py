@@ -112,7 +112,7 @@ async def test_managed_readiness_requires_an_instance_manifest():
     assert not await service._managed_workers_ready({1}, instance=instance)
 
 
-def _work(model_id, type_, changed_fields):
+def _work(model_id, type_, changed_fields, changes_unknown=False):
     return WorkEvent(
         keys=(model_id,),
         type=type_,
@@ -120,6 +120,7 @@ def _work(model_id, type_, changed_fields):
             type=EventType.UPDATED,
             data=SimpleNamespace(id=model_id, name="m"),
             changed_fields=changed_fields,
+            changes_unknown=changes_unknown,
         ),
     )
 
@@ -134,7 +135,24 @@ def test_the_newest_row_wins():
 
     merged = merge(older, newer)
 
-    assert merged.object is newer.object
+    assert merged.object.data is newer.object.data
+
+
+def test_the_merge_leaves_the_bus_owned_events_untouched():
+    """The bus hands every subscriber the same ``Event`` instance, the API
+    watch streams included, so a merge written onto ``new_event`` would
+    rewrite the delta another subscriber is about to serialize. The merged
+    payload is a copy; the inputs keep the deltas they arrived with."""
+    merge = ModelController._merge_events
+    older = _work(1, WorkEventType.MODIFIED, {"state": ("pending", "running")})
+    newer = _work(1, WorkEventType.MODIFIED, {"description": ("a", "b")})
+
+    merged = merge(older, newer)
+
+    assert merged.object is not newer.object
+    assert set(merged.object.changed_fields) == {"state", "description"}
+    assert older.object.changed_fields == {"state": ("pending", "running")}
+    assert newer.object.changed_fields == {"description": ("a", "b")}
 
 
 def test_changed_fields_are_unioned_not_replaced():
@@ -190,8 +208,35 @@ def test_a_bare_event_is_sticky_under_coalescing(bare_first, bare_fields):
     older, newer = (bare, fielded) if bare_first else (fielded, bare)
     merged = merge(older, newer)
 
-    assert merged.object is newer.object
+    assert merged.object.data is newer.object.data
     assert not merged.object.changed_fields
+    # The fielded side keeps its own delta; only the merged copy is bare.
+    fielded_delta = {"description": ("a", "b")}
+    assert fielded.object.changed_fields == fielded_delta
+
+
+@pytest.mark.parametrize("unknown_first", [True, False])
+def test_an_unknown_diff_is_sticky_under_coalescing(unknown_first):
+    """A fielded event flagged ``changes_unknown`` merges to bare.
+
+    The bus sets the flag when a coalesced update lost a known history --
+    a bare event followed by a fielded one leaves a complete diff for the
+    fielded side's fields and no record of what the bare one carried.
+    Unioning it with a later complete diff would outvote the flag, and the
+    gates that read "may have moved" off bareness would skip the pass."""
+    merge = ModelController._merge_events
+    unknown = _work(
+        1, WorkEventType.MODIFIED, {"description": ("a", "b")}, changes_unknown=True
+    )
+    complete = _work(1, WorkEventType.MODIFIED, {"name": ("a", "b")})
+
+    older, newer = (unknown, complete) if unknown_first else (complete, unknown)
+    merged = merge(older, newer)
+
+    assert merged.object.data is newer.object.data
+    assert not merged.object.changed_fields
+    assert unknown.object.changed_fields == {"description": ("a", "b")}
+    assert complete.object.changed_fields == {"name": ("a", "b")}
 
 
 @pytest.mark.parametrize("bare_fields", [None, {}])
@@ -213,6 +258,24 @@ def test_a_bare_merge_keeps_the_decision_catalogue_gate_open(bare_fields):
     model = Model(id=1, name="m", categories=[])
 
     assert controller._affects_decision_catalogue(model, merged.object)
+
+
+def test_an_unknown_diff_keeps_the_decision_catalogue_gate_open():
+    """A ``changes_unknown`` event with an unrelated field delta still syncs.
+
+    The flag is the bus's record that a lost history rode along with this
+    event; the surviving delta names fields the catalogue does not read,
+    so gating on the delta alone would leave the entry stale."""
+    controller = _controller()
+    model = Model(id=1, name="m", categories=[])
+    event = Event(
+        type=EventType.UPDATED,
+        data=model,
+        changed_fields={"description": ("a", "b")},
+        changes_unknown=True,
+    )
+
+    assert controller._affects_decision_catalogue(model, event)
 
 
 def test_a_deleted_upgrades_whatever_is_pending():
@@ -699,6 +762,7 @@ async def test_managed_pd_retry_obeys_running_plan_and_allows_unbound_v23(
     managed_recovery, monkeypatch, binding
 ):
     from gpustack.server.pd import runtime as pd_runtime
+    from gpustack.validation.scheduler import EngineValidation
 
     ctx = managed_recovery
     ctx.model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
@@ -713,6 +777,8 @@ async def test_managed_pd_retry_obeys_running_plan_and_allows_unbound_v23(
     )
     ctx.instance.group_id = "1-running"
     ctx.instance.role = "prefill"
+    decision = EngineValidation(mode="warn", warnings=["placement rule"])
+    ctx.instance.scheduler_validation_result = decision.model_copy(deep=True)
     if binding != "unbound":
         ctx.instance.pd_revision_id = 11
         ctx.model.stale = True
@@ -726,6 +792,7 @@ async def test_managed_pd_retry_obeys_running_plan_and_allows_unbound_v23(
 
     await ctx.service.reconcile_managed_instance(ctx.instance.id, 0)
 
+    assert ctx.instance.scheduler_validation_result == decision
     if binding == "active":
         load.assert_awaited_once_with(ctx.session, ctx.model, 11)
         assert ctx.instance.state == ModelInstanceStateEnum.SCHEDULED
@@ -3337,6 +3404,7 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
     from gpustack.schemas.cache_services import CacheConfigSnapshot
     from gpustack.schemas.workers import Worker
     from gpustack.server import controllers
+    from gpustack.validation.scheduler import EngineValidation
     from sqlalchemy.orm.attributes import set_committed_value
 
     ctx = managed_recovery
@@ -3370,6 +3438,9 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
     ctx.instance.spec_digest = await controllers.model_spec_digest(
         ctx.session, ctx.model
     )
+    decision = EngineValidation(mode="warn", warnings=["old configuration"])
+    ctx.instance.scheduler_validation_result = decision.model_copy(deep=True)
+    ctx.model.scheduler_validation = "strict"
     old_files = [
         ModelFile(
             id=wid,
@@ -3422,6 +3493,7 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
         ctx.session, ctx.model
     )
     if not edited:
+        assert ctx.instance.scheduler_validation_result == decision
         assert ctx.instance.model_files == old_files
         assert ctx.instance.resolved_path == '/models/primary-A'
         ctx.session.execute.assert_not_awaited()
@@ -3437,12 +3509,15 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
     assert ctx.instance.draft_model_download_progress is None
     assert ctx.instance.cache_config is None
     assert ctx.instance.model_config_snapshot is None
+    assert ctx.instance.scheduler_validation_result == EngineValidation(mode="strict")
+    assert EngineValidation.for_launch(ctx.instance).mode == "strict"
     cache_config.assert_awaited_once_with(
         ctx.session,
         ctx.model,
         worker=worker,
         spans_workers=True,
         backend_family=BackendEnum.VLLM,
+        validation=ctx.instance.scheduler_validation_result,
     )
     assert ctx.instance.model_files == []
     assert ctx.instance.draft_model_files == []

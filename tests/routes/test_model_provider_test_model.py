@@ -17,6 +17,7 @@ from gpustack.schemas.model_provider import (
     ModelProviderTypeEnum,
     OpenAIConfig,
     QwenConfig,
+    get_openai_output_token_limit,
     TestProviderModelInput,
 )
 
@@ -98,7 +99,10 @@ class TestModelOutputTokenParameter:
         ],
     )
     def test_model_family_selects_output_token_parameter(self, model_name, expected):
-        assert route_module._get_model_output_token_dict(model_name) == expected
+        config = OpenAIConfig(
+            type="openai", openaiCustomUrl="https://compatible.invalid/v1"
+        )
+        assert get_openai_output_token_limit(config, model_name, 16) == expected
 
     @pytest.mark.asyncio
     async def test_gpt_6_request_sends_max_completion_tokens(self, monkeypatch):
@@ -188,6 +192,39 @@ class TestThinkingRestrictedRetry:
 
 
 class TestProviderChatCompletionPaths:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "custom_url,token_field",
+        [
+            (None, "max_completion_tokens"),
+            ("https://api.openai.com/v1", "max_completion_tokens"),
+            ("https://openai-compatible.invalid/v1", "max_completion_tokens"),
+        ],
+    )
+    async def test_openai_probe_sends_the_endpoint_token_limit(
+        self, monkeypatch, custom_url, token_field
+    ):
+        def respond(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            if body.get(token_field) == 16:
+                return _ok()
+            return httpx.Response(
+                400,
+                json={
+                    "error": {"code": "unsupported_parameter", "param": "max_tokens"}
+                },
+            )
+
+        asked = _stub_upstream(monkeypatch, respond)
+        config = OpenAIConfig(type="openai", openaiCustomUrl=custom_url)
+        result = await _test_model(config, model_name="gpt-6.2-astra")
+
+        assert result.accessible is True, result.error_message
+        assert len(asked) == 1
+        assert asked[0]["json"].keys() & {"max_tokens", "max_completion_tokens"} == {
+            token_field
+        }
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("provider_type", "expected_path"),

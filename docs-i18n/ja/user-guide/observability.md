@@ -120,7 +120,9 @@ Tempo は定期クリーンアップで保持期間を過ぎたブロックを�
 
 保持ブロックの必要容量は、1 秒あたりに取り込むトレース件数に、トレース 1 件あたりのディスク上の平均ブロックサイズ（バイト単位）と保持秒数を掛けて見積もります。計算例として、毎秒 10 リクエスト、サンプリング率 100%、サンプリングしたリクエストあたりトレース 1 件、トレース 1 件あたりのブロックサイズを 1,000 バイトと仮定します。ブロックの容量は 1 日あたり約 864 MB、7 日間で約 6.05 GB です。仮に 50% の余裕を加えると約 9.1 GB です。実際の利用を代表するワークロードで、トレース 1 件あたりのブロックサイズと WAL、コンパクション、削除待ちのブロックのピーク使用量を計測し、必要容量と余裕を決めてください。
 
-デプロイの詳細画面にある `Request Tracing` タブでは、最初に直近 24 時間を検索します。トレースの表示には、組織のオーナーロールまたはプラットフォーム管理者権限が必要です。GPUStack はデプロイのメトリクスと同じモデルの参照範囲のルールを適用します。結果をページ単位で確認するか、GPUStack や Tempo に表示される Request ID または Trace ID をそのまま貼り付けて検索できます。ログのエクスポートを設定している場合は、リクエスト詳細から Request ID をコピーし、ログ基盤で検索してください。外部 Tempo を使う場合は、`GPUSTACK_TRACE_QUERY_URL` または `tracing.queryURL` でクエリーエンドポイントを設定します。
+デプロイの詳細画面にある `Request Tracing` タブでは、最初に直近 24 時間を検索します。トレースの表示には、組織のオーナーロールまたはプラットフォーム管理者権限が必要です。GPUStack はデプロイのメトリクスと同じモデルの参照範囲のルールを適用します。結果をページ単位で確認するか、GPUStack や Tempo に表示される Request ID または Trace ID をそのまま貼り付けて検索できます。すべてのターゲットが同じモデルを指すルートからの 503 レスポンスは、エンジンメトリクスのないエラーとしてここに表示されます。ログのエクスポートを設定している場合は、リクエスト詳細から Request ID をコピーし、ログ基盤で検索してください。外部 Tempo を使う場合は、`GPUSTACK_TRACE_QUERY_URL` または `tracing.queryURL` でクエリーエンドポイントを設定します。
+
+既定の**プラットフォームリクエスト**では、モデルの入口ごとに 1 行を表示します。フォールバックが発生すると、両方のモデルに記録が表示されることがあります。**ルーター呼び出し**または**エンジン呼び出し**を選ぶと、Prefill と Decode の個別の実行を含む下流の呼び出しを確認できます。プラットフォームとルーターでは HTTP ステータスで絞り込めます。HTTP 200 の受信後に切断されたストリームは、2xx と切断の両方に該当します。行を開くと、最終結果、再試行、エンジンの処理時間を確認できます。
 
 外部 Tempo を使用する場合、各 GPUStack 環境には専用の Tempo テナントまたは専用の Tempo インスタンスが必要です。その環境のトレースの書き込みとクエリはすべて同じテナントに転送してください。モデル ID は各 GPUStack 環境内で採番されるため、テナントを共有すると、別の環境で同じモデル ID を持つリクエストが表示されるおそれがあります。
 
@@ -161,7 +163,7 @@ Docker は GPUStack コンテナー内で Tempo と Alloy を実行します。T
 
 組み込み Higress ゲートウェイは、デフォルトで JSON 形式のアクセスログを書き込みます。形式を変えるには、Helm values の `higress-core.meshConfig.accessLogEncoding` と `higress-core.meshConfig.accessLogFormat` を設定します。
 
-Tempo と Alloy のイメージは `global.hub` を使用します。デフォルトは `docker.io` です。プライベートレジストリーへミラーリングする場合は、`grafana/tempo` と `grafana/alloy` のリポジトリーパスを維持してください。
+Tempo と Alloy のイメージは `global.hub` を使用します。デフォルトは `docker.io` です。プライベートレジストリーへミラーリングする場合は、`gpustack/mirrored-tempo` と `gpustack/mirrored-alloy` のリポジトリーパスを維持してください。
 
 チャートはサーバー Pod から独立して Tempo を実行し、デフォルトで `/var/tempo` に `emptyDir` をマウントします。Tempo Pod を置き換えると、このボリュームに保存したトレースは失われます。Pod の置き換え後もトレースを保持するには、リリースと同じ名前空間にある既存の PVC を `tracing.tempo.existingClaim` に指定します。ボリュームへの書き込みを UID またはグループ `10001` に許可してください。ブロックの保持期間を変更するには、`tracing.tempo.retention` を設定してリリースをアップグレードします。 保持期間が空または無効な場合は `168h` が使われます。
 
@@ -190,7 +192,9 @@ logging:
     - '\b1[3-9][0-9]{9}\b'
 ```
 
-ルールを適用するには、Docker コンテナーを再作成するか Helm リリースをアップグレードします。ログ基盤で `request_id` を使い、エクスポートされたレコードを確認してください。ルールは、GPUStack が管理する Alloy が新たにエクスポートするログに適用されます。元のレコードは `docker logs`、`kubectl logs`、またはランタイムのログファイルで参照できます。すでにエクスポートされたレコードやトレースはルールの対象外です。無効なルールによって Alloy のログエクスポートが止まる場合も、GPUStack はリクエストの処理を続けます。
+ルールを適用するには、Docker コンテナーを再作成するか Helm リリースをアップグレードします。ログ基盤で `request_id` を使い、エクスポートされたレコードを確認してください。ルールは、GPUStack が管理する Alloy が新たにエクスポートするログに適用されます。元のレコードは `docker logs`、`kubectl logs`、またはランタイムのログファイルで参照できます。すでにエクスポートされたレコードやトレースはルールの対象外です。
+
+Docker のログエクスポートでは、不正な形式の `GPUSTACK_LOG_REDACT_PATTERNS` があると、GPUStack のサービスが起動する前にプリラン処理が終了するため、コンテナーは起動を完了できません。値は有効な JSON 配列で、各要素は空でない文字列である必要があります。コンテナーログには `Failed to pre-check the configuration: GPUSTACK_LOG_REDACT_PATTERNS must be a JSON array of strings` と表示されるか、問題のある要素が `GPUSTACK_LOG_REDACT_PATTERNS[<index>] must be a non-empty RE2 expression` と示されます。JSON または示された要素を修正してから、コンテナーを再作成してください。このプリランチェックでは空でない RE2 式のコンパイルまでは行いません。そのため、Alloy がコンパイルできない式では、GPUStack がリクエストの処理を続けていてもログのエクスポートが停止する場合があります。
 
 ### リクエストの検索 { #look-up-a-request }
 
@@ -227,6 +231,23 @@ logging:
 !!! tip "PD のエンジンログを探す"
 
     SGLang Mooncake では、`request_id` で両方のエンジンログを検索し、`pd_attempt_id` でディスパッチ試行を区別します。vLLM NIXL では、`request_id` で入口のログを見つけ、その `pd_coordinator_id` で両方のエンジンログを検索します。入口のログにこのフィールドがない場合は、リクエスト時刻とインスタンスで Prefill のログを絞り込み、該当するレコードの `pd_coordinator_id` をコピーします。
+
+### システムヘルスとエクスポートログの検索 { #system-health-and-exported-log-queries }
+
+プラットフォーム管理者は、GPUStack の REST API、組み込みの[アシスタント](assistant.md)、または [MCP サーバー](../integrations/mcp-server.md)を通じて、コントロールプレーンの健全性確認およびエクスポート済み Loki ログの検索を直接実行できます。
+
+- **コントロールプレーンの健全性**（`GET /v2/system/health`、`inspect_system_health` ツール）：データベースプローブのレイテンシー、Event Bus サブスクライバーキューの飽和度、異常なワーカーとモデルインスタンス、およびログエクスポート・ログ検索・トレース・トレース検索の設定状態を返します。ログ検索バックエンドがなくても動作します。
+- **エクスポート済みシステムログ**（`GET /v2/system/logs`、`query_system_logs` ツール）：範囲制限付きの構造化フィルター（`service`：`all`、`gpustack.server`、`gpustack.worker`、`higress`、または `gpustack.engine`、最小重大度 `severity`（`ERROR`、`WARNING` または `INFO`）、`request_id`、`trace_id`、`worker_id`、`model_id`、`model_instance_id`、`keyword`、時間範囲は最大 24 時間・デフォルト `15m`、`limit` は最大 100）を使用して Loki からエクスポート済みログを検索します。返される診断テキスト内に認証情報が含まれる場合はマスクされます。
+
+`/v2/system/logs` と `query_system_logs` を有効にするには、GPUStack サーバーで Loki のベース URL を設定します。
+
+- `--log-query-url` / `GPUSTACK_LOG_QUERY_URL`：Loki の HTTP(S) ベース URL（例：`https://loki.example.com:3100`）。
+- `GPUSTACK_LOG_QUERY_AUTHORIZATION`：認証が必要な HTTPS Loki エンドポイント用の任意の `Authorization` ヘッダー値。
+- `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE`：HTTPS Loki エンドポイント用の任意のカスタム CA バンドルのパス。
+
+`GPUSTACK_LOG_QUERY_AUTHORIZATION` および `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE` は、いずれも `https://` の `GPUSTACK_LOG_QUERY_URL` を必要とします。
+
+CLI フラグは環境変数よりも優先され、環境変数は YAML よりも優先されます。上書きで Loki のスキーム、ホスト、ポートのいずれかが変わる場合は、引き継いだ認証ヘッダーと CA ファイルのパスを同じ設定元で再指定するか、明示的に空にしてください。そうしないとサーバーは起動しません。認証が必要な接続先に切り替える場合は、URL と認証情報を環境変数で一緒に指定してください。
 
 ## 以前の Compose 構成からの移行 { #migration-from-older-compose-setups }
 
@@ -351,6 +372,11 @@ curl http://<gpustack_server_host>:<gpustack_server_port>/v2/metrics/default-con
 | gpustack:model_instance_status | Gauge | 各モデルインスタンスの状態（state ラベル付き）。 |
 | gpustack:model_instance_restart_count | Gauge | モデルインスタンスの再起動回数。 |
 | gpustack:model_instance_latest_restart_time | Gauge | モデルインスタンスの最終再起動時刻（Unix タイムスタンプ、秒）。 |
+| gpustack:server_gc_full_duration_seconds    | Histogram | サーバーでのフル GC（第 2 世代）の所要時間（秒）。 |
+
+大規模なクラスターでは、フル GC の頻発により API リクエストが遅延することがあります。サーバーのメトリクスを有効にすると、`100 * rate(gpustack:server_gc_full_duration_seconds_sum[15m])` で各サーバーがフル GC に費やす時間の割合（%）を推定できます。リクエストの遅延やプロセスの常駐メモリ使用量（RSS）と比較してください。
+
+デフォルトでは、サーバーは Python の GC しきい値を維持します。フル GC の頻度を下げた場合の効果を確認するには、サーバーで [`GPUSTACK_SERVER_GC_THRESHOLD2=500`](../environment-variables.md#server-garbage-collection) を設定し、再起動します。`threshold2` の末尾の `2` は Python で最も古い世代を示します。しきい値の単位は第 1 世代の GC の回数です。フル GC を実行するかどうかは、[Python の他の条件](https://docs.python.org/3.11/library/gc.html#gc.set_threshold)にも左右されます。ワーカーの設定は変わりません。しきい値を高くすると、到達不能なオブジェクトが長く残り、メモリ使用量が増えることがあります。1 回の GC の所要時間に上限は設けられません。元に戻すには環境変数を削除し、サーバーを再起動します。
 
 ### イベントバスのメトリクス { #event-bus-metrics }
 

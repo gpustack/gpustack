@@ -12,8 +12,28 @@ from gpustack.api.exceptions import BadRequestException, register_handlers
 from gpustack.routes import models
 from gpustack.routes import models as models_routes
 from gpustack.routes.models import _validate_categories_update
-from gpustack.schemas.models import Model, ModelUpdate, ModelCreate, SourceEnum
+from gpustack.schemas.models import (
+    BackendEnum,
+    LoraListEntry,
+    Model,
+    ModelUpdate,
+    ModelCreate,
+    RequestPriorityModeEnum,
+    SourceEnum,
+)
 from gpustack.server.deps import get_session, get_tenant_context
+
+
+@pytest.fixture(autouse=True)
+def no_seeded_run_commands(monkeypatch):
+    """The commands the backend versions seed are a database read; here the
+    deployment's own words are all the gateway reads, as where none is
+    loaded."""
+
+    async def none(session, model, owner_principal_id=None, *, cached=True):
+        return {}
+
+    monkeypatch.setattr(models_routes, "load_model_backend_seeds", none)
 
 
 @pytest.mark.asyncio
@@ -73,6 +93,249 @@ def _payload(categories) -> dict:
 
 def _stored(categories) -> Model:
     return Model(id=1, name="m", categories=categories)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "adapter",
+    [
+        {"local_path": "/models/base", "lora_repo_name": "/models/adapter"},
+        {"lora_repo_name": "/models/base"},
+        {"local_path": "/models/base/"},
+    ],
+)
+async def test_local_lora_cannot_use_base_directory(adapter):
+    model = ModelCreate(
+        name="base",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/base",
+        backend="vLLM",
+        lora_list=[LoraListEntry(lora_name="v5", source="local_path", **adapter)],
+    )
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), model)
+    assert "v5" in error.value.message
+    assert "different local path" in error.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("as_dict", [False, True])
+async def test_local_lora_checks_stored_adapters_on_base_path_update(as_dict):
+    adapter = LoraListEntry(
+        lora_name="base:v5", source="local_path", local_path="/models/v5"
+    )
+    stored = Model(
+        id=1,
+        name="base",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/base",
+        backend="vLLM",
+        lora_list=[adapter.model_dump() if as_dict else adapter],
+    )
+    update = ModelUpdate(name="base", source="local_path", local_path="/models/v5")
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), update, stored=stored)
+    assert "different local path" in error.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source,repo_field,file_field",
+    [
+        ("huggingface", "huggingface_repo_id", "huggingface_filename"),
+        ("model_scope", "model_scope_model_id", "model_scope_file_path"),
+    ],
+)
+@pytest.mark.parametrize(
+    "base_file,adapter_file,conflict",
+    [
+        ("base.safetensors", "base.safetensors", True),
+        ("base.safetensors", "adapter.safetensors", False),
+        (None, "", True),
+        ("", None, True),
+        (None, "adapter.safetensors", False),
+    ],
+)
+async def test_remote_lora_must_use_different_source(
+    source, repo_field, file_field, base_file, adapter_file, conflict
+):
+    model = ModelCreate(
+        name="base",
+        source=source,
+        backend="vLLM",
+        lora_list=[
+            {
+                "lora_name": "v5",
+                "source": source,
+                "lora_repo_name": "org/model",
+                file_field: adapter_file,
+            }
+        ],
+        **{repo_field: "org/model", file_field: base_file},
+    )
+    if conflict:
+        with pytest.raises(BadRequestException) as error:
+            await models.validate_model_in(MagicMock(), model)
+        assert "different source" in error.value.message
+    else:
+        await models.validate_model_in(MagicMock(), model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("update", [False, True], ids=["create", "update"])
+@pytest.mark.parametrize(
+    "base,adapter_source,message",
+    [
+        (
+            {"source": "local_path", "local_path": "/models/base"},
+            "unknown",
+            "Unsupported LoRA source: unknown",
+        ),
+        (
+            {"source": "huggingface", "huggingface_repo_id": "org/base"},
+            "local_path",
+            "is required for local_path LoRA entries",
+        ),
+        (
+            {"source": "model_scope", "model_scope_model_id": "org/base"},
+            "local_path",
+            "is required for local_path LoRA entries",
+        ),
+    ],
+    ids=["unknown-source", "hf-missing-local-path", "ms-missing-local-path"],
+)
+async def test_invalid_lora_source_returns_400(base, adapter_source, message, update):
+    model = ModelCreate(
+        name="base",
+        backend="vLLM",
+        lora_list=[LoraListEntry(lora_name="adapter", source=adapter_source)],
+        **base,
+    )
+    if update:
+        stored = Model(id=1, **model.model_dump())
+        incoming = ModelUpdate(name=model.name, replicas=2, **base)
+    else:
+        stored = None
+        incoming = model
+
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), incoming, stored=stored)
+
+    assert error.value.status_code == 400
+    assert message in error.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_source", ["unknown", "local_path"])
+@pytest.mark.parametrize(
+    "backend,declared_family,supports_lora",
+    [
+        ("Custom", None, False),
+        ("independent", None, False),
+        ("VoxBox", None, False),
+        ("vllm", None, True),
+        ("sglang", None, True),
+        ("mindie", None, True),
+        ("custom-vllm", BackendEnum.VLLM, True),
+        ("custom-sglang", BackendEnum.SGLANG, True),
+    ],
+)
+async def test_sparse_replica_update_validates_lora_by_backend_family(
+    backend, declared_family, supports_lora, adapter_source
+):
+    base = {"name": "base", "source": "huggingface", "huggingface_repo_id": "org/base"}
+    adapter = LoraListEntry(lora_name="base:adapter", source=adapter_source)
+    stored = Model(id=1, backend=backend, lora_list=[adapter], **base)
+    incoming = ModelUpdate(replicas=2, **base)
+    backend_families = {backend: declared_family} if declared_family else {}
+
+    if supports_lora:
+        with pytest.raises(BadRequestException) as error:
+            await models.validate_model_in(
+                MagicMock(), incoming, stored=stored, backend_families=backend_families
+            )
+        assert error.value.status_code == 400
+        assert "LoRA" in error.value.message
+    else:
+        await models.validate_model_in(
+            MagicMock(), incoming, stored=stored, backend_families=backend_families
+        )
+        assert "lora_list" not in incoming.model_fields_set
+        assert stored.lora_list == [adapter]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"replicas": 1},
+        {"local_path": "/models/base/"},
+        {
+            "lora_list": [
+                {
+                    "lora_name": "new",
+                    "source": "local_path",
+                    "local_path": "/models/base",
+                }
+            ]
+        },
+    ],
+    ids=["start", "base-path", "adapter"],
+)
+async def test_manual_stop_requires_unchanged_legacy_lora_config(change):
+    stored = Model(
+        id=1,
+        name="base",
+        source="local_path",
+        local_path="/models/base",
+        backend="vLLM",
+        replicas=0 if change.get("replicas") else 1,
+        lora_list=[
+            LoraListEntry(
+                lora_name="base:adapter", source="local_path", local_path="/models/base"
+            )
+        ],
+    )
+    payload = {
+        "name": "base",
+        "source": "local_path",
+        "local_path": "/models/base",
+        "replicas": 0,
+        "pd_plan_commit": None,
+    }
+    incoming = ModelUpdate.model_validate(payload | change)
+
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), incoming, stored=stored)
+
+    assert "different local path" in error.value.message
+
+
+@pytest.mark.asyncio
+async def test_local_lora_uses_explicit_adapter_path_and_ignores_remote_paths():
+    model = ModelUpdate(
+        name="base",
+        source="local_path",
+        local_path="/models/base",
+        backend="vLLM",
+        lora_list=[
+            LoraListEntry(
+                lora_name="v5",
+                source="local_path",
+                local_path="/models/v5",
+                lora_repo_name="/models/base",
+            ),
+            LoraListEntry(
+                lora_name="remote",
+                source="huggingface",
+                local_path="/models/base",
+                lora_repo_name="org/adapter",
+            ),
+        ],
+    )
+    await models.validate_model_in(MagicMock(), model)
+    assert model.lora_list[0].local_path == "/models/v5"
+    assert model.lora_list[0].lora_name == "base:v5"
 
 
 @pytest.mark.parametrize(
@@ -638,3 +901,121 @@ async def test_stored_count_only_gpu_selector_allows_sparse_updates_and_rejects_
     with pytest.raises(BadRequestException) as exc_info:
         await models.validate_model_in(MagicMock(), changed, stored=stored)
     assert "gpu_selector.gpu_ids" in exc_info.value.message
+
+
+def _priority_spec(**values) -> dict:
+    return {
+        "name": "prio",
+        "source": "huggingface",
+        "huggingface_repo_id": "org/moe",
+        **values,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend, parameters, mode",
+    [
+        # vLLM reads the lower value as the more urgent one, SGLang the higher.
+        ("vLLM", ["--scheduling-policy", "priority"], "INCREASE"),
+        ("SGLang", ["--enable-priority-scheduling"], "DECREASE"),
+        # No translation exists for an engine the gateway cannot name.
+        ("custom", [], "AUTO"),
+        # An inverted SGLang reads a priority the other way round: AUTO
+        # follows it, the direction it does not read is refused.
+        ("SGLang", ["--schedule-low-priority-values-first"], "INCREASE"),
+    ],
+)
+async def test_a_request_priority_mode_no_parameter_would_put_right_is_rejected(
+    monkeypatch, backend, parameters, mode
+):
+    monkeypatch.setattr(models, "validate_pd_config", AsyncMock())
+    model = ModelCreate(
+        backend=backend,
+        backend_parameters=parameters,
+        request_priority_mode=mode,
+        **{k: v for k, v in _priority_spec().items()},
+    )
+
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), model)
+    assert "request_priority_mode" in error.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend, mode",
+    [
+        ("vLLM", "AUTO"),
+        ("vLLM", "DECREASE"),
+        ("SGLang", "AUTO"),
+        ("SGLang", "INCREASE"),
+        # OFF translates nothing, so it fits every engine.
+        ("vLLM", "OFF"),
+        ("custom", "OFF"),
+    ],
+)
+async def test_a_request_priority_mode_the_engine_reads_is_accepted(
+    monkeypatch, backend, mode
+):
+    """Accepted though the engine is not started on priority scheduling yet:
+    that parameter is the operator's to add afterwards, and the gateway says
+    so in its log rather than the request being refused."""
+    monkeypatch.setattr(models, "validate_pd_config", AsyncMock())
+    model = ModelCreate(
+        backend=backend,
+        request_priority_mode=mode,
+        **{k: v for k, v in _priority_spec().items()},
+    )
+
+    await models.validate_model_in(MagicMock(), model)
+
+
+@pytest.mark.asyncio
+async def test_a_sparse_update_is_judged_against_the_stored_mode(monkeypatch):
+    """An update that omits the mode inherits the stored one, so what it does
+    change -- here, the engine's direction -- is judged against that."""
+    monkeypatch.setattr(models, "validate_pd_config", AsyncMock())
+    inverted = _priority_spec(
+        backend_parameters=["--schedule-low-priority-values-first"]
+    )
+
+    async def judged(mode):
+        stored = Model(
+            id=1,
+            backend="SGLang",
+            request_priority_mode=mode,
+            **_priority_spec(),
+        )
+        await models.validate_model_in(
+            MagicMock(), ModelUpdate.model_validate(inverted), stored=stored
+        )
+
+    # INCREASE stored: the update makes the engine read the other way.
+    with pytest.raises(BadRequestException):
+        await judged(RequestPriorityModeEnum.INCREASE)
+    # AUTO stored: it follows the engine, so the update is fine.
+    await judged(RequestPriorityModeEnum.AUTO)
+
+    left_alone = ModelUpdate.model_validate(
+        {**inverted, "request_priority_mode": "OFF"}
+    )
+    await models.validate_model_in(MagicMock(), left_alone, stored=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend, mode", [("vLLM", "AUTO"), ("SGLang", "AUTO")])
+async def test_the_seeded_commands_are_read_in_the_callers_scope_with_families_preloaded(
+    monkeypatch, backend, mode
+):
+    """The import path preloads the backend families, which used to leave the
+    owner unresolved for the seeded commands' scope; a priority deployment
+    must validate there as it does on the plain path."""
+    monkeypatch.setattr(models, "validate_pd_config", AsyncMock())
+    model = ModelCreate(
+        backend=backend,
+        request_priority_mode=mode,
+        **{k: v for k, v in _priority_spec().items()},
+    )
+
+    await models.validate_model_in(MagicMock(), model, backend_families={})

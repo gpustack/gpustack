@@ -6,7 +6,7 @@ from fastapi import APIRouter
 from gpustack.api.tenant import assert_cluster_visible, assert_resource_visible
 from gpustack.schemas.cache_services import CacheService
 from gpustack.schemas.clusters import Cluster
-from gpustack.schemas.common import PaginatedList, Pagination
+from gpustack.schemas.common import DatabaseId, PaginatedList, Pagination
 from gpustack.schemas.models import Model, shared_cache_service_ids_by_role
 from gpustack.schemas.pd_mode_resolution import (
     PDDeploymentResolution,
@@ -27,6 +27,9 @@ from gpustack.server.pd.mode_resolver import (
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.server.pd.plan_commit import pd_commit_context
 from gpustack.validation.pd.common import effective_model_spec
+from gpustack.validation.volume_mounts import (
+    apply_pd_resolution_volume_mount_validation,
+)
 
 router = APIRouter()
 recipe_router = APIRouter()
@@ -96,6 +99,12 @@ async def resolve_pd_deployment(
         owner_principal_id=owner_id,
         cluster_id=cluster_id,
         **resolve_options,
+    )
+    apply_pd_resolution_volume_mount_validation(
+        resolution,
+        deployment,
+        cluster=cluster,
+        require_cluster=True,
     )
     resolution.can_commit = resolution_can_commit(resolution)
     if resolution.can_commit:
@@ -167,7 +176,7 @@ async def list_pd_modes(
 async def resolve(
     session: SessionDep,
     ctx: TenantContextDep,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
     backend: Optional[str] = None,
     vendor: Optional[str] = None,
 ):

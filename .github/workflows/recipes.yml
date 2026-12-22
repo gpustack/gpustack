@@ -1,0 +1,53 @@
+name: Deployment recipes
+
+on:
+  pull_request:
+    paths:
+      - 'recipes/**'
+      - 'hack/recipes/**'
+      - 'hack/import_recipes.py'
+      - 'hack/build-recipes.sh'
+      - 'gpustack/assets/model-recipes.yaml'
+      - 'gpustack/assets/model-catalog*.yaml'
+      - 'tests/hack/test_maintained_recipes.py'
+      - '.github/workflows/recipes.yml'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHON_VERSION: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Cache uv dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-${{ hashFiles('**/uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-${{ env.PYTHON_VERSION }}-
+      - name: Install dependencies
+        run: |
+          command -v uv >/dev/null 2>&1 || pip install uv
+          uv sync --locked
+      - name: Check the packaged recipes and editor schema
+        run: |
+          make build-recipes
+          git ls-files --error-unmatch recipes/schema.json gpustack/assets/model-recipes.yaml
+          git diff --exit-code -- recipes/schema.json gpustack/assets/model-recipes.yaml
+      - name: Check Runner compatibility and render both catalogs
+        run: uv run --locked pytest tests/hack/test_maintained_recipes.py

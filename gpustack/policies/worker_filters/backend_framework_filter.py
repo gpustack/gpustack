@@ -35,6 +35,7 @@ class BackendFrameworkFilter(WorkerFilter):
         self.model = model
         self.backend_name = get_backend(model)
         self._accelerator_free = accelerator_free
+        self.runner_overrides: Optional[List[RunnerOverrideEntry]] = None
 
     def _get_gpu_query_conditions(
         self, worker: Worker
@@ -240,6 +241,7 @@ class BackendFrameworkFilter(WorkerFilter):
         async with async_session() as session:
             inference_backends = await InferenceBackend.all(session)
             overrides = await RunnerOverrideEntry.all(session)
+        self.runner_overrides = overrides
 
         filtered_workers = []
         filtered_messages = []

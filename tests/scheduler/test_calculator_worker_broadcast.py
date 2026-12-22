@@ -20,7 +20,7 @@ from gpustack.schemas.models import (
     SourceEnum,
     role_effective_model,
 )
-from gpustack.scheduler import calculator, evaluator
+from gpustack.scheduler import calculator, evaluator, scheduler
 from gpustack.schemas.model_evaluations import ModelEvaluationResult
 from gpustack.scheduler.calculator import read_local_path_file_from_workers
 from gpustack.scheduler.evaluator import evaluate_model_metadata
@@ -555,3 +555,27 @@ async def test_worker_path_check_failure_is_not_cached_as_model_incompatibility(
     assert recovered.compatible and not recovered.error
     assert cached is recovered
     assert probe.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_automatic_placement_checks_local_path_on_each_worker():
+    from gpustack.policies.worker_filters.local_path_filter import reuse_path_checks
+
+    model = make_local_path_model()
+    model.backend = BackendEnum.VLLM
+    workers = [SimpleNamespace(name=name) for name in ("present", "absent")]
+    probe = AsyncMock(
+        side_effect=[
+            FileExistsResponse(exists=found, path=model.local_path)
+            for found in (True, False, True, True)
+        ]
+    )
+    with patch.object(evaluator.WorkerFilesystemClient, "path_exists", probe):
+        with reuse_path_checks():
+            for _ in range(2):
+                filters = scheduler.placement_worker_filters(model, None)
+                rule = next(f for f in filters if isinstance(f, LocalPathFilter))
+                selected, _ = await rule.filter(workers)
+                assert selected == workers[:1]
+        assert probe.await_count == 2
+        assert (await rule.filter(workers))[0] == workers

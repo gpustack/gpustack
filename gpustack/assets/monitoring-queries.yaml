@@ -669,6 +669,7 @@ charts:
     - model_resource
     - worker_resource
     - gpu_resource
+    - cluster_resource
   gpu.memory:
     description: GPU memory usage and utilization
     metrics:
@@ -678,6 +679,7 @@ charts:
     - model_resource
     - worker_resource
     - gpu_resource
+    - cluster_resource
     derived_in_ui: Usage percent = used / total * 100, paired by device and timestamp. Device pages retain separate
       Used/Total series.
   gpu.power:
@@ -703,6 +705,7 @@ charts:
     apis:
     - model_resource
     - worker_resource
+    - cluster_resource
   worker.memory:
     description: Host memory
     metrics:
@@ -711,6 +714,7 @@ charts:
     apis:
     - model_resource
     - worker_resource
+    - cluster_resource
   worker.filesystem:
     description: Filesystem capacity utilization
     metrics:

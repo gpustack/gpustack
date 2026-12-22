@@ -35,7 +35,8 @@ hack/             the scripts behind every make target
 
 ## Code style
 
-Formatting and linting are enforced by pre-commit; run `make lint` before you finish.
+Formatting and linting are enforced by pre-commit; run `make lint` before you finish
+(or `make lint-changed` during iteration to check only changed files).
 
 - **black**, line length 88, `skip-string-normalization = true`. Do not convert `'…'` to
   `"…"` (or back) as a side effect — leave existing quoting alone.
@@ -100,8 +101,9 @@ Rules:
 
 ## Tests
 
-- `make test` (i.e. `uv run pytest`). `tests/` mirrors the `gpustack/` package layout;
-  put a new test next to its module's mirror directory.
+- `make test` (i.e. `uv run pytest`), or `make test-changed` to run only tests mapped
+  from changed files. `tests/` mirrors the `gpustack/` package layout; put a new test
+  next to its module's mirror directory.
 - Async tests use `@pytest.mark.asyncio` explicitly — there is no `asyncio_mode = auto`.
 - Root `conftest.py` provides module-scoped `temp_dir` and `config` fixtures (the latter
   calls `set_global_config`); `tests/conftest.py` puts the repo root first on `sys.path`
@@ -151,6 +153,8 @@ Rules:
   when the keyword directly precedes an issue reference.
 - Open an issue first for a large feature or a complex bug fix; small fixes can go
   straight to a PR (`docs/contributing.md`).
+- When creating an issue, set its type using GitHub's **Issue Type** field.
+  Do not use labels such as `bug` or `enhancement` to indicate the issue type.
 - Target `main`. Backports to `v*-dev` happen by labelling a merged PR
   `backport/<branch>`.
 - PR description: what changed, why, how it was verified. Call out schema migrations,

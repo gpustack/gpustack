@@ -20,7 +20,12 @@ from gpustack.schemas.models import (
     PDRevisionStatus,
 )
 from gpustack.schemas.pd_mode_resolution import PDDeploymentPlan
-from gpustack.schemas.model_revisions import ModelRevision
+from gpustack.schemas.model_revisions import ModelRevision, ModelRollbackPreview
+from gpustack.schemas.deployment_document import (
+    DeploymentChange,
+    deployment_config_view,
+)
+from gpustack.validation.scheduler import server_validation
 
 # An explicit projection keeps new runtime fields out of saved configuration.
 REVISION_FIELDS = (
@@ -41,11 +46,14 @@ REVISION_FIELDS = (
     "backend",
     "backend_version",
     "backend_parameters",
+    "scheduler_validation",
     "image_name",
     "run_command",
     "native_anthropic_api",
     "generic_proxy",
+    "request_priority_mode",
     "env",
+    "volume_mounts",
     "restart_on_error",
     "extended_kv_cache",
     "speculative_config",
@@ -72,15 +80,90 @@ def deployment_spec(model: ModelBase) -> Dict[str, Any]:
 def _normalize_spec(
     data: Dict[str, Any], model_name: str, inherited: bool = False
 ) -> None:
-    for field in ("worker_selector", "env", "backend_parameters", "lora_list", "roles"):
+    for field in (
+        "worker_selector",
+        "env",
+        "volume_mounts",
+        "backend_parameters",
+        "lora_list",
+        "roles",
+    ):
         if not inherited and field in data and not data[field]:
             data[field] = None
+    gpu_selector = data.get("gpu_selector")
+    if isinstance(gpu_selector, dict) and not gpu_selector.get("label_selector"):
+        gpu_selector["label_selector"] = None
     for adapter in data.get("lora_list") or []:
         adapter.pop("path", None)
         adapter.pop("model_file_id", None)
         adapter["lora_name"] = adapter["lora_name"].removeprefix(f"{model_name}:")
     for role in data.get("roles") or []:
         _normalize_spec(role, model_name, inherited=True)
+
+
+def rollback_spec(current: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, Any]:
+    # Absent fields carry no historical value; preserve their live configuration,
+    # except volume_mounts which historical snapshots omitted before it existed.
+    # Defaulting missing volume_mounts to None prevents live deployment mounts
+    # from leaking onto restored roles and aligns preview diffs with current specs.
+    desired = {
+        **current,
+        **{field: spec[field] for field in REVISION_FIELDS if field in spec},
+    }
+    if "volume_mounts" not in spec:
+        desired["volume_mounts"] = None
+    # Match preserve_validation_preferences without validating historical
+    # snapshots or changing the stored revision during preview.
+    locked = server_validation() is not None
+    if locked:
+        desired["scheduler_validation"] = current.get("scheduler_validation")
+    if isinstance(spec.get("roles"), list):
+        previous = {
+            role["name"]: role.get("scheduler_validation")
+            for role in current.get("roles") or []
+        }
+        desired["roles"] = deepcopy(spec["roles"])
+        for role in desired["roles"]:
+            if not isinstance(role, dict):
+                continue
+            name = role.get("name")
+            if isinstance(name, str) and (locked or "scheduler_validation" not in role):
+                role["scheduler_validation"] = previous.get(name)
+            if "volume_mounts" not in role:
+                role["volume_mounts"] = None
+    return desired
+
+
+def build_rollback_preview(
+    model: ModelBase,
+    latest: ModelRevision,
+    target: ModelRevision,
+    status: Optional[PDRevisionStatus],
+) -> ModelRollbackPreview:
+    """Compare saved deployment inputs and frozen plans without writing history."""
+    current = deployment_spec(model)
+    desired = rollback_spec(current, target.spec)
+    changes = [
+        DeploymentChange(
+            field=field, current=current.get(field), desired=desired.get(field)
+        )
+        for field in REVISION_FIELDS
+        if current.get(field) != desired.get(field)
+    ]
+    plan_changed = latest.plan != target.plan
+    return ModelRollbackPreview(
+        current_revision=latest.revision,
+        target_revision=target.revision,
+        running_revision=status.running_revision if status else None,
+        apply_target_revision=status.target_revision if status else None,
+        current=deployment_config_view(current),
+        desired=deployment_config_view(desired),
+        changes=changes,
+        changed=bool(changes) or plan_changed,
+        plan_changed=plan_changed,
+        current_plan=public_pd_plan(latest.plan),
+        target_plan=public_pd_plan(target.plan),
+    )
 
 
 async def lock_model(session: AsyncSession, ctx: TenantContext, model_id: int) -> Model:
@@ -133,6 +216,7 @@ _NON_EXECUTION_FIELDS = frozenset(
         "native_anthropic_api",
         "generic_proxy",
         "scaling_schedule",
+        "scheduler_validation",
     }
 )
 
@@ -142,11 +226,22 @@ def execution_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
     executable = {
         key: value for key, value in spec.items() if key not in _NON_EXECUTION_FIELDS
     }
+    if not executable.get("volume_mounts"):
+        executable.pop("volume_mounts", None)
     if spec.get("roles"):
-        executable["roles"] = [
-            {key: value for key, value in role.items() if key != "replicas"}
-            for role in spec["roles"]
-        ]
+        roles = []
+        for role in spec["roles"]:
+            entry = {
+                key: value
+                for key, value in role.items()
+                if key not in ("replicas", "scheduler_validation")
+            }
+            # Historical snapshots omit volume_mounts; treat missing and None
+            # identically while preserving an explicit empty list [] override.
+            if entry.get("volume_mounts") is None:
+                entry.pop("volume_mounts", None)
+            roles.append(entry)
+        executable["roles"] = roles
     return executable
 
 
