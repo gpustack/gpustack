@@ -1497,13 +1497,11 @@ class InferenceServer(ABC):
     def _get_primary_gpu_device(self) -> Optional[object]:
         """Get the first GPU device this workload runs on.
 
-        Falls back to the worker's first GPU for CPU-only roles, matching the
-        device information used when resolving the serving runtime.
+        Falls back to the worker's first GPU when the instance has no selected
+        devices, matching the device information used when resolving the
+        serving runtime.
         """
-        try:
-            devices = self._get_selected_gpu_devices()
-        except AttributeError:
-            devices = []
+        devices = self._get_selected_gpu_devices()
         if devices:
             return devices[0]
         worker = getattr(self, "_worker", None)

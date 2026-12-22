@@ -844,7 +844,7 @@ def _custom_env_server(
         ifname=worker_ifname,
         status=SimpleNamespace(gpu_devices=gpu_devices),
     )
-    backend._should_disable_cuda_compat = lambda: False
+    backend._cuda_compat_policy = lambda: None
     backend._pd_injection_resolved = False
     backend._pd_injection_cache = None
     return backend

@@ -3941,6 +3941,18 @@ def test_cuda_compat_policy_skips_accelerator_free_roles(monkeypatch, role):
     assert server._cuda_compat_policy() is None
 
 
+def test_primary_gpu_device_surfaces_selected_device_failures():
+    """An internal error resolving the instance's devices must surface rather
+    than silently falling back to a worker-wide GPU."""
+    server = _StubServer.__new__(_StubServer)
+    server._model_instance = types.SimpleNamespace(id=4)
+    server._worker = types.SimpleNamespace(
+        id=1, status=types.SimpleNamespace(gpu_devices=[])
+    )
+    with pytest.raises(AttributeError):
+        server._get_primary_gpu_device()
+
+
 @pytest.mark.parametrize(
     "host_major,host_cuda_major,drop_older,compat_version,expect_removed",
     [
@@ -7643,7 +7655,7 @@ def test_community_sglang_start_preserves_version_image_and_command(
     server._get_selected_gpu_devices = lambda: []
     server._create_workload = Mock()
     server._update_model_instance = Mock()
-    monkeypatch.setattr(server, "_should_disable_cuda_compat", lambda: False)
+    monkeypatch.setattr(server, "_cuda_compat_policy", lambda: None)
 
     server._backend_family = BackendEnum.SGLANG
     if managed:
@@ -7711,7 +7723,7 @@ def _configured_video_storage_env(
     )
     server._model_instance = types.SimpleNamespace(id=4)
     server._config = types.SimpleNamespace(data_dir=str(tmp_path))
-    server._should_disable_cuda_compat = lambda: False
+    server._cuda_compat_policy = lambda: None
     return server._get_configured_env()
 
 
@@ -7824,7 +7836,7 @@ def test_sglang_inherits_shared_ascend_and_distributed_env(monkeypatch, is_distr
         ifname="eth0",
         status=types.SimpleNamespace(gpu_devices=[ascend_device]),
     )
-    server._should_disable_cuda_compat = lambda: False
+    server._cuda_compat_policy = lambda: None
     server._pd_injection_resolved = False
     server._pd_injection_cache = None
 
