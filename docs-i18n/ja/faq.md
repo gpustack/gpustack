@@ -28,7 +28,7 @@ GPUStack は NVIDIA、AMD、Ascend NPU、Hygon DCU、Moore Threads、Iluvatar、
 
     関連ドキュメント：
 
-    **vLLM**：[分散推論とサービング](https://docs.vllm.ai/en/latest/serving/distributed_serving.html)
+    **vLLM**：[分散推論とサービング](https://docs.vllm.ai/en/latest/serving/parallelism_scaling/)
 
     **SGLang**：[複数ノードへのデプロイ](https://docs.sglang.io/references/multi_node_deployment/multi_node_index.html)
 
