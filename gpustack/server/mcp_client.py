@@ -652,7 +652,7 @@ async def discover_tools(
         cached = await _cache_get(key)
         if cached is not None:
             return cached
-    async with _cache_lock_for(key):
+    async with await _cache_lock_for(key):
         if use_cache:
             cached = await _cache_get(key)
             if cached is not None:
