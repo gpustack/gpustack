@@ -121,6 +121,11 @@
       # One listener, serving both the registry and its health endpoint:
       # a role with nothing to scrape holds no metrics port.
       ports: [port]
+      # The coordinator holds no accelerator state and runs without device
+      # mounts; disabling PyTorch backend autoload prevents device plugins
+      # (such as torch_npu in CANN images) from initializing on import.
+      env:
+        TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
       run_command: "lmcache coordinator --host {{host}} --port {{port}}"
       health_check:
         scheme: http
