@@ -114,7 +114,6 @@ from gpustack.utils.model_instance_workers import (
     get_model_instance_worker_match,
     get_model_instance_workloads,
     inference_proxy_unavailable,
-    maintenance_inference_path_unavailable,
     managed_worker_observed_ready,
     workload_topology,
     model_instance_legacy_stop,
@@ -2873,7 +2872,7 @@ def _legacy_readiness_override(instance, worker, reported_state) -> dict:
     # the primary can confirm that the inference endpoint is serving.
     if worker.id != instance.worker_id or instance.draining_since is not None:
         return {"state": instance.state, "state_message": instance.state_message}
-    if maintenance_inference_path_unavailable(worker):
+    if inference_proxy_unavailable(worker):
         if instance.state == ModelInstanceStateEnum.ERROR:
             return {"state": instance.state, "state_message": instance.state_message}
         return {
