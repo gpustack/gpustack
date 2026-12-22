@@ -144,6 +144,11 @@ def get_api_router() -> APIRouter:
     """Full OpenAI-compatible endpoint set, mounted at /v1."""
     router = APIRouter()
     router.add_api_route("/models", list_models, methods=["GET"])
+    # Must come before the next route, which would match "/models/" with an empty id.
+    router.add_api_route(
+        "/models/", list_models, methods=["GET"], include_in_schema=False
+    )
+    router.add_api_route("/models/{model:path}", retrieve_model, methods=["GET"])
     for rp in openai_model_prefixes:
         for endpoint in rp.prefixes:
             if endpoint in _server_managed_elsewhere:
@@ -216,6 +221,21 @@ async def list_models(
         allowed_names = set(api_key.allowed_model_names)
         models = [model for model in models if model.id in allowed_names]
     return SyncPage[OAIModel](data=models, object="list")
+
+
+async def retrieve_model(
+    model: str,
+    request: Request,
+    user: CurrentUserDep,
+    session: SessionDep,
+    ctx: TenantContextDep,
+) -> OAIModel:
+    # Reads from list_models to apply the same access rules.
+    page = await list_models(request, user, session, ctx, categories=[], with_meta=None)
+    for oai_model in page.data:
+        if oai_model.id == model:
+            return oai_model
+    raise NotFoundException(message="Model not found", is_openai_exception=True)
 
 
 def _route_to_oai_model(
