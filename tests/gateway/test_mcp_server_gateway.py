@@ -1,10 +1,13 @@
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import yaml
 
+from gpustack import gateway
 from gpustack.config.config import GatewayPluginEntry
 from gpustack.gateway import (
+    ensure_mcp_server_enabled,
     mcp_header_transformer_plugin,
     mcp_server_credential_req_rules,
 )
@@ -107,11 +110,19 @@ def test_the_ingress_routes_the_public_path_by_prefix():
         annotations["higress.io/request-header-control-update"]
         == "x-gpustack-mcp-server 7"
     )
+    assert annotations["higress.io/upstream-vhost"] == "mcp.example.com"
     # A Streamable server's own path is whatever its endpoint URL names.
     assert annotations["higress.io/rewrite-target"] == "/mcp"
     path = ingress.spec.rules[0].http.paths[0]
     assert path.path == "/mcp/default/docs"
     assert path.path_type == "Prefix"
+
+
+def test_an_ip_endpoint_carries_no_upstream_vhost():
+    ingress = _ingress(_server(endpoint_url="http://10.1.2.3:8080/mcp"))
+    # The registry address is already the upstream host; a vhost would be
+    # wrong for an IP-routed service.
+    assert "higress.io/upstream-vhost" not in ingress.metadata.annotations
 
 
 def test_an_sse_server_rewrites_to_the_upstream_sse_path():
@@ -200,18 +211,97 @@ def test_the_transformer_cr_is_off_by_default_and_after_ext_auth():
     )
     assert spec.defaultConfigDisable is True
     assert spec.phase == "AUTHN"
-    # ext-auth is 360; the credential must be added after it has run.
-    assert spec.priority > 360
+    # Higress runs same-phase plugins in descending priority order, so the
+    # transformer must sit below ext-auth (360) to run after it.
+    assert spec.priority < 360
+    assert "descending" in mcp_header_transformer_plugin.__doc__
     assert spec.matchRules[0].ingress == ["default/mcp-server-7"]
     assert spec.matchRules[0].config["reqRules"][0]["operate"] == "remove"
 
 
-def test_the_authed_default_is_a_prefix_not_a_rule():
-    prefixes = route_policy_prefixes(_cfg())
-    assert prefixes == [
-        {"prefix": r"^default/mcp\-server\-", "access_policy": "authed_mcp"}
-    ]
-    # The gate has to cover the same routes, or the plugin never reaches them.
+def _mcp_config_map(mcp_server=None, **extra):
+    higress = dict(extra)
+    if mcp_server is not None:
+        higress["mcpServer"] = mcp_server
+    return SimpleNamespace(data={"higress": yaml.safe_dump(higress)})
+
+
+def _fake_core_v1(config_map):
+    return SimpleNamespace(
+        read_namespaced_config_map=AsyncMock(return_value=config_map),
+        replace_namespaced_config_map=AsyncMock(),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mcp_server,expected_suffix,should_replace",
+    [
+        (None, "/sse", True),
+        ({"enable": False}, "/sse", True),
+        ({"enable": False, "sse_path_suffix": "/custom/sse"}, "/custom/sse", True),
+        ({"enable": True}, "/sse", True),
+        ({"enable": True, "sse_path_suffix": ""}, "/sse", True),
+        ({"enable": True, "sse_path_suffix": "/custom/sse"}, "/custom/sse", False),
+    ],
+)
+async def test_mcp_server_config_sets_the_sse_suffix_only_when_empty(
+    monkeypatch, mcp_server, expected_suffix, should_replace
+):
+    config_map = _mcp_config_map(mcp_server)
+    fake_core_v1 = _fake_core_v1(config_map)
+    monkeypatch.setattr(
+        gateway.k8s_client, "CoreV1Api", lambda api_client: fake_core_v1
+    )
+
+    await ensure_mcp_server_enabled(_cfg(), api_client=object())
+
+    updated = yaml.safe_load(config_map.data["higress"])
+    assert updated["mcpServer"]["enable"] is True
+    assert updated["mcpServer"]["sse_path_suffix"] == expected_suffix
+    if should_replace:
+        fake_core_v1.replace_namespaced_config_map.assert_awaited_once()
+    else:
+        fake_core_v1.replace_namespaced_config_map.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_config_is_written_only_until_complete(monkeypatch):
+    config_map = _mcp_config_map({"enable": True})
+    fake_core_v1 = _fake_core_v1(config_map)
+    monkeypatch.setattr(
+        gateway.k8s_client, "CoreV1Api", lambda api_client: fake_core_v1
+    )
+
+    await ensure_mcp_server_enabled(_cfg(), api_client=object())
+    await ensure_mcp_server_enabled(_cfg(), api_client=object())
+
+    assert fake_core_v1.replace_namespaced_config_map.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_config_preserves_unrelated_settings(monkeypatch):
+    config_map = _mcp_config_map(
+        {"enable": True, "sse_path_suffix": "/custom/sse", "keep": "me"},
+        upstream={"idleTimeout": 3},
+    )
+    fake_core_v1 = _fake_core_v1(config_map)
+    monkeypatch.setattr(
+        gateway.k8s_client, "CoreV1Api", lambda api_client: fake_core_v1
+    )
+
+    await ensure_mcp_server_enabled(_cfg(), api_client=object())
+
+    updated = yaml.safe_load(config_map.data["higress"])
+    assert updated["mcpServer"]["sse_path_suffix"] == "/custom/sse"
+    assert updated["mcpServer"]["keep"] == "me"
+    assert updated["upstream"] == {"idleTimeout": 3}
+    fake_core_v1.replace_namespaced_config_map.assert_not_awaited()
+
+
+def test_the_gate_covers_the_mcp_family():
+    """The gate has to cover the same routes the id lists name, or the plugin
+    never reaches them at all."""
     assert route_match_regexes(_cfg()) == [
         r"^default/ai\-route\-route\-",
         r"^default/mcp\-server\-",
@@ -267,7 +357,9 @@ def test_the_mcp_family_names_servers_by_id(namespace):
             "public_mcp_servers": ["8"],
         }
     ]
-    assert all(isinstance(server_id, str) for server_id in lists[0]["authed_mcp_servers"])
+    assert all(
+        isinstance(server_id, str) for server_id in lists[0]["authed_mcp_servers"]
+    )
     assert all(
         isinstance(server_id, str) for server_id in lists[0]["public_mcp_servers"]
     )
