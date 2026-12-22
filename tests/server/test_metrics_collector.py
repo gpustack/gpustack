@@ -652,18 +652,19 @@ async def test_lock_connection_is_retired_when_cancellation_hits_after_get_lock(
 
 
 @pytest.mark.parametrize(
-    "cap,pending,arrivals,expected_details",
+    "cap,pending,arrivals_by_flush,expected_details",
     [
-        (1, "A", "B", "B"),
-        (1, "AB", "", "B"),
-        (1, "AB", "C", "C"),
-        (4, "AB", "CD", "ABCD"),
-        (0, "AB", "C", ""),
+        (1, "A", ["B"], "B"),
+        (1, "AB", [""], "B"),
+        (1, "AB", ["C"], "C"),
+        pytest.param(1, "AB", ["C", "D"], "D", id="two-consecutive-failures"),
+        (4, "AB", ["CD"], "ABCD"),
+        (0, "AB", ["C"], ""),
     ],
 )
 @pytest.mark.asyncio
 async def test_failed_flush_retries_all_usage_and_newest_details(
-    monkeypatch, cap, pending, arrivals, expected_details
+    monkeypatch, cap, pending, arrivals_by_flush, expected_details
 ):
     from gpustack.server import metrics_collector as mc
 
@@ -687,7 +688,17 @@ async def test_failed_flush_retries_all_usage_and_newest_details(
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", cap)
     await accumulate_gateway_metrics(reports(pending))
     monkeypatch.setattr(mc, "store_usage_metrics", fail_during_ingest)
-    await mc.flush_gateway_metrics()
+    received = pending
+    for arrivals in arrivals_by_flush:
+        await mc.flush_gateway_metrics()
+        received += arrivals
+        (restored,) = gateway_metrics_buffer.values()
+        assert (restored.request_count, restored.input_token) == (
+            len(received),
+            10 * len(received),
+        )
+        retained = received[-cap:] if cap else ""
+        assert [row.request_id for row in gateway_details_buffer] == list(retained)
 
     retry = AsyncMock()
     monkeypatch.setattr(mc, "store_usage_metrics", retry)
@@ -695,7 +706,7 @@ async def test_failed_flush_retries_all_usage_and_newest_details(
     retry.assert_awaited_once()
     (rollup,), details = retry.await_args.args
     assert [row.request_id for row in details] == list(expected_details)
-    count = len(pending) + len(arrivals)
+    count = len(received)
     assert (rollup.request_count, rollup.input_token) == (count, 10 * count)
     assert not gateway_metrics_buffer and not gateway_details_buffer
 
