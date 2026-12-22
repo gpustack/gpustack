@@ -699,6 +699,9 @@ def _existing_service(**overrides):
         # What the row holds today, which an update is judged against: its
         # body is partial, so a request carrying no config is not a service
         # with no fields.
+        worker_id=5,
+        worker_selector=None,
+        provider_version=None,
         config=None,
         cluster_id=1,
         owner_principal_id=ORG_PRINCIPAL,
@@ -2968,19 +2971,103 @@ async def test_create_defaults_missing_system_reservations_to_zero(
 
 
 @pytest.mark.asyncio
-async def test_update_does_not_run_creation_memory_check(monkeypatch):
+@pytest.mark.parametrize("size,accepted", [(12, True), (13, False)])
+async def test_update_checks_replacement_ram(monkeypatch, size, accepted):
+    _, _, _, caches = _patch_create_memory(monkeypatch, [_memory_worker()])
+    caches.return_value = [
+        SimpleNamespace(
+            cache_service_id=i,
+            worker_id=5,
+            component="",
+            computed_resource_claim={"ram": ram * 1024**3},
+        )
+        for i, ram in [(9, 8), (10, 2)]
+    ]
+    stored = _existing_service(
+        worker_id=5, config=CacheServiceConfig(fields={"ram_size": 8})
+    )
+    monkeypatch.setattr(
+        cache_services_route.CacheService, "one_by_id", AsyncMock(return_value=stored)
+    )
+    update = cache_services_route.update_cache_service(
+        MagicMock(),
+        _user_ctx(),
+        9,
+        _update_in(config=CacheServiceConfig(fields={"ram_size": size})),
+    )
+    if accepted:
+        await update
+        stored.update.assert_awaited_once()
+    else:
+        with pytest.raises(BadRequestException) as error:
+            await update
+        assert "Insufficient RAM" in error.value.message
+        stored.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("system", [True, False])
+async def test_runtime_update_skips_memory_check(monkeypatch, system):
     _, workers, models, caches = _patch_create_memory(monkeypatch, [_memory_worker()])
-    stored = _existing_service(config=CacheServiceConfig(fields={"ram_size": 8}))
+    stored = _existing_service(
+        worker_id=5, config=CacheServiceConfig(fields={"ram_size": 20})
+    )
     monkeypatch.setattr(
         cache_services_route.CacheService, "one_by_id", AsyncMock(return_value=stored)
     )
     await cache_services_route.update_cache_service(
-        MagicMock(),
-        _user_ctx(),
-        9,
-        _update_in(config=CacheServiceConfig(fields={"ram_size": 128})),
+        MagicMock(), _system_ctx() if system else _user_ctx(), 9, _update_in()
     )
     stored.update.assert_awaited_once()
     workers.assert_not_awaited()
     models.assert_not_awaited()
     caches.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "size,replicas,selector,accepted",
+    [(21, 1, None, True), (20, 2, None, False), (20, 1, {"pool": "small"}, False)],
+)
+async def test_update_previews_sticky_replicas(
+    monkeypatch, size, replicas, selector, accepted
+):
+    from gpustack.schemas.cache_providers import CacheProviderComponent
+
+    provider = _provider()
+    provider.fields.append(
+        CacheProviderField(name="replicas", type="number", default=1)
+    )
+    provider.components = {
+        "store": CacheProviderComponent(
+            replicas_by="replicas", resource_profile={"ram_gib": "{{ram_size}}"}
+        )
+    }
+    workers = [_memory_worker(5, labels={"pool": "small"}), _memory_worker(6, total=64)]
+    _, _, _, caches = _patch_create_memory(monkeypatch, workers, provider=provider)
+    caches.return_value = [
+        SimpleNamespace(cache_service_id=9, component="store", worker_id=6)
+    ]
+    stored = _existing_service(
+        worker_id=None,
+        config=CacheServiceConfig(fields={"ram_size": 20, "replicas": 1}),
+    )
+    monkeypatch.setattr(
+        cache_services_route.CacheService, "one_by_id", AsyncMock(return_value=stored)
+    )
+    payload = _update_in(
+        worker_id=None,
+        worker_selector=selector,
+        config=CacheServiceConfig(fields={"ram_size": size, "replicas": replicas}),
+    )
+    update = cache_services_route.update_cache_service(
+        MagicMock(), _user_ctx(), 9, payload
+    )
+    if accepted:
+        await update
+        stored.update.assert_awaited_once()
+    else:
+        with pytest.raises(BadRequestException) as error:
+            await update
+        assert "worker-5" in error.value.message
+        stored.update.assert_not_awaited()

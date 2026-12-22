@@ -219,20 +219,106 @@ async def test_per_node_creates_instance_per_active_worker(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_creation_records_ram_before_the_worker_can_start(monkeypatch):
-    provider = _provider("per_node")
+@pytest.mark.parametrize("topology", ["per_node", "replicas"])
+async def test_creation_records_ram_before_the_worker_can_start(monkeypatch, topology):
+    from gpustack.schemas.cache_providers import CacheProviderResourceProfile
+    from gpustack.schemas.workers import (
+        MemoryInfo,
+        SystemReserved,
+        Worker,
+        WorkerStatus,
+    )
+    from sqlalchemy.dialects import mysql, postgresql
+
+    gib = 1024**3
+    provider = _provider(topology)
+    provider.resource_profile = CacheProviderResourceProfile(ram_gib="16")
+    if topology == "replicas":
+        monkeypatch.setattr(CacheProvider, "component_replica_count", lambda *_: 2)
+    workers = [
+        Worker(
+            id=i,
+            name=f"worker-{i}",
+            cluster_id=1,
+            status=WorkerStatus(memory=MemoryInfo(total=64 * gib)),
+            system_reserved=SystemReserved(ram=0, vram=0),
+        )
+        for i in (5, 6)
+    ]
+    create = _patch_reconcile(monkeypatch, provider, workers=workers)
+    calls = []
+
+    async def lock(session, ids, *, for_update, refresh):
+        assert for_update and refresh
+        calls.append(("worker", *ids))
+        return [w for w in workers if w.id in ids]
+
+    monkeypatch.setattr(Worker, "all_by_ids", lock)
+    model = SimpleNamespace(
+        worker_id=5,
+        gpu_indexes=[],
+        distributed_servers=None,
+        computed_resource_claim=SimpleNamespace(ram=60 * gib),
+    )
+    cache = _instance(
+        worker_id=6, cache_service_id=12, computed_resource_claim={"ram": 48 * gib}
+    )
+
+    async def execute(stmt):
+        for dialect in (mysql.dialect(), postgresql.dialect()):
+            sql = str(
+                stmt.compile(dialect=dialect, compile_kwargs={"literal_binds": True})
+            )
+            assert "FOR UPDATE" in sql and "ORDER BY" in sql
+        assert stmt.get_execution_options()["populate_existing"]
+        is_cache = "cache_service_instances" in sql
+        calls.append("cache" if is_cache else "model")
+        return SimpleNamespace(all=lambda: [cache] if is_cache else [model])
+
+    session = AsyncMock()
+    session.exec.side_effect = execute
+    service = _service(worker_id=None)
+    await CacheServiceController(MagicMock())._reconcile_service(session, service)
+    create.assert_awaited_once()
+    created = create.await_args.args[1]
+    assert created.worker_id == 6
+    assert created.state == CacheServiceStateEnum.PENDING
+    assert created.computed_resource_claim == {"ram": 16 * gib}
+    assert calls == [("worker", 5), "model", "cache", ("worker", 6), "model", "cache"]
+    state = service.update.await_args.args[1]
+    assert state["state"] == CacheServiceStateEnum.ERROR
+    assert (
+        "Insufficient RAM" in state["state_message"]
+        and "worker-5" in state["state_message"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_backfill_admits_before_writing_a_missing_claim(monkeypatch):
     from gpustack.schemas.cache_providers import CacheProviderResourceProfile
 
-    provider.resource_profile = CacheProviderResourceProfile(ram_gib="8")
+    provider = _provider()
+    provider.resource_profile = CacheProviderResourceProfile(ram_gib="16")
+    service = _service()
+    instance = _instance(
+        spec_digest=cache_service_controller.cache_service_spec_digest(service)
+    )
     create = _patch_reconcile(
-        monkeypatch, provider, workers=[_worker(5)], instance_lists=[[], []]
+        monkeypatch, provider, workers=[_worker(5)], instance_lists=[[instance]]
     )
-    await CacheServiceController(MagicMock())._reconcile_service(
-        MagicMock(), _service(worker_id=None)
+    admit = AsyncMock(return_value="Insufficient RAM")
+    update = AsyncMock()
+    monkeypatch.setattr(cache_service_controller, "lock_cache_placement", admit)
+    monkeypatch.setattr(
+        cache_service_controller.CacheServiceInstanceService, "update", update
     )
-    created = create.await_args.args[1]
-    assert created.state == CacheServiceStateEnum.PENDING
-    assert created.computed_resource_claim == {"ram": 8 * 1024**3}
+    session = AsyncMock()
+    await CacheServiceController(MagicMock())._reconcile_service(session, service)
+    admit.assert_awaited_once_with(session, 1, 5, {"ram": 16 * 1024**3})
+    update.assert_not_awaited()
+    create.assert_not_awaited()
+    session.commit.assert_awaited_once()
+    assert service.update.await_args.args[1]["state_message"] == "Insufficient RAM"
 
 
 @pytest.mark.asyncio
@@ -1305,6 +1391,18 @@ async def test_instance_update_with_empty_diff(monkeypatch, unknown):
     await _run_instance_events(monkeypatch, service, event)
     assert reconcile.await_count == int(unknown)
     assert refresh.await_count == int(unknown)
+
+
+@pytest.mark.asyncio
+async def test_instance_event_rechecks_failed_placement_before_aggregating(monkeypatch):
+    service = _service(
+        state=CacheServiceStateEnum.ERROR, state_message="Insufficient RAM"
+    )
+    _, reconcile, aggregate = await _run_instance_events(
+        monkeypatch, service, Event(type=EventType.CREATED, data=_instance(worker_id=6))
+    )
+    aggregate.assert_not_awaited()
+    reconcile.assert_awaited_once()
 
 
 @pytest.mark.asyncio

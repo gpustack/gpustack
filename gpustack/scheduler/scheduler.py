@@ -9,7 +9,7 @@ from typing import Dict, List, Sequence, Set, Tuple, Optional, Union, Mapping
 from weakref import WeakValueDictionary
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlalchemy import Text, cast, or_
+from sqlalchemy import or_
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.orm import selectinload
@@ -35,7 +35,12 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
 )
 from gpustack.policies.scorers.pairing_affinity_scorer import PairingAffinityScorer
 from gpustack.policies.scorers.placement_scorer import PlacementScorer
-from gpustack.server.cache_service_resources import load_resource_view
+from gpustack.server.cache_service_resources import (
+    load_resource_view,
+    locked_cache_reservations,
+    subordinate_owner_clause,
+    available_ram,
+)
 from gpustack.policies.resource_view import (
     ResourceView,
     cpu_allocated_by_worker,
@@ -1428,33 +1433,8 @@ def _describe_post_lock_failure(
     return None
 
 
-def _subordinate_vram_owner_clause(cluster_id, vram_worker_ids):
-    """Match rows whose subordinate_workers JSON lists any locked VRAM Worker."""
-    subordinate_json = cast(ModelInstance.distributed_servers, Text)
-    worker_matches = [
-        pattern
-        for wid in sorted(vram_worker_ids)
-        for pattern in (
-            subordinate_json.like(f'%"worker_id":{wid},%'),
-            subordinate_json.like(f'%"worker_id":{wid}}}%'),
-            subordinate_json.like(f'%"worker_id": {wid},%'),
-            subordinate_json.like(f'%"worker_id": {wid}}}%'),
-        )
-    ]
-    return (
-        (ModelInstance.cluster_id == cluster_id)
-        & ModelInstance.deleted_at.is_(None)
-        & ModelInstance.distributed_servers.is_not(None)
-        & (
-            subordinate_json.like('%"subordinate_workers":[{%')
-            | subordinate_json.like('%"subordinate_workers": [{%')
-        )
-        & or_(*worker_matches)
-    )
-
-
-async def _lock_scheduling_rows(session, model, cpu_worker_ids, vram_worker_ids=None):
-    if not cpu_worker_ids and not vram_worker_ids:
+async def _lock_scheduling_rows(session, model, cpu_worker_ids, memory_worker_ids=None):
+    if not cpu_worker_ids and not memory_worker_ids:
         return await ModelInstance.all_by_field(
             session, 'model_id', model.id, for_update=True, refresh=True
         )
@@ -1469,15 +1449,13 @@ async def _lock_scheduling_rows(session, model, cpu_worker_ids, vram_worker_ids=
             & ModelInstance.worker_id.in_(sorted(cpu_worker_ids))
             & ModelInstance.deleted_at.is_(None)
         )
-    if vram_worker_ids:
+    if memory_worker_ids:
         clauses.append(
             (ModelInstance.cluster_id == model.cluster_id)
-            & ModelInstance.worker_id.in_(sorted(vram_worker_ids))
+            & ModelInstance.worker_id.in_(sorted(memory_worker_ids))
             & ModelInstance.deleted_at.is_(None)
         )
-        clauses.append(
-            _subordinate_vram_owner_clause(model.cluster_id, vram_worker_ids)
-        )
+        clauses.append(subordinate_owner_clause(model.cluster_id, memory_worker_ids))
     statement = (
         select(ModelInstance)
         .where(or_(*clauses))
@@ -1504,24 +1482,46 @@ def _reject_admission(reasons: Optional[List[str]], reason: str) -> None:
         reasons.append(reason)
 
 
-async def _load_vram_reservations(
-    session: AsyncSession,
-    model: Model,
-    workers: Mapping[int, Worker],
-    worker_ids: Set[int],
-) -> ResourceView:
-    """Read the non-model reservations that bound VRAM on the locked Workers.
+def _collect_requested_ram(
+    candidates: Mapping[int, ModelInstanceScheduleCandidate],
+) -> Dict[int, int]:
+    requested: Dict[int, int] = {}
+    for candidate in candidates.values():
+        if getattr(candidate, "overcommit", False):
+            continue
+        for binding in [candidate, *(candidate.subordinate_workers or [])]:
+            ram = getattr(
+                getattr(binding, "computed_resource_claim", None), "ram", None
+            )
+            if ram:
+                wid = candidate.worker.id if binding is candidate else binding.worker_id
+                requested[wid] = requested.get(wid, 0) + ram
+    return requested
 
-    Cache services reserve only host RAM, which limits VRAM solely on unified
-    memory, so discrete-GPU Workers need no read.
-    """
-    unified = sorted(
-        worker_id
-        for worker_id in worker_ids
-        if workers[worker_id].status.memory.is_unified_memory
+
+async def _memory_reservations_fit(
+    session, model, workers, locked, candidates, ram, vram, vram_ids, reasons
+):
+    # A locking read sees cache rows committed during the Worker lock wait,
+    # even if discovery already established a repeatable-read snapshot.
+    shared = {wid for wid in vram_ids if workers[wid].status.memory.is_unified_memory}
+    reservations = await locked_cache_reservations(
+        session, model.cluster_id, shared.union(ram)
     )
-    return await load_resource_view(
-        session, [], cluster_id=model.cluster_id, worker_ids=unified
+    active = [
+        row for row in locked if row.id not in candidates and row.deleted_at is None
+    ]
+    view = ResourceView(active, reservations)
+    for wid, needed in ram.items():
+        available = available_ram(workers[wid], view)
+        if available is None or needed > available:
+            _reject_admission(
+                reasons,
+                f"worker {wid} RAM insufficient (requested={needed}, available={available})",
+            )
+            return False
+    return _vram_reservations_fit(
+        workers, vram, locked, candidates, resource_view=view, reasons=reasons
     )
 
 
@@ -1571,6 +1571,7 @@ async def _lock_scheduling_admission(
         ):
             wid = candidate.worker.id
             requested_cpu[wid] = requested_cpu.get(wid, 0) + cpu
+    requested_ram = _collect_requested_ram(candidates)
     requested_vram = _collect_requested_vram(candidates)
     vram_worker_ids = {
         wid
@@ -1578,7 +1579,7 @@ async def _lock_scheduling_admission(
         if _worker_has_vram_capacity_info(indexed.get(wid))
     }
     locked = await _lock_scheduling_rows(
-        session, model, set(requested_cpu), vram_worker_ids
+        session, model, set(requested_cpu), vram_worker_ids.union(requested_ram)
     )
     current = _model_cohort(locked, model.id)
     if requested_cpu and not _cpu_reservations_fit(
@@ -1589,22 +1590,19 @@ async def _lock_scheduling_admission(
         )
         await session.rollback()
         return None
-    if vram_worker_ids:
-        # Read after the Worker locks so cache reservations committed since
-        # candidate selection count against the shared memory they consume.
-        reservations = await _load_vram_reservations(
-            session, model, indexed, vram_worker_ids
-        )
-        if not _vram_reservations_fit(
-            indexed,
-            requested_vram,
-            locked,
-            candidates,
-            resource_view=reservations,
-            reasons=reasons,
-        ):
-            await session.rollback()
-            return None
+    if (vram_worker_ids or requested_ram) and not await _memory_reservations_fit(
+        session,
+        model,
+        indexed,
+        locked,
+        candidates,
+        requested_ram,
+        requested_vram,
+        vram_worker_ids,
+        reasons,
+    ):
+        await session.rollback()
+        return None
     required = model_requires_managed_worker_binding(current, model.id)
     rows = {row.id: row for row in current}
     if reason := _describe_post_lock_failure(

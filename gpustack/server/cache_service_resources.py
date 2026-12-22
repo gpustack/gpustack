@@ -1,11 +1,15 @@
 """Read cache reservations without depending on worker telemetry."""
 
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Set
 
+from sqlalchemy import Text, cast, or_
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.cache_services import CacheServiceInstance
 from gpustack.schemas.models import ModelInstance
+from gpustack.schemas.workers import SystemReserved, Worker
+from gpustack.utils.unit import byte_to_gib
 from gpustack.policies.base import Allocated
 from gpustack.policies.resource_view import ResourceView
 
@@ -87,3 +91,115 @@ async def load_resource_view(
         model_instances,
         {worker_id: Allocated(ram=value, vram={}) for worker_id, value in ram.items()},
     )
+
+
+def subordinate_owner_clause(cluster_id: int, worker_ids: Set[int]):
+    """Match rows whose subordinate_workers JSON lists any locked Worker."""
+    subordinate_json = cast(ModelInstance.distributed_servers, Text)
+    worker_matches = [
+        pattern
+        for wid in sorted(worker_ids)
+        for pattern in (
+            subordinate_json.like(f'%"worker_id":{wid},%'),
+            subordinate_json.like(f'%"worker_id":{wid}}}%'),
+            subordinate_json.like(f'%"worker_id": {wid},%'),
+            subordinate_json.like(f'%"worker_id": {wid}}}%'),
+        )
+    ]
+    return (
+        (ModelInstance.cluster_id == cluster_id)
+        & ModelInstance.deleted_at.is_(None)
+        & ModelInstance.distributed_servers.is_not(None)
+        & (
+            subordinate_json.like('%"subordinate_workers":[{%')
+            | subordinate_json.like('%"subordinate_workers": [{%')
+        )
+        & or_(*worker_matches)
+    )
+
+
+async def locked_cache_reservations(
+    session: AsyncSession, cluster_id: int, worker_ids: Set[int]
+) -> Dict[int, Allocated]:
+    """Read current cache rows after locking Workers and model instances."""
+    if not worker_ids:
+        return {}
+    statement = (
+        select(CacheServiceInstance)
+        .where(
+            CacheServiceInstance.cluster_id == cluster_id,
+            CacheServiceInstance.worker_id.in_(sorted(worker_ids)),
+            CacheServiceInstance.deleted_at.is_(None),
+        )
+        .order_by(CacheServiceInstance.id)
+        .with_for_update()
+        .execution_options(populate_existing=True, autoflush=False)
+    )
+    return cache_resource_reservations((await session.exec(statement)).all())
+
+
+def available_ram(worker: Worker, resources: ResourceView) -> Optional[int]:
+    memory = worker.status.memory if worker.status else None
+    if memory is None or memory.total is None:
+        return None
+    reserved = worker.system_reserved or SystemReserved()
+    # Match config defaults without changing the persisted worker snapshot.
+    capacity_worker = worker.model_copy(
+        update={
+            "system_reserved": SystemReserved(
+                ram=reserved.ram or 0, vram=reserved.vram or 0
+            )
+        }
+    )
+    return resources.allocatable(capacity_worker).ram
+
+
+def cache_ram_error(
+    worker: Worker, resources: ResourceView, required: int
+) -> Optional[str]:
+    available = available_ram(worker, resources)
+    if available is None:
+        return f"Memory capacity unavailable for worker '{worker.name}'"
+    if required > available:
+        return (
+            f"Insufficient RAM on worker '{worker.name}': the cache service "
+            f"requires {byte_to_gib(required)} GiB, but only "
+            f"{byte_to_gib(available)} GiB is available for allocation."
+        )
+    return None
+
+
+async def lock_cache_placement(
+    session: AsyncSession,
+    cluster_id: int,
+    worker_id: int,
+    claim: Optional[Dict[str, int]],
+) -> Optional[str]:
+    """Hold one Worker through the instance write, which commits the transaction."""
+    ram = (claim or {}).get("ram", 0)
+    if not ram:
+        return None
+    workers = await Worker.all_by_ids(
+        session, [worker_id], for_update=True, refresh=True
+    )
+    if (
+        not workers
+        or workers[0].deleted_at is not None
+        or workers[0].cluster_id != cluster_id
+    ):
+        return f"Worker {worker_id} is no longer available."
+    statement = (
+        select(ModelInstance)
+        .where(
+            ModelInstance.cluster_id == cluster_id,
+            ModelInstance.deleted_at.is_(None),
+            (ModelInstance.worker_id == worker_id)
+            | subordinate_owner_clause(cluster_id, {worker_id}),
+        )
+        .order_by(ModelInstance.id)
+        .with_for_update()
+        .execution_options(populate_existing=True, autoflush=False)
+    )
+    models = (await session.exec(statement)).all()
+    reservations = await locked_cache_reservations(session, cluster_id, {worker_id})
+    return cache_ram_error(workers[0], ResourceView(models, reservations), ram)
