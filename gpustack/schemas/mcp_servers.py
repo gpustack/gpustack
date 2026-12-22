@@ -12,6 +12,7 @@ from sqlmodel import (
     JSON,
     Relationship,
     SQLModel,
+    String,
     Text,
     UniqueConstraint,
 )
@@ -182,13 +183,17 @@ class McpServerUpdate(SQLModel):
     description: Optional[str] = Field(default=None, nullable=True)
     endpoint_url: str = Field(nullable=False)
     transport: McpTransportEnum = Field(
-        default=McpTransportEnum.STREAMABLE_HTTP, nullable=False
+        default=McpTransportEnum.STREAMABLE_HTTP,
+        nullable=False,
+        sa_type=String(32),
     )
     upstream_path: Optional[str] = Field(default=None, nullable=True, max_length=255)
     auth: Optional[McpServerAuth] = None
     enabled: bool = Field(default=True, nullable=False)
     access_policy: AccessPolicyEnum = Field(
-        default=AccessPolicyEnum.AUTHED, nullable=False
+        default=AccessPolicyEnum.AUTHED,
+        nullable=False,
+        sa_type=String(32),
     )
 
     @field_validator("name", mode="before")
@@ -239,7 +244,9 @@ class McpServerBase(McpServerUpdate):
         ),
     )
     state: McpServerStateEnum = Field(
-        default=McpServerStateEnum.PENDING, nullable=False
+        default=McpServerStateEnum.PENDING,
+        nullable=False,
+        sa_type=String(32),
     )
     state_message: Optional[str] = Field(default=None, nullable=True)
     last_checked_at: Optional[datetime] = Field(
