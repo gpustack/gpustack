@@ -14,6 +14,10 @@ from gpustack.api.exceptions import (
 logger = logging.getLogger(__name__)
 
 
+class StreamInterrupted(Exception):
+    """An upstream failure that must leave the HTTP response incomplete."""
+
+
 class StreamingResponseWithStatusCode(StreamingResponse):
     '''
     Variation of StreamingResponse that can dynamically decide the HTTP status code, based on the returns from the content iterator (parameter 'content').
@@ -130,6 +134,9 @@ class StreamingResponseWithStatusCode(StreamingResponse):
                     "more_body": False,
                 }
             )
+        except StreamInterrupted:
+            # Let the ASGI server close the transport without a final body frame.
+            raise
         except Exception as e:
             logger.error(f"Error while streaming response: {e}", exc_info=True)
             # Only start the response if streaming has not begun; once the first
