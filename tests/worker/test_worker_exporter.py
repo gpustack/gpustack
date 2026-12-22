@@ -146,11 +146,21 @@ def test_allocated_gpu_memory_is_exported_when_lookup_completes():
 def test_stalled_allocation_lookup_does_not_block_local_metrics(monkeypatch):
     started = threading.Event()
     release = threading.Event()
+    calls = []
+    instance = new_model_instance(
+        1,
+        "instance",
+        1,
+        worker_id=1,
+        gpu_indexes=[0],
+        computed_resource_claim=Allocated(ram=0, vram={0: 512}),
+    )
 
     def stalled_list():
+        calls.append(1)
         started.set()
         release.wait(5)
-        return SimpleNamespace(items=[])
+        return SimpleNamespace(items=[instance])
 
     clientset = SimpleNamespace(model_instances=SimpleNamespace(list=stalled_list))
     exporter = MetricExporter(
@@ -171,6 +181,7 @@ def test_stalled_allocation_lookup_does_not_block_local_metrics(monkeypatch):
         began = time.monotonic()
         families = {m.name: m for m in exporter.collect_worker_metrics()}
         elapsed = time.monotonic() - began
+        second_families = {m.name: m for m in exporter.collect_worker_metrics()}
     finally:
         release.set()
         for _ in range(100):
@@ -178,10 +189,44 @@ def test_stalled_allocation_lookup_does_not_block_local_metrics(monkeypatch):
                 break
             time.sleep(0.01)
 
+    recovered = {m.name: m for m in exporter.collect_worker_metrics()}
+
     assert started.is_set()
     assert elapsed < 0.5
+    assert len(calls) == 2
     assert families["gpustack:worker_node_cpu_cores"].samples[0].value == 8
     assert families["gpustack:worker_node_gram_used_bytes"].samples[0].value == 400
+    assert not families["gpustack:worker_node_gram_allocated_bytes"].samples
+    assert not second_families["gpustack:worker_node_gram_allocated_bytes"].samples
+    assert [
+        s.value for s in recovered["gpustack:worker_node_gram_allocated_bytes"].samples
+    ] == [512]
+
+
+def test_allocated_lookup_thread_start_failure_keeps_local_metrics(monkeypatch):
+    def fail_start(*args, **kwargs):
+        raise RuntimeError("no threads")
+
+    exporter = MetricExporter(
+        cfg=SimpleNamespace(worker_metrics_port=10151, disable_openapi_docs=False),
+        collector=SimpleNamespace(
+            timed_collect=lambda clientset=None: SimpleNamespace(
+                status=_status_with_gpu()
+            )
+        ),
+        worker_name_getter=lambda: "w",
+        worker_ip_getter=lambda: "10.0.0.1",
+        worker_id_getter=lambda: 1,
+        clientset_getter=lambda: SimpleNamespace(
+            model_instances=SimpleNamespace(list=lambda: SimpleNamespace(items=[]))
+        ),
+    )
+    monkeypatch.setattr(exporter_module, "Thread", fail_start)
+
+    families = {m.name: m for m in exporter.collect_worker_metrics()}
+
+    assert not exporter._allocated_vram_lookup_in_flight
+    assert families["gpustack:worker_node_cpu_cores"].samples[0].value == 8
     assert not families["gpustack:worker_node_gram_allocated_bytes"].samples
 
 

@@ -145,6 +145,7 @@ class MetricExporter(Collector):
         self._hardware_identity_refresh_lock = Lock()
         self._allocated_vram_lock = Lock()
         self._allocated_vram_lookup_in_flight = False
+        self._allocated_vram_timeout_warned = False
         self._collectors_registered = False
 
     def collect(self):
@@ -471,13 +472,27 @@ class MetricExporter(Collector):
                 with self._allocated_vram_lock:
                     self._allocated_vram_lookup_in_flight = False
 
-        Thread(target=lookup, daemon=True).start()
-        if not finished.wait(ALLOCATED_VRAM_LOOKUP_TIMEOUT_SECONDS):
-            logger.debug(
-                "Timed out computing allocated GPU memory for metrics; omitting "
-                "allocated GPU memory until the Server responds."
-            )
+        try:
+            Thread(target=lookup, daemon=True).start()
+        except Exception as e:
+            with self._allocated_vram_lock:
+                self._allocated_vram_lookup_in_flight = False
+            logger.error(f"Failed to start allocated GPU memory lookup thread: {e}")
             return {}
+        if not finished.wait(ALLOCATED_VRAM_LOOKUP_TIMEOUT_SECONDS):
+            with self._allocated_vram_lock:
+                should_warn = not self._allocated_vram_timeout_warned
+                self._allocated_vram_timeout_warned = True
+            if should_warn:
+                logger.warning(
+                    "Timed out computing allocated GPU memory for metrics; "
+                    "omitting allocated GPU memory until the Server responds."
+                )
+            else:
+                logger.debug("Still waiting for the allocated GPU memory lookup.")
+            return {}
+        with self._allocated_vram_lock:
+            self._allocated_vram_timeout_warned = False
         return result
 
     def _worker_registration(self):
