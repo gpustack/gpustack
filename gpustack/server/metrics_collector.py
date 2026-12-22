@@ -786,7 +786,9 @@ async def _spill_dropped_rows(dropped: List["ModelUsageMetrics"]) -> None:
         return
 
     try:
-        spilled_count = await asyncio.to_thread(_spill_dropped_details, dropped)
+        spilled_count, file_count, total_bytes = await asyncio.to_thread(
+            _spill_dropped_details, dropped
+        )
     finally:
         # The write owns the rows until it resolves; after that they are
         # either on disk or gone, and either way a retry may be accepted.
@@ -806,8 +808,8 @@ async def _spill_dropped_rows(dropped: List["ModelUsageMetrics"]) -> None:
                 int(_SPILL_OVERFLOW_THROTTLE.interval),
                 spilled_count,
                 _usage_details_spill_dir,
-                len(_spill_files),
-                sum(spill_file.size for spill_file in _spill_files),
+                file_count,
+                total_bytes,
             )
     elif (count := _SPILL_WRITE_FAILURE_THROTTLE.hit()) is not None:
         logger.critical(
@@ -845,16 +847,18 @@ def configure_usage_details_spill(data_dir: Optional[str], process_name: str) ->
     elif data_dir:
         spill_dir = Path(data_dir) / _SPILL_DIR_NAME / process_name
     else:
-        _usage_details_spill_dir = None
-        _spill_files = []
-        _spill_next_seq = 1
+        with _spill_disk_lock:
+            _usage_details_spill_dir = None
+            _spill_files = []
+            _spill_next_seq = 1
         return False
     try:
         spill_dir.mkdir(parents=True, exist_ok=True)
         files = _scan_spill_dir(spill_dir)
     except OSError as e:
-        _usage_details_spill_dir = None
-        _spill_files = []
+        with _spill_disk_lock:
+            _usage_details_spill_dir = None
+            _spill_files = []
         logger.critical(
             "Cannot use the usage-details spill directory %s (%s: %s); "
             "evicted detail rows will be dropped.",
@@ -863,9 +867,10 @@ def configure_usage_details_spill(data_dir: Optional[str], process_name: str) ->
             e,
         )
         return False
-    _usage_details_spill_dir = spill_dir
-    _spill_files = files
-    _spill_next_seq = max((spill_file.seq for spill_file in files), default=0) + 1
+    with _spill_disk_lock:
+        _usage_details_spill_dir = spill_dir
+        _spill_files = files
+        _spill_next_seq = max((spill_file.seq for spill_file in files), default=0) + 1
     if files:
         logger.info(
             "Usage-details spill holds %d file(s), %d bytes to replay.",
@@ -959,15 +964,18 @@ def _read_spill_offset(path: Path) -> int:
         return 0
 
 
-def _spill_dropped_details(dropped: List[ModelUsageMetrics]) -> int:
+def _spill_dropped_details(
+    dropped: List[ModelUsageMetrics],
+) -> Tuple[int, int, int]:
     """Append ``dropped`` to the spill ring buffer.
 
-    Runs in a worker thread. Returns the number of rows written; a row that
-    cannot be serialized is not written, so the caller counts it as dropped.
+    Runs in a worker thread. Returns the number of rows written, the number of
+    spill files and their total size after the write. A row that cannot be
+    serialized is not written, so the caller counts it as dropped.
     """
     global _spill_next_seq
     if _usage_details_spill_dir is None or not dropped:
-        return 0
+        return 0, 0, 0
     lines: List[bytes] = []
     for metric in dropped:
         try:
@@ -980,11 +988,11 @@ def _spill_dropped_details(dropped: List[ModelUsageMetrics]) -> int:
             )
             continue
     if not lines:
-        return 0
+        return 0, 0, 0
     payload = b"".join(lines)
     with _spill_disk_lock:
         if not _make_spill_room(len(payload)):
-            return 0
+            return 0, 0, 0
         seq = _spill_next_seq
         _spill_next_seq += 1
         final = _usage_details_spill_dir / f"spill-{seq}.jsonl"
@@ -998,9 +1006,11 @@ def _spill_dropped_details(dropped: List[ModelUsageMetrics]) -> int:
             _fsync_dir(_usage_details_spill_dir)
         except OSError:
             _unlink_quietly(tmp)
-            return 0
+            return 0, 0, 0
         _spill_files.append(_SpillFile(seq=seq, path=final, size=len(payload)))
-    return len(lines)
+        file_count = len(_spill_files)
+        total_bytes = sum(spill_file.size for spill_file in _spill_files)
+    return len(lines), file_count, total_bytes
 
 
 def _make_spill_room(needed_bytes: int) -> bool:
@@ -1131,10 +1141,20 @@ def _advance_spill_file(spill_file: _SpillFile, next_offset: int) -> bool:
     The consumed prefix is not rewritten: its end is persisted in the offset
     sidecar, so draining a large backlog costs one small write per batch
     instead of a copy of the whole remainder. Returns whether the file was
-    removed.
+    removed. All ``_spill_files`` bookkeeping happens under
+    ``_spill_disk_lock``, including the in-use flag that keeps eviction away
+    from this file until the write is done.
     """
     if next_offset >= spill_file.size:
-        return _remove_spill_file(spill_file)
+        removed = _remove_spill_file(spill_file)
+        with _spill_disk_lock:
+            spill_file.in_use = False
+            if removed:
+                for index, candidate in enumerate(_spill_files):
+                    if candidate is spill_file:
+                        del _spill_files[index]
+                        break
+        return removed
     spill_file.offset = next_offset
     offset_path = _spill_offset_path(spill_file.path)
     tmp = offset_path.with_name(offset_path.name + _SPILL_TMP_SUFFIX)
@@ -1157,7 +1177,32 @@ def _advance_spill_file(spill_file: _SpillFile, next_offset: int) -> bool:
             spill_file.path,
             exc_info=True,
         )
+    with _spill_disk_lock:
+        spill_file.in_use = False
     return False
+
+
+def _claim_spill_file() -> Optional[_SpillFile]:
+    """Take the oldest replayable file and mark it in use.
+
+    Runs in a worker thread. Every ``_spill_files`` read and write goes
+    through ``_spill_disk_lock``; the event loop never touches the list, so a
+    worker eviction cannot interleave with a replay picking its file.
+    """
+    with _spill_disk_lock:
+        if not _spill_files:
+            return None
+        spill_file = _spill_files[0]
+        if spill_file.in_use:
+            return None
+        spill_file.in_use = True
+        return spill_file
+
+
+def _release_spill_file(spill_file: _SpillFile) -> None:
+    """Clear the in-use flag after a replay attempt, resolved or not."""
+    with _spill_disk_lock:
+        spill_file.in_use = False
 
 
 async def _read_next_replay_batch(
@@ -1206,12 +1251,9 @@ async def replay_usage_details_spill() -> int:
     """
     if _usage_details_spill_dir is None:
         return 0
-    async with gateway_buffers_lock:
-        if not _spill_files:
-            return 0
-        spill_file = _spill_files[0]
-        spill_file.in_use = True
-    removed = False
+    spill_file = await asyncio.to_thread(_claim_spill_file)
+    if spill_file is None:
+        return 0
     try:
         read = await _read_next_replay_batch(spill_file)
         if read is None:
@@ -1241,18 +1283,9 @@ async def replay_usage_details_spill() -> int:
                 bad_lines,
                 spill_file.path,
             )
-        removed = await asyncio.to_thread(_advance_spill_file, spill_file, next_offset)
+        await asyncio.to_thread(_advance_spill_file, spill_file, next_offset)
     finally:
-        async with gateway_buffers_lock:
-            spill_file.in_use = False
-    if removed:
-        async with gateway_buffers_lock:
-            # Eviction skips a file marked in use, so it is still here; the
-            # identity check only keeps a future caller from resurrecting one.
-            for index, candidate in enumerate(_spill_files):
-                if candidate is spill_file:
-                    del _spill_files[index]
-                    break
+        await asyncio.to_thread(_release_spill_file, spill_file)
     logger.debug(
         "Replayed %d usage-detail row(s) from %s.", len(batch), spill_file.path
     )
