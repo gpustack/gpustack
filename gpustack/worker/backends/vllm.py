@@ -1571,9 +1571,10 @@ class VLLMServer(InferenceServer):
             and band.count >= VLLM_MP_CONNECTING_PORT_COUNT
         ):
             raise ValueError(
-                "vLLM data parallelism needs more reserved ports. Move the "
-                "parallelism flags from run_command to backend_parameters "
-                "so the worker can reserve them before launch."
+                "vLLM data parallelism needs more reserved ports. Set the "
+                "parallelism sizes to literal integers in backend_parameters "
+                "so the worker can reserve them before launch. Remove the "
+                "corresponding flags from run_command if present."
             )
 
     def _set_distributed_env(
@@ -1705,6 +1706,17 @@ class VLLMServer(InferenceServer):
         entrypoint = ctx.entrypoint
         arguments = ctx.generated_arguments
         parallelism_parameters = ctx.parallelism_arguments
+        # EPD engine commands affect automatic defaults only. Their ports and
+        # distributed coordination follow the role's backend parameters.
+        disaggregation = getattr(self._model, "disaggregation", None)
+        if getattr(disaggregation, "topology", None) == "epd":
+            parallelism_parameters = normalize_vllm_parameters(
+                [
+                    *(entrypoint or []),
+                    *arguments,
+                    *(self._model.backend_parameters or []),
+                ]
+            )
         arguments.extend(self._build_omni_arguments(ctx))
         if not (
             ctx.is_omni
@@ -1931,14 +1943,6 @@ class VLLMServer(InferenceServer):
             )
             if use_command:
                 self._check_mp_port_reservation(topology, deployment_metadata)
-        if getattr(disaggregation, "topology", None) == "epd":
-            parameters = normalize_vllm_parameters(
-                [
-                    *(entrypoint or []),
-                    *arguments,
-                    *(self._model.backend_parameters or []),
-                ]
-            )
         return _VLLMArgsContext(
             port=port,
             is_distributed=is_distributed,
@@ -2013,6 +2017,12 @@ class VLLMServer(InferenceServer):
             platform=platform,
         )
 
+    def _distributed_parameters(self, ctx: _VLLMArgsContext) -> List[str]:
+        parameters = getattr(ctx, "parallelism_arguments", None)
+        if parameters is None:
+            return normalize_vllm_parameters(self._model.backend_parameters)
+        return parameters
+
     def _build_ray_distributed_arguments(self, ctx: _VLLMArgsContext) -> List[str]:
         """
         Ray sidecar path only: default --distributed-executor-backend to ray and
@@ -2032,7 +2042,7 @@ class VLLMServer(InferenceServer):
         arguments: List[str] = []
         if vllm_executor_parameter(self._model.backend_parameters) is None:
             arguments.extend(["--distributed-executor-backend", "ray"])
-        parameters = normalize_vllm_parameters(self._model.backend_parameters)
+        parameters = self._distributed_parameters(ctx)
         if ray_dp_requires_rpc_port(parameters):
             dpb = find_last_parameter(
                 parameters, ["data-parallel-backend", "dpb"], tokenized=True
@@ -2128,7 +2138,7 @@ class VLLMServer(InferenceServer):
         # run its own API server, so skip the headless injection when the user
         # opts into it.
         hybrid_lb = find_bool_parameter(
-            normalize_vllm_parameters(self._model.backend_parameters),
+            self._distributed_parameters(ctx),
             ["data-parallel-hybrid-lb", "dph"],
             negative_param_names=["no-data-parallel-hybrid-lb"],
             last_wins=True,
@@ -2579,7 +2589,9 @@ def get_auto_parallelism_arguments(
         and deployment_metadata is not None
         and (
             executor_backend
-            or resolve_executor_backend(backend_parameters, backend_version, image_name)
+            or resolve_executor_backend(
+                backend_parameters, backend_version, image_name, tokenized=tokenized
+            )
         )
         == "mp"
     ):

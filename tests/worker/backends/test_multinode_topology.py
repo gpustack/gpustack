@@ -483,6 +483,74 @@ def test_single_node_ray_command_dp_needs_no_cross_worker_port():
     assert "--data-parallel-rpc-port" not in argv
 
 
+def test_mp_port_error_covers_templated_backend_parameters():
+    server = _vllm_server("mp", 1, backend="vendor-vllm")
+    server._model.backend_parameters.extend(["--dp={{gpu_count}}", "--pp=2"])
+    mi = server._model_instance
+    mi.gpu_indexes = [0, 1]
+    mi.distributed_servers.subordinate_workers[0].gpu_indexes = [0, 1]
+    server._get_selected_gpu_devices.return_value = [MagicMock(index=i) for i in (0, 1)]
+
+    with pytest.raises(ValueError, match="literal integers in backend_parameters"):
+        server._build_command_args(
+            mi.port, True, deployment_metadata=mi.get_deployment_metadata(1)
+        )
+
+
+@pytest.mark.parametrize("flag", ["--data-parallel-backend", "--dpb"])
+def test_ray_preserves_command_dp_backend(flag):
+    from gpustack.utils.command import find_last_parameter
+
+    server = _vllm_server("ray", 1)
+    server._model.run_command = "{{model_path}} " + flag + "=mp"
+    mi = server._model_instance
+    argv, _ = server._build_command_args(
+        mi.port, True, deployment_metadata=mi.get_deployment_metadata(1)
+    )
+    dp_backend = find_last_parameter(
+        argv, ["data-parallel-backend", "dpb"], tokenized=True
+    )
+    assert dp_backend == "mp"
+    assert _argument_value(argv, "--data-parallel-rpc-port") == "40001"
+
+
+@pytest.mark.parametrize(
+    "command,overrides,headless",
+    [
+        ("--data-parallel-hybrid-lb", [], False),
+        ("-dph", [], False),
+        ("-dph", ["--no-data-parallel-hybrid-lb"], True),
+        ("--served-model-name='model --data-parallel-hybrid-lb'", [], True),
+    ],
+)
+def test_mp_follower_uses_rendered_hybrid_lb(command, overrides, headless):
+    server = _vllm_server("mp", 2)
+    server._model.run_command = "{{model_path}} " + command
+    server._model.backend_parameters.extend(overrides)
+    mi = server._model_instance
+    argv, _ = server._build_command_args(
+        mi.port, True, deployment_metadata=mi.get_deployment_metadata(2)
+    )
+    assert ("--headless" in argv) is headless
+
+
+def test_tokenized_executor_lookup_ignores_flags_inside_values():
+    from gpustack.worker.backends.vllm import get_auto_parallelism_arguments
+
+    mi = _vllm_server("mp", 1)._model_instance
+    args = get_auto_parallelism_arguments(
+        [
+            "--served-model-name=demo --distributed-executor-backend=ray",
+            "--distributed-executor-backend=mp",
+        ],
+        mi,
+        is_distributed=True,
+        deployment_metadata=mi.get_deployment_metadata(1),
+        tokenized=True,
+    )
+    assert _argument_value(args, "--data-parallel-size") == "2"
+
+
 def test_follower_gets_headless_by_default():
     assert "--headless" in _dp_only_mp_arguments([])
 
