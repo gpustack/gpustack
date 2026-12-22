@@ -83,7 +83,7 @@ def test_sglang_presets_do_not_pass_vllm_auto_tool_choice(catalog_file):
     "model_name,tool_call_parser,reasoning_parser",
     [
         ("Qwen3-30B-A3B-Instruct-2507", "qwen", None),
-        ("Qwen3-30B-A3B-Thinking-2507", "qwen", "deepseek-r1"),
+        ("Qwen3-30B-A3B-Thinking-2507", "qwen", "qwen3"),
         ("Deepseek-V3.2", "deepseekv32", "deepseek-v3"),
         ("MiniMax-M2.7", "minimax-m2", "minimax-append-think"),
     ],
