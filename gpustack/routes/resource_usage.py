@@ -12,6 +12,7 @@ The token tabs keep using ``gpustack/routes/usage.py`` (``model_usages``)
 unchanged; this module only serves the time-based resources.
 """
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -48,6 +49,7 @@ from gpustack.routes.usage import (
     _group_member_user_ids,
     _organization_info_by_id,
     _resolve_effective_scope,
+    _stream_result,
 )
 from gpustack.schemas.common import Pagination
 from gpustack.schemas.metered_usage import (
@@ -1975,6 +1977,49 @@ async def _resource_export_partitions(result, allocation_keys):
         yield rows, allocations
 
 
+def _build_resource_items_batch(
+    partition,
+    allocations,
+    request: ResourceBreakdownRequest,
+    metric_keys: List[str],
+    carries_creator: bool,
+    aware_tz,
+    fixed_tz,
+) -> List[dict]:
+    items = _rows_to_items(
+        partition,
+        request=request,
+        metric_keys=metric_keys,
+        carries_creator=carries_creator,
+        aware_tz=aware_tz,
+        fixed_tz=fixed_tz,
+    )
+    for item, allocation in zip(items, allocations):
+        item["gpu_allocation"] = allocation
+    return items
+
+
+def _build_resource_export_rows_batch(
+    items: List[dict],
+    group_by: List[str],
+    metric_keys: List[str],
+    granularity: str,
+    carries_organization: bool,
+    include_gpu_allocation: bool,
+) -> List[List[Any]]:
+    return [
+        resource_export_row(
+            item,
+            group_by,
+            metric_keys,
+            granularity=granularity,
+            carries_organization=carries_organization,
+            include_gpu_allocation=include_gpu_allocation,
+        )
+        for item in items
+    ]
+
+
 async def _stream_resource_export_rows(
     session,
     query: ResourceBreakdownQuery,
@@ -2012,7 +2057,7 @@ async def _stream_resource_export_rows(
     if query.includes_gpu_allocation:
         statement, allocation_keys = _gpu_allocation_export_statement(query, request)
     async with _enricher() as enrich_session:
-        result = await session.stream(statement)
+        result = await _stream_result(session, statement)
         try:
             partitions = _resource_export_partitions(result, allocation_keys)
             while True:
@@ -2029,18 +2074,21 @@ async def _stream_resource_export_rows(
                 if batch is None:
                     break
                 partition, allocations = batch
+                batch = None
                 batches += 1
                 with timer.stage("build"):
-                    items = _rows_to_items(
+                    items = await asyncio.to_thread(
+                        _build_resource_items_batch,
                         partition,
-                        request=request,
-                        metric_keys=query.metric_keys,
-                        carries_creator=query.carries_creator,
-                        aware_tz=aware_tz,
-                        fixed_tz=fixed_tz,
+                        allocations,
+                        request,
+                        query.metric_keys,
+                        query.carries_creator,
+                        aware_tz,
+                        fixed_tz,
                     )
-                    for item, allocation in zip(items, allocations):
-                        item["gpu_allocation"] = allocation
+                partition = None
+                allocations = None
                 if enrich_session is not None:
                     with timer.stage("enrich"):
                         # Same window the rows were aggregated over. Without it
@@ -2056,23 +2104,23 @@ async def _stream_resource_export_rows(
                             bucketed="date" in request.group_by,
                         )
                 with timer.stage("build"):
-                    batch_rows = [
-                        resource_export_row(
-                            item,
-                            request.group_by,
-                            query.metric_keys,
-                            granularity=request.granularity,
-                            carries_organization=query.carries_organization,
-                            include_gpu_allocation=query.includes_gpu_allocation,
-                        )
-                        for item in items
-                    ]
+                    batch_rows = await asyncio.to_thread(
+                        _build_resource_export_rows_batch,
+                        items,
+                        request.group_by,
+                        query.metric_keys,
+                        request.granularity,
+                        query.carries_organization,
+                        query.includes_gpu_allocation,
+                    )
+                items = None
                 # Built first, then yielded, so formatting time is attributed
                 # to ``build`` instead of disappearing into the suspension at
                 # yield.
                 for row in batch_rows:
                     rows_out += 1
                     yield row
+                batch_rows = None
         finally:
             # Reached on the normal end of the stream and on an abandoned
             # download alike: the cursor is server-side, so leaving it open

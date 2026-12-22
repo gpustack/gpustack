@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 from dataclasses import dataclass
 from functools import partial
@@ -9,6 +10,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 
 from fastapi import APIRouter
 from sqlalchemy import Date, Select, and_, asc, cast, desc
+from sqlalchemy.ext.asyncio import AsyncSession as SAAsyncSession
 from sqlmodel import func, or_, select
 
 from gpustack import envs
@@ -791,6 +793,19 @@ async def _get_first_row(session, statement: Select):
     return rows[0] if rows else None
 
 
+async def _stream_result(session, statement: Select):
+    """Stream a Core ``Select`` over the session's underlying connection.
+
+    Reuses the session's active connection and transaction while bypassing
+    ORM session-level row wrapping, reducing per-row GC pressure on large
+    exports. Falls back to ``session.stream`` for non-SQLAlchemy stubs.
+    """
+    if isinstance(session, SAAsyncSession):
+        conn = await session.connection()
+        return await conn.stream(statement)
+    return await session.stream(statement)
+
+
 def _summary_from_row(row: Any) -> UsageSummary:
     if row is None:
         return UsageSummary()
@@ -1419,6 +1434,31 @@ async def _resolve_identities(
             cache.checked_orgs |= org_ids
 
 
+def _build_export_batch(
+    partition,
+    group_by: List[str],
+    granularity: str,
+    existing_by_dim: Dict[str, set],
+    org_info: Dict[int, tuple],
+    carries_organization: bool,
+) -> List[List[Any]]:
+    return [
+        export_row(
+            _build_breakdown_item(
+                group_by,
+                row,
+                granularity,
+                existing_by_dim,
+                org_info,
+                carries_organization,
+            ),
+            group_by,
+            carries_organization,
+        )
+        for row in partition
+    ]
+
+
 async def _stream_export_rows(
     session, query: BreakdownQuery, group_by: List[str]
 ) -> AsyncIterator[List[Any]]:
@@ -1457,7 +1497,7 @@ async def _stream_export_rows(
             yield enrich_session
 
     async with _enricher() as enrich_session:
-        result = await session.stream(query.items_statement)
+        result = await _stream_result(session, query.items_statement)
         try:
             partitions = result.partitions(envs.USAGE_EXPORT_STREAM_CHUNK_ROWS)
             while True:
@@ -1481,24 +1521,20 @@ async def _stream_export_rows(
                             query.carries_organization,
                         )
                 with timer.stage("build"):
-                    batch_rows = [
-                        export_row(
-                            _build_breakdown_item(
-                                group_by,
-                                row,
-                                query.granularity,
-                                cache.existing_by_dim,
-                                cache.org_info,
-                                query.carries_organization,
-                            ),
-                            group_by,
-                            query.carries_organization,
-                        )
-                        for row in partition
-                    ]
+                    batch_rows = await asyncio.to_thread(
+                        _build_export_batch,
+                        partition,
+                        group_by,
+                        query.granularity,
+                        cache.existing_by_dim,
+                        cache.org_info,
+                        query.carries_organization,
+                    )
+                partition = None
                 for row in batch_rows:
                     rows_out += 1
                     yield row
+                batch_rows = None
         finally:
             # Reached on the normal end of the stream and on an abandoned
             # download alike: the cursor is server-side, so leaving it open
