@@ -183,6 +183,87 @@ async def _run(model, role=None):
 
 
 @pytest.mark.asyncio
+async def test_frozen_engine_selects_its_original_family_on_capable_workers(harness):
+    from gpustack.server.pd.mode_resolver import resolve_pd_deployment
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+    from tests.pd_role_catalog import role_catalog
+
+    model = ModelPublic.model_validate(
+        _pd_model(),
+        update={
+            "created_at": "2026-11-30T00:00:00Z",
+            "updated_at": "2026-11-30T00:00:00Z",
+        },
+    )
+    model.backend = "vendor"
+    backend = InferenceBackend(
+        backend_name="vendor",
+        backend_family="vLLM",
+        version_configs=VersionConfigDict(
+            root={
+                "nightly": {
+                    "image_name": "example/vendor:nightly",
+                    "custom_framework": "cuda",
+                }
+            }
+        ),
+    )
+    result = resolve_pd_deployment(
+        model, {"nvidia"}, {"vendor": backend}, {}, role_catalog=role_catalog()
+    )
+    assert result.plan is not None, result.reasons
+    config = PDExecutionConfig(revision=1, spec=model.model_dump(), plan=result.plan)
+    bound = project_pd_execution_model(
+        model, PDExecutionConfig.model_validate_json(config.model_dump_json())
+    )
+    updated = _worker()
+    updated.status = SimpleNamespace(
+        pd_execution_features=["frozen_backend_family"],
+        gpu_devices=[SimpleNamespace(type="cuda")],
+    )
+    old = SimpleNamespace(
+        id=8, name="old", status=SimpleNamespace(gpu_devices=updated.status.gpu_devices)
+    )
+    other = SimpleNamespace(
+        id=9,
+        name="other",
+        status=SimpleNamespace(
+            pd_execution_features=["frozen_backend_family"],
+            gpu_devices=[SimpleNamespace(type="rocm")],
+        ),
+    )
+    updated.status.gpu_devices.extend(other.status.gpu_devices)
+    await scheduler.find_candidate(
+        None,
+        SimpleNamespace(cache_dir=None),
+        bound,
+        [updated, old, other],
+        [],
+        role="prefill",
+        families_by_owner={},
+        backend_families={"vendor": "SGLang"},
+    )
+    name, selector = _selected(harness)
+    assert name == "VLLMResourceFitSelector"
+    assert selector.model.backend == "vendor"
+    assert [worker.id for worker in selector.workers] == [updated.id]
+    assert [gpu.type for gpu in selector.workers[0].status.gpu_devices] == ["cuda"]
+    assert len(updated.status.gpu_devices) == 2
+
+    candidate = SimpleNamespace(worker=updated, subordinate_workers=[])
+    assert (
+        scheduler._describe_candidate_platform_failure(
+            {updated.id: updated}, bound, {3: "prefill"}, set(), {3: candidate}
+        )
+        is None
+    )
+    updated.status.gpu_devices = other.status.gpu_devices
+    assert scheduler._describe_candidate_platform_failure(
+        {updated.id: updated}, bound, {3: "prefill"}, set(), {3: candidate}
+    )
+
+
+@pytest.mark.asyncio
 async def test_bound_cpu_router_selects_only_its_manifest_platform(harness):
     model = ModelPublic.model_validate(
         {

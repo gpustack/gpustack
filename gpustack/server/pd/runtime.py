@@ -6,7 +6,7 @@ from pydantic import ValidationError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.exceptions import ConflictException
-from gpustack.schemas.model_revisions import PDExecutionConfig
+from gpustack.schemas.model_revisions import ModelRevision, PDExecutionConfig
 from gpustack.schemas.models import (
     Model,
     ModelInstance,
@@ -45,7 +45,14 @@ async def load_pd_execution_model(
     if revision_id is None:
         return model
     revision = await model_revision_by_id(session, model.id, revision_id)
-    if revision is None or revision.plan is None:
+    return pd_execution_model_from_revision(model, revision)
+
+
+def pd_execution_model_from_revision(
+    model: Model, revision: Optional[ModelRevision]
+) -> ModelPublic:
+    """Project one bound revision without reading it again during batch refresh."""
+    if revision is None or revision.model_id != model.id or revision.plan is None:
         raise ConflictException(message="The bound PD plan is unavailable")
     try:
         config = PDExecutionConfig(

@@ -540,7 +540,7 @@ def render_pd_injection(
         getattr(model, "_frozen_pd_mode", None) is not None
         and mode.name in ("vllm-nixl", "vllm-ascend-mooncake")
         and role_name in ("prefill", "decode")
-        and get_backend(effective) == BackendEnum.VLLM
+        and family == BackendEnum.VLLM
         and user_owns_kv_config
     ):
         kv_transfer_override = _render_bound_kv_override(

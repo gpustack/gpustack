@@ -17,6 +17,7 @@ from gpustack.schemas.models import (
     ModelInstancePublic,
     ModelInstanceStateEnum,
     ModelInstanceSubordinateWorker,
+    ModelPublic,
     RoleSpec,
     SourceEnum,
     role_effective_model,
@@ -342,6 +343,63 @@ def test_child_rebinds_family_before_capturing_launch_inputs(monkeypatch, config
     assert server._model.backend_version == "nightly"
     assert snapshot.backend_parameters == ["--A"]
     assert "backend_family" not in snapshot.model_dump()
+
+
+@pytest.mark.parametrize(
+    "bound,live_family",
+    [(False, "vLLM"), (True, "vLLM"), (True, "SGLang"), (True, None)],
+)
+def test_child_uses_bound_engine_and_environment(monkeypatch, bound, live_family):
+    from gpustack.schemas.pd_modes import PDMode
+    from gpustack.schemas.pd_mode_resolution import PDResolvedRole
+
+    now = datetime.now(timezone.utc)
+    role = RoleSpec(
+        name="prefill",
+        backend="vendor",
+        backend_version="nightly",
+        env={"KEEP": "saved"},
+        env_mode="replace",
+        default_suppressions={"env": ["NCCL_DEBUG"]} if bound else None,
+    )
+    model = ModelPublic.model_validate(
+        _model(roles=[role], created_at=now, updated_at=now)
+    )
+    if bound:
+        model._frozen_pd_mode = PDMode(name="vllm-nixl")
+        model._frozen_pd_engine_roles = {
+            "prefill": PDResolvedRole(
+                backend="vendor",
+                backend_family="vLLM",
+                command_source="backend_version",
+            )
+        }
+    monkeypatch.setattr(base, "read_model_for_instance", lambda *a, **kw: model)
+    server = object.__new__(VLLMServer)
+    server._clientset = MagicMock()
+    server._config = SimpleNamespace(data_dir="/worker")
+    server._model_instance = SimpleNamespace(
+        role="prefill",
+        group_id="group",
+        distributed_servers=None,
+        pd_revision_id=1 if bound else None,
+    )
+    server.inference_backend = InferenceBackend.model_validate(
+        {
+            "backend_name": "vendor",
+            "backend_family": live_family,
+            "default_env": {"NCCL_DEBUG": "INFO"},
+            "version_configs": {"nightly": {"env": {"ADDED_LATER": "1"}}},
+        }
+    )
+    server.get_model()
+
+    assert server._backend_family == BackendEnum.VLLM
+    assert server._uses_backend_family()
+    expected = {"KEEP": "saved"}
+    if not bound:
+        expected.update(NCCL_DEBUG="INFO", ADDED_LATER="1")
+    assert server._model_env_for_launch(None) == expected
 
 
 @pytest.mark.parametrize(

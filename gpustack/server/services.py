@@ -31,6 +31,7 @@ from gpustack.schemas.inference_backend import is_built_in_backend, is_custom_ba
 from gpustack.schemas.model_files import ModelFile
 from gpustack.schemas.models import (
     find_role,
+    frozen_backend_family,
     BackendEnum,
     get_backend,
     ROUTER_DEFAULT_MEMORY,
@@ -1644,7 +1645,8 @@ class ModelInstanceService:
             role = find_role(effective, candidate.role)
             backend = get_backend(effective, role)
             family = (
-                await resolve_backend_family_name(
+                frozen_backend_family(effective, role)
+                or await resolve_backend_family_name(
                     self.session, backend, model.owner_principal_id, cached=False
                 )
                 if candidate.role != 'router' and backend == candidate.backend

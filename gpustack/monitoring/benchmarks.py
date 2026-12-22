@@ -57,7 +57,12 @@ from .benchmark_access import (
 )
 from .catalog import HARDWARE_KEYS, model_metric_definitions
 from .config import get_query_config
-from .models import _Collection, collect_model_metrics, parse_instance_ids
+from .models import (
+    _Collection,
+    collect_model_metrics,
+    monitoring_backend_family,
+    parse_instance_ids,
+)
 from .time_range import (
     MonitoringInterval,
     collect_storage_policy,
@@ -429,7 +434,9 @@ def _empty_engine(history, interval, phase_id, reason):
         reason=reason,
     )
     for definition in model_metric_definitions(
-        history.snapshot.backend.lower() if history.snapshot else ''
+        (history.snapshot.backend_family or history.snapshot.backend).lower()
+        if history.snapshot
+        else ''
     ):
         response.metrics[definition.key] = ModelMetric(
             kind=definition.kind,
@@ -488,6 +495,7 @@ async def collect_benchmark_model_metrics(
     response = await collect_model_metrics(
         history.model,
         instances,
+        backend_family=history.snapshot.backend_family,
         window_seconds=interval.seconds,
         interval=interval,
         role=role,
@@ -787,6 +795,7 @@ async def capture_benchmark_run(snapshot, model, members, session, *, workers=No
         cluster_id=model.cluster_id,
         owner_principal_id=model.owner_principal_id,
         backend=str(getattr(model.backend, 'value', model.backend)),
+        backend_family=await monitoring_backend_family(session, model),
         roles=model.roles or [],
         disaggregation=model.disaggregation,
         events=[BenchmarkRunEvent(at=captured_at, kind='association_captured')],

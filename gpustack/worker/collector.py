@@ -10,6 +10,7 @@ from gpustack.envs import WORKER_STATUS_COLLECTION_LOG_SLOW_SECONDS
 from gpustack.schemas.pd_mode_resolution import PD_EXECUTION_SCHEMA_VERSION
 from gpustack.schemas.workers import (
     PD_CONFIGURED_KV_CONDUCTOR,
+    PD_FROZEN_BACKEND_FAMILY,
     PD_SGLANG_TOKENIZER_ONLY,
     MountPoint,
     WorkerStatusPublic,
@@ -124,6 +125,7 @@ class WorkerStatusCollector:
         status.pd_execution_versions = [PD_EXECUTION_SCHEMA_VERSION]
         status.pd_execution_features = [
             PD_CONFIGURED_KV_CONDUCTOR,
+            PD_FROZEN_BACKEND_FAMILY,
             PD_SGLANG_TOKENIZER_ONLY,
         ]
 

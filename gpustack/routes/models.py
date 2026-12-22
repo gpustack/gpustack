@@ -58,6 +58,7 @@ from gpustack.schemas.model_metrics import (
 )
 from gpustack.monitoring.models import (
     collect_model_metrics,
+    monitoring_backend_family,
     parse_instance_ids as _monitoring_instance_ids,
 )
 from gpustack.monitoring.hardware import collect_model_resource_metrics
@@ -186,7 +187,11 @@ from gpustack.server.services import (
     WorkerService,
     revoke_model_access_cache,
 )
-from gpustack.server.controllers import model_members_stale, model_spec_digest
+from gpustack.server.controllers import (
+    model_members_stale,
+    model_spec_digest,
+    serving_model,
+)
 from gpustack.server.model_revisions import (
     append_revision,
     deployment_spec,
@@ -673,9 +678,11 @@ async def get_model_metrics(
     if routers and section != 'llm':
         ips = await router_worker_ips(session, model.cluster_id)
         motor_peers = await motor_upstream_ids(session, model, routers, upstreams, ips)
+    execution = await serving_model(session, model, upstreams) or model
     return await collect_model_metrics(
-        model,
+        execution,
         instances,
+        backend_family=await monitoring_backend_family(session, execution),
         window_seconds=seconds,
         role=role,
         view=view,

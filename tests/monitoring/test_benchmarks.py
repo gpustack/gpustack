@@ -701,6 +701,43 @@ async def test_valid_phase_can_query_when_another_phase_has_no_timing(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_benchmark_records_vendor_identity_and_engine_at_capture(monkeypatch):
+    from gpustack.schemas.benchmark import BenchmarkSnapshot
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import Model, DisaggregationSpec, RoleSpec
+    from gpustack.monitoring import models
+
+    module = _module()
+    model = Model(
+        id=9,
+        name="m",
+        cluster_id=1,
+        owner_principal_id=4,
+        backend="nightly-custom",
+        disaggregation=DisaggregationSpec(mode="sglang-nixl"),
+        roles=[RoleSpec(name="prefill"), RoleSpec(name="decode")],
+    )
+    definition = InferenceBackend(backend_name=model.backend, backend_family="SGLang")
+    monkeypatch.setattr(
+        InferenceBackend, "cached_all", AsyncMock(return_value=[definition])
+    )
+    captured = await module.capture_benchmark_run(
+        BenchmarkSnapshot(), model, [], None, workers={}
+    )
+    assert captured.monitoring.backend == "nightly-custom"
+    assert captured.monitoring.backend_family == "SGLang"
+    definition.backend_family = "vLLM"
+    history = _history()
+    history.snapshot.backend = history.model.backend = captured.monitoring.backend
+    history.snapshot.backend_family = captured.monitoring.backend_family
+    history.model.disaggregation = model.disaggregation
+    history.instances[0].role = "decode"
+    monkeypatch.setattr(models, "_prometheus_url", lambda: None)
+    result = await module.collect_benchmark_model_metrics(history)
+    assert result.metrics["pd_kv_transfer"].measurement_scope == "bootstrap_handshake"
+
+
+@pytest.mark.asyncio
 async def test_capture_preserves_allocations_when_inventory_identity_is_ambiguous(
     monkeypatch,
 ):

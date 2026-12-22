@@ -23,7 +23,8 @@ from gpustack.schemas.model_metrics import (
     ModelMetrics,
     TrendStatistic,
 )
-from gpustack.schemas.models import Model, ModelInstance
+from gpustack.schemas.models import Model, ModelInstance, get_backend_family
+from gpustack.utils.inference_backend import load_model_backend_families
 
 from gpustack.utils.model_instance_workers import (
     is_motor_metrics_router,
@@ -1413,11 +1414,24 @@ async def _close_collection(collection, fills, client):
         raise asyncio.CancelledError
 
 
+async def monitoring_backend_family(session, model: Model) -> Optional[str]:
+    """Select one metric dialect for the serving engines, excluding fronting roles."""
+    families = await load_model_backend_families(session, model)
+    engines = [
+        role
+        for role in model.roles or []
+        if role.name in ('encoder', 'prefill', 'decode')
+    ]
+    selected = {get_backend_family(model, families, role) for role in engines or [None]}
+    return selected.pop() if len(selected) == 1 else None
+
+
 async def collect_model_metrics(
     model: Model,
     instances: List[ModelInstance],
     *,
     window_seconds: int,
+    backend_family: Optional[str] = None,
     start: Optional[float] = None,
     end: Optional[float] = None,
     role: str = 'all',
@@ -1443,6 +1457,7 @@ async def collect_model_metrics(
     Args:
         model: Deployment whose ownership has been checked by the route.
         instances: Current visible instances after the user's filters.
+        backend_family: Resolved engine for the live deployment or recorded run.
         start: Optional fixed beginning in whole Unix seconds.
         end: Fixed end, supplied together with start; independent of refresh time.
         statistics: Latency trend statistics; interval summaries retain all four.
@@ -1484,7 +1499,8 @@ async def collect_model_metrics(
         last_refreshed_at=end,
         history_scope=_HISTORY_SCOPE,
     )
-    backend = str(getattr(model.backend, 'value', model.backend)).lower()
+    engine = backend_family or model.backend
+    backend = str(getattr(engine, 'value', engine)).lower()
     url, owned = _prometheus_url(), client is None
     definitions = [
         definition

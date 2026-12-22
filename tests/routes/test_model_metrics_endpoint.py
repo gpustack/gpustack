@@ -46,6 +46,9 @@ def monitoring_api(management_app, monkeypatch):
     model = SimpleNamespace(
         id=9,
         name='model',
+        backend='vLLM',
+        roles=[],
+        disaggregation=None,
         owner_principal_id=42,
         cluster_id=1,
         instances=[instance],
@@ -91,6 +94,51 @@ def monitoring_api(management_app, monkeypatch):
         runtime=runtime,
         hardware=hardware,
     )
+
+
+def test_scoped_sglang_metrics_use_engine_queries_and_decode_ttft(
+    monitoring_api, monkeypatch
+):
+    from gpustack.monitoring import models as metrics
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import DisaggregationSpec, RoleSpec
+
+    api = monitoring_api
+    api.model.backend = "nightly-custom"
+    api.model.roles = [RoleSpec(name=role) for role in ("prefill", "decode", "router")]
+    api.model.disaggregation = DisaggregationSpec(mode="sglang-nixl")
+    api.instance.role = "decode"
+    monkeypatch.setattr(route, "collect_model_metrics", metrics.collect_model_metrics)
+    monkeypatch.setattr(metrics, "_prometheus_url", lambda: None)
+    monkeypatch.setattr(
+        InferenceBackend,
+        "cached_all",
+        AsyncMock(
+            return_value=[
+                InferenceBackend(
+                    backend_name=api.model.backend,
+                    owner_principal_id=42,
+                    backend_family="SGLang",
+                ),
+                InferenceBackend(
+                    backend_name=api.model.backend,
+                    owner_principal_id=43,
+                    backend_family="vLLM",
+                ),
+            ]
+        ),
+    )
+    with TestClient(api.app) as client:
+        response = client.get("/v2/models/9/metrics")
+    assert response.status_code == 200, response.text
+    data = response.json()["metrics"]
+    assert data["pd_kv_transfer"]["measurement_scope"] == "bootstrap_handshake"
+    assert data["pd_decode_transfer_queue"]["status"] != "unsupported"
+    assert data["router_health"]["status"] != "unsupported"
+    assert {item["dimensions"]["role"] for item in data["ttft"]["summaries"]} == {
+        "decode"
+    }
+    assert api.model.backend == "nightly-custom"
 
 
 def test_owner_gets_runtime_contract_and_server_validated_options(monitoring_api):
