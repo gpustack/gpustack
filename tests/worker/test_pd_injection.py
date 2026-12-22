@@ -2289,6 +2289,42 @@ def test_epd_engine_command_keeps_user_parallelism(
 
 
 @pytest.mark.parametrize(
+    "response_role,command_flags,parameters,expected_tp",
+    [
+        ("user's assistant", "", [], 2),
+        ("assistant --tp=1", "", [], 2),
+        ("assistant", " --tp=1", [], 1),
+        ("assistant", "", ["--tp 1"], 1),
+    ],
+)
+def test_epd_parallelism_respects_rendered_command_tokens(
+    epd_execution_model, response_role, command_flags, parameters, expected_tp
+):
+    from gpustack.utils.command import find_int_parameter
+    from gpustack.worker.backends.vllm import VLLMServer
+
+    encoder = next(role for role in epd_execution_model.roles if role.name == "encoder")
+    encoder.run_command = (
+        "{{model_path}} " + f'--response-role="{response_role}"{command_flags}'
+    )
+    encoder.backend_parameters = parameters
+    instance = _instance("encoder", gpu_indexes=[0, 1])
+    backend = _backend(epd_execution_model, instance, server_class=VLLMServer)
+    backend._derive_max_model_len = lambda: None
+    backend._engine_inference_backend = lambda _: None
+
+    args, _ = backend._build_command_args(
+        port=40000, is_distributed=False, entrypoint=["vllm", "serve"]
+    )
+
+    assert f"--response-role={response_role}" in args
+    tp_flags = {"--tp", "--tensor-parallel-size"}
+    assert sum(arg.partition("=")[0] in tp_flags for arg in args) == 1
+    tp = find_int_parameter(args, ["tp", "tensor-parallel-size"], tokenized=True)
+    assert tp == expected_tp
+
+
+@pytest.mark.parametrize(
     "role,expected",
     [
         ("prefill", [("kv_side_channel", 2), ("ec_control", 4)]),

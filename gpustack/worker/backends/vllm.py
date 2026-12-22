@@ -1710,13 +1710,10 @@ class VLLMServer(InferenceServer):
         # distributed coordination follow the role's backend parameters.
         disaggregation = getattr(self._model, "disaggregation", None)
         if getattr(disaggregation, "topology", None) == "epd":
-            parallelism_parameters = normalize_vllm_parameters(
-                [
-                    *(entrypoint or []),
-                    *arguments,
-                    *(self._model.backend_parameters or []),
-                ]
+            command_argv = normalize_vllm_parameters(
+                [*(entrypoint or []), *arguments], tokenized=True
             )
+            parallelism_parameters = command_argv + self._distributed_parameters(ctx)
         arguments.extend(self._build_omni_arguments(ctx))
         if not (
             ctx.is_omni
