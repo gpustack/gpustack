@@ -413,9 +413,11 @@ async def test_batch_and_buffer_duplicates_are_reported_separately(caplog):
 
     with caplog.at_level("WARNING"):
         await accumulate_gateway_metrics(
-            [_metric(request_id=REQUEST_ID), _metric(request_id=REQUEST_ID)]
+            [_metric(request_id=REQUEST_ID) for _ in range(4)]
         )
         await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
 
+    assert "Dropped 3 gateway usage report(s)" in caplog.text
     assert "repeated a request_id already seen in the same batch" in caplog.text
+    assert "Dropped 1 gateway usage report(s)" in caplog.text
     assert "already buffered or being written" in caplog.text

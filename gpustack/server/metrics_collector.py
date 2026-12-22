@@ -140,9 +140,10 @@ class _SpillFile:
 class _LogThrottle:
     """Collapse a repeating event to one log line per interval.
 
-    ``hit`` counts the event and returns the number suppressed since the last
-    line when one is due, or ``None`` inside the interval. The count includes
-    the event that triggered the line.
+    ``hit`` adds ``events`` to the suppressed count and returns the total when
+    a line is due, or ``None`` inside the interval. The total includes the
+    events that triggered the line, so a caller that drops many reports in one
+    batch reports all of them rather than one.
     """
 
     def __init__(self, interval_seconds: float) -> None:
@@ -150,8 +151,8 @@ class _LogThrottle:
         self._last = -float("inf")
         self._suppressed = 0
 
-    def hit(self) -> Optional[int]:
-        self._suppressed += 1
+    def hit(self, events: int = 1) -> Optional[int]:
+        self._suppressed += events
         now = time.monotonic()
         if now - self._last < self.interval:
             return None
@@ -947,7 +948,7 @@ def _scan_spill_dir(spill_dir: Path) -> List[_SpillFile]:
     # An offset without its data file is left over from a crash after the
     # data file was removed; nothing can be replayed from it.
     for seq in offsets:
-        _unlink_quietly(spill_dir / f"spill-{seq}{_SPILL_OFFSET_SUFFIX}")
+        _unlink_quietly(_spill_offset_path(spill_dir / f"spill-{seq}.jsonl"))
     spill_files.sort(key=lambda spill_file: spill_file.seq)
     return spill_files
 
@@ -1020,7 +1021,8 @@ def _make_spill_room(needed_bytes: int) -> bool:
     replayed is skipped, so eviction cannot pull the file out from under the
     write. A victim leaves the accounting only after its file is gone: if the
     unlink fails the incoming spill is rejected, because an untracked file
-    would let the ring outgrow its cap and replay rows nothing owns.
+    would let the ring outgrow its cap and replay rows nothing owns. Caller
+    must hold ``_spill_disk_lock``.
     """
     max_bytes = envs.USAGE_DETAILS_SPILL_MAX_BYTES
     if needed_bytes > max_bytes:
@@ -1037,7 +1039,13 @@ def _make_spill_room(needed_bytes: int) -> bool:
         victim = _spill_files[index]
         if not _remove_spill_file(victim):
             return False
-        del _spill_files[index]
+        # Remove by identity, not by the captured index: a replay cannot
+        # mutate the list while the lock is held, but the identity check keeps
+        # the invariant independent of that.
+        for position, candidate in enumerate(_spill_files):
+            if candidate is victim:
+                del _spill_files[position]
+                break
         total -= victim.size
         dropped += 1
     if dropped:
@@ -1146,6 +1154,10 @@ def _advance_spill_file(spill_file: _SpillFile, next_offset: int) -> bool:
     from this file until the write is done.
     """
     if next_offset >= spill_file.size:
+        # The batch is committed, so advance the in-memory offset before the
+        # delete: if the unlink fails, the next pass retries cleanup without
+        # inserting the same rows again.
+        spill_file.offset = next_offset
         removed = _remove_spill_file(spill_file)
         with _spill_disk_lock:
             spill_file.in_use = False
@@ -1343,14 +1355,18 @@ def _maybe_warn_duplicate_reports(
     Suppressed counts accumulate and are reported with the next line. Caller
     must hold ``gateway_buffers_lock``.
     """
-    if batch_duplicates > 0 and (count := _BATCH_DUPLICATE_REPORT_THROTTLE.hit()):
+    if batch_duplicates > 0 and (
+        count := _BATCH_DUPLICATE_REPORT_THROTTLE.hit(batch_duplicates)
+    ):
         logger.warning(
             "Dropped %d gateway usage report(s) in the last ~%ds that "
             "repeated a request_id already seen in the same batch.",
             count,
             int(_BATCH_DUPLICATE_REPORT_THROTTLE.interval),
         )
-    if buffer_duplicates > 0 and (count := _BUFFER_DUPLICATE_REPORT_THROTTLE.hit()):
+    if buffer_duplicates > 0 and (
+        count := _BUFFER_DUPLICATE_REPORT_THROTTLE.hit(buffer_duplicates)
+    ):
         logger.warning(
             "Dropped %d gateway usage report(s) in the last ~%ds whose "
             "request_id was already buffered or being written.",

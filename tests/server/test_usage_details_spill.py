@@ -480,6 +480,44 @@ def test_configure_deletes_a_fully_consumed_file(tmp_path, monkeypatch):
     assert list(spill_dir.iterdir()) == []
 
 
+def test_configure_deletes_an_orphan_offset_sidecar(tmp_path, monkeypatch):
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_SPILL_DIR", "")
+    spill_dir = tmp_path / "usage-details-spill" / "server"
+    spill_dir.mkdir(parents=True)
+    (spill_dir / "spill-1.jsonl.offset").write_text("999")
+
+    assert mc.configure_usage_details_spill(str(tmp_path), "server") is True
+
+    assert mc._spill_files == []
+    assert list(spill_dir.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_a_new_spill_does_not_inherit_an_orphan_offset(
+    spill_dir, db, monkeypatch
+):
+    (spill_dir / "spill-1.jsonl.offset").write_text("999")
+    assert mc.configure_usage_details_spill(str(spill_dir.parents[1]), "test") is True
+    assert mc._spill_next_seq == 1
+
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+    await accumulate_gateway_metrics([_metric(REQUEST_ID)])
+    await accumulate_gateway_metrics([_metric(OTHER_REQUEST_ID)])
+    assert _spill_path(spill_dir, 1).exists()
+
+    # A restart must not read the leftover sidecar as "this file is consumed".
+    assert mc.configure_usage_details_spill(str(spill_dir.parents[1]), "test") is True
+    assert [spill_file.seq for spill_file in mc._spill_files] == [1]
+    assert mc._spill_files[0].offset == 0
+
+    await flush_gateway_metrics()
+
+    assert {row.request_id for row in await _details(db)} == {
+        REQUEST_ID,
+        OTHER_REQUEST_ID,
+    }
+
+
 @pytest.mark.asyncio
 async def test_spill_disk_work_runs_off_the_event_loop(spill_dir, monkeypatch):
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
@@ -651,3 +689,20 @@ async def test_a_failed_flush_keeps_the_rollup_of_a_spilled_row(
         REQUEST_ID,
         OTHER_REQUEST_ID,
     }
+
+
+@pytest.mark.asyncio
+async def test_a_failed_unlink_does_not_replay_the_last_batch_again(
+    spill_dir, db, monkeypatch
+):
+    path = _write_spill_file(spill_dir, 1, [_metric(REQUEST_ID)])
+    mc._spill_files = [mc._SpillFile(seq=1, path=path, size=path.stat().st_size)]
+    monkeypatch.setattr(mc, "_remove_spill_file", lambda spill_file: False)
+
+    assert await mc.replay_usage_details_spill() == 1
+    assert mc._spill_files[0].offset == path.stat().st_size
+
+    # The file is still there, but its committed batch is past the offset.
+    assert await mc.replay_usage_details_spill() == 0
+
+    assert [row.request_id for row in await _details(db)] == [REQUEST_ID]
