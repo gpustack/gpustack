@@ -205,15 +205,15 @@ def test_header_auth_adds_every_configured_header():
     ]
 
 
-def test_the_transformer_cr_is_off_by_default_and_after_ext_auth():
+def test_the_transformer_cr_is_off_by_default_and_at_the_forwarding_stage():
     spec = mcp_header_transformer_plugin(
         _cfg(), [("default/mcp-server-7", mcp_server_credential_req_rules(None))]
     )
     assert spec.defaultConfigDisable is True
-    assert spec.phase == "AUTHN"
-    # Higress runs same-phase plugins in descending priority order, so the
-    # transformer must sit below ext-auth (360) to run after it.
-    assert spec.priority < 360
+    assert spec.phase == "UNSPECIFIED_PHASE"
+    # Higress applies same-phase plugins by descending priority, and this
+    # phase runs after AUTHN/AUTHZ; 110 is one step ahead of ai-proxy (100).
+    assert spec.priority == 110
     assert "descending" in mcp_header_transformer_plugin.__doc__
     assert spec.matchRules[0].ingress == ["default/mcp-server-7"]
     assert spec.matchRules[0].config["reqRules"][0]["operate"] == "remove"
