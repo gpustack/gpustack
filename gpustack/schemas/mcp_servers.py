@@ -4,6 +4,7 @@ from enum import Enum
 from typing import Any, ClassVar, Dict, List, Optional
 
 from pydantic import BaseModel, Field as PydanticField, field_validator, model_validator
+from sqlalchemy import Enum as SQLEnum
 from sqlmodel import (
     Column,
     Field,
@@ -12,7 +13,6 @@ from sqlmodel import (
     JSON,
     Relationship,
     SQLModel,
-    String,
     Text,
     UniqueConstraint,
 )
@@ -185,7 +185,11 @@ class McpServerUpdate(SQLModel):
     transport: McpTransportEnum = Field(
         default=McpTransportEnum.STREAMABLE_HTTP,
         nullable=False,
-        sa_type=String(32),
+        sa_type=SQLEnum(
+            McpTransportEnum,
+            native_enum=False,
+            values_callable=lambda enums: [e.value for e in enums],
+        ),
     )
     upstream_path: Optional[str] = Field(default=None, nullable=True, max_length=255)
     auth: Optional[McpServerAuth] = None
@@ -193,7 +197,11 @@ class McpServerUpdate(SQLModel):
     access_policy: AccessPolicyEnum = Field(
         default=AccessPolicyEnum.AUTHED,
         nullable=False,
-        sa_type=String(32),
+        sa_type=SQLEnum(
+            AccessPolicyEnum,
+            native_enum=False,
+            values_callable=lambda enums: [e.value for e in enums],
+        ),
     )
 
     @field_validator("name", mode="before")
@@ -246,7 +254,11 @@ class McpServerBase(McpServerUpdate):
     state: McpServerStateEnum = Field(
         default=McpServerStateEnum.PENDING,
         nullable=False,
-        sa_type=String(32),
+        sa_type=SQLEnum(
+            McpServerStateEnum,
+            native_enum=False,
+            values_callable=lambda enums: [e.value for e in enums],
+        ),
     )
     state_message: Optional[str] = Field(default=None, nullable=True)
     last_checked_at: Optional[datetime] = Field(
