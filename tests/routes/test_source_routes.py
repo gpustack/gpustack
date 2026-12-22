@@ -1017,6 +1017,21 @@ class TestBackendSourceConfig:
         assert await _configured_content(session) == original
 
     @pytest.mark.asyncio
+    async def test_community_url_skips_padded_routers_on_write_and_reload(
+        self, session
+    ):
+        valid = yaml.safe_load(_backends("Vendor-vllm", "v1"))
+        router = yaml.safe_load(_backends(" sgl-router ", "nightly"))
+        await _configure_community(session, yaml.safe_dump(router + valid))
+        assert yaml.safe_load(await _configured_content(session)) == valid
+
+        updated = yaml.safe_load(_backends("Vendor-vllm", "v2"))
+        router = yaml.safe_load(_backends(" vLLM Router ", "nightly"))
+        _REMOTE["doc"] = yaml.safe_dump(updated + router)
+        await reload_source_config(session, _COMMUNITY_BACKEND_SPEC, None)
+        assert yaml.safe_load(await _configured_content(session)) == updated
+
+    @pytest.mark.asyncio
     async def test_family_refresh_preserves_deployed_backend_identity(self, session):
         document = yaml.safe_load(_backends("my-community", "v1"))
         document[0]["backend_family"] = "vLLM"
