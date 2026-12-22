@@ -210,12 +210,16 @@ def test_instance_panels_count_each_model_once_across_server_replicas(tmp_path):
     _check_instance_panels(tmp_path, inputs, checks)
 
 
-def test_pd_instance_panels_deduplicate_and_keep_role_shortfalls(tmp_path):
+@pytest.mark.parametrize("decode_ready", [(0, 0), (1, 0)])
+def test_pd_instance_panels_deduplicate_and_keep_role_shortfalls(
+    tmp_path, decode_ready
+):
     dashboard = _dashboard('gpustack-pd.json')
     panels = {p['id']: p for p in dashboard['panels']}
     inputs = []
-    for server in ('s1', 's2'):
-        for role, ready in [('prefill', 2), ('decode', 0)]:
+    # A newer ready snapshot must not mask the other server's shortfall.
+    for server, decoder in zip(('s1', 's2'), decode_ready):
+        for role, ready in [('prefill', 2), ('decode', decoder)]:
             labels = (
                 f'cluster_id="1",cluster_name="c",model_id="10",model_name="pd",'
                 f'role="{role}",instance="{server}"'
@@ -228,7 +232,7 @@ def test_pd_instance_panels_deduplicate_and_keep_role_shortfalls(tmp_path):
                     )
                 )
     checks = []
-    for pid, prefill, decode in [(38, 2, 0), (39, 0, 1)]:
+    for pid, prefill, decode in [(38, 2, max(decode_ready)), (39, 0, 1)]:
         expr = panels[pid]['targets'][0]['expr']
         checks.append(
             dict(

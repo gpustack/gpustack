@@ -764,9 +764,15 @@ def _pd_model(mode, **overrides):
     [
         # Replica counts on ordinary deployments are already instance counts.
         (3, 2, (), (), (3, 1)),
+        (None, None, (), (), (0, 0)),
         (1, 2, (), (), (1, 0)),
         (0, 1, (), (), (0, 0)),
         (1, 3, (1, 1, 1), (1, 1, 1), (3, 0)),
+        # The execution plan can add a router and a KV conductor to 1P1D.
+        (1, 3, (1, 1), (1, 1, 1), (3, 0)),
+        (1, 2, (1, 1), (1, 1, 0), (3, 1)),
+        (1, 3, (1, 1), (1, 1, 1, 0), (4, 1)),
+        (0, 1, (1, 1), (0, 0, 1, 0), (0, 0)),
         (1, 5, (3, 1, 1), (3, 1, 1), (5, 0)),
         # Extra or draining prefill members cannot cover a missing decoder.
         (1, 3, (1, 1, 1), (2, 0, 1), (3, 1)),
@@ -774,11 +780,12 @@ def _pd_model(mode, **overrides):
         # The spec is authoritative before status arrives and during a resize.
         (1, 0, (1, 1, 1), (), (3, 3)),
         (1, 3, (2, 1, 1), (1, 1, 1), (4, 1)),
+        (1, 3, (1, 1, 2), (1, 1, 1), (4, 1)),
         (0, 2, (2, 1, 1), (1, 1, 0), (0, 0)),
     ],
 )
 async def test_model_instance_counts(replicas, running, targets, ready, expected):
-    names = ("prefill", "decode", "router")
+    names = ("prefill", "decode", "router", "kv-conductor")
     model = _pd_model(
         PDModeEnum.VLLM_NIXL,
         replicas=replicas,
@@ -801,14 +808,23 @@ async def test_model_instance_counts(replicas, running, targets, ready, expected
 
     desired, unready = expected
     assert _sample_value(metrics, "gpustack:model_desired_instances") == desired
-    assert _sample_value(metrics, "gpustack:model_running_instances") == running
+    assert _sample_value(metrics, "gpustack:model_running_instances") == (running or 0)
     assert _sample_value(metrics, "gpustack:model_unready_instances") == unready
-    role_counts = next(
-        m for m in metrics if m.name == "gpustack:model_role_desired_instances"
-    )
-    assert {s.labels["role"]: s.value for s in role_counts.samples} == {
-        k: v if replicas else 0 for k, v in zip(names, targets)
-    }
+    # Roles present only in the execution status have a single managed replica.
+    expected_desired = dict.fromkeys(names[: len(ready)], 1)
+    expected_desired.update(zip(names, targets))
+    if not replicas:
+        expected_desired = dict.fromkeys(expected_desired, 0)
+    expected_ready = dict.fromkeys(expected_desired, 0)
+    expected_ready.update(zip(names, ready))
+    for kind, expected_counts in [
+        ("desired", expected_desired),
+        ("ready", expected_ready),
+    ]:
+        metric = next(
+            m for m in metrics if m.name == f"gpustack:model_role_{kind}_instances"
+        )
+        assert {s.labels["role"]: s.value for s in metric.samples} == expected_counts
 
 
 @pytest.mark.asyncio

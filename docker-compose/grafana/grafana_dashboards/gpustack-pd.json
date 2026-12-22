@@ -169,7 +169,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (role) (clamp_min(max by (cluster_id, model_id, role) (gpustack:model_role_desired_instances{cluster_name=\"$cluster_name\", model_name=\"$model_name\"}) - max by (cluster_id, model_id, role) (gpustack:model_role_ready_instances{cluster_name=\"$cluster_name\", model_name=\"$model_name\"}), 0))",
+          "expr": "sum by (role) (max by (cluster_id, model_id, role) (clamp_min(gpustack:model_role_desired_instances{cluster_name=\"$cluster_name\", model_name=\"$model_name\"} - gpustack:model_role_ready_instances{cluster_name=\"$cluster_name\", model_name=\"$model_name\"}, 0)))",
           "legendFormat": "{{role}}",
           "range": false,
           "refId": "A",

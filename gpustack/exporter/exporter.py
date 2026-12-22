@@ -25,6 +25,7 @@ from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.models import (
     CategoryEnum,
     Model,
+    RoleNameEnum,
     shared_cache_service_ids_by_role,
 )
 from gpustack.schemas.workers import Worker, WorkerStateEnum
@@ -66,16 +67,26 @@ def _runtime_source_labels(source) -> dict:
 
 
 def _role_instance_counts(model: Model) -> Dict[str, Tuple[int, int]]:
-    """Return effective desired and ready counts for each configured role."""
-    # For role-based deployments replicas switches the whole group on or off.
-    # Role status can lag a resize or be absent until the first reconciliation.
+    """Count configured roles and managed members of the bound PD plan."""
+    roles = getattr(model, "roles", None)
+    if not roles:
+        return {}
+
+    # The controller records the effective plan in role_status, including
+    # managed roles absent from the spec. Explicit targets take precedence
+    # while status catches up with a resize.
     statuses = getattr(model, "role_status", None) or {}
+    targets = {role.name: role.replicas or 0 for role in roles}
+    for name in (RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value):
+        if name not in targets and name in statuses:
+            targets[name] = statuses[name].desired or 0
+
     counts = {}
-    for role in getattr(model, "roles", None) or []:
-        status = statuses.get(role.name)
-        counts[role.name] = (
-            role.replicas if model.replicas else 0,
-            status.ready if status else 0,
+    for name, target in targets.items():
+        status = statuses.get(name)
+        counts[name] = (
+            target if model.replicas else 0,
+            (status.ready or 0) if status else 0,
         )
     return counts
 
@@ -367,14 +378,13 @@ class MetricExporter(Collector):
                 )
 
                 roles = _role_instance_counts(model)
-                counts = roles.values() or [(model.replicas, model.ready_replicas)]
+                running = model.ready_replicas or 0
+                counts = roles.values() or [(model.replicas or 0, running)]
                 # Surplus instances cannot serve a different role or deployment.
                 desired = sum(target for target, _ in counts)
                 unready = sum(max(target - ready, 0) for target, ready in counts)
                 model_desired_instances.add_metric(model_label_values, desired)
-                model_running_instances.add_metric(
-                    model_label_values, model.ready_replicas
-                )
+                model_running_instances.add_metric(model_label_values, running)
                 model_unready_instances.add_metric(model_label_values, unready)
 
                 for role_name, (target, ready) in roles.items():
