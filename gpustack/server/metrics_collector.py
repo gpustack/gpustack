@@ -1085,7 +1085,10 @@ def _finish_spill_batch(
     gateway_details_request_ids.difference_update(consumed_ids)
     spill_file.in_use = False
     if remainder_offset is None or remainder_offset >= spill_file.size:
-        _spill_files.remove(spill_file)
+        for index, candidate in enumerate(_spill_files):
+            if candidate is spill_file:
+                del _spill_files[index]
+                break
         _unlink_quietly(spill_file.path)
         return
     tmp = spill_file.path.with_name(spill_file.path.name + _SPILL_TMP_SUFFIX)
