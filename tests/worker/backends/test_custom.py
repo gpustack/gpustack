@@ -828,7 +828,7 @@ def _custom_env_server(
     role=None,
 ):
     backend = CustomServer.__new__(CustomServer)
-    backend._model = SimpleNamespace(env=model_env, disaggregation=None)
+    backend._model = SimpleNamespace(env=model_env, disaggregation=None, roles=[])
     backend._model_spec = None
     backend._model_path = None
     backend._model_instance = SimpleNamespace(
