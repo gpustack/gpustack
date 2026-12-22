@@ -37,6 +37,7 @@ from gpustack.schemas.usage_details import (
 from gpustack.utils.usage_details_export import (
     details_export_column_keys,
     details_export_row,
+    details_export_row_from_record,
 )
 
 RANGE = {"start_date": date(2026, 11, 1), "end_date": date(2026, 11, 30)}
@@ -785,3 +786,98 @@ async def test_the_truncation_warning_is_logged_once_an_hour_at_most(
         warn(1003, 2000)
 
         assert len(caplog.records) == 2
+
+
+@pytest.mark.parametrize(
+    "overrides,org_info",
+    [
+        ({}, {10: ("acme", "org")}),
+        ({"operation": "CHAT_COMPLETION"}, {10: ("acme", "org")}),
+        ({"operation": OperationEnum.EMBEDDING}, {10: ("acme", "org")}),
+        ({"operation": "retired_op"}, {}),
+        ({"operation": None, "tags": None}, {}),
+        (
+            {
+                "started_at": None,
+                "completed_at": None,
+                "consumer_principal_id": None,
+                "model_route_id": None,
+                "model_route_name": "stale-route",
+                "user_id": None,
+                "user_name": "stale-user",
+                "api_key_id": None,
+                "api_key_name": "stale-key",
+                "tags": {"b": "2", "a": "1"},
+                "prompt_token_count": None,
+                "completion_token_count": None,
+                "prompt_cached_token_count": None,
+                "image_count": 2,
+                "image_pixel_count": 2048,
+                "archived": False,
+            },
+            {},
+        ),
+    ],
+)
+def test_details_export_row_from_record_matches_item_path(overrides, org_info):
+    """Direct record flattening matches the item-model export path cell for cell."""
+    record = _row(**overrides)
+    expected = list(details_export_row(_build_item(record, org_info)))
+    actual = list(details_export_row_from_record(record, org_info))
+
+    assert actual == expected
+
+
+@pytest.mark.asyncio
+async def test_stream_details_rows_offloads_batch_build_and_skips_existence_queries(
+    monkeypatch,
+):
+    """Details export builds batches off the event loop without unused existence lookups."""
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    calls = []
+    real_to_thread = asyncio.to_thread
+
+    async def spy_to_thread(func, *args, **kwargs):
+        calls.append(getattr(func, "__name__", str(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    class _PartitionsResult:
+        def partitions(self, size):
+            async def gen():
+                yield [_row(id=1), _row(id=2)]
+                yield [_row(id=3), _row(id=4)]
+
+            return gen()
+
+        async def close(self):
+            pass
+
+    class _Session:
+        async def stream(self, stmt):
+            return _PartitionsResult()
+
+    class _EnrichCtx:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *args):
+            pass
+
+    existence_spy = AsyncMock()
+    org_spy = AsyncMock(return_value={10: ("acme", "org")})
+    monkeypatch.setattr(usage_details.asyncio, "to_thread", spy_to_thread)
+    monkeypatch.setattr(usage_details, "async_session", lambda: _EnrichCtx())
+    monkeypatch.setattr(usage_details, "_organization_info_by_id", org_spy)
+    monkeypatch.setattr(usage_details, "_existing_entity_ids", existence_spy)
+
+    query = SimpleNamespace(items_statement=None, effective_scope="all")
+    rows = [
+        row async for row in usage_details._stream_details_rows(_Session(), query, 3)
+    ]
+
+    assert len(rows) == 3
+    assert calls == ["_build_details_export_batch", "_build_details_export_batch"]
+    assert org_spy.await_count == 1
+    assert existence_spy.await_count == 0

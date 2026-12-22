@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import csv
 import io
+import threading
 import time
 import zipfile
 from datetime import date, datetime
@@ -158,13 +159,37 @@ def _csv_cell(value: Any) -> Any:
     return value
 
 
+_CSV_BATCH_ROWS = 256
+_ZIP_WRITE_CHUNK_BYTES = 64 * 1024
+_XLSX_BATCH_ROWS = 256
+
+
+def _encode_csv_raw_row(row: Sequence[Any]) -> bytes:
+    """Encode a single pre-formatted CSV row (header or trailer) as UTF-8."""
+    text = io.StringIO(newline="")
+    csv.writer(text).writerow(row)
+    return text.getvalue().encode("utf-8")
+
+
+def _encode_csv_rows(rows: Sequence[Sequence[Any]]) -> bytes:
+    """Encode a batch of data rows as UTF-8 CSV bytes."""
+    text = io.StringIO(newline="")
+    writer = csv.writer(text)
+    cells: List[Any] = []
+    for row in rows:
+        cells.clear()
+        cells.extend(_csv_cell(value) for value in row)
+        writer.writerow(cells)
+    return text.getvalue().encode("utf-8")
+
+
 async def stream_csv(
     columns: Sequence[str],
     rows: AsyncIterator[Sequence[Any]],
     *,
     trailer: Optional[str] = None,
 ) -> AsyncIterator[bytes]:
-    """Yield a UTF-8 CSV with a BOM, streaming row by row.
+    """Yield a UTF-8 CSV with a BOM, streaming in bounded row batches.
 
     The BOM is what makes Excel recognize UTF-8 on a double-click; without it
     non-ASCII headers arrive mojibake on Windows.
@@ -176,34 +201,33 @@ async def stream_csv(
     comment syntax, and a one-field last line is a parse error for the strict
     readers these files exist for.
 
+    Rows are encoded in small batches on a worker thread so a large export
+    never monopolizes the event loop or emits one tiny chunk per row.
+
     ``rows`` is closed when this generator finishes or is closed early, so an
     abandoned download doesn't leave the row source (and its cursor) open.
     """
-    buffer = _ChunkBuffer()
-    # ``write_through`` stops TextIOWrapper from holding rows back until an
-    # arbitrary flush boundary — every written row must reach the chunk buffer
-    # so the generator can yield it.
-    text = io.TextIOWrapper(buffer, encoding="utf-8", newline="", write_through=True)
-    writer = csv.writer(text)
-
-    yield CSV_UTF8_BOM
     columns = list(columns)
-    writer.writerow(columns)
-    yield buffer.drain()
+    yield CSV_UTF8_BOM
+    yield _encode_csv_raw_row(columns)
 
+    batch: List[Sequence[Any]] = []
     async with _closing(rows):
         async for row in rows:
-            writer.writerow([_csv_cell(value) for value in row])
-            chunk = buffer.drain()
-            if chunk:
-                yield chunk
+            batch.append(row)
+            if len(batch) >= _CSV_BATCH_ROWS:
+                chunk = await asyncio.to_thread(_encode_csv_rows, batch)
+                batch = []
+                if chunk:
+                    yield chunk
+
+    if batch:
+        chunk = await asyncio.to_thread(_encode_csv_rows, batch)
+        if chunk:
+            yield chunk
 
     if trailer:
-        writer.writerow([f"# {trailer}"] + [""] * (len(columns) - 1))
-    text.flush()
-    tail = buffer.drain()
-    if tail:
-        yield tail
+        yield _encode_csv_raw_row([f"# {trailer}"] + [""] * (len(columns) - 1))
 
 
 async def take_rows(
@@ -256,6 +280,98 @@ async def _as_async_iterator(members) -> AsyncIterator[Any]:
         yield member
 
 
+class _ZipWriter:
+    """Thread-safe sequential writer over a streaming ``zipfile.ZipFile``.
+
+    Each method acquires ``_lock`` so cancellation while a worker thread is
+    running never races with cleanup closing the open member and archive.
+    """
+
+    def __init__(self) -> None:
+        self._buffer = _ChunkBuffer()
+        self._lock = threading.Lock()
+        self._archive: Optional[zipfile.ZipFile] = zipfile.ZipFile(
+            self._buffer, mode="w", compression=zipfile.ZIP_DEFLATED
+        )
+        self._member: Any = None
+
+    def open_member(self, name: str) -> bytes:
+        with self._lock:
+            if self._archive is None:
+                return b""
+            self._member = self._archive.open(name, mode="w")
+            return self._buffer.drain()
+
+    def write_member(self, data: bytes) -> bytes:
+        with self._lock:
+            if self._member is None:
+                return b""
+            self._member.write(data)
+            return self._buffer.drain()
+
+    def close_member(self) -> bytes:
+        with self._lock:
+            if self._member is None:
+                return b""
+            member = self._member
+            self._member = None
+            member.close()
+            return self._buffer.drain()
+
+    def close_archive(self) -> bytes:
+        with self._lock:
+            if self._member is not None:
+                member = self._member
+                self._member = None
+                member.close()
+            if self._archive is None:
+                return b""
+            archive = self._archive
+            self._archive = None
+            archive.close()
+            return self._buffer.drain()
+
+
+async def _stream_zip_member(
+    writer: _ZipWriter,
+    name: str,
+    chunks: AsyncIterator[bytes],
+) -> AsyncIterator[bytes]:
+    """Deflate one archive member on worker threads, yielding compressed output."""
+    member_closed = False
+    try:
+        async with _closing(chunks):
+            header = await asyncio.to_thread(writer.open_member, name)
+            if header:
+                yield header
+            pending: List[bytes] = []
+            pending_size = 0
+            async for chunk in chunks:
+                if not chunk:
+                    continue
+                pending.append(chunk)
+                pending_size += len(chunk)
+                if pending_size >= _ZIP_WRITE_CHUNK_BYTES:
+                    data = pending[0] if len(pending) == 1 else b"".join(pending)
+                    pending = []
+                    pending_size = 0
+                    payload = await asyncio.to_thread(writer.write_member, data)
+                    if payload:
+                        yield payload
+            if pending:
+                data = pending[0] if len(pending) == 1 else b"".join(pending)
+                payload = await asyncio.to_thread(writer.write_member, data)
+                if payload:
+                    yield payload
+        payload = await asyncio.to_thread(writer.close_member)
+        member_closed = True
+        if payload:
+            yield payload
+    finally:
+        if not member_closed:
+            await asyncio.to_thread(writer.close_member)
+
+
 async def stream_zip(
     members: Union[
         Iterable[Tuple[str, AsyncIterator[bytes]]],
@@ -267,6 +383,10 @@ async def stream_zip(
     ``zipfile`` detects that the sink is not seekable and switches to data
     descriptors, so the archive can be produced in one forward pass.
 
+    Deflate compression and CRC32 run on worker threads (where ``zlib``
+    releases the GIL) on coalesced chunks so streaming a large archive does
+    not stall concurrent requests on the event loop.
+
     ``members`` may be an async iterator, which is how a caller keeps a
     resource alive across several members (one cursor feeding every part of a
     split export). Both it and each member's byte stream are closed when this
@@ -274,25 +394,25 @@ async def stream_zip(
     is the case that would otherwise strand an open cursor until the event
     loop got around to finalizing an abandoned generator.
     """
-    buffer = _ChunkBuffer()
+    writer = _ZipWriter()
     if not hasattr(members, "__aiter__"):
         members = _as_async_iterator(members)
-    with zipfile.ZipFile(buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
+    archive_closed = False
+    try:
         async with _closing(members) as member_stream:
             async for name, chunks in member_stream:
-                async with _closing(chunks):
-                    with archive.open(name, mode="w") as member:
-                        async for chunk in chunks:
-                            member.write(chunk)
-                            payload = buffer.drain()
-                            if payload:
-                                yield payload
-                payload = buffer.drain()
-                if payload:
-                    yield payload
-    tail = buffer.drain()
-    if tail:
-        yield tail
+                async with _closing(
+                    _stream_zip_member(writer, name, chunks)
+                ) as member_payloads:
+                    async for payload in member_payloads:
+                        yield payload
+        tail = await asyncio.to_thread(writer.close_archive)
+        archive_closed = True
+        if tail:
+            yield tail
+    finally:
+        if not archive_closed:
+            await asyncio.to_thread(writer.close_archive)
 
 
 # Enough for "2026-08-12" and "2026-08-12 10:30:00" plus Excel's cell padding.
@@ -365,6 +485,44 @@ def _write_row(worksheet, row_index, row, date_format, datetime_format) -> None:
             worksheet.write_string(row_index, index, str(value))
 
 
+class _WorkbookWriter:
+    """Thread-safe sequential writer over an ``xlsxwriter.Workbook``.
+
+    Row batch writes and ``close()`` share ``_lock`` and ``_closed`` so
+    cancellation while a worker thread is scheduled or running never races
+    with teardown and never blocks the event loop waiting on the lock.
+    """
+
+    def __init__(self, workbook: Any) -> None:
+        self._workbook = workbook
+        self._lock = threading.Lock()
+        self._closed = False
+
+    def write_rows(
+        self,
+        worksheet: Any,
+        start_row: int,
+        rows: Sequence[Sequence[Any]],
+        date_format: Any,
+        datetime_format: Any,
+    ) -> int:
+        with self._lock:
+            if self._closed:
+                return start_row
+            row_index = start_row
+            for row in rows:
+                _write_row(worksheet, row_index, row, date_format, datetime_format)
+                row_index += 1
+            return row_index
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._workbook.close()
+
+
 async def build_xlsx(
     sheets: Iterable[Tuple[str, Sequence[str], AsyncIterator[Sequence[Any]]]],
 ) -> bytes:
@@ -404,6 +562,7 @@ async def build_xlsx(
     date_format = workbook.add_format({"num_format": "yyyy-mm-dd"})
     datetime_format = workbook.add_format({"num_format": "yyyy-mm-dd hh:mm:ss"})
     taken: set = set()
+    writer = _WorkbookWriter(workbook)
     try:
         for name, columns, rows in sheets:
             worksheet = workbook.add_worksheet(_unique_sheet_name(name, taken))
@@ -422,18 +581,36 @@ async def build_xlsx(
             for index, column in enumerate(columns):
                 worksheet.write_string(0, index, column)
             row_index = 1
+            batch: List[Sequence[Any]] = []
             async with _closing(rows):
                 async for row in _chain_first(first_row, rows):
-                    _write_row(worksheet, row_index, row, date_format, datetime_format)
-                    row_index += 1
+                    batch.append(row)
+                    if len(batch) >= _XLSX_BATCH_ROWS:
+                        row_index = await asyncio.to_thread(
+                            writer.write_rows,
+                            worksheet,
+                            row_index,
+                            batch,
+                            date_format,
+                            datetime_format,
+                        )
+                        batch = []
+            if batch:
+                row_index = await asyncio.to_thread(
+                    writer.write_rows,
+                    worksheet,
+                    row_index,
+                    batch,
+                    date_format,
+                    datetime_format,
+                )
     finally:
         # ``close()`` is where the workbook is actually built: it reads back
         # every temporary file, deflates it and assembles the zip, all
-        # synchronously. On a 100k-row export that is seconds during which the
-        # event loop cannot run anything else — every other request on this
-        # process would wait — so it goes to a worker thread. Nothing else
-        # touches the workbook at this point, so the handoff is safe.
-        await asyncio.to_thread(workbook.close)
+        # synchronously. Running it via ``writer.close`` on a worker thread
+        # avoids blocking the event loop both during assembly and while
+        # waiting for any in-flight batch write on cancellation.
+        await asyncio.to_thread(writer.close)
     return buffer.getvalue()
 
 

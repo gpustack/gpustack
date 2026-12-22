@@ -725,12 +725,11 @@ USAGE_EXPORT_SOFT_ROWS = int(os.getenv("GPUSTACK_USAGE_EXPORT_SOFT_ROWS", 10000)
 # tabs it renders — at most 4 today (3 built-in + the enterprise Organization
 # breakdown) — so this is headroom, not a limit anyone should reach.
 USAGE_EXPORT_MAX_SHEETS = 10
-# Rows pulled off the server-side cursor per batch. Bounds peak memory and
-# nothing else — enrichment is memoized per entity for the whole export, so it
-# does not scale with this. Raising it buys very little: a 105k-row export
-# spends about 2s in total waiting on its 106 fetches, so eliminating them all
-# would not be felt.
-USAGE_EXPORT_STREAM_CHUNK_ROWS = 1000
+# Rows pulled off the server-side cursor per batch. Kept modest so each fetch
+# decodes quickly on the event loop and stays below CPython's gen-0 GC
+# promotion threshold, avoiding repeated full gen-2 collections during large
+# exports. Enrichment is memoized per entity across the whole export.
+USAGE_EXPORT_STREAM_CHUNK_ROWS = 200
 # Most files one split export may write, summed over its sheets — the real
 # ceiling on the whole feature at 10 x USAGE_EXPORT_MAX_ROWS, ~1M rows in one
 # download. Sized by what a browser download can finish rather than by what the
