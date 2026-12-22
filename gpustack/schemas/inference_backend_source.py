@@ -16,7 +16,7 @@ from gpustack.schemas.inference_backend import (
     is_built_in_backend,
     is_built_in_pd_router,
 )
-from gpustack.schemas.models import BackendSourceEnum, canonical_builtin_backend_name
+from gpustack.schemas.models import BackendSourceEnum
 from gpustack.schemas.source import (
     SourceContent,
     SourceMixin,
@@ -181,9 +181,11 @@ def _parse_backend_yaml(
         name = config.get("backend_name")
         if not name:
             raise ValueError(f"entry #{index} is missing backend_name")
-        # New sources must reserve the same names as deployment specs, even
-        # for lenient URL fetches. Reconcile existing cards by their stored names.
-        lookup_name = name if stored else canonical_builtin_backend_name(name)
+        if not isinstance(name, str):
+            raise ValueError(f"entry #{index} backend_name must be a string")
+        # Both reservation checks ignore case. Trim only the lookup key for
+        # incoming cards and keep stored identities intact during reconciliation.
+        lookup_name = name if stored else name.strip()
         if not _accept_community_backend_name(lookup_name, strict=strict):
             continue
         version_configs = config.get("version_configs")

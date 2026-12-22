@@ -463,6 +463,8 @@ def test_normalize_backend_yaml_validates():
         normalize_backend_yaml(
             yaml.safe_dump([{"version_configs": {"v1": {}}}])
         )  # no name
+    with pytest.raises(ValueError, match="backend_name must be a string"):
+        normalize_backend_yaml(yaml.safe_dump([_backend(42, {"v1": "img:v1"})]))
     with pytest.raises(ValueError):
         normalize_backend_yaml(yaml.safe_dump([_backend("foo", {})]))  # empty versions
     with pytest.raises(ValueError):
@@ -479,11 +481,20 @@ def test_normalize_backend_yaml_validates():
             )
 
 
-@pytest.mark.parametrize("name", [" vllm ", "SGLang ", " MiNdIe"])
-def test_community_source_rejects_padded_engine_names_on_write(name):
+@pytest.mark.parametrize(
+    "name,kind",
+    [
+        (" vllm ", "engine"),
+        ("SGLang ", "engine"),
+        (" MiNdIe", "engine"),
+        (" sgl-router ", "Router"),
+        (" SgLaNg Router ", "Router"),
+    ],
+)
+def test_community_source_rejects_padded_reserved_names_in_strict_mode(name, kind):
     cards = [_backend(n, {"v1": "img:v1"}) for n in (name, "vendor-vllm")]
     raw = yaml.safe_dump(cards)
-    with pytest.raises(ValueError, match="built-in engine"):
+    with pytest.raises(ValueError, match=f"built-in {kind}"):
         normalize_backend_yaml(raw, strict=True)
 
     # Reconciliation must still read all cards in a previously stored source.
