@@ -6,9 +6,10 @@ because both fail silently rather than loudly:
 * a key that should be gone must not survive into ``keys`` -- there it is
   authenticated locally, and on a PUBLIC route nothing behind the plugin will
   catch it;
-* a rule must list the fallback ingress name too, or the fallback trip drops to
-  the catch-all rule at the exact moment ``ai-proxy`` has replaced the
-  credential it would need there;
+* a route id must be listed under the flattened policy entry, or the plugin
+  sends the request to the server instead of skipping locally -- the fallback
+  trip included, since the plugin resolves the id from the fallback route name
+  too;
 * ``unrestricted`` must never be set on a key whose scope or
   ``allowed_model_names`` the server would still have checked -- on an AUTHED
   route the flag is what removes that check.
@@ -29,8 +30,9 @@ from gpustack.gateway.client import WasmPluginMatchRule, WasmPluginSpec
 from gpustack.gateway.ext_auth import (
     ext_auth_init_spec_diff,
     ext_auth_reconcile_spec_diff,
-    route_match_rules,
+    model_route_prefix,
     route_match_regexes,
+    route_policy_lists,
 )
 from gpustack.schemas.api_keys import PermissionScope
 from gpustack.schemas.model_routes import AccessPolicyEnum
@@ -38,7 +40,7 @@ from gpustack.schemas.principals import PrincipalType
 from gpustack.server.bus import EventType
 from gpustack.server.gateway_auth_reconciler import (
     KEY_ENTRY_BYTES,
-    MATCH_RULE_BYTES,
+    ROUTE_ID_BYTES,
     GatewayAuthReconciler,
     authed_rules_budget,
     build_local_auth_tables,
@@ -48,7 +50,6 @@ from gpustack.server.gateway_auth_reconciler import (
     gateway_key_unrestricted,
     gateway_ref_eligible,
     gateway_ref_indexable,
-    route_rule_ingresses,
 )
 
 
@@ -612,28 +613,40 @@ async def test_the_entry_cap_drops_rather_than_truncates_silently(caplog):
     assert "at its 2 key entry budget" in caplog.text
 
 
-@pytest.mark.asyncio
-async def test_rules_list_the_fallback_ingress_too():
-    # The query selects (id, access_policy), so a row is that pair.
-    routes = await build_skippable_routes(
-        _FakeSession([(42, AccessPolicyEnum.PUBLIC), (7, AccessPolicyEnum.AUTHED)])
-    )
+@pytest.mark.parametrize("namespace", ["default", "higress-system"])
+def test_route_policy_lists_render_ids_under_the_route_prefix(namespace):
+    """One flattened entry names the routes by id. The prefix is bare because
+    the plugin matches it with ``strings.HasPrefix``, and the ids are strings
+    because that is the wire shape it parses back out of the route name."""
+    cfg = _cfg(namespace=namespace)
 
-    assert route_rule_ingresses(routes, _cfg()) == [
-        (
-            [
-                "default/ai-route-route-42.internal",
-                "default/ai-route-route-42.fallback.internal",
-            ],
-            "public",
-        ),
-        (
-            [
-                "default/ai-route-route-7.internal",
-                "default/ai-route-route-7.fallback.internal",
-            ],
-            "authed",
-        ),
+    rules = route_policy_lists(cfg, [42, 7], [9])
+
+    assert rules == [
+        {
+            "_match_route_prefix_": [model_route_prefix(cfg)],
+            "public_routes": ["42", "7"],
+            "authed_routes": ["9"],
+        }
+    ]
+    assert all(isinstance(route_id, str) for route_id in rules[0]["public_routes"])
+    assert all(isinstance(route_id, str) for route_id in rules[0]["authed_routes"])
+
+
+def test_route_policy_lists_omit_empty_groups():
+    """A group with no ids is omitted rather than rendered as ``[]``, so the
+    entry says only what is true."""
+    assert route_policy_lists(_cfg(), [42], []) == [
+        {
+            "_match_route_prefix_": ["default/ai-route-route-"],
+            "public_routes": ["42"],
+        }
+    ]
+    assert route_policy_lists(_cfg(), [], [7]) == [
+        {
+            "_match_route_prefix_": ["default/ai-route-route-"],
+            "authed_routes": ["7"],
+        }
     ]
 
 
@@ -671,26 +684,11 @@ async def test_only_the_policies_the_gateway_can_act_on_are_queried():
     assert "ALLOWED_PRINCIPALS" not in where
 
 
-def test_a_rule_carries_its_route_policy_verbatim():
-    """The plugin's own constants are ``AccessPolicyEnum``'s wire values, so a
-    mapping on this side would only be a second place for the two to drift."""
-    rules = route_match_rules(
-        [
-            (["ns/route-42", "ns/route-42.fallback"], "public"),
-            (["ns/route-43", "ns/route-43.fallback"], "authed"),
-        ]
-    )
-
-    assert [rule.ingress for rule in rules] == [
-        ["ns/route-42", "ns/route-42.fallback"],
-        ["ns/route-43", "ns/route-43.fallback"],
-    ]
-    assert [rule.config for rule in rules] == [
-        {"access_policy": "public"},
-        {"access_policy": "authed"},
-    ]
-    # Absent, not empty -- see the next test for what an empty array costs.
-    assert route_match_rules([]) is None
+def test_empty_policy_lists_are_absent():
+    """Both groups empty yields no entry at all, not a prefix-only list -- the
+    same "empty means absent" rule that keeps a deployment with no such routes
+    from rewriting the CR on every tick."""
+    assert route_policy_lists(_cfg(), [], []) is None
 
 
 def test_the_route_gate_is_anchored():
@@ -704,11 +702,15 @@ def test_startup_keeps_the_tables_the_database_owns():
         defaultConfig={
             "local_auth": {"enabled": True, "keys": {"ak": {}}, "refs": {"7": {}}},
             "status_on_error": 500,
+            "_rules_": [
+                {
+                    "_match_route_prefix_": ["ns/ai-route-route-"],
+                    "public_routes": ["42"],
+                },
+                # Somebody else's matcher: not this reconciler's to carry.
+                {"_match_route_prefix_": ["ns/somewhere-else"], "other": 1},
+            ],
         },
-        matchRules=[
-            WasmPluginMatchRule(ingress=["ns/r"], config={"access_policy": "public"}),
-            WasmPluginMatchRule(ingress=["ns/hand-written"], config={}),
-        ],
     )
     expected = WasmPluginSpec(
         defaultConfig={
@@ -725,7 +727,10 @@ def test_startup_keeps_the_tables_the_database_owns():
     # to the server and PUBLIC routes lose local allow-through.
     assert merged.defaultConfig["local_auth"]["keys"] == {"ak": {}}
     assert merged.defaultConfig["local_auth"]["refs"] == {"7": {}}
-    assert [rule.ingress for rule in merged.matchRules] == [["ns/r"]]
+    assert merged.defaultConfig["_rules_"] == [
+        {"_match_route_prefix_": ["ns/ai-route-route-"], "public_routes": ["42"]}
+    ]
+    assert merged.matchRules is None
     # Refreshed from cfg.
     assert merged.defaultConfig["status_on_error"] == 403
     assert merged.defaultConfig["route_match_regexes"] == ["^ns/ai-route-route-"]
@@ -733,7 +738,8 @@ def test_startup_keeps_the_tables_the_database_owns():
 
 def test_startup_strips_the_authorization_skip_flag():
     """Everything else carried across a restart is bounded by something -- a
-    key entry still has to verify a secret, a rule still has to name a caller.
+    key entry still has to verify a secret, a route id still has to name a
+    caller.
     ``unrestricted`` bounds nothing: it is the whole authorization check on an
     AUTHED route. Republishing a stale one lets a key that has since been
     narrowed reach a model its ``allowed_model_names`` no longer admits, for
@@ -752,11 +758,14 @@ def test_startup_strips_the_authorization_skip_flag():
                     }
                 },
                 "refs": {"7": {"unrestricted": True}},
-            }
+            },
+            "_rules_": [
+                {
+                    "_match_route_prefix_": ["ns/ai-route-route-"],
+                    "authed_routes": ["7"],
+                }
+            ],
         },
-        matchRules=[
-            WasmPluginMatchRule(ingress=["ns/r"], config={"access_policy": "authed"})
-        ],
     )
     expected = WasmPluginSpec(
         defaultConfig={"local_auth": {"enabled": True, "keys": {}, "refs": {}}},
@@ -775,9 +784,38 @@ def test_startup_strips_the_authorization_skip_flag():
         "user_id": 7,
         "exp": 4102444800,
     }
-    # The rule stays. With no entry carrying the flag nothing qualifies for the
-    # skip, so it is inert until the reconciler republishes from live rows.
-    assert [rule.config for rule in merged.matchRules] == [{"access_policy": "authed"}]
+    # The policy list stays. With no entry carrying the flag nothing qualifies
+    # for the skip, so it is inert until the reconciler republishes from live
+    # rows.
+    assert merged.defaultConfig["_rules_"] == [
+        {"_match_route_prefix_": ["ns/ai-route-route-"], "authed_routes": ["7"]}
+    ]
+    assert merged.matchRules is None
+
+
+def test_startup_carries_legacy_match_rules_until_the_first_reconcile():
+    """A CR written before the flattened rendering still carries per-route
+    rules. Dropping them on restart would send every local skip back to the
+    server until the first reconcile; the first reconcile is what replaces
+    them with ``_rules_``."""
+    live = WasmPluginSpec(
+        defaultConfig={"local_auth": {"enabled": True, "keys": {"ak": {}}, "refs": {}}},
+        matchRules=[
+            WasmPluginMatchRule(
+                ingress=["ns/ai-route-route-42.internal"],
+                config={"access_policy": "public"},
+            )
+        ],
+    )
+    expected = WasmPluginSpec(
+        defaultConfig={"local_auth": {"enabled": True, "keys": {}, "refs": {}}},
+        matchRules=[],
+    )
+
+    merged = ext_auth_init_spec_diff(live, expected)
+
+    assert [rule.config for rule in merged.matchRules] == [{"access_policy": "public"}]
+    assert "_rules_" not in merged.defaultConfig
 
 
 def test_startup_survives_an_unrecognizable_live_config():
@@ -802,13 +840,13 @@ def _spec_dump(spec):
     return spec.model_dump(exclude_none=True) if spec else {}
 
 
-def test_a_deployment_with_no_public_routes_stops_rewriting_the_cr():
+def test_a_deployment_with_no_skippable_routes_stops_rewriting_the_cr():
     """The pass runs every interval whether or not anything changed, so a
     difference that cannot converge is a CR write -- an xDS push, and a wasm VM
     rebuilt on every gateway pod -- on every tick, forever.
 
     An API server that stores this field through a typed decoder omits an empty
-    array, so a CR written with ``matchRules: []`` reads back without the field.
+    array, so a CR written with ``_rules_: []`` reads back without the field.
     ``exclude_none=True`` keeps ``[]`` and drops ``None``, which is what turned
     that into a permanent difference.
     """
@@ -817,47 +855,54 @@ def test_a_deployment_with_no_public_routes_stops_rewriting_the_cr():
             "local_auth": {"enabled": True, "keys": {}, "refs": {}},
             "route_match_regexes": [r"^default/ai\-route\-route\-"],
         },
-        # As the store hands it back: no matchRules at all.
-        matchRules=None,
     )
 
     updated = ext_auth_reconcile_spec_diff(
         live.model_copy(deep=True),
         keys={},
         refs={},
-        route_rules=[],
+        public_route_ids=[],
+        authed_route_ids=[],
         cfg=_cfg(),
         registry=MagicMock(),
     )
 
+    assert "_rules_" not in updated.defaultConfig
     assert _spec_dump(updated) == _spec_dump(live)
 
 
 def test_the_last_public_route_leaving_still_reaches_the_cr():
     """The other half of the rule above: collapsing empty and absent must not
-    also collapse "had a rule, should not any more". That rule is a standing
-    authorization to serve a route without asking the server."""
+    also collapse "had a policy list, should not any more". That list is a
+    standing authorization to serve a route without asking the server."""
     live = WasmPluginSpec(
-        defaultConfig={"local_auth": {"enabled": True, "keys": {}, "refs": {}}},
-        matchRules=[
-            WasmPluginMatchRule(ingress=["ns/r"], config={"access_policy": "public"})
-        ],
+        defaultConfig={
+            "local_auth": {"enabled": True, "keys": {}, "refs": {}},
+            "_rules_": [
+                {
+                    "_match_route_prefix_": ["default/ai-route-route-"],
+                    "public_routes": ["42"],
+                }
+            ],
+        }
     )
 
     updated = ext_auth_reconcile_spec_diff(
         live.model_copy(deep=True),
         keys={},
         refs={},
-        route_rules=[],
+        public_route_ids=[],
+        authed_route_ids=[],
         cfg=_cfg(),
         registry=MagicMock(),
     )
 
     assert updated.matchRules is None
-    # A difference, so the write happens -- and it carries no matchRules, which
-    # is what takes the rule off the CR.
+    assert "_rules_" not in updated.defaultConfig
+    # A difference, so the write happens -- and it carries no _rules_, which is
+    # what takes the route id off the CR.
     assert _spec_dump(updated) != _spec_dump(live)
-    assert "matchRules" not in _spec_dump(updated)
+    assert "_rules_" not in _spec_dump(updated)["defaultConfig"]
 
 
 def test_reconcile_replaces_the_tables_wholesale():
@@ -868,6 +913,12 @@ def test_reconcile_replaces_the_tables_wholesale():
             "local_auth": {"enabled": True, "keys": {"stale": {}}, "refs": {"9": {}}},
             "authz": {"timeout": 30000},
             "route_match_regexes": ["^stale/"],
+            "_rules_": [
+                {
+                    "_match_route_prefix_": ["stale/"],
+                    "public_routes": ["99"],
+                }
+            ],
         }
     )
 
@@ -875,7 +926,8 @@ def test_reconcile_replaces_the_tables_wholesale():
         live,
         keys={"fresh": {"digest": _CONFIG_DIGEST, "user_id": 7}},
         refs={},
-        route_rules=[(["default/ai-route-route-42.internal"], "public")],
+        public_route_ids=[42],
+        authed_route_ids=[],
         cfg=_cfg(),
         registry=MagicMock(),
     )
@@ -888,10 +940,54 @@ def test_reconcile_replaces_the_tables_wholesale():
     assert default_config["local_auth"]["enabled"] is True
     # The static base is left alone.
     assert default_config["authz"] == {"timeout": 30000}
-    assert [rule.config for rule in updated.matchRules] == [{"access_policy": "public"}]
-    # The gate is rewritten with the rules: PUBLIC rules pointing at routes the
+    assert updated.matchRules is None
+    assert default_config["_rules_"] == [
+        {
+            "_match_route_prefix_": ["default/ai-route-route-"],
+            "public_routes": ["42"],
+        }
+    ]
+    # The gate is rewritten with the policy lists: ids pointing at routes the
     # plugin has been told to ignore would be inert.
     assert default_config["route_match_regexes"] == [r"^default/ai\-route\-route\-"]
+
+
+def test_reconcile_replaces_legacy_match_rules_with_the_flattened_list():
+    """The upgrade write: one reconcile takes the old per-route rules off the
+    CR and puts the flattened entry in their place. Until then the old rules
+    keep the local skips alive; after it, ``matchRules`` must be empty or the
+    Higress controller would overwrite ``_rules_``."""
+    live = WasmPluginSpec(
+        defaultConfig={
+            "local_auth": {"enabled": True, "keys": {}, "refs": {}},
+            "route_match_regexes": [r"^default/ai\-route\-route\-"],
+        },
+        matchRules=[
+            WasmPluginMatchRule(
+                ingress=["default/ai-route-route-42.internal"],
+                config={"access_policy": "public"},
+            )
+        ],
+    )
+
+    updated = ext_auth_reconcile_spec_diff(
+        live,
+        keys={},
+        refs={},
+        public_route_ids=[42],
+        authed_route_ids=[7],
+        cfg=_cfg(),
+        registry=MagicMock(),
+    )
+
+    assert updated.matchRules is None
+    assert updated.defaultConfig["_rules_"] == [
+        {
+            "_match_route_prefix_": ["default/ai-route-route-"],
+            "public_routes": ["42"],
+            "authed_routes": ["7"],
+        }
+    ]
 
 
 def test_a_missing_cr_is_rebuilt_in_full():
@@ -907,7 +1003,8 @@ def test_a_missing_cr_is_rebuilt_in_full():
         None,
         keys={"ak": {"digest": _CONFIG_DIGEST, "user_id": 7}},
         refs={"58": {}},
-        route_rules=[(["default/ai-route-route-42.internal"], "authed")],
+        public_route_ids=[42],
+        authed_route_ids=[7],
         cfg=_cfg(),
         registry=registry,
     )
@@ -917,7 +1014,14 @@ def test_a_missing_cr_is_rebuilt_in_full():
         "ak": {"digest": _CONFIG_DIGEST, "user_id": 7}
     }
     assert spec.defaultConfig["local_auth"]["refs"] == {"58": {}}
-    assert [rule.config for rule in spec.matchRules] == [{"access_policy": "authed"}]
+    assert spec.matchRules is None
+    assert spec.defaultConfig["_rules_"] == [
+        {
+            "_match_route_prefix_": ["default/ai-route-route-"],
+            "public_routes": ["42"],
+            "authed_routes": ["7"],
+        }
+    ]
     # The static base is present too, not just the tables.
     assert spec.defaultConfig["authz"]["endpoint"]["path"] == "/token-auth"
     assert spec.phase == "AUTHN" and spec.priority == 360
@@ -1200,12 +1304,12 @@ async def test_a_failing_child_stops_the_other_children(monkeypatch):
 
 # --- The shared byte budget --------------------------------------------------
 #
-# Keys and match rules live in one CR and therefore under one etcd object limit.
-# Capping them separately would let the sum overrun it, and overrunning it is
-# not a partial failure: the write is refused, the tables freeze, and
-# revocations stop propagating.
+# Keys and route policy lists live in one CR and therefore under one etcd
+# object limit. Capping them separately would let the sum overrun it, and
+# overrunning it is not a partial failure: the write is refused, the tables
+# freeze, and revocations stop propagating.
 #
-# Three claims, served PUBLIC rules -> key entries -> AUTHED rules.
+# Three claims, served PUBLIC route ids -> key entries -> AUTHED route ids.
 
 
 def test_everything_together_stays_inside_the_budget():
@@ -1217,7 +1321,7 @@ def test_everything_together_stays_inside_the_budget():
 
             used = (
                 public_rules + authed
-            ) * MATCH_RULE_BYTES + published * KEY_ENTRY_BYTES
+            ) * ROUTE_ID_BYTES + published * KEY_ENTRY_BYTES
             assert used <= 1_100_000, f"{public_routes} routes / {keys} keys overran"
             assert public_rules <= public_routes
 
@@ -1232,7 +1336,7 @@ def test_public_rules_squeeze_the_key_table():
     # The rules' bytes come out of the same pool, give or take the one entry
     # lost to flooring.
     displaced = (without - with_routes) * KEY_ENTRY_BYTES
-    assert abs(displaced - 1000 * MATCH_RULE_BYTES) < KEY_ENTRY_BYTES
+    assert abs(displaced - 1000 * ROUTE_ID_BYTES) < KEY_ENTRY_BYTES
 
 
 def test_keys_are_served_before_authed_rules():
@@ -1257,14 +1361,16 @@ def test_authed_rules_get_what_the_keys_did_not_use():
     exist."""
     public_rules, entries = split_cr_budget(1_100_000, 0)
 
-    assert authed_rules_budget(1_100_000, public_rules, 100) > 6_000
-    assert authed_rules_budget(1_100_000, public_rules, entries // 2) > 3_000
+    # A route id is 8-16 bytes rather than the ~170 a match rule cost, so the
+    # remainder buys an order of magnitude more AUTHED routes.
+    assert authed_rules_budget(1_100_000, public_rules, 100) > 60_000
+    assert authed_rules_budget(1_100_000, public_rules, entries // 2) > 30_000
 
 
 def test_public_rules_are_served_before_keys():
-    """The one exception to keys-first: a public route with no rule needs a
-    live server even for anonymous traffic, since nothing else in the chain can
-    name that caller."""
+    """The one exception to keys-first: a public route with no id listed needs
+    a live server even for anonymous traffic, since nothing else in the chain
+    can name that caller."""
     public_rules, entries = split_cr_budget(1_100_000, 500)
 
     assert public_rules == 500
@@ -1275,11 +1381,11 @@ def test_a_budget_the_public_rules_exhaust_leaves_no_keys():
     """Not a hypothetical shape -- it is what a deployment with far more public
     routes than budget looks like, and every key then authenticates at the
     server exactly as it did before any of this existed."""
-    public_rules, entries = split_cr_budget(MATCH_RULE_BYTES * 5, 100)
+    public_rules, entries = split_cr_budget(ROUTE_ID_BYTES * 5, 100)
 
     assert public_rules == 5  # capped by the budget, not by the 100 asked for
     assert entries == 0
-    assert authed_rules_budget(MATCH_RULE_BYTES * 5, public_rules, 0) == 0
+    assert authed_rules_budget(ROUTE_ID_BYTES * 5, public_rules, 0) == 0
 
 
 @pytest.mark.asyncio
@@ -1296,7 +1402,7 @@ async def test_a_tight_budget_drops_authed_rules_and_keeps_public_ones(
         (4, "authed"),
     ]
     reconciler = _live_reconciler()
-    reconciler._budget = MATCH_RULE_BYTES * 2
+    reconciler._budget = ROUTE_ID_BYTES * 2
 
     with caplog.at_level(logging.WARNING):
         await reconciler.reconcile()
@@ -1311,6 +1417,9 @@ async def test_a_tight_budget_drops_authed_rules_and_keeps_public_ones(
         4: "authed",
     }
     assert "2 routes left out" in caplog.text
+    spec_diff = stub_reconcile_inputs["applied"][-1]["spec_diff"]
+    assert spec_diff.keywords["public_route_ids"] == [1, 2]
+    assert spec_diff.keywords["authed_route_ids"] == []
 
 
 @pytest.mark.asyncio
@@ -1324,7 +1433,7 @@ async def test_churn_on_a_route_the_budget_dropped_is_still_suppressed(
     the deployment is already large enough to need the suppression."""
     stub_reconcile_inputs["routes"] = [(1, "public"), (2, "authed")]
     reconciler = _live_reconciler()
-    reconciler._budget = MATCH_RULE_BYTES  # room for the PUBLIC rule alone
+    reconciler._budget = ROUTE_ID_BYTES  # room for the PUBLIC route id alone
 
     await reconciler.reconcile()
 
