@@ -116,6 +116,10 @@ gpustack_generic_proxy_router_name = "gpustack-model-router"
 # different locks and the object is read-modify-written concurrently again.
 MCP_BRIDGE_KIND = "McpBridge"
 WASM_PLUGIN_KIND = "WasmPlugin"
+# The port Higress listens on for a ``static`` registry. The cluster's port is
+# 80 and the real address travels in the registry's domain as ``host:port``,
+# the same rule the usage-ingest and gpustack registries follow.
+mcp_registry_port = 80
 model_ingress_prefix = "ai-route-model-"
 model_route_ingress_prefix = "ai-route-route-"
 # Prefix of the EnvoyFilter an LB route carries, ahead of its ingress name.
@@ -1253,11 +1257,13 @@ def mcp_server_registry(server: Any) -> McpBridgeRegistry:
         domain = parsed.netloc
         if parsed.port is None:
             domain = f"{domain}:{port}"
+        registry_port = mcp_registry_port
     else:
         domain = parsed.hostname
+        registry_port = port
     return McpBridgeRegistry(
         domain=domain,
-        port=port,
+        port=registry_port,
         name=mcp_server_registry_name(server.id),
         protocol=protocol,
         type=registry_type,

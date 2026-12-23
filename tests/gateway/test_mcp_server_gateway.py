@@ -84,8 +84,9 @@ def test_an_ip_registry_is_static_and_carries_the_port_in_the_domain():
     registry = mcp_server_registry(server)
     assert registry.type == "static"
     assert registry.domain == "10.1.2.3:8080"
-    # The cluster listens on 80; the real address is the domain's host:port.
-    assert registry.port == 8080
+    # Higress reaches a static service on 80 and reads the real port out of
+    # the domain; the registry's port is the cluster's, not the upstream's.
+    assert registry.port == 80
 
 
 def _ingress(server, public_path="/mcp/default/docs"):

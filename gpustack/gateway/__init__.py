@@ -53,6 +53,7 @@ from gpustack.gateway.utils import (
     get_default_mcpbridge_ref,
     hold_shared_object_lock,
     ensure_wasm_plugin,
+    mcp_registry_port,
     router_header_key,
     gpustack_original_path_header,
     gpustack_fallback_path_header,
@@ -67,8 +68,6 @@ from gpustack.gateway.plugins import plugin_entry, plugin_spec_overrides
 from gpustack.routes.plugins import route_plugins
 
 logger = logging.getLogger(__name__)
-
-mcp_registry_port = 80
 
 # The caller identity every Higress plugin agrees on by constant, ext-auth
 # included. Named here because two plugins below have to spell it identically:
