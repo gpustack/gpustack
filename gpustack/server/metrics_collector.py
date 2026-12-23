@@ -183,6 +183,13 @@ class ModelUsageMetrics(BaseModel):
     provider_name: Optional[str] = None
     provider_type: Optional[str] = None
     access_key: Optional[str] = None
+    # Captured at request time by middleware (request.state.api_key).
+    # Carried on the metric so historical API key attribution survives even if
+    # the key row is deleted between request completion and metrics flush.
+    api_key_id: Optional[int] = None
+    api_key_name: Optional[str] = None
+    api_key_is_custom: Optional[bool] = None
+    api_key_owner_principal_id: Optional[int] = None
     # Inference operation type (chat_completion / embedding / rerank / ...).
     # None when the gateway report doesn't carry it; middleware-fed metrics
     # always populate it so per-operation rollups survive unification.
@@ -1273,8 +1280,16 @@ def _build_metric_snapshot(
     snapshot.setdefault("provider_id", metric.provider_id)
     snapshot.setdefault("provider_name", metric.provider_name)
     snapshot.setdefault("provider_type", metric.provider_type)
+    snapshot.setdefault("api_key_id", metric.api_key_id)
+    snapshot.setdefault("api_key_name", metric.api_key_name)
     snapshot.setdefault("access_key", metric.access_key)
-    snapshot.setdefault("api_key_is_custom", None)
+    snapshot.setdefault("api_key_is_custom", metric.api_key_is_custom)
+    if (
+        "consumer_principal_id" not in snapshot
+        and api_key is None
+        and metric.api_key_owner_principal_id is not None
+    ):
+        snapshot["consumer_principal_id"] = metric.api_key_owner_principal_id
     # For cookie-authed traffic (no api_key) the gateway plugin provides the
     # active tenant via the wire-format ``organization_id`` header — parse it
     # back to int so the row carries its Org scope.
@@ -1291,6 +1306,7 @@ def _build_metric_snapshot(
     if (
         "consumer_principal_id" not in snapshot
         and api_key is None
+        and metric.api_key_id is None
         and metric.organization_id
     ):
         try:
@@ -1336,6 +1352,9 @@ async def _resolve_consumer_info_by_id(
     consumer_ids: set = {
         k.owner_principal_id for k in api_keys if k.owner_principal_id is not None
     }
+    for m in all_metrics:
+        if m.api_key_owner_principal_id is not None:
+            consumer_ids.add(m.api_key_owner_principal_id)
     # ``organization_id`` comes from the ``X-Organization-Id`` wire header, so it
     # may be a non-numeric / empty string — coerce defensively (mirrors the
     # guarded parse in _build_metric_snapshot) rather than crashing the batch.

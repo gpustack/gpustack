@@ -432,3 +432,77 @@ async def test_a_clean_flush_logs_nothing_at_info(session, caplog):
         await store_usage_metrics([], [_metric()])
 
     assert "usage ingest" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_deleted_api_key_preserves_request_time_attribution(session):
+    """Deleting an API key before pending usage flushes must not drop
+    api_key_id / api_key_name / consumer_principal_id on persisted rows."""
+    org = Principal(
+        id=20,
+        kind=PrincipalType.ORG,
+        name="acme-org",
+        source="local",
+        is_admin=False,
+        is_active=True,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    session.add(org)
+    await session.commit()
+
+    metric = _metric(
+        request_id="req-deleted-key",
+        access_key="ak_deleted_18",
+        api_key_id=18,
+        api_key_name="ephemeral-key",
+        api_key_is_custom=True,
+        api_key_owner_principal_id=20,
+    )
+
+    await store_usage_metrics([metric], [metric])
+
+    (detail,) = await _details(session)
+    (rollup,) = (await session.exec(select(ModelUsage))).all()
+    assert detail.api_key_id == 18
+    assert detail.api_key_name == "ephemeral-key"
+    assert detail.access_key == "ak_deleted_18"
+    assert detail.api_key_is_custom is True
+    assert detail.consumer_principal_id == 20
+    assert detail.consumer_name == "acme-org"
+    assert rollup.api_key_id == 18
+    assert rollup.api_key_name == "ephemeral-key"
+    assert rollup.consumer_principal_id == 20
+
+
+@pytest.mark.asyncio
+async def test_live_api_key_overrides_request_time_snapshot(session):
+    """When the API key row still exists at flush time, live row fields win."""
+    session.add(
+        ApiKey(
+            id=19,
+            name="renamed-key",
+            access_key="ak_live_19",
+            hashed_secret_key="hash_19",
+            user_id=7,
+            is_custom=False,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+    )
+    await session.commit()
+
+    metric = _metric(
+        request_id="req-live-key",
+        access_key="ak_live_19",
+        api_key_id=19,
+        api_key_name="old-name",
+        api_key_is_custom=True,
+    )
+
+    await store_usage_metrics([], [metric])
+
+    (detail,) = await _details(session)
+    assert detail.api_key_id == 19
+    assert detail.api_key_name == "renamed-key"
+    assert detail.api_key_is_custom is False

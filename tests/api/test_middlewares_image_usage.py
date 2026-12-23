@@ -629,3 +629,30 @@ async def test_completed_image_stream_with_org_header_is_not_cancelled_on_discon
     assert metric.organization_id == "7"
     assert metric.image_count == 1
     assert metric.completed is True
+
+
+@pytest.mark.asyncio
+async def test_record_model_usage_captures_api_key_snapshot(captured_metrics):
+    request = _request(None)
+    request.state.api_key = SimpleNamespace(
+        id=18,
+        name="ephemeral-key",
+        access_key="ak_18",
+        is_custom=True,
+        owner_principal_id=20,
+    )
+    usage = SimpleNamespace(prompt_tokens=33, completion_tokens=8, total_tokens=41)
+
+    await middlewares.record_model_usage(
+        request,
+        usage=usage,
+        operation=OperationEnum.CHAT_COMPLETION,
+        completed=True,
+    )
+
+    (metric,) = captured_metrics
+    assert metric.access_key == "ak_18"
+    assert metric.api_key_id == 18
+    assert metric.api_key_name == "ephemeral-key"
+    assert metric.api_key_is_custom is True
+    assert metric.api_key_owner_principal_id == 20
