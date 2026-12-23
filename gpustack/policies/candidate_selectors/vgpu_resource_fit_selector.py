@@ -55,7 +55,16 @@ def _explicit_gguf_gpu_layers(model: Model) -> Optional[int]:
     if not model.backend_parameters:
         return None
     raw = find_last_parameter(
-        model.backend_parameters, ["ngl", "gpu-layers", "n-gpu-layers"]
+        model.backend_parameters,
+        [
+            "ngl",
+            "gpu-layers",
+            "gpu_layers",
+            "n-gpu-layers",
+            "n_gpu_layers",
+            "n-gpu_layers",
+            "n_gpu-layers",
+        ],
     )
     if not raw:
         return None
