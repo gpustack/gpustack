@@ -460,6 +460,10 @@ class _ModelUsageResponder:
             # usage recording awaits organization resolution.
             if not more_body and self._operation == OperationEnum.IMAGE_GENERATION:
                 await _record_streamed_image_usage(self._request, self._status_code)
+            elif not more_body:
+                # The stream ended without [DONE]; usage held from a finish
+                # chunk is still this request's only usage.
+                await _record_pending_stream_usage(self._request, self._operation)
             await self._send(out_message)
             return
 
@@ -700,6 +704,23 @@ async def _record_streamed_image_usage(request: Request, status_code: int) -> No
         logger.error("Error recording streamed image usage (%s)", type(e).__name__)
 
 
+async def _record_pending_stream_usage(
+    request: Request, operation: OperationEnum
+) -> None:
+    """Record finish-chunk usage that no trailing usage chunk superseded.
+
+    A metering failure is logged and never breaks the client's stream.
+    """
+    usage = getattr(request.state, "pending_stream_usage", None)
+    if usage is None:
+        return
+    request.state.pending_stream_usage = None
+    try:
+        await record_model_usage(request, usage, operation)
+    except Exception as e:
+        logger.error("Error recording streamed usage (%s)", type(e).__name__)
+
+
 def _track_streamed_images(request: Request, data: str) -> None:
     """Remember which images an image generation stream has finished, and
     whether it reported an error."""
@@ -801,6 +822,7 @@ async def process_chunk(
         data = line.removeprefix('data: ')
         if data.startswith('[DONE]'):
             request.state.stream_done = True
+            await _record_pending_stream_usage(request, operation)
             yield "data: [DONE]\n\n".encode("utf-8")
             continue
 
@@ -823,7 +845,15 @@ async def process_chunk(
                     # A client can still drop the stream after this event;
                     # keep it for the stream-end record instead of billing now.
                     request.state.image_stream_usage = response_chunk.usage
+                elif getattr(response_chunk, "choices", None):
+                    # Usage on a choice's finish chunk is either the only usage
+                    # the engine sends, or a running total that a trailing
+                    # choices-less usage chunk supersedes (vLLM with
+                    # stream_options.continuous_usage_stats). Hold it until the
+                    # stream shows which, so the request is recorded once.
+                    request.state.pending_stream_usage = response_chunk.usage
                 else:
+                    request.state.pending_stream_usage = None
                     await record_model_usage(request, response_chunk.usage, operation)
 
                 # Fill rate metrics. These are extended info not included in OAI APIs.

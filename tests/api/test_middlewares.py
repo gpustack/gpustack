@@ -1424,11 +1424,140 @@ async def test_stream_usage_chunk_quoting_data_field_is_recorded(monkeypatch):
     record = AsyncMock()
     monkeypatch.setattr(middlewares, "record_model_usage", record)
     usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
-    raw = _chat_chunk_line("prefix data: suffix", finish_reason="stop", usage=usage)
+    raw = (
+        _chat_chunk_line("prefix data: suffix", finish_reason="stop", usage=usage)
+        + b"data: [DONE]\n\n"
+    )
 
     _, out = await _process_chat_chunk(raw)
 
     record.assert_awaited_once()
     assert record.await_args.args[1].total_tokens == 5
-    payload = json.loads(out.decode().removeprefix("data: "))
+    first_event = out.decode().split("\n\n")[0]
+    payload = json.loads(first_event.removeprefix("data: "))
     assert payload["choices"][0]["delta"]["content"] == "prefix data: suffix"
+
+
+@pytest.mark.asyncio
+async def test_failed_pending_usage_record_still_forwards_done(monkeypatch):
+    record = AsyncMock(side_effect=RuntimeError("db down"))
+    monkeypatch.setattr(middlewares, "record_model_usage", record)
+    usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+    raw = (
+        _chat_chunk_line("Hi", finish_reason="stop", usage=usage) + b"data: [DONE]\n\n"
+    )
+
+    request, out = await _process_chat_chunk(raw)
+
+    record.assert_awaited_once()
+    assert out.endswith(b"data: [DONE]\n\n")
+    assert request.state.stream_done
+
+
+def _stream_usage(completion_tokens):
+    return {
+        "prompt_tokens": 10,
+        "completion_tokens": completion_tokens,
+        "total_tokens": 10 + completion_tokens,
+    }
+
+
+def _stream_frame(choices, usage=None):
+    chunk = {
+        "id": "chatcmpl-stream",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "qwen3",
+        "choices": [
+            {"index": index, "delta": delta, "finish_reason": finish_reason}
+            for index, delta, finish_reason in choices
+        ],
+    }
+    if usage is not None:
+        chunk["usage"] = usage
+    return f"data: {json.dumps(chunk)}\n\n"
+
+
+_DONE_FRAME = "data: [DONE]\n\n"
+
+
+@pytest.mark.parametrize(
+    "frames, expected_completion_tokens",
+    [
+        pytest.param(
+            [
+                _stream_frame([(0, {"content": "Hel"}, None)], _stream_usage(1)),
+                _stream_frame([(0, {"content": "lo"}, None)], _stream_usage(2)),
+                _stream_frame([(0, {}, "stop")], _stream_usage(2)),
+                _stream_frame([], _stream_usage(2)),
+                _DONE_FRAME,
+            ],
+            2,
+            id="continuous-usage-stats",
+        ),
+        pytest.param(
+            [
+                _stream_frame([(0, {"content": "a"}, None)], _stream_usage(1)),
+                _stream_frame([(1, {"content": "b"}, None)], _stream_usage(1)),
+                _stream_frame([(0, {}, "stop")], _stream_usage(1)),
+                _stream_frame([(1, {}, "stop")], _stream_usage(1)),
+                _stream_frame([], _stream_usage(2)),
+                _DONE_FRAME,
+            ],
+            2,
+            id="continuous-usage-stats-n2",
+        ),
+        pytest.param(
+            [
+                _stream_frame([(0, {"content": "Hi"}, None)]),
+                _stream_frame([(0, {}, "stop")], _stream_usage(1)),
+                _DONE_FRAME,
+            ],
+            1,
+            id="usage-on-finish-chunk-only",
+        ),
+        pytest.param(
+            [
+                _stream_frame([(0, {"content": "Hi"}, None)]),
+                _stream_frame([(0, {}, "stop")], _stream_usage(1)),
+            ],
+            1,
+            id="usage-on-finish-chunk-without-done",
+        ),
+        pytest.param(
+            [
+                _stream_frame([(0, {"content": "Hi"}, None)]),
+                _stream_frame([(0, {}, "stop")]),
+                _stream_frame([], _stream_usage(1)),
+                _DONE_FRAME,
+            ],
+            1,
+            id="trailing-usage-chunk-only",
+        ),
+    ],
+)
+def test_streamed_chat_usage_is_recorded_once_per_request(
+    monkeypatch, frames, expected_completion_tokens
+):
+    collect = AsyncMock()
+    monkeypatch.setattr(middlewares, "accumulate_gateway_metrics", collect)
+    app = FastAPI()
+    app.add_middleware(middlewares.ModelUsageMiddleware)
+    app.add_middleware(middlewares.RequestTimeMiddleware)
+
+    @app.post("/v1/chat/completions")
+    async def infer(request: Request):
+        request.state.stream = True
+        request.state.user = _USER
+        request.state.model = SimpleNamespace(id=42, name="qwen3")
+        return StreamingResponse(iter(frames), media_type="text/event-stream")
+
+    response = TestClient(app).post("/v1/chat/completions")
+
+    assert response.status_code == 200
+    metrics = [metric for call in collect.await_args_list for metric in call.args[0]]
+    assert len(metrics) == 1
+    assert metrics[0].request_count == 1
+    assert metrics[0].input_token == 10
+    assert metrics[0].output_token == expected_completion_tokens
+    assert metrics[0].total_token == 10 + expected_completion_tokens
