@@ -90,6 +90,29 @@ def test_extend_command_emits_the_parsed_parameters():
     assert '--ctx-size=24576' in command
 
 
+@pytest.mark.parametrize(
+    'backend_parameters,expected',
+    [
+        ([], 4),
+        (['--parallel', '-1'], 4),
+        (['--parallel -1'], 4),
+        (['--parallel=-1'], 4),
+        (['-np', '-1'], 4),
+        (['--parallel-size=-1'], 4),
+        (['--parallel=2', '-np', '-1'], 4),
+        (['-np -1', '--parallel=2'], 2),
+        (['--parallel=1'], 1),
+    ],
+)
+def test_gguf_parallel_size_uses_the_last_setting(backend_parameters, expected):
+    params = _parse(backend_parameters)
+    command = []
+    params.extend_command(command)
+    assert [arg for arg in command if arg.startswith('--parallel-size=')] == [
+        f'--parallel-size={expected}'
+    ]
+
+
 def test_extend_command_keeps_flash_attention_off_for_auto():
     """The backend decides, so the estimate asks for the state that uses more memory."""
     params = _parse(['--flash-attn', 'auto'])
