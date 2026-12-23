@@ -83,7 +83,6 @@ if str(REPOSITORY_ROOT) not in sys.path:
 
 from gpustack.schemas.recipes import (  # noqa: E402
     RecipeContributor,
-    RecipeDocument,
     RecipeOrigin,
 )
 from gpustack.server.sources.core import MAX_SOURCE_BYTES  # noqa: E402
@@ -96,6 +95,9 @@ from gpustack.utils.recipes import (  # noqa: E402
     model_stem,
     quantization_bases,
     quantization_key,
+)
+from gpustack.validation.recipe_disaggregation import (  # noqa: E402
+    validate_recipe_document,
 )
 
 logger = logging.getLogger("import_recipes")
@@ -3186,7 +3188,7 @@ def add_maintained(
                         "origin": profile.origin().model_dump(exclude_defaults=True),
                     }
                 )
-    RecipeDocument.model_validate(document)
+    validate_recipe_document(document)
 
 
 HEADER = """\

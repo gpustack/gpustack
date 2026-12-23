@@ -1,17 +1,19 @@
 """Check portable disaggregation intent before publishing a deployment recipe."""
 
 from math import isfinite
-from typing import Optional
+from typing import Optional, Set
 
 from gpustack.schemas.gpu_filters import GPUFilters
 from gpustack.schemas.recipes import (
     CONDUCTOR_ROLE,
     CPU_ROLES,
+    ENCODER_ROLE,
     RecipeDisaggregation,
+    RecipeDocument,
     RecipeRole,
     RecipeVariant,
 )
-from gpustack.server.pd.mode_catalog import load_pd_mode_catalog
+from gpustack.server.pd.mode_catalog import PDModeCatalogError, load_pd_mode_catalog
 from gpustack.utils.recipes import encoder_parameters
 
 
@@ -24,7 +26,7 @@ def _check_role(role: RecipeRole, pd: RecipeDisaggregation, backend: str) -> Non
         if role.backend and role.backend != backend:
             raise ValueError(f"{role.name} must use the recipe backend.")
         if (
-            role.name == "encoder"
+            role.name == ENCODER_ROLE
             and encoder_parameters(role.backend_parameters) != role.backend_parameters
         ):
             raise ValueError("Encoder does not accept speculative decoding.")
@@ -49,17 +51,34 @@ def _check_role(role: RecipeRole, pd: RecipeDisaggregation, backend: str) -> Non
         raise ValueError("KV Conductor requires managed MindIE-Motor KV Event Routing.")
 
 
+def _vendors(filters: Optional[GPUFilters]) -> Set[str]:
+    return {v.lower() for v in filters.vendor or []} if filters else set()
+
+
 def _check_hardware(
     variant: RecipeVariant, pd: RecipeDisaggregation, filters: Optional[GPUFilters]
 ) -> None:
-    supported = {v.lower() for v in (filters.vendor if filters else []) or []}
-    vendor = variant.hardware.vendor if variant.hardware else pd.vendor
-    if (vendor and supported and vendor.lower() not in supported) or (
-        pd.vendor and vendor and vendor.lower() != pd.vendor.lower()
-    ):
+    # Every specified constraint must admit the same vendor. An empty filter
+    # leaves the selection to the other constraints and the target cluster.
+    constraints = [_vendors(filters), _vendors(variant.gpu_filters)]
+    if variant.hardware:
+        constraints.append({variant.hardware.vendor.lower()})
+    if pd.vendor:
+        constraints.append({pd.vendor.lower()})
+    declared = [vendors for vendors in constraints if vendors]
+    if declared and not set.intersection(*declared):
         raise ValueError(
             f"{variant.name}: accelerator vendor conflicts with {pd.mode}."
         )
+
+
+def validate_recipe_document(data: dict) -> RecipeDocument:
+    """Check a document against the local deployment catalog before publication."""
+    document = RecipeDocument.model_validate(data)
+    for recipe in document.recipes:
+        for variant in recipe.variants:
+            validate_recipe_disaggregation(variant)
+    return document
 
 
 def validate_recipe_disaggregation(variant: RecipeVariant) -> None:
@@ -71,7 +90,10 @@ def validate_recipe_disaggregation(variant: RecipeVariant) -> None:
     pd = variant.disaggregation
     if pd is None:
         return
-    catalog = load_pd_mode_catalog()
+    try:
+        catalog = load_pd_mode_catalog()
+    except PDModeCatalogError as exc:
+        raise ValueError("The PD mode catalog is unavailable.") from exc
     recipes = catalog.recipes.get(pd.mode)
     if pd.mode == "custom":
         raise ValueError(f"{variant.name}: recipes require a managed PD mode.")
@@ -80,7 +102,7 @@ def validate_recipe_disaggregation(variant: RecipeVariant) -> None:
     names = [r.name for r in pd.roles]
     engines = {"prefill", "decode"}
     if pd.topology == "epd":
-        engines.add("encoder")
+        engines.add(ENCODER_ROLE)
     if len(names) != len(set(names)) or set(names).difference(CPU_ROLES) != engines:
         encoder = "one encoder, " if pd.topology == "epd" else ""
         raise ValueError(

@@ -182,6 +182,7 @@ class RecipeOrigin(BaseModel):
     variant: Optional[str] = None
 
 
+ENCODER_ROLE = RoleNameEnum.ENCODER.value
 ROUTER_ROLE = RoleNameEnum.ROUTER.value
 CONDUCTOR_ROLE = RoleNameEnum.KV_CONDUCTOR.value
 CPU_ROLES = (ROUTER_ROLE, CONDUCTOR_ROLE)
@@ -467,17 +468,11 @@ class RecipeDocument(BaseModel):
 
     @model_validator(mode="after")
     def _validate_entries(self) -> "RecipeDocument":
-        from gpustack.validation.recipe_disaggregation import (
-            validate_recipe_disaggregation,
-        )
-
         names = set()
         for recipe in self.recipes:
             if not recipe.name.strip() or recipe.name in names:
                 raise ValueError("Recipe names must be nonempty and unique.")
             names.add(recipe.name)
-            for variant in recipe.variants:
-                validate_recipe_disaggregation(variant)
             if len({v.name for v in recipe.variants}) != len(recipe.variants):
                 raise ValueError(f"{recipe.name}: duplicate configuration name.")
             if any(v.origin.custom_recipe_id is not None for v in recipe.variants):

@@ -46,6 +46,7 @@ from gpustack.schemas.model_sets import ModelSet, ModelSetPublic, ModelSpec
 from gpustack.schemas.models import ModelSource, SourceEnum
 from gpustack.schemas.recipes import (
     CPU_ROLES,
+    ENCODER_ROLE,
     ROUTER_ROLE,
     Recipe,
     RecipeBackendFit,
@@ -1661,7 +1662,7 @@ def static_fit(
         sum(
             role.replicas
             for role in variant.disaggregation.members
-            if role.name != "encoder"
+            if role.name != ENCODER_ROLE
         )
         if variant.disaggregation
         else 1
@@ -2101,7 +2102,7 @@ def _disaggregated_roles(
     roles: List[Dict[str, Any]] = []
     pd = variant.disaggregation
     for role in pd.members:
-        encoder = role.name == "encoder"
+        encoder = role.name == ENCODER_ROLE
         shared = encoder_parameters(params) if encoder else params
         role_params = shared + role.backend_parameters
         role_env = {**env, **role.env}
