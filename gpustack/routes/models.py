@@ -3046,7 +3046,7 @@ async def _plan_import(
             raw_role_backends=entry.raw_role_backends,
             stored=existing,
         )
-        _canonicalize_new_pd_inheritance(existing, model_in, partial=False)
+        _canonicalize_pd_inheritance(existing, model_in, partial=False)
 
         # Before the snapshot, so an adjusted count shows up in the diff and
         # is what gets written -- the preview and the write read the same
@@ -4108,10 +4108,10 @@ def _validate_scaling_schedule_update(model_in: ModelUpdate, stored: Model) -> N
         raise BadRequestException(message=str(e))
 
 
-def _canonicalize_new_pd_inheritance(
+def _canonicalize_pd_inheritance(
     model: Optional[Model], model_in: ModelSpecBase, *, partial: bool
 ) -> bool:
-    """Use the preview's engine spelling when a PD role drops its override."""
+    """Use the preview's engine spelling when edited PD roles inherit it."""
     if model is None or model.disaggregation is None:
         return False
     # An import replaces the spec. Only a sparse update inherits omitted fields.
@@ -4121,20 +4121,17 @@ def _canonicalize_new_pd_inheritance(
     if (
         ("disaggregation" in fields and model_in.disaggregation is None)
         or "roles" not in fields
+        or model_in.roles == model.roles
         or ("backend" in fields and model_in.backend != model.backend)
     ):
         return False
     backend = canonical_builtin_backend_name(model.backend)
     if backend == model.backend:
         return False
-    overrides = {
-        role.name
-        for role in model.roles or []
-        if role.backend is not None
-        and role.name not in (RoleNameEnum.ROUTER, RoleNameEnum.KV_CONDUCTOR)
-    }
     if not any(
-        role.name in overrides and role.backend is None for role in model_in.roles or []
+        role.backend is None
+        and role.name not in (RoleNameEnum.ROUTER, RoleNameEnum.KV_CONDUCTOR)
+        for role in model_in.roles or []
     ):
         return False
     model_in.backend = backend
@@ -4150,7 +4147,7 @@ def _canonicalize_update_backends(model: Model, model_in: ModelUpdate) -> bool:
         model_in.roles = canonicalize_changed_role_backends(model_in.roles, model.roles)
 
     if model.disaggregation is not None:
-        return _canonicalize_new_pd_inheritance(model, model_in, partial=True)
+        return _canonicalize_pd_inheritance(model, model_in, partial=True)
     if "disaggregation" not in fields_set or model_in.disaggregation is None:
         return False
     caller_set_backend = "backend" in fields_set
