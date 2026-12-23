@@ -783,11 +783,52 @@ def summarize(recipe: Recipe) -> RecipeSummary:
 
 # Where a configuration comes from that is the admin's own, as its
 # ``origin.source``: the UI, or a custom catalog.
-_OWN_SOURCES = {"custom", CUSTOM_CATALOG_SOURCE}
+_OWN_SOURCES = {CUSTOM_RECIPE_SOURCE, CUSTOM_CATALOG_SOURCE}
 _VERIFIED = {
     RecipeVerificationEnum.UPSTREAM_VERIFIED,
     RecipeVerificationEnum.GPUSTACK_VERIFIED,
 }
+
+
+def _listing_origin(origin: RecipeOrigin) -> str:
+    """Group credited and anonymous community submissions under one source."""
+    if origin.source == MAINTAINED_RECIPE_SOURCE and (
+        origin.community or origin.contributor
+    ):
+        return "community"
+    return origin.source
+
+
+_SOURCE_GROUPS = {
+    MAINTAINED_RECIPE_SOURCE: "gpustack",
+    CATALOG_SOURCE: "gpustack",
+    "vllm-recipes": "vllm",
+    "vllm-omni": "vllm",
+    "sgl-cookbook": "sglang",
+    CUSTOM_CATALOG_SOURCE: CUSTOM_RECIPE_SOURCE,
+}
+
+
+def _listing_source(origin: RecipeOrigin) -> str:
+    key = _listing_origin(origin)
+    return _SOURCE_GROUPS.get(key, key)
+
+
+def _matches_source(source: Optional[str], origin: RecipeOrigin, generic: bool) -> bool:
+    if not source:
+        return True
+    if source == "generic":
+        return generic
+    if source == "platform":
+        return not generic and origin.source not in _OWN_SOURCES
+    return source == _listing_source(origin)
+
+
+def _listing_order(row: RecipeVariantRow) -> Tuple[bool, str]:
+    # Custom names are independent of model scope. Keep all catalogs in index order.
+    if row.variant.origin.source == CUSTOM_RECIPE_SOURCE:
+        return False, row.variant.name.casefold()
+    return True, ""
 
 
 def variant_rows(
@@ -797,32 +838,29 @@ def variant_rows(
     backend: Optional[str] = None,
     vendor: Optional[str] = None,
     verified: bool = False,
+    origin: Optional[str] = None,
 ) -> List[RecipeVariantRow]:
-    """Every configuration, flat: those for any model first, then each model's
-    in catalog order.
+    """List custom configurations by name, followed by configurations in catalog order.
 
     Args:
         search: Text in the model's name or the configuration's.
-        source: ``platform`` (the catalog's and upstream's), ``custom`` (an
-            admin's own) or ``generic`` (for any model).
+        source: Displayed provider group, or ``platform`` or ``generic`` for
+            the broader platform and any-model filters.
         backend: The backend it runs on.
         vendor: The vendor of the cards it is written for.
         verified: Only those GPUStack or upstream has run as written.
+        origin: Exact source in the listing, including ``community``.
     """
     needle = (search or "").strip().lower()
-    recipes = sorted(index.recipes.items(), key=lambda item: not item[1].generic)
     rows = []
-    for rid, recipe in recipes:
+    for rid, recipe in index.recipes.items():
         model_matches = needle in recipe.name.lower() or needle in (
             recipe.title.lower()
         )
         for variant in recipe.variants:
-            own = variant.origin.source in _OWN_SOURCES
-            if source == "generic" and not recipe.generic:
+            if origin and _listing_origin(variant.origin) != origin:
                 continue
-            if source == "custom" and not own:
-                continue
-            if source == "platform" and (own or recipe.generic):
+            if not _matches_source(source, variant.origin, recipe.generic):
                 continue
             if backend and variant.backend != backend:
                 continue
@@ -847,6 +885,7 @@ def variant_rows(
                     variant=variant,
                 )
             )
+    rows.sort(key=_listing_order)
     return rows
 
 
@@ -862,13 +901,11 @@ def _version_key(specifier: Optional[str]) -> Tuple:
         return (0,)
 
 
-# Field -> what a row is ordered by. A configuration for any model is listed
-# as "any model", ahead of every model's name.
 _ROW_ORDER = {
     "title": lambda row: row.variant.title.lower(),
-    "model": lambda row: "" if row.generic else row.recipe_title.lower(),
+    "model": lambda row: row.recipe_title.lower(),
     "backend_version": lambda row: _version_key(row.variant.backend_version),
-    "source": lambda row: row.variant.origin.source,
+    "source": lambda row: _listing_source(row.variant.origin),
 }
 
 

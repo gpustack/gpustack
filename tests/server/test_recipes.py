@@ -2278,7 +2278,7 @@ def test_a_configuration_for_any_model_deploys_the_forms_model():
 @pytest.mark.parametrize(
     "filters, expected",
     [
-        ({}, ["team:h200:throughput", "vllm:default:h200:single_node_tp"]),
+        ({}, ["team:h200:throughput", *[v.name for v in RECIPE.variants]]),
         ({"source": "generic"}, ["team:h200:throughput"]),
         ({"source": "custom"}, ["team:h200:throughput"]),
         ({"source": "platform"}, [v.name for v in RECIPE.variants]),
@@ -2293,10 +2293,59 @@ def test_every_configuration_is_listed_flat_and_filtered(filters, expected):
 
     rows = service.variant_rows(index, **filters)
 
-    # Those for any model come first.
-    assert [r.variant.name for r in rows][: len(expected)] == expected
-    if filters:
-        assert len(rows) == len(expected)
+    assert [r.variant.name for r in rows] == expected
+
+
+def test_custom_configurations_mix_model_scopes_ahead_of_catalogs():
+    recipe = RECIPE.model_copy(deep=True)
+    for name in ["Zeta", "Alpha"]:
+        recipe.variants.append(
+            RecipeVariant(**variant(name, origin={"source": "custom"}))
+        )
+    index = service.RecipeIndex.build([recipe, GENERIC])
+
+    assert [r.variant.name for r in service.variant_rows(index)] == [
+        "Alpha",
+        "team:h200:throughput",
+        "Zeta",
+        *[v.name for v in RECIPE.variants],
+    ]
+
+
+@pytest.mark.parametrize(
+    "filters, expected",
+    [
+        ({"source": "gpustack"}, ["maintained", "builtin"]),
+        ({"source": "vllm"}, ["vllm", "omni"]),
+        ({"source": "sglang"}, ["sglang"]),
+        ({"source": "community"}, ["anonymous", "credited"]),
+        ({"source": "vllm", "origin": "vllm-omni"}, ["omni"]),
+        ({"origin": "gpustack-recipes"}, ["maintained"]),
+        ({"origin": "community"}, ["anonymous", "credited"]),
+        ({"origin": "custom"}, ["specific", "team:h200:throughput"]),
+        ({"origin": "custom-catalog"}, ["catalog"]),
+        ({"origin": "custom", "source": "generic"}, ["team:h200:throughput"]),
+        ({"source": "custom"}, ["specific", "team:h200:throughput", "catalog"]),
+    ],
+)
+def test_source_groups_and_exact_origins_filter_the_listing(filters, expected):
+    recipe = RECIPE.model_copy(deep=True)
+    recipe.variants = [
+        RecipeVariant(**variant(name, origin=origin))
+        for name, origin in [
+            ("maintained", {"source": "gpustack-recipes"}),
+            ("builtin", {"source": "gpustack-catalog"}),
+            ("vllm", {"source": "vllm-recipes"}),
+            ("omni", {"source": "vllm-omni"}),
+            ("sglang", {"source": "sgl-cookbook"}),
+            ("anonymous", {"source": "gpustack-recipes", "community": True}),
+            ("credited", {"source": "gpustack-recipes", "contributor": "tester"}),
+            ("catalog", {"source": "custom-catalog"}),
+            ("specific", {"source": "custom"}),
+        ]
+    ]
+    index = service.RecipeIndex.build([recipe, GENERIC])
+    assert [r.variant.name for r in service.variant_rows(index, **filters)] == expected
 
 
 def row(title, model="New-8B", version=None, source="vllm-recipes", generic=False):
@@ -2316,6 +2365,32 @@ def row(title, model="New-8B", version=None, source="vllm-recipes", generic=Fals
     )
 
 
+def test_source_sort_keeps_each_display_group_together_in_listing_order():
+    community = row("community", source="gpustack-recipes")
+    community.variant.origin.community = True
+    rows = [
+        row("omni", source="vllm-omni"),
+        row("maintained", source="gpustack-recipes"),
+        row("catalog", source="custom-catalog"),
+        row("vllm", source="vllm-recipes"),
+        row("builtin", source="gpustack-catalog"),
+        row("custom", source="custom"),
+        community,
+        row("sglang", source="sgl-cookbook"),
+    ]
+    ordered = service.sort_variant_rows(rows, [("source", "asc")])
+    assert [r.variant.name for r in ordered] == [
+        "community",
+        "catalog",
+        "custom",
+        "maintained",
+        "builtin",
+        "sglang",
+        "omni",
+        "vllm",
+    ]
+
+
 SORTABLE_ROWS = [
     row("b", version=">=0.10.0", source="sgl-cookbook"),
     row("A", model="Zeta", version="==0.9.2"),
@@ -2330,8 +2405,7 @@ SORTABLE_ROWS = [
         (None, ["b", "A", "c", "d"]),
         ("title", ["A", "b", "c", "d"]),
         ("-title", ["d", "c", "b", "A"]),
-        # One for any model ahead of every model's name.
-        ("model", ["c", "d", "b", "A"]),
+        ("model", ["d", "c", "b", "A"]),
         # By version, any version first; alike, as listed.
         ("backend_version", ["c", "A", "b", "d"]),
         ("-backend_version", ["d", "b", "A", "c"]),
