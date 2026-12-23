@@ -294,6 +294,7 @@ def test_capture_uses_actual_process_pid_when_server_record_is_old(monkeypatch, 
     assert getattr(captured, "launch_identity", None) is not None
     assert captured.launch_identity.pid == os.getpid()
     assert captured.launch_identity.pid != instance.pid
+    assert captured.injected_trust_remote_code is False
 
 
 def test_managed_router_snapshot_uses_materialized_configuration(monkeypatch):
@@ -660,6 +661,57 @@ def _stored_instance(snapshot):
         updated_at=now,
         state=ModelInstanceStateEnum.RUNNING,
         model_config_snapshot=snapshot,
+    )
+
+
+@pytest.mark.parametrize(("value", "expected"), [("true", True), ("false", False)])
+def test_worker_keeps_injected_trust_decision_when_the_report_masks_its_value(
+    monkeypatch, value, expected
+):
+    server = _env_server(monkeypatch, user_env={}, host_env={}, pd_env={})
+    raw = [f"--trust-remote-code={value}"]
+    masked = ["--trust-remote-code=••••••"]
+    monkeypatch.setattr(base, "redact_parameters", lambda *args, **kwargs: masked)
+
+    server._record_injected_parameters(raw, {})
+    recorded = server._update_model_instance.call_args.kwargs
+    captured = recorded["model_config_snapshot"]
+    assert captured.launch_identity == _IDENTITY
+    assert captured.injected_trust_remote_code is expected
+    assert recorded["injected_backend_parameters"] == masked
+
+    server._record_injected_env({"HOME": "/tmp"})
+    persisted = ModelConfigSnapshot.model_validate_json(
+        _recorded_snapshots(server)[-1].model_dump_json()
+    )
+    stored = _stored_instance(persisted)
+    stored.injected_backend_parameters = recorded["injected_backend_parameters"]
+    member = create_model_instance_snapshot(stored, _model())
+    restored = type(member).model_validate_json(member.model_dump_json())
+    assert restored.trust_remote_code is expected
+    assert restored.injected_backend_parameters == (
+        masked if expected else ["--trust-remote-code=false"]
+    )
+
+
+@pytest.mark.parametrize(("value", "expected"), [("true", True), ("false", False)])
+def test_member_snapshot_reads_trust_from_raw_configuration_before_report_copy(
+    value, expected
+):
+    masked = ["--trust-remote-code=••••••"]
+    stored = _stored_instance(
+        ModelConfigSnapshot(
+            backend_parameters=[f"--trust-remote-code={value}"],
+            report_backend_parameters=masked,
+            launch_identity=_IDENTITY,
+        )
+    )
+
+    member = create_model_instance_snapshot(stored, _model())
+    restored = type(member).model_validate_json(member.model_dump_json())
+    assert restored.trust_remote_code is expected
+    assert restored.backend_parameters == (
+        masked if expected else ["--trust-remote-code=false"]
     )
 
 

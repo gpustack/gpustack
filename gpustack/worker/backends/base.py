@@ -77,6 +77,7 @@ from gpustack.utils.command import (
     flatten_to_argv,
     format_backend_parameters,
     is_parameter_key,
+    trust_remote_code_enabled,
 )
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
@@ -366,6 +367,7 @@ class InferenceServer(ABC):
 
             if self._model_instance.worker_id == worker_id:
                 try:
+                    self._model_config_snapshot.injected_trust_remote_code = False
                     self._model_config_snapshot.launch_identity = (
                         ModelInstanceLaunchIdentity(
                             instance_id=self._model_instance.id,
@@ -2341,16 +2343,32 @@ exec "$@"
             env: Rendered launch environment including backend and version defaults.
         """
         try:
+            updates = {}
+            snapshot = getattr(self, "_model_config_snapshot", None)
+            if snapshot is not None and snapshot.launch_identity is not None:
+                snapshot = snapshot.model_copy(
+                    update={
+                        "injected_trust_remote_code": trust_remote_code_enabled(
+                            injected_parameters, tokenized=True
+                        )
+                    }
+                )
+                updates["model_config_snapshot"] = snapshot
             secrets = credential_env_values(
                 getattr(self, "_configured_launch_env", None) or {}, env
             )
             reported = redact_parameters(
                 injected_parameters or [], secrets, tokenized=True
             )
+            updates["injected_backend_parameters"] = (
+                format_backend_parameters(reported) or None
+            )
             self._update_model_instance(
                 self._model_instance.id,
-                injected_backend_parameters=format_backend_parameters(reported) or None,
+                **updates,
             )
+            if "model_config_snapshot" in updates:
+                self._model_config_snapshot = snapshot
         except Exception as e:
             # Exception text can contain configuration values; log only its type.
             logger.warning(

@@ -2140,6 +2140,8 @@ class ModelConfigSnapshot(BaseModel):
     # changing the inputs used for scheduling and runtime configuration.
     report_backend_parameters: Optional[List[str]] = None
     report_env: Optional[Dict[str, str]] = None
+    # Read from the Worker arguments before they are redacted for reporting.
+    injected_trust_remote_code: Optional[bool] = None
     injected_env: Optional[Dict[str, str]] = None
     """Variables the Worker set for this launch beyond `env` and the inherited
     host environment, with credential values masked."""

@@ -685,6 +685,23 @@ def is_parameter_key(token: str) -> bool:
 TRUST_REMOTE_CODE_PARAMS = ["trust-remote-code", "trust_remote_code"]
 
 
+def trust_remote_code_enabled(
+    parameters: Optional[List[str]], *, tokenized: bool = False
+) -> bool:
+    """Recognize an explicit tokenizer trust setting, including in old reports."""
+    enabled = False
+    try:
+        for key, value in _iter_param_pairs(parameters, tokenized=tokenized):
+            if key in TRUST_REMOTE_CODE_PARAMS:
+                # A redacted or unknown value cannot authorize code execution.
+                enabled = value is None or value.strip().lower() in _TRUTHY_VALUES
+            elif key in ("no-trust-remote-code", "no-trust_remote_code"):
+                enabled = False
+    except ValueError:
+        return False
+    return enabled
+
+
 def run_command_trust_remote_code(run_command: Optional[str]) -> bool:
     """Read the tokenizer trust flag without running the deployment command."""
     if not run_command or not run_command.strip():
@@ -695,8 +712,8 @@ def run_command_trust_remote_code(run_command: Optional[str]) -> bool:
         try:
             tokens = shlex.split(run_command)
         except ValueError:
-            tokens = run_command.split()
-    return find_bool_parameter(tokens, TRUST_REMOTE_CODE_PARAMS, tokenized=True)
+            return False
+    return trust_remote_code_enabled(tokens, tokenized=True)
 
 
 def flatten_to_argv(parameters: Optional[List[str]]) -> List[str]:

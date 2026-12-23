@@ -9,13 +9,19 @@ import shlex
 from typing import Any, Dict, Iterable, List, Tuple
 from urllib.parse import unquote_plus
 
-from gpustack.utils.command import flatten_to_argv, is_parameter_key
+from gpustack.utils.command import (
+    TRUST_REMOTE_CODE_PARAMS,
+    find_bool_parameter,
+    flatten_to_argv,
+    is_parameter_key,
+)
 from gpustack.utils.envs import redact_url_credentials, sanitize_env
 
 _MASK = "••••••"
 _SECRET_KEY = (
     r"(?:[\w-]{1,64}[-_]pass|(?:[\w-]{1,64}[-_])?"
-    r"(?:private[-_]?key|api[-_]?key|access[-_]?key(?:[-_]?id)?|secret[-_]?key|service[-_]?key"
+    r"(?:private[-_]?key|api[-_]?key|access[-_]?key(?:[-_]?id)?|secret[-_]?key"
+    r"|service[-_]?key|database[-_]?key"
     r"|password|passwd|secret"
     r"|client[-_]?secret|access[-_]?token|secret[-_]?access[-_]?key"
     r"|credentials?|authorization|cookie|progress-auth|token|gpustack_session"
@@ -37,6 +43,7 @@ _PUBLIC_CONFIG_FIELDS = frozenset(
         "forced_bos_token",
         "forced_eos_token",
         "fusion_pass",
+        "hf_hub_disable_implicit_token",
         "mask_token",
         "pad_token",
         "sep_token",
@@ -164,7 +171,7 @@ def _redact_parameter_text(value: str, secrets: Tuple[str, ...]) -> str:
 
 def _is_json_credential_field(name: str) -> bool:
     field = name.rsplit(".", 1)[-1]
-    return _is_credential_env_name(field) or field.upper().startswith("GPUSTACK_")
+    return _is_named_credential(field) or field.upper().startswith("GPUSTACK_")
 
 
 def _redact_malformed_json(value: str, secrets: Tuple[str, ...]) -> str:
@@ -278,6 +285,47 @@ def _render_parameter_row(row: str, tokens: List[str]) -> List[str]:
     return tokens
 
 
+def deny_legacy_trust_remote_code(parameters: List[str]) -> List[str]:
+    """Keep a denied trust setting disabled for older permissive readers."""
+    try:
+        if not find_bool_parameter(parameters, TRUST_REMOTE_CODE_PARAMS):
+            return parameters
+        rows = [flatten_to_argv([entry]) for entry in parameters]
+    except ValueError:
+        return parameters
+
+    positions = [
+        (row, index, token)
+        for row, tokens in enumerate(rows)
+        for index, token in enumerate(tokens)
+    ]
+    changed_rows = set()
+    for offset, (row, index, token) in enumerate(positions):
+        key, sep, _ = token.partition("=")
+        if (
+            not is_parameter_key(token)
+            or key.lstrip("-") not in TRUST_REMOTE_CODE_PARAMS
+        ):
+            continue
+        # Older readers use the first matching option across all rows.
+        rows[row][index] = f"{key}=false"
+        changed_rows.add(row)
+        if not sep and offset + 1 < len(positions):
+            next_row, next_index, operand = positions[offset + 1]
+            if operand != "--" and not is_parameter_key(operand):
+                rows[next_row].pop(next_index)
+                changed_rows.add(next_row)
+        break
+
+    result = []
+    for row, entry in enumerate(parameters):
+        if row in changed_rows:
+            result.extend(_render_parameter_row(entry, rows[row]))
+        else:
+            result.append(entry)
+    return result
+
+
 def redact_parameters(
     parameters: List[str], secrets: Tuple[str, ...] = (), *, tokenized: bool = False
 ) -> List[str]:
@@ -376,11 +424,25 @@ _CREDENTIAL_ENV_SUFFIX = re.compile(
 )
 
 
-def _is_credential_env_name(key: str) -> bool:
+def _is_named_credential(key: str) -> bool:
     return (
         key.upper() in _CREDENTIAL_HEADER_ENV
         or bool(_CREDENTIAL_ENV_SUFFIX.search(key))
         or _is_credential_name(key)
+    )
+
+
+def _is_credential_env_name(key: str) -> bool:
+    if _is_named_credential(key):
+        return True
+    # Export also withholds internal settings and generic environment key
+    # names. Only credential-like names should seed masks in other fields.
+    name = key.lower()
+    return (
+        not name.startswith("gpustack_")
+        and not name.endswith(("cache_key", "lookup_key"))
+        and name not in _PUBLIC_CONFIG_FIELDS
+        and key not in sanitize_env({key: ""})
     )
 
 
@@ -408,6 +470,7 @@ _COMMON_ENV_VALUES = frozenset(
         "[redacted]",
     }
 )
+_REDACTION_PLACEHOLDERS = frozenset({"", _MASK, "[redacted]"})
 
 
 def _is_common_env_value(value: str) -> bool:
@@ -422,14 +485,14 @@ def _is_common_env_value(value: str) -> bool:
 
 
 def credential_env_values(*envs: Dict[str, Any]) -> Tuple[str, ...]:
-    """Find explicit credential values that can also appear under other names."""
+    """Find explicit credentials, including numeric values, for cross-field masking."""
     values = {
         value
         for env in envs
         for key, value in env.items()
         if isinstance(value, str)
         and _is_credential_env_name(key)
-        and not _is_common_env_value(value)
+        and value.strip() not in _REDACTION_PLACEHOLDERS
     }
     return tuple(sorted(values, key=len, reverse=True))
 
@@ -502,8 +565,11 @@ def _private_env_values(env: dict) -> Iterable[str]:
     for key, value in env.items():
         if not isinstance(value, str) or _visible_env(key, value):
             continue
-        # Common switches and log levels should not become global replacement terms.
-        if _is_common_env_value(value):
+        if value.strip() in _REDACTION_PLACEHOLDERS:
+            continue
+        # Filter common values inferred from opaque settings, where a value such
+        # as a boolean is likely an operational switch.
+        if not _is_credential_env_name(key) and _is_common_env_value(value):
             continue
         yield value
 

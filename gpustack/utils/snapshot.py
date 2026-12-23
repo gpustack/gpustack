@@ -15,6 +15,10 @@ from gpustack.schemas.models import (
     role_effective_model,
 )
 from gpustack.schemas.workers import Worker
+from gpustack.utils.command import (
+    run_command_trust_remote_code,
+    trust_remote_code_enabled,
+)
 from gpustack.utils.gpu import make_gpu_id
 from gpustack.utils.redaction import (
     credential_env_values,
@@ -70,6 +74,14 @@ def create_model_instance_snapshot(
     # Preserve cross-field masking even when the report copy of env no
     # longer contains the original configured credential values.
     injected_parameters = model_instance.injected_backend_parameters
+    injected_trust = config.injected_trust_remote_code
+    if injected_trust is None:
+        injected_trust = trust_remote_code_enabled(injected_parameters)
+    trust_remote_code = (
+        trust_remote_code_enabled(config.backend_parameters)
+        or injected_trust
+        or run_command_trust_remote_code(config.run_command)
+    )
     if config.report_env is not None and injected_parameters:
         injected_parameters = redact_parameters(
             injected_parameters, credential_env_values(config.env or {})
@@ -105,6 +117,7 @@ def create_model_instance_snapshot(
             else config.backend_parameters
         ),
         injected_backend_parameters=injected_parameters,
+        trust_remote_code=trust_remote_code,
         env=config.report_env if config.report_env is not None else config.env,
         injected_env=mask_env_values(config.injected_env or {}) or None,
         image_name=config.image_name,

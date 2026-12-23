@@ -5,6 +5,7 @@ import pytest
 
 from gpustack.utils.command import find_bool_parameter, flatten_to_argv
 from gpustack.utils.redaction import (
+    collect_secrets,
     credential_env_values,
     mask_env_values,
     redact_parameters,
@@ -463,10 +464,12 @@ def test_operational_environment_values_do_not_mask_other_launch_settings():
         "GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_TIMEOUT": "1",
         "GPUSTACK_PORT": "8000",
         "GPUSTACK_DEBUG": "false",
+        "HF_HUB_DISABLE_IMPLICIT_TOKEN": "false",
         "GPUSTACK_OPAQUE_RUNTIME_SETTING": "/var/cache/models",
         "VLLM_SKIP_TOKENIZER_INIT": "1",
         "TOKENIZER_MODE": "auto",
         "NCCL_IB_PKEY": "0",
+        "CACHE_KEY": "local-model-index",
         "GUIDELLM__MAX_TOKENS": "128",
         "AUTH_ENABLED": "false",
         "OMP_NUM_THREADS": "1",
@@ -485,17 +488,54 @@ def test_operational_environment_values_do_not_mask_other_launch_settings():
     assert credential_env_values(env) == ()
     assert redact_parameters(args, credential_env_values(env)) == args
     assert mask_env_values(env) == {
-        key: _MASK if key.startswith("GPUSTACK_") else value
+        key: (
+            _MASK
+            if key.startswith("GPUSTACK_")
+            or key in {"HF_HUB_DISABLE_IMPLICIT_TOKEN", "CACHE_KEY"}
+            else value
+        )
         for key, value in env.items()
     }
 
 
-@pytest.mark.parametrize("value", ["0", "1", "0.1", "-1.0e-3", "false", "auto", "off"])
-def test_common_values_under_credential_names_are_not_global_secrets(value):
-    env = {"API_TOKEN": value, "SETTING": value}
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("DATABASE_KEY", "credential-canary"),
+        ("APP_KEY", "app-credential-canary"),
+        ("API_KEY", "123456789"),
+        ("REDIS_PASSWORD", "739281"),
+        ("HF_TOKEN", "false"),
+    ],
+)
+def test_explicit_credentials_are_masked_under_other_names(name, value):
+    env = {name: value, "ALIAS": value, "GPUSTACK_DEBUG": "true"}
 
-    assert credential_env_values(env) == ()
-    assert mask_env_values(env) == {"API_TOKEN": _MASK, "SETTING": value}
+    assert credential_env_values(env) == (value,)
+    assert mask_env_values(env) == {
+        name: _MASK,
+        "ALIAS": _MASK,
+        "GPUSTACK_DEBUG": _MASK,
+    }
+    assert redact_parameters([f"--label={value}"], credential_env_values(env)) == [
+        f"--label={_MASK}"
+    ]
+
+
+def test_collect_secrets_keeps_numeric_credentials_and_ignores_common_settings():
+    env = {
+        "REDIS_PASSWORD": "739281",
+        "GPUSTACK_PORT": "8000",
+        "GPUSTACK_DEBUG": "false",
+        "TOKENIZER_MODE": "auto",
+        "ACCESS_TOKEN": _MASK,
+    }
+    secrets = collect_secrets({"env": env})
+
+    assert secrets == ("739281",)
+    assert redact_text("cache listener 8000, credential 739281", secrets) == (
+        f"cache listener 8000, credential {_MASK}"
+    )
 
 
 @pytest.mark.parametrize(

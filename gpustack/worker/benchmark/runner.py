@@ -29,11 +29,10 @@ from gpustack.schemas.benchmark import (
     generate_dataset_seed,
 )
 from gpustack.utils.command import (
-    TRUST_REMOTE_CODE_PARAMS,
     build_pypi_packages_install_script,
-    find_bool_parameter,
     run_command_trust_remote_code,
     sanitize_args,
+    trust_remote_code_enabled,
 )
 from gpustack.utils.config import apply_registry_override_to_image
 from gpustack.utils.envs import (
@@ -78,21 +77,24 @@ def _snapshot_trust_remote_code(
 ) -> bool:
     """Return whether any inspected snapshot enables trust_remote_code.
 
-    Inspects `backend_parameters`, `injected_backend_parameters`, and
-    `run_command` across the supplied snapshots (e.g. both the local
-    weight-holding member under PD and the endpoint snapshot), supporting both
-    `--trust-remote-code` and `--trust_remote_code`.
+    Use the captured launch decision for both the local tokenizer and endpoint
+    members. Older snapshots can still supply explicit trust flags.
     """
     seen_ids = set()
     for snap in snapshots:
         if snap is None or id(snap) in seen_ids:
             continue
         seen_ids.add(id(snap))
+        trust_remote_code = getattr(snap, "trust_remote_code", None)
+        if trust_remote_code is not None:
+            if trust_remote_code:
+                return True
+            continue
         for params in (
             getattr(snap, "backend_parameters", None),
             getattr(snap, "injected_backend_parameters", None),
         ):
-            if params and find_bool_parameter(params, TRUST_REMOTE_CODE_PARAMS):
+            if trust_remote_code_enabled(params):
                 return True
         if run_command_trust_remote_code(getattr(snap, "run_command", None)):
             return True
@@ -711,8 +713,8 @@ class BenchmarkRunner:
 
         trust_remote_code = getattr(self, "_trust_remote_code", None)
         if trust_remote_code is None:
-            trust_remote_code = find_bool_parameter(
-                self._model_backend_parameters, TRUST_REMOTE_CODE_PARAMS
+            trust_remote_code = trust_remote_code_enabled(
+                self._model_backend_parameters
             )
         if trust_remote_code:
             command_args.extend(

@@ -31,9 +31,13 @@ from gpustack.schemas.models import (
 
 from gpustack.schemas.workers import GPUDeviceInfo, OperatingSystemInfo
 from gpustack.schemas.benchmark_monitoring import BenchmarkRunSnapshot
-from gpustack.utils.command import run_command_trust_remote_code
+from gpustack.utils.command import (
+    run_command_trust_remote_code,
+    trust_remote_code_enabled,
+)
 from gpustack.utils.redaction import (
     credential_env_values,
+    deny_legacy_trust_remote_code,
     mask_env_values,
     redact_parameters,
 )
@@ -351,6 +355,8 @@ class ModelInstanceSnapshot(ModelInstanceRuntimeInfo):
     api_detected_backend_version: Optional[str] = None
     backend_parameters: Optional[List[str]] = Field(sa_type=JSON, default=None)
     injected_backend_parameters: Optional[List[str]] = Field(sa_type=JSON, default=None)
+    # Tokenizer trust determined from launch inputs before report redaction.
+    trust_remote_code: Optional[bool] = None
     image_name: Optional[str] = None
     run_command: Optional[str] = Field(sa_type=Text, default=None)
     env: Optional[Dict[str, str]] = Field(sa_type=JSON, default=None)
@@ -382,7 +388,11 @@ class ModelInstanceSnapshot(ModelInstanceRuntimeInfo):
     def _serialize_parameters(self, value: Optional[List[str]]) -> Optional[List[str]]:
         if value is None:
             return None
-        return redact_parameters(value, self._credential_values())
+        reported = redact_parameters(value, self._credential_values())
+        trusted = self.trust_remote_code
+        if trusted is None:
+            trusted = trust_remote_code_enabled(value)
+        return reported if trusted else deny_legacy_trust_remote_code(reported)
 
     @field_serializer("env", "injected_env")
     def _serialize_env(
@@ -394,11 +404,11 @@ class ModelInstanceSnapshot(ModelInstanceRuntimeInfo):
 
     @field_serializer("run_command")
     def _serialize_run_command(self, value: Optional[str]) -> Optional[str]:
-        # Shell source can contain credentials in arbitrary positions. A
-        # benchmark needs only the tokenizer setting extracted by the runner.
+        # Shell source can contain credentials in arbitrary positions.
         if not value:
             return value
-        if run_command_trust_remote_code(value):
+        if self.trust_remote_code is not False and run_command_trust_remote_code(value):
+            # Keep the trust marker readable by older benchmark workers.
             return "[redacted] --trust-remote-code"
         return "[redacted]"
 
