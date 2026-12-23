@@ -122,6 +122,7 @@ _SPILL_TMP_SUFFIX = ".jsonl.tmp"
 _SPILL_TMP_RE = re.compile(r"^spill-(\d+)\.jsonl\.tmp$")
 _SPILL_OFFSET_SUFFIX = ".offset"
 _SPILL_OFFSET_RE = re.compile(r"^spill-(\d+)\.jsonl\.offset$")
+_SPILL_OFFSET_TMP_RE = re.compile(r"^spill-(\d+)\.jsonl\.offset\.tmp$")
 
 
 @dataclass
@@ -192,8 +193,11 @@ _spill_disk_lock = threading.Lock()
 _spill_pending: Optional[asyncio.Queue] = None
 _spill_writer_task: Optional[asyncio.Task] = None
 _spill_pending_rows: int = 0
-_spill_writing: bool = False
 _spill_writing_batch: Optional[List["ModelUsageMetrics"]] = None
+# Total bytes held by the tracked spill files. Maintained under
+# ``_spill_disk_lock`` instead of recomputed from the list on every spill, so
+# a large ring does not make each new file pay for every existing one.
+_spill_total_bytes: int = 0
 _SPILL_WRITER_STOP_SECONDS = 1.0
 
 
@@ -788,7 +792,7 @@ async def _spill_dropped_rows(dropped: List["ModelUsageMetrics"]) -> None:
     if not dropped:
         return
     if _usage_details_spill_dir is None:
-        await _release_dropped_ids(dropped)
+        await asyncio.shield(_release_dropped_ids(dropped))
         if (count := _SPILL_OVERFLOW_THROTTLE.hit()) is not None:
             logger.warning(
                 "gateway_details_buffer exceeded cap (%d) %d time(s) in the "
@@ -802,9 +806,15 @@ async def _spill_dropped_rows(dropped: List["ModelUsageMetrics"]) -> None:
             )
         return
 
-    await start_usage_details_spill_writer()
+    try:
+        await start_usage_details_spill_writer()
+    except asyncio.CancelledError:
+        # The rows are already out of the buffer; do not strand their ids if
+        # the request disappears before the writer is ready.
+        await asyncio.shield(_release_dropped_ids(dropped))
+        raise
     if _spill_pending_rows + len(dropped) > envs.USAGE_DETAILS_SPILL_PENDING_MAX_ROWS:
-        await _release_dropped_ids(dropped)
+        await asyncio.shield(_release_dropped_ids(dropped))
         if (count := _SPILL_BACKLOG_THROTTLE.hit()) is not None:
             logger.critical(
                 "Usage-details spill backlog is full (%d row(s) pending, cap "
@@ -880,7 +890,7 @@ async def start_usage_details_spill_writer() -> None:
     the fresh queue replaces it, so an abandoned writer cannot leave ids
     registered forever.
     """
-    global _spill_pending, _spill_writer_task, _spill_pending_rows, _spill_writing
+    global _spill_pending, _spill_writer_task, _spill_pending_rows
     global _spill_writing_batch
     if _usage_details_spill_dir is None:
         return
@@ -890,10 +900,9 @@ async def start_usage_details_spill_writer() -> None:
         and _spill_writer_task.get_loop() is asyncio.get_running_loop()
     ):
         return
-    await _abandon_spill_pending()
+    await asyncio.shield(_abandon_spill_pending())
     _spill_pending = asyncio.Queue()
     _spill_pending_rows = 0
-    _spill_writing = False
     _spill_writing_batch = None
     _spill_writer_task = asyncio.create_task(_spill_writer_loop(_spill_pending))
 
@@ -913,7 +922,7 @@ async def stop_usage_details_spill_writer(
     task = _spill_writer_task
     queue = _spill_pending
     if task is None or task.done():
-        await _abandon_spill_pending()
+        await asyncio.shield(_abandon_spill_pending())
         return
     if queue is not None:
         queue.put_nowait(None)
@@ -926,7 +935,7 @@ async def stop_usage_details_spill_writer(
     except asyncio.TimeoutError:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        await _abandon_spill_pending()
+        await asyncio.shield(_abandon_spill_pending())
         logger.error(
             "Usage-details spill writer did not finish within %.1fs; " "abandoning it.",
             timeout,
@@ -934,19 +943,18 @@ async def stop_usage_details_spill_writer(
     except asyncio.CancelledError:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        await _abandon_spill_pending()
+        await asyncio.shield(_abandon_spill_pending())
         raise
 
 
 async def _spill_writer_loop(queue: "asyncio.Queue") -> None:
     """Write queued spill batches in order and release their ids afterwards."""
-    global _spill_pending_rows, _spill_writing, _spill_writing_batch
+    global _spill_pending_rows, _spill_writing_batch
     while True:
         dropped = await queue.get()
         if dropped is None:
             queue.task_done()
             return
-        _spill_writing = True
         _spill_writing_batch = dropped
         try:
             try:
@@ -965,13 +973,12 @@ async def _spill_writer_loop(queue: "asyncio.Queue") -> None:
             _spill_pending_rows = max(0, _spill_pending_rows - len(dropped))
             await _release_dropped_ids(dropped)
             _spill_writing_batch = None
-            _spill_writing = False
             queue.task_done()
 
 
 async def _abandon_spill_pending() -> None:
     """Release the ids an abandoned writer still owns and reset its counters."""
-    global _spill_pending_rows, _spill_writing, _spill_writing_batch
+    global _spill_pending_rows, _spill_writing_batch
     batches: List[List["ModelUsageMetrics"]] = []
     if _spill_writing_batch:
         batches.append(_spill_writing_batch)
@@ -988,7 +995,6 @@ async def _abandon_spill_pending() -> None:
     for batch in batches:
         await _release_dropped_ids(batch)
     _spill_pending_rows = 0
-    _spill_writing = False
     _spill_writing_batch = None
 
 
@@ -1007,13 +1013,14 @@ def configure_usage_details_spill(data_dir: Optional[str], process_name: str) ->
         evicted rows instead of writing them.
     """
     global _usage_details_spill_dir, _spill_files, _spill_next_seq
-    global _spill_pending, _spill_writer_task, _spill_pending_rows, _spill_writing
+    global _spill_pending, _spill_writer_task, _spill_pending_rows
     global _spill_writing_batch
+    global _spill_total_bytes
     _spill_pending = None
     _spill_writer_task = None
     _spill_pending_rows = 0
-    _spill_writing = False
     _spill_writing_batch = None
+    _spill_total_bytes = 0
     configured = envs.USAGE_DETAILS_SPILL_DIR
     if configured:
         spill_dir = Path(configured)
@@ -1024,6 +1031,7 @@ def configure_usage_details_spill(data_dir: Optional[str], process_name: str) ->
             _usage_details_spill_dir = None
             _spill_files = []
             _spill_next_seq = 1
+            _spill_total_bytes = 0
         return False
     try:
         spill_dir.mkdir(parents=True, exist_ok=True)
@@ -1032,6 +1040,7 @@ def configure_usage_details_spill(data_dir: Optional[str], process_name: str) ->
         with _spill_disk_lock:
             _usage_details_spill_dir = None
             _spill_files = []
+            _spill_total_bytes = 0
         logger.critical(
             "Cannot use the usage-details spill directory %s (%s: %s); "
             "evicted detail rows will be dropped.",
@@ -1044,6 +1053,7 @@ def configure_usage_details_spill(data_dir: Optional[str], process_name: str) ->
         _usage_details_spill_dir = spill_dir
         _spill_files = files
         _spill_next_seq = next_seq
+        _spill_total_bytes = sum(spill_file.size for spill_file in files)
     if files:
         logger.info(
             "Usage-details spill holds %d file(s), %d bytes to replay.",
@@ -1072,6 +1082,11 @@ def _scan_spill_dir(spill_dir: Path) -> Tuple[List[_SpillFile], int]:
             if not entry.is_file():
                 continue
             name = entry.name
+            offset_tmp_match = _SPILL_OFFSET_TMP_RE.match(name)
+            if offset_tmp_match is not None:
+                max_seq = max(max_seq, int(offset_tmp_match.group(1)))
+                _unlink_quietly(entry)
+                continue
             if name.endswith(_SPILL_TMP_SUFFIX):
                 tmp_match = _SPILL_TMP_RE.match(name)
                 if tmp_match is not None:
@@ -1101,6 +1116,22 @@ def _scan_spill_dir(spill_dir: Path) -> Tuple[List[_SpillFile], int]:
             )
     # Offsets are collected first: ``iterdir`` gives no ordering guarantee, and
     # a data file may be visited before its own sidecar.
+    spill_files, data_max_seq = _load_spill_data_files(data_files, offsets)
+    max_seq = max(max_seq, data_max_seq)
+    # An offset without its data file is left over from a crash after the
+    # data file was removed; nothing can be replayed from it.
+    for seq in offsets:
+        _unlink_quietly(_spill_offset_path(spill_dir / f"spill-{seq}.jsonl"))
+    spill_files.sort(key=lambda spill_file: spill_file.seq)
+    return spill_files, max_seq + 1
+
+
+def _load_spill_data_files(
+    data_files: List[Path], offsets: Dict[int, int]
+) -> Tuple[List[_SpillFile], int]:
+    """Build the replay list from data files and their persisted offsets."""
+    spill_files: List[_SpillFile] = []
+    max_seq = 0
     for entry in data_files:
         try:
             match = _SPILL_FILE_RE.match(entry.name)
@@ -1111,6 +1142,9 @@ def _scan_spill_dir(spill_dir: Path) -> Tuple[List[_SpillFile], int]:
             size = entry.stat().st_size
             offset = min(offsets.pop(seq, 0), size)
             if offset >= size:
+                # The data file goes first; its sidecar stays until that
+                # succeeds so a later file with the same sequence cannot
+                # inherit a stale offset.
                 _remove_spill_paths(entry, _spill_offset_path(entry))
                 continue
             spill_files.append(
@@ -1127,12 +1161,7 @@ def _scan_spill_dir(spill_dir: Path) -> Tuple[List[_SpillFile], int]:
                 entry,
                 exc_info=True,
             )
-    # An offset without its data file is left over from a crash after the
-    # data file was removed; nothing can be replayed from it.
-    for seq in offsets:
-        _unlink_quietly(_spill_offset_path(spill_dir / f"spill-{seq}.jsonl"))
-    spill_files.sort(key=lambda spill_file: spill_file.seq)
-    return spill_files, max_seq + 1
+    return spill_files, max_seq
 
 
 def _spill_offset_path(path: Path) -> Path:
@@ -1156,7 +1185,7 @@ def _spill_dropped_details(
     spill files and their total size after the write. A row that cannot be
     serialized is not written, so the caller counts it as dropped.
     """
-    global _spill_next_seq
+    global _spill_next_seq, _spill_total_bytes
     if _usage_details_spill_dir is None or not dropped:
         return 0, 0, 0
     lines: List[bytes] = []
@@ -1191,8 +1220,9 @@ def _spill_dropped_details(
             _unlink_quietly(tmp)
             return 0, 0, 0
         _spill_files.append(_SpillFile(seq=seq, path=final, size=len(payload)))
+        _spill_total_bytes += len(payload)
         file_count = len(_spill_files)
-        total_bytes = sum(spill_file.size for spill_file in _spill_files)
+        total_bytes = _spill_total_bytes
     return len(lines), file_count, total_bytes
 
 
@@ -1206,10 +1236,12 @@ def _make_spill_room(needed_bytes: int) -> bool:
     would let the ring outgrow its cap and replay rows nothing owns. Caller
     must hold ``_spill_disk_lock``.
     """
+    global _spill_total_bytes
+
     max_bytes = envs.USAGE_DETAILS_SPILL_MAX_BYTES
     if needed_bytes > max_bytes:
         return False
-    total = sum(spill_file.size for spill_file in _spill_files)
+    total = _spill_total_bytes
     dropped = 0
     while total + needed_bytes > max_bytes:
         index = next(
@@ -1229,6 +1261,7 @@ def _make_spill_room(needed_bytes: int) -> bool:
                 del _spill_files[position]
                 break
         total -= victim.size
+        _spill_total_bytes = total
         dropped += 1
     if dropped:
         logger.warning(
@@ -1238,7 +1271,7 @@ def _make_spill_room(needed_bytes: int) -> bool:
             dropped,
             needed_bytes,
         )
-    return total + needed_bytes <= max_bytes
+    return _spill_total_bytes + needed_bytes <= max_bytes
 
 
 def _remove_spill_file(spill_file: _SpillFile) -> bool:
@@ -1253,9 +1286,11 @@ def _remove_spill_file(spill_file: _SpillFile) -> bool:
     return True
 
 
-def _remove_spill_paths(data: Path, offset: Path) -> None:
-    _unlink_quietly(data)
+def _remove_spill_paths(data: Path, offset: Path) -> bool:
+    if not _unlink_spill_data(data):
+        return False
     _unlink_quietly(offset)
+    return True
 
 
 def _unlink_spill_data(path: Path) -> bool:
@@ -1325,6 +1360,34 @@ def _read_spill_batch(
     return batch, bad_lines, next_offset
 
 
+def _persist_spill_offset(spill_file: _SpillFile, offset: int) -> bool:
+    """Write the replay-offset sidecar atomically.
+
+    Returns whether the offset is on disk. The caller keeps the data file and
+    its sidecar together when this fails, so a restart either sees the old
+    offset with the old data or the new offset with no data.
+    """
+    offset_path = _spill_offset_path(spill_file.path)
+    tmp = offset_path.with_name(offset_path.name + _SPILL_TMP_SUFFIX)
+    try:
+        with open(tmp, "wb") as handle:
+            handle.write(str(offset).encode("ascii"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, offset_path)
+        _fsync_dir(_usage_details_spill_dir)
+        return True
+    except OSError:
+        _unlink_quietly(tmp)
+        logger.warning(
+            "Could not persist the replay offset for usage-details spill "
+            "file %s; a restart may write its replayed rows again.",
+            spill_file.path,
+            exc_info=True,
+        )
+        return False
+
+
 def _advance_spill_file(spill_file: _SpillFile, next_offset: int) -> bool:
     """Record a replayed batch and drop a fully consumed file.
 
@@ -1335,42 +1398,27 @@ def _advance_spill_file(spill_file: _SpillFile, next_offset: int) -> bool:
     ``_spill_disk_lock``, including the in-use flag that keeps eviction away
     from this file until the write is done.
     """
+    global _spill_total_bytes
     if next_offset >= spill_file.size:
-        # The batch is committed, so advance the in-memory offset before the
-        # delete: if the unlink fails, the next pass retries cleanup without
-        # inserting the same rows again.
         spill_file.offset = next_offset
-        removed = _remove_spill_file(spill_file)
+        # Persist EOF before the delete: if the data unlink fails, the next
+        # restart sees offset == size and cleans up instead of replaying the
+        # committed batch from the old sidecar.
+        _persist_spill_offset(spill_file, next_offset)
         with _spill_disk_lock:
+            # Unlink under the same lock as the accounting so a concurrent
+            # spill cannot evict another file for bytes this one is freeing.
+            removed = _remove_spill_file(spill_file)
             spill_file.in_use = False
             if removed:
+                _spill_total_bytes = max(0, _spill_total_bytes - spill_file.size)
                 for index, candidate in enumerate(_spill_files):
                     if candidate is spill_file:
                         del _spill_files[index]
                         break
         return removed
     spill_file.offset = next_offset
-    offset_path = _spill_offset_path(spill_file.path)
-    tmp = offset_path.with_name(offset_path.name + _SPILL_TMP_SUFFIX)
-    try:
-        with open(tmp, "wb") as handle:
-            handle.write(str(next_offset).encode("ascii"))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, offset_path)
-        _fsync_dir(_usage_details_spill_dir)
-    except OSError:
-        _unlink_quietly(tmp)
-        # The rows are already written, and the in-memory offset advances, so
-        # this run does not replay them. A crash before the sidecar lands
-        # falls back to the previous offset, which is the documented
-        # crash-window duplication.
-        logger.warning(
-            "Could not persist the replay offset for usage-details spill "
-            "file %s; a restart may write its replayed rows again.",
-            spill_file.path,
-            exc_info=True,
-        )
+    _persist_spill_offset(spill_file, next_offset)
     with _spill_disk_lock:
         spill_file.in_use = False
     return False

@@ -65,6 +65,11 @@ def _spill_path(spill_dir, seq):
     return spill_dir / f"spill-{seq}.jsonl"
 
 
+def _track_spill_files(*spill_files):
+    mc._spill_files = list(spill_files)
+    mc._spill_total_bytes = sum(spill_file.size for spill_file in spill_files)
+
+
 def _write_spill_file(spill_dir, seq, metrics):
     path = _spill_path(spill_dir, seq)
     path.write_bytes(
@@ -94,10 +99,10 @@ def reset_state():
     mc._usage_details_spill_dir = None
     mc._spill_files = []
     mc._spill_next_seq = 1
+    mc._spill_total_bytes = 0
     mc._spill_pending = None
     mc._spill_writer_task = None
     mc._spill_pending_rows = 0
-    mc._spill_writing = False
     mc._spill_writing_batch = None
     mc._SPILL_OVERFLOW_THROTTLE.reset()
     mc._SPILL_WRITE_FAILURE_THROTTLE.reset()
@@ -113,10 +118,10 @@ def reset_state():
     mc._usage_details_spill_dir = None
     mc._spill_files = []
     mc._spill_next_seq = 1
+    mc._spill_total_bytes = 0
     mc._spill_pending = None
     mc._spill_writer_task = None
     mc._spill_pending_rows = 0
-    mc._spill_writing = False
     mc._spill_writing_batch = None
 
 
@@ -344,7 +349,7 @@ async def test_a_retry_after_spill_is_accepted_and_replay_restores_the_audit_row
 @pytest.mark.asyncio
 async def test_replay_writes_details_but_never_a_rollup(spill_dir, db):
     path = _write_spill_file(spill_dir, 1, [_metric(REQUEST_ID)])
-    mc._spill_files = [mc._SpillFile(seq=1, path=path, size=path.stat().st_size)]
+    _track_spill_files(mc._SpillFile(seq=1, path=path, size=path.stat().st_size))
 
     assert await mc.replay_usage_details_spill() == 1
 
@@ -358,7 +363,7 @@ async def test_replay_failure_keeps_the_file_for_the_next_flush(
     spill_dir, db, monkeypatch
 ):
     path = _write_spill_file(spill_dir, 1, [_metric(REQUEST_ID)])
-    mc._spill_files = [mc._SpillFile(seq=1, path=path, size=path.stat().st_size)]
+    _track_spill_files(mc._SpillFile(seq=1, path=path, size=path.stat().st_size))
     store = mc.store_usage_metrics
     attempts = SimpleNamespace(count=0)
 
@@ -388,7 +393,7 @@ async def test_replay_skips_bad_lines(spill_dir, db):
         + _metric(REQUEST_ID).model_dump_json().encode("utf-8")
         + b"\n"
     )
-    mc._spill_files = [mc._SpillFile(seq=1, path=path, size=path.stat().st_size)]
+    _track_spill_files(mc._SpillFile(seq=1, path=path, size=path.stat().st_size))
 
     assert await mc.replay_usage_details_spill() == 1
 
@@ -400,10 +405,10 @@ async def test_replay_skips_bad_lines(spill_dir, db):
 async def test_replay_orders_files_oldest_first(spill_dir, db, monkeypatch):
     first = _write_spill_file(spill_dir, 1, [_metric(REQUEST_ID)])
     second = _write_spill_file(spill_dir, 2, [_metric(OTHER_REQUEST_ID)])
-    mc._spill_files = [
+    _track_spill_files(
         mc._SpillFile(seq=1, path=first, size=first.stat().st_size),
         mc._SpillFile(seq=2, path=second, size=second.stat().st_size),
-    ]
+    )
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_REPLAY_BATCH_SIZE", 1)
     written = []
     store = mc.store_usage_metrics
@@ -425,7 +430,7 @@ async def test_replay_orders_files_oldest_first(spill_dir, db, monkeypatch):
 @pytest.mark.asyncio
 async def test_replay_reads_one_batch_per_attempt(spill_dir, db, monkeypatch):
     path = _write_spill_file(spill_dir, 1, [_metric("a"), _metric("b"), _metric("c")])
-    mc._spill_files = [mc._SpillFile(seq=1, path=path, size=path.stat().st_size)]
+    _track_spill_files(mc._SpillFile(seq=1, path=path, size=path.stat().st_size))
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_REPLAY_BATCH_SIZE", 2)
     original = path.read_bytes()
 
@@ -443,10 +448,10 @@ async def test_replay_reads_one_batch_per_attempt(spill_dir, db, monkeypatch):
 async def test_spill_cap_drops_the_oldest_file(spill_dir, monkeypatch, caplog):
     first = _write_spill_file(spill_dir, 1, [_metric("a" * 36)])
     second = _write_spill_file(spill_dir, 2, [_metric("b" * 36)])
-    mc._spill_files = [
+    _track_spill_files(
         mc._SpillFile(seq=1, path=first, size=first.stat().st_size),
         mc._SpillFile(seq=2, path=second, size=second.stat().st_size),
-    ]
+    )
     mc._spill_next_seq = 3
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
     # Room for two of the three files, so the oldest has to go.
@@ -484,6 +489,7 @@ async def test_restart_replays_spilled_rows(spill_dir, db, monkeypatch):
     gateway_metrics_buffer.clear()
     mc._spill_files = []
     mc._spill_next_seq = 1
+    mc._spill_total_bytes = 0
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 100000)
     assert mc.configure_usage_details_spill(str(spill_dir.parents[1]), "test") is True
 
@@ -517,6 +523,18 @@ def test_configure_deletes_an_orphan_offset_sidecar(tmp_path, monkeypatch):
 
     assert mc._spill_files == []
     assert list(spill_dir.iterdir()) == []
+
+
+def test_configure_deletes_an_offset_tmp_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_SPILL_DIR", "")
+    spill_dir = tmp_path / "usage-details-spill" / "server"
+    spill_dir.mkdir(parents=True)
+    (spill_dir / "spill-7.jsonl.offset.tmp").write_text("10")
+
+    assert mc.configure_usage_details_spill(str(tmp_path), "server") is True
+
+    assert list(spill_dir.iterdir()) == []
+    assert mc._spill_next_seq == 8
 
 
 @pytest.mark.asyncio
@@ -571,7 +589,7 @@ async def test_spill_disk_work_runs_off_the_event_loop(spill_dir, monkeypatch):
 @pytest.mark.asyncio
 async def test_replay_disk_work_runs_off_the_event_loop(spill_dir, db, monkeypatch):
     path = _write_spill_file(spill_dir, 1, [_metric(REQUEST_ID)])
-    mc._spill_files = [mc._SpillFile(seq=1, path=path, size=path.stat().st_size)]
+    _track_spill_files(mc._SpillFile(seq=1, path=path, size=path.stat().st_size))
     seen = {}
     real_read = mc._read_spill_batch
     real_advance = mc._advance_spill_file
@@ -603,7 +621,7 @@ async def test_replay_persists_an_offset_instead_of_rewriting_the_file(
 ):
     path = _write_spill_file(spill_dir, 1, [_metric("a"), _metric("b"), _metric("c")])
     original = path.read_bytes()
-    mc._spill_files = [mc._SpillFile(seq=1, path=path, size=len(original), offset=0)]
+    _track_spill_files(mc._SpillFile(seq=1, path=path, size=len(original), offset=0))
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_REPLAY_BATCH_SIZE", 1)
 
     assert await mc.replay_usage_details_spill() == 1
@@ -641,7 +659,7 @@ async def test_replay_does_not_release_a_retry_registered_after_the_spill(
     spill_dir, db
 ):
     path = _write_spill_file(spill_dir, 1, [_metric(REQUEST_ID)])
-    mc._spill_files = [mc._SpillFile(seq=1, path=path, size=path.stat().st_size)]
+    _track_spill_files(mc._SpillFile(seq=1, path=path, size=path.stat().st_size))
     # A retry of the spilled report, buffered by this process after the spill
     # released the original's id.
     gateway_details_request_ids.add(REQUEST_ID)
@@ -656,7 +674,7 @@ async def test_replay_does_not_release_a_retry_registered_after_the_spill(
 async def test_an_empty_spill_file_is_removed_by_replay(spill_dir, db, payload):
     path = spill_dir / "spill-1.jsonl"
     path.write_bytes(payload)
-    mc._spill_files = [mc._SpillFile(seq=1, path=path, size=len(payload))]
+    _track_spill_files(mc._SpillFile(seq=1, path=path, size=len(payload)))
 
     assert await mc.replay_usage_details_spill() == 0
 
@@ -669,7 +687,7 @@ async def test_a_failed_ring_deletion_rejects_the_new_spill(
     spill_dir, monkeypatch, caplog
 ):
     first = _write_spill_file(spill_dir, 1, [_metric("a" * 36)])
-    mc._spill_files = [mc._SpillFile(seq=1, path=first, size=first.stat().st_size)]
+    _track_spill_files(mc._SpillFile(seq=1, path=first, size=first.stat().st_size))
     mc._spill_next_seq = 2
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_SPILL_MAX_BYTES", first.stat().st_size)
@@ -728,7 +746,7 @@ async def test_a_failed_unlink_does_not_replay_the_last_batch_again(
     spill_dir, db, monkeypatch
 ):
     path = _write_spill_file(spill_dir, 1, [_metric(REQUEST_ID)])
-    mc._spill_files = [mc._SpillFile(seq=1, path=path, size=path.stat().st_size)]
+    _track_spill_files(mc._SpillFile(seq=1, path=path, size=path.stat().st_size))
     monkeypatch.setattr(mc, "_remove_spill_file", lambda spill_file: False)
 
     assert await mc.replay_usage_details_spill() == 1
@@ -842,7 +860,6 @@ async def test_stop_timeout_releases_the_queued_spill_ids(spill_dir, monkeypatch
     # The in-flight and queued batches are released; the buffered row remains.
     assert gateway_details_request_ids == {"c" * 36}
     assert mc._spill_pending_rows == 0
-    assert mc._spill_writing is False
     release.set()
 
 
@@ -895,7 +912,7 @@ async def test_an_undeletable_orphan_sidecar_reserves_its_sequence(
 @pytest.mark.asyncio
 async def test_a_failed_flush_does_not_attempt_spill_replay(spill_dir, db, monkeypatch):
     path = _write_spill_file(spill_dir, 1, [_metric(REQUEST_ID)])
-    mc._spill_files = [mc._SpillFile(seq=1, path=path, size=path.stat().st_size)]
+    _track_spill_files(mc._SpillFile(seq=1, path=path, size=path.stat().st_size))
     await accumulate_gateway_metrics([_metric(OTHER_REQUEST_ID)])
 
     async def failing_store(rollups, details):
@@ -916,3 +933,93 @@ async def test_a_failed_flush_does_not_attempt_spill_replay(spill_dir, db, monke
     await flush_gateway_metrics()
 
     replay.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_final_unlink_does_not_replay_after_restart(
+    spill_dir, db, monkeypatch
+):
+    path = _write_spill_file(spill_dir, 1, [_metric(REQUEST_ID)])
+    _track_spill_files(mc._SpillFile(seq=1, path=path, size=path.stat().st_size))
+    real_unlink = Path.unlink
+
+    def stubborn_unlink(self, *args, **kwargs):
+        if self.name == "spill-1.jsonl":
+            raise OSError(1, "permission denied")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", stubborn_unlink)
+
+    assert await mc.replay_usage_details_spill() == 1
+    assert path.exists()
+    assert int(mc._spill_offset_path(path).read_text()) == path.stat().st_size
+
+    # A clean restart sees EOF and skips the already-committed batch.
+    gateway_details_buffer.clear()
+    gateway_details_request_ids.clear()
+    gateway_metrics_buffer.clear()
+    mc._spill_files = []
+    mc._spill_total_bytes = 0
+    assert mc.configure_usage_details_spill(str(spill_dir.parents[1]), "test") is True
+
+    assert mc._spill_files == []
+    assert await mc.replay_usage_details_spill() == 0
+    assert [row.request_id for row in await _details(db)] == [REQUEST_ID]
+    # The data file and its sidecar stay together until the unlink works.
+    assert path.exists()
+    assert mc._spill_offset_path(path).exists()
+
+
+def test_configure_sets_the_spill_byte_total(tmp_path, monkeypatch):
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_SPILL_DIR", "")
+    spill_dir = tmp_path / "usage-details-spill" / "server"
+    spill_dir.mkdir(parents=True)
+    first = _write_spill_file(spill_dir, 1, [_metric("a" * 36)])
+    second = _write_spill_file(spill_dir, 2, [_metric("b" * 36)])
+
+    assert mc.configure_usage_details_spill(str(tmp_path), "server") is True
+
+    assert mc._spill_total_bytes == first.stat().st_size + second.stat().st_size
+
+
+@pytest.mark.asyncio
+async def test_spill_byte_total_tracks_insert_and_delete(spill_dir, monkeypatch):
+    first = _write_spill_file(spill_dir, 1, [_metric("a" * 36)])
+    second = _write_spill_file(spill_dir, 2, [_metric("b" * 36)])
+    first_size = first.stat().st_size
+    second_size = second.stat().st_size
+    _track_spill_files(
+        mc._SpillFile(seq=1, path=first, size=first_size),
+        mc._SpillFile(seq=2, path=second, size=second_size),
+    )
+    mc._spill_next_seq = 3
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_SPILL_MAX_BYTES", 2 * second_size)
+    before = mc._spill_total_bytes
+
+    await accumulate_gateway_metrics([_metric("c" * 36)])
+    await accumulate_gateway_metrics([_metric("d" * 36)])
+    await _wait_for_spill_writer()
+
+    third_size = _spill_path(spill_dir, 3).stat().st_size
+    assert mc._spill_total_bytes == before - first_size + third_size
+    assert mc._spill_total_bytes == sum(
+        spill_file.size for spill_file in mc._spill_files
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_ring_deletion_keeps_the_byte_total(spill_dir, monkeypatch):
+    first = _write_spill_file(spill_dir, 1, [_metric("a" * 36)])
+    _track_spill_files(mc._SpillFile(seq=1, path=first, size=first.stat().st_size))
+    mc._spill_next_seq = 2
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_SPILL_MAX_BYTES", first.stat().st_size)
+    before = mc._spill_total_bytes
+    monkeypatch.setattr(mc, "_remove_spill_file", lambda spill_file: False)
+
+    await accumulate_gateway_metrics([_metric("b" * 36)])
+    await accumulate_gateway_metrics([_metric("c" * 36)])
+
+    assert mc._spill_total_bytes == before
+    assert mc._spill_files[0].path == first
