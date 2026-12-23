@@ -1,6 +1,5 @@
 """Live cluster-level resource load aggregation over READY workers."""
 
-import inspect
 import json
 import logging
 import math
@@ -43,12 +42,11 @@ async def load_worker_pool_counts(
 ) -> Tuple[int, int]:
     """Compute (workers, ready_workers) for a worker pool without hydrating Worker rows."""
     res = await session.exec(
-        select(Worker.state).where(Worker.worker_pool_id == worker_pool_id)
+        select(Worker.state)
+        .where(Worker.worker_pool_id == worker_pool_id)
+        .execution_options(autoflush=False)
     )
     states = res.all() if res is not None else []
-    if inspect.iscoroutine(states):
-        states.close()
-        return 0, 0
     if not isinstance(states, list):
         return 0, 0
     total = len(states)
@@ -65,14 +63,11 @@ async def load_cluster_summary_counts(
     lightweight column projections instead of eager-loading full Worker/Model ORM rows.
     """
     worker_res = await session.exec(
-        select(Worker.state, literal_column("workers.status")).where(
-            Worker.cluster_id == cluster_id
-        )
+        select(Worker.state, literal_column("workers.status"))
+        .where(Worker.cluster_id == cluster_id)
+        .execution_options(autoflush=False)
     )
     rows = worker_res.all() if worker_res is not None else []
-    if inspect.iscoroutine(rows):
-        rows.close()
-        rows = []
     if not isinstance(rows, list):
         rows = []
     total_workers = len(rows)
@@ -84,12 +79,11 @@ async def load_cluster_summary_counts(
         total_gpus += raw_gpu_device_count(raw_status)
 
     model_res = await session.exec(
-        select(func.count(Model.id)).where(Model.cluster_id == cluster_id)
+        select(func.count(Model.id))
+        .where(Model.cluster_id == cluster_id)
+        .execution_options(autoflush=False)
     )
     raw_models = model_res.one() if model_res is not None else 0
-    if inspect.iscoroutine(raw_models):
-        raw_models.close()
-        raw_models = 0
     total_models = raw_models if isinstance(raw_models, int) else 0
     return total_workers, ready_workers, total_gpus, total_models
 

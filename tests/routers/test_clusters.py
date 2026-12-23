@@ -5,10 +5,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.orm import selectinload
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.exceptions import AlreadyExistsException
 from gpustack.api.tenant import TenantContext
+from gpustack.cloud_providers.abstract import CloudInstance, InstanceState
 from gpustack.config.config import Config
 from gpustack.routes.clusters import (
     get_server_url,
@@ -17,8 +19,10 @@ from gpustack.routes.clusters import (
 )
 from gpustack.routes import worker_pools as worker_pools_route
 from gpustack.schemas.clusters import (
+    CloudOptions,
     Cluster,
     ClusterPublic,
+    ClusterStateEnum,
     ClusterUpdate,
     WorkerPool,
     WorkerPoolPublic,
@@ -34,6 +38,9 @@ from gpustack.schemas.workers import (
     WorkerStatus,
 )
 from gpustack.server.bus import EventType, event_bus
+from gpustack.server.cluster_load import populate_cluster_summary_counts
+from gpustack.server.controllers import WorkerProvisioningController
+from gpustack.server.services import WorkerService
 
 
 def _request(url):
@@ -378,3 +385,169 @@ async def test_cluster_and_pool_updates_preserve_summary_counts(engine):
         assert len(pool_events) == 1
         pool_ev_public = WorkerPoolPublic.model_validate(pool_events[0].data)
         assert (pool_ev_public.workers, pool_ev_public.ready_workers) == (2, 1)
+
+
+@pytest.mark.asyncio
+async def test_populate_counts_does_not_autoflush_pending_cluster_or_worker_changes(
+    engine,
+):
+    """Populating summary counts before .update() must not autoflush dirty ORM
+    attributes; otherwise SQLAlchemy clears attribute history and drops
+    changed_fields on cluster and worker update events."""
+    published = []
+
+    async def capture_publish(topic, event):
+        published.append((topic, event))
+
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        session.add_all(
+            [
+                Cluster(
+                    id=1,
+                    name="direct-cluster",
+                    owner_principal_id=1,
+                    state=ClusterStateEnum.PROVISIONING,
+                ),
+                Cluster(
+                    id=2,
+                    name="prov-cluster",
+                    owner_principal_id=1,
+                    state=ClusterStateEnum.PROVISIONING,
+                ),
+                WorkerPool(
+                    id=20,
+                    name="prov-pool",
+                    cluster_id=2,
+                    owner_principal_id=1,
+                    instance_type="gpu-1",
+                    os_image="ubuntu-22.04",
+                    image_name="gpustack/gpustack:dev",
+                    cloud_options=CloudOptions(),
+                ),
+                Worker(
+                    id=101,
+                    name="w-direct",
+                    hostname="host-1",
+                    cluster_id=1,
+                    owner_principal_id=1,
+                    ip="10.0.0.1",
+                    ifname="eth0",
+                    port=10150,
+                    metrics_port=10151,
+                    worker_uuid="uuid-101",
+                    state=WorkerStateEnum.READY,
+                    status=_gpu_status(4),
+                ),
+                Worker(
+                    id=201,
+                    name="w-prov",
+                    hostname="host-2",
+                    cluster_id=2,
+                    worker_pool_id=20,
+                    owner_principal_id=1,
+                    ip="10.0.0.2",
+                    advertise_address="10.0.0.2",
+                    ifname="eth0",
+                    port=10150,
+                    metrics_port=10151,
+                    worker_uuid="uuid-201",
+                    external_id="ext-201",
+                    state=WorkerStateEnum.PROVISIONING,
+                    provider_config={},
+                    status=_gpu_status(2),
+                ),
+            ]
+        )
+        await session.commit()
+
+    with patch.object(event_bus, "publish", side_effect=capture_publish):
+        # 1. Direct attribute mutation before populate_cluster_summary_counts + update.
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            cluster = await Cluster.one_by_id(session, 1)
+            cluster.state = ClusterStateEnum.READY
+            cluster.state_message = None
+            await populate_cluster_summary_counts(session, cluster)
+            await cluster.update(session=session, auto_commit=False)
+            await session.commit()
+        await asyncio.sleep(0)
+
+        direct_events = [
+            ev
+            for topic, ev in published
+            if topic == "cluster" and ev.type == EventType.UPDATED
+        ]
+        assert len(direct_events) == 1
+        direct_pub = ClusterPublic.model_validate(direct_events[0].data)
+        assert (direct_pub.workers, direct_pub.ready_workers, direct_pub.gpus) == (
+            1,
+            1,
+            4,
+        )
+        assert "state" in direct_events[0].changed_fields
+        assert direct_events[0].changed_fields["state"] == (
+            [ClusterStateEnum.PROVISIONING],
+            [ClusterStateEnum.READY],
+        )
+
+        # 2. WorkerProvisioningController._provisioning_started mutates worker and
+        # worker.cluster before populating cluster counts and updating worker.cluster;
+        # both cluster and worker events must retain their state changed_fields.
+        published.clear()
+        client = MagicMock()
+        instance = CloudInstance(
+            name="w-prov",
+            image="",
+            type="",
+            region="",
+            ip_address="10.0.0.2",
+            status=InstanceState.RUNNING,
+        )
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            worker = await Worker.one_by_id(
+                session,
+                201,
+                options=[
+                    selectinload(Worker.cluster),
+                    selectinload(Worker.worker_pool),
+                ],
+            )
+            changed = await WorkerProvisioningController._provisioning_started(
+                session, client, worker, instance
+            )
+            assert changed is True
+            await WorkerService(session).update(
+                worker=worker, source=None, auto_commit=False
+            )
+            await session.commit()
+        await asyncio.sleep(0)
+
+        prov_cluster_events = [
+            ev
+            for topic, ev in published
+            if topic == "cluster" and ev.type == EventType.UPDATED
+        ]
+        prov_worker_events = [
+            ev
+            for topic, ev in published
+            if topic == "worker" and ev.type == EventType.UPDATED
+        ]
+        assert len(prov_cluster_events) == 1
+        prov_cluster_pub = ClusterPublic.model_validate(prov_cluster_events[0].data)
+        assert (
+            prov_cluster_pub.workers,
+            prov_cluster_pub.ready_workers,
+            prov_cluster_pub.gpus,
+        ) == (1, 0, 2)
+        assert "state" in prov_cluster_events[0].changed_fields
+        assert prov_cluster_events[0].changed_fields["state"] == (
+            [ClusterStateEnum.PROVISIONING],
+            [ClusterStateEnum.PROVISIONED],
+        )
+
+        assert len(prov_worker_events) == 1
+        assert "state" in prov_worker_events[0].changed_fields
+        assert prov_worker_events[0].changed_fields["state"] == (
+            [WorkerStateEnum.PROVISIONING],
+            [WorkerStateEnum.INITIALIZING],
+        )
+        assert "provider_config" in prov_worker_events[0].changed_fields
