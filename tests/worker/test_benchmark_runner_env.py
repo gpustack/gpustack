@@ -511,6 +511,22 @@ class TestTrustRemoteCodeDetection:
             serialized["backend_parameters"], TRUST_REMOTE_CODE_PARAMS
         )
 
+    @pytest.mark.parametrize("operand", ["Qwen/Qwen3-8B", "{{model_path}}", "--"])
+    def test_denied_trust_preserves_following_model_reference_or_separator(
+        self, operand
+    ):
+        snapshot = _snapshot(
+            "mi",
+            backend_parameters=["--trust-remote-code", operand, "--port=8000"],
+            trust_remote_code=False,
+        )
+
+        assert snapshot.model_dump()["backend_parameters"] == [
+            "--trust-remote-code=false",
+            operand,
+            "--port=8000",
+        ]
+
     @pytest.mark.parametrize(
         ("parameter", "trusted"),
         [("--trust-remote-code=••••••", False), ("--trust-remote-code=true", True)],

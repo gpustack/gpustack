@@ -267,7 +267,7 @@ def test_redact_parameters_keeps_pending_values_after_an_option_like_known_secre
         _MASK,
         _MASK,
         "--port=8000",
-        f"{_MASK}-option=true",
+        "--known-canary-option=true",
     ]
 
 
@@ -511,7 +511,6 @@ def test_operational_environment_values_do_not_mask_other_launch_settings():
         ("APP_KEY", "app-credential-canary"),
         ("API_KEY", "123456789"),
         ("REDIS_PASSWORD", "739281"),
-        ("HF_TOKEN", "false"),
     ],
 )
 def test_explicit_credentials_are_masked_under_other_names(name, value):
@@ -657,9 +656,9 @@ def test_named_header_operands_are_fully_masked(option):
         ("VLLM_EXTRA_CONFIG", '{"nested":[{"api_key":"opaque-value","mode":"fast"}]}'),
         ("CONFIG", '{"auth":{"custom":"opaque-value"},"auth":{}}'),
         ("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer%20opaque-value,x=test"),
-        ("HTTP_AUTH_HEADERS", "X-Custom=opaque-value"),
-        ("VLLM_CONFIG", '{"auth_headers":"X-Custom=opaque-value"}'),
-        ("HTTP_AUTH_HEADERS", '{"X-Custom":"opaque-value"}'),
+        ("HTTP_AUTH_HEADERS", "X-Custom=Basic%20opaque-value"),
+        ("VLLM_CONFIG", '{"auth_headers":"X-API-Key=opaque-value"}'),
+        ("HTTP_AUTH_HEADERS", '{"X-API-Key":"opaque-value"}'),
         ("OPTIONS", "Authorization: Bearer opaque-value"),
         ("URL", "https://host/?proxy=https%3A%2F%2Falice%3Aopaque-value%40host"),
         ("URL", "https://host/?sig=opaque%2Dvalue&mode=fast"),
@@ -672,6 +671,68 @@ def test_embedded_credentials_are_masked_across_fields(name, source):
     args = ["--config", '{"alias":"opaque-value","mode":"fast"}']
     result = redact_parameters(args, credential_env_values(env))
     assert json.loads(result[1]) == {"alias": _MASK, "mode": "fast"}
+
+
+def test_common_env_values_and_header_metadata_do_not_mask_runtime_settings():
+    env = {
+        "VLLM_EXTRA_CONFIG": '{"auth":{"enabled":false,"retries":1,"token":null}}',
+        "OTEL_EXPORTER_OTLP_HEADERS": (
+            "Authorization=Bearer%20opaque-canary,X-Scope-OrgID=default,x-env=test,x-ver=1"
+        ),
+        "HTTP_AUTH_HEADERS": '{"X-API-Key":"header-canary","X-Env":"staging"}',
+        "DISABLE_AUTH": "true",
+        "SKIP_AUTH": "1",
+        "SHM_KEY": "0",
+        "HF_TOKEN": "false",
+        "API_KEY": "***",
+    }
+    runtime_env = {
+        "VLLM_USE_V1": "1",
+        "TOKENIZERS_PARALLELISM": "false",
+        "VLLM_MODE": "staging",
+    }
+    args = [
+        "--host=0.0.0.0",
+        "--gpu-memory-utilization=0.1",
+        "--tensor-parallel-size=1",
+        "--model-tag=latest",
+        "--model=/models/qwen-test",
+        "--served-model-name=default",
+        '--kv-transfer-config={"enabled":false,"attempts":1,"connector":null}',
+    ]
+
+    launch_env = {**env, **runtime_env}
+    for secrets in (
+        credential_env_values(launch_env),
+        collect_secrets({"env": launch_env}),
+    ):
+        assert redact_parameters(args, secrets) == args
+        assert redact_text("staging latest 0 1 false null", secrets) == (
+            "staging latest 0 1 false null"
+        )
+        assert redact_text("opaque-canary header-canary", secrets) == f"{_MASK} {_MASK}"
+    assert mask_env_values(launch_env) == {**dict.fromkeys(env, _MASK), **runtime_env}
+
+
+@pytest.mark.parametrize("username", ["default", "root", "user", "token", "%74oken"])
+def test_generic_url_accounts_do_not_mask_option_names_or_operational_values(username):
+    url = f"https://{username}:opaque-canary@host/path"
+    env = {"UPSTREAM_URL": url, "LABEL": "opaque-canary"}
+    args = [
+        "--tokenizer=/root/models/qwen",
+        "--max-num-batched-tokens=8192",
+        "--served-model-name=default",
+        "--label=opaque-canary",
+    ]
+
+    assert mask_env_values(env) == {
+        "UPSTREAM_URL": "https://***@host/path",
+        "LABEL": _MASK,
+    }
+    assert redact_parameters(args, credential_env_values(env)) == [
+        *args[:-1],
+        f"--label={_MASK}",
+    ]
 
 
 @pytest.mark.parametrize(

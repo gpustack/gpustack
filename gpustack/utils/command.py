@@ -8,6 +8,8 @@ import shutil
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 import shlex
 
+from huggingface_hub.utils import HFValidationError, validate_repo_id
+
 from gpustack_runtime.deployer.__utils__ import compare_versions
 
 from gpustack.utils.template import placeholders
@@ -686,10 +688,21 @@ TRUST_REMOTE_CODE_PARAMS = ["trust-remote-code", "trust_remote_code"]
 
 
 def is_model_path_operand(value: str) -> bool:
-    """Recognize an explicit, unmasked positional path after a trust switch."""
-    return value.startswith(("/", "./", "../", "~/")) and not any(
-        mask in value for mask in ("••••••", "[redacted]", REDACTED)
-    )
+    """Recognize an explicit, unmasked positional model reference."""
+    if any(mask in value for mask in ("••••••", "[redacted]", REDACTED)):
+        return False
+    if value.startswith(("/", "./", "../", "~/")) or value in (
+        "{{model_path}}",
+        "{{model_name}}",
+    ):
+        return True
+    if value.count("/") != 1:
+        return False
+    try:
+        validate_repo_id(value)
+    except HFValidationError:
+        return False
+    return True
 
 
 def trust_remote_code_enabled(
@@ -707,7 +720,7 @@ def trust_remote_code_enabled(
         if not is_parameter_key(token):
             continue
         key, inline, value = token.lstrip("-").partition("=")
-        if key in ("no-trust-remote-code", "no-trust_remote_code"):
+        if key.replace("_", "-") == "no-trust-remote-code":
             return False
         if key not in TRUST_REMOTE_CODE_PARAMS:
             continue
@@ -719,7 +732,9 @@ def trust_remote_code_enabled(
         # infer consent from an unknown or masked operand.
         operand = tokens[index + 1]
         return (
-            is_model_path_operand(operand) or operand.strip().lower() in _TRUTHY_VALUES
+            operand == "--"
+            or is_model_path_operand(operand)
+            or operand.strip().lower() in _TRUTHY_VALUES
         )
     return False
 

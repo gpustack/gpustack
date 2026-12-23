@@ -372,7 +372,7 @@ def redact_parameters(
                 awaiting_credential = credential_option and name.rsplit(".", 1)[
                     -1
                 ].lower() not in {"key", "auth", "pass"}
-                token = _mask_known_values(key, secrets)
+                token = _MASK if key in secrets else key
                 if separator:
                     value = (
                         _MASK if sensitive else _redact_parameter_value(value, secrets)
@@ -429,6 +429,8 @@ _CREDENTIAL_HEADER_ENV = frozenset(
 _CREDENTIAL_ENV_SUFFIX = re.compile(
     r"(?:^|[_-])(?:auth(?:[_-]headers?)?|bearer)(?:[_-](?:base64|b64))?$", re.I
 )
+_AUTH_HEADER_ENV_SUFFIX = re.compile(r"(?:^|[_-])auth[_-]headers?$", re.I)
+_AUTH_SCHEME = re.compile(r"^(?:bearer|basic)\s+(?=\S)", re.I)
 
 
 def _is_named_credential(key: str) -> bool:
@@ -457,9 +459,9 @@ def _is_withheld_env_name(key: str) -> bool:
     return key not in sanitize_env({key: ""}) or _is_credential_env_name(key)
 
 
-_COMMON_ENV_VALUES = frozenset(
+_REDACTION_PLACEHOLDERS = frozenset({"", _MASK, "[redacted]", "***"})
+_COMMON_ENV_VALUES = _REDACTION_PLACEHOLDERS | frozenset(
     {
-        "",
         "auto",
         "none",
         "null",
@@ -473,11 +475,17 @@ _COMMON_ENV_VALUES = frozenset(
         "debug",
         "error",
         "warning",
-        _MASK,
-        "[redacted]",
+        "warn",
+        "trace",
+        "critical",
+        "fatal",
     }
 )
-_REDACTION_PLACEHOLDERS = frozenset({"", _MASK, "[redacted]"})
+
+
+def _can_seed_env_secret(value: str) -> bool:
+    stripped = value.strip()
+    return len(stripped) >= 4 and stripped.lower() not in _COMMON_ENV_VALUES
 
 
 def _is_common_env_value(value: str) -> bool:
@@ -491,27 +499,17 @@ def _is_common_env_value(value: str) -> bool:
     return True
 
 
-def _header_values(key: str, value: str) -> Iterable[str]:
-    if value.lstrip().startswith(("{", "[")):
-        return
-    headers = key.upper() in _CREDENTIAL_HEADER_ENV or bool(
-        re.search(r"(?:^|[_-])auth[_-]headers?$", key, re.I)
-    )
+def _header_values(value: str) -> Iterable[str]:
     for entry in re.split(r"[,\n]", value):
         parts = re.split(r"[:=]", entry, maxsplit=1)
-        if len(parts) != 2 or not (
-            headers
-            or (
-                _is_named_credential(parts[0].strip())
-                and _contains_embedded_credential(entry)
-            )
-        ):
+        if len(parts) != 2:
             continue
         raw = parts[1].strip()
-        yield raw
         decoded = unquote_plus(raw)
-        yield decoded
-        yield re.sub(r"(?i)^(?:bearer|basic)\s+", "", decoded)
+        if _is_named_credential(parts[0].strip()) or _AUTH_SCHEME.match(decoded):
+            yield raw
+            yield decoded
+            yield _AUTH_SCHEME.sub("", decoded)
 
 
 def _embedded_values(value: str, key: str = "") -> Iterable[str]:
@@ -524,7 +522,7 @@ def _embedded_values(value: str, key: str = "") -> Iterable[str]:
         except ValueError:
             pass
         else:
-            yield from _structured_values(parsed, _is_credential_env_name(key))
+            yield from _structured_values(parsed, _is_credential_env_name(key), key)
             return
 
     yield from iter_url_credentials(value)
@@ -538,17 +536,21 @@ def _embedded_values(value: str, key: str = "") -> Iterable[str]:
         if decoded.lstrip().startswith(("{", "[")):
             yield from _embedded_values(decoded)
 
-    yield from _header_values(key, value)
-    if re.match(r"(?i)^(?:bearer|basic)\s+\S", value):
-        yield value.split(None, 1)[1]
+    yield from _header_values(value)
+    if scheme := _AUTH_SCHEME.match(value):
+        yield value[scheme.end() :]
 
 
 def _structured_values(item: Any, sensitive: bool, name: str = "") -> Iterable[str]:
     if isinstance(item, tuple):
+        inherited = sensitive and not (
+            name.upper() in _CREDENTIAL_HEADER_ENV
+            or _AUTH_HEADER_ENV_SUFFIX.search(name)
+        )
         for key, child in item:
             field = key.rsplit(".", 1)[-1]
             yield from _structured_values(
-                child, sensitive or _is_credential_env_name(field), field
+                child, inherited or _is_credential_env_name(field), field
             )
     elif isinstance(item, list):
         for child in item:
@@ -557,8 +559,6 @@ def _structured_values(item: Any, sensitive: bool, name: str = "") -> Iterable[s
         if sensitive:
             yield item
         yield from _embedded_values(item, name)
-    elif sensitive:
-        yield json.dumps(item)
 
 
 def credential_env_values(*envs: Dict[str, Any]) -> Tuple[str, ...]:
@@ -577,7 +577,7 @@ def credential_env_values(*envs: Dict[str, Any]) -> Tuple[str, ...]:
                 values.add(value)
     return tuple(
         sorted(
-            (v for v in values if v.strip() not in _REDACTION_PLACEHOLDERS),
+            filter(_can_seed_env_secret, values),
             key=len,
             reverse=True,
         )
@@ -652,7 +652,7 @@ def _private_env_values(env: dict) -> Iterable[str]:
     for key, value in env.items():
         if not isinstance(value, str) or _visible_env(key, value):
             continue
-        if value.strip() in _REDACTION_PLACEHOLDERS:
+        if not _can_seed_env_secret(value):
             continue
         # Filter common values inferred from opaque settings, where a value such
         # as a boolean is likely an operational switch.
@@ -673,11 +673,12 @@ def collect_secrets(payload: Any, credentials: Iterable[str] = ()) -> Tuple[str,
             for key, child in item.items():
                 if key == "env" and isinstance(child, dict):
                     values.update(_private_env_values(child))
+                    values.update(credential_env_values(child))
                 else:
                     visit(child)
 
     visit(payload)
-    return tuple(sorted(values - {"", _MASK, "[redacted]"}, key=len, reverse=True))
+    return tuple(sorted(values - _REDACTION_PLACEHOLDERS, key=len, reverse=True))
 
 
 def redact_config(

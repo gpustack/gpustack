@@ -7,6 +7,21 @@ from urllib.parse import unquote
 
 SKIP_MODEL_EVALUATION_ENV = "GPUSTACK_SKIP_MODEL_EVALUATION"
 _URL_CREDENTIALS_RE = re.compile(r"(://)([^/\s?#]+)@")
+_COMMON_URL_USERNAMES = frozenset(
+    {
+        "admin",
+        "api",
+        "default",
+        "git",
+        "oauth2",
+        "postgres",
+        "proxy",
+        "redis",
+        "root",
+        "token",
+        "user",
+    }
+)
 WORKER_CA_ENV_KEYS = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
 BENCHMARK_RESERVED_ENV_PREFIXES = ("GPUSTACK_",)
 
@@ -96,10 +111,14 @@ def is_docker_env() -> bool:
 
 
 def iter_url_credentials(value: str) -> Iterable[str]:
-    """Yield URL userinfo components in their original and decoded forms."""
+    """Yield credential aliases in URL userinfo, skipping generic account names."""
     for match in _URL_CREDENTIALS_RE.finditer(value):
         # Split before decoding so escaped colons and literal plus signs survive.
-        for component in match.group(2).split(":", 1):
+        username, separator, password = match.group(2).partition(":")
+        components = (password,)
+        if not separator or unquote(username).lower() not in _COMMON_URL_USERNAMES:
+            components = (username, password)
+        for component in components:
             if component and component != "***":
                 yield component
                 yield unquote(component)
