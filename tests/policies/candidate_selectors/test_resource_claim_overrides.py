@@ -293,20 +293,24 @@ async def test_backend_parameters_can_supply_the_draft(backend, params, config):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "params,uses_draft",
+    "algorithm,params,uses_draft",
     [
-        (['--speculative-config={"method":"mtp","model":null}'], False),
-        (["--speculative-config.model=null"], False),
-        (['--speculative-config={"num_speculative_tokens":4}'], True),
+        ("eagle3", ['--speculative-config={"method":"mtp","model":null}'], False),
+        ("eagle3", ["--speculative-config.model=null"], False),
+        ("eagle3", ['--speculative-config={"num_speculative_tokens":4}'], True),
+        ("ngram", [], False),
+        ("eagle3", ["--speculative-config.method=ngram"], False),
+        ("ngram", ['--speculative-config={"method":"eagle3"}'], True),
+        ("ngram", ["--speculative-config.method=null"], True),
     ],
 )
-async def test_vllm_draft_override_distinguishes_null_from_omission(params, uses_draft):
+async def test_vllm_effective_draft_and_method(algorithm, params, uses_draft):
     model = deployment(
         "vLLM",
         env={"VLLM_USE_MODELSCOPE": "1"},
         backend_parameters=params,
         speculative_config=SpeculativeConfig(
-            enabled=True, algorithm="eagle3", draft_model="org/draft"
+            enabled=True, algorithm=algorithm, draft_model="org/draft"
         ),
     )
     async with mock_async_session() as session:
@@ -410,6 +414,14 @@ async def test_parameter_draft_respects_backend_version_defaults(env, frozen, ex
     [
         ("vLLM", "mtp", None, None),
         ("vLLM", "ngram", None, []),
+        (
+            "vLLM",
+            None,
+            None,
+            ['--speculative-config={"method":"ngram","model":"org/ignored"}'],
+        ),
+        ("vLLM", None, None, ["--speculative-config.model=[ngram]"]),
+        ("vLLM", "eagle3", "org/ignored", ["--speculative-config.method=ngram_gpu"]),
         ("SGLang", None, "org/draft", None),
         ("Custom", "eagle3", "org/draft", None),
         (
