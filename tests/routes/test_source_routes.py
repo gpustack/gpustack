@@ -1017,6 +1017,22 @@ class TestBackendSourceConfig:
         assert await _configured_content(session) == original
 
     @pytest.mark.asyncio
+    async def test_blank_backend_name_cannot_replace_community_source(self, session):
+        await _configure_community(session, _backends("vendor", "v1"))
+        original = await _configured_content(session)
+        blank = _backends("   ", "v2")
+        with pytest.raises(BadRequestException) as rejected:
+            await _configure_community(session, blank)
+        assert "missing backend_name" in rejected.value.message
+        assert await _configured_content(session) == original
+
+        _REMOTE["doc"] = blank
+        with pytest.raises(BadRequestException) as rejected:
+            await reload_source_config(session, _COMMUNITY_BACKEND_SPEC, None)
+        assert "missing backend_name" in rejected.value.message
+        assert await _configured_content(session) == original
+
+    @pytest.mark.asyncio
     async def test_community_url_skips_padded_routers_on_write_and_reload(
         self, session
     ):
