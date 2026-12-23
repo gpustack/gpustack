@@ -14,6 +14,7 @@ from gpustack.utils.envs import redact_url_credentials, sanitize_env
 _MASK = "••••••"
 _SECRET_KEY = (
     r"(?:[\w-]{1,64}[-_])?(?:api[-_]?key|access[-_]?key|secret[-_]?key|password|passwd|secret"
+    r"|client[-_]?secret|access[-_]?token|secret[-_]?access[-_]?key"
     r"|credentials?|authorization|cookie|progress-auth|token|gpustack_session"
     r"|gpustack_oidc_state|gpustack_sso_login)"
 )
