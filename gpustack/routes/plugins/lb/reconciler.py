@@ -40,7 +40,11 @@ from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
     get_4xx_5xx_fallback_value,
 )
 from gpustack.gateway.labels_annotations import managed_labels
-from gpustack.gateway.utils import DestinationTupleList, scale_weight
+from gpustack.gateway.utils import (
+    DestinationTupleList,
+    lb_envoy_filter_prefix,
+    scale_weight,
+)
 from gpustack.routes.plugins.artifacts import RouteArtifactCollector
 from gpustack.routes.plugins.lb.config import (
     LB_CONTEXT_CR_NAME as CONTEXT_CR_NAME,
@@ -64,7 +68,7 @@ TARGET_CLUSTERS_HEADER = "x-higress-target-cluster"
 
 
 def envoy_filter_name(ingress_name: str) -> str:
-    return f"gpustack-lb-{ingress_name}"
+    return f"{lb_envoy_filter_prefix}{ingress_name}"
 
 
 def candidate_cluster_name(registry: Any) -> str:

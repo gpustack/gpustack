@@ -230,14 +230,19 @@ async def test_resync_reconciles_every_live_route():
     assert cleanups["cleanup_ingresses"].await_args.kwargs[
         "expected_names"
     ] == _expected(live.id, created_mid_sweep.id)
-    # Fallback filters live in the gateway namespace; none is expected in
-    # GPUStack's own.
+    # Fallback and LB filters live in the gateway namespace; no fallback
+    # filter is expected in GPUStack's own.
     assert {
-        call.kwargs["namespace"]: call.kwargs["expected_names"]
+        (call.kwargs["namespace"], call.kwargs["cleanup_prefix"]): call.kwargs[
+            "expected_names"
+        ]
         for call in cleanups["cleanup_fallback_filters"].await_args_list
     } == {
-        "higress-system": _expected(live.id, created_mid_sweep.id),
-        "gpustack": [],
+        ("higress-system", "ai-route-route-"): _expected(live.id, created_mid_sweep.id),
+        ("gpustack", "ai-route-route-"): [],
+        ("higress-system", "gpustack-lb-ai-route-route-"): [
+            f"gpustack-lb-{name}" for name in _expected(live.id, created_mid_sweep.id)
+        ],
     }
     assert cleanups["cleanup_model_mapper"].await_count == 1
     assert cleanups["cleanup_generic_proxy_router"].await_count == 1
