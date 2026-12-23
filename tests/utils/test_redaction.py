@@ -66,8 +66,19 @@ def test_mask_env_values_is_idempotent():
     assert mask_env_values(mask_env_values(env)) == mask_env_values(env)
 
 
-@pytest.mark.parametrize("field", ["clientSecret", "accessToken", "secretAccessKey"])
-def test_camel_case_credential_fields_are_masked_in_both_sources(field):
+@pytest.mark.parametrize(
+    "field",
+    [
+        "clientSecret",
+        "accessToken",
+        "secretAccessKey",
+        "private_key",
+        "privateKey",
+        "db_pass",
+        "DB_PASS",
+    ],
+)
+def test_structured_credential_fields_are_masked_in_both_sources(field):
     config = json.dumps({field: "structured-canary", "mode": "fast"})
 
     assert mask_env_values({"SERVICE_CONFIG": config}) == {"SERVICE_CONFIG": _MASK}

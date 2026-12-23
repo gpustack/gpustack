@@ -13,10 +13,11 @@ from gpustack.utils.envs import redact_url_credentials, sanitize_env
 
 _MASK = "••••••"
 _SECRET_KEY = (
-    r"(?:[\w-]{1,64}[-_])?(?:api[-_]?key|access[-_]?key|secret[-_]?key|password|passwd|secret"
+    r"(?:[\w-]{1,64}[-_]pass|(?:[\w-]{1,64}[-_])?"
+    r"(?:private[-_]?key|api[-_]?key|access[-_]?key|secret[-_]?key|password|passwd|secret"
     r"|client[-_]?secret|access[-_]?token|secret[-_]?access[-_]?key"
     r"|credentials?|authorization|cookie|progress-auth|token|gpustack_session"
-    r"|gpustack_oidc_state|gpustack_sso_login)"
+    r"|gpustack_oidc_state|gpustack_sso_login))"
 )
 _SHORT_SECRET_KEY = r"(?:key|auth|pass)"
 _SECRET_FIELD = re.compile(_SECRET_KEY, re.I)
