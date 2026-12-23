@@ -75,6 +75,7 @@ def _metric(**overrides):
 def clear_buffers():
     for buffers in (gateway_details_buffer, gateway_details_by_id):
         buffers.clear()
+    mc._has_superseded_details = False
     mc._BATCH_DUPLICATE_REPORT_THROTTLE.reset()
     mc._BUFFER_DUPLICATE_REPORT_THROTTLE.reset()
     mc._DETAILS_OVERFLOW_THROTTLE.reset()
@@ -83,6 +84,7 @@ def clear_buffers():
     yield
     for buffers in (gateway_details_buffer, gateway_details_by_id):
         buffers.clear()
+    mc._has_superseded_details = False
 
 
 @pytest.fixture(autouse=True)
@@ -609,6 +611,72 @@ async def test_a_retry_that_races_its_own_eviction_is_lost_not_double_counted(
     assert [row.request_id for row in rows] == [OTHER_REQUEST_ID]
     (rollup,) = await _rollups(db)
     assert rollup.request_count == 1
+
+
+@pytest.mark.asyncio
+async def test_overflow_skips_retained_rows_without_superseded_details(monkeypatch):
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 3)
+    await accumulate_gateway_metrics(
+        [
+            _metric(request_id=REQUEST_ID),
+            _metric(),
+            _metric(request_id=OTHER_REQUEST_ID),
+        ]
+    )
+    retained = gateway_details_buffer[1:]
+    dedup_id = mc._dedup_request_id
+
+    def checked_id(row):
+        assert all(row is not other for other in retained)
+        return dedup_id(row)
+
+    monkeypatch.setattr(mc, "_dedup_request_id", checked_id)
+    await accumulate_gateway_metrics([_metric(request_id=THIRD_REQUEST_ID)])
+
+    assert [r.request_id for r in gateway_details_buffer] == [
+        None,
+        OTHER_REQUEST_ID,
+        THIRD_REQUEST_ID,
+    ]
+    assert gateway_details_by_id.keys() == {OTHER_REQUEST_ID, THIRD_REQUEST_ID}
+
+
+@pytest.mark.asyncio
+async def test_failed_flush_preserves_buffered_and_in_flight_fallbacks(monkeypatch):
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 3)
+    failed, success = _fallback_reports(True, "first")
+    other_failed, other_success = _fallback_reports(True, "second")
+    other_failed.request_id = other_success.request_id = OTHER_REQUEST_ID
+
+    async def failing_store(rollups, details):
+        await accumulate_gateway_metrics([other_failed, success])
+        await accumulate_gateway_metrics([other_success])
+        raise RuntimeError("write failed")
+
+    await accumulate_gateway_metrics(
+        [_metric(request_id=THIRD_REQUEST_ID), _metric(), failed]
+    )
+    monkeypatch.setattr(mc, "store_usage_metrics", failing_store)
+    await flush_gateway_metrics()
+
+    # The stale buffered row cannot cost the restored, unkeyed row its slot.
+    assert [r.request_id for r in gateway_details_buffer] == [
+        None,
+        REQUEST_ID,
+        OTHER_REQUEST_ID,
+    ]
+    assert gateway_details_by_id.keys() == {REQUEST_ID, OTHER_REQUEST_ID}
+    assert not mc._writing_by_id
+
+    captured = _capture_flush(monkeypatch)
+    await flush_gateway_metrics()
+    assert [r.upstream_response_id for r in captured["details"]] == [
+        None,
+        "first",
+        "second",
+    ]
+    assert not gateway_details_buffer
+    assert not gateway_details_by_id
 
 
 @pytest.mark.asyncio

@@ -60,6 +60,7 @@ _DETAIL_NULLABLE_COLUMNS = tuple(
 # buffer is the only source of truth: both writes are derived from the same
 # drained batch, so a report cannot be counted by one and missed by the other.
 gateway_details_buffer: List["ModelUsageMetrics"] = []
+_has_superseded_details = False
 # Keep a draining report reserved even if a fallback arrives and is then
 # evicted before the write resolves. Both indexes refer to the rows themselves.
 gateway_details_by_id: Dict[str, "ModelUsageMetrics"] = {}
@@ -580,18 +581,30 @@ def _still_pending(detail: ModelUsageMetrics) -> bool:
     return request_id is None or gateway_details_by_id.get(request_id) is detail
 
 
+def _compact_details_buffer_locked() -> None:
+    global _has_superseded_details
+    if _has_superseded_details:
+        gateway_details_buffer[:] = [
+            r for r in gateway_details_buffer if _still_pending(r)
+        ]
+        _has_superseded_details = False
+
+
 def _buffer_reports_locked(
     prepared: List[Tuple[ModelUsageMetrics, Optional[str]]],
 ) -> int:
+    global _has_superseded_details
     duplicates = 0
     for detail, request_id in prepared:
         if request_id is not None:
-            current = gateway_details_by_id.get(request_id) or _writing_by_id.get(
-                request_id
-            )
+            buffered = gateway_details_by_id.get(request_id)
+            current = buffered or _writing_by_id.get(request_id)
             if current is not None and not _prefer_fallback(current, detail):
                 duplicates += 1
                 continue
+            # Only a buffered predecessor leaves a stale row in the list.
+            if buffered is not None:
+                _has_superseded_details = True
             gateway_details_by_id[request_id] = detail
         # Append in arrival order. Superseded rows are filtered at drain or
         # eviction, avoiding a scan of the entire buffer on each fallback.
@@ -617,8 +630,10 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
     # Deduplication, first layer: a report repeated inside the batch it
     # arrived in.
     batch_positions: Dict[str, int] = {}
+    request_ids: List[Optional[str]] = []
     for position, incoming in enumerate(metrics):
         request_id = _dedup_request_id(incoming)
+        request_ids.append(request_id)
         if request_id is None:
             continue
         current = batch_positions.get(request_id)
@@ -630,7 +645,7 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
 
     prepared: List[Tuple[ModelUsageMetrics, Optional[str]]] = []
     for position, incoming in enumerate(metrics):
-        request_id = _dedup_request_id(incoming)
+        request_id = request_ids[position]
         if request_id is not None and batch_positions[request_id] != position:
             continue
         if incoming.model_route_id is None:
@@ -723,7 +738,7 @@ def _trim_details_buffer_locked() -> int:
     cap = envs.USAGE_DETAILS_BUFFER_MAX_SIZE
     if len(gateway_details_buffer) <= cap:
         return 0
-    gateway_details_buffer[:] = [r for r in gateway_details_buffer if _still_pending(r)]
+    _compact_details_buffer_locked()
     overflow = len(gateway_details_buffer) - cap
     if overflow <= 0:
         return 0
@@ -819,7 +834,8 @@ def _maybe_warn_missing_route_id(
 
 async def flush_gateway_metrics():
     async with gateway_buffers_lock:
-        pending_details = [r for r in gateway_details_buffer if _still_pending(r)]
+        _compact_details_buffer_locked()
+        pending_details = gateway_details_buffer.copy()
         gateway_details_buffer.clear()
         _writing_by_id.update(gateway_details_by_id)
         gateway_details_by_id.clear()
