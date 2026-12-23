@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 import pytest
 from pydantic import ValidationError
 
@@ -143,3 +145,27 @@ def test_an_auth_type_needs_its_credential(auth_kwargs):
 
 def test_a_masked_credential_is_accepted_on_update():
     assert McpServerAuth(type="bearer", token=SECRET_MASK).token == SECRET_MASK
+
+
+def test_public_view_keeps_the_slug():
+    from gpustack.routes.mcp_servers import _to_public
+    from gpustack.schemas.mcp_servers import McpServer, McpServerStateEnum
+
+    now = datetime.now(timezone.utc)
+    server = McpServer(
+        id=7,
+        slug="docs",
+        name="docs",
+        endpoint_url="https://mcp.example.com/mcp",
+        owner_principal_id=1,
+        state=McpServerStateEnum.READY,
+        created_at=now,
+        updated_at=now,
+    )
+
+    public = _to_public(server, {1: "default"})
+
+    # The slug is the public path segment; the list column and the detail
+    # page read it straight off the response.
+    assert public.slug == "docs"
+    assert public.path == "/mcp/default/docs"

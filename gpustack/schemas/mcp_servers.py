@@ -295,6 +295,10 @@ class McpServer(McpServerBase, BaseModelMixin, table=True):
 
 
 class McpServerPublic(McpServerBase, PublicFields):
+    # The URL segment the server is served under. It is declared on the table
+    # and on the create model but on neither of this class's bases, so it has
+    # to be repeated here or the row-to-public projection silently drops it.
+    slug: str
     # ``auth`` is inherited as the typed request model; every response goes
     # through :func:`mask_mcp_server_auth` before it is returned, so the
     # annotation is widened here to the masked shape.
