@@ -462,6 +462,8 @@ def _is_withheld_env_name(key: str) -> bool:
 _REDACTION_PLACEHOLDERS = frozenset({"", _MASK, "[redacted]", "***"})
 _COMMON_ENV_VALUES = _REDACTION_PLACEHOLDERS | frozenset(
     {
+        "0",
+        "1",
         "auto",
         "none",
         "null",

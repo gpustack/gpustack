@@ -687,6 +687,8 @@ def test_common_env_values_and_header_metadata_do_not_mask_runtime_settings():
         "SKIP_AUTH": "1",
         "SHM_KEY": "0",
         "HF_TOKEN": "false",
+        "ACCESS_TOKEN": "0",
+        "SERVICE_API_KEY": "1",
         "API_KEY": "***",
     }
     runtime_env = {
