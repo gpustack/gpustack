@@ -1852,6 +1852,15 @@ def test_pd_vram_counts_each_replica_and_its_own_cards():
     assert result.available_vram_gb == 1200
 
 
+def test_epd_does_not_budget_a_full_language_model_for_the_encoder():
+    epd = disaggregated_variant(hardware=None, vram_gb=10000)
+    epd.disaggregation.topology = "epd"
+    epd.disaggregation.roles.append(RecipeRole(name="encoder", replicas=2))
+    workers = [linux_nvidia_26_H200_141gx8() for _ in range(4)]
+    result = service.static_fit(epd, workers, CUDA_VERSIONS)
+    assert result.required_vram_gb == 20000
+
+
 def catalog_spec_variant(**spec):
     data = {
         "mode": "standard",
@@ -2819,3 +2828,46 @@ def test_detail_and_render_use_the_same_cluster_owner(monkeypatch, org):
         client.post(path + "/evaluate", json={"source": "model_scope"}).status_code
         == 422
     )
+
+
+@pytest.mark.parametrize(
+    "backend,params",
+    [
+        (
+            "vLLM",
+            [
+                "--speculative-config",
+                '{"method":"mtp"}',
+                "--speculative-config.num_speculative_tokens=3",
+            ],
+        ),
+        ("SGLang", ["--speculative-algorithm=EAGLE", "--speculative-num-steps", "3"]),
+    ],
+)
+def test_encoder_omits_speculative_settings_shared_by_prefill_and_decode(
+    backend, params
+):
+    variant = disaggregated_variant(
+        backend=backend,
+        default_features=[],
+        backend_parameters=["--tp", "2", *params, "--seed=1"],
+        hardware=None,
+    )
+    pd = variant.disaggregation
+    pd.mode = "vllm-nixl" if backend == "vLLM" else "sglang-nixl"
+    pd.topology = "epd"
+    pd.roles.insert(0, RecipeRole(name="encoder", gpu_count=2))
+    assert service._worker_requirements(variant) == [(8, 2), (2, 3)]
+    rendered = service.render_variant(RECIPE, variant, {})
+    encoder, prefill, decode, router = rendered.fields["roles"]
+    assert encoder["backend_parameters"] == ["--tp", "2", "--seed=1"]
+    assert (
+        encoder["speculative_config"]
+        == encoder["extended_kv_cache"]
+        == {"enabled": False}
+    )
+    assert (
+        prefill["speculative_config"]["enabled"]
+        and decode["speculative_config"]["enabled"]
+    )
+    assert router == {"name": "router", "replicas": 1}

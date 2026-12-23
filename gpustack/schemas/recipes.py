@@ -32,7 +32,13 @@ from pydantic import (
 from gpustack.schemas.common import ListParams
 from gpustack.schemas.gpu_filters import GPUFilters
 from gpustack.schemas.model_sets import ModelSpec, SizeUnit
-from gpustack.schemas.models import ModelSource, SourceEnum
+from gpustack.schemas.models import (
+    ModelSource,
+    RoleDefaultSuppressions,
+    RoleNameEnum,
+    RoleResources,
+    SourceEnum,
+)
 from gpustack.schemas.source import validate_icon
 
 
@@ -176,45 +182,53 @@ class RecipeOrigin(BaseModel):
     variant: Optional[str] = None
 
 
-# The role of the router GPUStack runs for a PD mode, beside prefill and
-# decode.
-ROUTER_ROLE = "router"
+ROUTER_ROLE = RoleNameEnum.ROUTER.value
+CONDUCTOR_ROLE = RoleNameEnum.KV_CONDUCTOR.value
+CPU_ROLES = (ROUTER_ROLE, CONDUCTOR_ROLE)
+
+
+class RecipeLocalCache(BaseModel):
+    """Per-engine cache sizing. A shared service ID belongs to one cluster."""
+
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    mode: Literal["local"] = "local"
+    ram_ratio: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    ram_size: Optional[int] = Field(default=None, gt=0)
+    chunk_size: Optional[int] = Field(default=None, gt=0)
 
 
 class RecipeRole(RecipeEnvironment):
-    """One role of a disaggregated variant: prefill or decode, one member of
-    it on the cards it takes; or the router GPUStack runs for the PD mode,
-    which takes none."""
+    """Portable settings for one engine or a managed CPU service."""
 
-    # ``prefill``, ``decode`` or ``router``.
     name: str
-    # Cards the member takes on each of its workers, and over how many
-    # workers; several deploys it distributed across workers. Not the
-    # router's: it loads no model.
+    # Counts describe hardware fit, never a placement on a particular cluster.
     gpu_count: int = Field(default=1, ge=1)
     worker_count: int = Field(default=1, ge=1)
     replicas: int = Field(default=1, ge=1)
-    # What prefill or decode adds to the variant's own parameters and env,
-    # which both run; the router's alone, as a proxy takes no model's.
+    backend: Optional[str] = None
+    backend_version: Optional[str] = None
     backend_parameters: List[str] = Field(default_factory=list)
+    default_suppressions: Optional[RoleDefaultSuppressions] = None
+    resources: Optional[RoleResources] = None
+    extended_kv_cache: Optional[RecipeLocalCache] = None
 
 
 class RecipeDisaggregation(BaseModel):
-    """A variant serving prefill and decode from separate members, which
-    hand the prompt's KV cache across."""
+    """Portable deployment intent. The target cluster resolves the launch plan."""
 
-    # The GPUStack PD mode it deploys with, e.g. ``vllm-nixl``: the connector
-    # and router GPUStack sets up for it.
     mode: str
-    # Prefill and decode, and what the variant adds to the router, if it
-    # adds anything; the router's backend, image and command are a
-    # deployment's, as a router one brings is.
+    topology: Literal["pd", "epd"] = "pd"
+    features: List[str] = Field(default_factory=list)
+    vendor: Optional[str] = None
+    readiness: Literal["any_per_role", "all"] = "any_per_role"
+    kv_load_failure_policy: Literal["fail", "recompute"] = "fail"
     roles: List[RecipeRole] = Field(default_factory=list)
 
     @property
     def members(self) -> List[RecipeRole]:
-        """Prefill and decode: the roles that load the model."""
-        return [r for r in self.roles if r.name != ROUTER_ROLE]
+        """Only engine roles contribute to accelerator and worker demand."""
+        return [r for r in self.roles if r.name not in CPU_ROLES]
 
     @property
     def router(self) -> Optional[RecipeRole]:
@@ -308,11 +322,11 @@ class RecipeVariant(RecipeEnvironment):
     title_qualifier: Optional[str] = None
     # What the variant was written for: one card and count (upstream), or GPU
     # filters (catalog). Neither means any hardware. A disaggregated variant's
-    # hardware covers both of its roles.
+    # hardware covers all engine roles.
     hardware: Optional[RecipeHardware] = None
     gpu_filters: Optional[GPUFilters] = None
     backend_parameters: List[str] = Field(default_factory=list)
-    # Prefill and decode apart, each with its own parameters beside these.
+    # Engine roles add their own parameters to the shared launch settings.
     disaggregation: Optional[RecipeDisaggregation] = None
     # Further deployment fields a catalog spec sets, e.g. ``image_name`` or
     # ``speculative_config``, applied as they are.
@@ -453,11 +467,17 @@ class RecipeDocument(BaseModel):
 
     @model_validator(mode="after")
     def _validate_entries(self) -> "RecipeDocument":
+        from gpustack.validation.recipe_disaggregation import (
+            validate_recipe_disaggregation,
+        )
+
         names = set()
         for recipe in self.recipes:
             if not recipe.name.strip() or recipe.name in names:
                 raise ValueError("Recipe names must be nonempty and unique.")
             names.add(recipe.name)
+            for variant in recipe.variants:
+                validate_recipe_disaggregation(variant)
             if len({v.name for v in recipe.variants}) != len(recipe.variants):
                 raise ValueError(f"{recipe.name}: duplicate configuration name.")
             if any(v.origin.custom_recipe_id is not None for v in recipe.variants):

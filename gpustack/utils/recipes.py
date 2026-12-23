@@ -275,6 +275,16 @@ def _joined(params: Iterable[str], recognized: Callable[[str], bool]) -> List[st
     return joined
 
 
+def encoder_parameters(params: List[str]) -> List[str]:
+    """Keep shared engine settings but omit P/D-only speculative options."""
+    joined = _joined(params, lambda key: key.startswith("--speculative-"))
+    return [
+        arg
+        for arg in joined
+        if not arg.lstrip().startswith(("--speculative-", "--speculative_"))
+    ]
+
+
 def external_repo_parameters(params: Iterable[str]) -> Iterable[Tuple[str, List[str]]]:
     """Pair each argument with the repositories it downloads. Join split
     flags so discovery and rewriting see the same repository ids."""

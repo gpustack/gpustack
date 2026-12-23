@@ -242,7 +242,7 @@ Each variant of a recipe has the following fields:
 | hardware           | hardware          | Optional. The card it was written for and how many one replica takes. Left out, it is offered for any hardware. |
 | backend_parameters | list of str       | The backend's parameters, as `--flag=value`. |
 | env                | map of str to str | Optional. Environment variables. |
-| disaggregation     | disaggregation    | Optional. Serves prefill and decode from separate members: the GPUStack PD `mode` it deploys with, such as `vllm-nixl`, and its `roles`: prefill, decode and, optionally, the router GPUStack runs for the mode, with what the variant adds to it. A router of a deployment's own, its backend, image or command, is not part of a recipe; saving such a deployment as a recipe says so. The parameters and env above run in both roles, and its `hardware` covers both. |
+| disaggregation | disaggregation | Optional. Set `mode`, `roles` and `topology` (`pd` by default, or `epd` for a separate multimodal encoder). Choose a supported combination from `GET /v2/pd-recipes`. |
 | features           | list of str       | Optional. The names of the recipe's features (of this backend) it can turn on. |
 | default_features   | list of str       | Optional. Those on by default. |
 | default_modes      | map of str to str | Optional. For a feature with modes, the mode it starts in for this variant, ahead of the feature's `default_mode`. |
@@ -266,10 +266,36 @@ Each role of a variant's disaggregation has the following fields:
 
 | Field | Type | Description |
 | --- | --- | --- |
-| name | string | `prefill`, `decode` or `router`. GPUStack adds the router of the PD mode itself; a `router` role gives what it adds to it, its own `backend_parameters` and `env` alone, none of the model's, and takes no `gpu_count` or `worker_count`. |
+| name | string | Require one `prefill` and one `decode`. Include exactly one `encoder` for E/P/D only. The platform supplies the `router` unless configured here. An optional `kv-conductor` customizes MindIE-Motor KV Event Routing on Ascend P/D. |
+| replicas | int | Engine replicas per role, default `1`. Router and KV Conductor each run one replica and consume no accelerators. |
 | gpu_count | int | How many cards the role's member takes on each worker it spans. |
 | worker_count | int | Optional. How many workers the member spans. Defaults to `1`. |
-| backend_parameters, env | list / map | Optional. What the role runs beside the variant's own parameters and env. |
+| backend_parameters, env | list / map | Engine roles add to shared settings. Speculative decoding applies to Prefill and Decode only. CPU services use their own settings. |
+| backend, backend_version | string | Select a managed router or pin a role version. Engine roles use the variant's backend. |
+| resources | map | CPU cores and memory in bytes for a CPU service. |
+| extended_kv_cache | map | Local cache sizing for supported engine roles. Leave shared cache service IDs, worker and GPU bindings, mounts and custom commands to the target deployment. |
+| default_suppressions | map | Optional default flag and environment variable names to omit. |
+
+Use `features: [kv_event_routing]` when available for the selected router and topology. Optional settings include `vendor`, `readiness` (`any_per_role` or `all`) and `kv_load_failure_policy` (`fail` or `recompute` where supported). GPUStack resolves versions and checks the deployment on the target cluster. The following example uses an image-capable model.
+
+```yaml
+disaggregation:
+  mode: vllm-nixl
+  topology: epd
+  roles:
+    - name: encoder
+      replicas: 2
+      backend_parameters: ["--tensor-parallel-size=1"]
+    - name: prefill
+      gpu_count: 4
+      backend_parameters: ["--tensor-parallel-size=4"]
+    - name: decode
+      gpu_count: 4
+      backend_parameters: ["--tensor-parallel-size=4"]
+    - name: router
+      backend: vLLM Router
+      resources: {cpu: 2, memory: 2147483648}
+```
 
 Each feature of a recipe has the following fields:
 
