@@ -6,6 +6,51 @@
       "additionalProperties": false,
       "description": "One single-worker launch shared by one or more GPU models.",
       "properties": {
+        "contributor": {
+          "anyOf": [
+            {
+              "description": "GitHub login of the community contributor, without the @ prefix.",
+              "maxLength": 39,
+              "pattern": "^[a-zA-Z0-9]+(-[a-zA-Z0-9]+)*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Contributor"
+        },
+        "issue": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Submission issue number in gpustack/gpustack. Without contributor, show Community only.",
+          "title": "Issue"
+        },
+        "contribution_url": {
+          "anyOf": [
+            {
+              "format": "uri",
+              "maxLength": 2083,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Public link to the contribution, overriding the issue.",
+          "title": "Contribution Url"
+        },
         "backend": {
           "enum": [
             "vLLM",
