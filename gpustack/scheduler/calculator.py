@@ -538,10 +538,14 @@ class GGUFParserCommandMutableParameters:
             for value in unrecognized:
                 slogger.warning(f"Ignored an unsupported boolean flag value: {value}")
 
-            args_parsed = parser.parse_known_args(args=argv)
+            args_parsed, _ = parser.parse_known_args(args=argv)
+            # llama-server treats -1 as auto. Keep the estimate for an omitted
+            # flag because gguf-parser would fall back to a single sequence.
+            if args_parsed.parallel_size == -1:
+                args_parsed.parallel_size = None
             for attr_name in [attr.name for attr in dataclasses.fields(self.__class__)]:
                 try:
-                    attr_value = getattr(args_parsed[0], attr_name, None)
+                    attr_value = getattr(args_parsed, attr_name, None)
                     if attr_value is not None:
                         try:
                             setattr(self, attr_name, attr_value)
