@@ -3,9 +3,12 @@
 Apply these helpers to projected output, before clipping it for display.
 """
 
+import json
 import re
+import shlex
 from typing import Any, Dict, Iterable, List, Tuple
 
+from gpustack.utils.command import flatten_to_argv, is_parameter_key
 from gpustack.utils.envs import redact_url_credentials, sanitize_env
 
 _MASK = "••••••"
@@ -14,8 +17,10 @@ _SECRET_KEY = (
     r"|credentials?|authorization|cookie|progress-auth|token|gpustack_session"
     r"|gpustack_oidc_state|gpustack_sso_login)"
 )
+_SHORT_SECRET_KEY = r"(?:key|auth|pass)"
 _SECRET_FIELD = re.compile(_SECRET_KEY, re.I)
-_SECRET_FLAG = re.compile(rf"--{_SECRET_KEY}", re.I)
+_SECRET_FLAG = re.compile(rf"--(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})", re.I)
+_JSON_SECRET_FIELD = re.compile(rf"(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})", re.I)
 _CREDENTIAL = re.compile(
     rf"""(?ix)
     (?P<key>\b{_SECRET_KEY}\b)["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?
@@ -28,6 +33,15 @@ _CREDENTIAL = re.compile(
     | \b(?:\w+_)?env["']?\s*[:=]\s*\{{[^}}]*\}}
     """
 )
+_SECRET_QUERY = re.compile(
+    rf"""([?&](?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})=)[^&#"<>\s}}\]]+""", re.I
+)
+# Opaque values do not have a safe delimiter for the end of a credential.
+_EMBEDDED_CREDENTIAL = re.compile(
+    rf"""(?ix)(?:\b(?:{_SECRET_KEY}|key|auth)|(?<=["'?&])pass)(?:\\?["'])?\s*[:=]
+    | --(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})[ \t]+
+    | \b(?:bearer|basic)[ \t]+\S+"""
+)
 
 
 def _masked_match(match: re.Match) -> str:
@@ -38,10 +52,7 @@ def _masked_match(match: re.Match) -> str:
     return "[redacted]"
 
 
-def redact_text(
-    text: str, secrets: Iterable[str] = (), *, keep_keys: bool = True
-) -> str:
-    """Mask known values and recognizable credentials without truncating the text."""
+def _mask_known_values(text: str, secrets: Iterable[str]) -> str:
     for secret in secrets:
         if not secret:
             continue
@@ -49,19 +60,173 @@ def redact_text(
             text = re.sub(rf"(?<!\w){re.escape(secret)}(?!\w)", _MASK, text)
         else:
             text = text.replace(secret, _MASK)
+    return text
+
+
+def redact_text(
+    text: str,
+    secrets: Iterable[str] = (),
+    *,
+    keep_keys: bool = True,
+) -> str:
+    """Mask known values and recognizable credentials without truncating the text."""
+    text = _mask_known_values(text, secrets)
     text = redact_url_credentials(text)
     return _CREDENTIAL.sub(_masked_match if keep_keys else "[redacted]", text)
+
+
+def _redact_parameter_text(value: str, secrets: Tuple[str, ...]) -> str:
+    parts = _SECRET_QUERY.split(_mask_known_values(value, secrets))
+    if any(_EMBEDDED_CREDENTIAL.search(text) for text in parts[::2]):
+        return _MASK
+    return "".join(
+        redact_text(part) if index % 2 == 0 else part + _MASK
+        for index, part in enumerate(parts)
+    )
+
+
+def _is_json_credential_field(name: str) -> bool:
+    return bool(_JSON_SECRET_FIELD.fullmatch(name.rsplit(".", 1)[-1]))
+
+
+def _has_json_credential(value: str) -> bool:
+    if not value.lstrip().startswith(("{", "[")):
+        return False
+
+    has_credential = False
+
+    def inspect_object(pairs):
+        nonlocal has_credential
+        # Inspect decoded keys before duplicate entries can be discarded.
+        has_credential |= any(_is_json_credential_field(key) for key, _ in pairs)
+
+    try:
+        json.loads(value, object_pairs_hook=inspect_object)
+    except ValueError:
+        pass
+    except RecursionError:
+        return True
+    return has_credential
+
+
+def _redact_parameter_json(value: Any, secrets: Tuple[str, ...]) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: (
+                _MASK
+                if _is_json_credential_field(key)
+                else _redact_parameter_json(item, secrets)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_parameter_json(item, secrets) for item in value]
+    if isinstance(value, str):
+        return _redact_parameter_text(value, secrets)
+    return value
+
+
+def _redact_parameter_value(value: str, secrets: Tuple[str, ...]) -> str:
+    if value in secrets:
+        return _MASK
+    if value.lstrip().startswith(("{", "[")):
+        has_duplicates = False
+
+        def read_object(pairs):
+            nonlocal has_duplicates
+            obj = dict(pairs)
+            has_duplicates |= len(obj) != len(pairs)
+            return obj
+
+        try:
+            parsed = json.loads(value, object_pairs_hook=read_object)
+            redacted = _redact_parameter_json(parsed, secrets)
+            if has_duplicates or redacted != parsed:
+                return json.dumps(redacted, ensure_ascii=False)
+            return value
+        except RecursionError:
+            return _MASK
+        except ValueError:
+            pass
+    return _redact_parameter_text(value, secrets)
+
+
+def _quote_parameter(token: str) -> str:
+    if token == _MASK:
+        return token
+    key, separator, value = token.partition("=")
+    if is_parameter_key(key):
+        # Keep the leading dash visible so flatten_to_argv recognizes shell rows.
+        flag = "-" + shlex.quote(key[1:])
+        return (
+            f"{flag}={value if value == _MASK else shlex.quote(value)}"
+            if separator
+            else flag
+        )
+    return shlex.quote(token)
+
+
+def _render_parameter_row(row: str, tokens: List[str]) -> List[str]:
+    if not is_parameter_key(row.split(None, 1)[0]):
+        return tokens
+
+    # A shell row must start with an option when parsed again. A masked first
+    # operand and any other leading literals become separate entries.
+    for index, token in enumerate(tokens):
+        if is_parameter_key(token):
+            return tokens[:index] + [" ".join(map(_quote_parameter, tokens[index:]))]
+    return tokens
 
 
 def redact_parameters(
     parameters: List[str], secrets: Tuple[str, ...] = ()
 ) -> List[str]:
-    """Handle both inline values and credentials in the next argument."""
+    """Mask complete credential operands while preserving argv and row grouping."""
     result = []
-    separate_secret = False
+    credential_option = False
+    awaiting_credential = False
     for row in parameters:
-        result.append(_MASK if separate_secret else redact_text(row, secrets))
-        separate_secret = bool(_SECRET_FLAG.fullmatch(row.strip()))
+        try:
+            tokens = flatten_to_argv([row])
+        except ValueError:
+            # A malformed shell row can hide a credential flag and its operands.
+            result.append(_MASK)
+            credential_option = True
+            awaiting_credential = False
+            continue
+        redacted = []
+        for token in tokens:
+            key, separator, value = token.partition("=")
+            if token == "--":
+                # A wrapper can pass the remaining arguments to a child command.
+                credential_option = False
+                awaiting_credential = False
+            elif awaiting_credential or (credential_option and token in secrets):
+                token = _MASK
+                awaiting_credential = False
+            elif is_parameter_key(key) and not any(char.isspace() for char in key):
+                credential_option = bool(_SECRET_FLAG.fullmatch(key))
+                awaiting_credential = credential_option and not separator
+                token = _mask_known_values(key, secrets)
+                if separator:
+                    value = (
+                        _MASK
+                        if credential_option
+                        else _redact_parameter_value(value, secrets)
+                    )
+                    token = f"{token}={value}"
+            else:
+                token = (
+                    _MASK
+                    if credential_option
+                    else _redact_parameter_value(token, secrets)
+                )
+            redacted.append(token)
+
+        if redacted == tokens:
+            result.append(row)
+        else:
+            result.extend(_render_parameter_row(row, redacted))
     return result
 
 
@@ -94,12 +259,9 @@ _DIAGNOSTIC_ENV_NAMES = {
     "LANG",
 }
 _SECRET_ENV_KEY = re.compile(
-    r"TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|BEARER",
+    r"TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|BEARER|\APASS\Z",
     re.IGNORECASE,
 )
-# A bare `key` or `auth` field inside a value, such as `{"auth": ...}` or
-# `?key=...`, which the credential patterns of `redact_text` do not cover.
-_EMBEDDED_CREDENTIAL = re.compile(r"""(?i)\b(?:key|auth)["']?\s*[:=]""")
 
 
 def mask_env_values(env: Dict[str, Any]) -> Dict[str, str]:
@@ -121,10 +283,11 @@ def mask_env_values(env: Dict[str, Any]) -> Dict[str, str]:
             if not isinstance(value, str)
             # Every name the export sanitizer withholds (credential suffixes
             # such as `_PASS`, exporter headers, `GPUSTACK_*`), anything
-            # naming a credential, and values carrying a `key`/`auth` field.
+            # naming a credential, and values carrying an embedded credential.
             or key not in sanitize_env({key: ""})
-            or _SECRET_ENV_KEY.search(key)
+            or (key != "TOKENIZERS_PARALLELISM" and _SECRET_ENV_KEY.search(key))
             or _EMBEDDED_CREDENTIAL.search(value)
+            or _has_json_credential(value)
             else redact_text(value)
         )
         for key, value in env.items()
@@ -139,6 +302,7 @@ def _visible_env(key: str, value: Any, secrets: Tuple[str, ...] = ()) -> bool:
         and len(value) <= 200
         and (not value or value.isprintable())
         and not _EMBEDDED_CREDENTIAL.search(value)
+        and not _has_json_credential(value)
         and redact_text(value, secrets) == value
     )
 

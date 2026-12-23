@@ -1,6 +1,9 @@
+import json
+
 import pytest
 
-from gpustack.utils.redaction import mask_env_values
+from gpustack.utils.command import find_bool_parameter, flatten_to_argv
+from gpustack.utils.redaction import mask_env_values, redact_parameters, redact_text
 
 _MASK = "••••••"
 
@@ -11,10 +14,12 @@ _MASK = "••••••"
         ("VLLM_NIXL_SIDE_CHANNEL_HOST", "10.0.0.5", "10.0.0.5"),
         ("UCX_NET_DEVICES", "mlx5_0:1", "mlx5_0:1"),
         ("NVIDIA_DISABLE_REQUIRE", "1", "1"),
+        ("TOKENIZERS_PARALLELISM", "false", "false"),
         # Credential-named variables, whatever the value looks like.
         ("LMCACHE_RESP_PASSWORD", "hunter2", _MASK),
         ("AWS_SECRET_ACCESS_KEY", "abc", _MASK),
         ("HF_TOKEN", "hf_x", _MASK),
+        ("PASS", "opaque", _MASK),
         # Suffixes the export sanitizer already treats as credentials.
         ("REDIS_PASS", "opaque", _MASK),
         ("db_pass", "opaque", _MASK),
@@ -33,8 +38,23 @@ _MASK = "••••••"
         # A bare `auth` or `key` field inside an otherwise neutral value.
         ("VLLM_EXTRA_CONFIG", '{"auth": "opaque-secret"}', _MASK),
         ("SERVICE_URL", "https://host/?key=opaque-secret", _MASK),
+        ("SERVICE_CONFIG", "api_key=first-canary,second-canary", _MASK),
+        ("SERVICE_CONFIG", 'api_key="first-canary""second-canary"', _MASK),
+        ("SERVICE_CONFIG", '{"auth":{"nested":"example-canary"}}', _MASK),
+        ("SERVICE_CONFIG", r'{"api\u005fkey":"example-canary"}', _MASK),
+        (
+            "SERVICE_CONFIG",
+            r'{"connection":{"db\u002epassword":"example-canary"},"connection":{}}',
+            _MASK,
+        ),
+        (
+            "SERVICE_CONFIG",
+            '{"connection":{"mode":"fast"}}',
+            '{"connection":{"mode":"fast"}}',
+        ),
         # A word merely containing "key" is not a field.
         ("KV_CONNECTOR", "monkey-patch", "monkey-patch"),
+        ("PROGRESS", "pass: 3", "pass: 3"),
     ],
 )
 def test_mask_env_values_keeps_names_and_hides_credentials(key, value, expected):
@@ -44,3 +64,200 @@ def test_mask_env_values_keeps_names_and_hides_credentials(key, value, expected)
 def test_mask_env_values_is_idempotent():
     env = {"AWS_SECRET_ACCESS_KEY": "abc", "UCX_NET_DEVICES": "eth0"}
     assert mask_env_values(mask_env_values(env)) == mask_env_values(env)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        '--config={"mode": "safe", "key": "argument-canary"}',
+        '--config {"mode": "safe", "auth": "argument-canary"}',
+        r'--config "{\"key\":\"argument-canary\"}"',
+        '--config "auth=argument-canary"',
+        "--key=argument-canary",
+        "--auth argument-canary",
+        "--url=https://host/?key=argument-canary&mode=fast#anchor",
+    ],
+)
+def test_redact_parameters_masks_embedded_credentials_and_preserves_argv(config):
+    redacted = redact_parameters([config, "--max-tokens=4096", "--trust-remote-code"])
+
+    assert "argument-canary" not in redacted[0]
+    assert redacted[1] == "--max-tokens=4096"
+    assert find_bool_parameter(redacted, ["trust-remote-code"])
+
+
+def test_redact_parameters_quotes_a_masked_json_scalar():
+    parameters = ['--config {"key": 123}', "--trust-remote-code"]
+
+    redacted = redact_parameters(parameters)
+
+    assert flatten_to_argv(redacted) == [
+        "--config",
+        json.dumps({"key": _MASK}, ensure_ascii=False),
+        "--trust-remote-code",
+    ]
+    assert find_bool_parameter(redacted, ["trust-remote-code"])
+
+
+@pytest.mark.parametrize("flag", ["--auth", "--key", "--pass"])
+def test_redact_parameters_masks_separate_short_credential_flags(flag):
+    assert redact_parameters([flag, "argument-canary"]) == [flag, _MASK]
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "--api-key=first-canary,second-canary",
+        r"--api-key=first\ canary",
+        '--api-key="first-canary""second-canary"',
+    ],
+)
+def test_redact_parameters_masks_the_complete_inline_credential(row):
+    assert redact_parameters([row, "--dtype float16"]) == [
+        f"--api-key={_MASK}",
+        "--dtype float16",
+    ]
+
+
+def test_redact_parameters_tracks_multiple_values_across_compound_rows():
+    redacted = redact_parameters(
+        [
+            "--dtype float16 --api-key",
+            "first-canary",
+            "second-canary",
+            "--token third-canary fourth-canary --max-tokens=4096",
+            "--trust-remote-code",
+        ]
+    )
+
+    assert redacted == [
+        "--dtype float16 --api-key",
+        _MASK,
+        _MASK,
+        f"--token {_MASK} {_MASK} --max-tokens=4096",
+        "--trust-remote-code",
+    ]
+    assert redact_parameters(redacted) == redacted
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        ["--api-key '--opaque value' --port 8000 --trust-remote-code"],
+        ["--api-key", "--opaque --port 8000 --trust-remote-code"],
+    ],
+)
+def test_redact_parameters_masks_option_like_first_credential_operands(parameters):
+    redacted = redact_parameters(parameters)
+
+    assert flatten_to_argv(redacted) == [
+        "--api-key",
+        _MASK,
+        "--port",
+        "8000",
+        "--trust-remote-code",
+    ]
+    assert find_bool_parameter(redacted, ["trust-remote-code"])
+
+
+def test_redact_parameters_keeps_pending_values_after_an_option_like_known_secret():
+    parameters = [
+        "--api-key",
+        "first-canary",
+        "--known-canary",
+        "third-canary",
+        "--port=8000",
+        "--known-canary-option=true",
+    ]
+
+    assert redact_parameters(parameters, ("--known-canary",)) == [
+        "--api-key",
+        _MASK,
+        _MASK,
+        _MASK,
+        "--port=8000",
+        f"{_MASK}-option=true",
+    ]
+
+
+def test_redact_parameters_classifies_an_option_before_masking_its_name():
+    assert redact_parameters(
+        ["--api-key", "argument-canary", "--port=8000"], ("--api-key",)
+    ) == [_MASK, _MASK, "--port=8000"]
+
+
+@pytest.mark.parametrize("separator", ["=", " "])
+def test_redact_parameters_masks_nested_json_values_and_preserves_neighbors(separator):
+    config = (
+        '{"auth":{"value":"first-canary"},"api_key":["second-canary"],'
+        '"db.password":{"nested":"third-canary"},"mode":"fast"}'
+    )
+    redacted = redact_parameters(
+        [f"--config{separator}{config}", "--trust-remote-code"]
+    )
+    operands = flatten_to_argv(redacted)
+    value = operands[0].partition("=")[2] if separator == "=" else operands[1]
+
+    assert json.loads(value) == {
+        "auth": _MASK,
+        "api_key": _MASK,
+        "db.password": _MASK,
+        "mode": "fast",
+    }
+    assert find_bool_parameter(redacted, ["trust-remote-code"])
+    assert redact_parameters(redacted) == redacted
+
+
+def test_redact_parameters_discards_duplicate_fields_with_masked_final_values():
+    config = f'{{"auth":"hidden-canary","auth":"{_MASK}","mode":"fast"}}'
+
+    redacted = redact_parameters([f"--config={config}"])
+
+    assert "hidden-canary" not in redacted[0]
+    assert json.loads(flatten_to_argv(redacted)[0].partition("=")[2]) == {
+        "auth": _MASK,
+        "mode": "fast",
+    }
+
+
+def test_redact_parameters_preserves_other_url_query_values():
+    parameters = [
+        "--url=https://host/?api_key=first-canary,second-canary&mode=fast#end"
+    ]
+
+    redacted = flatten_to_argv(redact_parameters(parameters))
+
+    assert redacted == [f"--url=https://host/?api_key={_MASK}&mode=fast#end"]
+
+
+def test_redact_parameters_masks_apostrophes_in_url_query_credentials():
+    parameters = [
+        "--url",
+        "https://host/?api_key=first-canary'second-canary&mode=fast",
+    ]
+
+    assert redact_parameters(parameters) == [
+        "--url",
+        f"https://host/?api_key={_MASK}&mode=fast",
+    ]
+
+
+def test_redact_parameters_screens_child_command_after_separator():
+    parameters = ["--", "vllm", "serve", "--api-key", "argument-canary", "--dtype=auto"]
+
+    assert redact_parameters(parameters) == [
+        "--",
+        "vllm",
+        "serve",
+        "--api-key",
+        _MASK,
+        "--dtype=auto",
+    ]
+
+
+def test_generic_redaction_preserves_cache_keys_and_progress_counts():
+    text = "pass: 3, key: cache-index, --cache-key cache-index"
+    parameters = ["--cache-key=cache-index", "--auth-cache-key=cache-index"]
+
+    assert redact_text(text) == text
+    assert redact_parameters(parameters) == parameters

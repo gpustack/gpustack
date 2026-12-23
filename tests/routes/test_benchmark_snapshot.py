@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -33,6 +34,69 @@ def test_public_snapshot_schema_excludes_internal_monitoring(schema):
     fields = definition['$defs'][snapshot.rsplit('/', 1)[-1]]['properties']
     assert 'instances' in fields
     assert 'monitoring' not in fields
+
+
+@pytest.mark.parametrize("schema", [Benchmark, BenchmarkPublic, BenchmarkFullPublic])
+def test_benchmark_serialization_masks_both_sources_of_launch_configuration(schema):
+    snapshot = BenchmarkSnapshot.model_validate(
+        {
+            "instances": {
+                "mi-1": {
+                    "id": 11,
+                    "name": "mi-1",
+                    "computed_resource_claim": None,
+                    "ports": [8000],
+                    "backend_parameters": [
+                        "--max-model-len=4096",
+                        "--dtype float16 --auth",
+                        "configured-argument-canary",
+                        "second-configured-argument-canary",
+                        "--enforce-eager",
+                        "--enforce-eager",
+                    ],
+                    "injected_backend_parameters": [
+                        "--port=8000",
+                        "--api-key=injected-argument-canary,second-injected-argument-canary",
+                    ],
+                    "env": {
+                        "TEST": "123",
+                        "TEST_PASS": "configured-env-canary",
+                        "EXTRA": r'{"db\u002epassword":"configured-json-canary"}',
+                    },
+                    "injected_env": {
+                        "OMP_NUM_THREADS": "1",
+                        "OPTIONS": "api_key=injected-env-canary,second-injected-env-canary",
+                    },
+                }
+            }
+        }
+    )
+    timestamp = datetime(2026, 12, 22, tzinfo=timezone.utc)
+    benchmark = Benchmark(
+        id=1,
+        name="bm",
+        cluster_id=1,
+        model_instance_name="mi-1",
+        snapshot=snapshot,
+        created_at=timestamp,
+        updated_at=timestamp,
+    )
+    report = schema.model_validate(benchmark)
+    member = report.model_dump(mode="json")["snapshot"]["instances"]["mi-1"]
+
+    mask = "••••••"
+    assert member["backend_parameters"] == [
+        "--max-model-len=4096",
+        "--dtype float16 --auth",
+        mask,
+        mask,
+        "--enforce-eager",
+        "--enforce-eager",
+    ]
+    assert member["injected_backend_parameters"] == ["--port=8000", f"--api-key={mask}"]
+    assert member["env"] == {"TEST": "123", "TEST_PASS": mask, "EXTRA": mask}
+    assert member["injected_env"] == {"OMP_NUM_THREADS": "1", "OPTIONS": mask}
+    assert "canary" not in report.model_dump_json()
 
 
 _CONFIG_FIELDS = (
@@ -422,6 +486,8 @@ async def test_export_benchmark_serializes_shared_cache_mode(monkeypatch):
                     name="mi-1",
                     computed_resource_claim=None,
                     ports=None,
+                    injected_backend_parameters=["--api-key=test-canary,second-canary"],
+                    env={"SERVICE_CONFIG": "api_key=test-canary,second-canary"},
                     extended_kv_cache=ExtendedKVCacheConfig(
                         enabled=True,
                         mode=KVCacheModeEnum.SHARED,
@@ -448,3 +514,4 @@ async def test_export_benchmark_serializes_shared_cache_mode(monkeypatch):
     assert cache["mode"] == "shared"
     assert cache["cache_service_id"] == 7
     assert exported["snapshot"]["instances"]["mi-1"]["config_source"] == "current_model"
+    assert "canary" not in response.body.decode()

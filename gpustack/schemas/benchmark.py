@@ -9,6 +9,7 @@ from pydantic import (
     Field as PydanticField,
     FiniteFloat,
     TypeAdapter,
+    field_serializer,
     field_validator,
     model_validator,
 )
@@ -30,6 +31,7 @@ from gpustack.schemas.models import (
 
 from gpustack.schemas.workers import GPUDeviceInfo, OperatingSystemInfo
 from gpustack.schemas.benchmark_monitoring import BenchmarkRunSnapshot
+from gpustack.utils.redaction import mask_env_values, redact_parameters
 
 DATASET_RANDOM = "Random"
 DATASET_SHAREGPT = "ShareGPT"
@@ -369,6 +371,17 @@ class ModelInstanceSnapshot(ModelInstanceRuntimeInfo):
 
     # subordinate workers info
     subordinate_workers: Optional[List[ModelInstanceRuntimeInfo]] = None
+
+    # Redact when saving or serving reports, including snapshots read from storage.
+    @field_serializer("backend_parameters", "injected_backend_parameters")
+    def _serialize_parameters(self, value: Optional[List[str]]) -> Optional[List[str]]:
+        return redact_parameters(value) if value is not None else None
+
+    @field_serializer("env", "injected_env")
+    def _serialize_env(
+        self, value: Optional[Dict[str, str]]
+    ) -> Optional[Dict[str, str]]:
+        return mask_env_values(value) if value is not None else None
 
 
 class WorkerSnapshot(BaseModel):
