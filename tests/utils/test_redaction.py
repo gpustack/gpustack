@@ -76,6 +76,9 @@ def test_mask_env_values_is_idempotent():
         "privateKey",
         "db_pass",
         "DB_PASS",
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "SERVICE_KEY",
+        "GPUSTACK_INTERNAL",
     ],
 )
 def test_structured_credential_fields_are_masked_in_both_sources(field):
@@ -104,6 +107,17 @@ def test_redact_parameters_masks_embedded_credentials_and_preserves_argv(config)
     assert "argument-canary" not in redacted[0]
     assert redacted[1] == "--max-tokens=4096"
     assert find_bool_parameter(redacted, ["trust-remote-code"])
+
+
+@pytest.mark.parametrize("secret", ["98473129", "12.34", "true", "null"])
+def test_redact_parameters_masks_known_json_scalars(secret):
+    config = f'{{"values": [{secret}, 42], "mode": "fast"}}'
+    redacted = redact_parameters([f"--config={config}"], (secret,))
+
+    assert json.loads(flatten_to_argv(redacted)[0].partition("=")[2]) == {
+        "values": [_MASK, 42],
+        "mode": "fast",
+    }
 
 
 def test_redact_parameters_quotes_a_masked_json_scalar():
@@ -240,10 +254,9 @@ def test_redact_parameters_discards_duplicate_fields_with_masked_final_values():
     }
 
 
-def test_redact_parameters_preserves_other_url_query_values():
-    parameters = [
-        "--url=https://host/?api_key=first-canary,second-canary&mode=fast#end"
-    ]
+@pytest.mark.parametrize("delimiter", [",", "]", "}"])
+def test_redact_parameters_preserves_other_url_query_values(delimiter):
+    parameters = [f"--url=https://host/?api_key=first{delimiter}second&mode=fast#end"]
 
     redacted = flatten_to_argv(redact_parameters(parameters))
 

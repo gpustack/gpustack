@@ -36,7 +36,7 @@ _CREDENTIAL = re.compile(
     """
 )
 _SECRET_QUERY = re.compile(
-    rf"""([?&](?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})=)[^&#"<>\s}}\]]+""", re.I
+    rf"""([?&](?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})=)[^&#"<>\s]+""", re.I
 )
 # Opaque values do not have a safe delimiter for the end of a credential.
 _EMBEDDED_CREDENTIAL = re.compile(
@@ -88,7 +88,10 @@ def _redact_parameter_text(value: str, secrets: Tuple[str, ...]) -> str:
 
 
 def _is_json_credential_field(name: str) -> bool:
-    return bool(_JSON_SECRET_FIELD.fullmatch(name.rsplit(".", 1)[-1]))
+    field = name.rsplit(".", 1)[-1]
+    return bool(_JSON_SECRET_FIELD.fullmatch(field)) or field not in sanitize_env(
+        {field: ""}
+    )
 
 
 def _has_json_credential(value: str) -> bool:
@@ -125,6 +128,10 @@ def _redact_parameter_json(value: Any, secrets: Tuple[str, ...]) -> Any:
         return [_redact_parameter_json(item, secrets) for item in value]
     if isinstance(value, str):
         return _redact_parameter_text(value, secrets)
+    if secrets:
+        scalar = json.dumps(value)
+        if _mask_known_values(scalar, secrets) != scalar:
+            return _MASK
     return value
 
 
