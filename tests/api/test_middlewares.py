@@ -122,6 +122,7 @@ def test_native_inference_usage_links_to_the_request_id(monkeypatch, stream):
     (metric,) = collect.await_args.args[0]
     assert metric.request_id == response.headers["X-GPUStack-Request-Id"]
     assert metric.request_id != "client-value"
+    assert metric.upstream_response_id == "completion"
     assert (metric.input_token, metric.output_token) == (10, 5)
     if stream:
         assert metric.ttft_ms >= 0
