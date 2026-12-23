@@ -30,12 +30,19 @@ from gpustack.api.auth import (
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
     GATEWAY_DOWNSTREAM_CONN_HEADER,
-    GATEWAY_MCP_SERVER_HEADER,
     GATEWAY_REQUEST_PRIORITY_HEADER,
 )
-from gpustack.api.exceptions import ForbiddenException, UnauthorizedException
+from gpustack.api.exceptions import (
+    ForbiddenException,
+    NotFoundException,
+    UnauthorizedException,
+)
 from gpustack.extension import Plugin, PluginContext
-from gpustack.routes.token import _caller_priority, server_auth
+from gpustack.routes.token import (
+    _authorize_mcp_server,
+    _caller_priority,
+    server_auth,
+)
 from gpustack.schemas.api_keys import PermissionScope
 from gpustack.schemas.model_routes import AccessPolicyEnum
 from gpustack.schemas.principals import PrincipalType
@@ -187,6 +194,60 @@ def _install_asserted_lookups(monkeypatch, api_key, user):
     monkeypatch.setattr("gpustack.api.auth.ApiKey.one_by_id", _one_by_id)
 
 
+def _mcp_server(**overrides):
+    fields = {
+        "id": 7,
+        "slug": "docs",
+        "enabled": True,
+        "deleted_at": None,
+        "access_policy": AccessPolicyEnum.PUBLIC,
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def _install_mcp_path_lookup(monkeypatch, servers):
+    """Stand in for the two lookups a public path resolves through.
+
+    ``servers`` maps ``(owner_name, slug)`` to the row the path names. The
+    owner segment must resolve to a live Org -- the stub answers nothing for
+    another kind -- and a row the lookup does not return is no server.
+    """
+    owner_ids = {}
+    for owner_name, _ in servers:
+        owner_ids.setdefault(owner_name, len(owner_ids) + 1)
+
+    async def principal_one_by_fields(session, fields, *args, **kwargs):
+        assert fields["kind"] is PrincipalType.ORG and fields["deleted_at"] is None
+        owner_id = owner_ids.get(fields["name"])
+        return None if owner_id is None else SimpleNamespace(id=owner_id)
+
+    async def server_one_by_fields(session, fields, *args, **kwargs):
+        if fields["deleted_at"] is not None:
+            return None
+        for (owner_name, slug), server in servers.items():
+            if (
+                owner_ids[owner_name] == fields["owner_principal_id"]
+                and slug == fields["slug"]
+            ):
+                return server
+        return None
+
+    monkeypatch.setattr(
+        "gpustack.routes.token.Principal.one_by_fields", principal_one_by_fields
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.token.McpServer.one_by_fields", server_one_by_fields
+    )
+
+
+def _forbid_mcp_lookup(monkeypatch):
+    async def _fail(*args, **kwargs):
+        raise AssertionError("the MCP lookup must not run for a model route")
+
+    monkeypatch.setattr("gpustack.routes.token._live_mcp_server_by_path", _fail)
+
+
 def _forbid_credential_auth(monkeypatch):
     async def _fail(*args, **kwargs):
         raise AssertionError("form B must not re-authenticate the credential")
@@ -225,22 +286,11 @@ async def test_a_model_restricted_key_is_denied_on_the_mcp_branch(monkeypatch):
     """An MCP request has no model, so a key narrowed to a model list can
     never satisfy the restriction. It must be denied with the same 403 shape
     as a model denial, not silently treated as an unrestricted key."""
-    server = SimpleNamespace(
-        id=7,
-        slug="docs",
-        enabled=True,
-        deleted_at=None,
-        access_policy=AccessPolicyEnum.PUBLIC,
+    monkeypatch.setattr(
+        "gpustack.routes.token.mcp_server_allowed_for_user",
+        AsyncMock(return_value=True),
     )
-
-    async def _one_by_id(session, server_id):
-        return server
-
-    async def _allowed(session, server, user):
-        return True
-
-    monkeypatch.setattr("gpustack.routes.token.McpServer.one_by_id", _one_by_id)
-    monkeypatch.setattr("gpustack.routes.token.mcp_server_allowed_for_user", _allowed)
+    _install_mcp_path_lookup(monkeypatch, {("default", "docs"): _mcp_server()})
     _install_asserted_lookups(
         monkeypatch,
         _api_key(allowed_model_names=["other/model"]),
@@ -254,13 +304,286 @@ async def test_a_model_restricted_key_is_denied_on_the_mcp_branch(monkeypatch):
                 {
                     GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
                     GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
-                    GATEWAY_MCP_SERVER_HEADER: "7",
+                    "x-original-uri": "/mcp/default/docs",
                 }
             ),
             session=object(),
         )
 
     assert raised.value.message == "Not allowed to access MCP server docs"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/mcp/default/docs",
+        "/mcp/default/docs/",
+        "/mcp/default/docs?protocolVersion=2025-06-18",
+        "/mcp/default/docs?x=1#fragment",
+    ],
+)
+async def test_the_mcp_branch_authorizes_the_server_the_path_names(monkeypatch, path):
+    """The path is what the router matched on, so it is the server the branch
+    authorizes. A header naming some other server -- a public one, say -- is
+    not read: at ext-auth time it is still the client's own copy."""
+    checked = []
+
+    async def _allowed(session, server, user):
+        checked.append(server.slug)
+        return True
+
+    monkeypatch.setattr("gpustack.routes.token.mcp_server_allowed_for_user", _allowed)
+    _install_mcp_path_lookup(monkeypatch, {("default", "docs"): _mcp_server()})
+    _install_asserted_lookups(monkeypatch, _api_key(), _principal())
+    _forbid_credential_auth(monkeypatch)
+
+    response = await server_auth(
+        _request(
+            {
+                GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+                "x-original-uri": path,
+                # Some public server's id. Must not matter.
+                "x-gpustack-mcp-server": "99",
+            }
+        ),
+        session=object(),
+    )
+
+    assert response.status_code == 200
+    assert checked == ["docs"]
+
+
+@pytest.mark.asyncio
+async def test_the_mcp_branch_falls_back_to_the_forwarded_uri(monkeypatch):
+    """The plugin sets both headers from the same path; either may be the one
+    that reaches the server."""
+    monkeypatch.setattr(
+        "gpustack.routes.token.mcp_server_allowed_for_user",
+        AsyncMock(return_value=True),
+    )
+    _install_mcp_path_lookup(monkeypatch, {("default", "docs"): _mcp_server()})
+    _install_asserted_lookups(monkeypatch, _api_key(), _principal())
+    _forbid_credential_auth(monkeypatch)
+
+    response = await server_auth(
+        _request(
+            {
+                GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+                "x-forwarded-uri": "/mcp/default/docs",
+            }
+        ),
+        session=object(),
+    )
+
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_a_restricted_server_stays_denied_with_a_public_id_in_the_header(
+    monkeypatch,
+):
+    """The exploit the path closes: ask for a server the caller holds no grant
+    on, and name a public one in the header, hoping the branch authorizes the
+    latter while the router serves the former."""
+
+    async def _allowed(session, server, user):
+        return server.slug == "public"
+
+    monkeypatch.setattr("gpustack.routes.token.mcp_server_allowed_for_user", _allowed)
+    _install_mcp_path_lookup(
+        monkeypatch,
+        {
+            ("default", "public"): _mcp_server(id=99, slug="public"),
+            ("default", "restricted"): _mcp_server(
+                id=8,
+                slug="restricted",
+                access_policy=AccessPolicyEnum.ALLOWED_PRINCIPALS,
+            ),
+        },
+    )
+    _install_asserted_lookups(monkeypatch, _api_key(), _principal())
+    _forbid_credential_auth(monkeypatch)
+
+    with pytest.raises(ForbiddenException) as raised:
+        await server_auth(
+            _request(
+                {
+                    GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                    GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+                    "x-original-uri": "/mcp/default/restricted",
+                    "x-gpustack-mcp-server": "99",
+                }
+            ),
+            session=object(),
+        )
+
+    assert raised.value.message == "Not allowed to access MCP server restricted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        # A slug no server has, and an owner no Org has.
+        "/mcp/default/missing",
+        "/mcp/nosuchorg/docs",
+        # Org names and slugs are lowercase; nothing else answers to them.
+        "/mcp/Default/docs",
+        "/mcp/default/Docs",
+        # Not the public form: the parser refuses it before any lookup.
+        "/mcp/default/docs/extra",
+        "/mcp/default/../docs",
+        "/mcp/default/./docs",
+        "/mcp/default//docs",
+        "/mcp//docs",
+        "/mcp/default/docs//",
+        "/mcp/default/%64ocs",
+        "/mcp/default/doc%2Fs",
+    ],
+)
+async def test_a_path_that_names_no_live_server_is_denied(monkeypatch, path):
+    """Under ``/mcp/`` a path is either a live server or a denial -- never a
+    fall-through to the model branch, which would authorize whatever
+    ``x-higress-llm-model`` happens to name."""
+    _install_mcp_path_lookup(monkeypatch, {("default", "docs"): _mcp_server()})
+    _install_asserted_lookups(monkeypatch, _api_key(), _principal())
+    _forbid_credential_auth(monkeypatch)
+
+    with pytest.raises(NotFoundException) as raised:
+        await server_auth(
+            _request(
+                {
+                    GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                    GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+                    "x-original-uri": path,
+                    "x-gpustack-mcp-server": "7",
+                }
+            ),
+            session=object(),
+        )
+
+    assert raised.value.message == "MCP server not found"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dead",
+    [
+        {"enabled": False},
+        {"deleted_at": datetime(2026, 1, 1, tzinfo=timezone.utc)},
+    ],
+)
+async def test_a_disabled_or_deleted_server_is_no_server(monkeypatch, dead):
+    """The path of a row that is not being served must not authorize: the
+    lookup answers for live rows only, and the row is checked again on the
+    way out."""
+    _install_mcp_path_lookup(monkeypatch, {("default", "docs"): _mcp_server(**dead)})
+    _install_asserted_lookups(monkeypatch, _api_key(), _principal())
+    _forbid_credential_auth(monkeypatch)
+
+    with pytest.raises(NotFoundException) as raised:
+        await server_auth(
+            _request(
+                {
+                    GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                    GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+                    "x-original-uri": "/mcp/default/docs",
+                }
+            ),
+            session=object(),
+        )
+
+    assert raised.value.message == "MCP server not found"
+
+
+@pytest.mark.asyncio
+async def test_an_unmatched_path_challenges_an_anonymous_caller(monkeypatch):
+    """Same shape as an unknown model route: no credential challenge is an
+    existence oracle, so an anonymous caller gets the ordinary 401 rather
+    than a 404 naming what is not there."""
+    _install_mcp_path_lookup(monkeypatch, {})
+
+    async def _anonymous(request, **kwargs):
+        raise UnauthorizedException(message="Invalid authentication credentials")
+
+    monkeypatch.setattr("gpustack.routes.token.authenticate_request", _anonymous)
+
+    with pytest.raises(UnauthorizedException):
+        await server_auth(
+            _request(
+                {
+                    GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                    "x-original-uri": "/mcp/default/docs",
+                }
+            ),
+            session=object(),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path_headers",
+    [
+        {"x-original-uri": "/v1/chat/completions"},
+        {"x-original-uri": "/model/proxy/default/qwen3-8b/v1/chat/completions"},
+        {"x-forwarded-uri": "/v1/messages"},
+        # An older plugin that forwards no path at all.
+        {},
+    ],
+)
+async def test_without_an_mcp_path_the_model_branch_runs_unchanged(
+    monkeypatch, route_policy, path_headers
+):
+    """A model route reaches /token-auth on a path outside ``/mcp/`` -- or,
+    from a plugin predating the path headers, with no path at all. Either way
+    the MCP branch returns None and the model branch runs as before, so a
+    header naming an MCP server on a model route buys nothing."""
+    _forbid_mcp_lookup(monkeypatch)
+    _install_asserted_lookups(monkeypatch, _api_key(), _principal())
+    _forbid_credential_auth(monkeypatch)
+
+    response = await server_auth(
+        _request(
+            {
+                GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+                "x-higress-llm-model": MODEL,
+                "x-gpustack-mcp-server": "7",
+                **path_headers,
+            }
+        ),
+        session=object(),
+    )
+
+    assert response.status_code == 200
+    assert response.headers["X-Mse-Consumer"] == f"{ACCESS_KEY}.gpustack-7"
+
+
+@pytest.mark.asyncio
+async def test_the_mcp_prefix_is_matched_case_sensitively(monkeypatch):
+    """The ingress matches ``/mcp/`` case-sensitively
+    (``ignore-path-case: "false"``), so a request the router would not send
+    to an MCP server must not be authorized as one either."""
+    _forbid_mcp_lookup(monkeypatch)
+    _install_asserted_lookups(monkeypatch, _api_key(), _principal())
+    _forbid_credential_auth(monkeypatch)
+
+    assert (
+        await _authorize_mcp_server(
+            request=_request({"x-original-uri": "/MCP/default/docs"}),
+            session=object(),
+            user=_principal(),
+            api_key=_api_key(),
+            consumer="c",
+            request_conn="",
+            jwt_manager=JWTManager(secret_key="jwt-secret"),
+            identity_asserted=True,
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio

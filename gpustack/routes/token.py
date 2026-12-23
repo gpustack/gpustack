@@ -23,7 +23,6 @@ from gpustack.api.auth import (
     authenticate_request,
     credentials_exception,
     gateway_token_auth,
-    GATEWAY_MCP_SERVER_HEADER,
     inference_scope,
     is_policy_rejection,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
@@ -33,7 +32,11 @@ from gpustack.api.auth import (
 from gpustack.routes.mcp_servers import mcp_server_allowed_for_user
 from gpustack.schemas.mcp_servers import McpServer
 from gpustack.security import JWTManager, AUTH_CACHE_HEADER, is_legacy_token_access_key
-from gpustack.schemas.principals import resolve_request_priority
+from gpustack.schemas.principals import (
+    Principal,
+    PrincipalType,
+    resolve_request_priority,
+)
 from gpustack.schemas.request_priority_classes import request_priority_class_values
 from gpustack.server.gateway_auth_reconciler import gateway_ref_indexable
 
@@ -434,6 +437,89 @@ async def server_auth(
     return Response(status_code=200, headers=headers)
 
 
+# The prefix every public MCP server path starts with. Compared
+# case-sensitively, as the ingress matches it
+# (``higress.io/ignore-path-case: "false"``).
+_MCP_PATH_PREFIX = "/mcp/"
+
+
+def _mcp_server_path_key(raw_path: Optional[str]) -> Optional[Tuple[str, str]]:
+    """The ``(owner_name, slug)`` a request path names, or ``None``.
+
+    ``None`` is the two shapes the MCP branch leaves alone: no path at all
+    (the plugin forwards one on every call, so the request did not come
+    through the gateway) and a path outside ``/mcp/`` (a model route). A
+    query string and fragment are dropped because the router matches on the
+    path alone, and one trailing slash is tolerated because the ingress's
+    ``Prefix`` match admits it.
+
+    Any other shape under ``/mcp/`` raises ``ValueError`` carrying the
+    stripped path: it addressed the MCP namespace and named no server, which
+    is a denial rather than a fall-through to the model branch. That covers
+    extra or empty segments, ``.``/``..``, and percent-encoding -- the last
+    rejected outright rather than decoded, so this parser and the router
+    always agree on what a segment is.
+    """
+    if raw_path is None:
+        return None
+    path = raw_path.split("#", 1)[0].split("?", 1)[0]
+    if not path.startswith(_MCP_PATH_PREFIX):
+        return None
+    rest = path[len(_MCP_PATH_PREFIX) :]
+    if rest.endswith("/"):
+        rest = rest[:-1]
+    segments = rest.split("/")
+    if (
+        len(segments) != 2
+        or not all(segments)
+        or any(segment in (".", "..") for segment in segments)
+        or "%" in rest
+    ):
+        raise ValueError(path)
+    return segments[0], segments[1]
+
+
+def _mcp_server_not_found(user: Optional[User]):
+    """The refusal for a path that names no live server.
+
+    Same shape as an unknown model route: an anonymous caller gets the
+    ordinary credential challenge rather than an existence oracle, and an
+    authenticated one a 404 -- as far as this path is concerned, there is no
+    server there.
+    """
+    if user is None:
+        return credentials_exception()
+    return NotFoundException(message="MCP server not found")
+
+
+async def _live_mcp_server_by_path(
+    session: SessionDep, owner_name: str, slug: str
+) -> Optional[McpServer]:
+    """The enabled, live server a public path names, or ``None``.
+
+    Resolved the way the public ``path`` field is built (see ``_to_public``
+    in :mod:`gpustack.routes.mcp_servers`): the owner segment is the owning
+    Org's principal name and the slug is the table's, so a path can only
+    name the row it was derived from. Principal names are unique only within
+    a kind and a server's owner is always an Org, so the name is resolved
+    among live Orgs and a same-named USER or GROUP never answers for it. A
+    deleted or disabled row is not a match: its path is not being served.
+    """
+    owner = await Principal.one_by_fields(
+        session,
+        {"name": owner_name, "kind": PrincipalType.ORG, "deleted_at": None},
+    )
+    if owner is None:
+        return None
+    server = await McpServer.one_by_fields(
+        session,
+        {"owner_principal_id": owner.id, "slug": slug, "deleted_at": None},
+    )
+    if server is None or server.deleted_at is not None or not server.enabled:
+        return None
+    return server
+
+
 async def _authorize_mcp_server(
     request: Request,
     session: SessionDep,
@@ -446,31 +532,34 @@ async def _authorize_mcp_server(
 ) -> Optional[Response]:
     """The MCP branch of ``/token-auth``, or ``None`` when this is not one.
 
-    The gateway's MCP ingress writes ``x-gpustack-mcp-server`` at the route
-    layer, so the header names the server the request is about without parsing
-    the path. The policy check mirrors a model route: PUBLIC admits anonymous,
-    AUTHED any authenticated caller, ALLOWED_PRINCIPALS the grant rows, with a
-    platform admin admitted everywhere. A key narrowed to specific models is
-    refused even on a PUBLIC server: MCP has no model to match, so the
-    restriction can never be satisfied and must not degrade to a blanket grant.
+    The server is the one the request path names. The gateway plugin sets
+    ``x-original-uri`` / ``x-forwarded-uri`` from the request it is authorizing,
+    after the client's own headers are copied, so the path is the route the
+    router matched on and the one thing the server and the gateway necessarily
+    agree on. No header names the server: the MCP ingress used to write one at
+    the route layer, but Envoy applies route-level header mutations in the
+    router filter, after ext-auth runs, so what reached this endpoint was the
+    client's own copy.
+
+    The policy check mirrors a model route: PUBLIC admits anonymous, AUTHED any
+    authenticated caller, ALLOWED_PRINCIPALS the grant rows, with a platform
+    admin admitted everywhere. A key narrowed to specific models is refused
+    even on a PUBLIC server: MCP has no model to match, so the restriction can
+    never be satisfied and must not degrade to a blanket grant.
     """
-    raw_server_id = request.headers.get(GATEWAY_MCP_SERVER_HEADER)
-    if raw_server_id is None:
-        return None
+    raw_path = request.headers.get("x-original-uri") or request.headers.get(
+        "x-forwarded-uri"
+    )
     try:
-        server_id = int(raw_server_id)
-    except ValueError:
-        logger.debug(
-            "Invalid %s header for token authentication", GATEWAY_MCP_SERVER_HEADER
-        )
-        raise credentials_exception()
-    server = await McpServer.one_by_id(session, server_id)
-    if server is None or server.deleted_at is not None or not server.enabled:
-        raise (
-            credentials_exception()
-            if user is None
-            else NotFoundException(message="MCP server not found")
-        )
+        key = _mcp_server_path_key(raw_path)
+    except ValueError as rejected:
+        logger.debug("Rejected MCP server path %s for token authentication", rejected)
+        raise _mcp_server_not_found(user)
+    if key is None:
+        return None
+    server = await _live_mcp_server_by_path(session, *key)
+    if server is None:
+        raise _mcp_server_not_found(user)
 
     if api_key is not None and getattr(api_key, "allowed_model_names", None):
         logger.info(
