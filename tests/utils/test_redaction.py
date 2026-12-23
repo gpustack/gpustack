@@ -3,10 +3,15 @@ from urllib.parse import quote_plus
 
 import pytest
 
-from gpustack.utils.command import find_bool_parameter, flatten_to_argv
+from gpustack.utils.command import (
+    TRUST_REMOTE_CODE_PARAMS,
+    find_bool_parameter,
+    flatten_to_argv,
+)
 from gpustack.utils.redaction import (
     collect_secrets,
     credential_env_values,
+    deny_legacy_trust_remote_code,
     mask_env_values,
     redact_parameters,
     redact_text,
@@ -106,6 +111,7 @@ def test_mask_env_values_is_idempotent():
         "DB_PASS",
         "OTEL_EXPORTER_OTLP_HEADERS",
         "SERVICE_KEY",
+        "MANAGEMENT_KEY",
         "GPUSTACK_INTERNAL",
     ],
 )
@@ -632,3 +638,52 @@ def test_runtime_settings_do_not_mask_unrelated_launch_values():
         "COPY": _MASK,
         "PORT": "1000",
     }
+
+
+@pytest.mark.parametrize("option", ["--auth-headers", "--http-auth-header", "--bearer"])
+def test_named_header_operands_are_fully_masked(option):
+    value = "X-Custom=opaque-value"
+    assert redact_parameters([option, value, f"{option}={value}", "--port=80"]) == [
+        option,
+        _MASK,
+        f"{option}={_MASK}",
+        "--port=80",
+    ]
+
+
+@pytest.mark.parametrize(
+    "name,source",
+    [
+        ("VLLM_EXTRA_CONFIG", '{"nested":[{"api_key":"opaque-value","mode":"fast"}]}'),
+        ("CONFIG", '{"auth":{"custom":"opaque-value"},"auth":{}}'),
+        ("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer%20opaque-value,x=test"),
+        ("HTTP_AUTH_HEADERS", "X-Custom=opaque-value"),
+        ("VLLM_CONFIG", '{"auth_headers":"X-Custom=opaque-value"}'),
+        ("HTTP_AUTH_HEADERS", '{"X-Custom":"opaque-value"}'),
+        ("OPTIONS", "Authorization: Bearer opaque-value"),
+        ("URL", "https://host/?sig=opaque%2Dvalue&mode=fast"),
+        ("URL", "https://host/?config=" + quote_plus('{"password":"opaque-value"}')),
+    ],
+)
+def test_embedded_credentials_are_masked_across_fields(name, source):
+    env = {name: source, "ALIAS": "opaque-value", "MODE": "fast"}
+    assert mask_env_values(env) == {name: _MASK, "ALIAS": _MASK, "MODE": "fast"}
+    args = ["--config", '{"alias":"opaque-value","mode":"fast"}']
+    result = redact_parameters(args, credential_env_values(env))
+    assert json.loads(result[1]) == {"alias": _MASK, "mode": "fast"}
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "--trust-remote-code false --trust-remote-code",
+        "--no-trust-remote-code --trust_remote_code=true",
+        "--trust_remote_code true --trust-remote-code=false",
+    ],
+)
+def test_denied_trust_applies_to_both_reading_orders(row):
+    reported = deny_legacy_trust_remote_code([row])
+    for last in (False, True):
+        assert not find_bool_parameter(
+            reported, TRUST_REMOTE_CODE_PARAMS, last_wins=last
+        )

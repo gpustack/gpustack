@@ -50,6 +50,7 @@ def test_benchmark_serialization_masks_both_sources_of_launch_configuration(sche
                     "backend_parameters": [
                         "--max-model-len=4096",
                         "--label=configured-env-canary",
+                        "--alias=configured-json-canary",
                         "--dtype float16 --auth",
                         "configured-argument-canary",
                         "second-configured-argument-canary",
@@ -92,6 +93,7 @@ def test_benchmark_serialization_masks_both_sources_of_launch_configuration(sche
     assert member["backend_parameters"] == [
         "--max-model-len=4096",
         f"--label={mask}",
+        f"--alias={mask}",
         "--dtype float16 --auth",
         mask,
         mask,
@@ -494,6 +496,7 @@ async def test_export_benchmark_serializes_shared_cache_mode(monkeypatch):
             "BENCH_TOKEN": "benchmark-export-canary",
             "ALIAS": "benchmark-export-canary",
             "SETTINGS": r'{"refresh\u0054oken":"nested-export-canary"}',
+            "COPY": "nested-export-canary",
             "MODE": "fast",
         },
         snapshot=BenchmarkSnapshot(
@@ -532,5 +535,10 @@ async def test_export_benchmark_serializes_shared_cache_mode(monkeypatch):
     assert cache["mode"] == "shared"
     assert cache["cache_service_id"] == 7
     assert exported["snapshot"]["instances"]["mi-1"]["config_source"] == "current_model"
-    assert exported["env"] == {"ALIAS": "••••••", "SETTINGS": "••••••", "MODE": "fast"}
+    assert exported["env"] == {
+        "ALIAS": "••••••",
+        "COPY": "••••••",
+        "SETTINGS": "••••••",
+        "MODE": "fast",
+    }
     assert "canary" not in response.body.decode()

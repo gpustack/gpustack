@@ -685,21 +685,43 @@ def is_parameter_key(token: str) -> bool:
 TRUST_REMOTE_CODE_PARAMS = ["trust-remote-code", "trust_remote_code"]
 
 
+def is_model_path_operand(value: str) -> bool:
+    """Recognize an explicit, unmasked positional path after a trust switch."""
+    return value.startswith(("/", "./", "../", "~/")) and not any(
+        mask in value for mask in ("••••••", "[redacted]", REDACTED)
+    )
+
+
 def trust_remote_code_enabled(
     parameters: Optional[List[str]], *, tokenized: bool = False
 ) -> bool:
     """Recognize an explicit tokenizer trust setting, including in old reports."""
-    enabled = False
     try:
-        for key, value in _iter_param_pairs(parameters, tokenized=tokenized):
-            if key in TRUST_REMOTE_CODE_PARAMS:
-                # A redacted or unknown value cannot authorize code execution.
-                enabled = value is None or value.strip().lower() in _TRUTHY_VALUES
-            elif key in ("no-trust-remote-code", "no-trust_remote_code"):
-                enabled = False
+        tokens = (parameters or []) if tokenized else flatten_to_argv(parameters)
     except ValueError:
         return False
-    return enabled
+
+    # The final explicit setting wins, including a negative alias.
+    for index in reversed(range(len(tokens))):
+        token = tokens[index]
+        if not is_parameter_key(token):
+            continue
+        key, inline, value = token.lstrip("-").partition("=")
+        if key in ("no-trust-remote-code", "no-trust_remote_code"):
+            return False
+        if key not in TRUST_REMOTE_CODE_PARAMS:
+            continue
+        if inline:
+            return value.strip().lower() in _TRUTHY_VALUES
+        if index + 1 == len(tokens) or is_parameter_key(tokens[index + 1]):
+            return True
+        # A standalone switch may precede a positional model path. Never
+        # infer consent from an unknown or masked operand.
+        operand = tokens[index + 1]
+        return (
+            is_model_path_operand(operand) or operand.strip().lower() in _TRUTHY_VALUES
+        )
+    return False
 
 
 def run_command_trust_remote_code(run_command: Optional[str]) -> bool:

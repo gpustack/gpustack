@@ -11,8 +11,8 @@ from urllib.parse import unquote_plus
 
 from gpustack.utils.command import (
     TRUST_REMOTE_CODE_PARAMS,
-    find_bool_parameter,
     flatten_to_argv,
+    is_model_path_operand,
     is_parameter_key,
 )
 from gpustack.utils.envs import redact_url_credentials, sanitize_env
@@ -129,7 +129,7 @@ def _is_credential_query_field(field: re.Match[str], secrets: Tuple[str, ...]) -
     value = unquote_plus(field["value"])
     return (
         name.lower() in _SIGNED_QUERY_NAMES
-        or _is_credential_name(name)
+        or _is_credential_env_name(name)
         or _contains_embedded_credential(value)
         or (
             value.lstrip().startswith(("{", "["))
@@ -171,7 +171,7 @@ def _redact_parameter_text(value: str, secrets: Tuple[str, ...]) -> str:
 
 def _is_json_credential_field(name: str) -> bool:
     field = name.rsplit(".", 1)[-1]
-    return _is_named_credential(field) or field.upper().startswith("GPUSTACK_")
+    return _is_credential_env_name(field) or field.upper().startswith("GPUSTACK_")
 
 
 def _redact_malformed_json(value: str, secrets: Tuple[str, ...]) -> str:
@@ -288,8 +288,6 @@ def _render_parameter_row(row: str, tokens: List[str]) -> List[str]:
 def deny_legacy_trust_remote_code(parameters: List[str]) -> List[str]:
     """Keep a denied trust setting disabled for older permissive readers."""
     try:
-        if not find_bool_parameter(parameters, TRUST_REMOTE_CODE_PARAMS):
-            return parameters
         rows = [flatten_to_argv([entry]) for entry in parameters]
     except ValueError:
         return parameters
@@ -300,22 +298,27 @@ def deny_legacy_trust_remote_code(parameters: List[str]) -> List[str]:
         for index, token in enumerate(tokens)
     ]
     changed_rows = set()
-    for offset, (row, index, token) in enumerate(positions):
+    # Rewrite every occurrence for both first- and last-wins readers. Work
+    # backwards so removing an operand leaves earlier token indices intact.
+    for offset in reversed(range(len(positions))):
+        row, index, token = positions[offset]
         key, sep, _ = token.partition("=")
         if (
             not is_parameter_key(token)
             or key.lstrip("-") not in TRUST_REMOTE_CODE_PARAMS
         ):
             continue
-        # Older readers use the first matching option across all rows.
         rows[row][index] = f"{key}=false"
         changed_rows.add(row)
         if not sep and offset + 1 < len(positions):
             next_row, next_index, operand = positions[offset + 1]
-            if operand != "--" and not is_parameter_key(operand):
+            if (
+                operand != "--"
+                and not is_parameter_key(operand)
+                and not is_model_path_operand(operand)
+            ):
                 rows[next_row].pop(next_index)
                 changed_rows.add(next_row)
-        break
 
     result = []
     for row, entry in enumerate(parameters):
@@ -357,7 +360,7 @@ def redact_parameters(
                 sensitive = (
                     _is_json_credential_field(name)
                     if "." in name
-                    else _is_credential_name(name)
+                    else _is_named_credential(name)
                 )
                 credential_option = sensitive and not separator
                 # Short names can be toggles on custom backends. Their positional
@@ -484,17 +487,95 @@ def _is_common_env_value(value: str) -> bool:
     return True
 
 
+def _header_values(key: str, value: str) -> Iterable[str]:
+    if value.lstrip().startswith(("{", "[")):
+        return
+    headers = key.upper() in _CREDENTIAL_HEADER_ENV or bool(
+        re.search(r"(?:^|[_-])auth[_-]headers?$", key, re.I)
+    )
+    for entry in re.split(r"[,\n]", value):
+        parts = re.split(r"[:=]", entry, maxsplit=1)
+        if len(parts) != 2 or not (
+            headers
+            or (
+                _is_named_credential(parts[0].strip())
+                and _contains_embedded_credential(entry)
+            )
+        ):
+            continue
+        raw = parts[1].strip()
+        yield raw
+        decoded = unquote_plus(raw)
+        yield decoded
+        yield re.sub(r"(?i)^(?:bearer|basic)\s+", "", decoded)
+
+
+def _embedded_values(value: str, key: str = "") -> Iterable[str]:
+    if value.lstrip().startswith(("{", "[")):
+        try:
+            # Keep duplicate fields and the original spelling of numeric secrets.
+            parsed = json.loads(
+                value, object_pairs_hook=tuple, parse_int=str, parse_float=str
+            )
+        except ValueError:
+            pass
+        else:
+            yield from _structured_values(parsed, _is_credential_env_name(key))
+            return
+
+    for field in _QUERY_FIELD.finditer(value):
+        name = unquote_plus(field["key"])
+        decoded = unquote_plus(field["value"])
+        if name.lower() in _SIGNED_QUERY_NAMES or _is_credential_env_name(name):
+            yield field["value"]
+            yield decoded
+        if decoded.lstrip().startswith(("{", "[")):
+            yield from _embedded_values(decoded)
+
+    yield from _header_values(key, value)
+    if re.match(r"(?i)^(?:bearer|basic)\s+\S", value):
+        yield value.split(None, 1)[1]
+
+
+def _structured_values(item: Any, sensitive: bool, name: str = "") -> Iterable[str]:
+    if isinstance(item, tuple):
+        for key, child in item:
+            field = key.rsplit(".", 1)[-1]
+            yield from _structured_values(
+                child, sensitive or _is_credential_env_name(field), field
+            )
+    elif isinstance(item, list):
+        for child in item:
+            yield from _structured_values(child, sensitive, name)
+    elif isinstance(item, str):
+        if sensitive:
+            yield item
+        yield from _embedded_values(item, name)
+    elif sensitive:
+        yield json.dumps(item)
+
+
 def credential_env_values(*envs: Dict[str, Any]) -> Tuple[str, ...]:
     """Find explicit credentials, including numeric values, for cross-field masking."""
-    values = {
-        value
-        for env in envs
-        for key, value in env.items()
-        if isinstance(value, str)
-        and _is_credential_env_name(key)
-        and value.strip() not in _REDACTION_PLACEHOLDERS
-    }
-    return tuple(sorted(values, key=len, reverse=True))
+    values = set()
+    for env in envs:
+        for key, value in env.items():
+            if not isinstance(value, str):
+                continue
+            if _is_credential_env_name(key):
+                values.add(value)
+            try:
+                values.update(_embedded_values(value, key))
+            except RecursionError:
+                # Keep deeply nested settings opaque, as in _redact_json.
+                values.add(value)
+    return tuple(
+        sorted(
+            (v for v in values if v.strip() not in _REDACTION_PLACEHOLDERS),
+            key=len,
+            reverse=True,
+        )
+    )
 
 
 def _has_embedded_env_credential(value: str, secrets: Tuple[str, ...]) -> bool:
