@@ -4,9 +4,9 @@ Apply these helpers to projected output, before clipping it for display.
 """
 
 import re
-from typing import Any, Iterable, List, Tuple
+from typing import Any, Dict, Iterable, List, Tuple
 
-from gpustack.utils.envs import redact_url_credentials
+from gpustack.utils.envs import redact_url_credentials, sanitize_env
 
 _MASK = "••••••"
 _SECRET_KEY = (
@@ -97,6 +97,38 @@ _SECRET_ENV_KEY = re.compile(
     r"TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|BEARER",
     re.IGNORECASE,
 )
+# A bare `key` or `auth` field inside a value, such as `{"auth": ...}` or
+# `?key=...`, which the credential patterns of `redact_text` do not cover.
+_EMBEDDED_CREDENTIAL = re.compile(r"""(?i)\b(?:key|auth)["']?\s*[:=]""")
+
+
+def mask_env_values(env: Dict[str, Any]) -> Dict[str, str]:
+    """
+    Keep every variable name visible and mask the values that may be credentials.
+
+    For records of what a process ran with, where the presence of a variable is
+    the information and its value is only shown when it cannot be a secret.
+
+    Args:
+        env: Environment variables to protect.
+
+    Returns:
+        A copy with credential-like values replaced by a mask.
+    """
+    return {
+        key: (
+            _MASK
+            if not isinstance(value, str)
+            # Every name the export sanitizer withholds (credential suffixes
+            # such as `_PASS`, exporter headers, `GPUSTACK_*`), anything
+            # naming a credential, and values carrying a `key`/`auth` field.
+            or key not in sanitize_env({key: ""})
+            or _SECRET_ENV_KEY.search(key)
+            or _EMBEDDED_CREDENTIAL.search(value)
+            else redact_text(value)
+        )
+        for key, value in env.items()
+    }
 
 
 def _visible_env(key: str, value: Any, secrets: Tuple[str, ...] = ()) -> bool:
@@ -106,7 +138,7 @@ def _visible_env(key: str, value: Any, secrets: Tuple[str, ...] = ()) -> bool:
         and isinstance(value, str)
         and len(value) <= 200
         and (not value or value.isprintable())
-        and not re.search(r"""(?i)\b(?:key|auth)["']?\s*[:=]""", value)
+        and not _EMBEDDED_CREDENTIAL.search(value)
         and redact_text(value, secrets) == value
     )
 

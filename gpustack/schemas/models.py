@@ -2136,6 +2136,9 @@ class ModelConfigSnapshot(BaseModel):
     env: Optional[Dict[str, str]] = None
     image_name: Optional[str] = None
     launch_image: Optional[str] = None
+    injected_env: Optional[Dict[str, str]] = None
+    """Variables the Worker set for this launch beyond `env` and the inherited
+    host environment, with credential values masked."""
     run_command: Optional[str] = None
     extended_kv_cache: Optional[ExtendedKVCacheConfig] = None
     speculative_config: Optional[SpeculativeConfig] = None

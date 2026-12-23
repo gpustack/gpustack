@@ -417,6 +417,7 @@ def test_bound_standalone_sglang_router_uses_direct_argv_and_cpu(
     server._get_configured_mounts = Mock()
     server._get_injected_backend_parameters = Mock(return_value=[])
     server._update_model_instance = Mock()
+    server._record_injected_env = Mock()
     for name in ('tokenizer.json', 'tokenizer_config.json'):
         path = model_directory / name
         path.write_text('{}')
@@ -442,6 +443,10 @@ def test_bound_standalone_sglang_router_uses_direct_argv_and_cpu(
     deployer_factory.assert_called_once_with(
         {'HOME': '/tmp', 'TMPDIR': '/tmp'},
         tokenizer_directory=model_directory.resolve() if kv_events else None,
+    )
+    # The recorded environment is the one the Router container receives.
+    server._record_injected_env.assert_called_once_with(
+        {'HOME': '/tmp', 'TMPDIR': '/tmp'}
     )
     assert standalone_router_model_files(frozen, 'router') == (
         'tokenizer' if kv_events else 'none'

@@ -6,6 +6,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from gpustack_runtime.deployer import (
+    Container,
+    ContainerEnv,
+    ContainerExecution,
+    WorkloadPlan,
+)
+
 from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.models import (
     BackendEnum,
@@ -14,6 +21,7 @@ from gpustack.schemas.models import (
     Model,
     ModelConfigSnapshot,
     ModelInstance,
+    ModelInstanceLaunchIdentity,
     ModelInstancePublic,
     ModelInstanceStateEnum,
     ModelInstanceSubordinateWorker,
@@ -25,6 +33,7 @@ from gpustack.schemas.models import (
 from gpustack.worker.backends import base
 from gpustack.worker.backends.base import InferenceServer
 from gpustack.worker.backends.vllm import VLLMServer
+from gpustack.worker.pd_injection import PDInjection
 from gpustack.utils.snapshot import create_model_instance_snapshot
 
 
@@ -420,3 +429,218 @@ def test_bound_manifest_mirrors_only_an_unqualified_repository(repository, expec
         _fallback_registry="quay.io",
     )
     assert InferenceServer._get_configured_image(server) == expected + digest
+
+
+class _EnvServer(InferenceServer):
+    """Concrete InferenceServer so the launch-env seams run in isolation."""
+
+    def start(self):  # pragma: no cover - not used by these tests
+        raise NotImplementedError
+
+
+_IDENTITY = ModelInstanceLaunchIdentity(
+    instance_id=11, worker_id=1, pid=4321, restart_count=0
+)
+
+
+def _env_server(monkeypatch, *, user_env, host_env, pd_env, identity=_IDENTITY):
+    monkeypatch.setattr(base, "filter_env_vars", lambda _environ: dict(host_env))
+    monkeypatch.setattr(
+        base.runtime_envs, "GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT", False
+    )
+    server = _EnvServer.__new__(_EnvServer)
+    server._model = SimpleNamespace(env=dict(user_env))
+    server._model_instance = SimpleNamespace(id=11, name="mi-1")
+    server._pd_injection = lambda **_: PDInjection(env=dict(pd_env))
+    server._model_env_for_launch = lambda injection: dict(server._model.env)
+    server._template_variables = lambda **_: {"worker_ip": "10.0.0.5"}
+    server._should_disable_cuda_compat = lambda: True
+    server._model_config_snapshot = ModelConfigSnapshot(
+        env=dict(user_env), launch_identity=identity
+    )
+    server._update_model_instance = MagicMock()
+    return server
+
+
+def _recorded_snapshots(server):
+    return [
+        call.kwargs["model_config_snapshot"]
+        for call in server._update_model_instance.call_args_list
+        if "model_config_snapshot" in call.kwargs
+    ]
+
+
+def _plan(env):
+    return WorkloadPlan(
+        name="mi-1",
+        containers=[
+            Container(
+                image="runner",
+                name="default",
+                execution=ContainerExecution(),
+                envs=[ContainerEnv(name=k, value=v) for k, v in env.items()],
+            )
+        ],
+    )
+
+
+def test_launch_records_the_environment_gpustack_added(monkeypatch):
+    server = _env_server(
+        monkeypatch,
+        user_env={
+            "TEST": "123",
+            "ADVERTISED": "{{worker_ip}}",
+            "UCX_NET_DEVICES": "mlx5_0:1",
+        },
+        host_env={"HOST_ONLY": "from-host", "TEST": "host-value"},
+        pd_env={
+            "VLLM_NIXL_SIDE_CHANNEL_HOST": "10.0.0.5",
+            "VLLM_NIXL_SIDE_CHANNEL_PORT": "45000",
+            "UCX_NET_DEVICES": "eth0",
+        },
+    )
+    env = server._get_configured_env()
+    # Added while the workload is built, carrying the Worker's own credentials.
+    env["OTEL_EXPORTER_OTLP_HEADERS"] = "authorization=Bearer worker-secret"
+
+    server._record_workload_env(_plan(env))
+
+    (snapshot,) = _recorded_snapshots(server)
+    # The user's own variables stay in `env`, a host passthrough is the
+    # Worker's, and a user override of a PD variable is the user's value.
+    assert snapshot.injected_env == {
+        "VLLM_NIXL_SIDE_CHANNEL_HOST": "10.0.0.5",
+        "VLLM_NIXL_SIDE_CHANNEL_PORT": "45000",
+        "NVIDIA_DISABLE_REQUIRE": "1",
+        "OTEL_EXPORTER_OTLP_HEADERS": "••••••",
+    }
+    assert snapshot.env == server._model.env
+    assert snapshot.launch_identity == _IDENTITY
+    assert server._model_config_snapshot.injected_env == snapshot.injected_env
+    assert "worker-secret" not in str(server._update_model_instance.call_args_list)
+
+
+@pytest.mark.parametrize(
+    "resolved,expected",
+    [
+        # The connector resolved the user's device unchanged: still the user's.
+        ("mlx5_0:1", {}),
+        # It resolved to something else: that is what the engine got.
+        ("mlx5_1:1", {"UCX_NET_DEVICES": "mlx5_1:1"}),
+    ],
+)
+def test_a_connector_managed_variable_keeps_the_users_value_as_baseline(
+    monkeypatch, resolved, expected
+):
+    server = _env_server(
+        monkeypatch,
+        user_env={"UCX_NET_DEVICES": "mlx5_0:1"},
+        host_env={"UCX_NET_DEVICES": "all"},
+        pd_env={"UCX_NET_DEVICES": resolved},
+    )
+    server._should_disable_cuda_compat = lambda: False
+    # A built-in NIXL launch leaves the device to the connector, which resolves
+    # the user's value into its own.
+    server._model_env_for_launch = lambda injection: {}
+
+    server._record_workload_env(_plan(server._get_configured_env()))
+
+    assert (server._model_config_snapshot.injected_env or {}) == expected
+
+
+def test_environment_handed_to_the_runtime_separately_is_the_one_recorded(
+    monkeypatch,
+):
+    server = _env_server(monkeypatch, user_env={}, host_env={}, pd_env={})
+    server._should_disable_cuda_compat = lambda: False
+    server._get_configured_env()
+
+    server._record_workload_env(_plan({}), {"HOME": "/tmp", "TMPDIR": "/tmp"})
+
+    (snapshot,) = _recorded_snapshots(server)
+    assert snapshot.injected_env == {"HOME": "/tmp", "TMPDIR": "/tmp"}
+
+
+def test_launch_without_a_bound_snapshot_records_no_environment(monkeypatch):
+    server = _env_server(
+        monkeypatch,
+        user_env={},
+        host_env={},
+        pd_env={"UCX_NET_DEVICES": "eth0"},
+        identity=None,
+    )
+
+    server._record_workload_env(_plan(server._get_configured_env()))
+
+    server._update_model_instance.assert_not_called()
+
+
+@pytest.mark.parametrize("record", ["parameters", "environment"])
+def test_failed_launch_record_does_not_block_or_leak(monkeypatch, caplog, record):
+    server = _env_server(
+        monkeypatch, user_env={}, host_env={}, pd_env={"UCX_NET_DEVICES": "eth0"}
+    )
+    env = server._get_configured_env()
+    server._update_model_instance.side_effect = RuntimeError("private-config-value")
+
+    with caplog.at_level(logging.WARNING, logger=base.__name__):
+        if record == "parameters":
+            server._record_injected_parameters(["--port", "8000"])
+        else:
+            server._record_workload_env(_plan(env))
+
+    assert server._model_config_snapshot.injected_env is None
+    assert "RuntimeError" in caplog.text
+    assert "private-config-value" not in caplog.text
+
+
+def _stored_instance(snapshot):
+    now = datetime.now(timezone.utc)
+    return ModelInstance(
+        id=11,
+        name="mi-1",
+        model_id=1,
+        model_name="m1",
+        worker_id=1,
+        pid=4321,
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/m1",
+        created_at=now,
+        updated_at=now,
+        state=ModelInstanceStateEnum.RUNNING,
+        model_config_snapshot=snapshot,
+    )
+
+
+@pytest.mark.parametrize(
+    "identity,expected_source,expected_env",
+    [
+        (
+            _IDENTITY,
+            "instance_snapshot",
+            {"UCX_NET_DEVICES": "eth0", "X_KEY": "••••••"},
+        ),
+        # A record from another launch does not describe this process.
+        (
+            _IDENTITY.model_copy(update={"restart_count": 3}),
+            "current_model",
+            None,
+        ),
+    ],
+)
+def test_benchmark_member_snapshot_carries_the_launch_environment(
+    identity, expected_source, expected_env
+):
+    stored = _stored_instance(
+        ModelConfigSnapshot(
+            env={"TEST": "123"},
+            injected_env={"UCX_NET_DEVICES": "eth0", "X_KEY": "unmasked"},
+            launch_identity=identity,
+        )
+    )
+
+    report = create_model_instance_snapshot(stored, _model(env={"TEST": "123"}))
+
+    assert report.config_source == expected_source
+    assert report.env == {"TEST": "123"}
+    assert report.injected_env == expected_env

@@ -16,6 +16,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.workers import Worker
 from gpustack.utils.gpu import make_gpu_id
+from gpustack.utils.redaction import mask_env_values
 
 
 def create_model_instance_snapshot(
@@ -89,6 +90,7 @@ def create_model_instance_snapshot(
         backend_parameters=config.backend_parameters,
         injected_backend_parameters=model_instance.injected_backend_parameters,
         env=config.env,
+        injected_env=mask_env_values(config.injected_env or {}) or None,
         image_name=config.image_name,
         run_command=config.run_command,
         extended_kv_cache=config.extended_kv_cache,
