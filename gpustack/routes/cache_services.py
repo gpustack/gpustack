@@ -1,6 +1,6 @@
 import logging
 from typing import Any, Dict, List, Optional, Sequence, Tuple
-from urllib.parse import urlencode, urlparse
+from urllib.parse import urlencode
 
 from sqlalchemy.orm import selectinload
 from fastapi import APIRouter, Request
@@ -81,6 +81,11 @@ from gpustack.server.worker_request import (
 )
 from gpustack.utils.grafana import resolve_grafana_base_url
 from gpustack.utils.unit import byte_to_gib
+from gpustack.utils.url_security import (
+    CredentialsInURLError,
+    URLSecurityError,
+    validate_http_url,
+)
 from gpustack.worker.logs import LogOptionsDep
 
 logger = logging.getLogger(__name__)
@@ -1338,21 +1343,21 @@ def _validate_management_url(
         raise BadRequestException(
             message="config.management_url must be at most 2048 characters"
         )
-    # urlparse accepts whitespace inside the netloc, so guard separately
-    parsed = urlparse(management_url)
-    if (
-        parsed.scheme not in ("http", "https")
-        or not parsed.netloc
-        or any(ch.isspace() for ch in management_url)
-    ):
-        raise BadRequestException(
-            message="config.management_url must be a valid http(s) URL"
+    try:
+        validate_http_url(
+            management_url,
+            allowed_schemes=("http", "https"),
+            allow_credentials=False,
+            max_length=None,
         )
-    # a display-only link must not smuggle credentials into stored config
-    if parsed.username or parsed.password:
+    except CredentialsInURLError:
         raise BadRequestException(
             message="config.management_url must not embed credentials"
-        )
+        ) from None
+    except URLSecurityError:
+        raise BadRequestException(
+            message="config.management_url must be a valid http(s) URL"
+        ) from None
 
 
 async def _validate_cache_service_placement(

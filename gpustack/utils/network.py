@@ -17,6 +17,7 @@ import ipaddress
 import requests
 
 from gpustack.utils.observation import observation_started_at
+from gpustack.utils.url_security import normalize_ip_address
 
 
 def normalize_route_path(path: str) -> str:
@@ -168,22 +169,24 @@ def egress_disallowed_address(host: str, allowlist: List[str]) -> Optional[str]:
         # gaierror is an OSError; UnicodeError is what a hostname getaddrinfo
         # cannot encode raises before any query. Fail closed either way.
         return EGRESS_HOST_UNRESOLVED
+
     for info in infos:
         address = info[4][0]
-        # A literal IPv6 address may carry a scope id (fe80::1%eth0), which
-        # ipaddress.ip_address rejects.
-        if "%" in address:
-            address = address.split("%", 1)[0]
+        cleaned = address.split("%", 1)[0] if "%" in address else address
         try:
-            ip = ipaddress.ip_address(address)
+            raw_ip = ipaddress.ip_address(cleaned)
+            normalized_ip = normalize_ip_address(address)
         except ValueError:
             return address
-        # Membership across IP versions raises TypeError, and a dual-stack
-        # name resolves to both, so the versions must agree first.
+        candidates = (raw_ip,) if raw_ip == normalized_ip else (raw_ip, normalized_ip)
+        # Check both original and unwrapped IPv4-mapped forms so explicit IPv6
+        # allowlist entries (e.g. ::ffff:192.0.2.1/128) and IPv4 CIDRs both match.
         if not any(
-            ip.version == network.version and ip in network for network in networks
+            cand.version == network.version and cand in network
+            for cand in candidates
+            for network in networks
         ):
-            return address
+            return str(raw_ip)
     return None
 
 

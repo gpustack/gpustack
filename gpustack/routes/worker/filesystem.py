@@ -23,6 +23,11 @@ from gpustack.scheduler.calculator import (
     calculate_local_model_weight_size,
 )
 from gpustack.utils.hub import read_local_safetensors_tensors
+from gpustack.utils.path_security import (
+    PathSecurityError,
+    PathTraversalError,
+    resolve_safe_path,
+)
 
 
 router = APIRouter(dependencies=[Depends(worker_auth)])
@@ -71,35 +76,14 @@ def validate_path_security(path: str, base_path: str = None) -> str:
     - Prevents directory traversal attacks (../, symlinks, etc.)
     """
     try:
-        # Resolve to absolute path, following symlinks
-        # This is more secure than os.path.normpath which doesn't resolve symlinks
-        resolved_path = os.path.realpath(path)
-
-        # If base_path is provided, ensure the resolved path is within it
-        if base_path:
-            resolved_base = os.path.realpath(base_path)
-            # Use os.path.commonpath to check if resolved_path is under resolved_base
-            # This prevents directory traversal attacks
-            try:
-                common = os.path.commonpath([resolved_base, resolved_path])
-                if common != resolved_base:
-                    raise HTTPException(
-                        status_code=403,
-                        detail="Access denied: Path is outside allowed directory",
-                    )
-            except ValueError:
-                # Paths are on different drives (Windows)
-                raise HTTPException(
-                    status_code=403,
-                    detail="Access denied: Path is outside allowed directory",
-                )
-
-        return resolved_path
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error validating path {path}: {e}")
+        return str(resolve_safe_path(path, base_dir=base_path))
+    except PathTraversalError:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: Path is outside allowed directory",
+        )
+    except PathSecurityError as e:
+        logger.error("Error validating path %s: %s", path, e)
         raise HTTPException(status_code=400, detail=f"Invalid path: {str(e)}")
 
 

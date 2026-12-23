@@ -76,6 +76,11 @@ and say in the PR what you checked:
   other Orgs' rows come back. When in doubt, deny.
 - **Auth, API keys, tokens, SAML, cloud credentials** — never log a secret, never echo
   one back in a response.
+- **Outbound URLs and filesystem paths** — reuse `gpustack/utils/url_security.py`
+  (`validate_http_url`, `make_ssrf_request_hook`) for URL/SSRF validation (including
+  redirect hops and IPv6-embedded metadata addresses) and
+  `gpustack/utils/path_security.py` (`resolve_safe_path`) for base-directory
+  confinement instead of hand-rolling ad-hoc checks.
 - **A migration touching an ownership or permission column** — it silently rewrites who
   can see what.
 
