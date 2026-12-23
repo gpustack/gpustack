@@ -603,16 +603,6 @@ MEMBER_WRITABLE_ORG_TABLES: FrozenSet[str] = frozenset(
     }
 )
 
-# Nullable-owner tables whose PUT/DELETE handlers currently rely on
-# assert_resource_visible instead of checking writability on owner_principal_id=None.
-# Tracked via strict xfail so enabling writability checks immediately promotes them.
-_NULLABLE_GLOBAL_WRITE_XFAIL_TABLES: FrozenSet[str] = frozenset(
-    {
-        "model_files",
-        "benchmarks",
-    }
-)
-
 
 def _spec_has_nullable_owner(spec: TenantResourceSpec) -> bool:
     return bool(spec.model.__table__.columns["owner_principal_id"].nullable)
@@ -624,23 +614,11 @@ def _global_write_guard_params():
         if not (_spec_has_nullable_owner(spec) or spec.enforces_global_write_guard):
             continue
         for method in ("PUT", "DELETE"):
-            marks = []
-            if spec.table_name in _NULLABLE_GLOBAL_WRITE_XFAIL_TABLES:
-                marks.append(
-                    pytest.mark.xfail(
-                        strict=True,
-                        reason=(
-                            "Handler checks assert_resource_visible instead of "
-                            "writability on nullable owner_principal_id=None rows"
-                        ),
-                    )
-                )
             params.append(
                 pytest.param(
                     spec,
                     method,
                     id=f"{spec.table_name}-{method.lower()}",
-                    marks=marks,
                 )
             )
     return params
@@ -1079,12 +1057,8 @@ async def test_cross_tenant_create_rejects_spoofed_owner_principal_id(
     session.flush.assert_not_awaited()
 
 
-def test_member_writable_and_nullable_global_table_sets_are_valid():
+def test_member_writable_table_set_is_valid():
     assert MEMBER_WRITABLE_ORG_TABLES <= RUNTIME_ISOLATION_COVERED_TABLES
-    nullable_tables = {
-        s.table_name for s in TENANT_RESOURCE_SPECS if _spec_has_nullable_owner(s)
-    }
-    assert _NULLABLE_GLOBAL_WRITE_XFAIL_TABLES <= nullable_tables
 
 
 @pytest.mark.asyncio

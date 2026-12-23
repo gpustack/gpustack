@@ -30,6 +30,7 @@ from gpustack.api.responses import StreamingResponseWithStatusCode
 from gpustack.api.tenant import (
     TenantContext,
     assert_cluster_visible,
+    assert_org_owned_writable,
     assert_resource_visible,
     tenant_list_conditions,
 )
@@ -701,6 +702,7 @@ async def retry_benchmark_monitoring_archive(
     run_id: Optional[str] = None,
 ):
     benchmark = await _monitoring_benchmark(session, ctx, id)
+    assert_org_owned_writable(ctx, benchmark, resource_label="benchmark")
     submitted = (body or {}).get('run_id', run_id)
     if run_id is not None and submitted != run_id:
         raise BadRequestException(message='Conflicting Benchmark execution IDs')
@@ -1661,6 +1663,7 @@ async def update_benchmark(
 ):
     benchmark = await Benchmark.one_by_id(session, id)
     assert_resource_visible(ctx, benchmark, not_found_message="Benchmark not found")
+    assert_org_owned_writable(ctx, benchmark, resource_label="benchmark")
     try:
         await benchmark.update(session, benchmark_in)
     except Exception as e:
@@ -1682,6 +1685,7 @@ async def update_benchmark_state(
 ):
     benchmark = await Benchmark.one_by_id(session, id, for_update=True)
     assert_resource_visible(ctx, benchmark, not_found_message="Benchmark not found")
+    assert_org_owned_writable(ctx, benchmark, resource_label="benchmark")
     submitted = state_update.run_id if state_update.run_id is not None else run_id
     if run_id is not None and state_update.run_id not in (None, run_id):
         raise BadRequestException(message='Conflicting Benchmark execution IDs')
@@ -1882,6 +1886,7 @@ async def update_benchmark_metrics(
 ):
     benchmark = await Benchmark.one_by_id(session, id, for_update=True)
     assert_resource_visible(ctx, benchmark, not_found_message="Benchmark not found")
+    assert_org_owned_writable(ctx, benchmark, resource_label="benchmark")
     assert_benchmark_run(benchmark, run_id)
     try:
         await benchmark.update(session, metrics)
@@ -1916,6 +1921,7 @@ async def update_benchmark_results(
     """
     benchmark = await Benchmark.one_by_id(session, id, for_update=True)
     assert_resource_visible(ctx, benchmark, not_found_message="Benchmark not found")
+    assert_org_owned_writable(ctx, benchmark, resource_label="benchmark")
     assert_benchmark_run(benchmark, run_id)
     if len(results) > MAX_BENCHMARK_RESULT_POINTS:
         raise BadRequestException(
@@ -2003,6 +2009,7 @@ def _result_to_public(row: BenchmarkResult, include_raw: bool) -> BenchmarkResul
 async def delete_benchmark(session: SessionDep, ctx: TenantContextDep, id: int):
     benchmark = await Benchmark.one_by_id(session, id, for_update=True)
     assert_resource_visible(ctx, benchmark, not_found_message="Benchmark not found")
+    assert_org_owned_writable(ctx, benchmark, resource_label="benchmark")
 
     try:
         await delete_archive(session, benchmark)

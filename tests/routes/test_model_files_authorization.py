@@ -344,3 +344,68 @@ async def test_update_denies_invisible_file(stored_file, context):
         await routes.update_model_file(None, context, 1, payload)
 
     stored_file.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["update", "delete", "reset"])
+@pytest.mark.parametrize(
+    "context",
+    [
+        pytest.param(_context(principal_id=10), id="org-owner"),
+        pytest.param(_context(principal_id=10, admin=True), id="admin-act-as"),
+    ],
+)
+async def test_global_model_file_mutations_require_platform_admin_all_mode(
+    stored_file, action, context
+):
+    """Global (owner_principal_id=None) model files are not writable by Org owners or act-as admins."""
+    stored_file.owner_principal_id = None
+    stored_file.instances = []
+    stored_file.cleanup_on_delete = False
+    stored_file.delete = AsyncMock()
+
+    with pytest.raises(ForbiddenException):
+        if action == "update":
+            payload = ModelFileUpdate(
+                source=SourceEnum.HUGGING_FACE,
+                huggingface_repo_id="test/model",
+                worker_id=20,
+            )
+            await routes.update_model_file(None, context, 1, payload)
+        elif action == "delete":
+            await routes.delete_model_file(None, context, 1, cleanup=True)
+        else:
+            await routes.reset_model_file(None, context, 1)
+
+    stored_file.update.assert_not_awaited()
+    stored_file.delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["update", "delete", "reset"])
+async def test_global_model_file_mutations_allow_platform_admin_all_mode(
+    stored_file, action
+):
+    """Platform admin in All mode can update, reset, and delete Global model files."""
+    stored_file.owner_principal_id = None
+    stored_file.instances = []
+    stored_file.cleanup_on_delete = False
+    stored_file.delete = AsyncMock()
+    ctx = _context(principal_id=None, admin=True)
+
+    if action == "update":
+        payload = ModelFileUpdate(
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="test/model",
+            worker_id=20,
+        )
+        result = await routes.update_model_file(None, ctx, 1, payload)
+        assert result is stored_file
+        stored_file.update.assert_awaited_once()
+    elif action == "delete":
+        await routes.delete_model_file(None, ctx, 1, cleanup=False)
+        stored_file.delete.assert_awaited_once()
+    else:
+        result = await routes.reset_model_file(None, ctx, 1)
+        assert result is stored_file
+        stored_file.update.assert_awaited_once()
