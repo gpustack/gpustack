@@ -2928,6 +2928,12 @@ async def _prepare_import_pd_plan(
         return None
     if request.versioned_pd and request.dry_run:
         resolution_input = canonicalize_model_backend_names(deployment)
+        if stored is not None and "backend" not in deployment.model_fields_set:
+            # Imports replace the whole spec. Make the document default explicit
+            # so role validation cannot inherit the stored backend as on a PUT.
+            resolution_input = resolution_input.model_copy(
+                update={"backend": resolution_input.backend}
+            )
         resolve_options = {"stored": stored} if stored is not None else {}
         resolution = await load_pd_deployment_resolution(
             session,
