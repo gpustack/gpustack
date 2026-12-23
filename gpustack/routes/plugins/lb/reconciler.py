@@ -15,10 +15,12 @@ targets and their instances, never from instance state — health and
 concurrency live in the gateway plugin. That is what keeps a state
 flap from rewriting the shared CR for every route.
 
-The Istio route name an EnvoyFilter matches is exactly the ingress
-name (``ai-route-route-<id>.internal``) — the fallback filter matches
-it the same way, and Istio route-name matching has no prefix
-semantics, so an exact string is the whole story.
+The Istio route name an EnvoyFilter matches is the namespace-qualified
+ingress name when the ingress lives outside the gateway's namespace
+(``qa42/ai-route-route-<id>.internal``), and the bare ingress name
+(``ai-route-route-<id>.internal``) when it does not -- Higress qualifies
+matchRule ingress names the same way. Istio route-name matching has no
+prefix semantics, so the exact string is the whole story.
 """
 
 import logging
@@ -247,6 +249,7 @@ async def _ensure_envoy_filter(
     ingress_name: str,
     istio_networking_api: NetworkingIstioIoV1Alpha3Api,
     present: bool,
+    route_name: Optional[str] = None,
 ) -> None:
     name = envoy_filter_name(ingress_name)
     if not present:
@@ -261,7 +264,7 @@ async def _ensure_envoy_filter(
         return
 
     body = cluster_header_envoy_filter(
-        name=name, namespace=namespace, route_name=ingress_name
+        name=name, namespace=namespace, route_name=route_name or ingress_name
     )
     try:
         await istio_networking_api.create_envoyfilter(namespace=namespace, body=body)
@@ -292,8 +295,8 @@ async def sync_model_route_lb(
 ) -> None:
     """Reconcile one route's LB gateway artifacts. ``ingress_name`` is
     the bare mcp-handler style name (``ai-route-route-<id>.internal``);
-    its prefixed form addresses the matchRule, the bare form is the
-    Istio route name the EnvoyFilter matches.
+    its namespace-qualified form addresses both the matchRule and the
+    EnvoyFilter's route match, while the bare form names the filter CR.
 
     The matchRule is declared on the collector (one flush per CR across
     the mapper sync and every plugin) and the EnvoyFilter — a
@@ -372,4 +375,5 @@ async def sync_model_route_lb(
         ingress_name=ingress_name,
         istio_networking_api=istio_networking_api,
         present=rule_config is not None,
+        route_name=full_ingress_name,
     )
