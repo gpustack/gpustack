@@ -490,16 +490,14 @@ def _normalize_weight_size(value: Any) -> int:
 
 def _draft_model_override(model: Model, family: str) -> Tuple[bool, Optional[str]]:
     """Read a draft supplied by engine flags, with or without a deployment config."""
-    if not model.backend_parameters:
-        return False, None
     if family == BackendEnum.SGLANG:
         draft = find_last_parameter(
-            model.backend_parameters,
+            model.backend_parameters or [],
             ["speculative-draft-model", "speculative-draft-model-path"],
         )
         return bool(draft), draft
 
-    argv = normalize_vllm_parameters(model.backend_parameters)
+    argv = normalize_vllm_parameters(model.backend_parameters or [])
     config = model.speculative_config
     if not (config and config.enabled and (config.algorithm or config.draft_model)):
         # Without a deployment config the worker passes the flags through.
@@ -508,7 +506,9 @@ def _draft_model_override(model: Model, family: str) -> Tuple[bool, Optional[str
         dotted = [p for p in flags if p.startswith("--speculative-config.")]
         objects = [p for p in flags if p.startswith("--speculative-config=")]
         argv = dotted or objects[-1:]
-    return vllm_draft_model_override(argv)
+    return vllm_draft_model_override(
+        argv, method=config.algorithm if config and config.enabled else None
+    )
 
 
 async def _estimate_draft_weights_bytes(

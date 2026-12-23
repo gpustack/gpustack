@@ -323,16 +323,24 @@ def _valid_draft_model(draft: Any) -> bool:
     )
 
 
-def vllm_draft_model_override(params: List[str]) -> Tuple[bool, Optional[str]]:
-    """Read the model key even when vLLM must infer the method.
+def vllm_draft_model_override(
+    params: List[str], *, method: Optional[str] = None
+) -> Tuple[bool, Optional[str]]:
+    """Return whether to override the configured draft and which model to load.
 
-    An explicit null clears the deployment's draft. An absent key inherits it.
+    Prompt lookup uses the target model even if a draft name is retained.
+    Otherwise an explicit null clears the draft and an absent key inherits it.
     """
     try:
         _, spec = _vllm_speculative(params)
     except ValueError:
-        return False, None
+        spec = {}
+    method = spec.get("algorithm", method)
     draft = spec.get("draft_model")
+    if method in ("ngram", "[ngram]", "ngram_gpu") or (
+        method is None and draft in ("ngram", "[ngram]")
+    ):
+        return True, None
     if not _valid_draft_model(draft):
         return False, None
     return "draft_model" in spec, draft
