@@ -14,6 +14,7 @@ def _setup_runtime_commands(subparsers: argparse._SubParsersAction) -> None:
     from gpustack.cmd.reset_admin_password import setup_reset_admin_password_cmd
     from gpustack.cmd.prerun import setup_prerun_cmd
     from gpustack.cmd.usage_ingest import setup_usage_ingest_cmd
+    from gpustack.cmd.start import setup_trace_ingest_cmd
 
     setup_start_cmd(subparsers)
     setup_reload_config_cmd(subparsers)
@@ -22,6 +23,7 @@ def _setup_runtime_commands(subparsers: argparse._SubParsersAction) -> None:
     setup_images_cmd(subparsers)
     setup_prerun_cmd(subparsers)
     setup_usage_ingest_cmd(subparsers)
+    setup_trace_ingest_cmd(subparsers)
     setup_reset_admin_password_cmd(subparsers)
 
 
@@ -39,8 +41,11 @@ def main():
         metavar='{start,reload-config,list-images,save-images,copy-images,load-images,reset-admin-password,info,version}',
     )
 
-    # Local diagnostics need plugin discovery but no server or worker imports.
-    if len(sys.argv) < 2 or sys.argv[1] not in {"info", "version"}:
+    if sys.argv[1:2] == ["serve-traces"]:
+        from gpustack.cmd.start import setup_trace_ingest_cmd
+
+        setup_trace_ingest_cmd(subparsers)
+    elif len(sys.argv) < 2 or sys.argv[1] not in {"info", "version"}:
         _setup_runtime_commands(subparsers)
     setup_info_cmd(subparsers)
     setup_version_cmd(subparsers)

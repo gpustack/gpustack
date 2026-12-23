@@ -115,6 +115,8 @@ Bundles the pre-release schema changes for v2.4.0:
 12. Nullable scheduler validation preference on models and the placement
     decision on instances. Role preferences live in the roles JSON.
 
+13. Request trace entry spans for paginated model trace lists.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -374,6 +376,7 @@ def upgrade() -> None:
     Skipping what is present lets such a database be stamped back to the
     previous revision and migrated forward instead of rebuilt.
     """
+    _create_request_trace_entries()
     _upgrade_dashboard_usage()
     if table_exists('inference_backends') and not column_exists('inference_backends', 'backend_family'):
         op.add_column('inference_backends', sa.Column('backend_family', sa.String(255), nullable=True))
@@ -691,6 +694,8 @@ def _downgrade_request_priority_mode() -> None:
 
 
 def downgrade() -> None:
+    if table_exists('request_trace_entries'):
+        op.drop_table('request_trace_entries')
     if table_exists(CATALOG_MODEL_ENTRIES) and column_exists(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH):
         op.drop_column(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH)
 
@@ -1264,3 +1269,70 @@ def _upgrade_router_override_nullable_strings() -> None:
                 existing_type=sqlmodel.sql.sqltypes.AutoString(),
                 nullable=True,
             )
+
+
+def _create_request_trace_entries() -> None:
+    table = 'request_trace_entries'
+    preexisting = table_exists(table)
+    if not preexisting:
+        request_id = sa.String(255).with_variant(
+            mysql.VARCHAR(255, collation='utf8mb4_bin'), 'mysql'
+        )
+        op.create_table(
+            table,
+            sa.Column('trace_id', sa.String(32), primary_key=True),
+            sa.Column('entry_span_id', sa.String(16), primary_key=True),
+            sa.Column('model_id', sa.Integer(), nullable=False),
+            sa.Column('scope', sa.String(8), nullable=False),
+            sa.Column('started_ns', sa.BigInteger(), nullable=False),
+            sa.Column('duration_ns', sa.BigInteger(), nullable=False),
+            sa.Column('request_id', request_id),
+            sa.Column('instance_id', sa.Integer()),
+            sa.Column('instance_name', sa.String(255)),
+            sa.Column('engine_phase', sa.String(8)),
+            sa.Column('observed_by', sa.String(255), nullable=False),
+            sa.Column('path', sa.String(255)),
+            sa.Column('status_code', sa.Integer()),
+            sa.Column('response_flags', sa.String(255)),
+            sa.Column('disconnected', sa.Boolean(), nullable=False),
+            sa.Column('stream', sa.Boolean()),
+        )
+    order = ['started_ns', 'trace_id', 'entry_span_id']
+    # PostgreSQL and openGauss restrict the index to disconnected rows.
+    # MySQL and OceanBase need an explicit equality key before the page order.
+    dialect = op.get_bind().dialect.name
+    disconnect = [] if dialect == 'postgresql' else ['disconnected']
+    indexes = [
+        ('ix_trace_page', ['model_id', 'scope', *order]),
+        ('ix_trace_disconnect', ['model_id', 'scope', *disconnect, *order]),
+        ('ix_trace_request', ['request_id']),
+        ('ix_trace_expiry', ['started_ns']),
+    ]
+    if dialect == 'mysql':
+        indexes.extend([
+            ('ix_trace_status', ['model_id', 'scope', 'status_code', 'started_ns']),
+            ('ix_trace_instance', ['model_id', 'scope', 'instance_id', 'started_ns']),
+        ])
+    existing = set()
+    if preexisting:
+        bind = op.get_bind()
+        if dialect == 'mysql':
+            # OceanBase appends index options that MySQL reflection can skip.
+            # Read the catalog so a retry only creates the missing indexes.
+            rows = bind.execute(
+                sa.text(
+                    "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name"
+                ),
+                {'table_name': table},
+            )
+            existing = set(rows.scalars())
+        else:
+            existing = {ix['name'] for ix in sa.inspect(bind).get_indexes(table)}
+    for name, fields in indexes:
+        if name not in existing:
+            with op.batch_alter_table(table) as batch_op:
+                batch_op.create_index(
+                    name, fields,
+                    postgresql_where=sa.text('disconnected') if name == 'ix_trace_disconnect' else None,
+                )

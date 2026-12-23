@@ -9,6 +9,8 @@ import httpx
 from gpustack.observability.request_traces import (
     SPAN_ID,
     TRACE_ID,
+    HttpStatusFilter,
+    ObservationSource,
     _GATEWAY_ROUTE,
     _PD_ENGINE_SERVICE,
     _VLLM_ROUTER,
@@ -21,13 +23,17 @@ _REFERENCE_FIELDS = ('trace_id', 'entry_span_id', 'request_id')
 _LIST_FIELDS = (
     *_REFERENCE_FIELDS,
     *(
-        'started_at_ms duration_ms status_code outcome instance_id instance_name '
-        'has_engine request_metrics engine engine_by_phase'
+        'started_at_ms duration_ms status_code response_flags instance_id instance_name '
+        'observation_source engine_phase request_metrics'
     ).split(),
 )
-_REQUEST_FIELDS = tuple(
-    field for field in _LIST_FIELDS if field not in ('engine', 'engine_by_phase')
-) + ('observed_by', 'observation_source', 'engine_phase', 'path', 'stream')
+_REQUEST_FIELDS = _LIST_FIELDS + (
+    'outcome',
+    'has_engine',
+    'observed_by',
+    'path',
+    'stream',
+)
 _SPAN_FIELDS = (
     'id parent_id name service role phase start_offset_ms duration_ms status'
 ).split()
@@ -424,13 +430,35 @@ def _trace_query_unavailable(model_id: int) -> dict:
     }
 
 
-def _request_matches(
-    items: List[dict], request_id: str, entry_span_id: Optional[str]
-) -> List[dict]:
-    if entry_span_id is not None:
-        items = [item for item in items if item.get('entry_span_id') == entry_span_id]
-    exact = [item for item in items if item.get('request_id') == request_id]
-    return exact or items
+async def _lookup_page(
+    read_json: ReadJSON,
+    path: str,
+    params: dict,
+    scope: Optional[ObservationSource] = None,
+    *,
+    request_id: Optional[str] = None,
+    entry_span_id: Optional[str] = None,
+) -> dict:
+    """Prefer the platform entry, then try native IDs only on an exact lookup."""
+    scopes = (scope or 'platform',)
+    if not scope and params.get('q') and not params.get('http_status'):
+        scopes = ('platform', 'router', 'engine')
+    for source in scopes:
+        page = await read_json(path, params={**params, 'scope': source})
+        if request_id is not None:
+            # A hexadecimal request ID can also match an unrelated trace ID.
+            matches = [
+                item
+                for item in page['items']
+                if item.get('request_id') == request_id
+                and (
+                    entry_span_id is None or item.get('entry_span_id') == entry_span_id
+                )
+            ]
+            page = {**page, 'items': matches}
+        if page['items']:
+            return page
+    return page
 
 
 async def _fetch_trace_detail(read_json: ReadJSON, path: str, reference: dict) -> dict:
@@ -438,12 +466,17 @@ async def _fetch_trace_detail(read_json: ReadJSON, path: str, reference: dict) -
     trace_id = reference['trace_id']
     entry_span_id = reference['entry_span_id']
     request_id = reference['request_id']
+    scope = reference.get('scope')
     not_found = {'available': True, 'found': False, **reference}
     if trace_id is None:
-        page = await read_json(
-            path, params={'q': request_id, 'window': '7d', 'page_size': 5}
+        page = await _lookup_page(
+            read_json,
+            path,
+            {'q': request_id, 'window': '7d', 'page_size': 5},
+            request_id=request_id,
+            entry_span_id=entry_span_id,
         )
-        matches = _request_matches(page['items'], request_id, entry_span_id)
+        matches = page['items']
         if len(matches) != 1:
             if matches:
                 not_found['matches'] = [
@@ -454,15 +487,12 @@ async def _fetch_trace_detail(read_json: ReadJSON, path: str, reference: dict) -
         trace_id = _reference_id('trace_id', match['trace_id'], TRACE_ID)
         entry_span_id = entry_span_id or match.get('entry_span_id')
         not_found.update(trace_id=trace_id, entry_span_id=entry_span_id)
-        if entry_span_id is not None:
-            # The list can match a native request ID. Detail filters by the
-            # platform request ID, and the resolved entry selects the branch.
-            request_id = match.get('request_id')
+        scope = match['observation_source']
 
     params = {
         'entry_span_id': entry_span_id,
         'request_id': request_id,
-        'scope': reference.get('scope'),
+        'scope': scope,
     }
     try:
         detail = await read_json(
@@ -532,7 +562,8 @@ async def lookup_request_traces(
     read_json: ReadJSON,
     model_id: int,
     query: Optional[str] = None,
-    outcome: Optional[str] = None,
+    scope: Optional[ObservationSource] = None,
+    http_status: Optional[HttpStatusFilter] = None,
     instance_id: Optional[int] = None,
     window: str = '24h',
     start: Optional[int] = None,
@@ -545,7 +576,8 @@ async def lookup_request_traces(
         read_json: Authorized platform API reader.
         model_id: Deployment identifier.
         query: Optional exact trace or request identifier.
-        outcome: Optional request outcome filter.
+        scope: Optional entry source. Exact IDs can fall back to native sources.
+        http_status: HTTP response class or disconnect flag for platform or Router.
         instance_id: Optional model instance identifier filter.
         window: Relative lookback when no absolute range is specified.
         start: Optional range start as Unix seconds.
@@ -560,7 +592,7 @@ async def lookup_request_traces(
     page_size = min(max(limit, 1), 10)
     filters = {
         'q': query,
-        'outcome': outcome,
+        'http_status': http_status,
         'instance_id': instance_id,
         'start': start,
         'end': end,
@@ -573,7 +605,7 @@ async def lookup_request_traces(
     try:
         if failure := await _trace_capability_failure(read_json, path, model_id):
             return failure
-        page = await read_json(path, params=params)
+        page = await _lookup_page(read_json, path, params, scope)
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code not in _UNAVAILABLE_STATUSES:
             raise

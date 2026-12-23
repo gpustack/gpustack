@@ -145,16 +145,18 @@ Tempo 会在定期清理时移除过期的块。保留时间控制块的保留�
 ### 配置 Docker { #configure-docker }
 
 1. 若要启用日志上报，请在 Server 和每个上报日志的独立 Worker 上设置 `GPUSTACK_LOG_OTLP_ENDPOINT=http://<collector-host>:4318/v1/logs`。挂载 `/var/run/docker.sock:/var/run/docker.sock`，并使用支持 `docker logs` 的日志驱动。
-2. 若要将 Trace 上报到外部接收端，请在 Server 和每个独立 Worker 上设置 `GPUSTACK_TRACE_OTLP_ENDPOINT=<collector-host>:4317`。如需让远程 Worker 使用内置 Tempo，请参见[为现有 Docker Worker 启用追踪](../upgrade/cluster.md#enable-tracing-on-existing-docker-workers)。
+2. 在 Server 上设置 `GPUSTACK_TRACE_OTLP_ENDPOINT=<collector-host>:4317`。使用外部 Tempo 时，在 Server 上同时设置 `GPUSTACK_TRACE_QUERY_URL`。仅上报、不启用查询时，才需要在独立 Worker 上配置上报地址。如需让远程 Worker 使用内置 Tempo，请参见[为现有 Docker Worker 启用追踪](../upgrade/cluster.md#enable-tracing-on-existing-docker-workers)。
 3. 将 `<collector-host>` 替换为这些容器可访问的名称或地址。用 `docker run -e` 传入环境变量，或在 Compose 文件的 `environment` 中设置，再重新创建容器。
 
 Docker 在同一个 GPUStack 容器中启动 Tempo 和 Alloy。Tempo 将 WAL 和块存放在 `<data_dir>/tempo` 下，查询和 OTLP 写入默认均仅监听回环地址（`127.0.0.1`）。独立的 Docker Worker 会自动通过 Server 已认证的追踪写入 API 转发本机 Worker 和引擎的 Span，无需对外暴露 `4317` 端口。Trace 文件的生命周期随 Server 数据卷。若要调整块保留时间，请在 Server 上设置 `GPUSTACK_BUILTIN_TEMPO_RETENTION`，然后重新创建容器。
+
+如果同一套 GPUStack 部署中的多个 Docker Server 副本通过负载均衡对外提供服务，请在各副本上配置 `GPUSTACK_TRACE_OTLP_ENDPOINT` 和 `GPUSTACK_TRACE_QUERY_URL`，让所有副本共用同一个外部 Tempo 实例或租户。若各副本使用独立的内置 Tempo，不同副本返回的列表可能不一致，列表中的部分 Trace 也可能无法打开详情。
 
 修改 `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` 不会关闭双向 TLS。Worker 使用 Server API，不接收 Tempo 客户端证书。若 Tempo 配置准备失败，容器启动会报错退出。
 
 ### 配置 Helm { #configure-helm }
 
-1. 在各 GPUStack release 的 Helm values 中配置端点。设置 `logging.endpoint` 以启用日志上报，设置 `tracing.endpoint` 以使用外部追踪接收端。仅部署 Worker 的 release 可以通过设置 `tracing.endpoint` 使用 Server 的接收端。
+1. 通过 `logging.endpoint` 配置日志上报。使用外部 Tempo 时，在 Server release 中设置 `tracing.endpoint` 和 `tracing.queryURL`，Worker 自动使用 Server API。
 
    ```yaml
    logging:
@@ -171,9 +173,9 @@ Tempo 和 Alloy 镜像使用 `global.hub`，默认值为 `docker.io`。将镜像
 
 Chart 将 Tempo 与 Server Pod 独立部署，默认在 `/var/tempo` 挂载 `emptyDir`。替换 Tempo Pod 时，此卷中的历史 Trace 会丢失。若要在 Pod 替换后保留 Trace，请将 `tracing.tempo.existingClaim` 设为 release 所在命名空间中已有的 PVC。存储卷必须允许 UID 或组 `10001` 写入。若要调整块保留时间，请设置 `tracing.tempo.retention` 并升级 release。 保留时间为空或无效时使用 `168h`。
 
-Worker 和引擎通过已认证的 Server 写入 API 上报。Server 和内置 Higress 使用双向 TLS 写入 Tempo，推理容器不持有 Tempo 客户端凭据。
+启用追踪查询后，内置 Higress 通过双向 TLS 向 Server 上报，Worker 通过已认证的 Server API 上报。直接发送到外部接收端的 Trace 不会进入请求列表。
 
-对于 GitOps 部署，在 Server release 所在命名空间创建 Secret，并将名称设为 `tracing.tempo.queryTLSSecretName`。Secret 应包含 `ca.crt`、`server.crt`、`server.key`、`client.crt` 和 `client.key`。服务端证书必须覆盖 `<release>-tempo.<namespace>.svc.<cluster-domain>`。更新服务端和客户端证书时使用同一个 CA。创建新 Secret 并更新 Helm values 中的名称，使 Tempo 和 Server Pod 使用新证书完成更新。 还需包含 `tls.crt` 和 `tls.key`，内容分别与 `client.crt` 和 `client.key` 相同，供 Higress 通过 SDS 获取。升级后重启现有模型实例，以配置实例专属追踪凭据。
+使用 GitOps 时，通过 `tracing.receiverTLSSecretName` 指定 Server 接收端的 Secret，通过 `tracing.tempo.queryTLSSecretName` 指定内置 Tempo 的 Secret。两者均需包含 `ca.crt`、`server.crt`、`server.key`、`client.crt` 和 `client.key`。接收端证书须覆盖 `127.0.0.1` 和 `<release>-server-cluster-ip.<namespace>.svc.<cluster-domain>`，并将接收端客户端证书和密钥另存为 `tls.crt` 和 `tls.key` 供 Higress 使用。Tempo 证书须覆盖 `<release>-tempo.<namespace>.svc.<cluster-domain>`。
 
 更改 Trace 上报端点后，请重启或重新部署正在运行的模型实例。
 

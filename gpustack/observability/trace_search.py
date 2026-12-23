@@ -1,240 +1,48 @@
-"""Read request-level spans directly from Tempo Search, without trace lookups."""
+"""Index managed OTLP entry spans and page them in a stable order."""
 
 import asyncio
-from collections import defaultdict
-from dataclasses import dataclass
-from typing import Dict, Iterator, List, Literal, Optional, Set, Tuple
+import logging
+import time
+from collections import deque
+from typing import Iterator, Optional
 
-from gpustack.api.exceptions import ServiceUnavailableException
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
+    ExportTraceServiceRequest,
+    ExportTraceServiceResponse,
+)
+from sqlalchemy import delete, func, insert, or_, tuple_
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from gpustack import envs
 from gpustack.observability.request_traces import (
+    HttpStatusFilter,
     ObservationSource,
     RequestTracePage,
     RequestTraceRecord,
-    TempoQueryClient,
     TracePagePosition,
-    _CLUSTER_ID,
-    _CLUSTER_PATTERN,
-    _GATEWAY,
-    _GATEWAY_HTTP_CODE,
     _NANOSECONDS_PER_SECOND,
-    _SERVER,
-    _SGLANG_REQUEST_MODULE,
-    _TEMPO_QUERY_TIMEOUT,
-    _VLLM_MODULE_ATTRIBUTE,
-    _SearchBudgetExceeded,
     _Span,
-    _attributes,
-    _candidate_key,
     _engine_phase,
-    _identifier_literal,
     _instance_name,
     _resource_service,
+    _run_trace_thread,
     _scoped_http,
-    _search_limit_error,
-    _search_metadata,
-    _span_id,
-    _span_sets,
     _tempo_trace_id,
     has_disconnect_flag,
 )
+from gpustack.observability.tempo import tempo_retention_ns
+from gpustack.schemas.request_trace_entry import RequestTraceEntry as Entry
+from gpustack.server.db import async_session
 
-HttpStatusFilter = Literal["2xx", "3xx", "4xx", "5xx", "disconnected"]
-_EntryKey = Tuple[int, str, str]
-_MAX_SEARCH_REQUESTS = 32
-# Tempo 2.10 copies the scanner during scope lookahead. An attribute crossing
-# its 1 KiB read boundary can consume the next buffer and truncate the query.
-_SEARCH_QUERY_BYTES = 1024
+logger = logging.getLogger(__name__)
 
 _HTTP_CLASSES = {"2xx": 2, "3xx": 3, "4xx": 4, "5xx": 5}
-_DISCONNECT_PATTERN = "(^|.*,)[[:space:]]*DC[[:space:]]*(,.*|$)"
-
-# Search returns attributes used to match an entry. Select its optional
-# display fields as well, including paths that may be present on either source.
-PLATFORM_FIELDS = (
-    "span.http.response.status_code",
-    "span.http.route",
-    "span.url.path",
-    "span.response_flags",
-    "span.gpustack.cancelled",
-    "span.gpustack.stream",
-    "span.gpustack.model_instance_id",
-    "span.gpustack.model_instance_name",
-)
-
-_MODEL_ID = "resource.gpustack.model_id"
-_INSTANCE_ID = "resource.gpustack.engine_instance_id"
-_INSTANCE_NAME = "resource.gpustack.engine_instance_name"
-_ROLE = "resource.gpustack.engine_role"
-_STATUS = "span.http.response.status_code"
-# Model, instance and role are already matched on this span by the predicate.
-NATIVE_FIELDS = (
-    _INSTANCE_NAME,
-    f"resource.{_VLLM_MODULE_ATTRIBUTE}",
-    "span:kind",
-    "span.http.request.method",
-    "span.http.route",
-    "span.url.path",
-    _STATUS,
-    "span.response_flags",
-    "span.request_id",
-    "span.gen_ai.request.id",
-    "span.module",
-    "span.rid",
-)
-
-
-# Exact ID predicates already return the matching ID. Project the other
-# identity fields so the same entry checks can run locally.
-NATIVE_ID_FIELDS = {
-    "engine": (
-        _INSTANCE_ID,
-        _INSTANCE_NAME,
-        _ROLE,
-        f"resource.{_VLLM_MODULE_ATTRIBUTE}",
-        "span.module",
-        "span.rid",
-        "span.gen_ai.request.id",
-        "span.http.route",
-        "span.url.path",
-    ),
-    "router": (
-        _INSTANCE_ID,
-        _INSTANCE_NAME,
-        _ROLE,
-        "span:kind",
-        "span.http.request.method",
-        "span.http.route",
-        "span.url.path",
-        _STATUS,
-        "span.response_flags",
-        "span.request_id",
-    ),
-}
-
-
-def platform_predicate(
-    model_id: int, instance_id: Optional[int], http_status: Optional[str]
-) -> str:
-    """Return the same-span conditions that identify a platform entry."""
-    cluster = _CLUSTER_PATTERN.format(
-        model=model_id,
-        instance=instance_id if instance_id is not None else _CLUSTER_ID,
-    )
-    gateway = [
-        f'resource.service.name="{_GATEWAY}"',
-        'span.http.method="POST"',
-        f'span.upstream_cluster=~"{cluster}"',
-    ]
-    server = [
-        f'resource.service.name="{_SERVER}"',
-        "span:kind=server",
-        'span.http.request.method="POST"',
-        "span.http.route!=nil",
-        f"span.gpustack.model_id={model_id}",
-    ]
-    if instance_id is not None:
-        server.append(f"span.gpustack.model_instance_id={instance_id}")
-
-    status_pattern = _GATEWAY_HTTP_CODE
-    if http_status == "disconnected":
-        gateway.append(f'span.response_flags=~"{_DISCONNECT_PATTERN}"')
-        server.append("span.gpustack.cancelled=true")
-    elif http_status is not None:
-        status_class = _HTTP_CLASSES[http_status]
-        status_pattern = f"^0*{status_class}[0-9][0-9]$"
-        server.append(
-            f"(span.http.response.status_code>={status_class * 100}"
-            f"&&span.http.response.status_code<{(status_class + 1) * 100})"
-        )
-
-    # Tempo returns the gateway's string-valued status as a matching attribute.
-    # Selecting it or adding an integer predicate reads the integer column and
-    # can return nil for this string value.
-    gateway.append(f'span.http.status_code=~"{status_pattern}"')
-
-    predicate = f'(({"&&".join(gateway)})||({"&&".join(server)}))'
-    return predicate + '&&span.gpustack.request_id=~".+"'
-
-
-def native_model_predicate(model_id: int) -> str:
-    return f'({_MODEL_ID}="{model_id}"||{_MODEL_ID}={model_id})'
-
-
-def native_predicate(
-    scope: ObservationSource,
-    model_id: int,
-    instance_id: Optional[int],
-    http_status: Optional[str],
-) -> str:
-    """Build the same-span conditions for managed native requests."""
-    conditions = [native_model_predicate(model_id)]
-    if instance_id is None:
-        conditions.append(f'({_INSTANCE_ID}=~"[1-9][0-9]{{0,18}}"||{_INSTANCE_ID}>0)')
-    else:
-        conditions.append(
-            f'({_INSTANCE_ID}="{instance_id}"||{_INSTANCE_ID}={instance_id})'
-        )
-
-    if scope == "engine":
-        conditions.extend(
-            (
-                f'{_ROLE}=~"engine|prefill|decode"',
-                f'(name="llm_request"||(span.module="{_SGLANG_REQUEST_MODULE}"'
-                '&&span.rid=~".+"))',
-            )
-        )
-    else:
-        conditions.extend(
-            (
-                f'{_ROLE}="router"',
-                "span:kind=server",
-                'span.http.request.method="POST"',
-                # The row check applies the full inference path allowlist.
-                "(span.http.route!=nil||span.url.path!=nil)",
-            )
-        )
-        if http_status == "disconnected":
-            conditions.append(f'span.response_flags=~"{_DISCONNECT_PATTERN}"')
-        elif http_status is not None:
-            family = _HTTP_CLASSES[http_status]
-            conditions.append(
-                f'(({_STATUS}>={family * 100}&&{_STATUS}<{(family + 1) * 100})'
-                f'||{_STATUS}=~"0*{family}[0-9][0-9]")'
-            )
-    return "&&".join(conditions)
-
-
-def matches_http_status(row: RequestTraceRecord, http_status: Optional[str]) -> bool:
-    """Check a projected row against the requested HTTP status class or flag."""
-    if http_status is None:
-        return True
-    if http_status == "disconnected":
-        return has_disconnect_flag(row.response_flags)
-    return (
-        row.status_code is not None
-        and row.status_code // 100 == _HTTP_CLASSES[http_status]
-    )
-
-
-def _search_span(item: dict) -> _Span:
-    span_id = _span_id(item["spanID"])
-    if not span_id:
-        raise ValueError("Missing entry span ID")
-    # Tempo flattens projected resource and span fields into one attribute
-    # list. Each scope queries model identity from only one of these sources.
-    attrs = _attributes(item.get("attributes", []))
-    return _Span(
-        id=span_id,
-        parent_id=None,
-        name=item.get("name", ""),
-        service=_resource_service(attrs),
-        start=int(item["startTimeUnixNano"]),
-        duration=int(item.get("durationNanos", 0)),
-        status="unset",
-        attrs=attrs,
-        resource=attrs,
-        kind=str(attrs.get("kind", "")).lower(),
-    )
+_WRITE_BATCH = 500
+_DELETE_BATCH = 5000
+# About 50 seconds at 100 requests/s with four entries per request.
+_MAX_PENDING = 20_000
 
 
 def _entry_row(
@@ -269,252 +77,320 @@ def _entry_row(
     )
 
 
-def _project_query(predicate: str, fields: Tuple[str, ...]) -> str:
-    # Tempo combines fragments by Trace ID and keeps one span set per group.
-    select = ",".join(("span:id", "name", "resource.service.name", *fields))
-    return f"{{{predicate}}} | by(span:id) | select({select}) with (most_recent=true)"
-
-
-@dataclass(frozen=True)
-class _EntrySearch:
-    scope: ObservationSource
-    model_id: int
-    instance_id: Optional[int]
-    http_status: Optional[HttpStatusFilter]
-    identifier: Optional[str]
-
-    def query(self) -> str:
-        if self.scope == "platform":
-            predicate = platform_predicate(
-                self.model_id, self.instance_id, self.http_status
-            )
-            fields = PLATFORM_FIELDS
-        else:
-            predicate = native_predicate(
-                self.scope, self.model_id, self.instance_id, self.http_status
-            )
-            fields = NATIVE_FIELDS
-        if not self.identifier:
-            return _project_query(predicate, fields)
-        value = _identifier_literal(self.identifier)
-        names = {
-            "platform": ("gpustack.request_id",),
-            "router": ("request_id", "gen_ai.request.id"),
-            "engine": ("gen_ai.request.id", "rid"),
-        }
-        matches = [f"span.{name}={value}" for name in names[self.scope]]
-        if trace_id := _tempo_trace_id(self.identifier):
-            matches.append(f'trace:id="{trace_id}"')
-        match = "(" + "||".join(matches) + ")"
-        query = _project_query(f"({predicate})&&{match}", fields)
-        if len(query.encode()) <= _SEARCH_QUERY_BYTES:
-            return query
-        # Preserve exact matching and model isolation before falling back to
-        # local matching for literals too long for Tempo's scanner.
-        if self.scope == "platform":
-            compact = f"({predicate})&&{match}"
-            compact_fields = ("span.http.route", _STATUS, "span.response_flags")
-            # Tempo also returns attributes matched by the server predicate.
-            if self.http_status != "disconnected":
-                compact_fields += ("span.gpustack.cancelled",)
-            if self.instance_id is None:
-                compact_fields += ("span.gpustack.model_instance_id",)
-        else:
-            compact = f"{native_model_predicate(self.model_id)}&&{match}"
-            compact_fields = NATIVE_ID_FIELDS[self.scope]
-        short = _project_query(compact, compact_fields)
-        if len(short.encode()) <= _SEARCH_QUERY_BYTES:
-            return short
-        return _project_query(predicate, fields)
-
-    def rows(
-        self,
-        traces: List[dict],
-        start: int,
-        end: int,
-        position: TracePagePosition,
-        usage_entries: Dict[str, Set[Tuple[str, str]]],
-    ) -> List[Tuple[_EntryKey, RequestTraceRecord]]:
-        start *= _NANOSECONDS_PER_SECOND
-        end *= _NANOSECONDS_PER_SECOND
-        rows = {}
-        for trace in traces:
-            trace_id = _tempo_trace_id(trace["traceID"])
-            if not trace_id:
+def _otlp_attributes(attributes) -> dict:
+    result = {}
+    for attr in attributes:
+        kind = attr.value.WhichOneof("value")
+        if kind in ("string_value", "int_value", "bool_value"):
+            value = getattr(attr.value, kind)
+            if isinstance(value, str) and "\x00" in value:
                 continue
-            for group in _span_sets(trace):
-                for item in group["spans"]:
-                    span = _search_span(item)
-                    row = _entry_row(self.scope, trace_id, span, self.model_id)
-                    if row is None:
-                        continue
-                    identity = (trace_id, span.id)
-                    second = span.start // _NANOSECONDS_PER_SECOND
-                    if (
-                        self.scope == "platform"
-                        and row.request_id
-                        and position.start <= second < position.end
-                    ):
-                        usage_entries[row.request_id].add(identity)
-                    key = (span.start, *identity)
-                    if (
-                        start <= span.start < end
-                        and (position.after_entry is None or key < position.after_entry)
-                        and self.matches(row, span)
-                    ):
-                        rows[identity] = (key, row)
-        return sorted(rows.values(), key=lambda entry: entry[0], reverse=True)
-
-    def matches(self, row: RequestTraceRecord, span: _Span) -> bool:
-        if self.instance_id is not None and row.instance_id != self.instance_id:
-            return False
-        if not matches_http_status(row, self.http_status):
-            return False
-        return (
-            not self.identifier
-            or _tempo_trace_id(self.identifier) == row.trace_id
-            or self.identifier == row.request_id
-            or span.matches_request_id(self.identifier)
-        )
+            result[attr.key] = value
+    return result
 
 
-async def _projected_batch(
-    client: TempoQueryClient,
-    base_url: str,
-    search: _EntrySearch,
-    position: TracePagePosition,
-    page_size: int,
-    budget: Iterator[int],
-) -> Tuple[List[dict], Optional[int]]:
-    query = search.query()
-    candidates, cutoff = await _search_metadata(
-        client,
-        base_url,
-        query,
-        position,
-        page_size,
-        projection="entries",
-        budget=budget,
-    )
-    traces = list(candidates.values())
-    if cutoff is not None and cutoff // _NANOSECONDS_PER_SECOND < position.before:
-        # This window includes entries above the cutoff whose trace may sort
-        # below it. Tempo can rank the same trace by a different fragment here.
-        window = TracePagePosition(
-            start=max(position.start, cutoff // _NANOSECONDS_PER_SECOND),
-            end=position.before,
-            before=position.before,
-        )
-        extra, _ = await _search_metadata(
-            client,
-            base_url,
-            query,
-            window,
-            # Allow for repeated primary results plus another page of traces.
-            len(traces) + page_size,
-            projection="overlap",
-            budget=budget,
-        )
-        traces.extend(extra.values())
-    if cutoff is not None and cutoff < position.start * _NANOSECONDS_PER_SECOND:
-        # Only overlapping traces remain and the late-entry search covered them.
-        cutoff = None
-    return traces, cutoff
+def _request_id(value: object) -> Optional[str]:
+    # A shortened ID could match an unrelated request or usage record.
+    if isinstance(value, str) and 0 < len(value) <= 255:
+        return value
+    return None
 
 
-async def _entry_page(
-    client: TempoQueryClient,
-    base_url: str,
-    search: _EntrySearch,
-    position: TracePagePosition,
-    page_size: int,
-) -> RequestTracePage:
-    budget = iter(range(_MAX_SEARCH_REQUESTS))
-    scan = position.model_copy(
-        update={"boundary": (position.end * _NANOSECONDS_PER_SECOND, "0")}
-    )
-    if position.after_entry:
-        started, trace_id, _ = position.after_entry
-        scan.before = min(position.end, started // _NANOSECONDS_PER_SECOND + 1)
-        scan.boundary = (started, trace_id)
-    entries = []
-    usage_entries = defaultdict(set)
-    next_key = None
-    try:
-        async with asyncio.timeout(_TEMPO_QUERY_TIMEOUT):
-            while True:
-                traces, cutoff = await _projected_batch(
-                    client, base_url, search, scan, page_size, budget
-                )
-                rows = await client.run(
-                    search.rows, traces, scan.start, scan.before, scan, usage_entries
-                )
-                if cutoff is not None:
-                    rows = [r for r in rows if r[0][0] > cutoff]
-                remaining = page_size - len(entries)
-                entries.extend(rows[:remaining])
-                if len(entries) == page_size:
-                    if cutoff is not None or len(rows) > remaining:
-                        next_key = entries[-1][0]
-                    break
-                if cutoff is None:
-                    break
-                # The entire tied timestamp is pending. Move past only the
-                # completed portion, even when all its rows were filtered out.
-                scan.after_entry = (cutoff + 1, "0", "0" * 16)
-                scan.before = cutoff // _NANOSECONDS_PER_SECOND + 1
-                scan.boundary = (cutoff + 1, "0")
-                scan.skipped = _skipped(traces, scan.boundary)
-    except (TimeoutError, _SearchBudgetExceeded) as exc:
-        if scan.after_entry == position.after_entry:
-            if isinstance(exc, _SearchBudgetExceeded):
-                raise _search_limit_error() from None
-            raise
-        next_key = scan.after_entry
-
-    items = [row for _, row in entries]
-    for row in items:
-        if row.request_id and len(usage_entries.get(row.request_id, ())) > 1:
-            row.usage_ambiguous = True
-    next_cursor = None
-    if next_key:
-        next_cursor = position.model_copy(
-            update={"after_entry": next_key, "skipped": _skipped(traces, next_key[:2])}
-        ).encode()
-    return RequestTracePage(
-        items=items, cursor=position.encode(), next_cursor=next_cursor
+def _project(
+    span: _Span, trace_id: str, scope: ObservationSource, model_id: int
+) -> Optional[dict]:
+    row = _entry_row(scope, trace_id, span, model_id)
+    if not row or (row.instance_id or 0) >= 2**31:
+        return None
+    return dict(
+        model_id=model_id,
+        scope=scope,
+        trace_id=trace_id,
+        entry_span_id=span.id,
+        started_ns=span.start,
+        duration_ns=span.duration,
+        request_id=_request_id(row.request_id),
+        status_code=row.status_code,
+        response_flags=row.response_flags[:255] if row.response_flags else None,
+        disconnected=has_disconnect_flag(row.response_flags),
+        observed_by=row.observed_by[:255],
+        engine_phase=row.engine_phase,
+        path=row.path,
+        stream=row.stream,
+        instance_id=row.instance_id,
+        instance_name=row.instance_name,
     )
 
 
-def _skipped(traces: List[dict], boundary: Tuple[int, str]) -> int:
-    second = boundary[0] // _NANOSECONDS_PER_SECOND
-    consumed = set()
-    for trace in traces:
-        if "startTimeUnixNano" not in trace:
+def _otlp_spans(batch: ExportTraceServiceRequest) -> Iterator[tuple[_Span, str]]:
+    for group in batch.resource_spans:
+        resource = _otlp_attributes(group.resource.attributes)
+        if not isinstance(resource.get("service.name", ""), str):
             continue
-        started, trace_id = key = _candidate_key(trace)
-        if started // _NANOSECONDS_PER_SECOND == second and key >= boundary:
-            consumed.add(trace_id)
-    return len(consumed)
+        service = _resource_service(resource)
+        for scope in group.scope_spans:
+            for item in scope.spans:
+                if len(item.span_id) != 8 or item.span_id == bytes(8):
+                    continue
+                if max(item.start_time_unix_nano, item.end_time_unix_nano) >= 2**63:
+                    continue
+                span = _Span(
+                    id=item.span_id.hex(),
+                    parent_id=None,
+                    name=item.name,
+                    service=service,
+                    start=item.start_time_unix_nano,
+                    duration=max(
+                        0, item.end_time_unix_nano - item.start_time_unix_nano
+                    ),
+                    status="unset",
+                    attrs=_otlp_attributes(item.attributes),
+                    resource=resource,
+                    kind=str(item.kind),
+                )
+                yield span, _tempo_trace_id(item.trace_id.hex())
 
 
-async def search_trace_entries(
-    client: TempoQueryClient,
-    base_url: str,
+def _project_batch(batch: ExportTraceServiceRequest | bytes) -> list[dict]:
+    """Keep valid entries even if another span in the batch cannot be projected."""
+    if isinstance(batch, bytes):
+        batch = ExportTraceServiceRequest.FromString(batch)
+    rows = []
+    logged_failure = False
+    for span, trace_id in _otlp_spans(batch):
+        scope = span.native_source or "platform"
+        model_id, _ = span.target if scope == "platform" else span.native_target
+        if not model_id or model_id >= 2**31 or not trace_id:
+            continue
+        try:
+            if row := _project(span, trace_id, scope, model_id):
+                rows.append(row)
+        except Exception as exc:
+            if not logged_failure:
+                logger.error("Failed to project trace entries (%s)", type(exc).__name__)
+                logged_failure = True
+    return rows
+
+
+def _record(entry: Entry) -> RequestTraceRecord:
+    return RequestTraceRecord(
+        trace_id=entry.trace_id,
+        entry_span_id=entry.entry_span_id,
+        observation_source=entry.scope,
+        started_at_ms=entry.started_ns // 1_000_000,
+        duration_ms=entry.duration_ns / 1_000_000,
+        request_id=entry.request_id,
+        observed_by=entry.observed_by,
+        engine_phase=entry.engine_phase,
+        path=entry.path,
+        status_code=entry.status_code,
+        response_flags=entry.response_flags,
+        stream=entry.stream,
+        instance_id=entry.instance_id,
+        instance_name=entry.instance_name,
+        outcome=None,
+        has_engine=None,
+        engine=None,
+    )
+
+
+async def _mark_shared_requests(
+    session: AsyncSession, model_id: int, items: list[RequestTraceRecord]
+) -> None:
+    # A fallback can land on another page or be hidden by a status/instance
+    # filter. Check only the requested IDs, across this model's platform rows.
+    ids = {row.request_id for row in items if row.request_id}
+    if not ids:
+        return
+    stmt = (
+        select(Entry.request_id)
+        .where(
+            Entry.model_id == model_id,
+            Entry.scope == "platform",
+            Entry.request_id.in_(list(ids)),
+        )
+        .group_by(Entry.request_id)
+        .having(func.count() > 1)
+    )
+    shared = set(await session.exec(stmt))
+    for row in items:
+        row.usage_ambiguous = row.request_id in shared
+
+
+async def search_index(
+    session: AsyncSession,
     model_id: int,
     *,
+    scope: ObservationSource,
     position: TracePagePosition,
     page_size: int,
-    scope: ObservationSource,
     identifier: Optional[str],
     instance_id: Optional[int],
     http_status: Optional[HttpStatusFilter],
 ) -> RequestTracePage:
-    """Return one bounded page of matching entries, including partial traces."""
-    search = _EntrySearch(scope, model_id, instance_id, http_status, identifier)
-    try:
-        return await _entry_page(client, base_url, search, position, page_size)
-    except TimeoutError:
-        raise ServiceUnavailableException("Trace query timed out") from None
-    except (AttributeError, KeyError, TypeError, ValueError):
-        raise ServiceUnavailableException("Trace query returned invalid data") from None
+    """Read one page for the model authorized by TraceModelDep."""
+    order = (Entry.started_ns, Entry.trace_id, Entry.entry_span_id)
+    stmt = select(Entry).where(
+        Entry.model_id == model_id,
+        Entry.scope == scope,
+        Entry.started_ns >= position.start * _NANOSECONDS_PER_SECOND,
+        Entry.started_ns < position.end * _NANOSECONDS_PER_SECOND,
+    )
+    if position.after_entry:
+        # The explicit time bound also lets MySQL seek to the boundary
+        # when it cannot use the tuple comparison as an index range.
+        stmt = stmt.where(
+            Entry.started_ns <= position.after_entry[0],
+            tuple_(*order) < position.after_entry,
+        )
+    if instance_id is not None:
+        stmt = stmt.where(Entry.instance_id == instance_id)
+    if http_status == "disconnected":
+        stmt = stmt.where(Entry.disconnected)
+    elif http_status:
+        first_code = _HTTP_CLASSES[http_status] * 100
+        stmt = stmt.where(Entry.status_code.between(first_code, first_code + 99))
+    if identifier:
+        matches = [Entry.request_id == identifier]
+        if trace_id := _tempo_trace_id(identifier):
+            matches.append(Entry.trace_id == trace_id)
+        stmt = stmt.where(or_(*matches))
+    stmt = stmt.order_by(*(column.desc() for column in order)).limit(page_size + 1)
+    entries = (await session.exec(stmt)).all()
+    items = [_record(entry) for entry in entries[:page_size]]
+    if scope == "platform":
+        await _mark_shared_requests(session, model_id, items)
+    next_cursor = None
+    if len(entries) > page_size:
+        last = entries[page_size - 1]
+        key = (last.started_ns, last.trace_id, last.entry_span_id)
+        next_cursor = position.model_copy(update={"after_entry": key}).encode()
+    return RequestTracePage(
+        items=items,
+        cursor=position.encode(),
+        next_cursor=next_cursor,
+    )
+
+
+async def _insert_entries(rows: list[dict]) -> None:
+    # Exporters can resend an entire batch after an acknowledgement is lost.
+    # Keep the common case a single bulk insert on all supported databases.
+    entries = {(r["trace_id"], r["entry_span_id"]): r for r in rows}
+    async with async_session() as session:
+        try:
+            await session.exec(insert(Entry.__table__), params=list(entries.values()))
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            keys = (Entry.trace_id, Entry.entry_span_id)
+            existing = await session.exec(
+                select(*keys).where(tuple_(*keys).in_(list(entries)))
+            )
+            for key in existing:
+                entries.pop(tuple(key), None)
+            if entries:
+                await session.exec(
+                    insert(Entry.__table__), params=list(entries.values())
+                )
+                await session.commit()
+
+
+async def prune_entries() -> None:
+    """Evict old entries in short transactions."""
+    cutoff = time.time_ns() - tempo_retention_ns()
+    limit = envs.TRACE_INDEX_MAX_BYTES // envs.TRACE_INDEX_ENTRY_BYTES
+    async with async_session() as session:
+        count = (await session.exec(select(func.count()).select_from(Entry))).one()
+        if count > limit:
+            # Anchor eviction to the newest 90%. A concurrent pruner can remove
+            # old rows without moving this boundary. Keep ties at the cutoff.
+            boundary = (
+                select(Entry.started_ns)
+                .order_by(Entry.started_ns.desc())
+                .offset(limit * 9 // 10 - 1)
+                .limit(1)
+            )
+            keep_from = (await session.exec(boundary)).first()
+            if keep_from is not None:
+                cutoff = max(cutoff, keep_from)
+
+    oldest = (
+        select(Entry.started_ns)
+        .where(Entry.started_ns < cutoff)
+        .order_by(Entry.started_ns)
+        .limit(_DELETE_BATCH)
+    )
+    while True:
+        async with async_session() as session:
+            times = (await session.exec(oldest)).all()
+            if not times:
+                return
+            await session.exec(delete(Entry).where(Entry.started_ns <= times[-1]))
+            await session.commit()
+        await asyncio.sleep(0)
+
+
+class TraceIndex:
+    """Batch list writes independently of inference and OTLP delivery."""
+
+    def __init__(self):
+        self.pending = deque()
+        self._projection_slots = asyncio.Semaphore(4)
+        self.stopped = asyncio.Event()
+
+    async def accept(
+        self,
+        batch: ExportTraceServiceRequest | bytes,
+        result: ExportTraceServiceResponse,
+    ) -> None:
+        # Tempo has already acknowledged the export. Never ask the sender to
+        # replay a successful batch because its list projection failed.
+        if result.partial_success.rejected_spans:
+            # OTLP reports only a count, not which spans were rejected.
+            logger.warning("Skipping trace index batch after partial Tempo rejection")
+            return
+        try:
+            async with self._projection_slots:
+                rows = await _run_trace_thread(_project_batch, batch)
+        except Exception as exc:
+            logger.error("Failed to decode trace batch (%s)", type(exc).__name__)
+            return
+        available = _MAX_PENDING - len(self.pending)
+        if len(rows) > available:
+            logger.warning(
+                "Trace index queue full, dropping %d entries", len(rows) - available
+            )
+            rows = rows[:available]
+        self.pending.extend(rows)
+
+    async def run(self) -> None:
+        while not self.stopped.is_set() or self.pending:
+            try:
+                await asyncio.wait_for(self.stopped.wait(), 0.25)
+            except asyncio.TimeoutError:
+                pass
+            while self.pending:
+                size = min(len(self.pending), _WRITE_BATCH)
+                batch = [self.pending.popleft() for _ in range(size)]
+                for attempt in range(2):
+                    try:
+                        await _insert_entries(batch)
+                        break
+                    except Exception as exc:
+                        # SQL exceptions can include every row in the batch.
+                        if attempt == 0:
+                            await asyncio.sleep(1)
+                            continue
+                        logger.error(
+                            "Failed to store %d trace entries (%s)",
+                            len(batch),
+                            type(exc).__name__,
+                        )
+
+    async def cleanup(self) -> None:
+        while True:
+            try:
+                await prune_entries()
+            except Exception:
+                logger.exception("Failed to prune trace entries")
+            await asyncio.sleep(30 * 60)

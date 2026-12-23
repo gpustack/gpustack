@@ -124,14 +124,15 @@ async def test_inspect_request_trace_resolves_url_to_local_api(url_argument):
 @pytest.mark.asyncio
 async def test_lookup_request_traces_forwards_one_bounded_page():
     owner = _tools()
-    item = {"trace_id": _TRACE_ID, "request_id": "request-4", "outcome": "error"}
+    item = {"trace_id": _TRACE_ID, "request_id": "request-4", "status_code": 503}
     api, requested = _api(
         (f"{_TRACE_PATH}/capabilities", {}, _CAPABILITIES),
         (
             _TRACE_PATH,
             {
                 "q": "request-4",
-                "outcome": "error",
+                "scope": "router",
+                "http_status": "5xx",
                 "instance_id": "7",
                 "window": "24h",
                 "start": "100",
@@ -148,7 +149,8 @@ async def test_lookup_request_traces_forwards_one_bounded_page():
             {
                 "model_id": 4,
                 "q": "request-4",
-                "outcome": "error",
+                "scope": "router",
+                "http_status": "5xx",
                 "instance_id": 7,
                 "start": 100,
                 "end": 200,
@@ -278,6 +280,8 @@ async def test_observability_permissions_apply_to_both_dispatch_paths(
     [
         ("inspect_request_trace", {"trace_url": "too long" * 65}),
         ("lookup_request_traces", {"model_id": 4, "limit": 11}),
+        ("lookup_request_traces", {"model_id": 4, "outcome": "error"}),
+        ("lookup_request_traces", {"model_id": 4, "http_status": "error"}),
         ("get_model_metrics", {"model_id": 4, "role": "worker"}),
         ("inspect_system_health", {"extra": True}),
         ("query_system_logs", {"limit": 101}),

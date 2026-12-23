@@ -172,7 +172,7 @@ curl -sS https://gpustack.example.com/mcp \
 | `get_model_instance_logs` | 組織オーナー / プラットフォーム管理者 | モデルインスタンスの範囲制限付きログ抜粋を読み取ります（キーワードまたは再起動試行による絞り込みが可能）。 |
 | `get_resource_metrics` | 認証済みユーザー全般 | ワーカーまたは GPU デバイスの過去のハードウェアメトリクスを要約します。 |
 | `get_model_metrics` | 組織オーナー / プラットフォーム管理者 | モデルの過去の推論ランタイムメトリクス（TTFT、TPOT、レイテンシーパーセンタイル、キュー深度、KV キャッシュ、プリエンプション、プレフィックスキャッシュ）を要約します。 |
-| `lookup_request_traces` | 組織オーナー / プラットフォーム管理者 | 正確な `request_id`/`trace_id` でモデルのリクエストトレースを検索するか、結果または `instance_id` で絞り込んだ直近トレースの範囲制限付きページ（最大 10 件）を確認します。 |
+| `lookup_request_traces` | 組織オーナー / プラットフォーム管理者 | 表示されたリクエスト ID またはトレース ID で検索するか、`scope` と `instance_id` で最大 10 件を絞り込みます。Platform と Router では `http_status` も指定できます。最終結果は詳細で確認します。 |
 | `inspect_request_trace` | 組織オーナー / プラットフォーム管理者 | `trace_id`、`request_id`、または Request Tracing URL から単一のリクエストトレースを検査し、ゲートウェイ、プロキシ、PD ルーター、キュー、プリフィル、デコードの各レイテンシー内訳を解析します。 |
 
 インスタンスログを読み取る 3 つのツールでは、`log_round` に `auto`（デフォルト）、`current`、`previous` を指定できます。

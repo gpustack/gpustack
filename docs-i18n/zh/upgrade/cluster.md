@@ -36,7 +36,10 @@ docker run -d --name gpustack-worker \
 
 当 Server 启用内置 Tempo 时，升级后的 Docker Worker 会自动通过需要认证的 Server API 转发追踪数据，无需暴露 `4317` 端口。Server 与内置 Tempo 之间使用双向 TLS。
 
-如需切换到外部接收端，先用 `GPUSTACK_TRACE_OTLP_ENDPOINT=<server-reachable-host>:<port>` 重新创建 Server 容器，并确保 `GPUSTACK_TRACE_INGEST_URL` 未设置。然后用 `-e GPUSTACK_TRACE_OTLP_ENDPOINT=<worker-reachable-host>:<port>` 重新创建各 Worker 容器，保留原有 Worker 名称和数据卷以维持其身份。
+如需切换到外部接收端，请先设置 `GPUSTACK_TRACE_OTLP_ENDPOINT=<server-reachable-host>:<port>` 并重新创建 Server 容器。然后重新创建各 Worker 容器，保留原有名称和数据卷。
+
+- **需要追踪查询时**，还需在 Server 上将 `GPUSTACK_TRACE_QUERY_URL` 设为同一 Tempo 实例或租户的 HTTP(S) 基础地址。移除 Worker 上的 `GPUSTACK_TRACE_OTLP_ENDPOINT`。Worker 会通过需要身份认证的 Server API 转发追踪数据，请求会出现在列表中。
+- **仅导出追踪数据时**，Server 上不设置 `GPUSTACK_TRACE_QUERY_URL` 和 `GPUSTACK_TRACE_INGEST_URL`。在各 Worker 上设置 `GPUSTACK_TRACE_OTLP_ENDPOINT=<worker-reachable-host>:<port>`。直接导出的请求不会出现在追踪列表中。
 
 升级后重启现有模型实例，使其获得实例专属追踪凭据。
 

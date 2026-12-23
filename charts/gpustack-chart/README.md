@@ -107,21 +107,22 @@ own volume.
 Tempo removes aged blocks during periodic cleanup. Total disk use depends on
 ingest volume, WAL, compaction, and blocks pending deletion.
 
-All Server Pods query Tempo via
-`https://<release>-tempo.<namespace>.svc.<cluster-domain>:3200` with mTLS, including
-when there is one Server. The Server and bundled Higress write to Tempo with
-mTLS. Workers and engines use an instance-authenticated local proxy and the
-Server's authenticated ingest API; they do not receive Tempo client certificates.
-Worker-only releases can use this API without an explicit receiver address.
-A live Helm upgrade reuses the generated TLS Secret. Offline
-rendering generates fresh certificates. For GitOps, create a Secret with
-`ca.crt`, `server.crt`, `server.key`, `client.crt`, `client.key`, `tls.crt`, and
-`tls.key`, then set
-`tracing.tempo.queryTLSSecretName`. `tls.crt` and `tls.key` must contain the same
-client certificate and key as `client.crt` and `client.key`; Higress loads these
-aliases through SDS. The server certificate must cover the full
-Tempo Service DNS name. To renew certificates, sign them with the same CA,
-create a new Secret, and update the Helm value to roll the Tempo and Server Pods.
+With built-in Tempo or an external receiver with `tracing.queryURL`, bundled
+Higress sends spans to the Server over mTLS. Workers use the authenticated
+Server API. Configure the external endpoint on the Server release. The Server
+forwards accepted spans to the configured backend. Only traces that pass through
+the Server appear in the request list.
+
+Helm reuses generated TLS Secrets on live upgrades. For GitOps, provide
+`tracing.receiverTLSSecretName` for the Server receiver and
+`tracing.tempo.queryTLSSecretName` for built-in Tempo. Each Secret needs
+`ca.crt`, `server.crt`, `server.key`, `client.crt`, and `client.key`.
+The receiver certificate must cover `127.0.0.1` and
+`<release>-server-cluster-ip.<namespace>.svc.<cluster-domain>`. Include the
+receiver client certificate and key as `tls.crt` and `tls.key` for Higress SDS.
+The Tempo certificate must cover `<release>-tempo.<namespace>.svc.<cluster-domain>`.
+To renew certificates, sign them with the same CA and change the Secret names
+in Helm values to roll the affected Pods.
 
 ### GPUStack Helm Chart Parameters
 
@@ -154,10 +155,11 @@ create a new Secret, and update the Helm value to roll the Tempo and Server Pods
 | tracing.enabled                          | true                              | Enable GPUStack-managed tracing. |
 | tracing.endpoint                         | `""`                              | External OTLP/gRPC `host:port`. A value overrides built-in Tempo. With a built-in Server receiver, Worker-only releases use the authenticated Server API. |
 | tracing.queryURL                         | `""`                              | Tempo HTTP(S) base URL for trace queries. The built-in Service URL is used by default when the release deploys Tempo. |
-| tracing.advertiseEndpoint                | `""`                              | Override the external OTLP/gRPC address in Worker registration commands. Built-in Tempo always uses the Server API. |
-| tracing.tempo.retention                  | `168h`                            | Built-in Tempo block retention. Use a positive Go duration such as `72h`. Invalid or empty values use `168h`. |
+| tracing.advertiseEndpoint                | `""`                              | Override the Worker OTLP/gRPC address for export without queries. |
+| tracing.tempo.retention                  | `168h`                            | Request list and built-in Tempo block retention. Use a positive Go duration such as `72h`. Invalid or empty values use `168h`. |
 | tracing.tempo.existingClaim               | `""`                              | Existing PVC for built-in Tempo. An empty value selects `emptyDir`. |
-| tracing.tempo.queryTLSSecretName          | `""`                              | Existing mTLS Secret for built-in Tempo queries and ingestion, including the client `tls.crt` / `tls.key` aliases used by Higress. |
+| tracing.tempo.queryTLSSecretName          | `""`                              | Existing mTLS Secret for built-in Tempo queries and ingestion. |
+| tracing.receiverTLSSecretName             | `""`                              | Existing mTLS Secret for Server trace ingestion, including the Higress client aliases. |
 | server.apiPort                           | 30080                             | API service port                                                          |
 | server.metricsPort                       | 10161                             | Metrics port                                                              |
 | server.environmentConfig                 | {}                                | Extra environment variables for GPUStack server                           |

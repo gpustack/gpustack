@@ -30,6 +30,7 @@ from gpustack.api.auth import (
     SSO_LOGIN_COOKIE_NAME,
 )
 from gpustack.api.tenant import TenantContext
+from gpustack.observability.request_traces import HttpStatusFilter, ObservationSource
 from gpustack.schemas.assistant import (
     AssistantAction,
     AssistantBenchmarkAction,
@@ -389,7 +390,8 @@ class _RequestTraceLookup(_Arguments):
     query: Optional[str] = Field(
         default=None, max_length=255, validation_alias=AliasChoices("query", "q")
     )
-    outcome: Optional[Literal["success", "error", "cancelled", "unknown"]] = None
+    scope: Optional[ObservationSource] = None
+    http_status: Optional[HttpStatusFilter] = None
     instance_id: Optional[int] = Field(default=None, gt=0)
     window: str = "24h"
     start: Optional[int] = Field(default=None, ge=0)
@@ -598,7 +600,9 @@ _TOOLS = {
     ),
     "lookup_request_traces": (
         "Look up a model's request traces by exact request_id/trace_id or inspect "
-        "one bounded recent page (max 10) optionally filtered by outcome or instance_id.",
+        "one recent page (max 10) filtered by instance_id or http_status (platform "
+        "and router only). Defaults to platform, trying router then engine on ID "
+        "misses without a scope or status filter. Inspect details for final outcome.",
         _RequestTraceLookup,
     ),
     "get_model_metrics": (

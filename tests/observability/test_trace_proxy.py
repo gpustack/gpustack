@@ -1,4 +1,4 @@
-"""Tests for the authenticated Worker-to-Server OTLP trace proxy."""
+"""OTLP forwarding over the authenticated Worker and Server paths."""
 
 import asyncio
 import gzip
@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
+import grpc
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import httpx
@@ -22,7 +23,9 @@ import pytest
 
 from gpustack.api import exceptions
 from gpustack.api.auth import get_current_user
+from gpustack.observability import trace_proxy, trace_search
 from gpustack.observability.trace_proxy import (
+    _OTLP_EXPORT_METHOD,
     LocalOTLPTraceProxy,
     TRACE_TOKEN_HEADER,
     trace_token,
@@ -31,6 +34,7 @@ from gpustack.observability.trace_proxy import (
 
 from gpustack.routes import request_traces as trace_routes
 from gpustack.schemas.principals import PrincipalType
+from tests.observability.test_trace_search import _otlp_batch
 
 _WORKER_HEADERS = {"Authorization": "Bearer worker-secret"}
 _PLATFORM_HEADERS = {TRACE_TOKEN_HEADER: trace_token(_WORKER_HEADERS)}
@@ -274,6 +278,7 @@ def test_ingest_authorizes_every_workload_before_forwarding(
                     str(instance)
                 )
     body = gzip.compress(batch.SerializeToString())
+    index = app.state.trace_index = AsyncMock()
     with TestClient(app) as client:
         response = client.post(
             "/v2/traces/otlp",
@@ -286,6 +291,7 @@ def test_ingest_authorizes_every_workload_before_forwarding(
     assert response.status_code == status
     if status != 200:
         tempo.post.assert_not_called()
+        index.accept.assert_not_awaited()
         return
 
     lookup.assert_awaited_once_with(trace_db_session, sorted({i for _, _, i in spans}))
@@ -294,15 +300,19 @@ def test_ingest_authorizes_every_workload_before_forwarding(
     assert result.partial_success.rejected_spans == rejected
     if not rejected:
         assert tempo.post.call_args.kwargs["data"] == body
+        index.accept.assert_awaited_once()
+        assert index.accept.await_args.args[0] == batch
     elif with_assigned:
         accepted = ExportTraceServiceRequest.FromString(
             tempo.post.call_args.kwargs["data"]
         )
+        assert index.accept.await_args.args[0] == accepted
         assert list(accepted.resource_spans) == [batch.resource_spans[0]]
         assert "Content-Encoding" not in tempo.post.call_args.kwargs["headers"]
     else:
         assert result.partial_success.error_message
         tempo.post.assert_not_called()
+        index.accept.assert_not_awaited()
 
 
 def _engine_trace_batch(*instance_ids):
@@ -505,8 +515,6 @@ def test_trace_ingest_route_is_restricted_to_worker_principal():
 def test_local_otlp_trace_proxy_maps_http_errors_to_grpc_status(
     http_status, expected_grpc_status
 ):
-    import grpc
-
     aborted = []
 
     class _Context:
@@ -678,7 +686,7 @@ async def test_ingest_decodes_off_event_loop(monkeypatch):
     monkeypatch.setattr(trace_routes, "_decode_trace_batch", checked_decode)
     assert await trace_routes._authorize_trace_batch(
         b"", "", SimpleNamespace(id=1, cluster_id=3)
-    ) == (b"", "", 0)
+    ) == (b"", "", 0, ExportTraceServiceRequest())
     assert decoded and decoded[0] != loop_thread
 
 
@@ -785,8 +793,6 @@ def test_proxy_keeps_fixed_or_live_workload_port(monkeypatch, tmp_path, explicit
 
 
 def test_local_proxy_rejects_anonymous_export_before_forwarding():
-    import grpc
-
     class Context:
         def invocation_metadata(self):
             return []
@@ -1179,3 +1185,289 @@ def test_ingest_does_not_fall_back_to_shared_http_client(monkeypatch, client_mis
     assert response.status_code == 503
     assert response.json()["message"] == "Trace ingest client is unavailable"
     shared.post.assert_not_called()
+
+
+@pytest.fixture
+def receiver(tmp_path, monkeypatch):
+    for name in ("server.key", "server.crt", "ca.crt"):
+        (tmp_path / name).write_bytes(name.encode())
+    cfg = SimpleNamespace(
+        use_trace_index=lambda: True,
+        use_builtin_tempo=lambda: True,
+        get_trace_receiver_tls_dir=lambda: tmp_path,
+        get_trace_tls_dir=lambda: tmp_path,
+        builtin_tempo_otlp_listen_address="127.0.0.1",
+        trace_receiver_port=4317,
+        get_trace_ingest_url=lambda: "https://localhost:4318/v1/traces",
+    )
+    server = MagicMock(start=AsyncMock(), stop=AsyncMock())
+    server.add_secure_port.return_value = cfg.trace_receiver_port
+    factory = MagicMock(return_value=server)
+    creds = MagicMock()
+    monkeypatch.setattr(grpc.aio, "server", factory)
+    monkeypatch.setattr(grpc, "ssl_server_credentials", creds)
+    monkeypatch.setattr(trace_search.TraceIndex, "cleanup", AsyncMock())
+    client = MagicMock()
+    app = SimpleNamespace(state=SimpleNamespace(tempo_ingest_client=client))
+    response = client.post.return_value.__aenter__.return_value
+    response.status = 200
+    response.headers = {}
+    response.read = AsyncMock(return_value=b"")
+    return SimpleNamespace(
+        app=app,
+        cfg=cfg,
+        server=server,
+        factory=factory,
+        client=client,
+        credentials=creds,
+        response=response,
+        lifespan=trace_proxy.trace_receiver(app.state, cfg),
+    )
+
+
+async def _send(receiver, context):
+    handler = receiver.server.add_generic_rpc_handlers.call_args.args[0][0]
+    rpc = handler.service(SimpleNamespace(method=_OTLP_EXPORT_METHOD))
+    return await rpc.unary_unary(_otlp_batch().SerializeToString(), context)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bind_result", [0, RuntimeError("address in use")])
+async def test_busy_receiver_leaves_worker_index_and_server_running(
+    receiver, caplog, bind_result
+):
+    receiver.server.add_secure_port.side_effect = [bind_result]
+    async with receiver.lifespan:
+        assert receiver.app.state.trace_index is not None
+        assert "4317" in caplog.text
+        receiver.server.start.assert_not_awaited()
+    assert receiver.app.state.trace_index is None
+
+
+@pytest.mark.asyncio
+async def test_receiver_forwards_mtls_and_drains_on_shutdown(receiver, monkeypatch):
+    insert = AsyncMock()
+    monkeypatch.setattr(trace_search, "_insert_entries", insert)
+    async with receiver.lifespan:
+        assert await _send(receiver, None) == b""
+        assert receiver.factory.call_args.kwargs["maximum_concurrent_rpcs"] == 64
+        assert ("grpc.so_reuseport", 0) in receiver.factory.call_args.kwargs["options"]
+        receiver.credentials.assert_called_once_with(
+            [(b"server.key", b"server.crt")],
+            root_certificates=b"ca.crt",
+            require_client_auth=True,
+        )
+        receiver.server.add_secure_port.assert_called_once_with(
+            "127.0.0.1:4317", receiver.credentials.return_value
+        )
+        assert (
+            receiver.client.post.call_args.kwargs["data"]
+            == _otlp_batch().SerializeToString()
+        )
+    receiver.server.stop.assert_awaited_once()
+    assert len(insert.await_args.args[0]) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status, expected",
+    [
+        (400, grpc.StatusCode.INVALID_ARGUMENT),
+        (413, grpc.StatusCode.INVALID_ARGUMENT),
+        (415, grpc.StatusCode.INVALID_ARGUMENT),
+        (403, grpc.StatusCode.PERMISSION_DENIED),
+        (503, grpc.StatusCode.UNAVAILABLE),
+        (None, grpc.StatusCode.UNAVAILABLE),
+    ],
+)
+async def test_receiver_propagates_tempo_errors(receiver, status, expected):
+    if status is None:
+        receiver.client.post.side_effect = aiohttp.ClientError()
+    else:
+        receiver.response.status = status
+    context = SimpleNamespace(abort=AsyncMock(side_effect=grpc.RpcError))
+    async with receiver.lifespan:
+        with pytest.raises(grpc.RpcError):
+            await _send(receiver, context)
+        assert context.abort.await_args.args[0] == expected
+        assert not receiver.app.state.trace_index.pending
+
+
+@pytest.mark.asyncio
+async def test_projection_error_keeps_tempo_ack(receiver, monkeypatch, caplog):
+    monkeypatch.setattr(
+        trace_search,
+        "_project",
+        MagicMock(side_effect=ValueError("private span")),
+    )
+    async with receiver.lifespan:
+        assert await _send(receiver, None) == b""
+        assert "Failed to project trace entries" in caplog.text
+        assert "private span" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stuck_writer_is_cancelled_on_shutdown(receiver, monkeypatch):
+    entered = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def hang(rows):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(trace_search, "_insert_entries", hang)
+    monkeypatch.setattr(trace_proxy, "_DRAIN_TIMEOUT", 0.01)
+    async with asyncio.timeout(2):
+        async with receiver.lifespan:
+            await _send(receiver, None)
+            await entered.wait()
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("secure", [True, False])
+async def test_external_collector_uses_its_own_channel_and_credentials(
+    receiver, monkeypatch, secure
+):
+    cfg = receiver.cfg
+    cfg.use_builtin_tempo = lambda: False
+    cfg.get_trace_ingest_url = lambda: None
+    cfg.trace_receiver_tls_dir = "/receiver"
+    cfg.trace_otlp_endpoint = "external:4317"
+    cfg.get_trace_tls_dir = lambda: "/external" if secure else None
+    cfg.trace_receiver_port = 14317
+    creds = MagicMock()
+    monkeypatch.setattr(trace_proxy, "trace_channel_credentials", creds)
+    channel = MagicMock(close=AsyncMock())
+    send = channel.unary_unary.return_value = AsyncMock(return_value=b"")
+    connect = MagicMock(return_value=channel)
+    monkeypatch.setattr(
+        grpc.aio, "secure_channel" if secure else "insecure_channel", connect
+    )
+    insert = AsyncMock()
+    monkeypatch.setattr(trace_search, "_insert_entries", insert)
+    async with receiver.lifespan:
+        receiver.server.add_secure_port.assert_called_once_with(
+            "0.0.0.0:14317", receiver.credentials.return_value
+        )
+        if secure:
+            creds.assert_called_once_with("/external")
+            connect.assert_called_once_with("external:4317", creds.return_value)
+        else:
+            creds.assert_not_called()
+            connect.assert_called_once_with("external:4317")
+        channel.unary_unary.assert_called_once_with(_OTLP_EXPORT_METHOD)
+        assert await _send(receiver, None) == b""
+        send.assert_awaited_once_with(_otlp_batch().SerializeToString(), timeout=5)
+        receiver.client.post.assert_not_called()
+        send.side_effect = grpc.aio.AioRpcError(
+            grpc.StatusCode.INVALID_ARGUMENT, None, None
+        )
+        context = SimpleNamespace(abort=AsyncMock(side_effect=grpc.RpcError))
+        with pytest.raises(grpc.RpcError):
+            await _send(receiver, context)
+        assert context.abort.await_args.args[0] == grpc.StatusCode.INVALID_ARGUMENT
+    assert sum(len(call.args[0]) for call in insert.await_args_list) == 4
+    channel.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("ids", [(7,), (7, 8)])
+def test_worker_grpc_forwarding_uses_only_authorized_uncompressed_spans(
+    ids, monkeypatch, trace_db_session
+):
+    app, http = _make_ingest_app(monkeypatch, None, _tempo_response())
+    app.state.trace_grpc_export = send = AsyncMock(return_value=b"")
+    app.state.trace_index = index = AsyncMock()
+    instance = SimpleNamespace(
+        id=7, worker_id=1, cluster_id=3, model_id=42, deleted_at=None
+    )
+    monkeypatch.setattr(
+        trace_routes.ModelInstance, "all_by_ids", AsyncMock(return_value=[instance])
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/v2/traces/otlp",
+            content=gzip.compress(_engine_trace_batch(*ids)),
+            headers={
+                "Content-Type": "application/x-protobuf",
+                "Content-Encoding": "gzip",
+            },
+        )
+    assert response.status_code == 200
+    result = ExportTraceServiceResponse.FromString(response.content)
+    assert result.partial_success.rejected_spans == len(ids) - 1
+    http.post.assert_not_called()
+    send.assert_awaited_once_with(_engine_trace_batch(7), timeout=5)
+    assert index.accept.await_args.args[0].SerializeToString() == _engine_trace_batch(7)
+
+
+@pytest.mark.asyncio
+async def test_direct_worker_api_uses_the_sibling_receiver_once(monkeypatch):
+    app = FastAPI()
+    cfg = SimpleNamespace(
+        use_trace_ingest_service=lambda: True,
+        server_trace_endpoint="127.0.0.1:4317",
+        get_trace_receiver_tls_dir=lambda: "/tls",
+    )
+    channel = MagicMock()
+    channel.__aenter__.return_value = channel
+    export = channel.unary_unary.return_value = AsyncMock(return_value=b"")
+    connect = MagicMock(return_value=channel)
+    monkeypatch.setattr(grpc.aio, "secure_channel", connect)
+    monkeypatch.setattr(trace_proxy, "trace_channel_credentials", lambda _: "mtls")
+    async with trace_proxy.trace_ingestion(app.state, cfg):
+        connect.assert_called_once_with(cfg.server_trace_endpoint, "mtls")
+        assert not hasattr(app.state, "trace_index")
+        batch = ExportTraceServiceRequest()
+        status, _, _ = await trace_proxy.forward_trace_batch(
+            app.state,
+            "https://tempo/v1/traces",
+            gzip.compress(b""),
+            batch=batch,
+            encoding="gzip",
+        )
+        assert status == 200
+        export.assert_awaited_once_with(b"", timeout=5)
+    assert app.state.trace_grpc_export is None
+    channel.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_standalone_receiver_retries_a_busy_port_without_running_a_writer(
+    receiver,
+):
+    receiver.server.add_secure_port.return_value = 0
+    async with receiver.lifespan:
+        assert receiver.app.state.trace_index is not None
+    with pytest.raises(RuntimeError, match="Cannot start the trace receiver"):
+        async with trace_proxy.trace_receiver(
+            receiver.app.state, receiver.cfg, standalone=True
+        ):
+            pytest.fail("A receiver without a listener must not report ready")
+    assert receiver.app.state.trace_index is None
+
+
+@pytest.mark.asyncio
+async def test_standalone_receiver_closes_its_own_tempo_client(receiver, monkeypatch):
+    import signal
+
+    loop = asyncio.get_running_loop()
+    receiver.cfg.get_database_url = lambda: "postgresql://db/gpustack"
+    connect = AsyncMock()
+    monkeypatch.setattr("gpustack.server.init_db.connect_db", connect)
+    monkeypatch.setattr(trace_proxy, "_tempo_http_client", lambda _: receiver.client)
+    receiver.client.close = AsyncMock()
+    install = MagicMock(side_effect=lambda sig, stop: loop.call_soon(stop))
+    remove = MagicMock()
+    monkeypatch.setattr(loop, "add_signal_handler", install)
+    monkeypatch.setattr(loop, "remove_signal_handler", remove)
+    await asyncio.wait_for(trace_proxy.serve_trace_ingest(receiver.cfg), timeout=2)
+    connect.assert_awaited_once_with(receiver.cfg.get_database_url())
+    receiver.server.start.assert_awaited_once()
+    receiver.server.stop.assert_awaited_once()
+    receiver.client.close.assert_awaited_once()
+    assert install.call_args.args[0] == signal.SIGTERM
+    remove.assert_called_once_with(signal.SIGTERM)

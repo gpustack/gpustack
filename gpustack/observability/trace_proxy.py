@@ -1,19 +1,28 @@
-"""Authenticated loopback receiver for Worker and engine OTLP traces."""
+"""Forward managed OTLP batches and index entries after successful delivery."""
 
+import asyncio
 from concurrent import futures
+from contextlib import asynccontextmanager, suppress
 import logging
 import hashlib
 import hmac
+import signal
+import ssl
 from pathlib import Path
-from typing import Callable, Mapping, Optional
+from typing import AsyncIterator, Callable, Mapping, Optional
 
+import aiohttp
 import grpc
 import httpx
+from starlette.datastructures import State
 from google.protobuf.message import DecodeError
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
+    ExportTraceServiceResponse,
 )
 
+from gpustack.api.exceptions import ServiceUnavailableException
+from gpustack.config.config import Config
 from gpustack.observability.tracing import trace_channel_credentials
 from gpustack.ssl_context import make_ssl_context
 from gpustack.utils.atomic_file import write_text_atomically
@@ -24,6 +33,7 @@ logger = logging.getLogger(__name__)
 _OTLP_EXPORT_METHOD = "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
 _MAX_MESSAGE_BYTES = 4 * 1024 * 1024
 _FORWARD_TIMEOUT_SECONDS = 5.0
+_DRAIN_TIMEOUT = 5
 _HTTP_TO_GRPC_STATUS = {
     400: grpc.StatusCode.INVALID_ARGUMENT,
     401: grpc.StatusCode.PERMISSION_DENIED,
@@ -324,3 +334,212 @@ class LocalOTLPTraceProxy:
             status_code,
             f"Server trace ingest returned {response.status_code}",
         )
+
+
+def _tempo_http_client(directory: Optional[str] = None) -> aiohttp.ClientSession:
+    context: ssl.SSLContext | bool = True
+    if directory:
+        path = Path(directory)
+        context = ssl.create_default_context(cafile=str(path / "ca.crt"))
+        context.load_cert_chain(path / "client.crt", path / "client.key")
+    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(ssl=context))
+
+
+async def serve_trace_ingest(cfg: Config) -> None:
+    """Run the supervised OTLP receiver after the API has migrated the database."""
+    from gpustack.server.init_db import connect_db
+
+    await connect_db(cfg.get_database_url())
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    loop.add_signal_handler(signal.SIGTERM, stop.set)
+    try:
+        async with trace_ingestion(State(), cfg, standalone=True):
+            await stop.wait()
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+
+
+@asynccontextmanager
+async def trace_ingestion(
+    state: State, cfg: Config, *, standalone: bool = False
+) -> AsyncIterator[None]:
+    """The HTTP client, gRPC receiver and writer must have the same owner."""
+    if not standalone and cfg.use_trace_ingest_service():
+        # Only the API server authenticates Workers and verifies workload
+        # ownership. Forward accepted spans through the same receiver as the gateway.
+        async with grpc.aio.secure_channel(
+            cfg.server_trace_endpoint,
+            trace_channel_credentials(cfg.get_trace_receiver_tls_dir()),
+        ) as channel:
+            state.trace_grpc_export = channel.unary_unary(_OTLP_EXPORT_METHOD)
+            try:
+                yield
+            finally:
+                state.trace_grpc_export = None
+        return
+
+    client = None
+    if cfg.get_trace_ingest_url():
+        client = _tempo_http_client(cfg.get_trace_tls_dir())
+        state.tempo_ingest_client = client
+    try:
+        async with trace_receiver(state, cfg, standalone=standalone):
+            yield
+    finally:
+        if client is not None:
+            state.tempo_ingest_client = None
+            await client.close()
+
+
+async def forward_trace_batch(
+    state: State,
+    ingest_url: Optional[str],
+    payload: bytes,
+    *,
+    batch: Optional[ExportTraceServiceRequest] = None,
+    encoding: str = "",
+) -> tuple[int, bytes, str]:
+    """Forward once, then index the same accepted spans for either OTLP transport."""
+    media_type = "application/x-protobuf"
+    if ingest_url and not getattr(state, "trace_grpc_export", None):
+        client = getattr(state, "tempo_ingest_client", None)
+        if client is None:
+            raise ServiceUnavailableException("Trace ingest client is unavailable")
+        headers = {"Content-Type": media_type}
+        if encoding:
+            headers["Content-Encoding"] = encoding
+        async with client.post(
+            ingest_url,
+            data=payload,
+            headers=headers,
+            allow_redirects=False,
+            timeout=aiohttp.ClientTimeout(total=_FORWARD_TIMEOUT_SECONDS),
+        ) as response:
+            body = await response.read()
+            status = response.status
+            media_type = (
+                response.headers.get("Content-Type", media_type)
+                .partition(";")[0]
+                .strip()
+                or media_type
+            )
+    else:
+        # The Worker API has already decoded and authorized any compressed input.
+        if encoding and batch is not None:
+            payload = await asyncio.to_thread(batch.SerializeToString)
+        body = await state.trace_grpc_export(payload, timeout=_FORWARD_TIMEOUT_SECONDS)
+        status = 200
+    if 200 <= status < 300:
+        result = ExportTraceServiceResponse.FromString(body)
+        index = getattr(state, "trace_index", None)
+        if index is not None:
+            await index.accept(batch if batch is not None else payload, result)
+    return status, body, media_type
+
+
+def _bind_trace_receiver(cfg: Config, export: Callable) -> Optional[grpc.aio.Server]:
+    from gpustack.observability.tempo import prepare_tempo_credentials
+
+    tls = Path(cfg.get_trace_receiver_tls_dir())
+    host = cfg.builtin_tempo_otlp_listen_address
+    if not cfg.use_builtin_tempo():
+        # Only Helm accepts connections from a separate gateway pod.
+        host = "0.0.0.0" if cfg.trace_receiver_tls_dir else "127.0.0.1"
+        if not cfg.trace_receiver_tls_dir:
+            prepare_tempo_credentials(tls, host)
+    credentials = grpc.ssl_server_credentials(
+        [((tls / "server.key").read_bytes(), (tls / "server.crt").read_bytes())],
+        root_certificates=(tls / "ca.crt").read_bytes(),
+        require_client_auth=True,
+    )
+    if ":" in host:
+        host = f"[{host}]"
+    server = grpc.aio.server(
+        maximum_concurrent_rpcs=64, options=[("grpc.so_reuseport", 0)]
+    )
+    server.add_generic_rpc_handlers((_RawOTLPTraceHandler(export),))
+    address = f"{host}:{cfg.trace_receiver_port}"
+    try:
+        bound_port = server.add_secure_port(address, credentials)
+    except RuntimeError:
+        bound_port = 0
+    if not bound_port:
+        logger.warning(
+            "Cannot bind OTLP receiver at %s. Trace collection is unavailable.",
+            address,
+        )
+        return None
+    return server
+
+
+@asynccontextmanager
+async def trace_receiver(
+    state: State, cfg: Config, *, standalone: bool = False
+) -> AsyncIterator[None]:
+    """Use one index for managed traces, regardless of the upstream receiver."""
+    if not cfg.use_trace_index():
+        yield
+        return
+
+    from gpustack.observability.trace_search import TraceIndex
+
+    ingest_url = cfg.get_trace_ingest_url()
+
+    async def export(payload: bytes, context: grpc.aio.ServicerContext) -> bytes:
+        try:
+            status, body, _ = await forward_trace_batch(state, ingest_url, payload)
+        except grpc.aio.AioRpcError as exc:
+            await context.abort(exc.code(), "Trace receiver rejected export")
+        except (
+            aiohttp.ClientError,
+            asyncio.TimeoutError,
+            DecodeError,
+            ServiceUnavailableException,
+        ):
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "Tempo export failed")
+        if not 200 <= status < 300:
+            code = _HTTP_TO_GRPC_STATUS.get(status, grpc.StatusCode.UNAVAILABLE)
+            if status == 413:
+                code = grpc.StatusCode.INVALID_ARGUMENT
+            await context.abort(code, f"Tempo returned {status}")
+        return body
+
+    server = _bind_trace_receiver(cfg, export)
+    if standalone and server is None:
+        # Let s6 retry without interrupting the API or usage accounting.
+        raise RuntimeError("Cannot start the trace receiver")
+    index = TraceIndex()
+    state.trace_index = index
+    writer = asyncio.create_task(index.run())
+    cleanup = asyncio.create_task(index.cleanup())
+    channel = None
+    try:
+        if not ingest_url:
+            upstream_tls = cfg.get_trace_tls_dir()
+            channel = (
+                grpc.aio.secure_channel(
+                    cfg.trace_otlp_endpoint, trace_channel_credentials(upstream_tls)
+                )
+                if upstream_tls
+                else grpc.aio.insecure_channel(cfg.trace_otlp_endpoint)
+            )
+            state.trace_grpc_export = channel.unary_unary(_OTLP_EXPORT_METHOD)
+        if server is not None:
+            await server.start()
+        yield
+    finally:
+        if server is not None:
+            await server.stop(grace=5)
+        if channel is not None:
+            state.trace_grpc_export = None
+            await channel.close()
+        state.trace_index = None
+        index.stopped.set()
+        cleanup.cancel()
+        with suppress(asyncio.CancelledError):
+            await cleanup
+        try:
+            await asyncio.wait_for(writer, timeout=_DRAIN_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.warning("Timed out flushing the trace index during shutdown")
