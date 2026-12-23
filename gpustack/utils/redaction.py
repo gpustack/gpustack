@@ -108,6 +108,10 @@ def _is_credential_query_field(field: re.Match[str], secrets: Tuple[str, ...]) -
         name.lower() in _SIGNED_QUERY_NAMES
         or _is_credential_name(name)
         or _contains_embedded_credential(value)
+        or (
+            value.lstrip().startswith(("{", "["))
+            and _redact_json(value, secrets) != value
+        )
         or redact_url_credentials(value) != value
         or _mask_known_values(value, secrets) != value
     )
@@ -365,13 +369,29 @@ def _is_credential_env_name(key: str) -> bool:
     )
 
 
+# Reserved settings stay hidden in exports, but their values are common in argv.
+_RUNTIME_SETTINGS = {
+    "GPUSTACK_MODEL_RUNTIME_UID",
+    "GPUSTACK_MODEL_RUNTIME_GID",
+    "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB",
+    "GPUSTACK_HOST_IPC",
+    "GPUSTACK_DISABLE_ENGINE_TRACING",
+    "GPUSTACK_DISABLE_METRICS",
+    "GPUSTACK_ENABLE_CUDA_MINOR_VERSION_COMPATIBILITY",
+    "GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED",
+    "GPUSTACK_SKIP_MODEL_EVALUATION",
+}
+
+
 def credential_env_values(*envs: Dict[str, Any]) -> Tuple[str, ...]:
     """Find explicit credential values that can also appear under other names."""
     values = {
         value
         for env in envs
         for key, value in env.items()
-        if isinstance(value, str) and _is_credential_env_name(key)
+        if isinstance(value, str)
+        and key not in _RUNTIME_SETTINGS
+        and _is_credential_env_name(key)
     }
     return tuple(sorted(values - {"", _MASK, "[redacted]"}, key=len, reverse=True))
 

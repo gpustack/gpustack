@@ -1,9 +1,15 @@
 import json
+from urllib.parse import quote_plus
 
 import pytest
 
 from gpustack.utils.command import find_bool_parameter, flatten_to_argv
-from gpustack.utils.redaction import mask_env_values, redact_parameters, redact_text
+from gpustack.utils.redaction import (
+    credential_env_values,
+    mask_env_values,
+    redact_parameters,
+    redact_text,
+)
 
 _MASK = "••••••"
 
@@ -470,3 +476,33 @@ def test_redact_text_masks_inline_credential_flags(option):
     flag = option.split("=", 1)[0]
     assert redact_text(command) == f"client {flag}={_MASK} --port 8000"
     assert redact_text(command, keep_keys=False) == "client [redacted] --port 8000"
+
+
+@pytest.mark.parametrize(
+    "config", ['{"proxyPassword":"opaque"}', r'[{"proxy\u0050assword":"opaque"}]']
+)
+def test_encoded_query_json_is_screened_in_arguments_and_environment(config):
+    public = quote_plus('{"mode":"fast"}')
+    url = f"https://host/?config={quote_plus(config)}&public={public}"
+
+    assert flatten_to_argv(redact_parameters([f"--url={url}"])) == [
+        f"--url=https://host/?config={_MASK}&public={public}"
+    ]
+    assert mask_env_values({"URL": url}) == {"URL": _MASK}
+    safe = f"https://host/?public={public}"
+    assert mask_env_values({"URL": safe}) == {"URL": safe}
+
+
+def test_runtime_settings_do_not_mask_unrelated_launch_values():
+    env = {
+        "GPUSTACK_MODEL_RUNTIME_UID": "0",
+        "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB": "1",
+        "GPUSTACK_API_TOKEN": "2",
+    }
+    args = ["--host=0.0.0.0", "--tensor-parallel-size=1"]
+    assert redact_parameters(args, credential_env_values(env)) == args
+    assert mask_env_values({**env, "COPY": "2", "PORT": "1000"}) == {
+        **dict.fromkeys(env, _MASK),
+        "COPY": _MASK,
+        "PORT": "1000",
+    }
