@@ -24,6 +24,7 @@ import json
 import logging
 import socket
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlsplit, urlunsplit
@@ -678,7 +679,7 @@ async def discover_tools(
         cached = await _cache_get(key)
         if cached is not None:
             return cached
-    async with await _cache_lock_for(key):
+    async with _cache_lock(key):
         if use_cache:
             cached = await _cache_get(key)
             if cached is not None:
@@ -728,8 +729,21 @@ async def _discover(
 
 
 _cache: Dict[str, Tuple[float, McpDiscoveryResult]] = {}
-_cache_locks: Dict[str, asyncio.Lock] = {}
+_cache_locks: Dict[str, "_CacheLock"] = {}
 _cache_guard = asyncio.Lock()
+
+
+@dataclass
+class _CacheLock:
+    """A per-key lock with a count of the callers holding or waiting on it.
+
+    The count is what makes retiring the entry safe: an entry is removed only
+    when nobody references it, so a waiter can never be handed a lock that
+    another caller has just replaced.
+    """
+
+    lock: asyncio.Lock
+    users: int = 0
 
 
 def _cache_key(
@@ -759,20 +773,53 @@ def _cache_key(
 async def _cache_get(key: str) -> Optional[McpDiscoveryResult]:
     async with _cache_guard:
         entry = _cache.get(key)
+        if entry is not None:
+            stored_at, result = entry
+            if (
+                time.monotonic() - stored_at
+                >= envs.MCP_TOOLS_DISCOVER_CACHE_TTL_SECONDS
+            ):
+                _cache.pop(key, None)
+                entry = None
     if entry is None:
         return None
-    stored_at, result = entry
-    if time.monotonic() - stored_at >= envs.MCP_TOOLS_DISCOVER_CACHE_TTL_SECONDS:
-        async with _cache_guard:
-            _cache.pop(key, None)
-        return None
-    return result
+    return entry[1]
 
 
 def _cache_set(key: str, result: McpDiscoveryResult) -> None:
-    _cache[key] = (time.monotonic(), result)
+    """Store one entry, dropping expired and least-recently-used ones first.
+
+    Size and age are bounded together: an entry past its TTL is retired on the
+    next write even if nobody reads its key again, and the entry count is held
+    at the configured maximum by evicting the oldest ``stored_at``.
+    """
+    now = time.monotonic()
+    ttl = envs.MCP_TOOLS_DISCOVER_CACHE_TTL_SECONDS
+    for cached_key, (stored_at, _) in list(_cache.items()):
+        if now - stored_at >= ttl:
+            _cache.pop(cached_key, None)
+    _cache[key] = (now, result)
+    max_entries = max(0, envs.MCP_TOOLS_DISCOVER_CACHE_MAX_ENTRIES)
+    while len(_cache) > max_entries:
+        oldest = min(_cache, key=lambda cached_key: _cache[cached_key][0])
+        _cache.pop(oldest, None)
 
 
-async def _cache_lock_for(key: str) -> asyncio.Lock:
+@asynccontextmanager
+async def _cache_lock(key: str):
+    """Serialize discovery for one key, and retire the lock when unused."""
     async with _cache_guard:
-        return _cache_locks.setdefault(key, asyncio.Lock())
+        entry = _cache_locks.get(key)
+        if entry is None:
+            entry = _CacheLock(asyncio.Lock())
+            _cache_locks[key] = entry
+        entry.users += 1
+        lock = entry.lock
+    try:
+        async with lock:
+            yield
+    finally:
+        async with _cache_guard:
+            entry.users -= 1
+            if entry.users == 0 and _cache_locks.get(key) is entry:
+                _cache_locks.pop(key, None)

@@ -309,3 +309,68 @@ async def test_the_whole_discovery_pass_is_bounded_by_one_deadline(monkeypatch):
         )
 
     assert asyncio.get_running_loop().time() - started < 0.5
+
+
+@pytest.fixture
+def cache_state(monkeypatch):
+    """Give each test its own cache and loop-bound guard."""
+    monkeypatch.setattr(mcp_client, "_cache", {})
+    monkeypatch.setattr(mcp_client, "_cache_locks", {})
+    monkeypatch.setattr(mcp_client, "_cache_guard", asyncio.Lock())
+    yield
+
+
+def test_the_cache_drops_expired_and_oldest_entries(monkeypatch, cache_state):
+    monkeypatch.setattr(envs, "MCP_TOOLS_DISCOVER_CACHE_TTL_SECONDS", 60)
+    monkeypatch.setattr(envs, "MCP_TOOLS_DISCOVER_CACHE_MAX_ENTRIES", 2)
+
+    mcp_client._cache_set("a", mcp_client.McpDiscoveryResult())
+    mcp_client._cache_set("b", mcp_client.McpDiscoveryResult())
+    mcp_client._cache_set("c", mcp_client.McpDiscoveryResult())
+
+    assert set(mcp_client._cache) == {"b", "c"}
+
+
+@pytest.mark.asyncio
+async def test_an_expired_entry_is_not_returned(monkeypatch, cache_state):
+    monkeypatch.setattr(envs, "MCP_TOOLS_DISCOVER_CACHE_TTL_SECONDS", 0)
+
+    mcp_client._cache_set("a", mcp_client.McpDiscoveryResult())
+
+    assert await mcp_client._cache_get("a") is None
+    assert "a" not in mcp_client._cache
+
+
+@pytest.mark.asyncio
+async def test_the_lock_table_retires_an_unused_entry(cache_state):
+    async with mcp_client._cache_lock("k"):
+        assert "k" in mcp_client._cache_locks
+
+    assert "k" not in mcp_client._cache_locks
+
+
+@pytest.mark.asyncio
+async def test_concurrent_discoveries_share_one_lock(cache_state):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    seen = []
+
+    async def worker():
+        async with mcp_client._cache_lock("k"):
+            seen.append(mcp_client._cache_locks["k"])
+            entered.set()
+            await release.wait()
+
+    first = asyncio.create_task(worker())
+    await entered.wait()
+    second = asyncio.create_task(worker())
+    await asyncio.sleep(0)
+
+    # The second caller queues on the same entry rather than replacing it.
+    assert len(mcp_client._cache_locks) == 1
+    release.set()
+    await asyncio.gather(first, second)
+
+    assert len(seen) == 2
+    assert seen[0] is seen[1]
+    assert "k" not in mcp_client._cache_locks
