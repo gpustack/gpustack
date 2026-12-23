@@ -5,6 +5,58 @@ Use lowercase for the path and preserve the repository ID's original spelling
 in model metadata. Run the commands below from the GPUStack repository root
 with [uv](https://docs.astral.sh/uv/) and Make installed.
 
+## Contribute an exported recipe
+
+1. In **Model Catalog → Recipes**, select the configurations you want to share
+   and click **Export YAML**. **Contribute Recipe** opens a guide and a link to
+   the [recipe issue form](https://github.com/gpustack/gpustack/issues/new?template=6_recipe.yml).
+2. Review the entire export before posting. Remove credentials, internal
+   addresses, local paths and private model names. Check environment variables,
+   launch arguments, feature settings and any role-specific configuration.
+   Use public model repositories. GitHub issues and attachments are public.
+3. Paste the complete YAML into **Recipe YAML**, including `schema_version`
+   and `recipes`. You can share several configurations in one issue.
+   Hardware details, test results, screenshots and tuning notes are optional.
+4. Choose whether GPUStack may display your GitHub username, confirm that the
+   submission can be shared publicly and submit the issue. Declining credit
+   hides the username and contribution link in GPUStack. The GitHub issue
+   and its author remain public.
+
+The template sets the **Enhancement** issue type and the `recipe` label.
+The workflow checks the export and consent after submission. If validation
+fails, follow the bot's guidance and edit the original issue to retry. A valid
+submission gets one draft PR. Later edits do not overwrite the review branch.
+If the draft is closed without merging, open a new recipe issue for revisions
+and reference the original issue.
+
+### Review a submission
+
+The draft stores the export under `document` in
+`recipes/staging/issue-<number>.json`. Staged files do not enter the catalog.
+Review the hardware, test results and additional notes on the issue. Confirm
+the public checkpoint and check the launch settings for private or
+environment-specific values. Convert each accepted configuration into a
+maintained profile using the steps below. Multi-worker and disaggregated
+exports can be reviewed without flattening their topology into a single
+worker profile.
+
+Copy the staged issue number (e.g. `issue: 1234`) into each contributed
+profile. Check the latest **Credit in GPUStack** answer on the issue before
+publishing, since later edits do not update the draft automatically.
+
+- **Yes** — copy the staged `contributor` (e.g. `contributor: octocat`).
+  Verify the login against the issue author. The username links to the issue.
+  A reviewed public HTTP(S) `contribution_url` can override that destination.
+- **No** or missing — keep only `issue`. Do not add `contributor` or
+  `contribution_url`. GPUStack displays **Community** without a name or link.
+
+For direct PRs, include `contributor` only with permission. Without an issue
+or a contribution URL, the username links to the GitHub profile. Omit all
+three fields for GPUStack-maintained defaults.
+
+Remove the staged file and rebuild the packaged recipes before marking the PR ready.
+Accepted recipes ship with the next recipe update.
+
 ## Add hardware to an existing checkpoint
 
 Find the exact weight repository in the Model Catalog or the

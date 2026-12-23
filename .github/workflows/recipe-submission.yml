@@ -1,0 +1,156 @@
+name: Review a community recipe
+
+on:
+  issues:
+    types: [opened, edited, labeled, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recipe-submission-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  submit:
+    if: >-
+      github.event.issue.state == 'open' &&
+      contains(github.event.issue.labels.*.name, 'recipe') &&
+      (!github.event.issue.type || github.event.issue.type.name == 'Enhancement') &&
+      (startsWith(github.event.issue.title, '[Recipe]') ||
+       contains(github.event.issue.body, '### Recipe YAML'))
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ISSUE: ${{ github.event.issue.number }}
+      BRANCH: recipe-submissions/issue-${{ github.event.issue.number }}
+      # One review branch per issue, even after the draft is closed.
+      PR_STATE: |
+        .[0] | if . == null then "new" elif .merged_at then "merged" else .state end
+      # Comments and reactions can update the issue without changing the submission.
+      CURRENT_SUBMISSION: |
+        .state == "open" and .body == $event[0].issue.body and
+        any(.labels[]; (.name | ascii_downcase) == "recipe") and
+        (.type == null or .type.name == "Enhancement") and
+        ((.title | ascii_downcase | startswith("[recipe]")) or
+         (.body // "" | ascii_downcase | contains("### recipe yaml")))
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Skip issues already submitted for review
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          state=$(gh api -X GET 'repos/{owner}/{repo}/pulls' \
+            -f "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" -f state=all -f per_page=1 --jq "$PR_STATE")
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@v5
+        if: steps.check.outputs.state == 'new'
+        with:
+          python-version: '3.12'
+      - name: Cache uv dependencies
+        if: steps.check.outputs.state == 'new'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-3.12-${{ hashFiles('**/uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-3.12-
+      - name: Install the recipe validators
+        if: steps.check.outputs.state == 'new'
+        run: |
+          command -v uv >/dev/null 2>&1 || python -m pip install uv
+          uv sync --locked --no-dev
+      - name: Validate the export without repository credentials
+        id: validate
+        if: steps.check.outputs.state == 'new'
+        run: |
+          set -euo pipefail
+          jq '.issue' "$GITHUB_EVENT_PATH" | .venv/bin/python -m hack.recipe_submission
+
+      - name: Open one draft for the issue
+        id: stage
+        if: steps.check.outputs.state == 'new'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          current=$(gh api "repos/{owner}/{repo}/issues/$ISSUE" |
+            jq --slurpfile event "$GITHUB_EVENT_PATH" "$CURRENT_SUBMISSION")
+          if [[ "$current" != true ]]; then
+            exit 0
+          fi
+
+          file="recipes/staging/issue-$ISSUE.json"
+          gh auth setup-git
+          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null; then
+            # Check the entire proposed PR, including commits below its tip.
+            git fetch --no-tags --unshallow origin "refs/heads/$BRANCH"
+            if [[ "$(git diff --name-only HEAD...FETCH_HEAD)" != "$file" ]] ||
+               ! git show "FETCH_HEAD:$file" | cmp -s - "$file"; then
+              echo 'conflict=true' >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git switch -c "$BRANCH"
+            git add -- "$file"
+            git commit -m "feat(recipes): stage community submission from issue #$ISSUE"
+            git push origin "HEAD:refs/heads/$BRANCH"
+          fi
+          credit="Show Community only. Keep the issue number and omit contributor and contribution_url."
+          if jq -e '.credit' "$file" >/dev/null; then
+            credit="Credit @$(jq -r '.contributor' "$file") in GPUStack. Keep the contributor and issue number."
+          fi
+          gh pr create --draft --base main --head "$BRANCH" \
+            --title "feat(recipes): review community recipe from issue #$ISSUE" \
+            --body "See #$ISSUE for the exported configurations, hardware, test results and notes.
+
+          $credit
+
+          Check the staged document for private details, hardware compatibility and reproducibility. Treat any reported results as community measurements.
+
+          Before marking ready, convert the staged configurations into maintained profiles following [the contribution guide](https://github.com/gpustack/gpustack/blob/main/recipes/CONTRIBUTING.md). Verify the latest credit preference on the issue, remove the staging file and run make build-recipes."
+
+      - name: Report submission failures or a closed review
+        if: failure() || steps.check.outputs.state == 'closed'
+        env:
+          REVIEW_STATE: ${{ steps.check.outputs.state }}
+          GH_TOKEN: ${{ github.token }}
+          FEEDBACK: ${{ steps.validate.outputs.feedback }}
+          CONFLICT: ${{ steps.stage.outputs.conflict }}
+        run: |
+          set -euo pipefail
+          current=$(gh api "repos/{owner}/{repo}/issues/$ISSUE" |
+            jq --slurpfile event "$GITHUB_EVENT_PATH" "$CURRENT_SUBMISSION")
+          if [[ "$current" != true ]]; then
+            exit 0
+          fi
+          if [[ "$REVIEW_STATE" == closed ]]; then
+            text="The pull request for this issue was closed without merging. To submit a revised recipe, [open a new recipe issue]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/issues/new?template=6_recipe.yml) and reference #$ISSUE."
+          elif [[ "$CONFLICT" == true ]]; then
+            text="The review branch already contains different changes. A maintainer needs to check the branch and rerun the workflow. Your submission has not overwritten any work."
+          elif [[ -n "$FEEDBACK" ]]; then
+            text="$FEEDBACK Please edit the original issue to retry."
+          else
+            text="GPUStack could not process this submission. A maintainer can check the [workflow run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) and retry."
+          fi
+          body="<!-- recipe-validation -->
+          Thanks for contributing a recipe! $text"
+          # Update only the recipe validator's own comment on repeated edits.
+          comments="repos/{owner}/{repo}/issues/$ISSUE/comments"
+          previous=$(gh api --paginate "$comments" --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- recipe-validation -->"))) | .id' | tail -1)
+          if [[ -n "$previous" ]]; then
+            gh api --silent -X PATCH "repos/{owner}/{repo}/issues/comments/$previous" -f body="$body"
+          else
+            gh api --silent "$comments" -f body="$body"
+          fi
