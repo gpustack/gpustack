@@ -295,3 +295,70 @@ def test_the_access_log_keeps_a_record_whose_status_it_cannot_read(args):
         assert FailedRequestAccessFilter().filter(record) is True
     finally:
         root.setLevel(original)
+
+
+@pytest.mark.asyncio
+async def test_a_mid_body_disconnect_is_logged(ingest, caplog):
+    """Uvicorn emits no access record when the client disappears before the
+    response starts, so the receive wrapper is the only trace of that POST."""
+    token = ingest.app.state.server_config.get_derived_gateway_token()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v2/usage/gateway-metrics",
+        "raw_path": b"/v2/usage/gateway-metrics",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"content-length", b"100"),
+            (GATEWAY_AUTH_TOKEN_HEADER.lower().encode(), token.encode()),
+        ],
+        "client": ("127.0.0.1", 12345),
+        "server": ("ingest", 80),
+    }
+    messages = iter(
+        [
+            {"type": "http.request", "body": b'{"model":', "more_body": True},
+            {"type": "http.disconnect"},
+        ]
+    )
+
+    async def receive():
+        return next(messages)
+
+    async def send(message):
+        pass
+
+    with caplog.at_level(logging.INFO):
+        try:
+            await ingest.app(scope, receive, send)
+        except Exception:
+            # Starlette raises ClientDisconnect out of body parsing; the
+            # disconnect is logged before that.
+            pass
+
+    assert "client disconnected before the request body completed" in caplog.text
+    assert (
+        "POST /v2/usage/gateway-metrics from 127.0.0.1:12345 after 9 body byte(s)"
+        in caplog.text
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_complete_request_does_not_log_a_disconnect(ingest, caplog):
+    token = ingest.app.state.server_config.get_derived_gateway_token()
+
+    async with ingest.client() as client:
+        with caplog.at_level(logging.INFO):
+            response = await client.post(
+                "/v2/usage/gateway-metrics",
+                json=[_REPORT],
+                headers={GATEWAY_AUTH_TOKEN_HEADER: token},
+            )
+
+    assert response.status_code == 200
+    assert "client disconnected before the request body completed" not in caplog.text

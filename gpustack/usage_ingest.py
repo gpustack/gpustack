@@ -6,6 +6,7 @@ from typing import AsyncIterator
 
 import uvicorn
 from fastapi import Depends, FastAPI
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from gpustack.api import exceptions
 from gpustack.api.auth import gateway_token_auth
@@ -48,6 +49,51 @@ class FailedRequestAccessFilter(logging.Filter):
             record.args[-1] if isinstance(record.args, tuple) and record.args else None
         )
         return not isinstance(status, int) or status >= 400
+
+
+def _log_client_disconnect(scope: Scope, received: int) -> None:
+    """Record a request whose body stopped arriving before it completed."""
+    client = scope.get("client")
+    client_str = f"{client[0]}:{client[1]}" if client else "unknown"
+    logger.info(
+        "Usage ingest client disconnected before the request body completed: "
+        "%s %s from %s after %d body byte(s).",
+        scope.get("method", "?"),
+        scope.get("path", "?"),
+        client_str,
+        received,
+    )
+
+
+class DisconnectLoggingMiddleware:
+    """Log a request whose body was cut off before it completed.
+
+    Uvicorn writes its access-log line when the response starts, and its
+    ``send()`` returns early once the client is gone, so a POST that
+    disconnects while its body is still arriving leaves no access record. This
+    wrapper counts the body bytes received and logs the disconnect itself,
+    which is the only trace of that report.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        received = 0
+
+        async def logged_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+            elif message["type"] == "http.disconnect":
+                _log_client_disconnect(scope, received)
+            return message
+
+        await self.app(scope, logged_receive, send)
 
 
 # One budget for the whole drain at shutdown, shared by the wait for an
@@ -157,6 +203,7 @@ def create_usage_ingest_app(cfg: Config) -> FastAPI:
         redoc_url=None,
         openapi_url=None,
     )
+    app.add_middleware(DisconnectLoggingMiddleware)
     app.state.server_config = cfg
     exceptions.register_handlers(app)
     app.include_router(gateway_metrics_router, prefix="/v2/usage")

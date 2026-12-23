@@ -15,7 +15,9 @@ import json
 import threading
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -76,7 +78,9 @@ def _jsonl(path):
 
 
 async def _wait_for_spill_writer():
-    await mc.wait_for_spill_writer()
+    queue = mc._spill_pending
+    if queue is not None:
+        await asyncio.wait_for(queue.join(), timeout=5)
 
 
 @pytest.fixture(autouse=True)
@@ -94,6 +98,7 @@ def reset_state():
     mc._spill_writer_task = None
     mc._spill_pending_rows = 0
     mc._spill_writing = False
+    mc._spill_writing_batch = None
     mc._SPILL_OVERFLOW_THROTTLE.reset()
     mc._SPILL_WRITE_FAILURE_THROTTLE.reset()
     mc._SPILL_REPLAY_FAILURE_THROTTLE.reset()
@@ -112,6 +117,7 @@ def reset_state():
     mc._spill_writer_task = None
     mc._spill_pending_rows = 0
     mc._spill_writing = False
+    mc._spill_writing_batch = None
 
 
 @pytest_asyncio.fixture
@@ -519,17 +525,18 @@ async def test_a_new_spill_does_not_inherit_an_orphan_offset(
 ):
     (spill_dir / "spill-1.jsonl.offset").write_text("999")
     assert mc.configure_usage_details_spill(str(spill_dir.parents[1]), "test") is True
-    assert mc._spill_next_seq == 1
+    # The deleted sidecar still reserves its sequence for this run.
+    assert mc._spill_next_seq == 2
 
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
     await accumulate_gateway_metrics([_metric(REQUEST_ID)])
     await accumulate_gateway_metrics([_metric(OTHER_REQUEST_ID)])
     await _wait_for_spill_writer()
-    assert _spill_path(spill_dir, 1).exists()
+    assert _spill_path(spill_dir, 2).exists()
 
     # A restart must not read the leftover sidecar as "this file is consumed".
     assert mc.configure_usage_details_spill(str(spill_dir.parents[1]), "test") is True
-    assert [spill_file.seq for spill_file in mc._spill_files] == [1]
+    assert [spill_file.seq for spill_file in mc._spill_files] == [2]
     assert mc._spill_files[0].offset == 0
 
     await flush_gateway_metrics()
@@ -762,7 +769,7 @@ async def test_a_cancelled_request_does_not_lose_the_spill_write(
     assert gateway_details_request_ids == {REQUEST_ID, OTHER_REQUEST_ID}
 
     release.set()
-    await mc.wait_for_spill_writer()
+    await _wait_for_spill_writer()
 
     assert _spill_path(spill_dir, 1).exists()
     assert gateway_details_request_ids == {OTHER_REQUEST_ID}
@@ -801,8 +808,111 @@ async def test_a_full_spill_backlog_drops_the_batch_and_releases_ids(
     assert gateway_details_request_ids == {REQUEST_ID, "c" * 36}
 
     release.set()
-    await mc.wait_for_spill_writer()
+    await _wait_for_spill_writer()
 
     assert _spill_path(spill_dir, 1).exists()
     assert gateway_details_request_ids == {"c" * 36}
     assert mc._spill_pending_rows == 0
+
+
+@pytest.mark.asyncio
+async def test_stop_timeout_releases_the_queued_spill_ids(spill_dir, monkeypatch):
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+    started = threading.Event()
+    release = threading.Event()
+    real = mc._spill_dropped_details
+
+    def blocked_write(dropped):
+        started.set()
+        release.wait(timeout=5)
+        return real(dropped)
+
+    monkeypatch.setattr(mc, "_spill_dropped_details", blocked_write)
+
+    await accumulate_gateway_metrics([_metric(REQUEST_ID), _metric(OTHER_REQUEST_ID)])
+    while not started.is_set():
+        await asyncio.sleep(0)
+    # Queue a second batch behind the blocked write.
+    await accumulate_gateway_metrics([_metric("c" * 36)])
+    assert mc._spill_pending_rows == 2
+    assert gateway_details_request_ids == {REQUEST_ID, OTHER_REQUEST_ID, "c" * 36}
+
+    await mc.stop_usage_details_spill_writer(timeout=0.01)
+
+    # The in-flight and queued batches are released; the buffered row remains.
+    assert gateway_details_request_ids == {"c" * 36}
+    assert mc._spill_pending_rows == 0
+    assert mc._spill_writing is False
+    release.set()
+
+
+@pytest.mark.asyncio
+async def test_start_releases_ids_left_by_a_dead_writer(spill_dir):
+    queue = asyncio.Queue()
+    queue.put_nowait([_metric(REQUEST_ID)])
+    mc._spill_pending = queue
+    mc._spill_pending_rows = 1
+    mc._spill_writing_batch = [_metric(OTHER_REQUEST_ID)]
+    gateway_details_request_ids.update({REQUEST_ID, OTHER_REQUEST_ID})
+    mc._spill_writer_task = None
+
+    await mc.start_usage_details_spill_writer()
+
+    assert gateway_details_request_ids == set()
+    assert mc._spill_pending_rows == 0
+    assert mc._spill_writing_batch is None
+    await mc.stop_usage_details_spill_writer()
+
+
+@pytest.mark.asyncio
+async def test_an_undeletable_orphan_sidecar_reserves_its_sequence(
+    spill_dir, db, monkeypatch
+):
+    sidecar = spill_dir / "spill-1.jsonl.offset"
+    sidecar.write_text("999")
+    real_unlink = Path.unlink
+
+    def stubborn_unlink(self, *args, **kwargs):
+        if self.name == "spill-1.jsonl.offset":
+            raise OSError(1, "permission denied")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", stubborn_unlink)
+
+    assert mc.configure_usage_details_spill(str(spill_dir.parents[1]), "test") is True
+    assert sidecar.exists()
+    assert mc._spill_next_seq == 2
+
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+    await accumulate_gateway_metrics([_metric(REQUEST_ID)])
+    await accumulate_gateway_metrics([_metric(OTHER_REQUEST_ID)])
+    await _wait_for_spill_writer()
+
+    assert _spill_path(spill_dir, 2).exists()
+    assert not _spill_path(spill_dir, 1).exists()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_flush_does_not_attempt_spill_replay(spill_dir, db, monkeypatch):
+    path = _write_spill_file(spill_dir, 1, [_metric(REQUEST_ID)])
+    mc._spill_files = [mc._SpillFile(seq=1, path=path, size=path.stat().st_size)]
+    await accumulate_gateway_metrics([_metric(OTHER_REQUEST_ID)])
+
+    async def failing_store(rollups, details):
+        raise RuntimeError("database is down")
+
+    monkeypatch.setattr(mc, "store_usage_metrics", failing_store)
+    replay = AsyncMock()
+    monkeypatch.setattr(mc, "replay_usage_details_spill", replay)
+
+    await flush_gateway_metrics()
+
+    replay.assert_not_awaited()
+    assert [metric.request_id for metric in gateway_details_buffer] == [
+        OTHER_REQUEST_ID
+    ]
+
+    monkeypatch.setattr(mc, "store_usage_metrics", AsyncMock())
+    await flush_gateway_metrics()
+
+    replay.assert_awaited_once()

@@ -119,6 +119,7 @@ _missing_route_id_suppressed: int = 0
 _SPILL_DIR_NAME = "usage-details-spill"
 _SPILL_FILE_RE = re.compile(r"^spill-(\d+)\.jsonl$")
 _SPILL_TMP_SUFFIX = ".jsonl.tmp"
+_SPILL_TMP_RE = re.compile(r"^spill-(\d+)\.jsonl\.tmp$")
 _SPILL_OFFSET_SUFFIX = ".offset"
 _SPILL_OFFSET_RE = re.compile(r"^spill-(\d+)\.jsonl\.offset$")
 
@@ -192,6 +193,7 @@ _spill_pending: Optional[asyncio.Queue] = None
 _spill_writer_task: Optional[asyncio.Task] = None
 _spill_pending_rows: int = 0
 _spill_writing: bool = False
+_spill_writing_batch: Optional[List["ModelUsageMetrics"]] = None
 _SPILL_WRITER_STOP_SECONDS = 1.0
 
 
@@ -873,10 +875,13 @@ async def start_usage_details_spill_writer() -> None:
 
     The writer is owned by the collector, not by any request: it is created
     with the flush loop and lazily by the first overflow, and it survives the
-    coroutine that enqueued a batch. A task left on a previous event loop is
-    abandoned; tests and a reconfigured process start a fresh one.
+    coroutine that enqueued a batch. A task left on a previous event loop, or
+    one that stopped with batches still owned, has those ids released before
+    the fresh queue replaces it, so an abandoned writer cannot leave ids
+    registered forever.
     """
     global _spill_pending, _spill_writer_task, _spill_pending_rows, _spill_writing
+    global _spill_writing_batch
     if _usage_details_spill_dir is None:
         return
     if (
@@ -885,9 +890,11 @@ async def start_usage_details_spill_writer() -> None:
         and _spill_writer_task.get_loop() is asyncio.get_running_loop()
     ):
         return
+    await _abandon_spill_pending()
     _spill_pending = asyncio.Queue()
     _spill_pending_rows = 0
     _spill_writing = False
+    _spill_writing_batch = None
     _spill_writer_task = asyncio.create_task(_spill_writer_loop(_spill_pending))
 
 
@@ -896,21 +903,30 @@ async def stop_usage_details_spill_writer(
 ) -> None:
     """Drain the pending spill writes and stop the writer.
 
-    Bounded so a slow disk cannot hold shutdown open; on timeout the writer is
-    cancelled and whatever was still pending is lost, as the process is
-    exiting anyway.
+    Bounded so a slow disk cannot hold shutdown open. On timeout or
+    cancellation the writer is cancelled and the batches it still owns are
+    released here: the writer's own ``finally`` may be interrupted before it
+    gets there, and an id left registered would block that request for the
+    life of the process.
     """
     global _spill_writer_task
     task = _spill_writer_task
+    queue = _spill_pending
     if task is None or task.done():
+        await _abandon_spill_pending()
         return
-    if _spill_pending is not None:
-        _spill_pending.put_nowait(None)
+    if queue is not None:
+        queue.put_nowait(None)
     try:
-        await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        if queue is not None:
+            await asyncio.wait_for(queue.join(), timeout=timeout)
+            await asyncio.gather(task, return_exceptions=True)
+        else:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
     except asyncio.TimeoutError:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+        await _abandon_spill_pending()
         logger.error(
             "Usage-details spill writer did not finish within %.1fs; " "abandoning it.",
             timeout,
@@ -918,18 +934,20 @@ async def stop_usage_details_spill_writer(
     except asyncio.CancelledError:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+        await _abandon_spill_pending()
         raise
 
 
 async def _spill_writer_loop(queue: "asyncio.Queue") -> None:
     """Write queued spill batches in order and release their ids afterwards."""
-    global _spill_pending_rows, _spill_writing
+    global _spill_pending_rows, _spill_writing, _spill_writing_batch
     while True:
         dropped = await queue.get()
         if dropped is None:
             queue.task_done()
             return
         _spill_writing = True
+        _spill_writing_batch = dropped
         try:
             try:
                 spilled_count, file_count, total_bytes = await asyncio.to_thread(
@@ -946,17 +964,32 @@ async def _spill_writer_loop(queue: "asyncio.Queue") -> None:
         finally:
             _spill_pending_rows = max(0, _spill_pending_rows - len(dropped))
             await _release_dropped_ids(dropped)
+            _spill_writing_batch = None
             _spill_writing = False
             queue.task_done()
 
 
-async def wait_for_spill_writer() -> None:
-    """Wait until the pending spill backlog has been written and released."""
-    while _spill_pending_rows > 0 or _spill_writing:
-        task = _spill_writer_task
-        if task is None or task.done():
-            return
-        await asyncio.sleep(0)
+async def _abandon_spill_pending() -> None:
+    """Release the ids an abandoned writer still owns and reset its counters."""
+    global _spill_pending_rows, _spill_writing, _spill_writing_batch
+    batches: List[List["ModelUsageMetrics"]] = []
+    if _spill_writing_batch:
+        batches.append(_spill_writing_batch)
+    queue = _spill_pending
+    if queue is not None:
+        while True:
+            try:
+                item = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if item is not None:
+                batches.append(item)
+            queue.task_done()
+    for batch in batches:
+        await _release_dropped_ids(batch)
+    _spill_pending_rows = 0
+    _spill_writing = False
+    _spill_writing_batch = None
 
 
 def configure_usage_details_spill(data_dir: Optional[str], process_name: str) -> bool:
@@ -975,10 +1008,12 @@ def configure_usage_details_spill(data_dir: Optional[str], process_name: str) ->
     """
     global _usage_details_spill_dir, _spill_files, _spill_next_seq
     global _spill_pending, _spill_writer_task, _spill_pending_rows, _spill_writing
+    global _spill_writing_batch
     _spill_pending = None
     _spill_writer_task = None
     _spill_pending_rows = 0
     _spill_writing = False
+    _spill_writing_batch = None
     configured = envs.USAGE_DETAILS_SPILL_DIR
     if configured:
         spill_dir = Path(configured)
@@ -992,7 +1027,7 @@ def configure_usage_details_spill(data_dir: Optional[str], process_name: str) ->
         return False
     try:
         spill_dir.mkdir(parents=True, exist_ok=True)
-        files = _scan_spill_dir(spill_dir)
+        files, next_seq = _scan_spill_dir(spill_dir)
     except OSError as e:
         with _spill_disk_lock:
             _usage_details_spill_dir = None
@@ -1008,7 +1043,7 @@ def configure_usage_details_spill(data_dir: Optional[str], process_name: str) ->
     with _spill_disk_lock:
         _usage_details_spill_dir = spill_dir
         _spill_files = files
-        _spill_next_seq = max((spill_file.seq for spill_file in files), default=0) + 1
+        _spill_next_seq = next_seq
     if files:
         logger.info(
             "Usage-details spill holds %d file(s), %d bytes to replay.",
@@ -1018,22 +1053,29 @@ def configure_usage_details_spill(data_dir: Optional[str], process_name: str) ->
     return True
 
 
-def _scan_spill_dir(spill_dir: Path) -> List[_SpillFile]:
+def _scan_spill_dir(spill_dir: Path) -> Tuple[List[_SpillFile], int]:
     """List replayable spill files and their persisted replay offsets.
 
     Incomplete ``.tmp`` writes and fully consumed files are deleted. An
     empty file is fully consumed by definition, so a crash or a spill of zero
-    rows cannot leave a file that blocks the replay queue.
+    rows cannot leave a file that blocks the replay queue. The returned
+    sequence is past every file the directory still names, including a
+    sidecar or tmp file that could not be deleted, so a new spill cannot
+    inherit a stale offset.
     """
     spill_files: List[_SpillFile] = []
     offsets: Dict[int, int] = {}
     data_files: List[Path] = []
+    max_seq = 0
     for entry in spill_dir.iterdir():
         try:
             if not entry.is_file():
                 continue
             name = entry.name
             if name.endswith(_SPILL_TMP_SUFFIX):
+                tmp_match = _SPILL_TMP_RE.match(name)
+                if tmp_match is not None:
+                    max_seq = max(max_seq, int(tmp_match.group(1)))
                 # The write never reached its rename, and the rows were
                 # already removed from the buffer, so nothing can be
                 # replayed from it.
@@ -1044,7 +1086,9 @@ def _scan_spill_dir(spill_dir: Path) -> List[_SpillFile]:
                 continue
             offset_match = _SPILL_OFFSET_RE.match(name)
             if offset_match is not None:
-                offsets[int(offset_match.group(1))] = _read_spill_offset(entry)
+                seq = int(offset_match.group(1))
+                max_seq = max(max_seq, seq)
+                offsets[seq] = _read_spill_offset(entry)
                 continue
             if _SPILL_FILE_RE.match(name) is None:
                 continue
@@ -1063,6 +1107,7 @@ def _scan_spill_dir(spill_dir: Path) -> List[_SpillFile]:
             if match is None:
                 continue
             seq = int(match.group(1))
+            max_seq = max(max_seq, seq)
             size = entry.stat().st_size
             offset = min(offsets.pop(seq, 0), size)
             if offset >= size:
@@ -1087,7 +1132,7 @@ def _scan_spill_dir(spill_dir: Path) -> List[_SpillFile]:
     for seq in offsets:
         _unlink_quietly(_spill_offset_path(spill_dir / f"spill-{seq}.jsonl"))
     spill_files.sort(key=lambda spill_file: spill_file.seq)
-    return spill_files
+    return spill_files, max_seq + 1
 
 
 def _spill_offset_path(path: Path) -> Path:
@@ -1558,6 +1603,11 @@ async def flush_gateway_metrics():
                 await _spill_dropped_rows(dropped)
             if not isinstance(e, Exception):
                 raise
+            # The database just rejected this write. Replaying the spill
+            # backlog now would only add a second failed transaction and its
+            # timeout before the next retry; replay runs after a successful
+            # flush, or when the buffers were empty at entry.
+            return
         else:
             await _release_request_ids(pending_request_ids)
     # A successful flush means the database is accepting writes, so the spill
