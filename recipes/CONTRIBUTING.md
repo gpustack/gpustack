@@ -23,13 +23,38 @@ with [uv](https://docs.astral.sh/uv/) and Make installed.
    and its author remain public.
 
 The template sets the **Enhancement** issue type and the `recipe` label.
-The workflow checks the export and consent after submission. If validation
-fails, follow the bot's guidance and edit the original issue to retry. A valid
-submission gets one draft PR. Later edits do not overwrite the review branch.
-If the draft is closed without merging, open a new recipe issue for revisions
-and reference the original issue.
+The bot checks consent and validates your export. It compares each configuration
+with published recipes, open community drafts that still have a staging file,
+and earlier configurations in the same submission.
+
+- For exact matches, the bot links to the existing configuration. Remove
+  duplicates from a mixed submission and edit the issue to retry. New test
+  results on an existing recipe are still useful to maintainers.
+- For other submissions, an AI reviewer compares structured launch details
+  such as hardware, topology and parallelism. It receives the names of changed
+  settings and whether you provided results or notes. It does not receive
+  your GitHub username, free-form notes, screenshots or environment values.
+- The bot may open a draft PR, ask for more details or defer to a maintainer.
+  Edit the original issue to retry. The bot updates its comment in place.
+
+Each issue gets at most one draft. Later edits do not overwrite the review
+branch. If the draft is closed without merging, open a new recipe issue for
+revisions and reference the original issue.
 
 ### Review a submission
+
+If the bot needs help, check the linked configurations, hardware, workload
+and evidence on the issue. A repository writer can apply the
+`recipe-approved` label to open a draft after validation. This overrides
+the duplicate and AI checks only for the issue body at the time of labeling.
+Remove and reapply the label to approve a revision. Approval never skips
+consent or export validation and does not merge the PR.
+
+The workflow uses the same `CI_GPUSTACK_CODEREVIEW_LLM_URL` and
+`CI_GPUSTACK_CODEREVIEW_LLM_MODEL` variables and
+`CI_GPUSTACK_CODEREVIEW_LLM_AUTH_TOKEN` secret as code review. If the service
+is unavailable or its answer is invalid, the bot requests human review.
+The bot creates the `recipe-approved` label the first time it holds a submission.
 
 The draft stores the export under `document` in
 `recipes/staging/issue-<number>.json`. Staged files do not enter the catalog.

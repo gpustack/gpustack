@@ -197,6 +197,13 @@ def parse_submission(body: str) -> dict:
         names.add(name)
     return {
         "document": document,
+        "evidence": {
+            key: sections.get(section, "") not in ("", "_No response_")
+            for key, section in (
+                ("has_results", "Validation Results"),
+                ("has_notes", "Additional Notes"),
+            )
+        },
         "credit": sections.get("Credit in GPUStack", "").lower() == "yes",
     }
 
@@ -214,6 +221,7 @@ def main() -> int:
     issue = json.load(sys.stdin)
     try:
         data = parse_submission(issue.get("body") or "")
+        evidence = data.pop("evidence")
         data["issue"] = int(issue["number"])
         if data["credit"]:
             data["contributor"] = issue["user"]["login"]
@@ -226,6 +234,9 @@ def main() -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as file:
         file.write(content)
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with open(output, "a", encoding="utf-8") as stream:
+            print(f"evidence={json.dumps(evidence)}", file=stream)
     return 0
 
 

@@ -111,6 +111,7 @@ from gpustack.validation.recipe_disaggregation import (  # noqa: E402
     validate_recipe_disaggregation,
     validate_recipe_document,
 )
+from hack.recipe_tuning import ENGINE_PARALLEL_FLAGS, PARALLEL_SWITCH  # noqa: E402
 
 logger = logging.getLogger("import_recipes")
 
@@ -600,47 +601,15 @@ def references_external_repo(params: Iterable[str]) -> bool:
     return bool(external_repos(params))
 
 
-_PARALLEL_FLAGS = {
-    "--tensor-parallel-size": "tp",
-    "--tp": "tp",
-    "--pipeline-parallel-size": "pp",
-    "--data-parallel-size": "dp",
-    "--dp": "dp",
-}
-_ENGINE_PARALLEL_FLAGS = {
-    "vLLM": {
-        **_PARALLEL_FLAGS,
-        "--pp": "pp",
-        "--prefill-context-parallel-size": "pcp",
-        "--pcp": "pcp",
-    },
-    "SGLang": {
-        **_PARALLEL_FLAGS,
-        "--tp-size": "tp",
-        "--pp-size": "pp",
-        "--dp-size": "dp",
-        "--attn-dp-size": "dpa",
-        "--attention-data-parallel-size": "dpa",
-        "--ep-size": "ep",
-        "--ep": "ep",
-        "--expert-parallel-size": "ep",
-    },
-}
-_PARALLEL_SWITCH = {
-    "SGLang": "--enable-dp-attention",
-    "vLLM": "--enable-expert-parallel",
-}
-
-
 def _parallel_switch_enabled(backend: str, params: List[str]) -> bool:
-    switch = _PARALLEL_SWITCH[backend]
+    switch = PARALLEL_SWITCH[backend]
     return any(p.replace("_", "-") == switch for p in params if "=" not in p)
 
 
 def _parallel_sizes(backend: str, params: List[str]) -> Dict[str, int]:
     # Role arguments follow shared settings. The last spelling of an axis
     # wins, including when an engine accepts both short and long aliases.
-    flags = _ENGINE_PARALLEL_FLAGS[backend]
+    flags = ENGINE_PARALLEL_FLAGS[backend]
     sizes = dict.fromkeys(flags.values(), 1)
     explicit_attention = False
     for param in params:
@@ -2665,11 +2634,11 @@ def _check_launch_settings(
             raise ValueError("use --flag or --flag=value")
         flag = name.replace("_", "-")
         flags.add(flag)
-        if flag in _ENGINE_PARALLEL_FLAGS[backend]:
+        if flag in ENGINE_PARALLEL_FLAGS[backend]:
             if not re.fullmatch(r"[1-9][0-9]*", value):
                 raise ValueError(f"{flag} requires a positive integer")
             name = flag
-        elif flag == _PARALLEL_SWITCH[backend]:
+        elif flag == PARALLEL_SWITCH[backend]:
             if sep:
                 raise ValueError(f"{flag} is a flag without a value")
             name = flag

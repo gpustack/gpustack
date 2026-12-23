@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -304,3 +305,191 @@ def test_suppressed_defaults_are_names_only(names):
     }
     with pytest.raises(submission.SubmissionError):
         submission.parse_submission(issue(yaml.safe_dump(doc)))
+
+
+def _workflow():
+    path = Path(__file__).parents[2] / ".github/workflows/recipe-submission.yml"
+    return yaml.safe_load(path.read_text())["jobs"]["submit"]
+
+
+@pytest.mark.skipif(not shutil.which("jq"), reason="GitHub Actions uses jq")
+@pytest.mark.parametrize(
+    "action,permission,approved",
+    [
+        ("labeled", "write", True),
+        ("labeled", "admin", True),
+        ("labeled", "read", False),
+        ("edited", "write", False),
+    ],
+)
+def test_only_a_writer_applying_the_label_can_approve(
+    tmp_path, action, permission, approved
+):
+    job = _workflow()
+    step = next(s for s in job["steps"] if s.get("id") == "check")
+    event = tmp_path / "event"
+    event.write_text(
+        json.dumps(
+            {
+                "action": action,
+                "label": {"name": "recipe-approved"},
+                "sender": {"login": "maintainer"},
+            }
+        )
+    )
+    output = tmp_path / "out"
+    subprocess.run(
+        [
+            "bash",
+            "-c",
+            """
+        gh() {
+          case "$*" in
+            *collaborators/maintainer/permission*) echo "$PERMISSION" ;;
+            *pulls*) echo new ;;
+            *) return 1 ;;
+          esac
+        }
+        """
+            + step["run"],
+        ],
+        env={
+            **job["env"],
+            "PATH": os.environ["PATH"],
+            "GITHUB_REPOSITORY_OWNER": "owner",
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_EVENT_PATH": str(event),
+            "PERMISSION": permission,
+        },
+        check=True,
+    )
+    assert ("approved=true" in output.read_text()) is approved
+
+
+@pytest.mark.skipif(not shutil.which("jq"), reason="GitHub Actions uses jq")
+@pytest.mark.parametrize("edit", ["removed", "changed", "same"])
+def test_approval_requires_the_same_issue_body_and_live_label(tmp_path, edit):
+    original = {
+        "title": "[Recipe] Test",
+        "state": "open",
+        "body": issue(),
+        "labels": [{"name": "recipe"}, {"name": "recipe-approved"}],
+    }
+    event = tmp_path / "event"
+    event.write_text(
+        json.dumps(
+            {
+                "issue": original,
+                "action": "labeled",
+                "label": {"name": "recipe-approved"},
+            }
+        )
+    )
+    if edit == "removed":
+        original["labels"].pop()
+    if edit == "changed":
+        original["body"] += "updated"
+    live = subprocess.check_output(
+        [
+            "jq",
+            "--slurpfile",
+            "event",
+            str(event),
+            _workflow()["env"]["CURRENT_SUBMISSION"],
+        ],
+        input=json.dumps(original),
+        text=True,
+    )
+    assert json.loads(live) is (edit == "same")
+
+
+@pytest.mark.skipif(not shutil.which("jq"), reason="GitHub Actions uses jq")
+def test_pending_drafts_use_only_same_repository_staging_blobs(tmp_path):
+    step = next(
+        s for s in _workflow()["steps"] if s.get("name", "").startswith("Collect open")
+    )
+    subprocess.run(
+        [
+            "bash",
+            "-c",
+            """
+        gh() {
+          case "$*" in
+            *pulls?state*)
+              echo '[{"number":4,"base":{"repo":{"full_name":"org/main"}},"head":{"repo":{"full_name":"org/main"},"ref":"recipe-submissions/issue-1"}},
+              {"number":5,"base":{"repo":{"full_name":"org/main"}},"head":{"repo":{"full_name":"fork/main"},"ref":"recipe-submissions/issue-2"}},
+              {"number":6,"base":{"repo":{"full_name":"org/main"}},"head":{"repo":{"full_name":"org/main"},"ref":"recipe-submissions/issue-3"}}]'
+              ;;
+            *pulls/4/files*) echo '[{"filename":"recipes/staging/issue-1.json","sha":"abc","status":"added"}]' ;;
+            *pulls/6/files*) echo '[{"filename":"recipes/staging/issue-3.json","status":"removed"}]' ;;
+            *git/blobs/abc*) echo "e30=" ;;
+            *) return 1 ;;
+          esac
+        }
+        """
+            + step["run"],
+        ],
+        env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(tmp_path)},
+        check=True,
+    )
+    assert [p.name for p in (tmp_path / "pending").iterdir()] == ["4.json"]
+    assert (tmp_path / "pending/4.json").read_text() == "{}"
+
+
+@pytest.mark.skipif(not shutil.which("jq"), reason="GitHub Actions uses jq")
+@pytest.mark.parametrize("state", ["held", "approved", "draft", "stale"])
+def test_bot_updates_the_review_and_links_the_draft(tmp_path, state):
+    job = _workflow()
+    step = job["steps"][-1]
+    live = dict(
+        title="[Recipe] Test", state="open", body=issue(), labels=[{"name": "recipe"}]
+    )
+    event = tmp_path / "event"
+    event.write_text(json.dumps({"issue": live}))
+    if state == "stale":
+        live["body"] += "revision"
+    (tmp_path / "recipe-review.md").write_text("Review result")
+    url = "https://github.com/org/main/pull/42"
+    subprocess.run(
+        [
+            "bash",
+            "-c",
+            """
+        gh() {
+          case "$*" in
+            *labels/recipe-approved*) return 1 ;;
+            "label create recipe-approved"*) touch label ;;
+            *issues/comments/123*) echo "$*" > comment ;;
+            *issues/7/comments*) echo 123 ;;
+            *issues/7) echo "$LIVE" ;;
+            *) return 1 ;;
+          esac
+        }
+        """
+            + step["run"],
+        ],
+        env={
+            **job["env"],
+            "PATH": os.environ["PATH"],
+            "ISSUE": "7",
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_EVENT_PATH": str(event),
+            "LIVE": json.dumps(live),
+            "REVIEW_STATE": "new",
+            "FEEDBACK": "",
+            "CONFLICT": "",
+            "DRAFT": "false" if state in ("held", "stale") else "true",
+            "APPROVED": "true" if state == "approved" else "",
+            "PR_URL": url if state in ("draft", "approved") else "",
+        },
+        cwd=tmp_path,
+        check=True,
+    )
+    assert (tmp_path / "label").exists() == (state == "held")
+    if state == "stale":
+        assert not (tmp_path / "comment").exists()
+        return
+    comment = (tmp_path / "comment").read_text()
+    assert "PATCH" in comment
+    assert ("Review result" in comment) == (state != "approved")
+    assert (url in comment) == (state != "held")

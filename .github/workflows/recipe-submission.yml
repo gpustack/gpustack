@@ -16,6 +16,8 @@ jobs:
     if: >-
       github.event.issue.state == 'open' &&
       contains(github.event.issue.labels.*.name, 'recipe') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'recipe' ||
+       github.event.label.name == 'recipe-approved') &&
       (!github.event.issue.type || github.event.issue.type.name == 'Enhancement') &&
       (startsWith(github.event.issue.title, '[Recipe]') ||
        contains(github.event.issue.body, '### Recipe YAML'))
@@ -35,6 +37,9 @@ jobs:
       CURRENT_SUBMISSION: |
         .state == "open" and .body == $event[0].issue.body and
         any(.labels[]; (.name | ascii_downcase) == "recipe") and
+        ($event[0].action != "labeled" or
+         ($event[0].label.name | ascii_downcase) != "recipe-approved" or
+         any(.labels[]; (.name | ascii_downcase) == "recipe-approved")) and
         (.type == null or .type.name == "Enhancement") and
         ((.title | ascii_downcase | startswith("[recipe]")) or
          (.body // "" | ascii_downcase | contains("### recipe yaml")))
@@ -51,6 +56,14 @@ jobs:
           state=$(gh api -X GET 'repos/{owner}/{repo}/pulls' \
             -f "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" -f state=all -f per_page=1 --jq "$PR_STATE")
           echo "state=$state" >> "$GITHUB_OUTPUT"
+          # Approval applies only to the labeled event, never to later edits.
+          if [[ "$state" == new ]] && jq -e '.action == "labeled" and (.label.name | ascii_downcase) == "recipe-approved"' "$GITHUB_EVENT_PATH" >/dev/null; then
+            sender=$(jq -r '.sender.login' "$GITHUB_EVENT_PATH")
+            permission=$(gh api "repos/{owner}/{repo}/collaborators/$sender/permission" --jq .permission)
+            if [[ "$permission" == admin || "$permission" == write ]]; then
+              echo "approved=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
       - uses: actions/setup-python@v5
         if: steps.check.outputs.state == 'new'
@@ -76,9 +89,43 @@ jobs:
           set -euo pipefail
           jq '.issue' "$GITHUB_EVENT_PATH" | .venv/bin/python -m hack.recipe_submission
 
+      - name: Collect open community drafts from this repository
+        if: steps.check.outputs.state == 'new' && steps.check.outputs.approved != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pending"
+          gh api --paginate 'repos/{owner}/{repo}/pulls?state=open&per_page=100' |
+            jq -r '.[] | select(.head.repo.full_name == .base.repo.full_name) |
+              select(.head.ref | test("^recipe-submissions/issue-[0-9]+$")) |
+              [.number, (.head.ref | split("-") | last)] | @tsv' |
+            while read -r pr issue; do
+              # Converted drafts no longer contain a staging file.
+              blob=$(gh api --paginate "repos/{owner}/{repo}/pulls/$pr/files?per_page=100" |
+                jq -r --arg file "recipes/staging/issue-$issue.json" \
+                  '.[] | select(.filename == $file and .status != "removed") | .sha')
+              if [[ -n "$blob" ]]; then
+                gh api "repos/{owner}/{repo}/git/blobs/$blob" --jq .content |
+                  base64 --decode > "$RUNNER_TEMP/pending/$pr.json"
+              fi
+            done
+
+      - name: Compare launches and request a structured recommendation
+        id: review
+        if: steps.check.outputs.state == 'new' && steps.check.outputs.approved != 'true'
+        env:
+          EVIDENCE: ${{ steps.validate.outputs.evidence }}
+          LLM_URL: ${{ vars.CI_GPUSTACK_CODEREVIEW_LLM_URL }}
+          LLM_MODEL: ${{ vars.CI_GPUSTACK_CODEREVIEW_LLM_MODEL }}
+          LLM_AUTH_TOKEN: ${{ secrets.CI_GPUSTACK_CODEREVIEW_LLM_AUTH_TOKEN }}
+        run: .venv/bin/python -m hack.recipe_review
+
       - name: Open one draft for the issue
         id: stage
-        if: steps.check.outputs.state == 'new'
+        if: >-
+          steps.check.outputs.state == 'new' &&
+          (steps.check.outputs.approved == 'true' || steps.review.outputs.draft == 'true')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -111,7 +158,7 @@ jobs:
           if jq -e '.credit' "$file" >/dev/null; then
             credit="Credit @$(jq -r '.contributor' "$file") in GPUStack. Keep the contributor and issue number."
           fi
-          gh pr create --draft --base main --head "$BRANCH" \
+          url=$(gh pr create --draft --base main --head "$BRANCH" \
             --title "feat(recipes): review community recipe from issue #$ISSUE" \
             --body "See #$ISSUE for the exported configurations, hardware, test results and notes.
 
@@ -119,11 +166,15 @@ jobs:
 
           Check the staged document for private details, hardware compatibility and reproducibility. Treat any reported results as community measurements.
 
-          Before marking ready, convert the staged configurations into maintained profiles following [the contribution guide](https://github.com/gpustack/gpustack/blob/main/recipes/CONTRIBUTING.md). Verify the latest credit preference on the issue, remove the staging file and run make build-recipes."
+          Before marking ready, convert the staged configurations into maintained profiles following [the contribution guide](https://github.com/gpustack/gpustack/blob/main/recipes/CONTRIBUTING.md). Verify the latest credit preference on the issue, remove the staging file and run make build-recipes.")
+          echo "url=$url" >> "$GITHUB_OUTPUT"
 
-      - name: Report submission failures or a closed review
-        if: failure() || steps.check.outputs.state == 'closed'
+      - name: Update the submission review on the issue
+        if: failure() || steps.check.outputs.state == 'closed' || steps.review.outcome == 'success' || steps.stage.outputs.url
         env:
+          PR_URL: ${{ steps.stage.outputs.url }}
+          APPROVED: ${{ steps.check.outputs.approved }}
+          DRAFT: ${{ steps.review.outputs.draft }}
           REVIEW_STATE: ${{ steps.check.outputs.state }}
           GH_TOKEN: ${{ github.token }}
           FEEDBACK: ${{ steps.validate.outputs.feedback }}
@@ -141,8 +192,23 @@ jobs:
             text="The review branch already contains different changes. A maintainer needs to check the branch and rerun the workflow. Your submission has not overwritten any work."
           elif [[ -n "$FEEDBACK" ]]; then
             text="$FEEDBACK Please edit the original issue to retry."
+          elif [[ -n "$PR_URL" || "$DRAFT" == false ]]; then
+            if [[ "$APPROVED" == true ]]; then
+              text="A maintainer approved this submission for review."
+            else
+              text=$(cat "$RUNNER_TEMP/recipe-review.md")
+            fi
+            if [[ -n "$PR_URL" ]]; then
+              text+=$'\n\n'"[Draft pull request]($PR_URL) opened for maintainer review."
+            fi
           else
             text="GPUStack could not process this submission. A maintainer can check the [workflow run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) and retry."
+          fi
+          # A label lookup or creation failure must not hide the review.
+          if [[ "$DRAFT" == false ]] && ! gh api --silent 'repos/{owner}/{repo}/labels/recipe-approved' 2>/dev/null; then
+            gh label create recipe-approved --color 0E8A16 \
+              --description "Request a draft PR for this validated recipe submission" ||
+              echo "::warning::Could not create the recipe-approved label. Check repository labels."
           fi
           body="<!-- recipe-validation -->
           Thanks for contributing a recipe! $text"

@@ -6,6 +6,39 @@ from typing import Dict, List, Optional
 
 from gpustack.utils.redaction import redact_text
 
+# The offline build and submission review use the same aliases for each axis.
+_PARALLEL_FLAGS = {
+    "--tensor-parallel-size": "tp",
+    "--tp": "tp",
+    "--pipeline-parallel-size": "pp",
+    "--data-parallel-size": "dp",
+    "--dp": "dp",
+}
+ENGINE_PARALLEL_FLAGS = {
+    "vLLM": {
+        **_PARALLEL_FLAGS,
+        "--pp": "pp",
+        "--prefill-context-parallel-size": "pcp",
+        "--pcp": "pcp",
+    },
+    "SGLang": {
+        **_PARALLEL_FLAGS,
+        "--tp-size": "tp",
+        "--pp-size": "pp",
+        "--dp-size": "dp",
+        "--attn-dp-size": "dpa",
+        "--attention-data-parallel-size": "dpa",
+        "--ep-size": "ep",
+        "--ep": "ep",
+        "--expert-parallel-size": "ep",
+    },
+}
+PARALLEL_SWITCH = {
+    "SGLang": "--enable-dp-attention",
+    "vLLM": "--enable-expert-parallel",
+}
+
+
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _FLAG = re.compile(r"--[A-Za-z0-9][A-Za-z0-9_.-]{0,126}")
 _NEGATIVE_NUMBER = re.compile(r"-(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
