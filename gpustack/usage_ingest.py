@@ -94,8 +94,9 @@ class DisconnectLoggingMiddleware:
 
 # One budget for the whole drain at shutdown, shared by the wait for an
 # in-flight periodic flush and the final flush after it. It has to fit
-# inside s6's S6_SERVICES_GRACETIME (3s in the container image), or the
-# supervisor kills the process mid-flush and the drain buys nothing.
+# inside the usage-ingest s6-rc service's timeout-kill (5s in the container
+# image), or s6-supervise kills the process mid-flush and the drain buys
+# nothing.
 _SHUTDOWN_BUDGET_SECONDS = 2.5
 
 

@@ -53,32 +53,61 @@ function waitForConfig() {
     done
 }
 
+function _serviceWantedUp() {
+  if command -v s6-svstat >/dev/null 2>&1; then
+    local wanted_up
+    if wanted_up="$(s6-svstat -o wantedup . 2>/dev/null)" && [[ -n "${wanted_up}" ]]; then
+      echo "${wanted_up}"
+      return 0
+    fi
+  fi
+  echo "true"
+}
+
 function handleServiceExit() {
   local service_name="$1"
   local exit_code_service="$2"
   local exit_code_signal="$3"
 
-  local exit_code_file="/run/s6-linux-init-container-results/exitcode"
+  local exit_code_file="${S6_EXIT_CODE_FILE:-/run/s6-linux-init-container-results/exitcode}"
+  local halt_bin="${S6_HALT_BIN:-/run/s6/basedir/bin/halt}"
   local exit_code_container=0
 
   [[ -f "${exit_code_file}" ]] && exit_code_container=$(<"${exit_code_file}")
+
+  # During intentional s6-rc teardown, do not re-trigger halt or overwrite the
+  # container exit code if a service had to be terminated by signal.
+  if [[ "$(_serviceWantedUp)" == "false" ]]; then
+    if [[ "${exit_code_service}" -eq 256 ]]; then
+      if [[ "${exit_code_signal}" -eq 15 ]]; then
+        echo "[INFO] Service '${service_name}' stopped by signal ${exit_code_signal} during shutdown."
+      else
+        echo "[WARN] Service '${service_name}' terminated by signal ${exit_code_signal} during shutdown (code: ${exit_code_service}); continuing shutdown." >&2
+      fi
+    elif [[ "${exit_code_service}" -ne 0 ]]; then
+      echo "[WARN] Service '${service_name}' exited with code ${exit_code_service} during shutdown; continuing shutdown." >&2
+    else
+      echo "[INFO] Service '${service_name}' stopped cleanly."
+    fi
+    return 0
+  fi
 
   echo "[INFO] Service '${service_name}' exited (code: ${exit_code_service}, signal: ${exit_code_signal})"
 
   # Case 1: Exit by signal
   if [[ "${exit_code_service}" -eq 256 ]]; then
-    # If SIGTERM, stop the container
+    # If SIGTERM, stop the container cleanly unless a failure exit code is already set
     if [[ "${exit_code_signal}" -eq 15 ]]; then
-      echo 0 > "${exit_code_file}"
-    fi
-
-    # Write translated signal code if the container exit code isn't already set
-    if [[ "${exit_code_container}" -eq 0 ]]; then
+      if [[ "${exit_code_container}" -eq 0 ]]; then
+        echo 0 > "${exit_code_file}"
+      fi
+    elif [[ "${exit_code_container}" -eq 0 ]]; then
+      # Write translated signal code if the container exit code isn't already set
       echo $((128 + exit_code_signal)) > "${exit_code_file}"
     fi
 
     echo "[INFO] Service '${service_name}' exited by signal, shutting down container..."
-    exec /run/s6/basedir/bin/halt
+    exec "${halt_bin}"
 
   # Case 2: non-zero exit → fatal → shutdown container
   elif [[ "${exit_code_service}" -ne 0 ]]; then
@@ -89,12 +118,12 @@ function handleServiceExit() {
     fi
 
     echo "[INFO] Service '${service_name}' exited with non-zero code, shutting down container..."
-    exec /run/s6/basedir/bin/halt
+    exec "${halt_bin}"
   fi
 
   # Case 3: zero exit → exit normally
   echo "[INFO] Service '${service_name}' exited normally."
-  exec /run/s6/basedir/bin/halt
+  exec "${halt_bin}"
 }
 
 function handleOptionalServiceExit() {
@@ -113,6 +142,17 @@ function handleOptionalServiceExit() {
   local service_name="$1"
   local exit_code_service="$2"
   local exit_code_signal="$3"
+
+  if [[ "$(_serviceWantedUp)" == "false" ]]; then
+    if [[ "${exit_code_service}" -eq 256 ]] && [[ "${exit_code_signal}" -ne 15 ]]; then
+      echo "[WARN] Service '${service_name}' terminated by signal ${exit_code_signal} during shutdown (code: ${exit_code_service})." >&2
+    elif [[ "${exit_code_service}" -ne 0 ]] && [[ "${exit_code_service}" -ne 256 ]]; then
+      echo "[WARN] Service '${service_name}' exited with code ${exit_code_service} during shutdown." >&2
+    else
+      echo "[INFO] Service '${service_name}' stopped during shutdown." >&2
+    fi
+    exit 125
+  fi
 
   # Case 1: Exit by SIGTERM (signal 15) - container is shutting down
   if [[ "${exit_code_service}" -eq 256 ]] && [[ "${exit_code_signal}" -eq 15 ]]; then
