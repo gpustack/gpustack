@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from gpustack import envs
 from gpustack.utils import network
+from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.model_provider import (
     ANTHROPIC_API_VERSION,
     MaskedAPIToken,
@@ -162,6 +163,7 @@ async def get_model_providers(
     params: ModelProviderListParams = Depends(),
     name: str = None,
     search: str = None,
+    provider_id: Optional[DatabaseId] = None,
 ):
     fuzzy_fields = {}
     if search:
@@ -169,7 +171,9 @@ async def get_model_providers(
 
     fields = {'deleted_at': None}
     if name:
-        fields = {"name": name}
+        fields["name"] = name
+    if provider_id is not None:
+        fields["id"] = provider_id
 
     extra_conditions = list(tenant_list_conditions(ctx, ModelProvider))
 

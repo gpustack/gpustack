@@ -665,6 +665,9 @@ async def get_model_metrics(
     section: MetricSection = 'all',
     start: Optional[float] = None,
     end: Optional[float] = None,
+    summary_only: Annotated[
+        bool, Query(description='Return the interval summaries without trend series.')
+    ] = False,
 ) -> ModelMetrics:
     """Engine observations for the authorized current instance population."""
     model, instances, upstreams, seconds = await _monitoring_population(
@@ -685,6 +688,7 @@ async def get_model_metrics(
         view=view,
         statistics=tuple(dict.fromkeys(statistic.split(','))),
         section=section,
+        summary_only=summary_only,
         upstream_instances=upstreams,
         **({'motor_upstream_ids': motor_peers} if motor_peers else {}),
         client=getattr(request.app.state, 'http_client_no_proxy', None),

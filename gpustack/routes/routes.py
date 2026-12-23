@@ -63,6 +63,7 @@ from gpustack.routes import (
     model_provider,
     rerank,
     model_routes,
+    model_route_observations,
     grafana,
     prometheus,
     gpu_instance_persistent_volume_types,
@@ -420,6 +421,12 @@ tenant_routers = model_routers + [
         "router": model_routes.router,
         "prefix": "/model-routes",
         "tags": ["Model Routes"],
+        "dependencies": _org_management_only,
+    },
+    {
+        "router": model_route_observations.router,
+        "prefix": "/model-route-observations",
+        "tags": ["Model Route Observations"],
         "dependencies": _org_management_only,
     },
     {

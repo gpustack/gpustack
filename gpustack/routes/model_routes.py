@@ -19,6 +19,7 @@ from typing import (
 )
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
+from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.model_routes import (
     AccessPolicyEnum,
     ModelRoute,
@@ -100,14 +101,45 @@ async def get_model_routes(
     name: str = None,
     search: str = None,
     categories: Optional[List[str]] = Query(None, description="Filter by categories."),
+    route_id: Optional[DatabaseId] = None,
+    model_id: Optional[DatabaseId] = None,
+    provider_id: Optional[DatabaseId] = None,
 ):
+    target_filters = route_target_conditions(model_id, provider_id)
+    if params.watch and target_filters:
+        # Route watch records do not contain target membership. A stale
+        # membership snapshot would omit new links and retain removed ones.
+        raise InvalidException("Target filters require a paginated route query")
     return await _get_model_routes(
         ctx=ctx,
         params=params,
         name=name,
         search=search,
         categories=categories,
+        route_id=route_id,
+        target_filters=target_filters,
     )
+
+
+def route_target_conditions(
+    model_id: Optional[int], provider_id: Optional[int]
+) -> List:
+    """Filter parent routes before pagination, even with repeated targets."""
+    target = ModelRouteTarget
+    return [
+        select(target.id)
+        .where(
+            target.route_id == ModelRoute.id,
+            target.deleted_at.is_(None),
+            column == value,
+        )
+        .exists()
+        for column, value in (
+            (target.model_id, model_id),
+            (target.provider_id, provider_id),
+        )
+        if value is not None
+    ]
 
 
 def _model_route_grant_conditions(ctx: TenantContext) -> list:
@@ -321,19 +353,21 @@ async def _get_model_routes(
     ctx: Optional[TenantContext] = None,
     include_grants: bool = False,
     include_owner_prefix: bool = False,
+    route_id: Optional[int] = None,
+    target_filters: Optional[List] = None,
 ):
     fuzzy_fields = {}
     if search:
         fuzzy_fields = {"name": search}
 
-    fields = {'deleted_at': None}
-    if name:
-        fields = {"name": name}
-
-    if user_id is not None:
-        fields["user_id"] = user_id
-    if owner_principal_id is not None:
-        fields["owner_principal_id"] = owner_principal_id
+    filters = {
+        "name": name or None,
+        "id": route_id,
+        "user_id": user_id,
+        "owner_principal_id": owner_principal_id,
+    }
+    fields = {key: value for key, value in filters.items() if value is not None}
+    fields["deleted_at"] = None
 
     # Apply tenant scoping to the streaming path too. Skipped for the MyModel
     # view which handles visibility through its own SQL view definition,
@@ -410,7 +444,7 @@ async def _get_model_routes(
         )
 
     async with async_session() as session:
-        extra_conditions: list = []
+        extra_conditions: list = list(target_filters or ())
         # Apply tenant scoping when caller passed a TenantContext. Per-user
         # visibility for ModelRoute is via the model_route_principals table.
         if ctx is not None and target_class is ModelRoute:
