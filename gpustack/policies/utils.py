@@ -477,7 +477,7 @@ async def _get_remote_model_weight_size(
 
 
 def _normalize_weight_size(value: Any) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return 0
     return value
 
@@ -654,7 +654,7 @@ async def estimate_diffusion_model_vram(
     except Exception as e:
         logger.warning(f"Cannot get weight size for model {model.name}: {e}")
 
-    return weight_size
+    return _normalize_weight_size(weight_size)
 
 
 def get_worker_model_instances(

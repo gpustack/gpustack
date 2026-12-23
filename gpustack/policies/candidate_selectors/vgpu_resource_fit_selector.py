@@ -20,8 +20,11 @@ from gpustack.policies.utils import (
 )
 from gpustack.scheduler.calculator import (
     GPUOffloadEnum,
+    MemoryEstimate,
     calculate_gguf_model_resource_claim,
 )
+from gpustack.utils.command import find_parameter
+from gpustack.utils.convert import safe_int
 from gpustack.utils.unit import byte_to_gib
 from gpustack.schemas.gpu_instance_types import (
     GPUInstanceType,
@@ -45,6 +48,35 @@ from gpustack.utils.resource_usage import parse_quantity_to_mib
 logger = logging.getLogger(__name__)
 
 _MIB = 1024 * 1024
+
+
+def _explicit_gguf_gpu_layers(model: Model) -> Optional[int]:
+    """Return an explicit non-negative --gpu-layers / -ngl override, if set."""
+    if not model.backend_parameters:
+        return None
+    raw = find_parameter(
+        model.backend_parameters, ["ngl", "gpu-layers", "n-gpu-layers"]
+    )
+    if not raw:
+        return None
+    layers = safe_int(raw, default=None)
+    if layers is not None and layers >= 0:
+        return layers
+    return None
+
+
+def _select_gguf_estimate_item(
+    items: List[MemoryEstimate], gpu_layers: Optional[int]
+) -> Optional[MemoryEstimate]:
+    if not items:
+        return None
+    if gpu_layers is None:
+        return items[-1]
+    target_layers = min(gpu_layers, items[-1].offloadLayers)
+    return next(
+        (item for item in items if item.offloadLayers == target_layers),
+        items[-1],
+    )
 
 
 def _gpu_type_label(
@@ -334,41 +366,76 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
         if env_vram_claim is not None and env_ram_claim is not None:
             return env_vram_claim, env_ram_claim
 
+        gpu_layers = _explicit_gguf_gpu_layers(self._model)
+        if gpu_layers == 0 and not self._model.cpu_offloading:
+            self._messages = [
+                "The parameter --gpu-layers 0 requires CPU offloading. "
+                "Please allow CPU offloading in the model configuration."
+            ]
+            return None
+
+        offload = GPUOffloadEnum.Full
+        if gpu_layers == 0:
+            offload = GPUOffloadEnum.Disable
+        elif gpu_layers is not None:
+            offload = GPUOffloadEnum.Partial
+
         try:
             claim = await calculate_gguf_model_resource_claim(
                 self._model,
-                offload=GPUOffloadEnum.Full,
+                offload=offload,
                 workers=workers,
                 cache_dir=self._config.cache_dir,
-                backend_family=getattr(self, "_backend_family", None),
+                backend_family=self._backend_family,
             )
         except Exception as e:
+            if env_vram_claim is not None:
+                fallback_ram = get_model_ram_claim(self._model)
+                logger.warning(
+                    "Failed to estimate GGUF resource claim for model %s (%s); "
+                    "using declared GPUSTACK_MODEL_VRAM_CLAIM with fallback RAM claim %s",
+                    self._model.name or self._model.readable_source,
+                    e,
+                    fallback_ram,
+                )
+                return env_vram_claim, fallback_ram
             logger.warning(
                 "Failed to estimate GGUF resource claim for model %s: %s",
                 self._model.name or self._model.readable_source,
                 e,
             )
-            if env_vram_claim is not None:
-                return env_vram_claim, get_model_ram_claim(self._model)
             self._messages = [
                 f"Failed to estimate resource requirements for GGUF model: {e}"
             ]
             return None
 
         items = claim.resource_claim_estimate.items
-        full_offload_item = items[-1] if items else None
+        if (
+            gpu_layers is not None
+            and gpu_layers > 0
+            and items
+            and gpu_layers < items[-1].offloadLayers
+            and not self._model.cpu_offloading
+        ):
+            self._messages = [
+                f"The parameter --gpu-layers {gpu_layers} requires CPU offloading. "
+                "Please allow CPU offloading in the model configuration."
+            ]
+            return None
+
+        selected_item = _select_gguf_estimate_item(items, gpu_layers)
         estimated_vram = (
-            (full_offload_item.vrams[0].nonuma or full_offload_item.vrams[0].uma)
-            if full_offload_item and full_offload_item.vrams
+            (selected_item.vrams[0].nonuma or selected_item.vrams[0].uma)
+            if selected_item and selected_item.vrams
             else 0
         )
         estimated_ram = (
-            full_offload_item.ram.nonuma
-            if full_offload_item and full_offload_item.ram
+            (selected_item.ram.nonuma or selected_item.ram.uma)
+            if selected_item and selected_item.ram
             else 0
         )
 
-        if env_vram_claim is None and estimated_vram <= 0:
+        if env_vram_claim is None and gpu_layers != 0 and estimated_vram <= 0:
             self._messages = [
                 "Unable to determine VRAM requirements for the GGUF model. "
                 "Ensure the model file is accessible or set GPUSTACK_MODEL_VRAM_CLAIM."
@@ -376,7 +443,7 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
             return None
 
         vram_claim = env_vram_claim if env_vram_claim is not None else estimated_vram
-        ram_claim = env_ram_claim if env_ram_claim is not None else estimated_ram
+        ram_claim = get_model_ram_claim(self._model, offloaded_ram=estimated_ram)
         return vram_claim, ram_claim
 
     async def _get_instance_type_detail(
