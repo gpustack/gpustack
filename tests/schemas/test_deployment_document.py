@@ -6,6 +6,7 @@ from gpustack.schemas.deployment_document import (
     dump_deployments,
     entry_document_form,
     load_deployments,
+    preserve_unchanged_import_backends,
 )
 from gpustack.schemas.models import Model
 
@@ -17,6 +18,7 @@ from gpustack.schemas.models import Model
         ({"backend": None}, "vLLM"),
         ({"backend": ""}, "vLLM"),
         ({"huggingface_filename": "weights.gguf"}, "Custom"),
+        ({"huggingface_filename": "weights.gguf", "backend": ""}, "Custom"),
         ({"backend": "vendor-engine"}, "vendor-engine"),
     ],
 )
@@ -33,6 +35,13 @@ def test_legacy_import_matches_the_exported_backend(fields, expected):
     exported = yaml.safe_load(dump_deployments([stored], set(), {}))
     assert exported["backend"] == expected
     assert stored.backend == raw.get("backend")
+    preserve_unchanged_import_backends(
+        loaded.entry,
+        raw_backend=loaded.raw_backend,
+        raw_role_backends=loaded.raw_role_backends,
+        stored=stored,
+    )
+    assert loaded.entry.backend == expected
     assert diff_entries(exported, entry_document_form(loaded.entry, None)) == []
 
 

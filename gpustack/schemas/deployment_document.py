@@ -423,7 +423,7 @@ def preserve_unchanged_import_backends(
     # role validation and persistence, including roles that inherit the backend.
     if stored.disaggregation is None and entry.disaggregation is not None:
         return
-    if raw_backend is not None and raw_backend == stored.backend:
+    if raw_backend and raw_backend == stored.backend:
         entry.backend = stored.backend
     if raw_role_backends and entry.roles and stored.roles:
         stored_backends = {role.name: role.backend for role in stored.roles}
