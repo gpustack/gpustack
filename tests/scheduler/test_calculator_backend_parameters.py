@@ -196,3 +196,39 @@ async def test_gguf_parser_command_tensor_split_arguments(
         model, GPUOffloadEnum.Partial, tensor_split=tensor_split
     )
     assert command[-2:] == expected
+
+
+@pytest.mark.parametrize(
+    'backend_parameters,expected',
+    [
+        (['--ubatch-size=0'], 2048),
+        (['-b 1024', '-ub 0'], 1024),
+        (['-ub', '0', '-b 256', '--batch-size=1536'], 1536),
+        (['-ub 0', '--ubatch-size 128'], 128),
+        (['-b 1024'], None),
+    ],
+)
+def test_zero_ubatch_follows_logical_batch(backend_parameters, expected):
+    params = _parse(backend_parameters)
+    assert params.ubatch_size == expected
+
+
+@pytest.mark.parametrize(
+    'backend_parameters,ctx_size,parallel_size',
+    [
+        (['--kv-unified-per-slot=4096'], 16384, 4),
+        (['--kv-unified-per-slot 8192', '-np 2'], 16384, 2),
+        (['--parallel -1', '--kv-unified-per-slot', '8192'], 32768, 4),
+        (['--parallel -2', '--kv-unified-per-slot 2048'], 8192, 4),
+        (['-c 0', '--kv-unified-per-slot 4096'], 0, 4),
+        (['--kv-unified-per-slot 4096', '--ctx-size=2048'], 2048, 4),
+        (['--kv-unified-per-slot 0'], 8192, 4),
+    ],
+)
+def test_per_slot_context_estimate(backend_parameters, ctx_size, parallel_size):
+    params = _parse(backend_parameters)
+    command = []
+    params.extend_command(command)
+    assert f'--ctx-size={ctx_size}' in command
+    assert f'--parallel-size={parallel_size}' in command
+    assert not any(arg.startswith('--kv-unified-per-slot') for arg in command)
