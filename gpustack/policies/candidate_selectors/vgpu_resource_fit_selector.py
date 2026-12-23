@@ -23,7 +23,7 @@ from gpustack.scheduler.calculator import (
     MemoryEstimate,
     calculate_gguf_model_resource_claim,
 )
-from gpustack.utils.command import find_parameter
+from gpustack.utils.command import find_last_parameter
 from gpustack.utils.convert import safe_int
 from gpustack.utils.unit import byte_to_gib
 from gpustack.schemas.gpu_instance_types import (
@@ -54,7 +54,7 @@ def _explicit_gguf_gpu_layers(model: Model) -> Optional[int]:
     """Return an explicit non-negative --gpu-layers / -ngl override, if set."""
     if not model.backend_parameters:
         return None
-    raw = find_parameter(
+    raw = find_last_parameter(
         model.backend_parameters, ["ngl", "gpu-layers", "n-gpu-layers"]
     )
     if not raw:
@@ -70,9 +70,10 @@ def _select_gguf_estimate_item(
 ) -> Optional[MemoryEstimate]:
     if not items:
         return None
-    if gpu_layers is None:
+    total_layers = items[-1].offloadLayers
+    if gpu_layers is None or total_layers is None:
         return items[-1]
-    target_layers = min(gpu_layers, items[-1].offloadLayers)
+    target_layers = min(gpu_layers, total_layers)
     return next(
         (item for item in items if item.offloadLayers == target_layers),
         items[-1],
@@ -361,11 +362,6 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
         Explicit GPUSTACK_MODEL_VRAM_CLAIM / GPUSTACK_MODEL_RAM_CLAIM overrides
         take precedence. When both are declared, gguf-parser is skipped.
         """
-        env_vram_claim = get_vram_claim_from_model_env(self._model)
-        env_ram_claim = get_ram_claim_from_model_env(self._model)
-        if env_vram_claim is not None and env_ram_claim is not None:
-            return env_vram_claim, env_ram_claim
-
         gpu_layers = _explicit_gguf_gpu_layers(self._model)
         if gpu_layers == 0 and not self._model.cpu_offloading:
             self._messages = [
@@ -373,6 +369,11 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
                 "Please allow CPU offloading in the model configuration."
             ]
             return None
+
+        env_vram_claim = get_vram_claim_from_model_env(self._model)
+        env_ram_claim = get_ram_claim_from_model_env(self._model)
+        if env_vram_claim is not None and env_ram_claim is not None:
+            return env_vram_claim, env_ram_claim
 
         offload = GPUOffloadEnum.Full
         if gpu_layers == 0:
@@ -410,11 +411,12 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
             return None
 
         items = claim.resource_claim_estimate.items
+        total_layers = items[-1].offloadLayers if items else None
         if (
             gpu_layers is not None
             and gpu_layers > 0
-            and items
-            and gpu_layers < items[-1].offloadLayers
+            and total_layers is not None
+            and gpu_layers < total_layers
             and not self._model.cpu_offloading
         ):
             self._messages = [
