@@ -46,6 +46,7 @@ from gpustack.utils.hub import (
     sum_weight_file_sizes,
 )
 from gpustack.utils.model_config import safe_pretrained_config_from_dict
+from gpustack.utils.path_security import PathSecurityError, resolve_safe_path
 from gpustack.utils import platform
 from gpustack.utils.diffusion import normalize_diffusers_model_index
 
@@ -1498,7 +1499,23 @@ def calculate_diffusion_model_weight_size(path: str) -> int:
 
     # Scan each component directory
     for component_dir in component_dirs:
-        component_path = os.path.join(path, component_dir)
+        try:
+            component_path = str(
+                resolve_safe_path(
+                    component_dir,
+                    base_dir=path,
+                    reject_absolute_relative=True,
+                    reject_dotdot_segments=True,
+                    allow_base_itself=False,
+                )
+            )
+        except PathSecurityError:
+            logger.warning(
+                "Skipping invalid diffusion component path %r in %s",
+                component_dir,
+                path,
+            )
+            continue
 
         if not os.path.isdir(component_path):
             continue

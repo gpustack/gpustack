@@ -241,3 +241,27 @@ def test_local_diffusion_weight_size_counts_one_copy_per_component(
             os.ftruncate(f.fileno(), size)
 
     assert calculate_diffusion_model_weight_size(str(tmp_path)) == expected
+
+
+def test_local_diffusion_weight_size_skips_escaping_component_paths(tmp_path):
+    model_dir = tmp_path / "model"
+    outside_dir = tmp_path / "outside"
+    (model_dir / "unet").mkdir(parents=True)
+    outside_dir.mkdir()
+
+    with open(model_dir / "unet" / "model.safetensors", "wb") as f:
+        os.ftruncate(f.fileno(), 1234)
+    with open(outside_dir / "model.safetensors", "wb") as f:
+        os.ftruncate(f.fileno(), 99_999)
+    os.symlink(outside_dir, model_dir / "linked_outside")
+
+    model_index = {
+        "_class_name": "StableDiffusionPipeline",
+        "unet": ["diffusers", "UNet2DConditionModel"],
+        "../outside": ["diffusers", "FakeComponent"],
+        str(outside_dir): ["diffusers", "FakeAbsComponent"],
+        "linked_outside": ["diffusers", "FakeSymlinkComponent"],
+    }
+    (model_dir / "model_index.json").write_text(json.dumps(model_index))
+
+    assert calculate_diffusion_model_weight_size(str(model_dir)) == 1234
