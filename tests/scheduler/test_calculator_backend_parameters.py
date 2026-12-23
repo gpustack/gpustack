@@ -62,6 +62,24 @@ def test_from_args_reads_the_backend_parameters(
     assert params.parallel_size == expected_parallel_size
 
 
+@pytest.mark.parametrize('flag', ['-cb', '-cram 64', '-cmoe', '-ctkd q4_0'])
+def test_foreign_short_options_do_not_hide_gguf_settings(flag):
+    params = _parse(['-c32768', flag, '-ctk=q8_0', '-ctv f16', '-b1024'])
+    assert params.ctx_size == 32768
+    assert params.batch_size == 1024
+    assert params.cache_type_k == 'q8_0'
+    assert params.cache_type_v == 'f16'
+
+
+def test_gguf_long_options_normalize_only_the_name():
+    args = ['--ctx_size 32768', '--cache_type_k=q8_0', '--flash_attn on']
+    params = _parse(args)
+    assert params.ctx_size == 32768
+    assert params.cache_type_k == 'q8_0'
+    assert params.flash_attention is True
+    assert args == ['--ctx_size 32768', '--cache_type_k=q8_0', '--flash_attn on']
+
+
 def test_from_args_keeps_the_other_parameters_readable():
     """A parameter that the parser does not know does not hide the known ones."""
     params = _parse(['--unknown-parameter 1', '-c 24576', '--parallel 1'])

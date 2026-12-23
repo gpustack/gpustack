@@ -226,6 +226,17 @@ def _parse_draft_gpu_layers(value: str) -> int:
 
 
 class NoExitArgumentParser(argparse.ArgumentParser):
+    def _get_option_tuples(self, option_string):
+        # Exact options have already matched. An unknown flag such as -cb is
+        # a separate llama.cpp option, not a context size attached to -c.
+        if (
+            option_string.startswith(("-c", "-b"))
+            and len(option_string) > 2
+            and option_string[2].isalpha()
+        ):
+            return []
+        return super()._get_option_tuples(option_string)
+
     def error(self, message):
         raise argparse.ArgumentError(None, message)
 
@@ -234,6 +245,16 @@ class NoExitArgumentParser(argparse.ArgumentParser):
             raise argparse.ArgumentError(None, message or "Unknown error")
         # Ignore exit with status 0 (e.g., --help, --version)
         return
+
+
+def _gguf_parameter_tokens(parameters: Optional[List[str]]) -> List[str]:
+    """Match llama.cpp's long option spelling without changing argument values."""
+    tokens = flatten_to_argv(parameters)
+    for index, token in enumerate(tokens):
+        if token.startswith("--"):
+            key, sep, value = token.partition("=")
+            tokens[index] = key.replace("_", "-") + sep + value
+    return tokens
 
 
 # llama.cpp takes a value for these boolean flags, e.g. "--flash-attn on|off|auto".
@@ -551,7 +572,7 @@ class GGUFParserCommandMutableParameters:
             # into the flag spelling, so that the parser reads what the user
             # asked for.
             argv, unrecognized = rewrite_value_bool_flags(
-                flatten_to_argv(args), VALUE_TAKING_BOOL_FLAGS
+                _gguf_parameter_tokens(args), VALUE_TAKING_BOOL_FLAGS
             )
             for value in unrecognized:
                 slogger.warning(f"Ignored an unsupported boolean flag value: {value}")
