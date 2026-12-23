@@ -331,3 +331,14 @@ def test_embedded_credential_options_are_masked(option):
     command = f"client {option}"
     assert mask_env_values({"EXTRA_ARGS": command}) == {"EXTRA_ARGS": _MASK}
     assert redact_parameters(["--options", command]) == ["--options", _MASK]
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["--ctx.auth=opaque", '--ctx.pass="two words"', "-ctx.key=opaque", "--auth=opaque"],
+)
+def test_redact_text_masks_inline_credential_flags(option):
+    command = f"client {option} --port 8000"
+    flag = option.split("=", 1)[0]
+    assert redact_text(command) == f"client {flag}={_MASK} --port 8000"
+    assert redact_text(command, keep_keys=False) == "client [redacted] --port 8000"

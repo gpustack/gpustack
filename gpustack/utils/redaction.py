@@ -29,7 +29,8 @@ _SECRET_FLAG = re.compile(_SECRET_FLAG_PATTERN, re.I)
 _JSON_SECRET_FIELD = re.compile(rf"(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})", re.I)
 _CREDENTIAL = re.compile(
     rf"""(?ix)
-    (?P<key>\b{_SECRET_KEY}\b)["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?
+    (?:(?P<key>\b{_SECRET_KEY}\b)["']?\s*[:=]|(?P<inline_flag>{_SECRET_FLAG_PATTERN})=)
+        \s*(?:(?:bearer|basic)\s+)?
         (?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}}\]]+)
     | (?P<flag>{_SECRET_FLAG_PATTERN})[ \t]+(?:"[^"]*"|'[^']*'|[^\s,;]+)
     | (?P<scheme>\b(?:bearer|basic))\s+[^\s"',;]+
@@ -51,7 +52,7 @@ _EMBEDDED_CREDENTIAL = re.compile(
 
 
 def _masked_match(match: re.Match) -> str:
-    if key := match["key"]:
+    if key := match["key"] or match["inline_flag"]:
         return f"{key}={_MASK}"
     if label := match["flag"] or match["scheme"]:
         return f"{label} {_MASK}"
