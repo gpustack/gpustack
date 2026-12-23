@@ -20,13 +20,13 @@ MODEL_ID = 5
 CLUSTER_ID = 3
 
 
-def _target(id: int):
+def _target(id: int, model_id: int = MODEL_ID):
     return ModelRouteTarget(
         id=id,
         route_id=id,
         name=f"t-{id}",
         route_name=f"r-{id}",
-        model_id=MODEL_ID,
+        model_id=model_id,
         weight=1,
         state=TargetStateEnum.ACTIVE,
     )
@@ -137,6 +137,88 @@ async def test_plain_replica_endpoint_notify(changed_fields, should_notify):
     if should_notify:
         assert "instance_endpoints" in notify.await_args.kwargs["event"].changed_fields
         assert notify_ai_proxy.await_args.args[1] == {MODEL_ID}
+
+
+@pytest.mark.asyncio
+async def test_route_ai_proxy_sync_covers_live_target_models():
+    controller = ModelRouteController.__new__(ModelRouteController)
+    controller._config = object()
+    controller._higress_extension_api = object()
+    deleted = _target(3, model_id=7)
+    deleted.deleted_at = "2026-01-01"
+    sync = AsyncMock()
+
+    with (
+        patch(
+            "gpustack.server.controllers.ModelRouteTarget.all_by_field",
+            AsyncMock(
+                return_value=[
+                    _target(1, model_id=5),
+                    _target(2, model_id=6),
+                    deleted,
+                ]
+            ),
+        ),
+        patch("gpustack.server.controllers.sync_model_ai_proxy", sync),
+    ):
+        await controller._sync_route_ai_proxy(None, ModelRoute(id=1, name="r"))
+
+    assert [call.kwargs["model_id"] for call in sync.await_args_list] == [5, 6]
+
+
+@pytest.mark.asyncio
+async def test_route_reconcile_writes_ai_proxy_before_the_ingress():
+    """The route controller owns the ingress that exposes a service, so it
+    awaits the provider rule before calling the gateway writer."""
+    controller = ModelRouteController.__new__(ModelRouteController)
+    controller._disable_gateway = False
+    controller._config = object()
+    controller._higress_extension_api = object()
+    controller._networking_api = object()
+    controller._networking_istio_api = object()
+    order = []
+
+    class _Session:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *args):
+            return False
+
+    async def fake_sync_targets(session, event):
+        return False
+
+    async def fake_ai_proxy(session, route):
+        order.append("ai_proxy")
+
+    async def fake_gateway(**kwargs):
+        order.append("gateway")
+
+    with (
+        patch(
+            "gpustack.server.controllers.async_session",
+            return_value=_Session(),
+        ),
+        patch.object(
+            controller, "_sync_targets", AsyncMock(side_effect=fake_sync_targets)
+        ),
+        patch.object(
+            controller, "_sync_route_ai_proxy", AsyncMock(side_effect=fake_ai_proxy)
+        ),
+        patch(
+            "gpustack.server.controllers.sync_gateway",
+            AsyncMock(side_effect=fake_gateway),
+        ),
+        patch(
+            "gpustack.server.controllers.distribute_models_to_user",
+            AsyncMock(),
+        ),
+    ):
+        await controller._reconcile(
+            Event(type=EventType.UPDATED, data=ModelRoute(id=1, name="r"))
+        )
+
+    assert order == ["ai_proxy", "gateway"]
 
 
 class _NullSession:

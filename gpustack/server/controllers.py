@@ -9611,6 +9611,7 @@ class ModelRouteController:
             # sync targets will update model route record so make sure to do it before other operations
             updated = await self._sync_targets(session, event)
             if not self._disable_gateway and not updated:
+                await self._sync_route_ai_proxy(session, model_route)
                 await sync_gateway(
                     cfg=self._config,
                     session=session,
@@ -9621,3 +9622,31 @@ class ModelRouteController:
                     istio_networking_api=self._networking_istio_api,
                 )
             await distribute_models_to_user(session, model_route, event)
+
+    async def _sync_route_ai_proxy(
+        self, session: AsyncSession, model_route: ModelRoute
+    ) -> None:
+        """Write every referenced deployment's provider rule before the ingress.
+
+        The Model controller owns the ai-proxy CR, but this controller owns the
+        ingress that exposes the services. Awaiting the rule here makes the
+        ordering a completion guarantee: a reconcile that adds a service cannot
+        write the ingress before that service's provider rule exists.
+        """
+        targets = await ModelRouteTarget.all_by_field(
+            session, "route_id", model_route.id
+        )
+        model_ids = sorted(
+            {
+                target.model_id
+                for target in targets
+                if target.deleted_at is None and target.model_id is not None
+            }
+        )
+        for model_id in model_ids:
+            await sync_model_ai_proxy(
+                cfg=self._config,
+                session=session,
+                extensions_api=self._higress_extension_api,
+                model_id=model_id,
+            )
