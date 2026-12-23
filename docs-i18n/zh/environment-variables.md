@@ -162,8 +162,11 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_USAGE_DETAILS_RETENTION_MONTHS`          | `model_usage_details`（逐请求审计表）的保留期限。仅由 leader 运行的归档器会将早于此期限的记录（以 `COALESCE(completed_at, created_at)` 为基准）移至 `model_usage_details_archive`。                          | `13`         | Server     |
 | `GPUSTACK_USAGE_DETAILS_ARCHIVE_CRON`              | 用量明细归档器定期扫描使用的 Cron 表达式（UTC）。无论此计划如何设置，归档器也会在 Server 启动时执行一次。                                                                                                 | `0 3 * * *`  | Server     |
 | `GPUSTACK_USAGE_DETAILS_ARCHIVE_BATCH_SIZE`        | 每批归档迁移的行数。较小批次有助于在对复制延迟敏感的环境中缩短事务，较大批次可减少往返开销。                                                                           | `1000`       | Server     |
-| `GPUSTACK_USAGE_DETAILS_BUFFER_MAX_SIZE`           | 两次刷写之间，内存中的逐请求明细缓冲区的硬上限。在持续刷写失败（数据库不可用、表结构不一致）时限制内存增长。溢出时丢弃最早的记录，并输出 `WARNING` 日志。                           | `100000`     | Server     |
+| `GPUSTACK_USAGE_DETAILS_BUFFER_MAX_SIZE`           | 两次刷写之间，内存中的逐请求明细缓冲区的硬上限。在持续刷写失败（数据库不可用、表结构不一致）时限制内存增长。溢出时最早的记录会写入磁盘，并在下一次刷写成功后回放；写失败时丢弃这些记录并输出 `CRITICAL` 日志。 | `100000`     | Server     |
+| `GPUSTACK_USAGE_DETAILS_SPILL_DIR`                 | 从缓冲区驱逐的用量明细行的目录。默认为 `<data_dir>/usage-details-spill/<process>`，其中 `<process>` 为 `server` 或 `usage-ingest`，因为嵌入式部署中两个进程共用数据目录。显式值按原样使用；共享存储的副本需要各自独立的路径。 | (empty)      | Server, usage-ingest |
+| `GPUSTACK_USAGE_DETAILS_SPILL_MAX_BYTES`           | spill 文件总大小的环形缓冲区上限。当新文件会超出该上限时，删除最旧的文件以腾出空间。 | `1073741824` | Server, usage-ingest |
 | `GPUSTACK_USAGE_DETAILS_SPILL_PENDING_MAX_ROWS`    | 进程内待写 spill 积压的行数硬上限。单个后台 spill writer 会排空这些行；积压满时，新驱逐的批次会被丢弃并输出节流 `CRITICAL` 日志，同时释放其 dedup id，与 spill 写失败的处理一致。 | `10000`      | Server, usage-ingest |
+| `GPUSTACK_USAGE_DETAILS_REPLAY_BATCH_SIZE`         | 每次尝试回放到数据库的行数，使积压较大时单次尝试仍有界。 | `1000`       | Server, usage-ingest |
 | `GPUSTACK_RESOURCE_USAGE_TICK_SECONDS`             | 实例用量采集器的定时执行间隔（秒）。对于自上次执行以来没有生命周期事件的长时间运行 GPU/CPU 实例，此任务会刷写累积的运行时长。                                                    | `300`        | Server     |
 | `GPUSTACK_STORAGE_USAGE_TICK_SECONDS`              | 持久卷（存储）用量采集器的定时执行间隔（秒）。                                                                                                                                                            | `300`        | Server     |
 | `GPUSTACK_METERED_USAGE_SEAL_GRACE_SECONDS`        | 小时桶结束后、封存（最终确定）前的宽限窗口（秒）。当 `now >= bucket_end + grace` 时封存，用于容纳延迟事件或时钟偏差；此值应大于采集间隔。已封存的桶不可修改。 | `900`        | Server     |

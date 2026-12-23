@@ -172,8 +172,11 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | `GPUSTACK_USAGE_DETAILS_RETENTION_MONTHS`          | `model_usage_details`（リクエスト単位の監査テーブル）の保持期間。`COALESCE(completed_at, created_at)` を基準として、この期間より古い行をリーダー専用のアーカイバーが `model_usage_details_archive` に移動します。 | `13`         | サーバー |
 | `GPUSTACK_USAGE_DETAILS_ARCHIVE_CRON`              | 使用量明細の定期アーカイブの Cron 式（UTC）。このスケジュールに関係なく、サーバー起動時にも 1 回実行します。 | `0 3 * * *`  | サーバー |
 | `GPUSTACK_USAGE_DETAILS_ARCHIVE_BATCH_SIZE`        | アーカイブ移動のバッチあたりの行数。小さくすると複製遅延に敏感な環境でトランザクションを短く保ち、大きくすると往復のオーバーヘッドを減らします。 | `1000`       | サーバー |
-| `GPUSTACK_USAGE_DETAILS_BUFFER_MAX_SIZE`           | フラッシュ間にメモリーに保持するリクエスト明細バッファーの上限。DB 停止やスキーマ差異によってフラッシュが失敗し続けても、メモリー増加を制限します。超過時は最も古い項目を破棄し、`WARNING` ログを記録します。 | `100000`     | サーバー |
+| `GPUSTACK_USAGE_DETAILS_BUFFER_MAX_SIZE`           | フラッシュ間にメモリーに保持するリクエスト明細バッファーの上限。DB 停止やスキーマ差異によってフラッシュが失敗し続けても、メモリー増加を制限します。超過時は最も古い項目をディスクにスピルし、次回のフラッシュ成功後に再生します。スピル失敗時はそれらを破棄し、`CRITICAL` ログを記録します。 | `100000`     | サーバー |
+| `GPUSTACK_USAGE_DETAILS_SPILL_DIR`                 | バッファーから追い出された使用量明細行のディレクトリ。デフォルトは `<data_dir>/usage-details-spill/<process>` で、`<process>` は `server` または `usage-ingest` です。組み込みデプロイでは 2 つのプロセスがデータディレクトリを共有するためです。明示的な値はそのまま使われ、ストレージを共有するレプリカはレプリカごとのパスが必要です。 | （空） | Server, usage-ingest |
+| `GPUSTACK_USAGE_DETAILS_SPILL_MAX_BYTES`           | スピルファイルの合計サイズに対するリングバッファーの上限。新しいファイルがこの上限を超える場合、最も古いファイルを削除して空きを作ります。 | `1073741824` | Server, usage-ingest |
 | `GPUSTACK_USAGE_DETAILS_SPILL_PENDING_MAX_ROWS`    | プロセス内のスピル書き込み待ちバックログの行数の上限。単一のバックグラウンドライターが排空します。バックログが満杯の場合、新しく追い出されたバッチは間引きされた `CRITICAL` ログとともに破棄され、その重複排除 ID が解放されます。スピル書き込み失敗時と同じ処理です。 | `10000`      | Server, usage-ingest |
+| `GPUSTACK_USAGE_DETAILS_REPLAY_BATCH_SIZE`         | 1 回の試行でデータベースに再生する行数。バックログが大きくても 1 回の試行が有界に収まるようにします。 | `1000`       | Server, usage-ingest |
 | `GPUSTACK_RESOURCE_USAGE_TICK_SECONDS`             | インスタンス使用量コレクターの定期処理間隔（秒）。前回以降にライフサイクルイベントがなかった長時間実行中の GPU/CPU インスタンスについて、累積稼働時間をフラッシュします。 | `300`        | サーバー |
 | `GPUSTACK_STORAGE_USAGE_TICK_SECONDS`              | 永続ボリューム（ストレージ）の使用量コレクターの定期処理間隔（秒）。 | `300`        | サーバー |
 | `GPUSTACK_METERED_USAGE_SEAL_GRACE_SECONDS`        | 時間バケット終了から確定までの猶予（秒）。`now >= bucket_end + grace` で確定し、遅延イベントや時刻のずれを吸収します。定期処理間隔より大きくしてください。確定済みバケットは変更不可です。 | `900`        | サーバー |
