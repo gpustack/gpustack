@@ -26,6 +26,7 @@ from gpustack.schemas.models import (
 from gpustack.schemas.workers import Worker
 from gpustack.utils.model_config import get_hf_text_config, get_max_model_len
 from gpustack.scheduler.calculator import get_pretrained_config_with_workers
+from gpustack.scheduler.metadata_errors import transient_metadata_error
 from gpustack.utils.gpu import (
     abbreviate_worker_gpu_indexes,
     group_gpu_ids_by_worker,
@@ -410,9 +411,12 @@ class ScheduleCandidatesSelector(ABC):
             )
         except (EngineCompatibilityError, PDPairingError):
             raise
-        except (OSError, ValueError):
+        except (OSError, ValueError) as e:
             if not self._allows_missing_pretrained_config():
                 raise
+            unavailable = transient_metadata_error(e)
+            if unavailable is not None:
+                raise unavailable from e
             return None
 
     async def _init_model_parameters(self, workers: List[Worker]):

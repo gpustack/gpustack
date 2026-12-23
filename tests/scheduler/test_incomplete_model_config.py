@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import requests
 
 from gpustack.policies import utils as policy_utils
 from gpustack.policies.candidate_selectors import (
@@ -20,6 +21,7 @@ from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector 
 )
 from gpustack.policies.resource_view import ResourceView
 from gpustack.scheduler import calculator, scheduler
+from gpustack.scheduler.metadata_errors import transient_metadata_error
 from gpustack.schemas.models import BackendEnum, Model, SourceEnum
 from gpustack.validation.scheduler import EngineCompatibilityError
 from tests.fixtures.workers.fixtures import (
@@ -79,7 +81,7 @@ def legacy_vllm_model(partial_model):
 @pytest.mark.parametrize("backend", [None, ""])
 @pytest.mark.parametrize(
     "read_error,classified",
-    [(None, True), (OSError, True), (TimeoutError, True), (OSError, False)],
+    [(None, True), (OSError, True), (FileNotFoundError, True), (OSError, False)],
 )
 @pytest.mark.asyncio
 async def test_legacy_vllm_reserves_memory_without_metadata(
@@ -105,6 +107,36 @@ async def test_legacy_vllm_reserves_memory_without_metadata(
     assert candidate.computed_resource_claim.vram == {
         gpu.index: int(0.9 * gpu.memory.total)
     }
+
+
+@pytest.mark.parametrize(
+    "transport_error,wrapped",
+    [
+        (TimeoutError, False),
+        (requests.ConnectionError, False),
+        (requests.Timeout, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_legacy_vllm_propagates_transient_metadata_errors(
+    config, legacy_vllm_model, monkeypatch, transport_error, wrapped
+):
+    del legacy_vllm_model.env["GPUSTACK_SKIP_MODEL_EVALUATION"]
+
+    def read_config(model):
+        error = transport_error("https://hub.example/model/config.json")
+        if wrapped:
+            raise ValueError("Failed to read config") from error
+        raise error
+
+    monkeypatch.setattr(calculator, "get_pretrained_config", read_config)
+    selector = scheduler.build_candidate_selector(
+        config, legacy_vllm_model, [], resource_view=ResourceView([])
+    )
+    with pytest.raises(ValueError, match="Please retry") as exc:
+        await selector.select_candidates([linux_nvidia_1_4090_24gx1()])
+    assert transient_metadata_error(exc.value) is not None
+    assert "hub.example" not in str(exc.value)
 
 
 @pytest.mark.asyncio
