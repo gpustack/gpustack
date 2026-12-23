@@ -13,8 +13,10 @@ OPENGAUSS_SHA256_AUTH_HINT = (
     "If you are connecting to openGauss, standard PostgreSQL drivers do not "
     "support openGauss's default sha256-only password format "
     "(password_encryption_type = 2). Configure password_encryption_type = 1 "
-    "(dual sha256 + md5 storage) or 0 (md5) on openGauss and reset the role "
-    "password with ALTER USER <role> WITH PASSWORD '...'."
+    "(dual sha256 + md5 storage) or 0 (md5) via gs_guc reload "
+    '(e.g., gs_guc reload -D <data_dir> -c "password_encryption_type = 1"; '
+    "in-session SET is not supported) and reset the role password with "
+    "ALTER USER <role> WITH PASSWORD '...'."
 )
 
 
