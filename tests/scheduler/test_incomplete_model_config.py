@@ -109,6 +109,52 @@ async def test_legacy_vllm_reserves_memory_without_metadata(
     }
 
 
+@pytest.mark.parametrize("category", ["embedding", "reranker"])
+@pytest.mark.parametrize("backend", [None, ""])
+@pytest.mark.asyncio
+async def test_legacy_vllm_pooling_models_honor_explicit_vram_without_config(
+    config, legacy_vllm_model, monkeypatch, category, backend
+):
+    legacy_vllm_model.backend = backend
+    legacy_vllm_model.categories = [category]
+    monkeypatch.setattr(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        AsyncMock(side_effect=FileNotFoundError("Missing config.json")),
+    )
+    selector = scheduler.build_candidate_selector(
+        config, legacy_vllm_model, [], resource_view=ResourceView([])
+    )
+    worker = linux_nvidia_1_4090_24gx1()
+    (candidate,) = await selector.select_candidates([worker])
+    assert candidate.estimated_vram_claim == 4 * 1024**3
+    assert candidate.computed_resource_claim.vram == {
+        worker.status.gpu_devices[0].index: 4 * 1024**3
+    }
+
+
+@pytest.mark.parametrize("claim", [None, "0", "-1", "invalid"])
+@pytest.mark.asyncio
+async def test_legacy_pooling_fallback_requires_positive_vram(
+    config, legacy_vllm_model, monkeypatch, claim
+):
+    legacy_vllm_model.categories = ["embedding"]
+    legacy_vllm_model.env = (
+        {} if claim is None else {"GPUSTACK_MODEL_VRAM_CLAIM": claim}
+    )
+    monkeypatch.setattr(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        AsyncMock(side_effect=FileNotFoundError("Missing config.json")),
+    )
+    selector = scheduler.build_candidate_selector(
+        config, legacy_vllm_model, [], resource_view=ResourceView([])
+    )
+    with pytest.raises(ValueError, match="Missing config.json"):
+        await selector.select_candidates([linux_nvidia_1_4090_24gx1()])
+
+
+@pytest.mark.parametrize("category", ["llm", "embedding", "reranker"])
 @pytest.mark.parametrize(
     "transport_error,wrapped",
     [
@@ -119,8 +165,9 @@ async def test_legacy_vllm_reserves_memory_without_metadata(
 )
 @pytest.mark.asyncio
 async def test_legacy_vllm_propagates_transient_metadata_errors(
-    config, legacy_vllm_model, monkeypatch, transport_error, wrapped
+    config, legacy_vllm_model, monkeypatch, transport_error, wrapped, category
 ):
+    legacy_vllm_model.categories = [category]
     del legacy_vllm_model.env["GPUSTACK_SKIP_MODEL_EVALUATION"]
 
     def read_config(model):

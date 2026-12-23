@@ -19,8 +19,10 @@ from gpustack.schemas.models import (
     RoleEffectiveModel,
     find_role,
     get_backend_family,
+    is_embedding_model,
     is_llm_model,
     is_omni_model,
+    is_reranker_model,
     require_backend_family,
 )
 from gpustack.schemas.workers import Worker
@@ -50,6 +52,7 @@ from gpustack.policies.utils import (
     get_computed_ram_claim,
     get_model_num_attention_heads,
     get_model_vision_num_attention_heads,
+    get_vram_claim_from_model_env,
     get_worker_model_instances,
     gpu_pool_width,
     ram_not_enough,
@@ -396,10 +399,16 @@ class ScheduleCandidatesSelector(ABC):
         return (
             self._backend_family == BackendEnum.VLLM
             and not self._model.backend
-            and is_llm_model(self._model)
             and not self._model.scheduler_validation
             and not server_validation()
             and not getattr(self._config, "scheduler_validation", None)
+            and (
+                is_llm_model(self._model)
+                or (
+                    (is_embedding_model(self._model) or is_reranker_model(self._model))
+                    and (get_vram_claim_from_model_env(self._model) or 0) > 0
+                )
+            )
         )
 
     async def _load_pretrained_config(
