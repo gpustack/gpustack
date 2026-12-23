@@ -1861,6 +1861,48 @@ def test_epd_does_not_budget_a_full_language_model_for_the_encoder():
     assert result.required_vram_gb == 20000
 
 
+@pytest.mark.parametrize("declare_hardware", [True, False])
+def test_epd_encoder_cards_cannot_satisfy_checkpoint_memory(declare_hardware):
+    epd = disaggregated_variant(vram_gb=100)
+    epd.disaggregation.topology = "epd"
+    epd.disaggregation.roles.append(RecipeRole(name="encoder", replicas=2))
+    for role in epd.disaggregation.members:
+        role.gpu_count = 4
+    if declare_hardware:
+        epd.hardware.worker_count = epd.hardware.gpu_count = 4
+    else:
+        epd.hardware = None
+    workers = [linux_nvidia_26_H200_141gx8() for _ in range(4)]
+    for worker in workers:
+        worker.status.gpu_devices = worker.status.gpu_devices[:4]
+        for gpu in worker.status.gpu_devices:
+            gpu.memory.total = 16 * 1024**3
+    assert service.static_fit(epd, workers[:3], CUDA_VERSIONS).required_workers == 4
+    result = service.static_fit(epd, workers, CUDA_VERSIONS)
+    assert result.fit == RecipeFitEnum.INCOMPATIBLE
+    assert result.required_vram_gb == 200
+    assert result.available_vram_gb == 128
+    assert "largest 2 workers" in result.messages[0]
+
+
+@pytest.mark.parametrize("workers,encoders", [(1, 1), (2, 5)])
+def test_epd_shared_workers_reserve_encoder_cards_for_the_vision_tower(
+    workers, encoders
+):
+    epd = disaggregated_variant(vram_gb=500)
+    epd.disaggregation.topology = "epd"
+    epd.disaggregation.roles.append(RecipeRole(name="encoder", gpu_count=2))
+    for role in epd.disaggregation.members[:2]:
+        role.gpu_count = 3
+    epd.hardware.worker_count = workers
+    epd.disaggregation.members[-1].replicas = encoders
+    worker = linux_nvidia_26_H200_141gx8()
+    for gpu in worker.status.gpu_devices:
+        gpu.memory.total = 100 * 1024**3
+    result = service.static_fit(epd, [worker] * workers, CUDA_VERSIONS)
+    assert result.available_vram_gb == 600
+
+
 def catalog_spec_variant(**spec):
     data = {
         "mode": "standard",
@@ -2841,7 +2883,8 @@ def test_detail_and_render_use_the_same_cluster_owner(monkeypatch, org):
                 "--speculative-config.num_speculative_tokens=3",
             ],
         ),
-        ("SGLang", ["--speculative-algorithm=EAGLE", "--speculative-num-steps", "3"]),
+        ("vLLM", ["  --speculative_config", '{"method":"mtp"}']),
+        ("SGLang", ["--speculative-algorithm=EAGLE", "  --speculative-num-steps", "3"]),
     ],
 )
 def test_encoder_omits_speculative_settings_shared_by_prefill_and_decode(

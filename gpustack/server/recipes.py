@@ -1358,22 +1358,29 @@ def spanned_workers(variant: RecipeVariant) -> int:
     return 1
 
 
+def _shared_layout(variant: RecipeVariant) -> bool:
+    """A group layout that does not assign each role its own workers."""
+    hardware = variant.hardware
+    if not hardware or not variant.disaggregation:
+        return False
+    members = variant.disaggregation.members
+    return hardware.worker_count != sum(
+        r.worker_count * r.replicas for r in members
+    ) or hardware.gpu_count != max((r.gpu_count for r in members), default=0)
+
+
 def _worker_requirements(variant: RecipeVariant) -> List[Tuple[int, int]]:
     """Minimum cards per worker and the number of workers needing at least that many."""
     hardware = variant.hardware
-    if not variant.disaggregation:
+    if not variant.disaggregation or _shared_layout(variant):
         return [(hardware.gpu_count, hardware.worker_count)] if hardware else []
+    return _role_requirements(variant.disaggregation.members)
 
+
+def _role_requirements(members: List[RecipeRole]) -> List[Tuple[int, int]]:
     counts = Counter()
-    for role in variant.disaggregation.members:
+    for role in members:
         counts[role.gpu_count] += role.worker_count * role.replicas
-    # An explicit group layout can put multiple roles on the same worker.
-    # Use per-role counts only when the hardware summarizes distinct workers.
-    if hardware and (
-        hardware.worker_count != sum(counts.values())
-        or hardware.gpu_count != max(counts, default=0)
-    ):
-        return [(hardware.gpu_count, hardware.worker_count)]
 
     # A worker needed for eight GPUs also counts towards the two-GPU
     # threshold. Cumulative demand prevents counting that worker twice.
@@ -1571,11 +1578,41 @@ def _worker_memory(variant: RecipeVariant, workers: List[Worker]) -> List[List[i
 
 
 def largest_worker_vram_gb(variant: RecipeVariant, workers: List[Worker]) -> int:
-    """The GPU memory, in GB, of the cluster's best-equipped workers on the
-    cards of a variant's vendors, as many as one replica spans: what it can
-    take at most."""
-    memory = _worker_memory(variant, workers)
-    requirements = _worker_requirements(variant)
+    """Upper bound on memory available for full checkpoints, in GiB."""
+    return _checkpoint_capacity(variant, _worker_memory(variant, workers))[0]
+
+
+def _checkpoint_capacity(
+    variant: RecipeVariant, memory: List[List[int]]
+) -> Tuple[int, int]:
+    """Memory and worker count for the roles loading the full checkpoint."""
+    pd = variant.disaggregation
+    if not pd or pd.topology != "epd":
+        return _available_vram_gb(
+            memory, _worker_requirements(variant)
+        ), spanned_workers(variant)
+
+    members = [role for role in pd.members if role.name != ENCODER_ROLE]
+    requirements = _role_requirements(members)
+    spans = requirements[-1][1]
+    hardware = variant.hardware
+    if hardware and _shared_layout(variant):
+        # A shared layout does not say which workers host P/D. Bound capacity
+        # by both the group layout and the number of cards P/D can actually use.
+        spans = min(spans, hardware.worker_count)
+        requirements = [(hardware.gpu_count, spans)]
+        cards = sum(r.gpu_count * r.worker_count * r.replicas for r in members)
+        sizes = sorted(
+            (size for row in memory for size in row[: hardware.gpu_count]), reverse=True
+        )
+        limit = sum(sizes[:cards]) // (1024**3)
+        return min(limit, _available_vram_gb(memory, requirements)), spans
+    return _available_vram_gb(memory, requirements), spans
+
+
+def _available_vram_gb(
+    memory: List[List[int]], requirements: List[Tuple[int, int]]
+) -> int:
     if not requirements:
         return max(map(sum, memory), default=0) // (1024**3)
     # For roles taking two and eight cards, count the first two cards on
@@ -1640,7 +1677,6 @@ def static_fit(
             messages=[f"The cluster has no {' or '.join(vendors)} accelerators."],
             missing_vendors=vendors,
         )
-    spans = spanned_workers(variant)
     memory = _worker_memory(variant, workers)
     for per_worker, required_workers in _worker_requirements(variant):
         equipped = sum(len(row) >= per_worker for row in memory)
@@ -1668,7 +1704,7 @@ def static_fit(
         else 1
     )
     required = (variant.vram_gb or 0) * members
-    available = largest_worker_vram_gb(variant, workers) if required else 0
+    available, spans = _checkpoint_capacity(variant, memory) if required else (0, 0)
     if required and required > available:
         largest = (
             "the largest worker has"

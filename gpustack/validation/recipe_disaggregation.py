@@ -111,12 +111,6 @@ def validate_recipe_disaggregation(variant: RecipeVariant) -> None:
         )
     for role in pd.roles:
         _check_role(role, pd, variant.backend)
-        if (
-            role.extended_kv_cache
-            and role.extended_kv_cache.enabled
-            and not catalog.mode(pd.mode).in_process_cache_versions
-        ):
-            raise ValueError(f"{pd.mode} does not support in-process KV cache.")
 
     router = pd.router.backend if pd.router else None
     selected = next(

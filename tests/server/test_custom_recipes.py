@@ -1084,6 +1084,7 @@ def test_cached_origins_track_revisions_even_when_content_is_restored():
     [
         ("vLLM", "vllm-nixl", "vLLM Router"),
         ("SGLang", "sglang-mooncake", "SGLang Model Gateway"),
+        ("SGLang", "sglang-nixl", "SGLang Model Gateway"),
     ],
 )
 async def test_epd_export_import_renders_the_same_deployment(backend, mode, router):
@@ -1124,7 +1125,6 @@ async def test_epd_export_import_renders_the_same_deployment(backend, mode, rout
     )
     item["backend"] = backend
     if backend == "SGLang":
-        roles[1].pop("extended_kv_cache")
         roles[1]["backend_version"] = "0.5.9"
     recipe = await service.prepare_custom_recipe(recipe_in(item))
     index = RecipeIndex(recipes={recipe.name: recipe})
@@ -1148,8 +1148,7 @@ async def test_epd_export_import_renders_the_same_deployment(backend, mode, rout
     assert encoder.env == {"ENGINE": "vision"}
     assert prefill.env == decode.env == {"ENGINE": "text"}
     assert prefill.backend_version == roles[1]["backend_version"]
-    if backend == "vLLM":
-        assert prefill.extended_kv_cache.ram_size == 32
+    assert prefill.extended_kv_cache.ram_size == 32
     assert proxy.backend == router and proxy.resources.cpu == 3
     assert not proxy.backend_parameters and not proxy.env
 
