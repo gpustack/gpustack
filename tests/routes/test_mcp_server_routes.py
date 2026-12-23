@@ -14,10 +14,13 @@ from sqlalchemy.exc import IntegrityError
 
 from gpustack.api.exceptions import (
     AlreadyExistsException,
+    ForbiddenException,
     InternalServerErrorException,
 )
+from gpustack.api.tenant import TenantContext
 from gpustack.routes.mcp_servers import (
     create_mcp_server,
+    delete_mcp_server,
     update_mcp_server,
     update_mcp_server_access,
 )
@@ -29,7 +32,7 @@ from gpustack.schemas.mcp_servers import (
     McpServerUpdate,
 )
 from gpustack.schemas.model_routes import AccessPolicyEnum
-from gpustack.schemas.principals import PrincipalType
+from gpustack.schemas.principals import OrgRole, PrincipalType
 
 
 class _FakeSession:
@@ -48,9 +51,12 @@ class _FakeSession:
 
 
 def _ctx():
-    return SimpleNamespace(
-        current_principal_id=1,
+    """An Org owner who is not a platform admin, acting as Org 1."""
+    return TenantContext(
         user=SimpleNamespace(id=1, kind=PrincipalType.USER),
+        is_platform_admin=False,
+        current_principal_id=1,
+        org_role=OrgRole.OWNER,
     )
 
 
@@ -205,3 +211,56 @@ async def test_a_principals_only_change_still_publishes_an_update_event(monkeypa
 
     server.update.assert_awaited_once_with(session, source={}, auto_commit=False)
     assert session.committed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda session, ctx: update_mcp_server(
+            session=session,
+            ctx=ctx,
+            id=7,
+            input=McpServerUpdate(
+                name="docs", endpoint_url="https://m.example.com/mcp"
+            ),
+            request=None,
+        ),
+        lambda session, ctx: delete_mcp_server(
+            session=session, ctx=ctx, id=7, request=None
+        ),
+        lambda session, ctx: update_mcp_server_access(
+            session=session,
+            ctx=ctx,
+            id=7,
+            access_request=McpAuthorizationUpdate(
+                access_policy=AccessPolicyEnum.ALLOWED_PRINCIPALS
+            ),
+            request=None,
+        ),
+    ],
+    ids=["update", "delete", "access"],
+)
+async def test_a_global_row_is_not_writable_by_an_org_owner(monkeypatch, mutate):
+    """A Global row (``owner_principal_id=None``) is visible to every Org and
+    belongs to none, so an Org owner must not update, delete, or change the
+    access policy of one: the visibility check alone would let the write
+    through, and only a platform admin may mutate a Global row."""
+    server = SimpleNamespace(
+        id=7,
+        owner_principal_id=None,
+        access_policy=AccessPolicyEnum.PUBLIC,
+        update=AsyncMock(),
+        delete=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.mcp_servers._visible_server", AsyncMock(return_value=server)
+    )
+    session = _FakeSession()
+
+    with pytest.raises(ForbiddenException):
+        await mutate(session, _ctx())
+
+    server.update.assert_not_awaited()
+    server.delete.assert_not_awaited()
+    assert session.committed is False

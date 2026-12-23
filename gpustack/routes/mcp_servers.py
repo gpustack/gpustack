@@ -17,6 +17,7 @@ from gpustack.api.exceptions import (
 from gpustack.api.management_audit import ManagementAudit
 from gpustack.api.tenant import (
     TenantContext,
+    assert_org_owned_writable,
     assert_resource_visible,
     require_org_role,
     tenant_list_conditions,
@@ -298,6 +299,7 @@ async def update_mcp_server(
 ):
     with ManagementAudit(ctx, "mcp_server.update", request, id) as audit:
         server = await _visible_server(session, ctx, id)
+        assert_org_owned_writable(ctx, server, resource_label="MCP server")
         audit.bind_owner(server)
         data = input.model_dump(exclude_unset=True, exclude={"auth"})
         # slug is deliberately absent from the update model: it is the public
@@ -336,6 +338,7 @@ async def delete_mcp_server(
 ):
     with ManagementAudit(ctx, "mcp_server.delete", request, id) as audit:
         server = await _visible_server(session, ctx, id)
+        assert_org_owned_writable(ctx, server, resource_label="MCP server")
         audit.bind_owner(server)
         try:
             await server.delete(session)
@@ -448,6 +451,7 @@ async def update_mcp_server_access(
 ):
     with ManagementAudit(ctx, "mcp_server.set_access", request, id) as audit:
         server = await _visible_server(session, ctx, id)
+        assert_org_owned_writable(ctx, server, resource_label="MCP server")
         audit.bind_owner(server)
         if access_request.principals is not None:
             await _validate_principals(session, access_request.principals)
