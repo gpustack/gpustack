@@ -61,7 +61,14 @@ Accepted recipes ship with the next recipe update.
 
 Find the exact weight repository in the Model Catalog or the
 [packaged recipes](../gpustack/assets/model-recipes.yaml). Check the repository
-ID, including any quantization suffix. Several checkpoints can share a card.
+ID, including any quantization suffix. A catalog card can offer several
+quantizations of the same weights. Keep different releases, fine-tunes and
+tasks separate even if their architectures match.
+
+For a standalone quantization, set `model.base_repo_id` to the original weight
+repository. For imported checkpoints with unusual names, maintainers can
+record the same relationship in
+[quantization-bases.yaml](../hack/recipes/quantization-bases.yaml).
 
 If the file exists, append to its list or its `profiles` field. Otherwise
 create a file containing a YAML list. GPUStack reuses the existing card and

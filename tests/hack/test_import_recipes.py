@@ -206,6 +206,45 @@ def write(document, output):
     importer.write_document(document, output)
 
 
+def test_quantization_lineage_survives_an_offline_rebuild():
+    models = [
+        {"repo_id": "org/Flash"},
+        {"repo_id": "org/Flash-FP8"},
+        {"repo_id": "other/Flash-NVFP4"},
+        {"repo_id": "other/Tuned"},
+        {"repo_id": "amd/gpt-oss-120b-w-mxfp4-a-fp8"},
+        {"repo_id": "nvidia/Gemma-4-26B-A4B-NVFP4"},
+    ]
+    recipes = [{"models": models}]
+    hub = {
+        "other/flash-nvfp4": importer._hub_metadata(
+            {"tags": ["base_model:quantized:org/Flash-1017"]}
+        ),
+        "other/tuned": importer._hub_metadata(
+            {"tags": ["base_model:org/Flash"], "cardData": {"base_model": "org/Flash"}}
+        ),
+    }
+    importer.attach_checkpoint_bases(recipes, hub)
+    importer.attach_checkpoint_bases(recipes)
+    assert [m.get("base_repo_id") for m in models] == [
+        None,
+        "org/Flash",
+        "org/Flash-1017",
+        None,
+        "openai/gpt-oss-120b",
+        "Google/gemma-4-26B-A4B-it",
+    ]
+
+
+def test_empty_overrides_and_invalid_hub_references_are_ignored(monkeypatch, tmp_path):
+    monkeypatch.setattr(importer, "IMPORT_CONFIG", tmp_path)
+    (tmp_path / "quantization-bases.yaml").write_text("# No overrides\n")
+    model = {"repo_id": "org/Model"}
+    info = importer._hub_metadata({"tags": ["base_model:quantized:org/a/b"]})
+    importer.attach_checkpoint_bases([{"models": [model]}], {"org/model": info})
+    assert "base_repo_id" not in model
+
+
 def test_write_document_checks_final_utf8_bytes_before_replacing_file(
     tmp_path, monkeypatch
 ):

@@ -130,6 +130,7 @@ def _check_repositories(recipe: CustomRecipeIn) -> None:
 
     repos = [v.repo_id for v in recipe.variants]
     repos.extend(m.repo_id for m in recipe.models)
+    repos.extend(m.base_repo_id for m in recipe.models if m.base_repo_id is not None)
     repos.extend(recipe.modelscope_ids)
     repos.extend(recipe.modelscope_ids.values())
     if any(not _REPO.fullmatch(repo) for repo in repos):
