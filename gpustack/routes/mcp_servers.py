@@ -4,7 +4,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set
 
 from fastapi import APIRouter, Depends, Request
-from sqlmodel import col, select
+from sqlalchemy import false
+from sqlmodel import col, or_, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.exc import IntegrityError, StatementError
 
@@ -13,6 +14,7 @@ from gpustack.api.exceptions import (
     BadRequestException,
     HTTPException,
     InternalServerErrorException,
+    NotFoundException,
 )
 from gpustack.api.management_audit import ManagementAudit
 from gpustack.api.tenant import (
@@ -22,6 +24,7 @@ from gpustack.api.tenant import (
     require_org_role,
     tenant_list_conditions,
 )
+from gpustack.schemas.common import PaginatedList
 from gpustack.schemas.mcp_servers import (
     McpAuthorizationList,
     McpAuthorizationUpdate,
@@ -63,6 +66,7 @@ from gpustack.server.mcp_client import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+my_mcp_servers_router = APIRouter()
 
 _write_gate = [Depends(require_org_role(OrgRole.OWNER))]
 
@@ -141,6 +145,69 @@ async def get_mcp_servers(
         )
         items = [_to_public(s, owner_names) for s in result.items]
     return McpServersPublic(pagination=result.pagination, items=items)
+
+
+async def _paginated_my_mcp_servers(
+    session: AsyncSession,
+    ctx: TenantContext,
+    params: McpServerListParams,
+    search: Optional[str],
+) -> PaginatedList:
+    """The consumption list query, kept separate from the HTTP handler."""
+    fuzzy_fields: Dict[str, Any] = {}
+    if search:
+        fuzzy_fields = {"name": search, "slug": search}
+    extra_conditions = await _consumption_conditions(session, ctx)
+    return await McpServer.paginated_by_query(
+        session=session,
+        fuzzy_fields=fuzzy_fields,
+        page=params.page,
+        per_page=params.perPage,
+        order_by=params.order_by,
+        extra_conditions=extra_conditions,
+    )
+
+
+@my_mcp_servers_router.get(
+    "", response_model=McpServersPublic, response_model_exclude_none=True
+)
+async def get_my_mcp_servers(
+    ctx: TenantContextDep,
+    params: McpServerListParams = Depends(),
+    search: Optional[str] = None,
+):
+    """List the MCP servers the caller can use.
+
+    The consumption counterpart of the management list: enabled servers
+    whose policy is PUBLIC or AUTHED, plus ALLOWED_PRINCIPALS servers with a
+    live grant naming the caller's user, a group they belong to, or their
+    Org. A platform admin in All mode sees every enabled server; in act-as
+    the grant lookup uses the acting Org only, which is what a member of
+    that Org would see.
+    """
+    async with async_session() as session:
+        result = await _paginated_my_mcp_servers(session, ctx, params, search)
+        owner_names = await _owner_names(
+            session, {s.owner_principal_id for s in result.items}
+        )
+        items = [_to_public(s, owner_names) for s in result.items]
+    return McpServersPublic(pagination=result.pagination, items=items)
+
+
+@my_mcp_servers_router.get(
+    "/{id}",
+    response_model=McpServerPublic,
+    response_model_exclude_none=True,
+)
+async def get_my_mcp_server(session: SessionDep, ctx: TenantContextDep, id: int):
+    """One server from the consumption view; 404 when the predicate denies it."""
+    conditions = await _consumption_conditions(session, ctx)
+    stmt = select(McpServer).where(McpServer.id == id, *conditions)
+    server = (await session.exec(stmt)).first()
+    if server is None:
+        raise NotFoundException(message=f"MCP server {id} not found")
+    owner_names = await _owner_names(session, {server.owner_principal_id})
+    return _to_public(server, owner_names)
 
 
 @router.post(
@@ -273,13 +340,56 @@ async def _visible_server(
     return server
 
 
+def _manages_server(ctx: TenantContext, server: McpServer) -> bool:
+    """Whether the caller holds the management view's read access."""
+    if ctx.is_platform_admin:
+        return True
+    return (
+        ctx.current_principal_id is not None
+        and server.owner_principal_id == ctx.current_principal_id
+        and ctx.org_role == OrgRole.OWNER
+    )
+
+
+async def _matches_consumption_rule(
+    session: AsyncSession, ctx: TenantContext, server: McpServer
+) -> bool:
+    """Single-row form of the consumption predicate."""
+    conditions = await _consumption_conditions(session, ctx)
+    stmt = select(McpServer.id).where(McpServer.id == server.id, *conditions)
+    return (await session.exec(stmt)).first() is not None
+
+
+async def _readable_server(
+    session: AsyncSession, ctx: TenantContext, server_id: int
+) -> McpServer:
+    """A server the caller may read on the management router.
+
+    Managers keep the management view: a platform admin or the owning Org's
+    OWNER reads the row even when it is disabled or has no grant. Everyone
+    else is held to the consumption rule (enabled and callable), and a miss
+    is reported exactly like an unknown id.
+    """
+    server = await McpServer.one_by_id(session, server_id)
+    if server is None:
+        raise NotFoundException(message=f"MCP server {server_id} not found")
+    if _manages_server(ctx, server):
+        assert_resource_visible(
+            ctx, server, not_found_message=f"MCP server {server_id} not found"
+        )
+        return server
+    if not await _matches_consumption_rule(session, ctx, server):
+        raise NotFoundException(message=f"MCP server {server_id} not found")
+    return server
+
+
 @router.get(
     "/{id}",
     response_model=McpServerPublic,
     response_model_exclude_none=True,
 )
 async def get_mcp_server(session: SessionDep, ctx: TenantContextDep, id: int):
-    server = await _visible_server(session, ctx, id)
+    server = await _readable_server(session, ctx, id)
     owner_names = await _owner_names(session, {server.owner_principal_id})
     return _to_public(server, owner_names)
 
@@ -528,7 +638,7 @@ async def discover_mcp_server_tools(
     loop. A failed attempt is a 200 with ``state=unreachable`` so the page can
     show it inline with a retry, not an error toast over an empty panel.
     """
-    server = await _visible_server(session, ctx, id)
+    server = await _readable_server(session, ctx, id)
     try:
         result = await discover_tools(
             server.endpoint_url,
@@ -602,7 +712,7 @@ def _client_configs(base_url: str, server: McpServer, path: str) -> Dict[str, st
 async def get_mcp_server_client_config(
     session: SessionDep, ctx: TenantContextDep, id: int, request: Request
 ):
-    server = await _visible_server(session, ctx, id)
+    server = await _readable_server(session, ctx, id)
     owner_names = await _owner_names(session, {server.owner_principal_id})
     path = f"/mcp/{owner_names.get(server.owner_principal_id, 'default')}/{server.slug}"
     base_url = str(request.base_url).rstrip("/")
@@ -642,6 +752,61 @@ async def mcp_server_allowed_for_user(
     granted = set(rows)
     caller_ids = await _user_principal_ids(session, user.id)
     return bool(granted & caller_ids)
+
+
+async def _consumption_principal_ids(
+    session: AsyncSession, ctx: TenantContext
+) -> Set[int]:
+    """The principal ids whose grants count for this caller.
+
+    A non-admin uses the data-plane closure (user, groups, Orgs, one hop).
+    An admin acting as an Org uses that Org's id only, so the view matches
+    what a member of the Org sees rather than the admin's own grants.
+    """
+    if ctx.is_platform_admin:
+        if ctx.current_principal_id is None:
+            return set()
+        return {ctx.current_principal_id}
+    return await _user_principal_ids(session, ctx.user.id)
+
+
+async def _consumption_conditions(
+    session: AsyncSession, ctx: TenantContext
+) -> List[Any]:
+    """SQL conditions admitting the servers the caller may use.
+
+    The one definition of the consumption rule, shared by the list query and
+    the single-row checks. Rows must be live and enabled for every caller;
+    the policy filter is the SQL mirror of ``mcp_server_allowed_for_user``.
+    """
+    conditions: List[Any] = [
+        McpServer.deleted_at.is_(None),
+        col(McpServer.enabled).is_(True),
+    ]
+    if ctx.is_platform_admin and ctx.current_principal_id is None:
+        return conditions
+    caller_ids = await _consumption_principal_ids(session, ctx)
+    if not caller_ids:
+        conditions.append(false())
+        return conditions
+    grant_exists = (
+        select(McpServerPrincipalLink.id)
+        .where(
+            McpServerPrincipalLink.mcp_server_id == McpServer.id,
+            McpServerPrincipalLink.principal_id.in_(tuple(sorted(caller_ids))),
+            McpServerPrincipalLink.deleted_at.is_(None),
+        )
+        .exists()
+    )
+    conditions.append(
+        or_(
+            col(McpServer.access_policy).in_(
+                (AccessPolicyEnum.PUBLIC, AccessPolicyEnum.AUTHED)
+            ),
+            grant_exists,
+        )
+    )
+    return conditions
 
 
 async def _user_principal_ids(session: AsyncSession, user_id: int) -> Set[int]:

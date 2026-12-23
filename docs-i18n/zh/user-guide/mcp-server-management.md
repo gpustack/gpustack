@@ -35,6 +35,12 @@ GPUStack 支持注册外部 MCP（Model Context Protocol）服务，并通过网
 
 管理操作（创建、编辑、删除、访问控制）需要组织 OWNER 角色或平台管理员权限。组织成员可以查看服务、浏览工具并复制客户端配置。
 
+## 成员视图 { #member-view }
+
+组织成员有一个面向用户的 `MCP Servers` 页面，其中列出他们可以调用的服务：所有启用的、访问策略为 `Authenticated` 或 `Public` 的服务，以及授权给该用户、其所属用户组或其组织的 `Allowed Principals` 服务。已禁用的服务和未授权的服务不会出现。
+
+管理操作（创建、编辑、删除、访问控制）仍在 `Gateway` 下的 `MCP Servers` 中，需要组织 OWNER 角色或平台管理员权限。
+
 ## 客户端配置 { #client-configuration }
 
 详情页提供 Claude、Codex 和 Cursor 的可直接粘贴配置。所有配置都使用 API key 占位符，请替换为你自己的 GPUStack API key。上游凭证不会出现在配置中，因为它由网关注入。

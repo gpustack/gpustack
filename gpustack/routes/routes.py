@@ -437,6 +437,11 @@ tenant_routers = model_routers + [
         "tags": ["MCP Servers"],
     },
     {
+        "router": mcp_servers.my_mcp_servers_router,
+        "prefix": "/my-mcp-servers",
+        "tags": ["My MCP Servers"],
+    },
+    {
         "router": model_evaluations.router,
         "prefix": "/model-evaluations",
         "tags": ["Model Evaluations"],

@@ -521,6 +521,11 @@ TENANT_RESOURCE_SPECS: Tuple[TenantResourceSpec, ...] = (
             "name": "hijacked",
             "endpoint_url": "https://mcp.example.com/mcp",
         },
+        # GET /{id} is policy-gated rather than owner-gated: a cross-org
+        # AUTHED server is intentionally readable, and a grant can admit a
+        # caller from another Org. The consumption predicate is covered in
+        # test_mcp_server_my_servers.py.
+        has_get_by_id=False,
         supports_watch=False,
     ),
     TenantResourceSpec(

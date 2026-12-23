@@ -46,6 +46,18 @@ Management (create, edit, delete, access control) requires the organization
 OWNER role or a platform administrator. Organization members can view servers,
 browse tools, and copy client configuration.
 
+## Member View
+
+Organization members have a user-facing `MCP Servers` page that lists the
+servers they can call: every enabled server whose access policy is
+`Authenticated` or `Public`, plus `Allowed Principals` servers granted to the
+user, one of their groups, or their organization. Disabled servers and servers
+without a grant do not appear.
+
+Management (create, edit, delete, access control) stays under `Gateway` ->
+`MCP Servers` and requires the organization OWNER role or a platform
+administrator.
+
 ## Client Configuration
 
 The detail page provides ready-to-paste configuration for Claude, Codex, and

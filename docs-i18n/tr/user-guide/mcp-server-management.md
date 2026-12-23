@@ -35,6 +35,12 @@ Erişim politikaları model rotalarını izler:
 
 Yönetim (oluşturma, düzenleme, silme, erişim kontrolü) kuruluş OWNER rolü veya platform yöneticisi olmayı gerektirir. Kuruluş üyeleri sunucuları görüntüleyebilir, araçlara göz atabilir ve istemci yapılandırmasını kopyalayabilir.
 
+## Üye Görünümü { #member-view }
+
+Kuruluş üyeleri, çağırabilecekleri sunucuları listeleyen kullanıcıya yönelik bir `MCP Servers` sayfasına sahiptir: erişim politikası `Authenticated` veya `Public` olan etkin her sunucu ile kullanıcıya, gruplarından birine veya kuruluşuna verilen `Allowed Principals` sunucuları. Devre dışı bırakılmış sunucular ve izin verilmemiş sunucular görünmez.
+
+Yönetim (oluşturma, düzenleme, silme, erişim kontrolü) `Gateway` altındaki `MCP Servers` bölümünde kalır ve kuruluş OWNER rolü veya platform yöneticisi olmayı gerektirir.
+
 ## İstemci Yapılandırması { #client-configuration }
 
 Ayrıntı sayfası, Claude, Codex ve Cursor için yapıştırmaya hazır yapılandırma sağlar. Her varyant bir yer tutucu API anahtarı kullanır; onu kendi GPUStack API anahtarınızla değiştirin. Yukarı akış kimlik bilgisi hiçbir zaman dahil edilmez, çünkü onu ağ geçidi ekler.
