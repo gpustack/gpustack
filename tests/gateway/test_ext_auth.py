@@ -751,6 +751,8 @@ async def test_only_the_policies_the_gateway_can_act_on_are_queried():
     assert "ALLOWED_PRINCIPALS" not in model_route_where
     assert "mcp_servers" in str(session.statements[1])
     assert "ALLOWED_PRINCIPALS" not in mcp_where
+    # A disabled server has no ingress; its id must not keep an edge skip.
+    assert "mcp_servers.enabled IS true" in mcp_where
 
 
 @pytest.mark.asyncio
@@ -1398,6 +1400,20 @@ def test_an_mcp_server_policy_change_flushes_but_its_churn_does_not():
     for policy in (AccessPolicyEnum.PUBLIC, AccessPolicyEnum.ALLOWED_PRINCIPALS):
         changed = _route_event(id=7, access_policy=policy)
         assert reconciler._mcp_server_may_change_rules(changed) is True
+
+
+def test_a_disabled_mcp_server_flushes_with_an_unchanged_policy():
+    """Disabling takes the server out of both lists, and the edge skip has to
+    go before its Ingress finishes landing. The policy is unchanged, so only
+    the ``enabled`` field can carry the revocation."""
+    reconciler = _reconciler({})
+    reconciler._applied_route_policies = {("mcp_server", 7): "authed_mcp"}
+
+    disabled = _route_event(id=7, access_policy=AccessPolicyEnum.AUTHED, enabled=False)
+    enabled = _route_event(id=7, access_policy=AccessPolicyEnum.AUTHED, enabled=True)
+
+    assert reconciler._mcp_server_may_change_rules(disabled) is True
+    assert reconciler._mcp_server_may_change_rules(enabled) is False
 
 
 @pytest.fixture

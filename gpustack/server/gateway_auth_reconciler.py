@@ -603,9 +603,10 @@ async def build_skippable_routes(session: AsyncSession) -> List[RouteRule]:
         select(McpServer.id, McpServer.access_policy)
         .where(
             McpServer.deleted_at.is_(None),
-            # Every live server, enabled or not: a disabled one has no
-            # ingress, but its id costs one slot and keeps the CR fail-closed
-            # for the window in which removal is still landing.
+            # A disabled server has no ingress, so its id must not keep an
+            # edge skip: the plugin would bypass /token-auth for a route that
+            # is still landing, while /token-auth rejects the disabled row.
+            McpServer.enabled.is_(True),
             McpServer.access_policy.in_(SKIPPABLE_ROUTE_POLICIES),
         )
         .order_by(McpServer.id)
@@ -833,9 +834,14 @@ class GatewayAuthReconciler:
         switch between any two of ``public`` / ``authed`` /
         ``allowed_principals`` changes the lists, while churn that leaves the
         policy alone -- a state change from a reconcile, a display-name edit --
-        reconciles nothing.
+        reconciles nothing. A disable is always relevant: it takes the server
+        out of both lists, and that revocation must not wait for the periodic
+        pass while the Ingress is still landing.
         """
         if event.type is EventType.DELETED:
+            return True
+        enabled = event_field(event.data, "enabled")
+        if enabled is not None and not enabled:
             return True
         applied = self._applied_route_policies
         if applied is None:
