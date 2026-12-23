@@ -240,6 +240,112 @@ async def test_starting_instance_is_scheduled_before_the_target_is_active():
 
 
 @pytest.mark.asyncio
+async def test_starting_managed_instance_gets_prospective_ai_proxy_services():
+    """A managed STARTING instance publishes no endpoints yet, so the registry
+    path cannot name its services; ai-proxy must derive them from the
+    workload manifest or the ingress can expose them before the rule exists.
+    The ingress still waits for RUNNING."""
+    from gpustack.schemas.models import DistributedServers, ModelInstanceWorkload
+    from tests.utils.model import new_model_instance_workload
+
+    model = _model()
+    starting = new_model_instance(
+        1, "instance-1", MODEL_ID, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    starting.distributed_servers = DistributedServers(
+        workloads=[
+            ModelInstanceWorkload.model_validate(
+                new_model_instance_workload(
+                    name="engine",
+                    state="running",
+                    dp_rank_placements=[
+                        dict(
+                            dp_rank=rank,
+                            node_rank=0,
+                            gpu_indexes=[rank],
+                            api_port=41000 + rank,
+                            ready=False,
+                        )
+                        for rank in (0, 1)
+                    ],
+                )
+            )
+        ]
+    )
+    worker = Worker(
+        id=1,
+        name="worker-a",
+        state=WorkerStateEnum.READY,
+        hostname="worker-a",
+        ip="10.0.0.1",
+        ifname="eth0",
+        port=10150,
+        worker_uuid="uuid-a",
+        status=WorkerStatus.get_default_status(),
+        proxy_mode=ModelInstanceProxyModeEnum.DIRECT,
+    )
+
+    with (
+        patch(
+            "gpustack.server.controllers.get_cluster_registry",
+            AsyncMock(return_value=None),
+        ),
+        patch(
+            "gpustack.server.controllers.ModelInstance.all_by_field",
+            AsyncMock(return_value=[starting]),
+        ),
+        patch(
+            "gpustack.server.controllers.Worker.all_by_fields",
+            AsyncMock(return_value=[worker]),
+        ),
+    ):
+        assert await calculate_model_destinations(None, model) == []
+        assert await calculate_model_ai_proxy_services(None, model) == {
+            "model-5-1-dp0.static",
+            "model-5-1-dp1.static",
+        }
+
+
+def test_prospective_service_names_match_running_endpoints():
+    """The prospective derivation must name exactly the services a RUNNING
+    generation publishes, so the pre-written rule is the one routing uses."""
+    from gpustack.gateway.utils import prospective_model_instance_service_names
+    from gpustack.utils.model_instance_workers import model_instance_endpoints
+    from tests.routes.test_worker_proxy import (
+        hybrid_instance,
+        rank_instance,
+        sglang_component_instance,
+    )
+
+    rank = rank_instance.__wrapped__()
+    hybrid = hybrid_instance.__wrapped__(rank_instance.__wrapped__())
+    sglang = sglang_component_instance.__wrapped__(rank_instance.__wrapped__())
+    for instance in (rank, hybrid, sglang):
+        workers = {
+            worker_id: Worker(
+                id=worker_id,
+                name=f"worker-{worker_id}",
+                state=WorkerStateEnum.READY,
+                hostname=f"worker-{worker_id}",
+                ip=f"10.0.0.{worker_id}",
+                ifname="eth0",
+                port=10150,
+                worker_uuid=f"uuid-{worker_id}",
+                status=WorkerStatus.get_default_status(),
+                proxy_mode=ModelInstanceProxyModeEnum.DIRECT,
+            )
+            for worker_id in {
+                endpoint.worker_id for endpoint in model_instance_endpoints(instance)
+            }
+        }
+        actual = {
+            f"{endpoint.registry_name}.static"
+            for endpoint in model_instance_endpoints(instance)
+        }
+        assert prospective_model_instance_service_names([instance], workers) == actual
+
+
+@pytest.mark.asyncio
 async def test_native_anthropic_api_comes_from_the_deployment(monkeypatch):
     """The selector is read straight off the Model -- no lookup, and each
     deployment answers for itself."""

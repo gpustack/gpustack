@@ -967,7 +967,7 @@ def _model_instance_runtime_changed(event: Event) -> bool:
 async def _notify_model_instance_endpoints(
     session: AsyncSession, model: Model, event: Event
 ) -> None:
-    """Wake the route on instance identity/readiness changes.
+    """Wake the ai-proxy rule and the route on instance identity changes.
 
     Covers the swaps ``ready_replicas`` cannot see: a rolling replacement
     keeps the count constant while the member address changes. Applies to
@@ -975,12 +975,18 @@ async def _notify_model_instance_endpoints(
     here left ordinary scale-outs dependent on the replica-count edge
     alone.
 
+    The ai-proxy rebuild is published first: the Model controller owns that
+    CR, and a replica can enter STARTING with its ports allocated while the
+    model's aggregate status is unchanged, so nothing else would wake the
+    rule before the route exposes the new service.
+
     UPDATED only: the subscription replays a CREATED event per existing
     instance at startup, and that burst needs no per-target fan-out --
     the route resync covers convergence.
     """
     if event.type != EventType.UPDATED or not _model_instance_runtime_changed(event):
         return
+    await notify_model_ai_proxy_change(session, {model.id})
     await notify_model_route_target(
         session=session,
         model=model,
@@ -6248,15 +6254,16 @@ async def _load_model_destination_inputs(
         return cluster_registry, [], {}
 
     instances = await ModelInstance.all_by_field(session, "model_id", model.id)
+    # Ingress destinations stay RUNNING-only, but an ai-proxy rule may cover a
+    # starting or recovering instance as soon as its registry is resolvable:
+    # the route ingress is written before the plugin match rule, and a request
+    # reaching the new service in that window must still have the upstream
+    # credential injected. Soft-deleted rows never name a service.
     instances = [
         instance
         for instance in instances
-        # Ingress destinations stay RUNNING-only, but an ai-proxy rule may
-        # cover a starting or recovering instance as soon as its registry is
-        # resolvable: the route ingress is written before the plugin match
-        # rule, and a request reaching the new service in that window must
-        # still have the upstream credential injected.
-        if (not running_only or instance.state == ModelInstanceStateEnum.RUNNING)
+        if instance.deleted_at is None
+        and (not running_only or instance.state == ModelInstanceStateEnum.RUNNING)
         and (
             get_model_instance_workloads(instance) is not None
             or (instance.worker_ip and instance.port is not None)
@@ -6308,6 +6315,9 @@ async def calculate_model_ai_proxy_services(
     )
     service_names = {registry.get_service_name() for _, _, registry in destinations}
     service_names.update(mcp_handler.pending_tunnel_service_names(instances, workers))
+    service_names.update(
+        mcp_handler.prospective_model_instance_service_names(instances, workers)
+    )
     return service_names
 
 
