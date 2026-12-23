@@ -646,3 +646,339 @@ async def test_evaluation_spec_with_stamped_cluster(config):
 
     assert captured["fields"]["cluster_id"] == 42
     assert len(candidates) == 1
+
+
+_PATCH_GGUF_CLAIM = (
+    "gpustack.policies.candidate_selectors.vgpu_resource_fit_selector."
+    "calculate_gguf_model_resource_claim"
+)
+
+
+def _make_gguf_claim(model, vram_bytes: int, ram_bytes: int):
+    from gpustack.scheduler.calculator import (
+        Estimate,
+        LayerMemoryEstimate,
+        MemoryEstimate,
+        ModelResourceClaim,
+    )
+
+    return ModelResourceClaim(
+        model=model,
+        resource_claim_estimate=Estimate(
+            items=[
+                MemoryEstimate(
+                    offloadLayers=28,
+                    fullOffloaded=True,
+                    ram=LayerMemoryEstimate(uma=ram_bytes, nonuma=ram_bytes),
+                    vrams=[LayerMemoryEstimate(uma=vram_bytes, nonuma=vram_bytes)],
+                )
+            ],
+            contextSize=8192,
+            architecture="qwen3",
+            embeddingOnly=True,
+            imageOnly=False,
+            distributable=False,
+            reranking=False,
+        ),
+    )
+
+
+def _make_gguf_vgpu_model(
+    selector: GPUTypeSelector,
+    *,
+    source=None,
+    local_path: str = None,
+    huggingface_repo_id: str = None,
+    huggingface_filename: str = None,
+    distributed: bool = False,
+    env: dict = None,
+):
+    from gpustack.schemas.models import CategoryEnum, Model, SourceEnum
+
+    if source is None:
+        source = SourceEnum.LOCAL_PATH
+    if source == SourceEnum.LOCAL_PATH and local_path is None:
+        local_path = "/models/Qwen3-Embedding-0.6B-Q8_0.gguf"
+
+    return Model(
+        id=1,
+        name="gguf-vgpu",
+        replicas=1,
+        ready_replicas=0,
+        source=source,
+        local_path=local_path,
+        huggingface_repo_id=huggingface_repo_id,
+        huggingface_filename=huggingface_filename,
+        backend="llama.cpp",
+        categories=[CategoryEnum.LLM],
+        cluster_id=1,
+        distributed_inference_across_workers=distributed,
+        gpu_type_selector=selector,
+        env=env,
+    )
+
+
+@pytest.mark.asyncio
+async def test_gguf_local_file_sliced_fit(config):
+    """A local GGUF file on a sliced GPU pool is sized by gguf-parser, not the
+    directory weight estimator, and carries the parsed VRAM and RAM claims."""
+    selector_spec = GPUTypeSelector(
+        type="pool-rtx4080",
+        accelerator_sliced_memory_percentage=20,
+        accelerator_sliced_cores_percentage=20,
+    )
+    model = _make_gguf_vgpu_model(selector_spec)
+    # 16 GiB card -> 20% slice = 3.2 GiB; model needs 1.33 GiB VRAM and 420 MiB RAM.
+    instance_type = make_instance_type(
+        name="pool-rtx4080",
+        product="A100-80GB-PCIe",
+        memory="16384Mi",
+    )
+    workers = [linux_nvidia_5_a100_80gx2(), linux_rocm_1_7800_16gx1()]
+    vram_bytes = int(1.33 * _GIB)
+    ram_bytes = 420 * 1024 * 1024
+    gguf_mock = AsyncMock(return_value=_make_gguf_claim(model, vram_bytes, ram_bytes))
+    vram_mock = AsyncMock()
+
+    with (
+        patch(_PATCH_SESSION, return_value=mock_async_session()),
+        patch(_PATCH_ALL_BY_FIELDS, new=AsyncMock(return_value=[instance_type])),
+        patch(_PATCH_GGUF_CLAIM, new=gguf_mock),
+        patch(_PATCH_ESTIMATE, new=vram_mock),
+        patch.object(
+            VGPUResourceFitSelector,
+            "_load_cluster_devices",
+            new=AsyncMock(return_value=None),
+        ),
+    ):
+        selector = VGPUResourceFitSelector(
+            config,
+            model,
+            [],
+            resource_view=ResourceView([]),
+            backend_family="llama.cpp",
+        )
+        candidates = await selector.select_candidates(workers)
+
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    expected_slice = int(16 * _GIB * 20 / 100)
+    assert candidate.computed_resource_claim.vram == {0: expected_slice}
+    assert candidate.computed_resource_claim.ram == ram_bytes
+    assert candidate.estimated_vram_claim == vram_bytes
+    assert selector.get_messages() == []
+    vram_mock.assert_not_called()
+    # Only pool-matching workers are queried for remote GGUF parsing.
+    assert gguf_mock.await_args.kwargs["workers"] == [workers[0]]
+
+
+@pytest.mark.asyncio
+async def test_gguf_sliced_oversized_rejected(config):
+    """A GGUF model whose parsed VRAM exceeds the slice size is rejected with
+    the parsed VRAM requirement."""
+    from gpustack.schemas.models import SourceEnum
+
+    selector_spec = GPUTypeSelector(
+        type="pool-rtx4080",
+        accelerator_sliced_memory_percentage=20,
+        accelerator_sliced_cores_percentage=20,
+    )
+    model = _make_gguf_vgpu_model(
+        selector_spec,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="Qwen/Qwen3-8B-GGUF",
+        huggingface_filename="Qwen3-8B-Q8_0.gguf",
+    )
+    instance_type = make_instance_type(
+        name="pool-rtx4080",
+        product="A100-80GB-PCIe",
+        memory="16384Mi",
+    )
+    workers = [linux_nvidia_5_a100_80gx2()]
+    gguf_mock = AsyncMock(
+        return_value=_make_gguf_claim(model, 9 * _GIB, 512 * 1024 * 1024)
+    )
+
+    with (
+        patch(_PATCH_SESSION, return_value=mock_async_session()),
+        patch(_PATCH_ALL_BY_FIELDS, new=AsyncMock(return_value=[instance_type])),
+        patch(_PATCH_GGUF_CLAIM, new=gguf_mock),
+        patch.object(
+            VGPUResourceFitSelector,
+            "_load_cluster_devices",
+            new=AsyncMock(return_value=None),
+        ),
+    ):
+        selector = VGPUResourceFitSelector(
+            config,
+            model,
+            [],
+            resource_view=ResourceView([]),
+            backend_family="llama.cpp",
+        )
+        candidates = await selector.select_candidates(workers)
+
+    assert candidates == []
+    assert len(selector.get_messages()) == 1
+    assert "9.00 GiB" in selector.get_messages()[0] or "9" in selector.get_messages()[0]
+
+
+@pytest.mark.asyncio
+async def test_gguf_declared_vram_and_ram_skip_parser(config):
+    """Declaring both GPUSTACK_MODEL_VRAM_CLAIM and GPUSTACK_MODEL_RAM_CLAIM
+    bypasses gguf-parser for GGUF vGPU placement."""
+    selector_spec = GPUTypeSelector(
+        type="pool-a100",
+        accelerator_sliced_memory_percentage=50,
+        accelerator_sliced_cores_percentage=50,
+    )
+    model = _make_gguf_vgpu_model(
+        selector_spec,
+        env={
+            "GPUSTACK_MODEL_VRAM_CLAIM": str(2 * _GIB),
+            "GPUSTACK_MODEL_RAM_CLAIM": str(512 * 1024 * 1024),
+        },
+    )
+    workers = [linux_nvidia_5_a100_80gx2()]
+    gguf_mock = AsyncMock()
+
+    with (
+        patch(_PATCH_SESSION, return_value=mock_async_session()),
+        patch(_PATCH_ALL_BY_FIELDS, new=AsyncMock(return_value=[make_instance_type()])),
+        patch(_PATCH_GGUF_CLAIM, new=gguf_mock),
+        patch.object(
+            VGPUResourceFitSelector,
+            "_load_cluster_devices",
+            new=AsyncMock(return_value=None),
+        ),
+    ):
+        selector = VGPUResourceFitSelector(
+            config,
+            model,
+            [],
+            resource_view=ResourceView([]),
+            backend_family="llama.cpp",
+        )
+        candidates = await selector.select_candidates(workers)
+
+    assert len(candidates) == 1
+    assert candidates[0].estimated_vram_claim == 2 * _GIB
+    assert candidates[0].computed_resource_claim.ram == 512 * 1024 * 1024
+    gguf_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_gguf_parser_failure_returns_message_without_override(config):
+    """When gguf-parser fails and GPUSTACK_MODEL_VRAM_CLAIM is unset, the
+    selector returns no candidates with a diagnostic message."""
+    selector_spec = GPUTypeSelector(
+        type="pool-a100",
+        accelerator_sliced_memory_percentage=50,
+        accelerator_sliced_cores_percentage=50,
+    )
+    model = _make_gguf_vgpu_model(selector_spec)
+    workers = [linux_nvidia_5_a100_80gx2()]
+
+    with (
+        patch(_PATCH_SESSION, return_value=mock_async_session()),
+        patch(_PATCH_ALL_BY_FIELDS, new=AsyncMock(return_value=[make_instance_type()])),
+        patch(
+            _PATCH_GGUF_CLAIM,
+            new=AsyncMock(side_effect=ValueError("gguf-parser unavailable")),
+        ),
+        patch.object(
+            VGPUResourceFitSelector,
+            "_load_cluster_devices",
+            new=AsyncMock(return_value=None),
+        ),
+    ):
+        selector = VGPUResourceFitSelector(
+            config,
+            model,
+            [],
+            resource_view=ResourceView([]),
+            backend_family="llama.cpp",
+        )
+        candidates = await selector.select_candidates(workers)
+
+    assert candidates == []
+    assert any("gguf-parser unavailable" in m for m in selector.get_messages())
+
+
+@pytest.mark.asyncio
+async def test_gguf_parser_failure_honors_declared_vram_claim(config):
+    """Explicit GPUSTACK_MODEL_VRAM_CLAIM still permits placement when
+    gguf-parser fails."""
+    selector_spec = GPUTypeSelector(
+        type="pool-a100",
+        accelerator_sliced_memory_percentage=50,
+        accelerator_sliced_cores_percentage=50,
+    )
+    model = _make_gguf_vgpu_model(
+        selector_spec,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(2 * _GIB)},
+    )
+    workers = [linux_nvidia_5_a100_80gx2()]
+
+    with (
+        patch(_PATCH_SESSION, return_value=mock_async_session()),
+        patch(_PATCH_ALL_BY_FIELDS, new=AsyncMock(return_value=[make_instance_type()])),
+        patch(
+            _PATCH_GGUF_CLAIM,
+            new=AsyncMock(side_effect=ValueError("gguf-parser unavailable")),
+        ),
+        patch.object(
+            VGPUResourceFitSelector,
+            "_load_cluster_devices",
+            new=AsyncMock(return_value=None),
+        ),
+    ):
+        selector = VGPUResourceFitSelector(
+            config,
+            model,
+            [],
+            resource_view=ResourceView([]),
+            backend_family="llama.cpp",
+        )
+        candidates = await selector.select_candidates(workers)
+
+    assert len(candidates) == 1
+    assert candidates[0].estimated_vram_claim == 2 * _GIB
+
+
+@pytest.mark.asyncio
+async def test_gguf_zero_vram_estimate_returns_message(config):
+    """A zero VRAM GGUF estimate without an explicit override is rejected with
+    a message pointing to GPUSTACK_MODEL_VRAM_CLAIM."""
+    selector_spec = GPUTypeSelector(
+        type="pool-a100",
+        accelerator_sliced_memory_percentage=50,
+        accelerator_sliced_cores_percentage=50,
+    )
+    model = _make_gguf_vgpu_model(selector_spec)
+    workers = [linux_nvidia_5_a100_80gx2()]
+
+    with (
+        patch(_PATCH_SESSION, return_value=mock_async_session()),
+        patch(_PATCH_ALL_BY_FIELDS, new=AsyncMock(return_value=[make_instance_type()])),
+        patch(
+            _PATCH_GGUF_CLAIM,
+            new=AsyncMock(return_value=_make_gguf_claim(model, 0, 0)),
+        ),
+        patch.object(
+            VGPUResourceFitSelector,
+            "_load_cluster_devices",
+            new=AsyncMock(return_value=None),
+        ),
+    ):
+        selector = VGPUResourceFitSelector(
+            config,
+            model,
+            [],
+            resource_view=ResourceView([]),
+            backend_family="llama.cpp",
+        )
+        candidates = await selector.select_candidates(workers)
+
+    assert candidates == []
+    assert any("GPUSTACK_MODEL_VRAM_CLAIM" in m for m in selector.get_messages())
