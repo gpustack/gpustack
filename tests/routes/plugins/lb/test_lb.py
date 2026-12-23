@@ -195,7 +195,15 @@ class TestSyncModelRouteLb:
     directly: one declaration for the shared CR (upsert when candidates
     render, strip otherwise), the EnvoyFilter written directly."""
 
-    def _run(self, monkeypatch, rendered, meta=None, delete=False):
+    def _run(
+        self,
+        monkeypatch,
+        rendered,
+        meta=None,
+        delete=False,
+        namespace="ns",
+        gateway_namespace="ns",
+    ):
         import asyncio
 
         from gpustack.routes.plugins.artifacts import RouteArtifactCollector
@@ -203,7 +211,6 @@ class TestSyncModelRouteLb:
         from gpustack.schemas.model_routes import ModelRoute
 
         class _Cfg:
-            gateway_namespace = "ns"
             gateway_plugin = {}
             gateway_plugin_server_url = None
             # non-embedded keeps use_local_plugin_modules() off the
@@ -212,10 +219,13 @@ class TestSyncModelRouteLb:
             gateway_mode = "external"
 
             def get_namespace(self):
-                return "ns"
+                return namespace
+
+        _Cfg.gateway_namespace = gateway_namespace
 
         route = ModelRoute(id=1, name="r", targets=0, ready_targets=0, meta=meta)
         envoy_filter_present = []
+        filter_names = []
 
         async def fake_one_by_id(cls, session, id, **kw):
             return route
@@ -223,7 +233,10 @@ class TestSyncModelRouteLb:
         async def fake_render(session, route):
             return ([{"cluster": "c"}], {"10": {"*": "m"}}) if rendered else None
 
-        async def fake_filter(namespace, ingress_name, istio_networking_api, present):
+        async def fake_filter(
+            namespace, ingress_name, istio_networking_api, present, route_name=None
+        ):
+            filter_names.append((ingress_name, route_name))
             envoy_filter_present.append(present)
 
         monkeypatch.setattr(rec.ModelRoute, "one_by_id", classmethod(fake_one_by_id))
@@ -250,6 +263,7 @@ class TestSyncModelRouteLb:
                 event_is_delete=delete,
             )
         )
+        self.filter_names = list(filter_names)
         return collector, envoy_filter_present
 
     def _updates(self, collector):
@@ -265,6 +279,30 @@ class TestSyncModelRouteLb:
         assert updates[0].rules[0].config["candidates"] == [{"cluster": "c"}]
         assert updates[0].create_base is None  # missing CR is not recreated
         assert filters == [True]
+
+    @pytest.mark.parametrize(
+        "namespace,gateway_namespace,route_name",
+        [
+            ("ns", "ns", "ai-route-route-1.internal"),
+            ("qa42", "higress-system", "qa42/ai-route-route-1.internal"),
+        ],
+    )
+    def test_envoy_filter_matches_the_istio_route_name(
+        self, monkeypatch, namespace, gateway_namespace, route_name
+    ):
+        # Higress qualifies a route name with <namespace>/ when the
+        # ingress lives outside the gateway namespace, so the matchRule
+        # and the EnvoyFilter must address the same namespaced route
+        # while the filter CR keeps the bare name.
+        collector, filters = self._run(
+            monkeypatch,
+            rendered=True,
+            namespace=namespace,
+            gateway_namespace=gateway_namespace,
+        )
+        assert filters == [True]
+        assert self.filter_names == [("ai-route-route-1.internal", route_name)]
+        assert self._updates(collector)[0].ingresses == [route_name]
 
     def test_policy_knobs_ride_the_rendered_rule(self, monkeypatch):
         # health/reject/maxBodyBytes reach the gateway through the same
@@ -337,6 +375,18 @@ class TestEnvoyFilter:
         route_match = patch.match.routeConfiguration.vhost.route
         assert route_match.name == "ai-route-route-2.internal"
         assert patch.patch.value == {
+            "route": {"cluster_header": "x-higress-target-cluster"}
+        }
+        # A cross-namespace deployment addresses the namespaced Istio
+        # route: Higress qualifies the route name with <namespace>/ when
+        # the ingress lives outside the gateway namespace.
+        namespaced = cluster_header_envoy_filter(
+            "n", "ns", "qa42/ai-route-route-2.internal"
+        )
+        namespaced_patch = namespaced.spec.configPatches[0]
+        namespaced_route = namespaced_patch.match.routeConfiguration.vhost.route
+        assert namespaced_route.name == "qa42/ai-route-route-2.internal"
+        assert namespaced_patch.patch.value == {
             "route": {"cluster_header": "x-higress-target-cluster"}
         }
 
