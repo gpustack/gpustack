@@ -84,13 +84,14 @@ from gpustack.schemas.workers import Worker
 from gpustack.server.bus import Event, EventType
 from gpustack.server.db import get_session
 
-
 ORG_A_ID = 101
 ORG_B_ID = 202
 ORG_A_CLUSTER_ID = 11
 ORG_B_CLUSTER_ID = 22
 ORG_A_USER_ID = 1001
+ORG_A_MEMBER_USER_ID = 1002
 ORG_B_USER_ID = 2002
+PERSONAL_USER_ID = 3003
 ORG_A_MARKER = "org-a-confidential-resource"
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
@@ -118,6 +119,47 @@ def _org_b_context() -> TenantContext:
     )
 
 
+def _org_a_member_context() -> TenantContext:
+    member = SimpleNamespace(
+        id=ORG_A_MEMBER_USER_ID,
+        username="org-a-member",
+        name="org-a-member",
+        kind=PrincipalType.USER,
+        is_admin=False,
+        is_active=True,
+        worker=None,
+    )
+    return TenantContext(
+        user=member,
+        is_platform_admin=False,
+        current_principal_id=ORG_A_ID,
+        org_role=OrgRole.MEMBER,
+        accessible_cluster_ids={ORG_A_CLUSTER_ID},
+        accessible_cluster_owner_ids={ORG_A_ID},
+    )
+
+
+def _personal_scope_context() -> TenantContext:
+    user = SimpleNamespace(
+        id=PERSONAL_USER_ID,
+        username="personal-user",
+        name="personal-user",
+        kind=PrincipalType.USER,
+        is_admin=False,
+        is_active=True,
+        worker=None,
+    )
+    return TenantContext(
+        user=user,
+        is_platform_admin=False,
+        current_principal_id=PERSONAL_USER_ID,
+        org_role=None,
+        current_is_personal_scope=True,
+        accessible_cluster_ids=set(),
+        accessible_cluster_owner_ids=set(),
+    )
+
+
 @dataclass(frozen=True)
 class TenantResourceSpec:
     table_name: str
@@ -130,6 +172,7 @@ class TenantResourceSpec:
     supports_watch: bool = True
     item_query_suffix: str = ""
     expected_list_marker: str = str(ORG_B_ID)
+    enforces_global_write_guard: bool = True
 
 
 def _make_cluster() -> Cluster:
@@ -409,6 +452,7 @@ TENANT_RESOURCE_SPECS: Tuple[TenantResourceSpec, ...] = (
             "source": "huggingface",
             "huggingface_repo_id": "org-b/model",
         },
+        enforces_global_write_guard=False,
     ),
     TenantResourceSpec(
         table_name="model_instances",
@@ -422,6 +466,7 @@ TENANT_RESOURCE_SPECS: Tuple[TenantResourceSpec, ...] = (
             "source": "huggingface",
             "huggingface_repo_id": "org-b/model",
         },
+        enforces_global_write_guard=False,
     ),
     TenantResourceSpec(
         table_name="model_files",
@@ -441,6 +486,7 @@ TENANT_RESOURCE_SPECS: Tuple[TenantResourceSpec, ...] = (
         route_module=model_provider,
         build_org_a_row=_make_model_provider,
         update_payload={"name": "hijacked", "config": {"type": "openai"}},
+        enforces_global_write_guard=False,
     ),
     TenantResourceSpec(
         table_name="model_routes",
@@ -449,6 +495,7 @@ TENANT_RESOURCE_SPECS: Tuple[TenantResourceSpec, ...] = (
         route_module=model_routes,
         build_org_a_row=_make_model_route,
         update_payload={"name": "hijacked"},
+        enforces_global_write_guard=False,
     ),
     TenantResourceSpec(
         table_name="cache_services",
@@ -461,6 +508,7 @@ TENANT_RESOURCE_SPECS: Tuple[TenantResourceSpec, ...] = (
             "provider_name": "LMCache",
             "cluster_id": ORG_B_CLUSTER_ID,
         },
+        enforces_global_write_guard=False,
     ),
     TenantResourceSpec(
         table_name="benchmarks",
@@ -542,6 +590,60 @@ TENANT_RESOURCE_SPECS: Tuple[TenantResourceSpec, ...] = (
 RUNTIME_ISOLATION_COVERED_TABLES: FrozenSet[str] = frozenset(
     spec.table_name for spec in TENANT_RESOURCE_SPECS
 )
+
+# Workload-level GPU Service tables where OrgRole.MEMBER intentionally passes
+# assert_org_owned_writable(..., allow_member=True) for rows owned by their own
+# organization (global rows and other organizations' rows stay denied).
+MEMBER_WRITABLE_ORG_TABLES: FrozenSet[str] = frozenset(
+    {
+        "gpu_instances",
+        "gpu_instance_persistent_volumes",
+        "gpu_instance_ssh_public_keys",
+        "gpu_instance_templates",
+    }
+)
+
+# Nullable-owner tables whose PUT/DELETE handlers currently rely on
+# assert_resource_visible instead of checking writability on owner_principal_id=None.
+# Tracked via strict xfail so enabling writability checks immediately promotes them.
+_NULLABLE_GLOBAL_WRITE_XFAIL_TABLES: FrozenSet[str] = frozenset(
+    {
+        "model_files",
+        "benchmarks",
+    }
+)
+
+
+def _spec_has_nullable_owner(spec: TenantResourceSpec) -> bool:
+    return bool(spec.model.__table__.columns["owner_principal_id"].nullable)
+
+
+def _global_write_guard_params():
+    params = []
+    for spec in TENANT_RESOURCE_SPECS:
+        if not (_spec_has_nullable_owner(spec) or spec.enforces_global_write_guard):
+            continue
+        for method in ("PUT", "DELETE"):
+            marks = []
+            if spec.table_name in _NULLABLE_GLOBAL_WRITE_XFAIL_TABLES:
+                marks.append(
+                    pytest.mark.xfail(
+                        strict=True,
+                        reason=(
+                            "Handler checks assert_resource_visible instead of "
+                            "writability on nullable owner_principal_id=None rows"
+                        ),
+                    )
+                )
+            params.append(
+                pytest.param(
+                    spec,
+                    method,
+                    id=f"{spec.table_name}-{method.lower()}",
+                    marks=marks,
+                )
+            )
+    return params
 
 
 def _compile_clause(clause: Any) -> str:
@@ -973,5 +1075,273 @@ async def test_cross_tenant_create_rejects_spoofed_owner_principal_id(
         "owner_principal_id" in response.text
     ), f"POST {prefix} rejected for non-ownership reason: {response.text}"
     create_spy.assert_not_awaited()
+    session.commit.assert_not_awaited()
+    session.flush.assert_not_awaited()
+
+
+def test_member_writable_and_nullable_global_table_sets_are_valid():
+    assert MEMBER_WRITABLE_ORG_TABLES <= RUNTIME_ISOLATION_COVERED_TABLES
+    nullable_tables = {
+        s.table_name for s in TENANT_RESOURCE_SPECS if _spec_has_nullable_owner(s)
+    }
+    assert _NULLABLE_GLOBAL_WRITE_XFAIL_TABLES <= nullable_tables
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+@pytest.mark.parametrize(
+    "spec",
+    [
+        s
+        for s in TENANT_RESOURCE_SPECS
+        if s.table_name not in MEMBER_WRITABLE_ORG_TABLES
+    ],
+    ids=lambda s: s.table_name,
+)
+async def test_same_org_member_cannot_mutate_owner_only_resources(
+    monkeypatch, shared_app, spec, method
+):
+    """A plain OrgRole.MEMBER cannot update or delete owner-only rows in their own org."""
+    row = spec.build_org_a_row()
+    session = _make_mock_session(row)
+    lookup_hits, update_spy, delete_spy, save_spy = _patch_org_a_lookup(
+        monkeypatch, spec, row, session
+    )
+    app = _configure_app(shared_app, _org_a_member_context(), session)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://server"
+    ) as client:
+        url = f"/v2{spec.prefix}/1{spec.item_query_suffix}"
+        if method == "PUT":
+            response = await client.put(url, json=spec.update_payload)
+        else:
+            response = await client.delete(url)
+
+    assert lookup_hits or "Insufficient organization role" in response.text, (
+        f"Same-org member {method} {spec.prefix}/1 neither reached resource lookup "
+        f"nor failed role dependency: {response.status_code} {response.text}"
+    )
+    assert response.status_code in (403, 404), (
+        f"Same-org member {method} {spec.prefix}/1 returned "
+        f"{response.status_code}: {response.text}"
+    )
+    assert response.json().get("code") in (403, 404)
+    assert ORG_A_MARKER not in response.text
+    update_spy.assert_not_awaited()
+    delete_spy.assert_not_awaited()
+    save_spy.assert_not_awaited()
+    session.commit.assert_not_awaited()
+    session.flush.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+@pytest.mark.parametrize("spec", TENANT_RESOURCE_SPECS, ids=lambda s: s.table_name)
+async def test_personal_scope_cannot_mutate_org_resources(
+    monkeypatch, shared_app, spec, method
+):
+    """A personal-scope caller (org_role=None) cannot update or delete org-owned rows."""
+    row = spec.build_org_a_row()
+    session = _make_mock_session(row)
+    lookup_hits, update_spy, delete_spy, save_spy = _patch_org_a_lookup(
+        monkeypatch, spec, row, session
+    )
+    app = _configure_app(shared_app, _personal_scope_context(), session)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://server"
+    ) as client:
+        url = f"/v2{spec.prefix}/1{spec.item_query_suffix}"
+        if method == "PUT":
+            response = await client.put(url, json=spec.update_payload)
+        else:
+            response = await client.delete(url)
+
+    assert lookup_hits or "Insufficient organization role" in response.text, (
+        f"Personal-scope {method} {spec.prefix}/1 neither reached resource lookup "
+        f"nor failed role dependency: {response.status_code} {response.text}"
+    )
+    assert response.status_code in (403, 404), (
+        f"Personal-scope {method} {spec.prefix}/1 returned "
+        f"{response.status_code}: {response.text}"
+    )
+    assert response.json().get("code") in (403, 404)
+    assert ORG_A_MARKER not in response.text
+    update_spy.assert_not_awaited()
+    delete_spy.assert_not_awaited()
+    save_spy.assert_not_awaited()
+    session.commit.assert_not_awaited()
+    session.flush.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_kind", ["org_member", "personal_scope"])
+@pytest.mark.parametrize(
+    "prefix,model,payload",
+    [
+        ("/clusters", Cluster, {"name": "member-cluster", "provider": "Docker"}),
+        (
+            "/clusters/1/worker-pools",
+            WorkerPool,
+            {
+                "name": "member-pool",
+                "instance_type": "g4dn.xlarge",
+                "os_image": "ubuntu-22.04",
+                "image_name": "gpustack/worker:latest",
+            },
+        ),
+        (
+            "/cloud-credentials",
+            CloudCredential,
+            {
+                "name": "member-cred",
+                "provider": "DigitalOcean",
+                "key": "k",
+                "secret": "s",
+            },
+        ),
+        (
+            "/models",
+            Model,
+            {
+                "name": "member-model",
+                "source": "huggingface",
+                "huggingface_repo_id": "org-a/model",
+                "cluster_id": ORG_A_CLUSTER_ID,
+            },
+        ),
+        (
+            "/model-providers",
+            ModelProvider,
+            {"name": "member-provider", "config": {"type": "openai"}},
+        ),
+        ("/model-routes", ModelRoute, {"name": "member-route"}),
+        (
+            "/cache-services",
+            CacheService,
+            {
+                "name": "member-cache",
+                "provider_name": "LMCache",
+                "cluster_id": ORG_A_CLUSTER_ID,
+            },
+        ),
+        (
+            "/benchmarks",
+            Benchmark,
+            {"name": "member-bench", "model_id": 1, "model_instance_name": "inst-1"},
+        ),
+        (
+            "/custom-recipes",
+            CustomRecipe,
+            {"name": "member-recipe", "title": "t", "variants": []},
+        ),
+        (
+            "/inference-backends",
+            InferenceBackend,
+            {"backend_name": "member-backend"},
+        ),
+        (
+            "/gpu-instance-persistent-volume-types",
+            GPUInstancePersistentVolumeType,
+            {"name": "member-pv-type", "spec": {"type": "hostPath"}},
+        ),
+    ],
+    ids=[
+        "clusters",
+        "worker_pools",
+        "cloud_credentials",
+        "models",
+        "model_providers",
+        "model_routes",
+        "cache_services",
+        "benchmarks",
+        "custom_recipes",
+        "inference_backends",
+        "gpu_instance_persistent_volume_types",
+    ],
+)
+async def test_same_org_member_and_personal_scope_cannot_create_owner_only_resources(
+    monkeypatch, shared_app, caller_kind, prefix, model, payload
+):
+    """Org members and personal-scope callers cannot create org-owner-only resources."""
+    create_spy = AsyncMock(
+        side_effect=AssertionError("Underprivileged create should not execute")
+    )
+    monkeypatch.setattr(model, "create", create_spy)
+    monkeypatch.setattr(model, "one_by_fields", AsyncMock(return_value=None))
+    monkeypatch.setattr(model, "all_by_fields", AsyncMock(return_value=[]))
+
+    session = _make_mock_session(None)
+    session.exec.return_value.first.return_value = None
+    session.exec.return_value.one_or_none.return_value = None
+    session.exec.return_value.all.return_value = []
+    if prefix == "/clusters/1/worker-pools":
+        monkeypatch.setattr(
+            Cluster, "one_by_id", AsyncMock(return_value=_make_cluster())
+        )
+    ctx = (
+        _org_a_member_context()
+        if caller_kind == "org_member"
+        else _personal_scope_context()
+    )
+    request_payload = dict(payload)
+    if prefix == "/inference-backends":
+        request_payload["owner_principal_id"] = ctx.current_principal_id
+    app = _configure_app(shared_app, ctx, session)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://server"
+    ) as client:
+        response = await client.post(f"/v2{prefix}", json=request_payload)
+
+    assert response.status_code in (403, 422), (
+        f"{caller_kind} POST {prefix} returned "
+        f"{response.status_code}: {response.text}"
+    )
+    assert (
+        "Insufficient organization role" in response.text
+        or "does not belong to the current organization" in response.text
+    ), f"{caller_kind} POST {prefix} rejected for non-authz reason: {response.text}"
+    create_spy.assert_not_awaited()
+    session.commit.assert_not_awaited()
+    session.flush.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("spec,method", _global_write_guard_params())
+async def test_non_admin_org_owner_cannot_mutate_global_rows(
+    monkeypatch, shared_app, spec, method
+):
+    """Non-admin Org owners cannot update or delete Global (owner_principal_id=None) rows."""
+    row = spec.build_org_a_row()
+    row.owner_principal_id = None
+    if hasattr(row, "cluster_id"):
+        row.cluster_id = ORG_B_CLUSTER_ID
+    session = _make_mock_session(row)
+    lookup_hits, update_spy, delete_spy, save_spy = _patch_org_a_lookup(
+        monkeypatch, spec, row, session
+    )
+    app = _configure_app(shared_app, _org_b_context(), session)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://server"
+    ) as client:
+        url = f"/v2{spec.prefix}/1{spec.item_query_suffix}"
+        if method == "PUT":
+            response = await client.put(url, json=spec.update_payload)
+        else:
+            response = await client.delete(url)
+
+    assert lookup_hits, f"{method} {spec.prefix}/1 did not reach resource lookup"
+    assert response.status_code in (403, 404), (
+        f"Global-row {method} {spec.prefix}/1 returned "
+        f"{response.status_code}: {response.text}"
+    )
+    assert response.json().get("code") in (403, 404)
+    assert ORG_A_MARKER not in response.text
+    update_spy.assert_not_awaited()
+    delete_spy.assert_not_awaited()
+    save_spy.assert_not_awaited()
     session.commit.assert_not_awaited()
     session.flush.assert_not_awaited()

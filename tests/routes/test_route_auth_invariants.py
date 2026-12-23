@@ -6,9 +6,10 @@ from types import SimpleNamespace
 from typing import Callable, Counter as CounterType, FrozenSet, Iterable, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from fastapi import APIRouter, Depends, FastAPI, WebSocket
+from fastapi import APIRouter, Depends, FastAPI, Request, WebSocket
 from fastapi.routing import APIRoute, APIWebSocketRoute
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 from starlette.routing import Route
 from starlette.websockets import WebSocketDisconnect
@@ -24,6 +25,7 @@ from gpustack.api.auth import (
     worker_auth as worker_request_auth,
     worker_proxy_auth,
 )
+from gpustack.api.exceptions import register_handlers
 from gpustack.api.route_invariants import (
     HttpRouteKey,
     RouteSignature,
@@ -40,19 +42,22 @@ from gpustack.api.tenant import require_org_role, require_platform_admin
 from gpustack.config.config import Config
 from gpustack.routes import ui as ui_routes
 from gpustack.routes.routes import (
+    CLUSTER_SYSTEM_ROUTES,
+    SYSTEM_ROUTES,
     api_router,
     benchmark_proxy_router,
     inference_router,
     management_router,
 )
-from gpustack.schemas.principals import OrgRole
+from gpustack.schemas.api_keys import PermissionScope
+from gpustack.schemas.principals import OrgRole, PrincipalType
 from gpustack.server import app as server_app
+from gpustack.server.db import get_session
 from gpustack.websocket_proxy.message_server import (
     authenticator_getter,
     handler_getter,
 )
 from gpustack.worker import worker as worker_module
-
 
 CORE_AUTH_DEPENDENCIES: FrozenSet[Callable] = frozenset(
     {
@@ -770,3 +775,305 @@ def test_route_invariant_helpers_catch_underprivileged_write_and_system_routes()
             ("POST", "/system-only-role-write"): 1,
         }
     )
+
+
+SYSTEM_FORBIDDEN_MANAGEMENT_PREFIXES: Tuple[str, ...] = (
+    "/proxy",
+    "/v2/api-keys",
+    "/v2/cloud-credentials",
+    "/v2/users",
+    "/v2/user-directory",
+    "/v2/organizations",
+    "/v2/organization-directory",
+    "/v2/groups",
+    "/v2/config",
+    "/debug",
+    "/update",
+    "/grafana",
+    "/prometheus",
+)
+
+
+def test_system_route_allowlists_are_mounted_and_exclude_admin_and_org_mgmt():
+    """SYSTEM_ROUTES and CLUSTER_SYSTEM_ROUTES must stay mounted and narrowly scoped."""
+    overlap = SYSTEM_ROUTES & CLUSTER_SYSTEM_ROUTES
+    assert not overlap, (
+        "SYSTEM_ROUTES and CLUSTER_SYSTEM_ROUTES must be disjoint so worker "
+        f"service accounts cannot reach cluster-only endpoints: {overlap}"
+    )
+
+    mounted = {}
+    for route in management_router.routes:
+        if not isinstance(route, APIRoute):
+            continue
+        for method in route.methods:
+            mounted.setdefault((method, route.endpoint), []).append(route)
+
+    missing_system = [k for k in SYSTEM_ROUTES if k not in mounted]
+    assert not missing_system, (
+        "Remove stale SYSTEM_ROUTES entries not mounted on management_router: "
+        f"{missing_system}"
+    )
+    missing_cluster = [k for k in CLUSTER_SYSTEM_ROUTES if k not in mounted]
+    assert not missing_cluster, (
+        "Remove stale CLUSTER_SYSTEM_ROUTES entries not mounted on management_router: "
+        f"{missing_cluster}"
+    )
+
+    all_system_entries = SYSTEM_ROUTES | CLUSTER_SYSTEM_ROUTES
+    violations = []
+    for key in all_system_entries:
+        method, _ = key
+        for route in mounted[key]:
+            deps = collect_dependency_callables(route.dependant)
+            if get_admin_user in deps or require_platform_admin in deps:
+                violations.append(("admin-only", method, route.path))
+            for dep in deps:
+                if getattr(dep, "required_org_roles", None) is not None and not getattr(
+                    dep, "allow_system", False
+                ):
+                    violations.append(("org-management-only", method, route.path))
+            if any(
+                route.path == prefix or route.path.startswith(prefix + "/")
+                for prefix in SYSTEM_FORBIDDEN_MANAGEMENT_PREFIXES
+            ):
+                violations.append(("forbidden-prefix", method, route.path))
+
+    assert not violations, (
+        "SYSTEM_ROUTES / CLUSTER_SYSTEM_ROUTES must never include admin, "
+        f"org-management-only, or sensitive credential/proxy routes: {violations}"
+    )
+
+
+@pytest.fixture(scope="module")
+def api_boundary_app() -> FastAPI:
+    app = FastAPI()
+    register_handlers(app)
+    app.include_router(api_router)
+    return app
+
+
+@pytest.fixture(autouse=True)
+def _reset_api_boundary_overrides(api_boundary_app: FastAPI):
+    yield
+    api_boundary_app.dependency_overrides.clear()
+
+
+def _fail_session_dependency():
+    raise AssertionError("Route bypassed authentication or scope boundary")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scope,method,path,payload",
+    [
+        # Inference-only API key must be blocked across all management router tiers.
+        (PermissionScope.INFERENCE, "GET", "/v2/users/me", None),
+        (PermissionScope.INFERENCE, "GET", "/v2/api-keys", None),
+        (PermissionScope.INFERENCE, "POST", "/v2/api-keys", {"name": "k"}),
+        (PermissionScope.INFERENCE, "GET", "/v2/clusters", None),
+        (PermissionScope.INFERENCE, "GET", "/v2/cloud-credentials", None),
+        (PermissionScope.INFERENCE, "GET", "/v2/models", None),
+        (PermissionScope.INFERENCE, "GET", "/v2/model-providers", None),
+        (PermissionScope.INFERENCE, "GET", "/v2/model-routes", None),
+        (PermissionScope.INFERENCE, "GET", "/v2/workers", None),
+        (PermissionScope.INFERENCE, "GET", "/v2/organizations", None),
+        (PermissionScope.INFERENCE, "GET", "/proxy?url=http://example.com", None),
+        # Management-only API key must be blocked across all inference endpoints.
+        (PermissionScope.MANAGEMENT, "GET", "/v1/models", None),
+        (
+            PermissionScope.MANAGEMENT,
+            "POST",
+            "/v1/chat/completions",
+            {"model": "m", "messages": []},
+        ),
+        (
+            PermissionScope.MANAGEMENT,
+            "POST",
+            "/v1/embeddings",
+            {"model": "m", "input": "hi"},
+        ),
+        (
+            PermissionScope.MANAGEMENT,
+            "POST",
+            "/v1/rerank",
+            {"model": "m", "query": "q", "documents": ["d"]},
+        ),
+        (PermissionScope.MANAGEMENT, "GET", "/v1-openai/models", None),
+    ],
+    ids=lambda val: str(val),
+)
+async def test_api_key_scope_boundaries_isolate_management_and_inference_routers(
+    api_boundary_app, scope, method, path, payload
+):
+    """Inference-only keys cannot reach management routes and vice versa."""
+    user = SimpleNamespace(
+        id=42,
+        username="scoped-user",
+        name="scoped-user",
+        kind=PrincipalType.USER,
+        is_admin=False,
+        is_active=True,
+        worker=None,
+        cluster=None,
+    )
+
+    async def fake_current_user(request: Request):
+        request.state.api_key = SimpleNamespace(scope=[scope], owner_principal_id=101)
+        return user
+
+    api_boundary_app.dependency_overrides[get_current_user] = fake_current_user
+    api_boundary_app.dependency_overrides[get_session] = _fail_session_dependency
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(api_boundary_app), base_url="http://server"
+    ) as client:
+        response = await client.request(method, path, json=payload)
+
+    assert (
+        response.status_code == 403
+    ), f"{scope} API key {method} {path} returned {response.status_code}: {response.text}"
+    body = response.json()
+    assert body.get("code") == 403
+    assert "does not have permission to access" in body.get("message", "")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "principal_kind,method,path,payload",
+    [
+        # Worker SYSTEM principal cannot access cluster-only, org-mgmt, proxy, or admin routes.
+        ("worker", "GET", "/v2/clusters/1/manifests", None),
+        ("worker", "GET", "/v2/clusters/1/proxy/api/v1/nodes", None),
+        ("worker", "GET", "/v2/model-providers", None),
+        ("worker", "POST", "/v2/model-providers", {"name": "p"}),
+        ("worker", "GET", "/v2/model-routes", None),
+        ("worker", "POST", "/v2/model-routes", {"name": "r"}),
+        ("worker", "GET", "/v2/custom-recipes", None),
+        ("worker", "GET", "/v2/api-keys", None),
+        ("worker", "GET", "/v2/cloud-credentials", None),
+        ("worker", "GET", "/v2/users", None),
+        ("worker", "GET", "/v2/organizations", None),
+        ("worker", "GET", "/v2/config", None),
+        ("worker", "GET", "/proxy?url=http://example.com", None),
+        # Cluster SYSTEM principal cannot access worker-only, org-mgmt, proxy, or admin routes.
+        ("cluster", "POST", "/v2/worker-status", {}),
+        ("cluster", "POST", "/v2/worker-heartbeat", {}),
+        ("cluster", "GET", "/v2/runner-override-entries", None),
+        ("cluster", "POST", "/v2/traces/otlp", {}),
+        ("cluster", "GET", "/v2/benchmark-proxy/health", None),
+        ("cluster", "GET", "/v2/model-providers", None),
+        ("cluster", "GET", "/v2/model-routes", None),
+        ("cluster", "GET", "/v2/api-keys", None),
+        ("cluster", "GET", "/v2/cloud-credentials", None),
+        ("cluster", "GET", "/v2/users", None),
+        ("cluster", "GET", "/v2/organizations", None),
+        ("cluster", "GET", "/v2/config", None),
+        ("cluster", "GET", "/proxy?url=http://example.com", None),
+        # Non-admin USER cannot access worker, benchmark-proxy, or admin routes.
+        ("user", "POST", "/v2/worker-status", {}),
+        ("user", "POST", "/v2/worker-heartbeat", {}),
+        ("user", "GET", "/v2/benchmark-proxy/health", None),
+        ("user", "GET", "/v2/users", None),
+        ("user", "GET", "/v2/organizations", None),
+        ("user", "GET", "/v2/ota-sources/catalog", None),
+        ("user", "GET", "/v2/config", None),
+        ("user", "GET", "/debug/log_level", None),
+        ("user", "GET", "/update/", None),
+        ("user", "GET", "/grafana/dashboards", None),
+        ("user", "GET", "/prometheus/api/v1/query", None),
+    ],
+)
+async def test_principal_tiers_are_confined_to_their_route_boundaries(
+    api_boundary_app, principal_kind, method, path, payload
+):
+    """Worker, cluster, and regular user principals cannot cross into disallowed route tiers."""
+    if principal_kind == "worker":
+        principal = SimpleNamespace(
+            id=7,
+            username="system/worker/w1",
+            name="system/worker/w1",
+            kind=PrincipalType.SYSTEM,
+            is_admin=False,
+            is_active=True,
+            worker=SimpleNamespace(cluster_id=1, owner_principal_id=101),
+            cluster=None,
+        )
+    elif principal_kind == "cluster":
+        principal = SimpleNamespace(
+            id=8,
+            username="system/cluster/c1",
+            name="system/cluster/c1",
+            kind=PrincipalType.SYSTEM,
+            is_admin=False,
+            is_active=True,
+            worker=None,
+            cluster=SimpleNamespace(id=1, owner_principal_id=101),
+        )
+    else:
+        principal = SimpleNamespace(
+            id=42,
+            username="regular-user",
+            name="regular-user",
+            kind=PrincipalType.USER,
+            is_admin=False,
+            is_active=True,
+            worker=None,
+            cluster=None,
+        )
+
+    api_boundary_app.dependency_overrides[get_current_user] = lambda: principal
+    api_boundary_app.dependency_overrides[get_session] = _fail_session_dependency
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(api_boundary_app), base_url="http://server"
+    ) as client:
+        response = await client.request(method, path, json=payload)
+
+    assert response.status_code == 403, (
+        f"{principal_kind} {method} {path} returned "
+        f"{response.status_code}: {response.text}"
+    )
+    assert response.json().get("code") == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"Authorization": "Bearer gpustack_user_inference_api_key_secret"},
+        {"X-API-Key": "gpustack_user_inference_api_key_secret"},
+        {"Authorization": "Bearer wrong-token"},
+    ],
+    ids=["missing", "bearer-api-key", "x-api-key", "wrong-bearer"],
+)
+@pytest.mark.parametrize("auth_dep", [worker_request_auth, worker_proxy_auth])
+async def test_worker_auth_rejects_arbitrary_api_keys_and_missing_credentials(
+    auth_dep, headers
+):
+    """Worker auth dependencies accept only the worker or registration token."""
+    app = FastAPI()
+    register_handlers(app)
+    app.state.token = "worker-secret-token"
+    app.state.config = SimpleNamespace(token="registration-secret-token")
+
+    @app.get("/check", dependencies=[Depends(auth_dep)])
+    async def _check():
+        return {"ok": True}
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://worker"
+    ) as client:
+        denied = await client.get("/check", headers=headers)
+        assert denied.status_code == 401
+
+        allowed_worker = await client.get(
+            "/check", headers={"Authorization": "Bearer worker-secret-token"}
+        )
+        assert allowed_worker.status_code == 200
+
+        allowed_reg = await client.get(
+            "/check", headers={"X-API-Key": "registration-secret-token"}
+        )
+        assert allowed_reg.status_code == 200
