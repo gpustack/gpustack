@@ -235,6 +235,19 @@
           "default": null,
           "title": "Parameters"
         },
+        "base_repo_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-zA-Z0-9_][\\w.-]*/[a-zA-Z0-9_][\\w.-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Base Repo Id"
+        },
         "modelscope_id": {
           "anyOf": [
             {

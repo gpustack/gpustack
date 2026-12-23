@@ -365,6 +365,8 @@ class RecipeModel(BaseModel):
     """A checkpoint a recipe was written for."""
 
     repo_id: str
+    # Original weights of this quantization, never a fine-tuning ancestor.
+    base_repo_id: Optional[str] = None
     # A directory on the server or a worker holding it, read for its
     # ``config.json`` in place of the hub, which an offline cluster cannot
     # reach. Set on a custom recipe's checkpoint by an admin, and on one known

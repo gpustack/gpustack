@@ -24,6 +24,65 @@ from gpustack.utils.command import is_parameter_key, safe_split
 
 MAINTAINED_RECIPE_SOURCE = "gpustack-recipes"
 
+# Match only known quantization suffixes. A release or task suffix after a
+# precision marker can identify different weights and must not be stripped.
+_QUANTIZED_SUFFIX = re.compile(
+    r"-(?:quark-)?(?:nvfp4|mxfp[48]|fp[48]|int[48]|bf16|fp16|awq|gptq|"
+    r"w[48]a(?:4|8|16)(?:c8)?|qat-(?:mobile|w4a16)-ct)"
+    r"(?:-(?:dynamic|block|v2|mtp|mxfp|mxfp[48]|fp8|bf16|int4|w4a4|moefp4|"
+    r"lmhead|quarot|gguf))*$",
+    re.IGNORECASE,
+)
+
+
+def model_stem(repo_id: str) -> str:
+    """The checkpoint name without its quantization, keeping release and task."""
+    return _QUANTIZED_SUFFIX.sub("", repo_id.split("/")[-1]).lower()
+
+
+def checkpoint_aliases(mirrors: Dict[str, str]) -> Dict[str, str]:
+    """Map unambiguous mirrors back to their original spelling on Hugging Face.
+
+    A native ModelScope entry may also map to itself in the same document.
+    """
+    originals = {}
+    for hf, ms in mirrors.items():
+        if hf.lower() != ms.lower():
+            originals.setdefault(ms.lower(), {})[hf.lower()] = hf
+    return {
+        ms: next(iter(names.values()))
+        for ms, names in originals.items()
+        if len(names) == 1
+    }
+
+
+def quantization_bases(repos: Iterable[str], mirrors: Dict[str, str]) -> Dict[str, str]:
+    """Infer only unambiguous quantizations within a single upstream document.
+
+    Mirrors can be listed alongside their originals. Count the pair once, but
+    never infer identity from architecture, precision or a shared display name.
+    """
+    aliases = checkpoint_aliases(mirrors)
+    names = {}
+    originals = {}
+    for repo in repos:
+        if repo.startswith("/"):
+            continue
+        original = aliases.get(repo.lower(), repo)
+        originals[repo] = original
+        name = original.split("/")[-1].lower()
+        names.setdefault(name, {})[original.lower()] = original
+    bases = {}
+    for repo, original in originals.items():
+        stem = model_stem(original)
+        if stem == original.split("/")[-1].lower():
+            continue
+        candidates = names.get(stem) or names.get(stem + "-bf16", {})
+        if len(candidates) == 1 and original.lower() not in candidates:
+            bases[repo] = next(iter(candidates.values()))
+    return bases
+
+
 # The fields that decide a model's shape. A fine-tune keeps all of them, a
 # different size of the same family changes at least one.
 FINGERPRINT_FIELDS = (

@@ -195,6 +195,7 @@ def test_invalid_issues_get_actionable_feedback_without_echoing_input(
     "fields",
     [
         {"models": [{"repo_id": "unqualified"}]},
+        {"models": [{"repo_id": "org/Model", "base_repo_id": "/local/model"}]},
         {"modelscope_ids": {"/local/model": "org/Model"}},
         {"modelscope_ids": {"org/Model": "~/model"}},
     ],
