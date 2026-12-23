@@ -355,6 +355,7 @@ class GGUFParserCommandMutableParameters:
             type=int,
             required=False,
         )
+        parser.add_argument("--kv-unified-per-slot", type=int, default=0)
         parser.add_argument(
             "--rope-freq-base",
             type=float,
@@ -556,9 +557,9 @@ class GGUFParserCommandMutableParameters:
                 slogger.warning(f"Ignored an unsupported boolean flag value: {value}")
 
             args_parsed, _ = parser.parse_known_args(args=argv)
-            # llama-server treats -1 as auto. Keep the estimate for an omitted
-            # flag because gguf-parser would fall back to a single sequence.
-            if args_parsed.parallel_size == -1:
+            # llama-server resolves negative parallel counts to the default
+            # before sizing the shared context pool.
+            if args_parsed.parallel_size is not None and args_parsed.parallel_size < 0:
                 args_parsed.parallel_size = None
             for attr_name in [attr.name for attr in dataclasses.fields(self.__class__)]:
                 try:
@@ -574,6 +575,18 @@ class GGUFParserCommandMutableParameters:
                     # If reach here, that means the field is an internal property,
                     # which would not register in the argument parser.
                     pass
+
+            # llama-server sizes the shared pool only when -c is absent.
+            # An explicit -c 0 requests the model's full context.
+            if args_parsed.ctx_size is None and args_parsed.kv_unified_per_slot > 0:
+                self.ctx_size = self.parallel_size * args_parsed.kv_unified_per_slot
+
+            # llama.cpp uses the logical batch (default 2048) for -ub 0,
+            # while gguf-parser ignores zero and defaults to 512.
+            if self.ubatch_size == 0:
+                self.ubatch_size = (
+                    self.batch_size if self.batch_size is not None else 2048
+                )
         except Exception as e:
             slogger.warning(f"Failed to parse mutable parameters: {e}")
 
