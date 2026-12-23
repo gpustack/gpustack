@@ -1703,7 +1703,10 @@ async def test_import_preserves_unchanged_legacy_backend_spelling(
 
 
 @pytest.mark.asyncio
-async def test_import_enabling_pd_canonicalizes_legacy_backends(engine, monkeypatch):
+@pytest.mark.parametrize("backend_fields", [{"backend": "vllm"}, {"backend": None}, {}])
+async def test_import_enabling_pd_canonicalizes_legacy_backends(
+    engine, monkeypatch, backend_fields
+):
     from gpustack.server.pd import plan_commit
     from gpustack.server.pd.mode_resolver import resolve_pd_deployment
 
@@ -1720,6 +1723,10 @@ async def test_import_enabling_pd_canonicalizes_legacy_backends(engine, monkeypa
     monkeypatch.setattr(models_route, "load_pd_deployment_resolution", resolve)
     monkeypatch.setattr(plan_commit, "load_pd_deployment_resolution", resolve)
     monkeypatch.setattr(
+        "gpustack.validation.pd.runtime.cluster_vendors",
+        AsyncMock(return_value={"nvidia"}),
+    )
+    monkeypatch.setattr(
         models_route, "prepare_pd_plan_probe", AsyncMock(return_value=None)
     )
 
@@ -1729,7 +1736,6 @@ async def test_import_enabling_pd_canonicalizes_legacy_backends(engine, monkeypa
   source: local_path
   local_path: /model
   replicas: 0
-  backend: vllm
   image_name: example/engine:release
   distributed_inference_across_workers: false
   roles:
@@ -1740,6 +1746,12 @@ async def test_import_enabling_pd_canonicalizes_legacy_backends(engine, monkeypa
   - name: router
   disaggregation: {mode: vllm-nixl, topology: pd}
 """
+    document = yaml.safe_dump([{**yaml.safe_load(document)[0], **backend_fields}])
+    (loaded,) = load_deployments(document)
+    expected_backend = loaded.entry.backend
+    assert expected_backend != "vllm"
+    if backend_fields.get("backend"):
+        assert expected_backend == "vLLM"
     async with AsyncSession(engine, expire_on_commit=False) as session:
         await _seed(
             session,
@@ -1761,7 +1773,7 @@ async def test_import_enabling_pd_canonicalizes_legacy_backends(engine, monkeypa
         preview = entry.pd_preview
         assert preview.can_commit
         assert result.valid, entry.errors
-        assert entry.desired["backend"] == "vLLM"
+        assert entry.desired.get("backend") == expected_backend
         assert entry.desired["roles"][1]["backend"] == "vLLM"
 
         commit = {
@@ -1777,7 +1789,7 @@ async def test_import_enabling_pd_canonicalizes_legacy_backends(engine, monkeypa
             pd_plan_commits={"legacy": commit},
         )
         row = await Model.one_by_field(session, "name", "legacy")
-        assert row.backend == "vLLM"
+        assert row.backend == expected_backend
         assert row.roles[0].backend is None
         assert row.roles[1].backend == "vLLM"
         assert row.distributed_inference_across_workers is False
