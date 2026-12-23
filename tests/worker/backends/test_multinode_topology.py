@@ -38,6 +38,7 @@ from gpustack.worker.backends.vllm import (
 def _model(params):
     m = MagicMock()
     m.backend_parameters = params
+    m.run_command = None
     return m
 
 
