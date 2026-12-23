@@ -1850,6 +1850,10 @@ async def test_rank_manifest_event_wakes_model_recovery_without_aggregate_change
         patch(
             "gpustack.server.controllers.notify_model_route_target", AsyncMock()
         ) as notify,
+        patch(
+            "gpustack.server.controllers.notify_model_ai_proxy_change",
+            AsyncMock(),
+        ) as notify_ai_proxy,
     ):
         await controller._reconcile(
             Event(
@@ -1883,6 +1887,11 @@ async def test_rank_manifest_event_wakes_model_recovery_without_aggregate_change
     assert notify.await_count == int(
         runtime_changed and not (initializing and not guarded_legacy)
     )
+    assert notify_ai_proxy.await_count == int(
+        runtime_changed and not (initializing and not guarded_legacy)
+    )
+    if runtime_changed and not (initializing and not guarded_legacy):
+        assert notify_ai_proxy.await_args.args[1] == {ctx.model.id}
 
 
 @pytest.mark.asyncio
