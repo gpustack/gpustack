@@ -1,5 +1,4 @@
 import threading
-import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -7,6 +6,7 @@ from prometheus_client import CollectorRegistry, generate_latest
 from prometheus_client.core import GaugeMetricFamily
 import pytest
 
+from gpustack.api.exceptions import ServiceUnavailableException
 from gpustack.policies.base import Allocated
 from gpustack.utils.task import run_periodically
 from gpustack.worker import exporter as exporter_module
@@ -121,8 +121,12 @@ def test_allocated_gpu_memory_is_exported_when_lookup_completes():
         gpu_indexes=[0],
         computed_resource_claim=Allocated(ram=0, vram={0: 512}),
     )
+    http_list = MagicMock(side_effect=AssertionError("HTTP fallback"))
     clientset = SimpleNamespace(
-        model_instances=SimpleNamespace(list=lambda: SimpleNamespace(items=[instance]))
+        model_instances=SimpleNamespace(
+            list_cached=lambda: SimpleNamespace(items=[instance]),
+            list=http_list,
+        )
     )
     exporter = MetricExporter(
         cfg=SimpleNamespace(worker_metrics_port=10151, disable_openapi_docs=False),
@@ -141,12 +145,10 @@ def test_allocated_gpu_memory_is_exported_when_lookup_completes():
 
     allocated = families["gpustack:worker_node_gram_allocated_bytes"]
     assert [s.value for s in allocated.samples] == [512]
+    http_list.assert_not_called()
 
 
-def test_stalled_allocation_lookup_does_not_block_local_metrics(monkeypatch):
-    started = threading.Event()
-    release = threading.Event()
-    calls = []
+def test_unsynchronized_cache_omits_allocated_without_http_fallback():
     instance = new_model_instance(
         1,
         "instance",
@@ -155,14 +157,19 @@ def test_stalled_allocation_lookup_does_not_block_local_metrics(monkeypatch):
         gpu_indexes=[0],
         computed_resource_claim=Allocated(ram=0, vram={0: 512}),
     )
+    synced = [False]
+    http_list = MagicMock(side_effect=AssertionError("HTTP fallback"))
 
-    def stalled_list():
-        calls.append(1)
-        started.set()
-        release.wait(5)
+    def list_cached():
+        if not synced[0]:
+            raise ServiceUnavailableException(
+                message="ModelInstance cache is not synchronized"
+            )
         return SimpleNamespace(items=[instance])
 
-    clientset = SimpleNamespace(model_instances=SimpleNamespace(list=stalled_list))
+    clientset = SimpleNamespace(
+        model_instances=SimpleNamespace(list_cached=list_cached, list=http_list)
+    )
     exporter = MetricExporter(
         cfg=SimpleNamespace(worker_metrics_port=10151, disable_openapi_docs=False),
         collector=SimpleNamespace(
@@ -175,59 +182,20 @@ def test_stalled_allocation_lookup_does_not_block_local_metrics(monkeypatch):
         worker_id_getter=lambda: 1,
         clientset_getter=lambda: clientset,
     )
-    monkeypatch.setattr(exporter_module, "ALLOCATED_VRAM_LOOKUP_TIMEOUT_SECONDS", 0.05)
 
-    try:
-        began = time.monotonic()
-        families = {m.name: m for m in exporter.collect_worker_metrics()}
-        elapsed = time.monotonic() - began
-        second_families = {m.name: m for m in exporter.collect_worker_metrics()}
-    finally:
-        release.set()
-        for _ in range(100):
-            if not exporter._allocated_vram_lookup_in_flight:
-                break
-            time.sleep(0.01)
+    unavailable = {m.name: m for m in exporter.collect_worker_metrics()}
 
+    assert unavailable["gpustack:worker_node_cpu_cores"].samples[0].value == 8
+    assert unavailable["gpustack:worker_node_gram_used_bytes"].samples[0].value == 400
+    assert not unavailable["gpustack:worker_node_gram_allocated_bytes"].samples
+
+    synced[0] = True
     recovered = {m.name: m for m in exporter.collect_worker_metrics()}
 
-    assert started.is_set()
-    assert elapsed < 0.5
-    assert len(calls) == 2
-    assert families["gpustack:worker_node_cpu_cores"].samples[0].value == 8
-    assert families["gpustack:worker_node_gram_used_bytes"].samples[0].value == 400
-    assert not families["gpustack:worker_node_gram_allocated_bytes"].samples
-    assert not second_families["gpustack:worker_node_gram_allocated_bytes"].samples
     assert [
         s.value for s in recovered["gpustack:worker_node_gram_allocated_bytes"].samples
     ] == [512]
-
-
-def test_allocated_lookup_thread_start_failure_keeps_local_metrics(monkeypatch):
-    def fail_start(*args, **kwargs):
-        raise RuntimeError("no threads")
-
-    exporter = MetricExporter(
-        cfg=SimpleNamespace(worker_metrics_port=10151, disable_openapi_docs=False),
-        collector=SimpleNamespace(
-            timed_collect=lambda clientset=None: SimpleNamespace(
-                status=_status_with_gpu()
-            )
-        ),
-        worker_name_getter=lambda: "w",
-        worker_ip_getter=lambda: "10.0.0.1",
-        worker_id_getter=lambda: 1,
-        clientset_getter=lambda: SimpleNamespace(
-            model_instances=SimpleNamespace(list=lambda: SimpleNamespace(items=[]))
-        ),
-    )
-    monkeypatch.setattr(exporter_module, "Thread", fail_start)
-
-    families = {m.name: m for m in exporter.collect_worker_metrics()}
-
-    assert not exporter._allocated_vram_lookup_in_flight
-    assert families["gpustack:worker_node_cpu_cores"].samples[0].value == 8
-    assert not families["gpustack:worker_node_gram_allocated_bytes"].samples
+    http_list.assert_not_called()
 
 
 @pytest.fixture

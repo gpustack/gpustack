@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from math import isfinite
-from threading import Event, Lock, Thread
+from threading import Lock
 import time
 from typing import Callable
 
@@ -15,6 +15,7 @@ from prometheus_client.core import (
     GaugeMetricFamily,
     InfoMetricFamily,
 )
+from gpustack.api.exceptions import ServiceUnavailableException
 from gpustack.client.generated_clientset import ClientSet
 from gpustack.config.config import Config
 from gpustack.logging import setup_logging, uvicorn_log_config
@@ -33,7 +34,6 @@ from fastapi import FastAPI, Response
 
 logger = logging.getLogger(__name__)
 HARDWARE_IDENTITY_TTL_SECONDS = 30.0
-ALLOCATED_VRAM_LOOKUP_TIMEOUT_SECONDS = 0.5
 
 unified_registry = CollectorRegistry()
 raw_registry = CollectorRegistry()
@@ -143,9 +143,6 @@ class MetricExporter(Collector):
         self._hardware_identity = None
         self._hardware_identity_lock = Lock()
         self._hardware_identity_refresh_lock = Lock()
-        self._allocated_vram_lock = Lock()
-        self._allocated_vram_lookup_in_flight = False
-        self._allocated_vram_timeout_warned = False
         self._collectors_registered = False
 
     def collect(self):
@@ -440,60 +437,26 @@ class MetricExporter(Collector):
         yield filesystem_used
         yield filesystem_utilization_rate
 
-    def _fetch_allocated_vram(self) -> dict[int, int]:
-        if self._clientset_getter is None:
-            return {}
-        clientset = self._clientset_getter()
-        if clientset is None:
-            return {}
-        model_instances = clientset.model_instances.list()
-        return compute_worker_allocated(
-            model_instances.items, self._worker_id_getter()
-        ).vram
-
     def _collect_allocated_vram(self) -> dict[int, int]:
         if self._clientset_getter is None:
             return {}
-        with self._allocated_vram_lock:
-            if self._allocated_vram_lookup_in_flight:
-                return {}
-            self._allocated_vram_lookup_in_flight = True
-        result: dict[int, int] = {}
-        finished = Event()
-
-        def lookup():
-            nonlocal result
-            try:
-                result = self._fetch_allocated_vram()
-            except Exception as e:
-                logger.error(f"Failed to compute allocated GPU memory for metrics: {e}")
-            finally:
-                finished.set()
-                with self._allocated_vram_lock:
-                    self._allocated_vram_lookup_in_flight = False
-
         try:
-            Thread(target=lookup, daemon=True).start()
+            clientset = self._clientset_getter()
+            if clientset is None:
+                return {}
+            model_instances = clientset.model_instances.list_cached()
+            return compute_worker_allocated(
+                model_instances.items, self._worker_id_getter()
+            ).vram
+        except ServiceUnavailableException:
+            logger.debug(
+                "Model instance cache is not synchronized; omitting "
+                "allocated GPU memory for metrics."
+            )
+            return {}
         except Exception as e:
-            with self._allocated_vram_lock:
-                self._allocated_vram_lookup_in_flight = False
-            logger.error(f"Failed to start allocated GPU memory lookup thread: {e}")
+            logger.error(f"Failed to compute allocated GPU memory for metrics: {e}")
             return {}
-        if not finished.wait(ALLOCATED_VRAM_LOOKUP_TIMEOUT_SECONDS):
-            with self._allocated_vram_lock:
-                should_warn = not self._allocated_vram_timeout_warned
-                self._allocated_vram_timeout_warned = True
-            if should_warn:
-                logger.warning(
-                    "Timed out computing allocated GPU memory for metrics; "
-                    "omitting allocated GPU memory until the Server responds."
-                )
-            else:
-                logger.debug("Still waiting for the allocated GPU memory lookup.")
-            return {}
-        with self._allocated_vram_lock:
-            self._allocated_vram_timeout_warned = False
-        return result
 
     def _worker_registration(self):
         if self._worker_uuid_getter is None:
