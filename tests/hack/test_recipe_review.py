@@ -7,7 +7,7 @@ import pytest
 import yaml
 
 from hack import recipe_review as review
-from hack.recipe_submission import parse_submission
+from hack.recipe_submission import _excerpt, parse_submission
 from tests.hack.test_recipe_submission import EXAMPLE, issue
 
 
@@ -39,7 +39,7 @@ def test_equivalent_launch_ignores_metadata_and_argument_order():
     )
     [match] = compare(doc, export())
     assert match.duplicate
-    draft, text = review.review([match], {"has_results": True})
+    draft, text = review.review([match], {"results": "TTFT 65 ms"})
     assert not draft and "Duplicate of existing" in text and "test results" in text
 
 
@@ -145,7 +145,13 @@ def test_only_structured_decisions_control_the_draft(
         assert "env" in config["changes"]
         assert config["closest"]["hardware"]["gpu_count"] == 2
         assert config["submitted"]["degrees_and_limits"]["--max-model-len"] == "32768"
-        content = json.dumps({"decision": decision})
+        assert payload["evidence"] == {
+            "notes": "Batch inference",
+            "results": "TTFT 65 ms",
+        }
+        content = json.dumps(
+            {"decision": decision, "reason": "The concurrency limit changed."}
+        )
         return httpx.Response(
             200,
             request=httpx.Request("POST", url),
@@ -158,7 +164,11 @@ def test_only_structured_decisions_control_the_draft(
         env={"MY_SETTING": "private"},
         backend_parameters=["--tp=2", "--max-model-len=32768", "--parser=private"],
     )
-    draft, text = review.review(compare(doc, export()), {})
+    draft, text = review.review(
+        compare(doc, export()), {"notes": "Batch inference", "results": "TTFT 65 ms"}
+    )
+    assert ("The concurrency limit changed." in text) == (decision != "close")
+    assert ("independently verified" in text) == (decision == "tuning")
     assert draft is expected
     assert feedback in text and "--max-model-len" in text
     assert "`65536` → `32768`" in text
@@ -172,6 +182,14 @@ def test_only_structured_decisions_control_the_draft(
         "not json",
         '{"decision":"coverage","message":"private"}',
         '{"decision":[]}',
+        '{"decision":"tuning"}',
+        '{"decision":"tuning","reason":"Ping @private now."}',
+        '{"decision":"coverage","reason":"See private.internal now."}',
+        '{"decision":"coverage","reason":"See [private](https://example.com)"}',
+        '{"decision":"coverage","reason":"Use sk-private instead."}',
+        '{"decision":"tuning","reason":"See #1234 for details."}',
+        '{"decision":"coverage","reason":"Please read this.","extra":"private"}',
+        json.dumps({"decision": "tuning", "reason": "private " * 40}),
     ],
 )
 def test_unavailable_or_malformed_review_defers_to_maintainers(monkeypatch, reply):
@@ -188,12 +206,38 @@ def test_unavailable_or_malformed_review_defers_to_maintainers(monkeypatch, repl
     assert not draft and "unavailable" in text and "private" not in text
 
 
-def test_only_presence_of_optional_evidence_is_shared():
-    body = issue().replace("Unstructured notes stay on GitHub.", "_No response_")
-    assert parse_submission(body)["evidence"] == {
-        "has_notes": False,
-        "has_results": True,
-    }
+@pytest.mark.parametrize(
+    "text", ["", "-", "—", "...", "N/A", "_No response_", "TBD", "暂无"]
+)
+def test_missing_or_placeholder_evidence_is_empty(text):
+    assert _excerpt(text) == ""
+
+
+def test_only_bounded_public_excerpts_reach_the_model():
+    notes = """Batch inference at concurrency 32.
+HF_TOKEN=private
+Authorization: Bearer private
+http://intranet.example:8000
+Contact person@example.com
+Worker 10.2.3.4
+/home/private/model
+![screenshot](https://example.org/private)
+```text
+private log
+```
+"""
+    body = (
+        issue()
+        .replace("Unstructured notes stay on GitHub.", notes)
+        .replace(
+            "Screenshots and test results stay on the issue.",
+            "Throughput 720 tokens/s. " * 100,
+        )
+    )
+    evidence = parse_submission(body)["evidence"]
+    assert evidence["notes"] == "Batch inference at concurrency 32."
+    assert evidence["results"].startswith("Throughput 720 tokens/s.")
+    assert len(evidence["results"]) == 1000
 
 
 @pytest.mark.parametrize("pending", [True, False])
@@ -208,9 +252,9 @@ def test_exact_match_links_to_the_published_or_pending_version(
         "GITHUB_REPOSITORY": "gpustack/gpustack",
         "GITHUB_SERVER_URL": "https://github.com",
         "ISSUE": "11",
-        "EVIDENCE": "{}",
     }.items():
         monkeypatch.setenv(name, value)
+    (tmp_path / "recipe-evidence.json").write_text("{}")
     staged = json.dumps({"document": export()})
     staging = tmp_path / "recipes/staging"
     staging.mkdir(parents=True)

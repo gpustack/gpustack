@@ -79,13 +79,19 @@ def test_export_can_be_pasted_verbatim_with_multiple_variants_and_roles(fenced):
         {
             **launch,
             "name": "epd",
+            "hardware": {**launch["hardware"], "worker_count": 4},
+            "backend_parameters": ["--tp", "2"],
             "disaggregation": {
                 "mode": "vllm-nixl",
                 "topology": "epd",
                 "roles": [
-                    {"name": "encoder", "default_suppressions": {"env": ["OPTIONAL"]}},
-                    {"name": "prefill", "replicas": 2},
-                    {"name": "decode", "env": {"OMP_NUM_THREADS": "8"}},
+                    {
+                        "name": "encoder",
+                        "gpu_count": 2,
+                        "default_suppressions": {"env": ["OPTIONAL"]},
+                    },
+                    {"name": "prefill", "gpu_count": 2, "replicas": 2},
+                    {"name": "decode", "gpu_count": 2, "env": {"OMP_NUM_THREADS": "8"}},
                     {
                         "name": "router",
                         "backend_parameters": ["--policy", "cache_aware"],
@@ -105,6 +111,64 @@ def test_export_can_be_pasted_verbatim_with_multiple_variants_and_roles(fenced):
     assert submission.parse_submission(issue(raw, fenced=fenced))[
         "document"
     ] == yaml.safe_load(raw)
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [["--tp=8"], ["--tensor_parallel_size", "8"], ["--tp 4", "--pp=2"]],
+)
+def test_inconsistent_parallelism_fails_before_staging(flags):
+    doc = yaml.safe_load(EXAMPLE)
+    variant = doc["recipes"][0]["variants"][0]
+    variant["backend_parameters"] = flags
+    variant["hardware"]["gpu_count"] = 1
+    with pytest.raises(submission.SubmissionError, match="needs 8 GPUs.*provides 1"):
+        submission.parse_submission(issue(yaml.safe_dump(doc)))
+
+
+def test_default_features_and_role_overrides_set_parallelism_per_replica():
+    doc = yaml.safe_load(EXAMPLE)
+    recipe = doc["recipes"][0]
+    recipe["features"] = [{"backend": "vLLM", "name": "scale", "args": ["--tp=4"]}]
+    variant = recipe["variants"][0]
+    variant.update(
+        features=["scale"],
+        disaggregation={
+            "mode": "vllm-nixl",
+            "roles": [
+                {"name": "prefill", "replicas": 2, "gpu_count": 2, "worker_count": 2},
+                {"name": "decode", "gpu_count": 2, "backend_parameters": ["--tp=2"]},
+                {"name": "router", "backend_parameters": ["--policy=cache_aware"]},
+            ],
+        },
+    )
+    variant["hardware"].update(worker_count=5)
+    submission.parse_submission(issue(yaml.safe_dump(doc)))
+    variant["disaggregation"]["roles"][1]["gpu_count"] = 1
+    with pytest.raises(
+        submission.SubmissionError, match="decode.*needs 2 GPUs.*provides 1"
+    ):
+        submission.parse_submission(issue(yaml.safe_dump(doc)))
+
+
+def test_evidence_is_only_in_a_temporary_review_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    payload = {
+        "number": 8,
+        "body": issue(credit="No").replace(
+            "Unstructured notes stay on GitHub.",
+            "Interactive chats at concurrency 32.\nHF_TOKEN=private",
+        ),
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    assert submission.main() == 0
+    evidence = json.loads((tmp_path / "recipe-evidence.json").read_text())
+    assert evidence["notes"] == "Interactive chats at concurrency 32."
+    assert not (tmp_path / "output").exists()
+    staged = (tmp_path / "recipes/staging/issue-8.json").read_text()
+    assert "Interactive chats" not in staged and "private" not in staged
 
 
 def test_one_export_can_include_multiple_models():

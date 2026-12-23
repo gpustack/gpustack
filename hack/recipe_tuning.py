@@ -1,9 +1,11 @@
 """Check launch settings in community recipe exports without exposing their values."""
 
 import json
+import math
 import re
 from typing import Dict, List, Optional
 
+from gpustack.utils.command import flatten_to_argv
 from gpustack.utils.redaction import redact_text
 
 # The offline build and submission review use the same aliases for each axis.
@@ -37,6 +39,72 @@ PARALLEL_SWITCH = {
     "SGLang": "--enable-dp-attention",
     "vLLM": "--enable-expert-parallel",
 }
+
+
+def parallel_switch_enabled(backend: str, params: List[str]) -> bool:
+    switch = PARALLEL_SWITCH[backend]
+    return any(p.replace("_", "-") == switch for p in params if "=" not in p)
+
+
+def parallel_sizes(backend: str, params: List[str]) -> Dict[str, int]:
+    # Role arguments follow shared settings. The last spelling of an axis
+    # wins, including when an engine accepts both short and long aliases.
+    flags = ENGINE_PARALLEL_FLAGS[backend]
+    sizes = dict.fromkeys(flags.values(), 1)
+    explicit_attention = False
+    for param in params:
+        name, _, value = param.partition("=")
+        axis = flags.get(name.replace("_", "-"))
+        if axis and value.isdigit():
+            sizes[axis] = int(value) or 1
+            explicit_attention |= axis == "dpa"
+    # Legacy DP attention reuses the TP group. An explicit attention degree
+    # leaves --dp as the number of independent model replicas.
+    if (
+        backend == "SGLang"
+        and not explicit_attention
+        and parallel_switch_enabled(backend, params)
+    ):
+        sizes["dpa"] = sizes.pop("dp")
+    return sizes
+
+
+def required_gpus(backend: str, params: List[str]) -> int:
+    """GPUs one replica takes, from the parallelism flags a recipe sets."""
+    # Expert parallelism and DP attention share devices with other axes.
+    sizes = parallel_sizes(backend, params)
+    return math.prod(n for axis, n in sizes.items() if axis not in ("dpa", "ep"))
+
+
+def explicit_gpu_count(backend: str, params: List[str]) -> Optional[int]:
+    """Resolve split and inline degrees when an export sets its own layout."""
+    flags = ENGINE_PARALLEL_FLAGS.get(backend)
+    if not flags:
+        return None
+    try:
+        argv = flatten_to_argv(params)
+    except ValueError as exc:
+        raise ValueError("Check quoting in the launch arguments.") from exc
+    normalized = []
+    for i, arg in enumerate(argv):
+        name, sep, value = arg.partition("=")
+        flag = name.replace("_", "-")
+        if flag == PARALLEL_SWITCH[backend]:
+            if sep:
+                raise ValueError(f"{flag} does not take a value.")
+            normalized.append(flag)
+        if flag not in flags:
+            continue
+        if not sep and i + 1 < len(argv):
+            value = argv[i + 1]
+        if not re.fullmatch(r"[1-9][0-9]{0,8}", value):
+            raise ValueError(f"{flag} needs a positive integer.")
+        normalized.append(f"{flag}={value}")
+    # Omni stage devices can span cards independently of the engine degrees.
+    if not any("=" in arg for arg in normalized):
+        return None
+    count = required_gpus(backend, normalized)
+    return None if "--omni" in argv and count == 1 else count
 
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
@@ -73,6 +141,27 @@ _ADDRESS = re.compile(
     r"[a-zA-Z0-9.-]+:\d{1,5}\b|[\w.-]+\.(?:local|internal|lan|svc)\b)|::|@",
     re.I,
 )
+
+
+# Free text may contain log fragments, screenshots or network and file locations.
+# Drop the whole line instead of exposing the remainder of a sensitive value.
+_PRIVATE_TEXT = re.compile(
+    r"@|://|(?:^|[\s=:(\[\"'])[/~]|\\|\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b|"
+    r"\b(?:\d{1,3}\.){3}\d{1,3}\b|(?:[a-f\d]{1,4}:){3}|::|"
+    r"\blocalhost\b|\b(?:api[ -]?key|token|auth)\s*[:=]|"
+    r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\s*=|[A-Za-z\d_-]{32,}",
+    re.I,
+)
+
+
+def private_text(text: str) -> bool:
+    """Filter both review excerpts and model-generated public explanations."""
+    return bool(
+        _PRIVATE_TEXT.search(text)
+        or _CREDENTIAL.search(text)
+        or _ASSIGNMENT.search(text)
+        or redact_text(text) != text
+    )
 
 
 def _object(pairs: list) -> dict:

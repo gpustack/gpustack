@@ -23,17 +23,24 @@ with [uv](https://docs.astral.sh/uv/) and Make installed.
    and its author remain public.
 
 The template sets the **Enhancement** issue type and the `recipe` label.
-The bot checks consent and validates your export. It compares each configuration
-with published recipes, open community drafts that still have a staging file,
-and earlier configurations in the same submission.
+The bot checks consent and validates your export. For vLLM and SGLang it
+checks explicit parallelism against the declared GPUs per worker times the
+worker count. For P/D and E/P/D this applies to each engine replica. It then
+compares each configuration with published recipes, open community drafts
+that still have a staging file, and earlier configurations in the same issue.
 
 - For exact matches, the bot links to the existing configuration. Remove
   duplicates from a mixed submission and edit the issue to retry. New test
   results on an existing recipe are still useful to maintainers.
 - For other submissions, an AI reviewer compares structured launch details
-  such as hardware, topology and parallelism. It receives the names of changed
-  settings and whether you provided results or notes. It does not receive
-  your GitHub username, free-form notes, screenshots or environment values.
+  such as hardware, topology and parallelism. It receives changed setting names
+  and up to 1,000 characters each from **Validation Results** and **Additional
+  Notes**. The bot skips placeholders, fenced blocks and lines with recognizable
+  credentials, addresses or local paths. Review the text yourself before posting.
+  Include key numbers in plain text. The bot does not send attachments or the
+  exported environment values. Excerpts stay out of the staged file.
+- The bot posts a short explanation on the issue. Reported results help
+  maintainers assess a change and remain unverified until reproduced.
 - The bot may open a draft PR, ask for more details or defer to a maintainer.
   Edit the original issue to retry. The bot updates its comment in place.
 
