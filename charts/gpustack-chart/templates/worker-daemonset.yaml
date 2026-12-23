@@ -269,24 +269,18 @@ spec:
             - name: metrics
               containerPort: {{ $.Values.worker.metricsPort }}
               protocol: TCP
+          {{- with $.Values.worker.startupProbe }}
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $.Values.worker.readinessProbe }}
           readinessProbe:
-            httpGet:
-              path: /readyz
-              port: api
-            initialDelaySeconds: 5
-            periodSeconds: 10
-            timeoutSeconds: 2
-            failureThreshold: 3
-            successThreshold: 1
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $.Values.worker.livenessProbe }}
           livenessProbe:
-            httpGet:
-              path: /healthz
-              port: api
-            initialDelaySeconds: 10
-            periodSeconds: 10
-            timeoutSeconds: 2
-            failureThreshold: 5
-            successThreshold: 1
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
       volumes:
         - name: gpustack-data-dir
           hostPath:
