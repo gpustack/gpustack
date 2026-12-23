@@ -1549,6 +1549,152 @@ async def test_export_omits_scheduler_placement(engine, no_gpu_lookup):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["import", "put", "omit", "null"])
+async def test_pd_role_inherits_canonical_engine_after_dropping_override(
+    engine, monkeypatch, operation
+):
+    from gpustack.routes import pd_modes
+    from gpustack.schemas.pd_mode_resolution import PDDeploymentResolveRequest
+    from gpustack.server.pd import plan_commit
+    from gpustack.server.pd.mode_resolver import resolve_pd_deployment
+
+    async def resolve(_session, deployment, **kwargs):
+        return resolve_pd_deployment(
+            deployment,
+            {"nvidia"},
+            {},
+            {},
+            router_platforms={"linux/amd64"},
+            stored=kwargs.get("stored"),
+        )
+
+    for module in (models_route, pd_modes, plan_commit):
+        monkeypatch.setattr(module, "load_pd_deployment_resolution", resolve)
+    monkeypatch.setattr(
+        models_route, "prepare_pd_plan_probe", AsyncMock(return_value=None)
+    )
+
+    ctx = _ctx(DEFAULT_ORG_ID)
+    image = "example/engine:release"
+    draft = {
+        "name": "legacy",
+        "source": "local_path",
+        "local_path": "/model",
+        "roles": [
+            {"name": "prefill"},
+            {"name": "decode", "backend": "vLLM", "image_name": image},
+            {"name": "router"},
+        ],
+    }
+    settings = {
+        "backend": "vllm",
+        "image_name": image,
+        "replicas": 0,
+        "distributed_inference_across_workers": False,
+        "disaggregation": {"mode": "vllm-nixl", "topology": "pd"},
+    }
+    model = Model.model_validate(
+        {
+            **draft,
+            **settings,
+            "cluster_id": 1,
+            "owner_principal_id": DEFAULT_ORG_ID,
+            "roles": [
+                {"name": "prefill", "backend": "vLLM", "image_name": image},
+                *draft["roles"][1:],
+            ],
+        }
+    )
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed(
+            session, Cluster(id=1, name="c1", owner_principal_id=DEFAULT_ORG_ID), model
+        )
+        if operation in {"omit", "null"}:
+            settings.pop("backend")
+            if operation == "null":
+                settings["backend"] = None
+            monkeypatch.setattr(
+                "gpustack.validation.pd.runtime.cluster_vendors",
+                AsyncMock(return_value={"nvidia"}),
+            )
+            document = yaml.safe_dump([{**draft, **settings}])
+            (loaded,) = load_deployments(document)
+            assert loaded.entry.backend != model.backend
+            result = await _import(
+                session, ctx, document, dry_run=True, versioned_pd=True
+            )
+            assert result.entries[0].desired.get("backend") == loaded.entry.backend
+            return
+        if operation == "import":
+            document = yaml.safe_dump([{**draft, **settings}])
+            result = await _import(
+                session, ctx, document, dry_run=True, versioned_pd=True
+            )
+            (entry,) = result.entries
+            assert result.valid, entry.errors
+            assert entry.desired["backend"] == "vLLM"
+            preview = entry.pd_preview
+        else:
+            request = PDDeploymentResolveRequest.model_validate(
+                {"model_id": model.id, "deployment": draft}
+            )
+            preview = await pd_modes.resolve_pd_deployment(session, ctx, request)
+        assert preview.can_commit
+        commit = {
+            **preview.commit_context.model_dump(),
+            "preview_token": preview.preview_token,
+        }
+        if operation == "import":
+            await _import(
+                session,
+                ctx,
+                document,
+                versioned_pd=True,
+                overwrite=["legacy"],
+                pd_plan_commits={"legacy": commit},
+            )
+        else:
+            update = ModelUpdate.model_validate({**draft, "pd_plan_commit": commit})
+            await models_route.update_model(session, ctx, model.id, update)
+
+        row = await Model.one_by_field(session, "name", "legacy")
+        assert row.backend == "vLLM"
+        assert row.roles[0].backend is None
+        assert row.roles[1].backend == "vLLM"
+        assert row.distributed_inference_across_workers is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend,changes",
+    [
+        ("vllm", {"roles": [{"name": "prefill", "backend": "vLLM"}]}),
+        ("vllm", {"roles": [{"name": "prefill"}], "disaggregation": None}),
+        ("vendor-vllm", {"roles": [{"name": "prefill"}]}),
+    ],
+)
+async def test_pd_edits_keep_unaffected_backend_spelling(monkeypatch, backend, changes):
+    from gpustack.schemas.models import DisaggregationSpec
+
+    model = _model_row(
+        "legacy",
+        id=1,
+        backend=backend,
+        roles=[RoleSpec(name="prefill", backend="vLLM")],
+        disaggregation=DisaggregationSpec(mode="vllm-nixl"),
+    )
+    update = ModelUpdate(
+        name="legacy",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/legacy",
+        **changes,
+    )
+    monkeypatch.setattr(models_route, "validate_model_in", AsyncMock(return_value={}))
+    patch = await _capture_update_patch(monkeypatch, model, update)
+    assert "backend" not in patch.model_fields_set
+
+
+@pytest.mark.asyncio
 async def test_enabling_pd_canonicalizes_legacy_backend_on_write(monkeypatch):
     from gpustack.schemas.models import DisaggregationSpec
 
