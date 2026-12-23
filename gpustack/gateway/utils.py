@@ -53,6 +53,7 @@ from gpustack.schemas.models import (
     Model,
     ModelInstance,
     ModelInstancePublic,
+    ModelInstanceStateEnum,
     RequestPriorityModeEnum,
     RoleNameEnum,
     RoleSpec,
@@ -2066,6 +2067,8 @@ def pending_tunnel_service_names(
     """
     names: Set[str] = set()
     for model_instance in model_instances:
+        if model_instance.state != ModelInstanceStateEnum.RUNNING:
+            continue
         if get_model_instance_workloads(model_instance) is not None:
             names.update(
                 _pending_tunnel_workload_service_names(model_instance, workers)

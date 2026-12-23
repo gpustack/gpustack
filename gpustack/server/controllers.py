@@ -5927,8 +5927,8 @@ async def sync_model_ai_proxy(
     they are expressed on the mapper/lb CR, while ai-proxy only attaches
     the per-deployment credential to the deployment's own services.
 
-    The route reference read is an EXISTENCE gate only: no live target
-    means no rule (and the provider goes unreferenced); one target or
+    The route reference read is an EXISTENCE gate only: no non-deleted
+    target means no rule (and the provider goes unreferenced); one target or
     many, aliased or not, produce the identical rule. Legacy per-route
     entries never ride this write — the startup cleanup pass retires
     them wholesale, which trades a bounded upgrade window for the
@@ -5943,17 +5943,17 @@ async def sync_model_ai_proxy(
     group: Optional[mcp_handler.ModelAIProxyGroup] = None
     model = await Model.one_by_id(session, model_id)
     targets = await ModelRouteTarget.all_by_field(session, "model_id", model_id)
-    live_targets = [
-        target
-        for target in targets
-        if target.deleted_at is None and target.state == TargetStateEnum.ACTIVE
-    ]
+    # Any non-deleted target counts as a reference: the route controller can
+    # add an UNAVAILABLE target's service to the ingress before the target
+    # flips ACTIVE, so the rule has to exist by then or requests reaching the
+    # new service pass through without upstream credential injection.
+    referenced_targets = [target for target in targets if target.deleted_at is None]
     # The legacy per-route ids are retired wholesale by the startup
     # cleanup pass (see cleanup_ai_proxy_config); retiring them here
     # instead would race sibling deployments' reconciles on shared
     # routes.
     if model is not None and model.deleted_at is None:
-        if live_targets:
+        if referenced_targets:
             service_names = await calculate_model_ai_proxy_services(session, model)
             if service_names:
                 # The engine dialect and priority direction must describe the same
@@ -6237,6 +6237,7 @@ async def provider_destinations(
 async def _load_model_destination_inputs(
     session: AsyncSession,
     model: Model,
+    running_only: bool = True,
 ) -> Tuple[
     Optional[mcp_handler.McpBridgeRegistry],
     List[ModelInstance],
@@ -6250,7 +6251,12 @@ async def _load_model_destination_inputs(
     instances = [
         instance
         for instance in instances
-        if instance.state == ModelInstanceStateEnum.RUNNING
+        # Ingress destinations stay RUNNING-only, but an ai-proxy rule may
+        # cover a starting or recovering instance as soon as its registry is
+        # resolvable: the route ingress is written before the plugin match
+        # rule, and a request reaching the new service in that window must
+        # still have the upstream credential injected.
+        if (not running_only or instance.state == ModelInstanceStateEnum.RUNNING)
         and (
             get_model_instance_workloads(instance) is not None
             or (instance.worker_ip and instance.port is not None)
@@ -6286,11 +6292,12 @@ async def calculate_model_ai_proxy_services(
     model: Model,
 ) -> Set[str]:
     """Return all gateway service names for which ai-proxy should inject this
-    deployment's upstream credentials, including RUNNING instances on TUNNEL
-    workers whose tunnel address is not yet populated.
+    deployment's upstream credentials, including starting or recovering
+    instances that already have a resolvable registry and RUNNING instances on
+    TUNNEL workers whose tunnel address is not yet populated.
     """
     cluster_registry, instances, workers = await _load_model_destination_inputs(
-        session, model
+        session, model, running_only=False
     )
     if cluster_registry is not None:
         return {cluster_registry.get_service_name()}

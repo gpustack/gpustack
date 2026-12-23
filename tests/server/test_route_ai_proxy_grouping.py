@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -10,7 +11,9 @@ from gpustack.schemas.workers import Worker, WorkerStateEnum, WorkerStatus
 from gpustack.server.bus import Event, EventType
 from gpustack.server.controllers import (
     WorkerController,
+    calculate_model_ai_proxy_services,
     calculate_destinations,
+    calculate_model_destinations,
     notify_model_ai_proxy_change,
     notify_model_route_target,
     sync_model_ai_proxy,
@@ -160,19 +163,80 @@ async def test_alias_target_alone_gates_the_rule(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_no_live_reference_strips_the_rule(monkeypatch):
-    """No live target (or none ACTIVE) leaves the expected rule set empty
-    while the provider id stays owned — the write strips the deployment's
-    rule and the provider goes unreferenced."""
+async def test_deleted_reference_strips_the_rule(monkeypatch):
+    """Only a non-deleted target keeps the rule: a deleted target leaves the
+    expected rule set empty while the provider id stays owned — the write
+    strips the deployment's rule and the provider goes unreferenced."""
     model = _model()
-    inactive = _target(1)
-    inactive.state = TargetStateEnum.UNAVAILABLE
+    deleted = _target(1)
+    deleted.deleted_at = datetime.now(timezone.utc)
 
-    captured = await _run_sync(monkeypatch, model, [inactive])
+    captured = await _run_sync(monkeypatch, model, [deleted])
 
     assert captured["kwargs"]["expected_match_rules"] == []
     assert captured["kwargs"]["expected_providers"] == []
     assert captured["kwargs"]["owned_provider_ids"] == {"gpustack-model-5"}
+
+
+@pytest.mark.asyncio
+async def test_starting_instance_is_scheduled_before_the_target_is_active():
+    """A STARTING instance with a resolvable registry gets its ai-proxy rule
+    while its route target is still UNAVAILABLE, so the upstream credential is
+    injected from the moment the ingress starts routing to the new service.
+    The ingress itself keeps waiting for RUNNING."""
+    model = _model()
+    starting = _running_instance(1)
+    starting.state = ModelInstanceStateEnum.STARTING
+    unavailable = _target(1)
+    unavailable.state = TargetStateEnum.UNAVAILABLE
+    captured = {}
+
+    async def fake_ensure(api, name, namespace, spec_diff, extra_labels=None):
+        captured["kwargs"] = dict(spec_diff.keywords)
+
+    with (
+        patch(
+            "gpustack.server.controllers.Model.one_by_id",
+            AsyncMock(return_value=model),
+        ),
+        patch(
+            "gpustack.server.controllers.ModelRouteTarget.all_by_field",
+            AsyncMock(return_value=[unavailable]),
+        ),
+        patch(
+            "gpustack.server.controllers.get_cluster_registry",
+            AsyncMock(return_value=None),
+        ),
+        patch(
+            "gpustack.server.controllers.ModelInstance.all_by_field",
+            AsyncMock(return_value=[starting]),
+        ),
+        patch(
+            "gpustack.server.controllers.Worker.all_by_fields",
+            AsyncMock(return_value=[]),
+        ),
+        patch(
+            "gpustack.server.controllers.Cluster.one_by_id",
+            AsyncMock(return_value=_cluster()),
+        ),
+        patch(
+            "gpustack.server.controllers.mcp_handler.ensure_wasm_plugin",
+            side_effect=fake_ensure,
+        ),
+    ):
+        assert await calculate_model_destinations(None, model) == []
+        assert await calculate_model_ai_proxy_services(None, model) == {
+            "model-5-1.static"
+        }
+        await sync_model_ai_proxy(
+            cfg=_Cfg(), session=None, extensions_api=object(), model_id=model.id
+        )
+
+    (rule,) = captured["kwargs"]["expected_match_rules"]
+    assert rule.service == ["model-5-1.static"]
+    assert rule.config["activeProviderId"] == "gpustack-model-5"
+    (provider,) = captured["kwargs"]["expected_providers"]
+    assert provider["apiTokens"] == ["cluster-token"]
 
 
 @pytest.mark.asyncio
@@ -654,8 +718,6 @@ async def test_sync_model_ai_proxy_retains_rule_during_worker_to_tunnel_switch()
     tunnel, while ai-proxy must retain the deployment's static service rule
     so upstream requests carry cluster credentials as soon as tunnel routing
     activates."""
-    from gpustack.server.controllers import calculate_model_destinations
-
     model = _model()
     instance = _running_instance(1)
     worker = Worker(
@@ -722,7 +784,6 @@ async def test_pending_tunnel_ai_proxy_skips_maintenance_and_stopped_instances()
     """Maintenance-drained workers and non-running instances must not keep an
     ai-proxy rule alive while waiting for a tunnel address."""
     from gpustack.schemas.workers import Maintenance
-    from gpustack.server.controllers import calculate_model_ai_proxy_services
 
     model = _model()
     running = _running_instance(1)
