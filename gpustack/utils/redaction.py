@@ -21,7 +21,7 @@ _SECRET_KEY = (
 )
 _SHORT_SECRET_KEY = r"(?:key|auth|pass)"
 _SECRET_FIELD = re.compile(_SECRET_KEY, re.I)
-_SECRET_FLAG = re.compile(rf"--(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})", re.I)
+_SECRET_FLAG = re.compile(rf"--?(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})", re.I)
 _JSON_SECRET_FIELD = re.compile(rf"(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})", re.I)
 _CREDENTIAL = re.compile(
     rf"""(?ix)
@@ -160,19 +160,27 @@ def _redact_parameter_value(value: str, secrets: Tuple[str, ...]) -> str:
     return _redact_parameter_text(value, secrets)
 
 
+def _quote_parameter_value(value: str) -> str:
+    # safe_split protects complete JSON segments before processing shell quotes.
+    # Shell escaping an apostrophe inside a segment would alter its contents.
+    if value == _MASK:
+        return value
+    if value.startswith(("{", "[")):
+        try:
+            json.loads(value)
+            return value
+        except (ValueError, RecursionError):
+            pass
+    return shlex.quote(value)
+
+
 def _quote_parameter(token: str) -> str:
-    if token == _MASK:
-        return token
     key, separator, value = token.partition("=")
     if is_parameter_key(key):
         # Keep the leading dash visible so flatten_to_argv recognizes shell rows.
         flag = "-" + shlex.quote(key[1:])
-        return (
-            f"{flag}={value if value == _MASK else shlex.quote(value)}"
-            if separator
-            else flag
-        )
-    return shlex.quote(token)
+        return f"{flag}={_quote_parameter_value(value)}" if separator else flag
+    return _quote_parameter_value(token)
 
 
 def _render_parameter_row(row: str, tokens: List[str]) -> List[str]:

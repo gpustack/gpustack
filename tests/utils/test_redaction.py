@@ -133,9 +133,16 @@ def test_redact_parameters_quotes_a_masked_json_scalar():
     assert find_bool_parameter(redacted, ["trust-remote-code"])
 
 
-@pytest.mark.parametrize("flag", ["--auth", "--key", "--pass"])
+@pytest.mark.parametrize("flag", ["--auth", "--key", "--pass", "-password"])
 def test_redact_parameters_masks_separate_short_credential_flags(flag):
     assert redact_parameters([flag, "argument-canary"]) == [flag, _MASK]
+
+
+def test_redact_parameters_masks_single_dash_credentials_in_shell_rows():
+    row = "-api-key=first-canary -password second-canary -port 8000"
+    assert redact_parameters([row]) == [
+        f"-api-key={_MASK} -password {_MASK} -port 8000"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -224,7 +231,7 @@ def test_redact_parameters_classifies_an_option_before_masking_its_name():
 def test_redact_parameters_masks_nested_json_values_and_preserves_neighbors(separator):
     config = (
         '{"auth":{"value":"first-canary"},"api_key":["second-canary"],'
-        '"db.password":{"nested":"third-canary"},"mode":"fast"}'
+        '"db.password":{"nested":"third-canary"},"mode":"fast","note":"x=[\'foo\']"}'
     )
     redacted = redact_parameters(
         [f"--config{separator}{config}", "--trust-remote-code"]
@@ -237,6 +244,7 @@ def test_redact_parameters_masks_nested_json_values_and_preserves_neighbors(sepa
         "api_key": _MASK,
         "db.password": _MASK,
         "mode": "fast",
+        "note": "x=['foo']",
     }
     assert find_bool_parameter(redacted, ["trust-remote-code"])
     assert redact_parameters(redacted) == redacted
