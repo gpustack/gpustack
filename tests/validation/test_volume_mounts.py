@@ -555,6 +555,7 @@ class TestDeploymentVolumeMountValidation:
         }
         deployment = ModelCreate(
             name="pd-ascend",
+            backend="MindIE",
             cluster_id=1,
             source=SourceEnum.HUGGING_FACE,
             huggingface_repo_id="org/repo",
@@ -619,6 +620,7 @@ class TestRoleProjectionDigestRevisionsAndWorkerMounts:
     def test_deployment_spec_preserves_role_empty_override(self):
         model = ModelCreate(
             name="pd-demo",
+            backend="vLLM",
             cluster_id=1,
             source=SourceEnum.HUGGING_FACE,
             huggingface_repo_id="org/repo",
@@ -1019,6 +1021,7 @@ class TestRoleProjectionDigestRevisionsAndWorkerMounts:
 
         entry = ModelCreate(
             name="pd-import",
+            backend="SGLang",
             cluster_id=1,
             source=SourceEnum.HUGGING_FACE,
             huggingface_repo_id="org/repo",

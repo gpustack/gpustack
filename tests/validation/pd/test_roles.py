@@ -561,7 +561,6 @@ def test_custom_mode_has_nothing_to_compose_the_cache_into():
     with rejects("nothing for GPUStack to compose"):
         validate_roles(
             _model(
-                backend=None,
                 extended_kv_cache=_cache(),
                 roles=[RoleSpec(name="prefill"), RoleSpec(name="decode")],
                 disaggregation=_pd(mode=PDModeEnum.CUSTOM),
@@ -572,7 +571,6 @@ def test_custom_mode_has_nothing_to_compose_the_cache_into():
 def test_custom_mode_without_a_cache_is_fine():
     validate_roles(
         _model(
-            backend=None,
             roles=[RoleSpec(name="prefill"), RoleSpec(name="decode")],
             disaggregation=_pd(mode=PDModeEnum.CUSTOM),
         )

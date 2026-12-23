@@ -29,7 +29,15 @@ from typing import (
 import yaml
 from pydantic import BaseModel, NonNegativeInt, ValidationError
 
-from .models import Model, ModelCreate, ModelPublic, PDPlanCommit, ScalingSchedule
+from .models import (
+    Model,
+    ModelCreate,
+    ModelPublic,
+    ModelSource,
+    PDPlanCommit,
+    ScalingSchedule,
+    default_backend,
+)
 from .pd_mode_resolution import PDDeploymentResolution
 from .source import unknown_keys
 
@@ -171,7 +179,11 @@ def deployment_entry(
     model: Model, enable_model_route: bool, cluster_name: Optional[str]
 ) -> Dict[str, Any]:
     """One document entry for a stored deployment."""
+    # Export and preview the same effective backend a legacy import resolves,
+    # so an untouched backup never asks to overwrite a running deployment.
     data = model.model_dump(mode="json")
+    if not model.backend:
+        data["backend"] = default_backend(model).value
     if model.scaling_schedule and model.scaling_schedule.enabled:
         data["replicas"] = model.scaling_schedule.baseline_replicas
     return _entry_projection(
@@ -411,7 +423,7 @@ def preserve_unchanged_import_backends(
     # role validation and persistence, including roles that inherit the backend.
     if stored.disaggregation is None and entry.disaggregation is not None:
         return
-    if raw_backend is not None and raw_backend == stored.backend:
+    if raw_backend and raw_backend == stored.backend:
         entry.backend = stored.backend
     if raw_role_backends and entry.roles and stored.roles:
         stored_backends = {role.name: role.backend for role in stored.roles}
@@ -547,6 +559,10 @@ def load_deployments(text: str) -> List[LoadedEntry]:
         if unknown:
             errors.append(f"unknown field(s): {', '.join(unknown)}")
         try:
+            # Older exports could leave backend unset. Resolve only those
+            # spellings, then apply the full create validation to the entry.
+            if spec.get("backend") in (None, ""):
+                spec["backend"] = default_backend(ModelSource.model_validate(spec))
             entry = ModelCreate.model_validate(spec)
         except ValidationError as e:
             errors.extend(_validation_error_line(error) for error in e.errors())

@@ -18,6 +18,7 @@ from gpustack.policies.candidate_selectors.instance_type_whole_card_selector imp
 from gpustack.policies.base import Allocated
 from gpustack.policies.resource_view import ResourceView
 from gpustack.schemas.models import (
+    BackendEnum,
     ComputedResourceClaim,
     Model,
     SourceEnum,
@@ -316,14 +317,24 @@ def test_every_backend_uses_reservations_from_its_constructor(selector_type):
 
 
 @pytest.mark.parametrize("worker_id", [1, 2])
-def test_distributed_deployment_limit_uses_model_bindings(worker_id):
-    from gpustack.schemas.models import BackendEnum
-
+@pytest.mark.parametrize(
+    "backend,existing_backend",
+    [
+        (BackendEnum.VLLM, BackendEnum.VLLM),
+        (None, BackendEnum.VLLM),
+        (BackendEnum.VLLM, ""),
+        ("", None),
+    ],
+)
+def test_distributed_deployment_limit_uses_model_bindings(
+    worker_id, backend, existing_backend
+):
     model = _model()
-    model.backend = BackendEnum.VLLM
+    model.backend = backend
     existing = _instance(1)
     existing.name = "distributed-model"
-    existing.model = SimpleNamespace(backend=BackendEnum.VLLM)
+    existing.model = _model()
+    existing.model.backend = existing_backend
     existing.distributed_servers = SimpleNamespace(
         subordinate_workers=[SimpleNamespace(worker_id=2)]
     )
@@ -339,14 +350,15 @@ def test_distributed_deployment_limit_uses_model_bindings(worker_id):
 
 
 @pytest.mark.parametrize("worker_id", [1, 2])
-@pytest.mark.parametrize("backend, allowed", [("vllm", True), ("sglang", False)])
+@pytest.mark.parametrize(
+    "backend, allowed",
+    [(BackendEnum.VLLM, True), (None, True), (BackendEnum.SGLANG, False)],
+)
 def test_managed_vllm_bindings_use_resource_and_port_admission(
     worker_id, backend, allowed
 ):
-    from gpustack.schemas.models import BackendEnum
-
     model = _model()
-    model.backend = BackendEnum.VLLM if backend == "vllm" else BackendEnum.SGLANG
+    model.backend = backend
     existing = _instance(1)
     existing.name = "managed-model"
     existing.model = model
