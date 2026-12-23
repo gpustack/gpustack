@@ -1,12 +1,17 @@
+import asyncio
 import ipaddress
+from types import SimpleNamespace
 
 import pytest
 
+from gpustack import envs
+from gpustack.server import mcp_client
 from gpustack.server.mcp_client import (
     McpClientError,
-    _last_sse_message,
     _refuse_address,
+    _SseReader,
     _tools_from_result,
+    McpUpstreamAuth,
     validate_mcp_endpoint_url,
 )
 
@@ -113,11 +118,14 @@ def test_an_sse_body_yields_the_last_message():
         b'data: {"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-03-26"}}\n'
         b"\n"
     )
-    assert _last_sse_message(body)["id"] == 2
+    # Position is not identity: the reply for id 1 is still the one for id 1
+    # even when a later message sits after it.
+    assert mcp_client._sse_message_by_id(body, 1)["id"] == 1
+    assert mcp_client._sse_message_by_id(body, 2)["id"] == 2
 
 
 def test_a_garbage_sse_body_is_not_a_message():
-    assert _last_sse_message(b"data: not-json\n\n") is None
+    assert mcp_client._sse_message_by_id(b"data: not-json\n\n", 1) is None
 
 
 def test_an_rpc_error_is_surfaced():
@@ -125,3 +133,179 @@ def test_an_rpc_error_is_surfaced():
 
     with pytest.raises(McpClientError, match="no such tool"):
         _extract_result({"error": {"message": "no such tool"}})
+
+
+class _FakeContent:
+    def __init__(self, body: bytes):
+        self._body = body
+        self.iterated = False
+
+    async def iter_chunked(self, size):
+        self.iterated = True
+        for start in range(0, len(self._body), size):
+            yield self._body[start : start + size]
+
+
+class _FakeResponse:
+    def __init__(self, body=b"", status=200, headers=None):
+        self.status = status
+        self.headers = headers or {}
+        self.content = _FakeContent(body)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return None
+
+
+class _FakeClient:
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.posts = []
+
+    def post(self, url, **kwargs):
+        self.posts.append((url, kwargs))
+        return self._responses.pop(0)
+
+
+def _fake_session(responses, max_bytes=1024):
+    return SimpleNamespace(
+        _session=_FakeClient(responses),
+        _headers=lambda auth: {},
+        _max_bytes=max_bytes,
+        _timeout=SimpleNamespace(total=5),
+        protocol_version=mcp_client.MCP_PROTOCOL_VERSION,
+    )
+
+
+class _FakeSseContent:
+    def __init__(self, lines):
+        self._lines = lines
+
+    def __aiter__(self):
+        return self._iterate()
+
+    async def _iterate(self):
+        for line in self._lines:
+            yield line
+
+
+class _FakeSseResponse:
+    def __init__(self, lines):
+        self.content = _FakeSseContent(lines)
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_an_sse_stream_is_bounded_while_it_is_buffered():
+    """The byte cap is checked as lines arrive, not after the stream ends: the
+    limit exists to bound what this process buffers."""
+    response = _FakeSseResponse([b"data: " + b"x" * 20 + b"\n\n"] * 10)
+    reader = _SseReader(response, max_bytes=50)
+
+    with pytest.raises(McpClientError, match="exceeded 50 bytes"):
+        await reader.endpoint(1)
+
+    reader.close()
+    assert response.closed is True
+
+
+@pytest.mark.asyncio
+async def test_the_initialized_notification_is_bounded_and_does_not_redirect():
+    notification_response = _FakeResponse(body=b"ignored")
+    session = _fake_session(
+        [
+            _FakeResponse(
+                body=(
+                    b'{"jsonrpc":"2.0","id":1,'
+                    b'"result":{"protocolVersion":"2025-03-26"}}'
+                ),
+                headers={
+                    "Content-Type": "application/json",
+                    "Mcp-Session-Id": "s1",
+                },
+            ),
+            notification_response,
+            _FakeResponse(
+                body=b'{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}',
+                headers={"Content-Type": "application/json"},
+            ),
+        ]
+    )
+
+    tools = await mcp_client._discover_streamable(
+        session, "https://mcp.example.com/mcp", McpUpstreamAuth(), 10
+    )
+
+    assert tools == []
+    notification = session._session.posts[1][1]
+    assert notification["allow_redirects"] is False
+    assert notification["json"] == {
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+    }
+    assert notification_response.content.iterated is True
+
+
+@pytest.mark.asyncio
+async def test_streamable_sse_replies_are_matched_by_id_across_pages():
+    first_page = (
+        b'data: {"jsonrpc":"2.0","id":3,"result":{"tools":[]}}\n\n'
+        b'data: {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"first"}],'
+        b'"nextCursor":"c"}}\n\n'
+    )
+    second_page = (
+        b'data: {"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n\n'
+        b'data: {"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"second"}]}}\n\n'
+    )
+    session = _fake_session(
+        [
+            _FakeResponse(
+                body=(
+                    b'{"jsonrpc":"2.0","id":1,'
+                    b'"result":{"protocolVersion":"2025-03-26"}}'
+                ),
+                headers={"Content-Type": "application/json"},
+            ),
+            _FakeResponse(
+                body=first_page, headers={"Content-Type": "text/event-stream"}
+            ),
+            _FakeResponse(
+                body=second_page, headers={"Content-Type": "text/event-stream"}
+            ),
+        ]
+    )
+
+    tools = await mcp_client._discover_streamable(
+        session, "https://mcp.example.com/mcp", McpUpstreamAuth(), 10
+    )
+
+    # Each page carries a decoy with the other id first; position is not identity.
+    assert [tool.name for tool in tools] == ["first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_the_whole_discovery_pass_is_bounded_by_one_deadline(monkeypatch):
+    monkeypatch.setattr(envs, "MCP_TOOLS_DISCOVER_TIMEOUT_SECONDS", 0.01)
+
+    class _SlowSession:
+        async def __aenter__(self):
+            await asyncio.sleep(1)
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    monkeypatch.setattr(mcp_client, "_Session", lambda *args, **kwargs: _SlowSession())
+    started = asyncio.get_running_loop().time()
+
+    with pytest.raises(McpClientError, match="timed out"):
+        await mcp_client._discover(
+            "https://mcp.example.com/mcp", "streamable_http", None, McpUpstreamAuth()
+        )
+
+    assert asyncio.get_running_loop().time() - started < 0.5
