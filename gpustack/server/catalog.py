@@ -1,13 +1,15 @@
 from datetime import date
 import logging
 import os
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 from pathlib import Path
 from fastapi import APIRouter
 import requests
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack import envs
 from gpustack.schemas.model_sets import (
     ModelSet,
     DraftModel,
@@ -19,6 +21,7 @@ from gpustack.schemas.catalog_source import (
     KIND_DRAFT,
     KIND_MODEL_SET,
 )
+from gpustack.schemas.models import SourceEnum
 from gpustack.schemas.workers import GPUDeviceStatus
 from gpustack.utils import file
 from gpustack.utils.compat_importlib import pkg_resources
@@ -72,6 +75,53 @@ def _entry_to_public(entry: CatalogModelEntry) -> ModelSetPublic:
 
 async def _model_set_entries(session: AsyncSession) -> List[CatalogModelEntry]:
     return await CatalogModelEntry.all_by_fields(session, {"kind": KIND_MODEL_SET})
+
+
+async def catalog_entry_marks(session: AsyncSession, kind: str) -> Tuple:
+    """What identifies the state of the catalog rows of ``kind``: each one's
+    id, payload hash and source, read without their payloads. The source
+    decides whether a configuration shows as GPUStack's or an admin's, and
+    moves alone when another catalog carries the same record."""
+    rows = await session.exec(
+        select(
+            CatalogModelEntry.id,
+            CatalogModelEntry.payload_hash,
+            CatalogModelEntry.source_name,
+            CatalogModelEntry.source_type,
+        )
+        .where(CatalogModelEntry.kind == kind)
+        .order_by(CatalogModelEntry.id)
+    )
+    return tuple(tuple(row) for row in rows.all())
+
+
+def only_modelscope(model_sets: List[ModelSet]) -> bool:
+    """Whether every spec of ``model_sets`` deploys from ModelScope, as the
+    catalog GPUStack serves where Hugging Face is out of reach does."""
+    specs = [spec for model_set in model_sets for spec in model_set.specs]
+    return bool(specs) and all(spec.source == SourceEnum.MODEL_SCOPE for spec in specs)
+
+
+# The model set rows ``catalog_on_modelscope`` last read, by their marks, and
+# what it made of them.
+_on_modelscope: Dict[str, Any] = {}
+
+
+async def catalog_on_modelscope(session: AsyncSession) -> bool:
+    """Whether the catalog in service deploys from ModelScope: the hub a model
+    without one of its own, such as a local path, takes its draft model from.
+
+    Asked on every scheduling pass and instance sync of such a model, so the
+    model sets are read and parsed again only when a row of them changed.
+    """
+    marks = await catalog_entry_marks(session, KIND_MODEL_SET)
+    if _on_modelscope.get("marks") != marks:
+        entries = await _model_set_entries(session)
+        _on_modelscope.update(
+            marks=marks,
+            value=only_modelscope([_entry_to_model_set(entry) for entry in entries]),
+        )
+    return _on_modelscope["value"]
 
 
 async def get_model_sets(session: AsyncSession) -> List[ModelSetPublic]:
@@ -173,16 +223,37 @@ def read_builtin_catalog_text(model_catalog_file: Optional[str] = None) -> str:
         return f.read()
 
 
+def configured_catalog_hub() -> Optional[SourceEnum]:
+    """The explicitly selected hub, or None for automatic detection."""
+    if envs.MODEL_CATALOG_SOURCE in ("modelscope", "model_scope"):
+        return SourceEnum.MODEL_SCOPE
+    if envs.MODEL_CATALOG_SOURCE == "huggingface":
+        return SourceEnum.HUGGING_FACE
+    return None
+
+
 def get_builtin_model_catalog_file() -> str:
-    huggingface_url = "https://huggingface.co"
-    modelscope_url = "https://modelscope.cn"
+    """Select the packaged catalog, probing the hubs only in automatic mode."""
+    hub = configured_catalog_hub()
+    if hub is None and envs.MODEL_CATALOG_SOURCE not in ("", "auto"):
+        logger.warning(
+            "Invalid GPUSTACK_MODEL_CATALOG_SOURCE. Expected auto, huggingface "
+            "or modelscope. Falling back to automatic detection."
+        )
 
-    model_catalog_file_name = "model-catalog.yaml"
-    if not can_access(huggingface_url) and can_access(modelscope_url):
-        model_catalog_file_name = "model-catalog-modelscope.yaml"
-        logger.info(f"Cannot access {huggingface_url}, using ModelScope model catalog.")
-
-    return str(pkg_resources.files("gpustack.assets").joinpath(model_catalog_file_name))
+    use_modelscope = hub == SourceEnum.MODEL_SCOPE
+    if hub is None:
+        use_modelscope = not can_access("https://huggingface.co") and can_access(
+            "https://modelscope.cn"
+        )
+        if use_modelscope:
+            logger.info(
+                "Cannot access https://huggingface.co, using ModelScope model catalog."
+            )
+    filename = (
+        "model-catalog-modelscope.yaml" if use_modelscope else "model-catalog.yaml"
+    )
+    return str(pkg_resources.files("gpustack.assets").joinpath(filename))
 
 
 def can_access(url: str) -> bool:

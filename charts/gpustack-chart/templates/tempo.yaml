@@ -98,7 +98,7 @@ spec:
         fsGroup: 10001
       containers:
         - name: tempo
-          image: {{ printf "%s/grafana/tempo:2.10.10" (include "gpustack.hub" .) | quote }}
+          image: {{ printf "%s/gpustack/mirrored-tempo:2.10.10" (include "gpustack.hub" .) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["-config.file=/etc/tempo/config.yaml"]
           ports:

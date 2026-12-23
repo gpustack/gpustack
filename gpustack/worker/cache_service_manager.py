@@ -34,6 +34,7 @@ from gpustack.client import ClientSet
 from gpustack.config import registration
 from gpustack.config.config import Config
 from gpustack.schemas.cache_providers import (
+    ASCEND_DEFAULT_VARIANT,
     CPU_BACKEND,
     CUSTOM_VERSION,
     DEFAULT_PORT_NAME,
@@ -70,17 +71,11 @@ from gpustack.utils.command import (
     merge_flag_arguments,
 )
 from gpustack.utils.config import apply_registry_override_to_image
-from gpustack.utils.runtime import transform_workload_plan
+from gpustack.utils.runtime import set_container_rdma, transform_workload_plan
 
 logger = logging.getLogger(__name__)
 
 HEALTH_PROBE_TIMEOUT_SECONDS = 2
-
-ASCEND_DEFAULT_VARIANT = "910b"
-"""The generation an Ascend node is served when its SoC matches no known
-variant, which is the inference path's own default (see ``_resolve_image``
-in worker/backends). Sharing the guess is the point: the cache server and
-the engines it serves land on one generation's build."""
 
 MAX_CONSECUTIVE_RESTARTS = 5
 """Consecutive crashes tolerated before the instance is parked in ERROR."""
@@ -382,25 +377,15 @@ class CacheServiceManager:
                 )
 
             self._prepare_data_dirs(component_spec, params)
-            run_container = Container(
+            run_container = self._build_run_container(
                 image=image,
-                name="default",
-                profile=ContainerProfileEnum.RUN,
-                # The manager applies restart_on_error, backoff and retry limits.
-                restart_policy=ContainerRestartPolicyEnum.NEVER,
-                execution=ContainerExecution(
-                    privileged=False,
-                    command=argv if overrides_entrypoint else None,
-                    args=None if overrides_entrypoint else argv,
-                ),
-                envs=[
-                    ContainerEnv(name=name, value=value) for name, value in env.items()
-                ],
-                resources=(
-                    self._gpu_resources()
-                    if component_spec is None or component_spec.gpu_access
-                    else None
-                ),
+                argv=argv,
+                overrides_entrypoint=overrides_entrypoint,
+                env=env,
+                cache_service=cache_service,
+                provider=provider,
+                component_spec=component_spec,
+                component=component,
             )
             workload_plan = WorkloadPlan(
                 name=deployment_metadata.name,
@@ -597,15 +582,16 @@ class CacheServiceManager:
                 )
             return version_config, CUSTOM_VERSION, image
 
-        version_config, resolved_version = provider.get_version_config(
-            cache_service.provider_version
+        backend, runtime_version, variant = self._detect_runtime()
+        target_version = cache_service.provider_version or (
+            provider.default_version_for_runtimes([(backend, variant)])
         )
+        version_config, resolved_version = provider.get_version_config(target_version)
         if version_config is None:
             raise ValueError(
                 f"Unknown version '{resolved_version}' for cache provider "
                 f"{cache_service.provider_name}"
             )
-        backend, runtime_version, variant = self._detect_runtime()
         # Fail fast on an unsupported accelerator: falling back to the
         # plain image (built for another accelerator family) would only
         # crash-loop the container without ever naming the real cause.
@@ -693,6 +679,74 @@ class CacheServiceManager:
         if envs.HOST_IPC is not None:
             return to_bool(envs.HOST_IPC)
         return component_spec.gpu_access if component_spec is not None else True
+
+    @staticmethod
+    def _should_enable_rdma(
+        cache_service: CacheServicePublic,
+        provider: CacheProvider,
+        component_spec: Optional[CacheProviderComponent],
+        component: str = "",
+    ) -> bool:
+        """
+        Return whether the cache service container should declare RDMA device
+        and locked-memory injection.
+        """
+        raw_fields = (
+            cache_service.config.fields if cache_service.config else None
+        ) or {}
+        effective = {
+            **raw_fields,
+            **resolved_field_values(provider.fields, raw_fields),
+        }
+        transport = (
+            str(effective.get("transport") or effective.get("protocol") or "")
+            .strip()
+            .lower()
+        )
+        if transport == "rdma":
+            if (
+                component_spec is not None
+                and not component_spec.gpu_access
+                and component in ("coordinator", "master")
+            ):
+                return False
+            return True
+        if to_bool(str(effective.get("enable_p2p", ""))):
+            return component_spec is None or component_spec.gpu_access
+        return False
+
+    def _build_run_container(
+        self,
+        image: str,
+        argv: List[str],
+        overrides_entrypoint: bool,
+        env: Dict[str, str],
+        cache_service: CacheServicePublic,
+        provider: CacheProvider,
+        component_spec: Optional[CacheProviderComponent],
+        component: str,
+    ) -> Container:
+        run_container = Container(
+            image=image,
+            name="default",
+            profile=ContainerProfileEnum.RUN,
+            # The manager applies restart_on_error, backoff and retry limits.
+            restart_policy=ContainerRestartPolicyEnum.NEVER,
+            execution=ContainerExecution(
+                privileged=False,
+                command=argv if overrides_entrypoint else None,
+                args=None if overrides_entrypoint else argv,
+            ),
+            envs=[ContainerEnv(name=name, value=value) for name, value in env.items()],
+            resources=(
+                self._gpu_resources()
+                if component_spec is None or component_spec.gpu_access
+                else None
+            ),
+        )
+        if self._should_enable_rdma(cache_service, provider, component_spec, component):
+            set_container_rdma(run_container)
+        return run_container
 
     @staticmethod
     def _build_launch_argv(

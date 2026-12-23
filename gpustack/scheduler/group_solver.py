@@ -19,9 +19,11 @@ production; the parts it does not have are noted where they appear.
 
 from __future__ import annotations
 
+import itertools
 import logging
 from dataclasses import dataclass, field
 from typing import (
+    AbstractSet,
     Awaitable,
     Callable,
     Dict,
@@ -53,11 +55,15 @@ class RoleDemand:
     a role taking slices has left behind, while the reverse usually works.
     Classic first-fit-decreasing, and it is the difference between "4P4D fits"
     and "4P4D fits only if you happen to place P first".
+
+    A cluster-wide attendant has independent placement, even when the
+    deployment gathers its GPU roles and router inside a specific domain.
     """
 
     role: str
     replicas: int
     weight: float = 0.0
+    cluster_wide: bool = False
 
 
 @dataclass(frozen=True)
@@ -318,37 +324,37 @@ async def solve_group_placement(
     sizing = await _size_domains(
         capacity, ordered_roles[0].role, root.descendant_worker_ids()
     )
+    incomplete = _incomplete_workers(capacity, ordered_roles[0].role)
+    first_needed = ordered_roles[0].replicas
+    has_spanning = any(
+        len(_span_of(capacity, ordered_roles[0].role, w)) > 1 for w in sizing
+    )
 
     # Tightest first. Stopping at `ceiling` is the whole of MustGather: without
     # it the walk continues widening until the cluster root, which always fits
     # and is exactly the outcome the operator asked not to get.
-    for scope in scopes[: ceiling + 1]:
+    for scope_index, scope in enumerate(scopes[: ceiling + 1]):
         domains = _gatherable_domains(scope.domains)
         # Tightest fitting domain first, off the one sizing pass above.
-        # The sizing pass can prove a domain holds not one member of the
-        # hungriest role, and such a domain cannot hold the group -- so it is
-        # skipped before `_fit_in_domain`, which costs a selector sweep per
-        # role. "Proven" is the operative word: see the helper.
-        #
-        # 🔑 Unless it would empty the layer. A cluster that is genuinely full
-        # is every domain proven hopeless, and skipping them all leaves
-        # nothing to build the refusal from -- the reader gets "no domain has
-        # any capacity" where they had "the roomiest one holds 0", which is
-        # the sentence that says the shortfall. So the skip is an
-        # optimisation over the *examinable* domains and never the reason a
-        # layer goes unexamined.
-        viable = [
-            d
-            for d in domains
-            if not _proven_hopeless(d.descendant_worker_ids(), sizing)
-        ]
+        # The sizing pass can prove a domain holds fewer members than the
+        # hungriest role needs, and such a domain cannot hold the group -- so
+        # it is skipped before `_fit_in_domain`, which costs a selector sweep
+        # per role. "Proven" is the operative word: see `_proven_too_small`.
+        candidates = _candidate_domains(
+            domains,
+            sizing,
+            first_needed,
+            has_spanning=has_spanning,
+            is_enforced_ceiling=enforced.must and scope_index == ceiling,
+            incomplete=incomplete,
+        )
         sized = [
             (
                 sum(sizing.get(w, 0) for w in d.descendant_worker_ids()),
                 d.path(),
                 d,
             )
-            for d in (viable or domains)
+            for d in candidates
         ]
 
         fits: List[GroupPlacement] = []
@@ -362,6 +368,7 @@ async def solve_group_placement(
                 attendant_worker_ids=(
                     None if enforced.must else root.descendant_worker_ids()
                 ),
+                cluster_worker_ids=root.descendant_worker_ids(),
                 preference=preference,
             )
             if isinstance(placement, GroupPlacement):
@@ -404,6 +411,7 @@ async def solve_group_placement(
             # branch, which is both what this call means and the only wording
             # an operator can read.
             attendant_worker_ids=root.descendant_worker_ids(),
+            cluster_worker_ids=root.descendant_worker_ids(),
             preference=preference,
         )
         if isinstance(placement, GroupPlacement):
@@ -504,6 +512,11 @@ async def _size_domains(
     return await capacity(role, worker_ids, [])
 
 
+def _incomplete_workers(capacity: CapacityFn, role: str) -> Set[int]:
+    fn = getattr(capacity, "incomplete_workers", None)
+    return set(fn(role)) if fn is not None else set()
+
+
 def _proven_hopeless(members: Sequence[int], sizing: Dict[int, int]) -> bool:
     """Whether the sizing pass **established** this domain holds no member.
 
@@ -527,6 +540,62 @@ def _proven_hopeless(members: Sequence[int], sizing: Dict[int, int]) -> bool:
     if not members:
         return True
     return all(sizing.get(worker_id) == 0 for worker_id in members)
+
+
+def _proven_too_small(
+    members: Sequence[int],
+    sizing: Dict[int, int],
+    needed: int,
+    *,
+    use_capacity_bound: bool,
+    incomplete: AbstractSet[int] = frozenset(),
+) -> bool:
+    """Whether every member is completely measured and the domain still cannot fit `needed`."""
+    if _proven_hopeless(members, sizing):
+        return True
+    if not use_capacity_bound:
+        return False
+    return all(w in sizing and w not in incomplete for w in members) and (
+        sum(sizing[w] for w in members) < needed
+    )
+
+
+def _candidate_domains(
+    domains: Sequence[TopologyNode],
+    sizing: Dict[int, int],
+    first_needed: int,
+    *,
+    has_spanning: bool,
+    is_enforced_ceiling: bool,
+    incomplete: AbstractSet[int] = frozenset(),
+) -> List[TopologyNode]:
+    """Select examinable domains in a layer, keeping refusal diagnostics intact."""
+    viable = [
+        d
+        for d in domains
+        if not _proven_too_small(
+            d.descendant_worker_ids(),
+            sizing,
+            first_needed,
+            use_capacity_bound=not has_spanning,
+            incomplete=incomplete,
+        )
+    ]
+    if viable:
+        return viable
+    if domains and not is_enforced_ceiling and not has_spanning:
+        # Outside an enforced MustGather ceiling (and without spanning across
+        # hosts), checking the single roomiest domain captures the shortfall.
+        return [
+            max(
+                domains,
+                key=lambda d: (
+                    sum(sizing.get(w, 0) for w in d.descendant_worker_ids()),
+                    d.path(),
+                ),
+            )
+        ]
+    return list(domains)
 
 
 def _pick(
@@ -710,6 +779,35 @@ def _gatherable_domains(domains: Sequence[TopologyNode]) -> List[TopologyNode]:
     return [d for d in domains if not d.is_unclassified and d.layer != ROOT_LAYER]
 
 
+_MAX_RETRY_ROLES = 4
+_MAX_ROLE_ORDER_RETRIES = 4
+
+
+def _alternate_role_orders(
+    roles: Sequence[RoleDemand],
+    failed_role: Optional[str],
+) -> List[Tuple[RoleDemand, ...]]:
+    """Return bounded alternative role orderings placing ``failed_role`` first.
+
+    Skips retrying when ``failed_role`` was already placed first (with nothing
+    committed before it, no reordering can fit it) or when ``failed_role`` is
+    not among the accelerator roles.
+    """
+    if (
+        len(roles) <= 1
+        or len(roles) > _MAX_RETRY_ROLES
+        or failed_role is None
+        or roles[0].role == failed_role
+    ):
+        return []
+    default = tuple(roles)
+    return [
+        perm
+        for perm in itertools.permutations(roles)
+        if perm != default and perm[0].role == failed_role
+    ][:_MAX_ROLE_ORDER_RETRIES]
+
+
 async def _fit_in_domain(
     domain: TopologyNode,
     layer: str,
@@ -718,6 +816,7 @@ async def _fit_in_domain(
     attendants: Sequence[RoleDemand] = (),
     attendant_worker_ids: Optional[Sequence[int]] = None,
     preference: Optional[Dict[int, int]] = None,
+    cluster_worker_ids: Sequence[int] = (),
 ) -> object:
     """Place every role inside one domain, or report how far it got.
 
@@ -745,6 +844,44 @@ async def _fit_in_domain(
     request -- and the whole cluster otherwise, so a tight domain is not
     rejected over a router that had somewhere else to go.
     """
+    first = await _fit_roles_in_domain(
+        domain,
+        layer,
+        roles,
+        capacity,
+        attendants=attendants,
+        attendant_worker_ids=attendant_worker_ids,
+        preference=preference,
+        cluster_worker_ids=cluster_worker_ids,
+    )
+    if not isinstance(first, GroupInfeasible) or not domain.descendant_worker_ids():
+        return first
+    for alt_roles in _alternate_role_orders(roles, first.role):
+        retry = await _fit_roles_in_domain(
+            domain,
+            layer,
+            alt_roles,
+            capacity,
+            attendants=attendants,
+            attendant_worker_ids=attendant_worker_ids,
+            preference=preference,
+            cluster_worker_ids=cluster_worker_ids,
+        )
+        if isinstance(retry, GroupPlacement):
+            return retry
+    return first
+
+
+async def _fit_roles_in_domain(
+    domain: TopologyNode,
+    layer: str,
+    roles: Sequence[RoleDemand],
+    capacity: CapacityFn,
+    attendants: Sequence[RoleDemand] = (),
+    attendant_worker_ids: Optional[Sequence[int]] = None,
+    preference: Optional[Dict[int, int]] = None,
+    cluster_worker_ids: Sequence[int] = (),
+) -> object:
     worker_ids = domain.descendant_worker_ids()
     total = sum(r.replicas for r in roles)
     if not worker_ids:
@@ -809,11 +946,16 @@ async def _fit_in_domain(
     # the root's workers, and `where is not worker_ids` read that correctly
     # only by accident -- it also reported the root's own domain name, which is
     # the internal layer id `ClusterTopologyLayer`.
-    scoped_to_domain = attendant_worker_ids is None
-    where = worker_ids if scoped_to_domain else list(attendant_worker_ids)
-    for attendant in attendants:
+    for attendant in sorted(attendants, key=lambda demand: not demand.cluster_wide):
+        scoped_to_domain = attendant_worker_ids is None and not attendant.cluster_wide
+        where = (
+            worker_ids
+            if scoped_to_domain
+            else list(attendant_worker_ids or cluster_worker_ids)
+        )
         slots = await capacity(attendant.role, where, placed)
-        if _share_out(slots, attendant.replicas, placed, preference) is None:
+        share = _share_out(slots, attendant.replicas, placed, preference)
+        if share is None:
             unmeasured = len([w for w in where if w not in slots])
             scope = (
                 f"{' / '.join(domain.path())!r}" if scoped_to_domain else "this cluster"
@@ -843,6 +985,8 @@ async def _fit_in_domain(
                 available=placed_total,
                 unmeasured=unmeasured,
             )
+        for worker_id, count in share:
+            placed.extend([_Committed(worker_id, attendant.role)] * count)
 
     return placement
 

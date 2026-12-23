@@ -5,6 +5,7 @@ from gpustack_runtime.envs import (
 )
 from gpustack_runtime.deployer.docker import DockerWorkloadPlan
 from gpustack_runtime.deployer import (
+    Container,
     DockerDeployer,
     KubernetesDeployer,
     KubernetesResourceInjectionPolicyEnum,
@@ -85,3 +86,10 @@ def is_cache_service_workload(status: Union[WorkloadPlan, WorkloadStatus]) -> bo
     if not status.labels:
         return False
     return status.labels.get("type") == CACHE_SERVICE_WORKLOAD_TYPE
+
+
+def set_container_rdma(container: Container, enabled: bool = True) -> None:
+    """
+    Declare RDMA device and locked-memory injection on a runtime Container.
+    """
+    container.rdma = enabled

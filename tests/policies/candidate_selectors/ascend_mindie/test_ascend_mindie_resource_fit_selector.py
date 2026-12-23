@@ -5,7 +5,10 @@ from unittest.mock import AsyncMock, patch
 from transformers import PretrainedConfig
 
 from tests.utils.model import new_model
-from gpustack.policies.candidate_selectors import AscendMindIEResourceFitSelector
+from gpustack.policies.candidate_selectors import (
+    AscendMindIEResourceFitSelector,
+    base_candidate_selector,
+)
 from gpustack.policies.candidate_selectors.base_candidate_selector import (
     RequestEstimateUsage,
 )
@@ -18,6 +21,7 @@ from gpustack.schemas.models import (
     GPUSelector,
     SourceEnum,
 )
+from gpustack.validation.scheduler import EngineCompatibilityError
 from tests.fixtures.workers.fixtures import (
     linux_ascend_1_910b_64gx8,
     linux_ascend_2_910b_64gx8,
@@ -25,6 +29,49 @@ from tests.fixtures.workers.fixtures import (
     linux_ascend_4_910b_64gx8,
 )
 from tests.utils.scheduler import compare_candidates
+
+
+@pytest.mark.parametrize(
+    "parameters,mode,error,message",
+    [
+        (
+            ["--tensor-parallel-size=3"],
+            "strict",
+            EngineCompatibilityError,
+            "power of 2",
+        ),
+        ([], "strict", EngineCompatibilityError, "power of 2"),
+        (["--tensor-parallel-size=bad"], "strict", ValueError, "invalid int"),
+        (["--npu-memory-fraction=2"], "warn", ValueError, "npu-memory-fraction"),
+        (["--kv-pool-config=bad"], "warn", ValueError, "valid JSON"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_only_waivable_arguments_raise_compatibility_errors(
+    config, parameters, mode, error, message
+):
+    model = new_model(
+        1,
+        "mindie-validation",
+        huggingface_repo_id="test/mindie",
+        backend=BackendEnum.ASCEND_MINDIE,
+        backend_parameters=parameters,
+        gpu_selector=GPUSelector(label_selector={"pool": "test"}, gpus_per_replica=3),
+        scheduler_validation=mode,
+    )
+    selector = AscendMindIEResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    with (
+        patch.object(
+            base_candidate_selector,
+            "get_pretrained_config_with_workers",
+            new=AsyncMock(return_value=PretrainedConfig(num_attention_heads=16)),
+        ),
+        pytest.raises(error, match=message) as exc,
+    ):
+        await selector.select_candidates([])
+    assert exc.type is error
 
 
 @pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
@@ -53,7 +100,7 @@ async def test_heterogeneous_heads_parallelism(
         num_attention_heads=12,
         num_key_value_heads=4,
         head_dim=128,
-        vocab_size=32768,
+        vocab_size=32772,
         per_layer_config={1: {"num_attention_heads": 16}},
     )
     with patch(
@@ -64,6 +111,7 @@ async def test_heterogeneous_heads_parallelism(
 
     assert await selector._validate_parallelized() is expected
     if not expected:
+        assert len(selector.get_messages()) == 1
         assert "attention heads (12)" in selector.get_messages()[0]
 
 

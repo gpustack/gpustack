@@ -3,15 +3,13 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
 from gpustack.api.auth import get_current_user
-from gpustack.api.exceptions import register_handlers
 from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.routes import models as route
-from gpustack.routes.routes import SYSTEM_ROUTES, management_router
+from gpustack.routes.routes import SYSTEM_ROUTES
 from gpustack.schemas.model_metrics import (
     ModelMetrics,
     ModelResourceMetrics,
@@ -22,7 +20,7 @@ from gpustack.server.db import get_session
 
 
 @pytest.fixture
-def monitoring_api(monkeypatch):
+def monitoring_api(management_app, monkeypatch):
     user = SimpleNamespace(
         id=7,
         name='reader',
@@ -48,6 +46,9 @@ def monitoring_api(monkeypatch):
     model = SimpleNamespace(
         id=9,
         name='model',
+        backend='vLLM',
+        roles=[],
+        disaggregation=None,
         owner_principal_id=42,
         cluster_id=1,
         instances=[instance],
@@ -79,12 +80,11 @@ def monitoring_api(monkeypatch):
     monkeypatch.setattr(
         route, 'collect_model_resource_metrics', hardware, raising=False
     )
-    app = FastAPI()
-    register_handlers(app)
+    app = management_app
+    monkeypatch.setattr(app, 'dependency_overrides', {})
     app.dependency_overrides[get_current_user] = lambda: user
     app.dependency_overrides[get_tenant_context] = lambda: context
     app.dependency_overrides[get_session] = lambda: None
-    app.include_router(management_router)
     return SimpleNamespace(
         app=app,
         ctx=context,
@@ -94,6 +94,51 @@ def monitoring_api(monkeypatch):
         runtime=runtime,
         hardware=hardware,
     )
+
+
+def test_scoped_sglang_metrics_use_engine_queries_and_decode_ttft(
+    monitoring_api, monkeypatch
+):
+    from gpustack.monitoring import models as metrics
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.models import DisaggregationSpec, RoleSpec
+
+    api = monitoring_api
+    api.model.backend = "nightly-custom"
+    api.model.roles = [RoleSpec(name=role) for role in ("prefill", "decode", "router")]
+    api.model.disaggregation = DisaggregationSpec(mode="sglang-nixl")
+    api.instance.role = "decode"
+    monkeypatch.setattr(route, "collect_model_metrics", metrics.collect_model_metrics)
+    monkeypatch.setattr(metrics, "_prometheus_url", lambda: None)
+    monkeypatch.setattr(
+        InferenceBackend,
+        "cached_all",
+        AsyncMock(
+            return_value=[
+                InferenceBackend(
+                    backend_name=api.model.backend,
+                    owner_principal_id=42,
+                    backend_family="SGLang",
+                ),
+                InferenceBackend(
+                    backend_name=api.model.backend,
+                    owner_principal_id=43,
+                    backend_family="vLLM",
+                ),
+            ]
+        ),
+    )
+    with TestClient(api.app) as client:
+        response = client.get("/v2/models/9/metrics")
+    assert response.status_code == 200, response.text
+    data = response.json()["metrics"]
+    assert data["pd_kv_transfer"]["measurement_scope"] == "bootstrap_handshake"
+    assert data["pd_decode_transfer_queue"]["status"] != "unsupported"
+    assert data["router_health"]["status"] != "unsupported"
+    assert {item["dimensions"]["role"] for item in data["ttft"]["summaries"]} == {
+        "decode"
+    }
+    assert api.model.backend == "nightly-custom"
 
 
 def test_owner_gets_runtime_contract_and_server_validated_options(monitoring_api):
@@ -334,3 +379,25 @@ def test_monitoring_endpoints_are_not_worker_runtime_allowlist_entries(monitorin
     assert ('GET', route.get_model_metrics) not in SYSTEM_ROUTES
     assert ('GET', route.get_model_resource_metrics) not in SYSTEM_ROUTES
     assert ('GET', route.get_model_monitoring_capabilities) not in SYSTEM_ROUTES
+
+
+def test_conductor_monitoring_uses_the_same_ownership_boundary(
+    monitoring_api, monkeypatch
+):
+    api = monitoring_api
+    api.instance.role = 'kv-conductor'
+    snapshot = AsyncMock(return_value=route.KVConductorStatus(model_id=9))
+    monkeypatch.setattr(route, 'router_worker_ips', AsyncMock(return_value={}))
+    monkeypatch.setattr(route, 'collect_kv_conductor_status', snapshot)
+    with TestClient(api.app) as client:
+        response = client.get('/v2/models/9/kv-conductor-status')
+        assert response.status_code == 200
+        assert response.json() == {'model_id': 9, 'instances': []}
+        assert snapshot.await_args.args[1] == [api.instance]
+        response = client.get('/v2/models/9/metrics?role=kv-conductor')
+        assert response.status_code == 200
+        assert api.runtime.await_args.kwargs['role'] == 'kv-conductor'
+        api.model.owner_principal_id = 99
+        response = client.get('/v2/models/9/kv-conductor-status')
+        assert response.status_code == 404
+        assert snapshot.await_count == 1

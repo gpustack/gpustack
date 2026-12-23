@@ -120,7 +120,9 @@ Tempo removes expired blocks during periodic cleanup. Retention controls block a
 
 Estimate the space for retained blocks by multiplying the ingested trace rate by the average on-disk block bytes per trace and the retention duration in seconds. For a worked example, assume 10 requests per second, 100% sampling, one trace per sampled request, and 1,000 on-disk block bytes per trace. That gives about 864 MB of blocks per day, or 6.05 GB over seven days. Adding an illustrative 50% headroom brings the estimate to about 9.1 GB. Measure block bytes per trace and peak space for WAL, compaction, and pending deletions under a representative workload to size the volume and its headroom.
 
-The `Request Tracing` tab in deployment details initially searches the last 24 hours. Viewing traces requires the organization Owner role or platform administrator access. GPUStack applies the same model visibility rules as deployment metrics. Page through the results or paste the Request ID or Trace ID as it appears in GPUStack or Tempo. When log export is configured, copy the Request ID from the request detail and search for it in your log backend. For external Tempo, set the query endpoint using `GPUSTACK_TRACE_QUERY_URL` or `tracing.queryURL`.
+The `Request Tracing` tab in deployment details initially searches the last 24 hours. Viewing traces requires the organization Owner role or platform administrator access. GPUStack applies the same model visibility rules as deployment metrics. Page through the results or paste the Request ID or Trace ID as it appears in GPUStack or Tempo. A 503 response from a single-model route, where every target points to the same model, appears here as an error without engine metrics. When log export is configured, copy the Request ID from the request detail and search for it in your log backend. For external Tempo, set the query endpoint using `GPUSTACK_TRACE_QUERY_URL` or `tracing.queryURL`.
+
+The default **Platform requests** scope shows one row per model entry. A fallback can appear under both models. Choose **Router calls** or **Engine calls** to inspect individual downstream calls, including separate prefill and decode executions. HTTP status filters apply to platform and Router requests. A stream that disconnects after receiving HTTP 200 can match both **2xx** and **Disconnected**. Open the row to check the final outcome, retries and engine timings.
 
 When using external Tempo, give each GPUStack installation its own Tempo instance or tenant. If multiple installations use one Tempo cluster, configure their ingest and query endpoints to select the tenant assigned to each installation. Model IDs are local to GPUStack, so sharing a tenant can expose requests from another installation with the same model ID.
 
@@ -161,7 +163,7 @@ Changing `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` does not disable mutual TL
 
 The bundled Higress gateway writes JSON access logs by default. To change its format, set `higress-core.meshConfig.accessLogEncoding` and `higress-core.meshConfig.accessLogFormat` in the Helm values.
 
-The Tempo and Alloy images use `global.hub`, which defaults to `docker.io`. For private mirrors, keep the `grafana/tempo` and `grafana/alloy` repository paths.
+The Tempo and Alloy images use `global.hub`, which defaults to `docker.io`. For private mirrors, keep the `gpustack/mirrored-tempo` and `gpustack/mirrored-alloy` repository paths.
 
 The Chart runs Tempo separately from the Server Pods and mounts an `emptyDir` at `/var/tempo` by default. Replacing the Tempo Pod discards traces stored on this volume. To persist traces across Pod replacements, set `tracing.tempo.existingClaim` to an existing PVC in the release namespace. The volume must be writable by UID or group `10001`. To change block retention, set `tracing.tempo.retention` and upgrade the release. An empty or invalid retention value uses `168h`.
 
@@ -190,7 +192,9 @@ logging:
     - '\b1[3-9][0-9]{9}\b'
 ```
 
-Recreate the Docker containers or upgrade the Helm release to apply the rules. Check the exported records in your log backend by `request_id`. The rules affect new exports from the GPUStack-managed Alloy. Original records remain available through `docker logs`, `kubectl logs`, or the runtime's log files. Previously exported records and traces are outside these rules. Invalid rules can prevent Alloy from exporting logs while GPUStack continues serving requests.
+Recreate the Docker containers or upgrade the Helm release to apply the rules. Check the exported records in your log backend by `request_id`. The rules affect new exports from the GPUStack-managed Alloy. Original records remain available through `docker logs`, `kubectl logs`, or the runtime's log files. Previously exported records and traces are outside these rules.
+
+For Docker log export, malformed `GPUSTACK_LOG_REDACT_PATTERNS` makes the prerun step exit before GPUStack services start, so the container does not finish starting. The value must be a valid JSON array whose entries are non-empty strings. The container log reports `Failed to pre-check the configuration: GPUSTACK_LOG_REDACT_PATTERNS must be a JSON array of strings` or identifies an entry as `GPUSTACK_LOG_REDACT_PATTERNS[<index>] must be a non-empty RE2 expression`. Correct the JSON or the identified entry, then recreate the container. This prerun check does not compile non-empty RE2 expressions; an expression that Alloy cannot compile can still stop log export while GPUStack serves requests.
 
 ### Look Up a Request
 
@@ -227,6 +231,23 @@ Manage retention and access in the external platform. If tenant users can query 
 !!! tip "Find PD engine logs"
 
     For SGLang Mooncake, use `request_id` to find both engine logs and `pd_attempt_id` to distinguish dispatch attempts. For vLLM NIXL, find the entry log by `request_id`, then search for its `pd_coordinator_id` across both engine logs. If the entry log lacks that field, narrow the Prefill logs by request time and instance, and copy `pd_coordinator_id` from a confirmed match.
+
+### System Health and Exported Log Queries
+
+Platform administrators can inspect control-plane health and query exported Loki logs directly through GPUStack's REST API, the built-in [Assistant](assistant.md), or the [MCP Server](../integrations/mcp-server.md):
+
+- **Control-plane health** (`GET /v2/system/health`, `inspect_system_health` tool): Returns database probe latency, Event Bus subscriber queue saturation, unhealthy workers and model instances, and whether log export, log querying, tracing, and trace querying are configured. Works without a log query backend.
+- **Exported system logs** (`GET /v2/system/logs`, `query_system_logs` tool): Queries exported logs from Loki with bounded structured filters (`service`: `all`, `gpustack.server`, `gpustack.worker`, `higress`, or `gpustack.engine`; minimum `severity` (`ERROR`, `WARNING` or `INFO`); `request_id`; `trace_id`; `worker_id`; `model_id`; `model_instance_id`; `keyword`; time window up to 24 hours, default `15m`; `limit` up to 100). Credentials found in returned diagnostic text are redacted.
+
+To enable `/v2/system/logs` and `query_system_logs`, configure the Loki base URL on the GPUStack Server:
+
+- `--log-query-url` / `GPUSTACK_LOG_QUERY_URL`: Loki HTTP(S) base URL (for example `https://loki.example.com:3100`).
+- `GPUSTACK_LOG_QUERY_AUTHORIZATION`: Optional `Authorization` header value for authenticated HTTPS Loki endpoints.
+- `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE`: Optional custom CA bundle path for HTTPS Loki endpoints.
+
+Both `GPUSTACK_LOG_QUERY_AUTHORIZATION` and `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE` require an `https://` `GPUSTACK_LOG_QUERY_URL`.
+
+CLI flags override environment variables, which override YAML. If an override changes the Loki scheme, host, or port, set or explicitly clear any inherited authorization header and CA file in the same configuration source. Otherwise the server refuses to start. For authenticated switches, set the URL and credentials together in the environment.
 
 ## Migration from Older Compose Setups
 
@@ -351,6 +372,11 @@ These metrics are mapped from various runtime engines (vLLM, SGLang, MindIE) as 
 | gpustack:model_instance_status              | Gauge | Status of each model instance (with state label).             |
 | gpustack:model_instance_restart_count       | Gauge | Model instance restart count.                                 |
 | gpustack:model_instance_latest_restart_time | Gauge | Model instance latest restart time as Unix timestamp seconds. |
+| gpustack:server_gc_full_duration_seconds    | Histogram | Duration of full (generation 2) garbage collections in seconds. |
+
+On large clusters, frequent full collections can delay API requests. With server metrics enabled, use `100 * rate(gpustack:server_gc_full_duration_seconds_sum[15m])` to estimate the percentage of time each server spends in full collections. Compare it with request latency and process RSS.
+
+By default, the server keeps Python's GC thresholds. To test less frequent full collections, set [`GPUSTACK_SERVER_GC_THRESHOLD2=500`](../environment-variables.md#server-garbage-collection) on the server and restart it. The `2` in `threshold2` refers to Python's oldest generation. Python checks how many generation 1 collections have run since the last full collection, along with other [GC conditions](https://docs.python.org/3.11/library/gc.html#gc.set_threshold). Workers keep their own thresholds. A higher value can retain unreachable objects longer and increase memory use. It does not limit the duration of a single collection. Remove the variable and restart the server to revert.
 
 ### Event Bus Metrics
 

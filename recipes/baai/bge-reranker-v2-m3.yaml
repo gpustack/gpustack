@@ -1,0 +1,34 @@
+# yaml-language-server: $schema=../schema.json
+- backend: vLLM
+  quantization: bf16
+  hardware:
+  - 810e
+  - m890
+  gpu_count: 1
+  backend_parameters:
+  - --tensor-parallel-size=1
+  - --runner=pooling
+  - --enforce-eager
+  - --max-model-len=512
+- backend: vLLM
+  quantization: fp32
+  hardware:
+  - k100_ai
+  - bw
+  gpu_count: 1
+  backend_parameters:
+  - --tensor-parallel-size=1
+  - --runner=pooling
+  - --dtype=float32
+- backend: SGLang
+  quantization: bf16
+  hardware:
+  - ascend_910b
+  - ascend_910c
+  gpu_count: 1
+  backend_parameters:
+  - --tp-size=1
+  - --device=npu
+  - --dtype=bfloat16
+  - --attention-backend=ascend
+  - --is-embedding

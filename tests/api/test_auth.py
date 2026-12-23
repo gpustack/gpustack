@@ -1,6 +1,8 @@
 import asyncio
+import base64
 import ssl
-from datetime import datetime, timezone
+import zlib
+from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -9,16 +11,22 @@ import pytest
 from fastapi import FastAPI
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.testclient import TestClient
+from starlette.datastructures import QueryParams
 from gpustack.api.exceptions import register_handlers
 from gpustack.api.auth import (
     GATEWAY_AUTH_TOKEN_HEADER,
+    OIDC_ID_TOKEN_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+    SSO_LOGIN_COOKIE_NAME,
     authenticate_request,
+    authorize_login,
     client_ip_getter,
     get_current_user,
     worker_auth,
 )
 from gpustack.api.exceptions import (
     BadRequestException,
+    ConflictException,
     ForbiddenException,
     InternalServerErrorException,
     UnauthorizedException,
@@ -26,7 +34,7 @@ from gpustack.api.exceptions import (
 from gpustack.extension import Plugin, PluginContext
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.schemas.principals import PrincipalType
-from gpustack.security import LEGACY_TOKEN_ACCESS_KEY
+from gpustack.security import JWTManager, LEGACY_TOKEN_ACCESS_KEY, generate_secret_key
 from gpustack.schemas.users import AuthProviderEnum
 from gpustack.routes import auth as auth_route
 from gpustack.routes.auth import oidc_callback
@@ -1237,6 +1245,7 @@ async def test_oidc_callback_uses_system_trust_store(monkeypatch):
         {
             "oidc_client_id": "client-id",
             "oidc_client_secret": "client-secret",
+            "oidc_pkce": False,
             "oidc_redirect_uri": "https://gpustack.example.com/auth/oidc/callback",
             "openid_configuration": {
                 "token_endpoint": "https://issuer.example.com/token"
@@ -1252,9 +1261,9 @@ async def test_oidc_callback_uses_system_trust_store(monkeypatch):
             "external_auth_groups": None,
         },
     )()
-    request.app.state.jwt_manager = type(
-        "JWTManager", (), {"create_jwt_token": lambda self, username: "jwt-token"}
-    )()
+    request.app.state.jwt_manager = JWTManager(
+        secret_key=generate_secret_key(), expires_delta=timedelta(minutes=7)
+    )
     request.query_params = {"code": "auth-code", "state": "test-state"}
     request.cookies = {"gpustack_oidc_state": "test-state"}
     # Read by the session-cookie hardening (``secure=request.url.scheme
@@ -1284,6 +1293,10 @@ async def test_oidc_callback_uses_system_trust_store(monkeypatch):
     response = await oidc_callback(request=request, session=object())
 
     assert response.status_code in (302, 307)
+    cookies = response.headers.getlist("set-cookie")
+    for name in (SESSION_COOKIE_NAME, OIDC_ID_TOKEN_COOKIE_NAME, SSO_LOGIN_COOKIE_NAME):
+        cookie = next(cookie for cookie in cookies if cookie.startswith(f"{name}="))
+        assert "Max-Age=420" in cookie
     assert captured["trust_env"] is False
     assert captured["timeout"] is not None
     assert isinstance(captured["verify"], ssl.SSLContext)
@@ -1852,6 +1865,141 @@ async def test_saml_callback_unsigned_escape_hatch_skips_toolkit(monkeypatch, ca
     )
 
 
+def _redirect_binding(xml: bytes, level: int = 9) -> str:
+    """Encode a SAML message the HTTP-Redirect binding way: raw DEFLATE,
+    then base64."""
+    compressor = zlib.compressobj(level, zlib.DEFLATED, -zlib.MAX_WBITS)
+    return base64.b64encode(compressor.compress(xml) + compressor.flush()).decode()
+
+
+_SAML_LIMIT = auth_route.SAML_REDIRECT_MESSAGE_MAX_BYTES
+# A few KiB on the wire that inflates past the limit.
+_SAML_DEFLATE_BOMB = _redirect_binding(b"A" * (_SAML_LIMIT + 1))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "saml_response",
+    [
+        _SAML_DEFLATE_BOMB,
+        # Stored (level 0) blocks inflate within the limit, but the encoded
+        # message itself exceeds it.
+        _redirect_binding(b"A" * (_SAML_LIMIT * 3 // 4 + 1), level=0),
+    ],
+    ids=["inflated-too-large", "encoded-too-large"],
+)
+async def test_saml_callback_get_rejects_oversized_message(monkeypatch, saml_response):
+    """An oversized HTTP-Redirect SAMLResponse is refused before the
+    toolkit (and any signature check) sees it, through the same
+    ``auth_failed`` redirect as any other invalid response."""
+    toolkit = MagicMock()
+    monkeypatch.setattr(auth_route, "OneLogin_Saml2_Auth", toolkit)
+    request = _saml_callback_request("")
+    request.method = "GET"
+    request.query_params = QueryParams({"SAMLResponse": saml_response})
+
+    response = await auth_route.saml_callback(request=request, session=MagicMock())
+
+    assert response.status_code == 303
+    assert response.headers["location"] == auth_route.AUTH_FAILED_LOGIN_URL
+    toolkit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_saml_callback_get_passes_inflated_response_to_toolkit(monkeypatch):
+    xml = _saml_response_xml(response_signed=True, assertion_signed=False)
+    _patch_saml_auth(monkeypatch, errors=["invalid_response"])
+    request = _saml_callback_request("")
+    request.method = "GET"
+    request.query_params = QueryParams({"SAMLResponse": _redirect_binding(xml)})
+
+    with pytest.raises(UnauthorizedException):
+        await auth_route.saml_callback.__wrapped__(request=request, session=MagicMock())
+
+    req = auth_route.OneLogin_Saml2_Auth.call_args.args[0]
+    assert req["post_data"] == {"SAMLResponse": base64.b64encode(xml).decode()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "query,processed",
+    [
+        ({"SAMLResponse": _SAML_DEFLATE_BOMB}, False),
+        ({"SAMLRequest": _SAML_DEFLATE_BOMB}, False),
+        ({"SAMLResponse": _redirect_binding(b"<samlp:LogoutResponse/>")}, True),
+        # Not DEFLATE-compressed: the toolkit falls back to the raw bytes.
+        ({"SAMLResponse": base64.b64encode(b"<samlp:LogoutResponse/>").decode()}, True),
+    ],
+    ids=["response-bomb", "request-bomb", "deflated", "not-deflated"],
+)
+async def test_saml_logout_callback_bounds_redirect_message(
+    monkeypatch, query, processed
+):
+    """python3-saml inflates SLO messages without a size limit, so an
+    oversized one must never reach ``process_slo``; the local session is
+    still cleared either way."""
+    saml_auth = MagicMock()
+    monkeypatch.setattr(auth_route, "init_saml_auth", AsyncMock(return_value=saml_auth))
+    request = MagicMock()
+    request.query_params = QueryParams(query)
+
+    response = await auth_route.saml_logout_callback(request)
+
+    assert saml_auth.process_slo.called is processed
+    assert any(
+        cookie.startswith(f"{SESSION_COOKIE_NAME}=")
+        for cookie in response.headers.getlist("set-cookie")
+    )
+
+
+_SAML_LOGOUT_RESPONSE = _redirect_binding(b"<samlp:LogoutResponse/>")
+_SAML_LOGOUT_REQUEST = _redirect_binding(b"<samlp:LogoutRequest/>")
+_DUPLICATE_SLO_QUERIES = [
+    [("SAMLResponse", _SAML_LOGOUT_RESPONSE), ("SAMLResponse", _SAML_LOGOUT_RESPONSE)],
+    [("SAMLRequest", _SAML_LOGOUT_REQUEST), ("SAMLRequest", _SAML_LOGOUT_REQUEST)],
+    # A single SAMLRequest is not inflated while SAMLResponse is repeated.
+    [
+        ("SAMLRequest", _SAML_LOGOUT_REQUEST),
+        ("SAMLResponse", _SAML_LOGOUT_RESPONSE),
+        ("SAMLResponse", _SAML_LOGOUT_RESPONSE),
+    ],
+]
+
+
+@pytest.mark.parametrize(
+    "query",
+    _DUPLICATE_SLO_QUERIES,
+    ids=["response-twice", "request-twice", "request-and-response-twice"],
+)
+def test_check_saml_slo_message_size_rejects_repeated_parameter(monkeypatch, query):
+    """The toolkit reads only the last value of each SLO parameter, so a
+    repeated one is refused before any value is inflated."""
+    inflate = MagicMock()
+    monkeypatch.setattr(auth_route, "inflate_data", inflate)
+
+    with pytest.raises(BadRequestException):
+        auth_route._check_saml_slo_message_size(QueryParams(query))
+
+    inflate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_saml_logout_callback_repeated_parameter_clears_session(monkeypatch):
+    init_saml_auth = AsyncMock()
+    monkeypatch.setattr(auth_route, "init_saml_auth", init_saml_auth)
+    request = MagicMock()
+    request.query_params = QueryParams(_DUPLICATE_SLO_QUERIES[0])
+
+    response = await auth_route.saml_logout_callback(request)
+
+    init_saml_auth.assert_not_awaited()
+    assert response.status_code == 307
+    cookies = response.headers.getlist("set-cookie")
+    for name in (SESSION_COOKIE_NAME, SSO_LOGIN_COOKIE_NAME):
+        cookie = next(cookie for cookie in cookies if cookie.startswith(f"{name}="))
+        assert "Max-Age=0" in cookie
+
+
 def _build_client_ip_request(
     headers, *, gateway_mode, gateway_token="tok", trusted_proxy_cidrs=None
 ):
@@ -2346,6 +2494,164 @@ def _auth_hook_session(monkeypatch):
 
     monkeypatch.setattr("gpustack.api.auth.async_session", fake_async_session)
     return session
+
+
+@pytest.mark.parametrize(
+    "outcome, status", [("allow", 200), ("deny", 403), ("crash", 500), ("invalid", 401)]
+)
+def test_local_login_checks_policy_before_issuing_session(monkeypatch, outcome, status):
+    from gpustack.server.db import get_session
+
+    user = SimpleNamespace(name="alice", is_active=True)
+    session = object()
+    calls = []
+
+    class Policy(Plugin):
+        @classmethod
+        async def on_authenticated(cls, ctx, request, session, error):
+            calls.append((request.state.user, session, error))
+            if outcome == "deny":
+                raise ForbiddenException()
+            if outcome == "crash":
+                raise RuntimeError("policy unavailable")
+
+    app = FastAPI()
+    register_handlers(app)
+    app.include_router(auth_route.router, prefix="/auth")
+    app.dependency_overrides[get_session] = lambda: session
+    app.state.plugin_contexts = {
+        "policy": PluginContext(name="policy", app=app, cfg=None, plugin_cls=Policy)
+    }
+    issue = MagicMock(return_value="test-session")
+    app.state.jwt_manager = SimpleNamespace(
+        create_jwt_token=issue, expires_in_seconds=60
+    )
+    authenticate = AsyncMock(return_value=user)
+    if outcome == "invalid":
+        authenticate.side_effect = UnauthorizedException()
+    monkeypatch.setattr(auth_route, "authenticate_user", authenticate)
+
+    with TestClient(app) as client:
+        response = client.post("/auth/login", data={"username": user.name})
+
+    assert response.status_code == status
+    authenticate.assert_awaited_once()
+    assert calls == ([] if outcome == "invalid" else [(user, session, None)])
+    assert issue.call_count == int(status == 200)
+    assert (SESSION_COOKIE_NAME in response.cookies) == (status == 200)
+
+
+@pytest.mark.asyncio
+async def test_inactive_login_does_not_report_authenticated_user(monkeypatch):
+    monkeypatch.setattr(_RecordingPlugin, "seen", [])
+    ctx = PluginContext(name="hooked", app=None, cfg=None, plugin_cls=_RecordingPlugin)
+    request = _auth_hook_request({"hooked": ctx})
+
+    await authorize_login(request, object(), SimpleNamespace(is_active=False))
+
+    assert _RecordingPlugin.seen == []
+    assert not hasattr(request.state, "user")
+
+
+@pytest.mark.asyncio
+async def test_login_skips_policy_without_app():
+    request = SimpleNamespace(state=SimpleNamespace())
+
+    await authorize_login(request, object(), SimpleNamespace(is_active=True))
+
+    assert not hasattr(request.state, "user")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["saml", "oidc", "cas"])
+@pytest.mark.parametrize(
+    "policy_error",
+    [None, ForbiddenException, ConflictException, RuntimeError],
+    ids=["allow", "deny", "conflict", "crash"],
+)
+async def test_sso_checks_policy_before_group_sync_and_session(
+    monkeypatch, caplog, provider, policy_error
+):
+    user = SimpleNamespace(name="alice", is_active=True)
+    session = object()
+    seen = []
+
+    class Policy(Plugin):
+        @classmethod
+        async def on_authenticated(cls, ctx, request, session, error):
+            seen.append((request.state.user, session, error))
+            if policy_error:
+                raise policy_error()
+
+    if provider == "saml":
+        request = _saml_callback_request("dummy-b64")
+        _patch_saml_auth(monkeypatch, nameid=user.name)
+    else:
+        request = MagicMock()
+        monkeypatch.setattr(auth_route, "use_proxy_env_for_url", lambda url: False)
+        client = MagicMock()
+        monkeypatch.setattr(auth_route.httpx, "AsyncClient", client)
+        config = request.app.state.server_config
+        config.external_auth_type = AuthProviderEnum(provider.upper())
+    if provider == "oidc":
+        config.oidc_pkce = False
+        config.external_auth_name = None
+        config.external_auth_full_name = None
+        config.external_auth_avatar_url = None
+        request.cookies = {auth_route.OIDC_STATE_COOKIE_NAME: "state"}
+        request.query_params = {"state": "state", "code": "code"}
+        client.return_value.__aenter__.return_value.request = AsyncMock(
+            return_value=SimpleNamespace(status_code=200, text="{}")
+        )
+        monkeypatch.setattr(
+            auth_route, "get_oidc_user_data", AsyncMock(return_value={"sub": user.name})
+        )
+    elif provider == "cas":
+        request.query_params = {"ticket": "ticket"}
+        config.cas_username_attribute = None
+        monkeypatch.setattr(
+            auth_route,
+            "validate_cas_ticket",
+            AsyncMock(return_value={"username": user.name}),
+        )
+
+    request.state = SimpleNamespace()
+    issue = request.app.state.jwt_manager.create_jwt_token
+    issue.return_value = "test-session"
+    request.app.state.jwt_manager.expires_in_seconds = 60
+    request.app.state.plugin_contexts = {
+        "policy": PluginContext(
+            name="policy", app=request.app, cfg=None, plugin_cls=Policy
+        )
+    }
+    monkeypatch.setattr(
+        auth_route, "_resolve_or_provision_external_user", AsyncMock(return_value=user)
+    )
+    sync = AsyncMock()
+    monkeypatch.setattr(auth_route, "_sync_saml_groups_if_enabled", sync)
+    monkeypatch.setattr(auth_route, "_sync_oidc_groups_if_enabled", sync)
+
+    callback = getattr(auth_route, f"{provider}_callback")
+    response = await callback(request=request, session=session)
+
+    assert seen == [(user, session, None)]
+    if policy_error is None:
+        assert sync.await_count == (0 if provider == "cas" else 1)
+        issue.assert_called_once_with(username=user.name)
+        assert response.headers["location"] == "/"
+        assert any(
+            cookie.startswith(f"{SESSION_COOKIE_NAME}=test-session;")
+            for cookie in response.headers.getlist("set-cookie")
+        )
+        return
+
+    assert not hasattr(request.state, "user")
+    sync.assert_not_awaited()
+    issue.assert_not_called()
+    assert response.status_code == 303
+    assert response.headers["location"] == auth_route.AUTH_FAILED_LOGIN_URL
+    assert "set-cookie" not in response.headers
+    assert f"SSO callback {provider}_callback failed" in caplog.text
 
 
 @pytest.mark.asyncio

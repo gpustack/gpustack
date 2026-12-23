@@ -38,6 +38,7 @@ from gpustack.schemas.models import (
 from gpustack.utils.template import deployment_variables
 from gpustack.worker.pd_injection import (
     KV_TRANSFER_CONFIG_FLAG,
+    PDInjection,
     PDInjectionError,
     render_pd_injection,
 )
@@ -521,7 +522,7 @@ def _backend(model, instance, *, server_class=None):
     backend._model_path = "/models/llm"
     backend.inference_backend = None
     backend._get_selected_gpu_devices = lambda: []
-    backend._resolve_image = lambda backend_name=None: (
+    backend._resolve_image = lambda **kwargs: (
         "gpustack/runner:cuda12.8-vllm0.20.0",
         None,
     )
@@ -730,7 +731,7 @@ def test_a_json_parameter_keeps_its_quotes_through_rendering():
     }
 
 
-def test_non_pd_deploy_takes_the_same_path_it_takes_today():
+def test_standalone_deployment_keeps_backend_settings():
     model = _model(mode=None, backend_parameters=["--max-model-len", "8192"])
     backend = _backend(model, _instance())
 
@@ -777,6 +778,144 @@ def test_a_role_that_writes_its_own_connector_keeps_it(caplog):
     assert KV_TRANSFER_CONFIG_FLAG in caplog.text
 
 
+@pytest.fixture(params=["vLLM", "vendor-custom"])
+def vllm_definition(request):
+    from gpustack.schemas.inference_backend import InferenceBackend
+
+    return InferenceBackend(
+        backend_name=request.param,
+        backend_family="vLLM" if request.param != "vLLM" else None,
+    )
+
+
+def test_bound_nixl_connector_edits_render_once_with_the_recipe_context(
+    vllm_definition,
+):
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+
+    model = _model(
+        backend=vllm_definition.backend_name,
+        backend_parameters=[
+            KV_TRANSFER_CONFIG_FLAG,
+            '{"kv_connector":"NixlConnector","kv_role":"kv_producer",'
+            '"kv_load_failure_policy":"{{kv_load_failure_policy}}",'
+            '"kv_connector_extra_config":{"kv_lease_duration":"{{kv_lease_duration}}","engine_ttl":12}}',
+        ],
+        env={"VLLM_NIXL_SIDE_CHANNEL_PORT": "{{ports.kv_side_channel}}"},
+    )
+    model._frozen_pd_mode = get_pd_mode("vllm-nixl")
+    backend = _backend(model, _instance())
+    backend.inference_backend = vllm_definition
+    backend._backend_family = vllm_definition.backend_family
+
+    argv = backend._flatten_backend_param()
+    assert argv.count(KV_TRANSFER_CONFIG_FLAG) == 1
+    assert json.loads(argv[1]) == {
+        "kv_connector": "NixlConnector",
+        "kv_role": "kv_producer",
+        "kv_load_failure_policy": "fail",
+        "kv_connector_extra_config": {"kv_lease_duration": 60, "engine_ttl": 12},
+    }
+    assert backend._get_configured_env()["VLLM_NIXL_SIDE_CHANNEL_PORT"] == "5600"
+
+
+@pytest.mark.parametrize(
+    ("role", "kv_role"), [("prefill", "kv_producer"), ("decode", "kv_consumer")]
+)
+def test_bound_ascend_connector_edits_keep_json_types(vllm_definition, role, kv_role):
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+    from gpustack.worker.backends.vllm import VLLMServer
+
+    extras = {
+        "prefill": {
+            "tp_size": "{{roles.prefill.tensor_parallel_size}}",
+            "dp_size": "{{roles.prefill.data_parallel_size}}",
+        },
+        "decode": {
+            "tp_size": "{{roles.decode.tensor_parallel_size}}",
+            "dp_size": "{{roles.decode.data_parallel_size}}",
+        },
+        "edited_string": "001",
+        "string_template": "{{model_name}}",
+        "endpoint": "tcp://{{worker_ip}}:{{ports.kv_port}}",
+    }
+    descriptor = {
+        "kv_connector": "MooncakeConnectorV1",
+        "kv_role": kv_role,
+        "kv_port": "{{ports.kv_port}}",
+        "kv_connector_extra_config": extras,
+    }
+    model = _model(
+        mode=PDModeEnum.VLLM_ASCEND_MOONCAKE,
+        backend=vllm_definition.backend_name,
+        backend_parameters=["--tp=1", KV_TRANSFER_CONFIG_FLAG, json.dumps(descriptor)],
+    )
+    model.name = "001"
+    model._frozen_pd_mode = get_pd_mode(PDModeEnum.VLLM_ASCEND_MOONCAKE)
+    instance = _instance(
+        role, named_ports={"kv_port": PortBand(base=5600, count=1)}, gpu_indexes=[0]
+    )
+    instance.model_name = model.name
+    backend = _backend(model, instance, server_class=VLLMServer)
+    backend.inference_backend = vllm_definition
+    backend._backend_family = vllm_definition.backend_family
+    argv = backend._flatten_backend_param()
+    assert argv.count(KV_TRANSFER_CONFIG_FLAG) == 1
+    assert json.loads(argv[argv.index(KV_TRANSFER_CONFIG_FLAG) + 1]) == {
+        **descriptor,
+        "kv_port": 5600,
+        "kv_connector_extra_config": {
+            "prefill": {"tp_size": 1, "dp_size": 1},
+            "decode": {"tp_size": 1, "dp_size": 1},
+            "edited_string": "001",
+            "string_template": "001",
+            "endpoint": "tcp://192.168.50.10:5600",
+        },
+    }
+
+
+def test_bound_nixl_endpoint_edit_overrides_the_default_port():
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+
+    model = _model(backend="vLLM", env={"VLLM_NIXL_SIDE_CHANNEL_PORT": "4400"})
+    model._frozen_pd_mode = get_pd_mode("vllm-nixl")
+    backend = _backend(model, _instance())
+
+    assert backend._get_configured_env()["VLLM_NIXL_SIDE_CHANNEL_PORT"] == "4400"
+
+
+def test_bound_nixl_removed_device_default_is_not_rendered(monkeypatch):
+    from gpustack.schemas.model_revisions import PDExecutionConfig
+    from gpustack.schemas.models import ModelPublic, RoleDefaultSuppressions
+    from gpustack.server.pd.mode_resolver import resolve_pd_deployment
+    from gpustack.worker.pd_execution import project_pd_execution_model
+
+    monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
+    model = _model(backend="vLLM", image_name="example/vllm:0.33.0")
+    model.roles[0].default_suppressions = RoleDefaultSuppressions(
+        env=["UCX_NET_DEVICES"]
+    )
+    result = resolve_pd_deployment(
+        model, {"nvidia"}, {}, {}, router_platforms={"linux/amd64"}
+    )
+    assert result.plan is not None, result.reasons
+    spec = model.model_dump(mode="json")
+    spec.update(created_at="2026-11-01T00:00:00Z", updated_at="2026-11-01T00:00:00Z")
+    frozen = project_pd_execution_model(
+        ModelPublic.model_validate(spec),
+        PDExecutionConfig(revision=1, spec=spec, plan=result.plan),
+    )
+    backend = _backend(frozen, _instance())
+    backend._resolve_nixl_device = Mock(side_effect=AssertionError("unused NIC"))
+
+    env = backend._get_configured_env()
+    assert "UCX_NET_DEVICES" not in env
+    assert env["VLLM_NIXL_SIDE_CHANNEL_PORT"] == "5600"
+    assert (
+        result.plan.mode_spec.role("prefill").env["UCX_NET_DEVICES"] == "{{net_device}}"
+    )
+
+
 def test_model_env_overrides_the_injection_but_says_so(caplog):
     model = _model(env={"VLLM_NIXL_SIDE_CHANNEL_HOST": "192.168.50.20"})
     backend = _backend(model, _instance())
@@ -787,6 +926,19 @@ def test_model_env_overrides_the_injection_but_says_so(caplog):
     assert env["UCX_NET_DEVICES"] == "eth0"
     assert env["VLLM_NIXL_SIDE_CHANNEL_HOST"] == "192.168.50.20"
     assert "VLLM_NIXL_SIDE_CHANNEL_HOST" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "draft,rendered",
+    [
+        (["--kv-transfer-config", "draft"], ["--kv-transfer-config", "rendered"]),
+        (["--kv_transfer_config=draft"], ["--kv_transfer_config=rendered"]),
+    ],
+)
+def test_kv_transfer_override_replaces_last_flag(draft, rendered):
+    defaults = ["--kv-transfer-config", "default", "--port", "8000"]
+    injection = PDInjection(kv_transfer_override="rendered")
+    assert injection.apply_kv_transfer_override(defaults + draft) == defaults + rendered
 
 
 def test_injection_files_join_the_shared_cache_files(caplog):
@@ -1114,8 +1266,10 @@ def test_host_files_generate_read_only_kubernetes_file_volumes(monkeypatch, mirr
     pod_container = k8s.V1Container(name="engine")
     pod = k8s.V1Pod(spec=k8s.V1PodSpec(containers=[pod_container]))
     plan = WorkloadPlan(name="test", containers=[container])
-    KubernetesDeployer._append_pod_volumes(pod, plan, {})
-    KubernetesDeployer._append_container_volume_mounts(pod_container, container, 0, {})
+    volume_name_mappings = KubernetesDeployer._append_pod_volumes(pod, plan, {})
+    KubernetesDeployer._append_container_volume_mounts(
+        pod_container, container, 0, {}, *volume_name_mappings
+    )
 
     volume = next(v for v in pod.spec.volumes if v.host_path.path == "/etc/hccn.conf")
     mount = next(m for m in pod_container.volume_mounts if m.name == volume.name)
@@ -1372,7 +1526,7 @@ def test_ascend_invalid_layout_metadata_uses_the_conservative_default(variant):
 def test_connector_fallback_without_a_usable_default_fails_clearly(
     monkeypatch, default, variant
 ):
-    from gpustack.server.pd_mode_catalog import get_pd_mode
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     mode = get_pd_mode(PDModeEnum.VLLM_ASCEND_MOONCAKE).model_copy(
         update={"default_connector_variant": default}
@@ -1411,23 +1565,39 @@ def test_nvidia_mooncake_renders_bootstrap_and_pd_roles():
 
 def test_managed_pd_injection_identifies_each_logical_engine():
     from gpustack.schemas.models import DistributedServers
+    from gpustack.server.pd.mode_catalog import get_pd_mode
 
     model = _model(
         backend_parameters=["--data-parallel-external-lb", "--dp=2", "--tp=2"]
     )
+    model._frozen_pd_mode = get_pd_mode("vllm-nixl").model_copy(deep=True)
+    model._frozen_pd_mode.role("prefill").args += [
+        "--kv-events-config",
+        '{"topic":"{{kv_event_topic}}","replay_endpoint":"tcp://*:{{ports.kv_events_replay}}"}',
+    ]
     instance = _instance(
         gpu_indexes=[0, 1, 2, 3],
         restart_count=3,
         distributed_servers=DistributedServers(workloads=[]),
     )
+    instance.named_ports["kv_events_replay"] = PortBand(base=42000, count=2)
     rank0 = render_pd_injection(model, instance, _variables(), dp_rank=0)
     rank1 = render_pd_injection(model, instance, _variables(), dp_rank=1)
     assert _connector(rank0)["engine_id"] == "gpustack-1-r3-dp0"
     assert _connector(rank1)["engine_id"] == "gpustack-1-r3-dp1"
+    for launcher in (rank0, rank1):
+        config = json.loads(
+            launcher.args[launcher.args.index("--kv-events-config") + 1]
+        )
+        assert config == {
+            "topic": _connector(launcher)["engine_id"],
+            "replay_endpoint": "tcp://*:42000",
+        }
     other_node = render_pd_injection(
         model, instance, _variables(worker_ip="192.168.50.11"), dp_rank=1
     )
     assert _connector(other_node)["engine_id"] == _connector(rank1)["engine_id"]
+    assert other_node.variables["kv_event_topic"] == rank1.variables["kv_event_topic"]
     instance.id = 2
     assert (
         _connector(render_pd_injection(model, instance, _variables(), dp_rank=1))[
@@ -1437,12 +1607,9 @@ def test_managed_pd_injection_identifies_each_logical_engine():
     )
     instance.id = 1
     instance.restart_count += 1
-    assert (
-        _connector(render_pd_injection(model, instance, _variables(), dp_rank=0))[
-            "engine_id"
-        ]
-        == "gpustack-1-r4-dp0"
-    )
+    replacement = render_pd_injection(model, instance, _variables(), dp_rank=0)
+    assert _connector(replacement)["engine_id"] == "gpustack-1-r4-dp0"
+    assert replacement.variables["kv_event_topic"] == "gpustack-1-r4-dp0"
 
 
 @pytest.mark.parametrize('rank', [None, 1])
@@ -1825,3 +1992,349 @@ def test_cuda_mooncake_external_rejects_remote_fragments_of_one_rank():
     )
     with pytest.raises(PDInjectionError, match='each DP rank to fit on one Worker'):
         render_pd_injection(model, instance, _variables(), dp_rank=0)
+
+
+def test_frozen_mode_controls_ports_and_connector_after_role_projection(monkeypatch):
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+    from gpustack.utils.model_ports import connector_port_requests
+
+    model = _model()
+    mode = get_pd_mode("vllm-nixl").model_copy(deep=True)
+    prefill = mode.role("prefill")
+    prefill.env["FROZEN_PD_TEMPLATE"] = "{{ports.kv_side_channel}}"
+    model._frozen_pd_mode = mode
+
+    def live_mode_is_unavailable(_):
+        pytest.fail("A bound deployment must use its frozen recipe")
+
+    monkeypatch.setattr(
+        "gpustack.worker.pd_injection.get_pd_mode", live_mode_is_unavailable
+    )
+    projected = role_effective_model(model, "prefill")
+    assert connector_port_requests(projected, "prefill", [0]) == [
+        ("kv_side_channel", 1)
+    ]
+    injection = render_pd_injection(model, _instance(), _variables())
+    assert injection.env["FROZEN_PD_TEMPLATE"] == "5600"
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("saved_connector", [None, "MooncakeConnectorV1"])
+def test_ascend_edit_with_connector_placeholder_uses_the_saved_layout(
+    role, saved_connector
+):
+    from gpustack.server.pd.mode_catalog import get_pd_mode
+    from gpustack.worker.backends.vllm import VLLMServer
+
+    mode = get_pd_mode(PDModeEnum.VLLM_ASCEND_MOONCAKE).model_copy(deep=True)
+    edited = dict(mode.role(role).connector)
+    edited["kv_connector_extra_config"] = {
+        **edited["kv_connector_extra_config"],
+        "custom_timeout": 45,
+    }
+    if saved_connector:
+        for member in ("prefill", "decode"):
+            mode.role(member).connector["kv_connector"] = saved_connector
+    model = _model(
+        mode=PDModeEnum.VLLM_ASCEND_MOONCAKE,
+        backend="vLLM",
+        backend_parameters=["--tp=1", KV_TRANSFER_CONFIG_FLAG, json.dumps(edited)],
+        meta={"pd_connector_variant": "hybrid"},
+    )
+    model._frozen_pd_mode = type(mode).model_validate_json(mode.model_dump_json())
+    instance = _instance(
+        role, named_ports={"kv_port": PortBand(base=5600, count=1)}, gpu_indexes=[0]
+    )
+
+    argv = _backend(model, instance, server_class=VLLMServer)._flatten_backend_param()
+    assert argv.count(KV_TRANSFER_CONFIG_FLAG) == 1
+    connector = json.loads(argv[argv.index(KV_TRANSFER_CONFIG_FLAG) + 1])
+    assert connector["kv_connector"] == (saved_connector or "MooncakeHybridConnector")
+    assert connector["kv_port"] == 5600
+    assert connector["kv_connector_extra_config"]["custom_timeout"] == 45
+
+
+@pytest.fixture
+def epd_execution_model():
+    from pathlib import Path
+
+    import yaml
+
+    from gpustack.schemas.pd_modes import PDRecipe
+
+    recipe = PDRecipe.model_validate(
+        yaml.safe_load(
+            (
+                Path(__file__).parents[1] / "fixtures/vllm_nixl_epd_recipe.yaml"
+            ).read_text()
+        )
+    )
+    model = _model(
+        roles=[RoleSpec(name=role) for role in ("encoder", "prefill", "decode")]
+    )
+    model.disaggregation.topology = "epd"
+    model._frozen_pd_mode = recipe.mode_spec
+    return model
+
+
+@pytest.mark.parametrize(
+    "role,topology,version,connector,hybrid,override,suppress,expected",
+    [
+        ("prefill", "epd", "0.33.0", "NixlConnector", True, None, False, "DS"),
+        ("decode", "epd", "0.32.0", "NixlConnector", True, None, False, "DS"),
+        ("encoder", "epd", "0.33.0", "NixlConnector", True, None, False, None),
+        ("prefill", "pd", "0.33.0", "NixlConnector", True, None, False, None),
+        ("prefill", "epd", "0.31.0", "NixlConnector", True, None, False, None),
+        ("prefill", "epd", "0.33.0", "CustomConnector", True, None, False, None),
+        ("prefill", "epd", "0.33.0", "NixlConnector", False, None, False, None),
+        ("prefill", "epd", "0.33.0", "NixlConnector", True, "SD", False, "SD"),
+        ("prefill", "epd", "0.33.0", "NixlConnector", True, None, True, None),
+    ],
+)
+def test_epd_prefills_hybrid_nixl_state_layout(
+    epd_execution_model,
+    role,
+    topology,
+    version,
+    connector,
+    hybrid,
+    override,
+    suppress,
+    expected,
+):
+    from gpustack.schemas.models import RoleDefaultSuppressions, find_role
+    from gpustack.worker.backends.vllm import VLLMServer
+
+    key = "VLLM_SSM_CONV_STATE_LAYOUT"
+    epd_execution_model.backend_version = version
+    epd_execution_model.disaggregation.topology = topology
+    if suppress:
+        find_role(epd_execution_model, role).default_suppressions = (
+            RoleDefaultSuppressions(env=[key])
+        )
+    worker = _backend(epd_execution_model, _instance(role), server_class=VLLMServer)
+    model_config = (
+        {"text_config": {"layer_types": ["full_attention", "linear_attention"]}}
+        if hybrid
+        else {"layer_types": ["full_attention"]}
+    )
+    worker._get_pretrained_config = Mock(return_value=model_config)
+    env = {} if override is None else {key: override}
+
+    worker._set_epd_nixl_conv_state_layout(
+        env, [KV_TRANSFER_CONFIG_FLAG, json.dumps({"kv_connector": connector})]
+    )
+
+    assert env.get(key) == expected
+
+
+@pytest.mark.parametrize("version", ["nightly", "1.0.0"])
+def test_epd_nixl_layout_ignores_vendor_version_keys(epd_execution_model, version):
+    from gpustack.schemas.models import find_role
+    from gpustack.worker.backends.vllm import VLLMServer
+
+    epd_execution_model.backend_version = "0.33.0"
+    role = find_role(epd_execution_model, "prefill")
+    role.backend = "vendor-custom"
+    role.backend_version = version
+    worker = _backend(
+        epd_execution_model, _instance("prefill"), server_class=VLLMServer
+    )
+    worker._get_pretrained_config = Mock(
+        return_value={"layer_types": ["full_attention", "linear_attention"]}
+    )
+    env = {}
+    worker._set_epd_nixl_conv_state_layout(
+        env, [KV_TRANSFER_CONFIG_FLAG, '{"kv_connector":"NixlConnector"}']
+    )
+
+    assert "VLLM_SSM_CONV_STATE_LAYOUT" not in env
+
+
+def test_mooncake_epd_preserves_the_per_rank_bootstrap_band():
+    from gpustack.server.pd.mode_catalog import load_pd_mode_catalog
+    from gpustack.worker.pd_injection import band_specs_for
+
+    model = _model(
+        mode="vllm-mooncake",
+        roles=[RoleSpec(name=name) for name in ("encoder", "prefill", "decode")],
+        backend="vLLM",
+        backend_parameters=["--data-parallel-external-lb", "--dp=2"],
+    )
+    model.disaggregation.topology = "epd"
+    recipes = load_pd_mode_catalog().recipes["vllm-mooncake"]
+    model._frozen_pd_mode = next(
+        recipe for recipe in recipes if recipe.topology == "epd"
+    ).mode_spec
+
+    specs = {port.name: port.count for port in band_specs_for(model, "prefill")}
+    assert specs == {
+        "bootstrap": "{{data_parallel_size}}",
+        "ec_control": "{{accelerator_count}}",
+    }
+
+
+def test_epd_worker_fails_closed_when_execution_has_only_pd_recipe():
+    model = _model()
+    model.disaggregation.topology = "epd"
+    with pytest.raises(PDInjectionError, match="E/P/D recipe"):
+        render_pd_injection(model, _instance("prefill"), _variables(role="prefill"))
+
+
+@pytest.mark.parametrize("name", ["encoder", "prefill", "decode"])
+def test_epd_worker_ec_and_kv_args_follow_the_role(epd_execution_model, name):
+    ports = {"kv_side_channel": PortBand(base=5600)}
+    if name == "prefill":
+        ports["ec_control"] = PortBand(base=9311)
+    instance = _instance(name, named_ports=ports, gpu_indexes=[0])
+    variables = _variables(role=name, worker_ip="2001:db8::25")
+    args = render_pd_injection(epd_execution_model, instance, variables).args
+    ec = "--ec-transfer-config"
+    if name == "decode":
+        assert ec not in args
+    else:
+        assert args.count(ec) == 1
+        value = json.loads(args[args.index(ec) + 1])
+        assert value["ec_connector"] == "ECMooncakeConnector"
+        assert value["ec_role"] == (
+            "ec_producer" if name == "encoder" else "ec_consumer"
+        )
+        if name == "prefill":
+            assert value["ec_ip"] == "2001:db8::25"
+            assert value["ec_port"] == 9311
+    assert ("--enable-mm-embeds" in args) == (name != "encoder")
+    assert (KV_TRANSFER_CONFIG_FLAG in args) == (name != "encoder")
+
+
+def test_epd_engine_edit_and_suppression_reach_the_launch_arguments(
+    epd_execution_model,
+):
+    from gpustack.schemas.models import RoleDefaultSuppressions
+
+    prefill = next(role for role in epd_execution_model.roles if role.name == "prefill")
+    prefill.backend_parameters = [
+        '--ec-transfer-config {"ec_connector":"CustomConnector","ec_port":{{ports.ec_control}}}'
+    ]
+    prefill.default_suppressions = RoleDefaultSuppressions(
+        backend_parameters=["--enable-mm-embeds"], env=["VLLM_NIXL_SIDE_CHANNEL_HOST"]
+    )
+    instance = _instance(
+        "prefill",
+        named_ports={
+            "kv_side_channel": PortBand(base=5600),
+            "ec_control": PortBand(base=9311),
+        },
+    )
+    backend = _backend(epd_execution_model, instance)
+    args = backend._flatten_backend_param()
+
+    assert args.count("--ec-transfer-config") == 1
+    assert json.loads(args[args.index("--ec-transfer-config") + 1]) == {
+        "ec_connector": "CustomConnector",
+        "ec_port": 9311,
+    }
+    assert "--enable-mm-embeds" not in args
+    assert "VLLM_NIXL_SIDE_CHANNEL_HOST" not in backend._get_configured_env()
+    assert KV_TRANSFER_CONFIG_FLAG in args
+
+
+def test_epd_prefill_requires_the_allocated_ec_control_port(epd_execution_model):
+    prefill = _instance("prefill", named_ports={"kv_side_channel": PortBand(base=5600)})
+    with pytest.raises(PDInjectionError, match="ec_control"):
+        render_pd_injection(epd_execution_model, prefill, _variables(role="prefill"))
+
+
+@pytest.mark.parametrize(
+    "role,parameters",
+    [
+        ("encoder", ["--tp=2", "--pipeline-parallel-size", "2"]),
+        ("prefill", ["--tp=2", "--dp", "2"]),
+        ("prefill", ["--data_parallel_size=2"]),
+        ("decode", ["--tp=2", "--dp", "2"]),
+    ],
+)
+def test_epd_engine_command_keeps_user_parallelism(
+    epd_execution_model, role, parameters
+):
+    from gpustack.worker.backends.vllm import VLLMServer
+
+    next(
+        spec for spec in epd_execution_model.roles if spec.name == role
+    ).backend_parameters = parameters
+    instance = _instance(
+        role,
+        named_ports={
+            "kv_side_channel": PortBand(base=5600, count=2),
+            "ec_control": PortBand(base=9311, count=4),
+        },
+        gpu_indexes=[0, 1, 2, 3],
+    )
+    backend = _backend(epd_execution_model, instance, server_class=VLLMServer)
+    backend._derive_max_model_len = lambda: None
+    args, injected = backend._build_command_args(port=40000, is_distributed=False)
+    start = args.index(parameters[0])
+    assert args[start : start + len(parameters)] == parameters
+    assert not any(
+        arg.startswith(
+            (
+                "--tp",
+                "--dp",
+                "--tensor-parallel-size",
+                "--data-parallel-size",
+                "--pipeline-parallel-size",
+            )
+        )
+        for arg in injected
+    )
+
+
+@pytest.mark.parametrize(
+    "response_role,command_flags,parameters,expected_tp",
+    [
+        ("user's assistant", "", [], 2),
+        ("assistant --tp=1", "", [], 2),
+        ("assistant", " --tp=1", [], 1),
+        ("assistant", "", ["--tp 1"], 1),
+    ],
+)
+def test_epd_parallelism_respects_rendered_command_tokens(
+    epd_execution_model, response_role, command_flags, parameters, expected_tp
+):
+    from gpustack.utils.command import find_int_parameter
+    from gpustack.worker.backends.vllm import VLLMServer
+
+    encoder = next(role for role in epd_execution_model.roles if role.name == "encoder")
+    encoder.run_command = (
+        "{{model_path}} " + f'--response-role="{response_role}"{command_flags}'
+    )
+    encoder.backend_parameters = parameters
+    instance = _instance("encoder", gpu_indexes=[0, 1])
+    backend = _backend(epd_execution_model, instance, server_class=VLLMServer)
+    backend._derive_max_model_len = lambda: None
+    backend._engine_inference_backend = lambda _: None
+
+    args, _ = backend._build_command_args(
+        port=40000, is_distributed=False, entrypoint=["vllm", "serve"]
+    )
+
+    assert f"--response-role={response_role}" in args
+    tp_flags = {"--tp", "--tensor-parallel-size"}
+    assert sum(arg.partition("=")[0] in tp_flags for arg in args) == 1
+    tp = find_int_parameter(args, ["tp", "tensor-parallel-size"], tokenized=True)
+    assert tp == expected_tp
+
+
+@pytest.mark.parametrize(
+    "role,expected",
+    [
+        ("prefill", [("kv_side_channel", 2), ("ec_control", 4)]),
+        ("decode", [("kv_side_channel", 2)]),
+    ],
+)
+def test_epd_reserves_all_connector_listeners(epd_execution_model, role, expected):
+    from gpustack.utils.model_ports import connector_port_requests
+
+    spec = next(spec for spec in epd_execution_model.roles if spec.name == role)
+    spec.backend_parameters = ["--tp=2", "--data_parallel_size=2"]
+    projected = role_effective_model(epd_execution_model, role)
+    assert connector_port_requests(projected, role, [4]) == expected

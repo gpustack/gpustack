@@ -163,6 +163,83 @@ class PrincipalType(str, Enum):
     SYSTEM = "system"
 
 
+# The range an inference request priority may be configured in. 0 is the
+# baseline every caller without a priority runs on, a positive value is above
+# it and a negative one below; the bound is a product choice, not what the
+# gateway can carry -- ai-proxy takes any 32-bit integer and negates it for
+# the engine that schedules the lower value first.
+REQUEST_PRIORITY_MIN = -100
+REQUEST_PRIORITY_MAX = 100
+
+
+class RequestPriorityPolicyEnum(str, Enum):
+    # How much of the queue a user's own API keys may choose for themselves,
+    # within what the administrator granted the user as a class. ``FIXED``
+    # leaves no choice: every key runs at the user's class. ``DECREASE_ONLY``
+    # starts a key at the user's class and lets it be lowered. ``CEILING``
+    # starts a key at the baseline and lets it be raised up to the user's
+    # class, which is then a ceiling rather than a starting point -- and
+    # the floor too where the user's class is below the baseline, since
+    # a key never runs above its owner.
+    FIXED = "FIXED"
+    DECREASE_ONLY = "DECREASE_ONLY"
+    CEILING = "CEILING"
+
+
+# The value a key without a class of its own starts at under ``CEILING``: the
+# baseline, bounded by the user's class like any key, so that the user's
+# class is the ceiling and a user below the baseline is still the bound.
+REQUEST_PRIORITY_BASELINE = 0
+
+
+def key_class_selection_allowed(policy: Optional[str]) -> bool:
+    """Whether a user may pick a class for their own key at all."""
+    return policy != RequestPriorityPolicyEnum.FIXED.value
+
+
+def class_within_ceiling(class_value: int, ceiling_value: int) -> bool:
+    """Whether a key's class is at or below the user's class."""
+    return class_value <= ceiling_value
+
+
+def resolve_request_priority(
+    key_class_value: Optional[int],
+    user_class_value: Optional[int],
+    policy: Optional[str],
+) -> Optional[int]:
+    """The priority a request runs with, or None when none is configured.
+
+    The values are those of the classes the key and its owner name; the
+    classes are resolved by the caller. A user without a class has none, and
+    nothing a key says changes that. Under ``DECREASE_ONLY`` a key without a
+    class starts at the user's; under ``CEILING`` at the baseline, which the
+    user's class bounds from either side, as it bounds every key. ``FIXED``
+    ignores the key.
+
+    The user's class is that bound at run time, not only when the key's class
+    is written: an administrator who lowers a user's class, or the class's
+    value, has every key of that user follow, and a key left above it from
+    an earlier grant runs at the user's class until it is set right. A key
+    is never where a priority is raised -- an administrator who wants one
+    higher raises the user.
+
+    One definition on purpose: the gateway's tables and ``/token-auth`` each
+    have to arrive at the same number for the same caller, or the priority a
+    request runs with would depend on which of them happened to carry it.
+    """
+    if user_class_value is None:
+        return None
+    policy = policy or RequestPriorityPolicyEnum.DECREASE_ONLY.value
+    if policy == RequestPriorityPolicyEnum.FIXED.value:
+        return user_class_value
+    if key_class_value is None:
+        if policy == RequestPriorityPolicyEnum.CEILING.value:
+            key_class_value = REQUEST_PRIORITY_BASELINE
+        else:
+            return user_class_value
+    return min(key_class_value, user_class_value)
+
+
 class OrgRole(str, Enum):
     # Two-tier Org membership model: OWNER can manage the Org's infra
     # (resources, members, settings); MEMBER is a plain consumer. The
@@ -285,6 +362,29 @@ class PrincipalBase(SQLModel):
     is_active: bool = Field(default=True, nullable=False)
     avatar_url: Optional[str] = Field(
         default=None, sa_column=Column(Text, nullable=True)
+    )
+
+    # The inference request priority class of a USER: the class its requests
+    # run as by default, and -- with ``request_priority_policy`` -- how much
+    # of the queue its own API keys may choose for themselves. Granted by an
+    # administrator; a user without one has no priority and stays on the
+    # engine's own baseline. An API key may name a class of its own
+    # (``ApiKey.request_priority_class_id``). Meaningful only on USER rows
+    # and inert on the other kinds. The column is a plain id rather than a
+    # foreign key: a class in use is refused deletion by the route, which
+    # can say who uses it, where a constraint could only fail.
+    request_priority_class_id: Optional[int] = Field(
+        default=None, sa_column=Column(Integer, nullable=True)
+    )
+    # One of ``RequestPriorityPolicyEnum``; a plain string column, since the
+    # four supported databases differ in how they keep an enum type.
+    request_priority_policy: str = Field(
+        default=RequestPriorityPolicyEnum.DECREASE_ONLY.value,
+        sa_column=Column(
+            String(32),
+            nullable=False,
+            server_default=RequestPriorityPolicyEnum.DECREASE_ONLY.value,
+        ),
     )
 
     def model_post_init(self, __context) -> None:

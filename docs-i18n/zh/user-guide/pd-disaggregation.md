@@ -183,11 +183,11 @@ GPUStack 用 Worker 上报的 CPU 总量减去其他 PD Router 的预留量，�
 
 | 模式 | 无缓存 | 进程内缓存 | 缓存服务 |
 | --- | --- | --- | --- |
-| `vllm-nixl`（NVIDIA 默认） | `NixlConnector` | `NixlConnector` + `LMCacheConnectorV1` | 仅 prefill：`NixlConnector` + LMCache；仅支持 LMCache |
-| `vllm-mooncake`（NVIDIA） | `MooncakeConnector` | `MooncakeConnector` + `LMCacheConnectorV1` | `MooncakeConnector` + `MooncakeStoreConnector`；仅支持 Mooncake |
+| `vllm-nixl`（NVIDIA 默认） | `NixlConnector` | `NixlConnector` + `SimpleCPUOffloadConnector` | 仅 prefill：`NixlConnector` + LMCache；仅支持 LMCache |
+| `vllm-mooncake`（NVIDIA） | `MooncakeConnector` | `MooncakeConnector` + `SimpleCPUOffloadConnector` | `MooncakeConnector` + `MooncakeStoreConnector`；仅支持 Mooncake |
 | `vllm-ascend-mooncake` | 根据模型选择的 Mooncake PD 连接器 | PD 连接器 + `SimpleCPUOffloadConnector` | PD 连接器 + `AscendStoreConnector`；仅支持 Mooncake |
 
-进程内 LMCache 子连接器在两个角色上都使用 `kv_both`。对于 NIXL，共享 LMCache 仅支持 prefill。即使 MultiConnector 将请求的加载分配给 NIXL，其 MP 连接器仍可能加载缓存前缀；第二次异步完成可能使 decode 崩溃（[vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)）。NVIDIA Mooncake Store 在 prefill 上使用 `kv_both`，在 decode 上使用 `kv_consumer`。昇腾 Store 在 prefill 上使用 `kv_producer`，在 decode 上使用 `kv_consumer`。这些配置遵循 [vLLM 0.29 Mooncake Store](https://docs.vllm.ai/en/v0.29.0/features/mooncake_store_connector_usage/#disaggregated-prefill-decode-xpyd) 和 [vLLM-Ascend 0.23 KV pool](https://docs.vllm.ai/projects/ascend/en/v0.23.0/user_guide/feature_guide/kv_pool.html)。
+进程内 `SimpleCPUOffloadConnector` 子连接器在两个角色上都使用 `kv_both`。对于 NIXL，共享 LMCache 仅支持 prefill。即使 MultiConnector 将请求的加载分配给 NIXL，其 MP 连接器仍可能加载缓存前缀；第二次异步完成可能使 decode 崩溃（[vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)）。NVIDIA Mooncake Store 在 prefill 上使用 `kv_both`，在 decode 上使用 `kv_consumer`。昇腾 Store 在 prefill 上使用 `kv_producer`，在 decode 上使用 `kv_consumer`。这些配置遵循 [vLLM 0.29 Mooncake Store](https://docs.vllm.ai/en/v0.29.0/features/mooncake_store_connector_usage/#disaggregated-prefill-decode-xpyd) 和 [vLLM-Ascend 0.23 KV pool](https://docs.vllm.ai/projects/ascend/en/v0.23.0/user_guide/feature_guide/kv_pool.html)。
 
 昇腾为标准 KV 布局选择 `MooncakeConnectorV1`，包括 Qwen3、GLM-5 和 DeepSeek V3.1；为 DeepSeek V4、V4 Flash 和 V4 Pro 等混合布局选择 `MooncakeHybridConnector`。选择依据是预训练配置，包括压缩注意力和循环层，而非部署名称。两个角色使用同一份保存的选择。如果布局元数据不可用，混合连接器负责回退处理标准布局。GPUStack 会针对部署的模型输入保留此选择，避免某成员启动后元数据才变得可用，导致其他成员使用不同连接器。
 
@@ -201,6 +201,16 @@ NVIDIA Mooncake 配合共享 Store 时，还有额外的 0.29 基线。GPUStack 
 Auto 当前根据后端、加速器运行时和平台选择 runner，不会按 PD 模式或缓存组合的版本范围筛选。SGLang 通过参数和配置文件接入 LMCache 或 MeshFusion，而不使用 vLLM MultiConnector。
 
 NVIDIA Mooncake 要求推理镜像中包含其 transfer-engine 运行时和 RDMA 支持。GPUStack runner 镜像还暴露 Mooncake 传输/过期指标，传输计数器在 prefill 上读取。GPUStack 分配唯一的 prefill bootstrap 端口，并传递给 router。使用 vllm-router 0.1.15 时，成员变化会重启 router 以刷新 bootstrap 元数据，可能短暂中断流量。
+
+### 独立 SGLang Router 的分词器文件 { #tokenizer-files-for-the-standalone-sglang-router }
+
+启用 KV Event Routing 时，独立的 `sgl-router` 会使用模型分词器进行前缀匹配。在 Docker 和 Kubernetes 上，Router 均以只读方式挂载分词器目录。
+
+- 对于 Hugging Face 和 ModelScope 模型，Router Worker 会将分词器文件下载到模型缓存下的 `_tokenizers` 目录中。这些文件使用与模型权重分开的 ModelFile 记录。
+- 对于 `local_path` 模型，请在每个符合条件的 Router Worker 的指定路径上提供模型目录，并包含 `tokenizer.json` 和 `tokenizer_config.json`。Router 以 UID 和 GID 1000 运行，需要遍历目录和读取文件的权限。在常规属主下，目录权限 `0755` 与文件权限 `0644` 可正常工作。在 Kubernetes 上，当目录位于 Worker 卷内时，GPUStack 使用只读 subpath；对于其他节点本地目录，则使用只读 host path。
+- 配方中的 `--no-tokenizer` 启动方式会跳过模型下载和分词器挂载。
+
+请同时更新 Server 和 Router Worker，以便远程模型使用仅下载分词器的路径。
 
 ## 网络要求 { #networking-requirements }
 
@@ -253,7 +263,7 @@ NVIDIA Mooncake 要求推理镜像中包含其 transfer-engine 运行时和 RDMA
 
 在部署顶层 `env` 中将 `GPUSTACK_SKIP_MODEL_EVALUATION` 设置为非空值（例如 `1`），模型元数据评估出错时仍可继续预检。模型目录的规格可以提供该变量的默认值。预检照常校验输入、报告必须跨主机部署的角色，并在条件允许时估算资源需求。
 
-对于 PD，此设置会跳过早期卡型检查，以及预检、保存和调度分析时的 P/D 配对检查。GPUStack 照常校验部署结构，在实际调度时检查 Worker 是否符合要求并分配资源和端口。
+对于 PD，此设置会跳过早期卡型检查。仅在未设置[引擎校验策略](../environment-variables.md#engine-compatibility-checks)时，才会同时跳过 P/D 配对检查。设置策略后，只有两个角色都允许以警告方式继续，GPUStack 才会将兼容性判断交给引擎。GPUStack 照常校验部署结构，在实际调度时检查 Worker 是否符合要求并分配资源和端口。
 
 默认情况下，GPUStack 会在保存部署时检查以下设置。
 
@@ -262,6 +272,8 @@ NVIDIA Mooncake 要求推理镜像中包含其 transfer-engine 运行时和 RDMA
 - **角色引擎必须是所选模式能够配置的引擎。** 跨角色混用引擎需要 `custom` 模式，并由你提供连接参数。
 - **使用 `custom` 模式的分离部署不能同时使用扩展 KV 缓存。** 其他模式都会自动组合两者（参见[结合共享 KV 缓存使用](#using-a-shared-kv-cache-with-it)）；`custom` 完全不注入连接器配置，因此没有可以组合缓存的配置，需要自行编写组合配置。
 - **定时伸缩与分离部署不能组合使用。**
+
+在 `vllm-nixl` 中使用混合循环状态与注意力的模型，或在 `vllm-mooncake` 中使用 Qwen3 Gated DeltaNet 模型时，如果仅在 Prefill 或 Decode 一侧启用多 Token 预测（MTP），模型评估会给出兼容性警告。两端缓存布局不同时，即使引擎启动成功，也可能在首次 KV 传输时失败。请在两侧配置兼容的 MTP，或在两侧都关闭 MTP。如果已确认运行时支持该组合，仍可提交部署。使用自定义启动配置时，请核对运行时的连接器要求。
 
 对于 `vllm-nixl`，兼容性检查包括角色专用环境变量。`VLLM_KV_CACHE_LAYOUT` 接受等价别名（`NHD`/`LBNHC` 和 `HND`/`LBHNC`）。对于 MLA 模型，`VLLM_MLA_DISABLE` 必须产生兼容的潜在 KV 表示。在支持的运行时中，NIXL 循环状态传输要求 `VLLM_SSM_CONV_STATE_LAYOUT=DS`。对于分块局部注意力，会结合 HMA 参数检查 `VLLM_ALLOW_CHUNKED_LOCAL_ATTN_WITH_HYBRID_KV_CACHE`。显式选择的注意力后端也会比较。
 
@@ -276,4 +288,15 @@ NVIDIA Mooncake 要求推理镜像中包含其 transfer-engine 运行时和 RDMA
 - **组空闲期间死亡的成员，要到下一次请求时才会被发现。** 检测沿请求路径执行，没有流量就没有检测机会；router 后台扫描每分钟运行一次。空闲期后的首批请求会重试，然后绕过死亡成员路由。
 - 组内所有成员必须使用相同 GPU 类型；混用卡型的组无法原子准入。
 - 角色仅限 prefill、decode 和 router。
-- **感知前缀的路由用于选择 prefill，不用于选择 decode。** Prefill 才是共享前缀能够带来收益的位置，因此内置模式按近似前缀匹配路由；decode 在整个生成过程中持有请求，因此采用轮询保持负载均衡。`vllm-ascend-mooncake` 模式两侧都保留 router 自身的默认值。
+- **路由策略。** `vllm-nixl` 和 `vllm-ascend-mooncake` 启用 `--enable-igw` 时，Prefill 和 Decode 共用一个全局策略。默认值为 `cache_aware`，可在 Router 角色中用 `--policy` 修改。静态 `vllm-mooncake` 和 SGLang 等支持分段策略的模式，可以用 `--prefill-policy` 和 `--decode-policy` 分别设置。
+
+### 渲染请求返回 HTTP 403 { #http-403-on-render-requests }
+
+使用 `cache_aware` 策略时，vLLM Router 在为 `/v1/chat/completions` 请求选择路由前，可能会向 Prefill 和 Decode 两端的引擎发送提示词渲染请求。如果 vLLM 引擎未启用 `--enable-scale-out`，其访问日志可能显示 Router 发起的 `POST /v1/chat/completions/render` 返回 HTTP 403。可在该引擎的启动日志中查找 `Scale-out endpoints are disabled`，确认 scale-out 端点已禁用。
+
+Router 将此类 403 归为 `preparation_rejected`，不会回退到 `/tokenize`。缺少用于前缀匹配评分的提示词 token 时，Router 可能会为受影响的阶段选择负载最低的 Worker。原始聊天请求仍可能成功。
+
+当两个阶段都使用 `cache_aware` 时，Router 的 Prometheus 计数器 `vllm_router_kv_routing_inputs_total{transport="pd_decode",result="preparation_rejected"}` 只统计 Decode 阶段被拒绝的准备请求。该计数器无法区分 HTTP 状态码，也不统计 Prefill 阶段被拒绝的准备请求或失败的聊天请求。
+
+- 如果无需按缓存亲和性选择路由，且 Router 使用全局策略，可在 Router 角色中设置 `--policy round_robin`。
+- 如果需要保留缓存感知路由，可考虑在受影响的 vLLM 引擎上启用 `--enable-scale-out`。此参数还会启用其他端点，请先检查访问控制。

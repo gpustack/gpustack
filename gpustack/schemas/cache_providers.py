@@ -2,11 +2,15 @@ import json
 import re
 from enum import Enum
 from functools import cmp_to_key
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from pydantic import BaseModel, model_validator
 
-from gpustack.utils.version import compare_versions, pick_runtime_version
+from gpustack.utils.version import (
+    compare_versions,
+    pick_runtime_version,
+    version_in_range,
+)
 
 CUSTOM_VERSION = "custom"
 """Reserved provider_version identifier: the service pins a user-supplied
@@ -16,6 +20,12 @@ CPU_BACKEND = "cpu"
 """The accelerator key of a node that has none, spelled as the rest of the
 platform spells it — the framework token a worker with no GPU is matched
 against when its inference backend picks an image."""
+
+ASCEND_DEFAULT_VARIANT = "910b"
+"""The generation an Ascend node is served when its SoC matches no known
+variant, which is the inference path's own default (see ``_resolve_image``
+in worker/backends). Sharing the guess keeps server-side version selection
+and worker-side image resolution on the same generation's build."""
 
 LocalizedText = Union[str, Dict[str, str]]
 """A user-facing string, either bare or keyed by locale.
@@ -956,6 +966,13 @@ class CacheProvider(BaseModel):
     Named by family, so "cann" covers each of its per-SoC builds. Only a
     provider reading its release line off the runner images has one."""
 
+    runner_dependency_versions: Optional[str] = None
+    """Compatible version range for ``runner_dependency`` (e.g. ">=0.5.2").
+    Runner images carrying a package version outside this range are excluded
+    from the derived release line, keeping incompatible lines (such as legacy
+    in-process builds lacking the managed server CLI) out of the catalog.
+    Unparseable values fail open. Only valid with ``runner_dependency``."""
+
     default_run_command: Optional[str] = None
     default_run_args: Optional[str] = None
     """Launch template shared by versions that declare none of their own.
@@ -1120,15 +1137,22 @@ class CacheProvider(BaseModel):
     @model_validator(mode="after")
     def _validate_runner_frameworks(self) -> "CacheProvider":
         """Only a release line read off the runner images can be scoped to
-        accelerator families — there is nothing else for the list to narrow,
-        and one on a declaration that names its own versions would read as a
-        restriction while changing nothing about them."""
+        accelerator families or dependency version ranges — there is nothing
+        else for them to narrow, and declaring them on a provider that names
+        its own versions would read as a restriction while changing nothing."""
         if self.runner_frameworks and not self.runner_dependency:
             raise ValueError(
                 f"Cache provider '{self.name}' declares runner_frameworks "
                 f"without runner_dependency: the list scopes a release line "
                 f"read off the runner images, and this one declares its "
                 f"versions"
+            )
+        if self.runner_dependency_versions and not self.runner_dependency:
+            raise ValueError(
+                f"Cache provider '{self.name}' declares "
+                f"runner_dependency_versions without runner_dependency: "
+                f"the range filters a release line read off the runner "
+                f"images, and this one declares its versions"
             )
         return self
 
@@ -1385,6 +1409,54 @@ class CacheProvider(BaseModel):
         if target and target in self.versions:
             return self.versions[target], target
         return None, target
+
+    def default_version_for_runtimes(
+        self,
+        runtimes: Sequence[Tuple[Optional[str], Optional[str]]],
+    ) -> Optional[str]:
+        """Resolve the default version for a set of target worker runtimes.
+
+        When accelerator families sit on different package versions (e.g. CANN
+        on 0.5.9 while CUDA is on 0.5.7), the global ``default_version`` may
+        carry no image for some workers. Keeps ``self.default_version`` when it
+        already covers as many target runtimes as any other version; otherwise
+        picks the newest version covering the most target runtimes (preferring
+        accelerator runtimes over CPU-only nodes).
+        """
+        if not self.versions or not runtimes:
+            return self.default_version
+
+        unique = list(
+            dict.fromkeys(
+                (backend or CPU_BACKEND, variant) for backend, variant in runtimes
+            )
+        )
+
+        def score(config: CacheProviderVersionConfig) -> Tuple[int, int]:
+            accel_hits = 0
+            total_hits = 0
+            for backend, variant in unique:
+                if config.supports_runtime(backend, variant):
+                    total_hits += 1
+                    if backend and backend != CPU_BACKEND:
+                        accel_hits += 1
+            return accel_hits, total_hits
+
+        best_score = (0, 0)
+        candidates: List[str] = []
+        for version, config in self.versions.items():
+            current = score(config)
+            if current > best_score:
+                best_score = current
+                candidates = [version]
+            elif current == best_score and current > (0, 0):
+                candidates.append(version)
+
+        if not candidates:
+            return self.default_version
+        if self.default_version in candidates:
+            return self.default_version
+        return max(candidates, key=cmp_to_key(compare_versions))
 
     def integration_for(
         self, backend_name: str, framework: Optional[str] = None
@@ -2027,6 +2099,11 @@ def derive_runner_versions(
             continue
         found = dependencies.get(provider.runner_dependency)
         if not found:
+            continue
+        if (
+            provider.runner_dependency_versions
+            and version_in_range(found, provider.runner_dependency_versions) is False
+        ):
             continue
         # A variant is a build of its own, so it gets a key of its own: the
         # four Ascend SoC generations are four images, and they do not all

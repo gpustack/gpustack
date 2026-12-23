@@ -127,7 +127,13 @@ class ChartMapping(_StrictModel):
     )
     metrics: Tuple[str, ...] = Field(min_length=1)
     apis: Tuple[
-        Literal['model_runtime', 'model_resource', 'worker_resource', 'gpu_resource'],
+        Literal[
+            'model_runtime',
+            'model_resource',
+            'worker_resource',
+            'gpu_resource',
+            'cluster_resource',
+        ],
         ...,
     ] = Field(min_length=1)
     derived_in_ui: Optional[str] = None

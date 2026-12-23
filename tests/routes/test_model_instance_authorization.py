@@ -406,3 +406,35 @@ async def test_checked_get_validates_visible_instance_configuration(
         lookup.assert_not_awaited()
     else:
         lookup.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params, deleted",
+    [
+        # Placed on another worker after the caller listed the instance.
+        ({"worker_id": 2, "worker_ip": "192.0.2.4", "worker_ifname": "eth0"}, False),
+        ({"worker_id": 2**31}, False),
+        # Placed again on the same worker with its new address.
+        ({"worker_id": 1, "worker_ip": "192.0.2.5", "worker_ifname": "eth0"}, False),
+        ({"worker_id": 1, "worker_ip": "192.0.2.4", "worker_ifname": "eth1"}, False),
+        ({"worker_id": 1, "worker_ip": "192.0.2.4", "worker_ifname": "eth0"}, True),
+        ({}, True),
+    ],
+)
+async def test_conditional_delete_requires_the_expected_placement(
+    api, monkeypatch, params, deleted
+):
+    api.instance.worker_id = 1
+    api.instance.worker_ip = "192.0.2.4"
+    api.instance.worker_ifname = "eth0"
+    service = MagicMock(delete=AsyncMock(return_value=True))
+    monkeypatch.setattr(routes, "ModelInstanceService", lambda session: service)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(api.app), base_url="http://server"
+    ) as client:
+        response = await client.delete("/v2/model-instances/1", params=params)
+
+    assert response.status_code == (200 if deleted else 412)
+    assert service.delete.await_count == int(deleted)

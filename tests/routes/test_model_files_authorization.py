@@ -12,7 +12,12 @@ from gpustack.api.exceptions import (
 )
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import model_files as routes
-from gpustack.schemas.model_files import ModelFileCreate, ModelFileUpdate
+from gpustack.schemas.model_files import (
+    ModelFile,
+    ModelFileCreate,
+    ModelFileListParams,
+    ModelFileUpdate,
+)
 from gpustack.schemas.models import SourceEnum
 from gpustack.schemas.principals import OrgRole, PrincipalType
 
@@ -39,6 +44,44 @@ def _create_payload(**kwargs):
         huggingface_repo_id="test/model",
         **{"worker_id": 20, "local_dir": "/models/custom", **kwargs},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "system, opt_in, expected",
+    [(True, False, [1]), (True, True, [1, 2]), (False, False, [1, 2])],
+)
+async def test_model_file_watch_replays_tokenizer_rows_only_to_supported_workers(
+    monkeypatch, system, opt_in, expected
+):
+    ctx = _context(system=system, scoped_cluster_id=200 if system else None)
+    if system:
+        ctx.user.worker = SimpleNamespace(id=20)
+    rows = [
+        ModelFile(
+            id=1, source=SourceEnum.HUGGING_FACE, huggingface_repo_id="test/model"
+        ),
+        ModelFile(
+            id=2,
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="test/model",
+            source_index=f"tokenizer-only:{'a' * 64}",
+        ),
+    ]
+
+    async def replay(_model, _ctx, *, fields, filter_func):
+        for row in rows:
+            if filter_func is None or filter_func(row):
+                yield row.id
+
+    monkeypatch.setattr(routes, "tenant_streaming", replay)
+    response = await routes.get_model_files(
+        ctx,
+        ModelFileListParams(watch=True),
+        include_tokenizer_only=opt_in,
+    )
+
+    assert [item async for item in response.body_iterator] == expected
 
 
 @pytest.fixture
@@ -211,7 +254,12 @@ async def test_create_checks_duplicates_for_authorized_worker(
 @pytest.fixture
 def stored_file(monkeypatch):
     row = SimpleNamespace(
-        id=1, worker_id=20, cluster_id=200, owner_principal_id=10, update=AsyncMock()
+        id=1,
+        worker_id=20,
+        cluster_id=200,
+        owner_principal_id=10,
+        tokenizer_only=False,
+        update=AsyncMock(),
     )
     monkeypatch.setattr(routes.ModelFile, "one_by_id", AsyncMock(return_value=row))
     return row
@@ -254,6 +302,37 @@ async def test_worker_can_report_download_progress(stored_file, include_worker):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "patch",
+    [
+        {"huggingface_repo_id": "other/model"},
+        {"huggingface_filename": "other.safetensors"},
+        {"local_dir": "/elsewhere"},
+        {"source": SourceEnum.LOCAL_PATH, "local_path": "/models/other"},
+        {"is_lora": True},
+        {"download_progress": 100, "resolved_paths": ["/assets/tokenizer"]},
+    ],
+)
+async def test_tokenizer_file_updates_preserve_the_acquisition_identity(
+    stored_file, patch
+):
+    snapshot = _create_payload().model_dump()
+    for field, value in snapshot.items():
+        setattr(stored_file, field, value)
+    stored_file.tokenizer_only = True
+    payload = ModelFileUpdate.model_validate({**snapshot, **patch})
+    ctx = _context(system=True, scoped_cluster_id=200)
+    if "download_progress" in patch:
+        assert await routes.update_model_file(None, ctx, 1, payload) is stored_file
+        stored_file.update.assert_awaited_once_with(None, payload)
+    else:
+        with pytest.raises(InvalidException) as error:
+            await routes.update_model_file(None, ctx, 1, payload)
+        assert "Tokenizer file identity" in error.value.message
+        stored_file.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "context",
     [_context(principal_id=99), _context(system=True, scoped_cluster_id=100)],
 )
@@ -265,3 +344,68 @@ async def test_update_denies_invisible_file(stored_file, context):
         await routes.update_model_file(None, context, 1, payload)
 
     stored_file.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["update", "delete", "reset"])
+@pytest.mark.parametrize(
+    "context",
+    [
+        pytest.param(_context(principal_id=10), id="org-owner"),
+        pytest.param(_context(principal_id=10, admin=True), id="admin-act-as"),
+    ],
+)
+async def test_global_model_file_mutations_require_platform_admin_all_mode(
+    stored_file, action, context
+):
+    """Global (owner_principal_id=None) model files are not writable by Org owners or act-as admins."""
+    stored_file.owner_principal_id = None
+    stored_file.instances = []
+    stored_file.cleanup_on_delete = False
+    stored_file.delete = AsyncMock()
+
+    with pytest.raises(ForbiddenException):
+        if action == "update":
+            payload = ModelFileUpdate(
+                source=SourceEnum.HUGGING_FACE,
+                huggingface_repo_id="test/model",
+                worker_id=20,
+            )
+            await routes.update_model_file(None, context, 1, payload)
+        elif action == "delete":
+            await routes.delete_model_file(None, context, 1, cleanup=True)
+        else:
+            await routes.reset_model_file(None, context, 1)
+
+    stored_file.update.assert_not_awaited()
+    stored_file.delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["update", "delete", "reset"])
+async def test_global_model_file_mutations_allow_platform_admin_all_mode(
+    stored_file, action
+):
+    """Platform admin in All mode can update, reset, and delete Global model files."""
+    stored_file.owner_principal_id = None
+    stored_file.instances = []
+    stored_file.cleanup_on_delete = False
+    stored_file.delete = AsyncMock()
+    ctx = _context(principal_id=None, admin=True)
+
+    if action == "update":
+        payload = ModelFileUpdate(
+            source=SourceEnum.HUGGING_FACE,
+            huggingface_repo_id="test/model",
+            worker_id=20,
+        )
+        result = await routes.update_model_file(None, ctx, 1, payload)
+        assert result is stored_file
+        stored_file.update.assert_awaited_once()
+    elif action == "delete":
+        await routes.delete_model_file(None, ctx, 1, cleanup=False)
+        stored_file.delete.assert_awaited_once()
+    else:
+        result = await routes.reset_model_file(None, ctx, 1)
+        assert result is stored_file
+        stored_file.update.assert_awaited_once()

@@ -56,6 +56,9 @@ REDIS_REGISTRY_NAME = "gpustack-redis"
 # candidate's model name.
 # Without an explicit list, those bodies would reach the upstream with the
 # route name instead of the deployment's model name.
+# ``strip_version`` routes contribute both their versioned and bare forms
+# through ``flattened_prefixes``, so tokenize and detokenize need no separate
+# entry here.
 mapper_enable_on_path_suffixes: List[str] = [
     route
     for prefixes in (openai_model_prefixes, anthropic_model_exact)

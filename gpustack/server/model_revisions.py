@@ -1,14 +1,34 @@
 """Deployment configuration snapshots, history reads and transactional writes."""
 
-from typing import Any, Dict, Optional
+from copy import deepcopy
+from typing import Any, Dict, Optional, Sequence, Union
 
-from sqlalchemy import delete
+from pydantic import ValidationError
+from sqlalchemy import delete, func, or_
+from sqlalchemy.orm import aliased, load_only
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack.api.exceptions import BadRequestException
 from gpustack.api.tenant import TenantContext, assert_resource_visible
-from gpustack.schemas.models import Model, ModelBase
-from gpustack.schemas.model_revisions import ModelRevision
+from gpustack.schemas.models import (
+    Model,
+    ModelBase,
+    ModelInstance,
+    ModelSource,
+    PDPlanRoleSummary,
+    PDPlanSummary,
+    PDRevisionState,
+    PDRevisionStatus,
+    default_backend,
+)
+from gpustack.schemas.pd_mode_resolution import PDDeploymentPlan
+from gpustack.schemas.model_revisions import ModelRevision, ModelRollbackPreview
+from gpustack.schemas.deployment_document import (
+    DeploymentChange,
+    deployment_config_view,
+)
+from gpustack.validation.scheduler import server_validation
 
 # An explicit projection keeps new runtime fields out of saved configuration.
 REVISION_FIELDS = (
@@ -29,11 +49,14 @@ REVISION_FIELDS = (
     "backend",
     "backend_version",
     "backend_parameters",
+    "scheduler_validation",
     "image_name",
     "run_command",
     "native_anthropic_api",
     "generic_proxy",
+    "request_priority_mode",
     "env",
+    "volume_mounts",
     "restart_on_error",
     "extended_kv_cache",
     "speculative_config",
@@ -60,15 +83,102 @@ def deployment_spec(model: ModelBase) -> Dict[str, Any]:
 def _normalize_spec(
     data: Dict[str, Any], model_name: str, inherited: bool = False
 ) -> None:
-    for field in ("worker_selector", "env", "backend_parameters", "lora_list", "roles"):
+    for field in (
+        "worker_selector",
+        "env",
+        "volume_mounts",
+        "backend_parameters",
+        "lora_list",
+        "roles",
+    ):
         if not inherited and field in data and not data[field]:
             data[field] = None
+    gpu_selector = data.get("gpu_selector")
+    if isinstance(gpu_selector, dict) and not gpu_selector.get("label_selector"):
+        gpu_selector["label_selector"] = None
     for adapter in data.get("lora_list") or []:
         adapter.pop("path", None)
         adapter.pop("model_file_id", None)
         adapter["lora_name"] = adapter["lora_name"].removeprefix(f"{model_name}:")
     for role in data.get("roles") or []:
         _normalize_spec(role, model_name, inherited=True)
+
+
+def rollback_spec(current: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, Any]:
+    # Absent fields carry no historical value; preserve their live configuration,
+    # except volume_mounts which historical snapshots omitted before it existed.
+    # Defaulting missing volume_mounts to None prevents live deployment mounts
+    # from leaking onto restored roles and aligns preview diffs with current specs.
+    desired = {
+        **current,
+        **{field: spec[field] for field in REVISION_FIELDS if field in spec},
+    }
+    if "volume_mounts" not in spec:
+        desired["volume_mounts"] = None
+    # Match preserve_validation_preferences without validating historical
+    # snapshots or changing the stored revision during preview.
+    locked = server_validation() is not None
+    if locked:
+        desired["scheduler_validation"] = current.get("scheduler_validation")
+    if isinstance(spec.get("roles"), list):
+        previous = {
+            role["name"]: role.get("scheduler_validation")
+            for role in current.get("roles") or []
+        }
+        desired["roles"] = deepcopy(spec["roles"])
+        for role in desired["roles"]:
+            if not isinstance(role, dict):
+                continue
+            name = role.get("name")
+            if isinstance(name, str) and (locked or "scheduler_validation" not in role):
+                role["scheduler_validation"] = previous.get(name)
+            if "volume_mounts" not in role:
+                role["volume_mounts"] = None
+    # A historical default selects the engine for the target source. Replaying
+    # a null would instead ask the update endpoint to clear the live engine.
+    if desired.get("backend") in (None, "") and desired.get("backend") != current.get(
+        "backend"
+    ):
+        try:
+            source = ModelSource.model_validate(desired)
+        except ValidationError as err:
+            raise BadRequestException(
+                message="Historical deployment source is invalid"
+            ) from err
+        desired["backend"] = default_backend(source).value
+    return desired
+
+
+def build_rollback_preview(
+    model: ModelBase,
+    latest: ModelRevision,
+    target: ModelRevision,
+    status: Optional[PDRevisionStatus],
+) -> ModelRollbackPreview:
+    """Compare saved deployment inputs and frozen plans without writing history."""
+    current = deployment_spec(model)
+    desired = rollback_spec(current, target.spec)
+    changes = [
+        DeploymentChange(
+            field=field, current=current.get(field), desired=desired.get(field)
+        )
+        for field in REVISION_FIELDS
+        if current.get(field) != desired.get(field)
+    ]
+    plan_changed = latest.plan != target.plan
+    return ModelRollbackPreview(
+        current_revision=latest.revision,
+        target_revision=target.revision,
+        running_revision=status.running_revision if status else None,
+        apply_target_revision=status.target_revision if status else None,
+        current=deployment_config_view(current),
+        desired=deployment_config_view(desired),
+        changes=changes,
+        changed=bool(changes) or plan_changed,
+        plan_changed=plan_changed,
+        current_plan=public_pd_plan(latest.plan),
+        target_plan=public_pd_plan(target.plan),
+    )
 
 
 async def lock_model(session: AsyncSession, ctx: TenantContext, model_id: int) -> Model:
@@ -113,8 +223,45 @@ async def prepare_history_read(
     await session.commit()
 
 
+_NON_EXECUTION_FIELDS = frozenset(
+    {
+        "replicas",
+        "categories",
+        "restart_on_error",
+        "native_anthropic_api",
+        "generic_proxy",
+        "scaling_schedule",
+        "scheduler_validation",
+    }
+)
+
+
+def execution_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
+    """Compare launch inputs independently of active role counts and non-runtime fields."""
+    executable = {
+        key: value for key, value in spec.items() if key not in _NON_EXECUTION_FIELDS
+    }
+    if not executable.get("volume_mounts"):
+        executable.pop("volume_mounts", None)
+    if spec.get("roles"):
+        roles = []
+        for role in spec["roles"]:
+            entry = {
+                key: value
+                for key, value in role.items()
+                if key not in ("replicas", "scheduler_validation")
+            }
+            # Historical snapshots omit volume_mounts; treat missing and None
+            # identically while preserving an explicit empty list [] override.
+            if entry.get("volume_mounts") is None:
+                entry.pop("volume_mounts", None)
+            roles.append(entry)
+        executable["roles"] = roles
+    return executable
+
+
 async def latest_revision(
-    session: AsyncSession, model_id: int
+    session: AsyncSession, model_id: int, *, for_update: bool = True
 ) -> Optional[ModelRevision]:
     # Locking reads also see the latest committed history under MySQL's
     # repeatable-read isolation after waiting for the parent row lock.
@@ -123,9 +270,19 @@ async def latest_revision(
         .where(ModelRevision.model_id == model_id)
         .order_by(ModelRevision.revision.desc())
         .limit(1)
-        .with_for_update()
     )
+    if for_update:
+        statement = statement.with_for_update()
     return (await session.exec(statement)).first()
+
+
+async def model_revision_by_id(
+    session: AsyncSession, model_id: int, revision_id: int
+) -> Optional[ModelRevision]:
+    statement = select(ModelRevision).where(
+        ModelRevision.model_id == model_id, ModelRevision.id == revision_id
+    )
+    return (await session.exec(statement)).one_or_none()
 
 
 async def ensure_baseline(session: AsyncSession, model: Model) -> ModelRevision:
@@ -136,16 +293,26 @@ async def ensure_baseline(session: AsyncSession, model: Model) -> ModelRevision:
     return latest
 
 
+class _UnspecifiedPlan:
+    pass
+
+
+_UNSPECIFIED_PLAN = _UnspecifiedPlan()
+
+
 async def append_revision(
     session: AsyncSession,
     model: Model,
     revision: int,
     created_by: Optional[int] = None,
+    *,
+    plan: Optional[Dict[str, Any]] = None,
 ) -> ModelRevision:
     item = ModelRevision(
         model_id=model.id,
         revision=revision,
         spec=deployment_spec(model),
+        plan=deepcopy(plan),
         created_by=created_by,
     )
     session.add(item)
@@ -159,11 +326,189 @@ async def record_update(
     before: Dict[str, Any],
     latest: ModelRevision,
     created_by: Optional[int] = None,
-) -> None:
-    """Compare the live before/after configuration, excluding background writes."""
-    if deployment_spec(model) != before:
-        await append_revision(session, model, latest.revision + 1, created_by)
+    *,
+    plan: Union[Dict[str, Any], _UnspecifiedPlan, None] = _UNSPECIFIED_PLAN,
+    force_revision: bool = False,
+) -> ModelRevision:
+    """Record a configuration or plan change under the model row lock."""
+    spec_changed = deployment_spec(model) != before
+    if isinstance(plan, _UnspecifiedPlan):
+        if spec_changed and latest.plan is not None:
+            raise ValueError("A managed deployment edit must supply the resulting plan")
+        plan_changed = False
+        plan = None
+    else:
+        plan_changed = plan != latest.plan
+    if spec_changed or plan_changed or force_revision:
+        latest = await append_revision(
+            session, model, latest.revision + 1, created_by, plan=plan
+        )
     await prune_revisions(session, model)
+    return latest
+
+
+def protected_pd_revisions(model: Model) -> Dict[int, str]:
+    state = model.pd_revision_state
+    if state is None:
+        return {}
+    references = (
+        (state.last_successful_revision_id, "The last successful PD revision"),
+        (state.target_revision_id, "The PD apply target"),
+        (state.running_revision_id, "The running PD revision"),
+    )
+    return {revision: reason for revision, reason in references if revision is not None}
+
+
+def _live_pd_revision_ids(model_id: int):
+    return select(ModelInstance.pd_revision_id).where(
+        ModelInstance.model_id == model_id,
+        ModelInstance.deleted_at.is_(None),
+        ModelInstance.pd_revision_id.is_not(None),
+    )
+
+
+async def pd_revision_has_live_members(
+    session: AsyncSession, model_id: int, revision_id: int
+) -> bool:
+    statement = (
+        _live_pd_revision_ids(model_id)
+        .where(ModelInstance.pd_revision_id == revision_id)
+        .limit(1)
+    )
+    return (await session.exec(statement)).first() is not None
+
+
+def public_pd_plan(data: Optional[Dict[str, Any]]) -> Optional[PDPlanSummary]:
+    """Expose component identities without execution inputs."""
+    if data is None:
+        return None
+    try:
+        plan = PDDeploymentPlan.model_validate(data)
+    except ValidationError:
+        return None
+    return PDPlanSummary(
+        mode=plan.mode,
+        topology=plan.topology,
+        router=plan.router,
+        features=plan.features,
+        roles={
+            name: PDPlanRoleSummary(
+                backend=role.backend,
+                backend_version=role.backend_version,
+                image_name=role.image_name or role.pull_reference,
+                image_source=role.image_source,
+                manifest_digest=(
+                    role.artifact.manifest_digest if role.artifact else None
+                ),
+                platform=role.artifact.platform if role.artifact else None,
+            )
+            for name, role in plan.roles.items()
+        },
+    )
+
+
+async def pd_revision_status(
+    session: AsyncSession,
+    model: Model,
+    *,
+    include_legacy: bool = False,
+    for_update: bool = False,
+) -> Optional[PDRevisionStatus]:
+    """Use only history metadata in the deployment's own model scope."""
+    state = model.pd_revision_state
+    if state is None and not include_legacy:
+        return None
+
+    head = aliased(ModelRevision)
+    latest = (
+        select(head.id)
+        .where(head.model_id == model.id)
+        .order_by(head.revision.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+    statement = select(ModelRevision.id, ModelRevision.revision).where(
+        ModelRevision.model_id == model.id,
+        or_(
+            ModelRevision.id == latest,
+            ModelRevision.id.in_(list(protected_pd_revisions(model))),
+        ),
+    )
+    if for_update:
+        statement = statement.with_for_update()
+    revisions = dict((await session.exec(statement)).all())
+    return _pd_revision_status(state, revisions)
+
+
+def _pd_revision_status(
+    state: Optional[PDRevisionState], revisions: Dict[int, int]
+) -> PDRevisionStatus:
+    return PDRevisionStatus(
+        saved_revision=max(revisions.values(), default=None),
+        running_revision=revisions.get(state.running_revision_id) if state else None,
+        target_revision=revisions.get(state.target_revision_id) if state else None,
+        last_successful_revision=(
+            revisions.get(state.last_successful_revision_id) if state else None
+        ),
+    )
+
+
+async def list_pd_revision_status(
+    session: AsyncSession, models: Sequence[Model]
+) -> tuple[Dict[int, ModelRevision], Dict[int, PDRevisionStatus]]:
+    """Load revision status for the already-authorized page in two queries."""
+    by_model = {
+        model.id: model for model in models if model.pd_revision_state is not None
+    }
+    if not by_model:
+        return {}, {}
+    model_ids = list(by_model)
+    latest = (
+        select(
+            ModelRevision.model_id, func.max(ModelRevision.revision).label("version")
+        )
+        .where(ModelRevision.model_id.in_(model_ids))
+        .group_by(ModelRevision.model_id)
+        .subquery()
+    )
+    statement = (
+        select(ModelRevision)
+        .join(
+            latest,
+            (ModelRevision.model_id == latest.c.model_id)
+            & (ModelRevision.revision == latest.c.version),
+        )
+        .options(
+            load_only(
+                ModelRevision.model_id, ModelRevision.revision, ModelRevision.plan
+            )
+        )
+    )
+    heads = {row.model_id: row for row in (await session.exec(statement)).all()}
+    versions = {model_id: {} for model_id in model_ids}
+    for model_id, head in heads.items():
+        versions[model_id][head.id] = head.revision
+    protected_ids = {
+        revision_id
+        for model in by_model.values()
+        for revision_id in protected_pd_revisions(model)
+    }
+    if protected_ids:
+        protected = await session.exec(
+            select(
+                ModelRevision.model_id, ModelRevision.id, ModelRevision.revision
+            ).where(
+                ModelRevision.model_id.in_(model_ids),
+                ModelRevision.id.in_(protected_ids),
+            )
+        )
+        for model_id, revision_id, revision in protected.all():
+            versions[model_id][revision_id] = revision
+
+    return heads, {
+        model_id: _pd_revision_status(model.pd_revision_state, versions[model_id])
+        for model_id, model in by_model.items()
+    }
 
 
 async def prune_revisions(session: AsyncSession, model: Model) -> None:
@@ -180,8 +525,12 @@ async def prune_revisions(session: AsyncSession, model: Model) -> None:
     )
     boundary = (await session.exec(statement)).first()
     if boundary is not None:
-        await session.execute(
-            delete(ModelRevision).where(
-                ModelRevision.model_id == model.id, ModelRevision.revision < boundary
-            )
+        statement = delete(ModelRevision).where(
+            ModelRevision.model_id == model.id,
+            ModelRevision.revision < boundary,
+            ModelRevision.id.not_in(_live_pd_revision_ids(model.id)),
         )
+        protected = protected_pd_revisions(model)
+        if protected:
+            statement = statement.where(ModelRevision.id.not_in(list(protected)))
+        await session.execute(statement)

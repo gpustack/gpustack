@@ -1,4 +1,4 @@
-from gpustack.gateway import generic_proxy_router_spec_diff
+from gpustack.gateway import generic_proxy_router_spec_diff, supported_openai_routes
 import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -72,6 +72,15 @@ def test_flattened_prefixes():
         "/v1/completions",
         "/v1/responses",
     ]
+    assert RoutePrefix(
+        ["/tokenize", "/detokenize"],
+        strip_version=True,
+    ).flattened_prefixes() == [
+        "/v1/tokenize",
+        "/v1/detokenize",
+        "/tokenize",
+        "/detokenize",
+    ]
 
 
 def test_regex_prefixes():
@@ -87,6 +96,28 @@ def test_regex_prefixes():
         r"/(v1)()(/chat/completions.*)",
         r"/(v1)()(/completions.*)",
     ]
+    assert RoutePrefix(
+        ["/tokenize", "/detokenize"],
+        strip_version=True,
+    ).regex_prefixes() == [
+        r"/()(?:v1)?(/)?(tokenize.*)",
+        r"/()(?:v1)?(/)?(detokenize.*)",
+    ]
+
+
+def test_regex_prefixes_without_strip_version_stay_versioned():
+    assert RoutePrefix(["/tokenize"]).regex_prefixes() == [
+        r"/(v1)()(/tokenize.*)",
+    ]
+
+
+def test_supported_openai_routes_include_both_tokenize_spellings():
+    assert {
+        "/v1/tokenize",
+        "/v1/detokenize",
+        "/tokenize",
+        "/detokenize",
+    } <= set(supported_openai_routes)
 
 
 def test_v2_prefixes():
@@ -142,6 +173,16 @@ def regex_rewrite(pattern: str, path: str) -> str:
             "/v1-openai/chat/completions",
             "/v1/chat/completions",
         ),
+        (
+            RoutePrefix(["/tokenize"], strip_version=True),
+            "/v1/tokenize",
+            "/tokenize",
+        ),
+        (
+            RoutePrefix(["/tokenize"], strip_version=True),
+            "/tokenize",
+            "/tokenize",
+        ),
     ],
 )
 def test_regex_rewrite_is_lossless(route_prefix, path, expected):
@@ -157,6 +198,29 @@ def test_regex_rewrite_ignores_capability_native_paths():
     native = "/api/v1/services/rerank/text-rerank/text-rerank"
     for pattern in rerank.regex_prefixes():
         assert re.search(pattern, native) is None
+
+
+@pytest.mark.parametrize(
+    "path,expected",
+    [
+        ("/v1/tokenize", "/tokenize"),
+        ("/tokenize", "/tokenize"),
+        ("/v1/detokenize", "/detokenize"),
+        ("/detokenize", "/detokenize"),
+    ],
+)
+def test_model_ingress_rewrites_tokenize_to_the_worker_root(path, expected):
+    ingress = generate_model_ingress(
+        ingress_name="ai-route-route-42.internal",
+        namespace="default",
+        route_name="my-route",
+        destinations="100% svc.default.svc.cluster.local:80",
+    )
+    patterns = [item.path for item in ingress.spec.rules[0].http.paths]
+
+    assert r"/()(?:v1)?(/)?(tokenize.*)" in patterns
+    assert r"/()(?:v1)?(/)?(detokenize.*)" in patterns
+    assert any(regex_rewrite(pattern, path) == expected for pattern in patterns)
 
 
 def test_provider_registry_static_ip():

@@ -22,6 +22,12 @@ from gpustack.scheduler.calculator import (
     GPUOffloadEnum,
     calculate_local_model_weight_size,
 )
+from gpustack.utils.hub import read_local_safetensors_tensors
+from gpustack.utils.path_security import (
+    PathSecurityError,
+    PathTraversalError,
+    resolve_safe_path,
+)
 
 
 router = APIRouter(dependencies=[Depends(worker_auth)])
@@ -70,35 +76,14 @@ def validate_path_security(path: str, base_path: str = None) -> str:
     - Prevents directory traversal attacks (../, symlinks, etc.)
     """
     try:
-        # Resolve to absolute path, following symlinks
-        # This is more secure than os.path.normpath which doesn't resolve symlinks
-        resolved_path = os.path.realpath(path)
-
-        # If base_path is provided, ensure the resolved path is within it
-        if base_path:
-            resolved_base = os.path.realpath(base_path)
-            # Use os.path.commonpath to check if resolved_path is under resolved_base
-            # This prevents directory traversal attacks
-            try:
-                common = os.path.commonpath([resolved_base, resolved_path])
-                if common != resolved_base:
-                    raise HTTPException(
-                        status_code=403,
-                        detail="Access denied: Path is outside allowed directory",
-                    )
-            except ValueError:
-                # Paths are on different drives (Windows)
-                raise HTTPException(
-                    status_code=403,
-                    detail="Access denied: Path is outside allowed directory",
-                )
-
-        return resolved_path
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"Error validating path {path}: {e}")
+        return str(resolve_safe_path(path, base_dir=base_path))
+    except PathTraversalError:
+        raise HTTPException(
+            status_code=403,
+            detail="Access denied: Path is outside allowed directory",
+        )
+    except PathSecurityError as e:
+        logger.error("Error validating path %s: %s", path, e)
         raise HTTPException(status_code=400, detail=f"Invalid path: {str(e)}")
 
 
@@ -247,6 +232,63 @@ async def get_model_weight_size(
         logger.error(f"Error calculating model weight size for {path}: {e}")
         raise HTTPException(
             status_code=500, detail=f"Failed to calculate size: {str(e)}"
+        )
+
+
+@router.get("/files/safetensors-tensors")
+async def read_safetensors_tensors(
+    path: str = Query(..., description="Model directory path"),
+    marker: Optional[str] = Query(
+        default=None,
+        min_length=1,
+        description="Substring of dot-prefixed tensor names",
+    ),
+    pattern: Optional[str] = Query(
+        default=None,
+        min_length=1,
+        max_length=1024,
+        description="Regular expression matching tensor names",
+    ),
+    require_index: bool = Query(
+        default=False,
+        description="Only read shards mapped by a valid root safetensors index",
+    ),
+):
+    """
+    Read the dtype and data_offsets of matching tensors from the safetensors
+    headers in a model directory.
+
+    Security:
+    - Uses os.path.realpath to resolve symlinks and prevent directory traversal
+    - Only reads the headers of safetensors files listed in the directory
+    """
+    if not path or not path.strip():
+        raise HTTPException(status_code=400, detail="Path cannot be empty")
+    if marker is None and pattern is None:
+        raise HTTPException(
+            status_code=400, detail="Either marker or pattern must be specified"
+        )
+    validated_path = validate_path_security(path)
+    if not os.path.isdir(validated_path):
+        raise HTTPException(status_code=404, detail=f"Directory not found: {path}")
+    try:
+        return await asyncio.to_thread(
+            read_local_safetensors_tensors,
+            validated_path,
+            marker=marker,
+            pattern=pattern,
+            require_index=require_index is True,
+        )
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except PermissionError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Error reading safetensors headers for {path}: {e}")
+        raise HTTPException(
+            status_code=500, detail=f"Failed to read safetensors headers: {str(e)}"
         )
 
 

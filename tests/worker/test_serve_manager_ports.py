@@ -6,6 +6,7 @@ cleanly — the second engine crash-loops on bind and the instance sits in
 pool is pinned here.
 """
 
+from datetime import datetime, timezone
 import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -31,7 +32,7 @@ from gpustack.schemas.pd_modes import (
     PDPortScopeEnum,
     PDPortSpec,
 )
-from gpustack.server.pd_mode_catalog import get_pd_modes
+from gpustack.server.pd.mode_catalog import get_pd_modes
 from gpustack.utils import network
 from gpustack.utils.model_ports import PDPortScopeUnsupportedError
 from gpustack.utils.vllm_topology import (
@@ -1330,29 +1331,6 @@ def test_independent_sglang_managed_start_publishes_component_ports(
         coordinator.reserve.assert_not_called()
 
 
-def test_router_launch_uses_the_definition_that_prepared_its_command():
-    from gpustack.schemas.inference_backend import InferenceBackend
-
-    manager = _manager()
-    model = _pd_model(
-        roles=[RoleSpec(name='router', backend='vendor-router')],
-        owner_principal_id=41,
-    )
-    manager._clientset.models.get.return_value = model
-    definition = InferenceBackend(
-        backend_name='vendor-router', default_run_command='router --port {{port}}'
-    )
-    lookup = manager._inference_backend_manager.get_backend_by_name
-    lookup.return_value = definition
-
-    projected, child_definition = manager._get_launch_model(_instance(role='router'))
-
-    assert projected.backend == BackendEnum.CUSTOM
-    assert projected.run_command == definition.default_run_command
-    assert child_definition is definition
-    lookup.assert_called_once_with('vendor-router', 41)
-
-
 def test_external_cross_worker_reservation_includes_all_pending_bands(monkeypatch):
     from gpustack.worker.port_reservations import model_instance_ports
 
@@ -1650,6 +1628,28 @@ def test_managed_sglang_exhaustion_does_not_publish_partial_allocation():
     with pytest.raises(network.PortRangeExhaustedError):
         manager._select_ports(mi, model, BackendEnum.SGLANG, set(), '40000-40002')
     assert mi.port is None and not mi.ports and not mi.named_ports
+
+
+@pytest.mark.parametrize('managed', [True, False])
+def test_pooled_accelerator_claim_allocates_ports_before_device_read_back(managed):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    parameters = ['--data-parallel-external-lb', '--dp=2'] if managed else []
+    model = _pd_model(
+        mode=PDModeEnum.VLLM_ASCEND_MOONCAKE,
+        backend=BackendEnum.VLLM,
+        backend_parameters=parameters,
+    )
+    mi = _instance()
+    mi.computed_resource_claim = ComputedResourceClaim(vram={0: 1024, 1: 1024})
+    if managed:
+        mi.distributed_servers = DistributedServers(workloads=[])
+
+    _manager()._select_ports(mi, model, BackendEnum.VLLM, set(), PORT_RANGE)
+
+    assert mi.named_ports['kv_port'].count == 2
+    if managed:
+        assert mi.named_ports['_vllm_external_api'].count == 2
 
 
 @pytest.mark.parametrize('registered', [True, False])
@@ -2048,4 +2048,75 @@ def test_hybrid_ports_match_shared_api_and_cross_worker_budget(
     assert len(model_instance_ports(mi, 1)) == (13 if cross_worker else 2)
     assert manager._managed_launcher_available(
         mi, model, backend_family=BackendEnum.VLLM
+    )
+
+
+def _terminating_k8s_workload(name: str, ports: list[int]):
+    return SimpleNamespace(
+        name=name,
+        labels={},
+        _k_pod=SimpleNamespace(
+            metadata=SimpleNamespace(
+                name=name,
+                deletion_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            ),
+            status=SimpleNamespace(phase="Pending"),
+            spec=SimpleNamespace(
+                host_network=True,
+                containers=[
+                    SimpleNamespace(
+                        ports=[
+                            SimpleNamespace(host_port=port, container_port=port)
+                            for port in ports
+                        ]
+                    )
+                ],
+                init_containers=[],
+            ),
+        ),
+    )
+
+
+def test_assign_ports_skips_host_ports_held_by_terminating_k8s_pods(monkeypatch):
+    manager = _manager(port_range="40000-40010")
+    model = new_model(1, "qwen", huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct")
+    mi = _instance(instance_id=2, role=None, cards=1)
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations.KubernetesDeployer.is_supported",
+        staticmethod(lambda: True),
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations._list_kubernetes_workloads",
+        lambda: [
+            _terminating_k8s_workload("old-pod-1", [40000, 40001]),
+            _terminating_k8s_workload("old-pod-2", [40002, 40003]),
+        ],
+    )
+
+    manager._assign_ports(mi, model, BackendEnum.VLLM)
+
+    assert mi.port == 40004
+    assert mi.ports == [40004]
+
+
+def test_assign_ports_waits_when_terminating_k8s_pod_exhausts_range(monkeypatch):
+    manager = _manager(port_range="40000-40000")
+    model = new_model(1, "qwen", huggingface_repo_id="Qwen/Qwen2.5-7B-Instruct")
+    mi = _instance(instance_id=2, role=None, cards=1)
+    snapshots = iter([[_terminating_k8s_workload("old-pod-1", [40000])], []])
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations.KubernetesDeployer.is_supported",
+        staticmethod(lambda: True),
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.port_reservations._list_kubernetes_workloads",
+        lambda: next(snapshots),
+    )
+    monkeypatch.setattr("gpustack.worker.serve_manager.time.sleep", lambda _: None)
+
+    manager._assign_ports(mi, model, BackendEnum.VLLM)
+
+    assert mi.port == 40000
+    manager._clientset.model_instances.get.assert_called_once_with(
+        id=2, use_cache=False
     )

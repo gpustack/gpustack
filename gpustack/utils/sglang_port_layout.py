@@ -306,7 +306,9 @@ class SGLangPortLayout:
         # Non-DPA legacy instances publish the connecting port at the tail.
         connecting = band.base if band is not None else published[-1]
         host = instance.worker_ip if self.nnodes > 1 else '127.0.0.1'
-        arguments = ['--dist-init-addr', f'{host}:{connecting}']
+        from gpustack.utils.pd_router_command import router_peer_url_host
+
+        arguments = ['--dist-init-addr', f'{router_peer_url_host(host)}:{connecting}']
         if self.nccl_offset is not None:
             arguments.extend(['--nccl-port', str(connecting + self.nccl_offset)])
         if self.nnodes > 1:
@@ -358,7 +360,12 @@ def sglang_port_layout(
     is_mla: Optional[bool] = None,
 ) -> SGLangPortLayout:
     """Describe native ports; PD connector ports are supplied by the catalog."""
-    engine = role in (None, 'prefill', 'decode') and not is_image_or_video_model(model)
+    engine = role in (
+        None,
+        'encoder',
+        'prefill',
+        'decode',
+    ) and not is_image_or_video_model(model)
     ranks, _, attention = (
         sglang_parallelism(model.backend_parameters) if engine else (1, 1, False)
     )

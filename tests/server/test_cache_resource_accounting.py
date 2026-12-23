@@ -76,13 +76,10 @@ async def test_batch_allocation_reads_cache_claims_once_and_preserves_model_cach
 ):
     models = Allocated(ram=10, vram={0: 20})
 
-    async def model_allocated(worker_id):
-        if worker_id == 3:
-            raise RuntimeError("model allocation unavailable")
-        return models
-
     monkeypatch.setattr(
-        worker_allocated_cache, "_get_model_worker_allocated", model_allocated
+        worker_allocated_cache,
+        "_get_model_workers_allocated",
+        AsyncMock(return_value={1: models, 2: models}),
     )
 
     @asynccontextmanager
@@ -122,6 +119,14 @@ async def test_watch_and_list_share_one_reservation_read(monkeypatch, ram):
         worker_allocated_cache,
         "_get_model_worker_allocated",
         AsyncMock(return_value=Allocated(ram=10, vram={0: 20})),
+    )
+
+    monkeypatch.setattr(
+        worker_allocated_cache,
+        "_get_model_workers_allocated",
+        AsyncMock(
+            return_value={i: Allocated(ram=10, vram={0: 20}) for i in range(1, 201)}
+        ),
     )
 
     @asynccontextmanager
@@ -182,8 +187,8 @@ async def test_instance_service_invalidates_reservations_only_after_successful_w
 ):
     monkeypatch.setattr(
         worker_allocated_cache,
-        "_get_model_worker_allocated",
-        AsyncMock(return_value=Allocated(ram=10, vram={})),
+        "_get_model_workers_allocated",
+        AsyncMock(return_value={i: Allocated(ram=10, vram={}) for i in (1, 2)}),
     )
 
     @asynccontextmanager

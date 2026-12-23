@@ -83,7 +83,12 @@ def compute_workers_allocated(
                 follower = allocated.get(sw.worker_id)
                 if follower is not None and sw.computed_resource_claim:
                     follower.ram += sw.computed_resource_claim.ram or 0
-                    if gpu_type is None or mi.gpu_type == gpu_type:
+                    sw_gpu_type = sw.gpu_type or mi.gpu_type
+                    if (
+                        gpu_type is None
+                        or sw_gpu_type is None
+                        or sw_gpu_type == gpu_type
+                    ):
                         add_vram(follower, sw.computed_resource_claim)
 
     return allocated
@@ -182,17 +187,20 @@ class ResourceView:
         )
 
         if is_unified_memory:
+            # Per-GPU capacity above counts only claims of the requested type,
+            # but VRAM committed on every GPU type draws from the shared memory.
+            committed = allocated if gpu_type is None else self.allocated(worker.id)
             allocatable.ram = max(
                 allocatable.ram
                 - worker.system_reserved.vram
-                - sum(allocated.vram.values()),
+                - sum(committed.vram.values()),
                 0,
             )
 
-            # For UMA, we need to set the gpu memory to the minimum of
-            # the calculated with max allow gpu memory and the allocatable memory.
-            if allocatable.vram:
-                allocatable.vram[0] = min(allocatable.ram, allocatable.vram[0])
+            # UMA GPU memory comes out of shared host memory, so every reported
+            # GPU is capped by what remains of it.
+            for gpu_index, vram in allocatable.vram.items():
+                allocatable.vram[gpu_index] = min(allocatable.ram, vram)
 
         logger.debug(
             f"Worker {worker.name} gpu_type {gpu_type}, "

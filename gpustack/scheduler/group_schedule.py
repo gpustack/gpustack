@@ -24,6 +24,8 @@ scheduled and are skipped.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import logging
 from typing import Dict, List, Optional, Sequence, Tuple, Mapping
 
@@ -41,10 +43,12 @@ from gpustack.schemas.models import (
     get_backend_family,
     Model,
     ModelInstance,
+    RoleNameEnum,
     role_effective_model,
     role_takes_no_accelerator,
 )
 from gpustack.schemas.workers import Worker
+from gpustack.scheduler.port_budget import worker_port_snapshots
 from gpustack.scheduler.group_capacity import (
     GroupCapacity,
     attendant_demands,
@@ -117,6 +121,32 @@ def gather_request(model: Model) -> GatherRequest:
     return GatherRequest()
 
 
+_SUPPRESS_READ_TX_RELEASE: ContextVar[bool] = ContextVar(
+    "gpustack_suppress_read_tx_release", default=False
+)
+
+
+@contextmanager
+def hold_read_transaction():
+    """Prevent nested helpers from committing a caller-owned shared session."""
+    token = _SUPPRESS_READ_TX_RELEASE.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_READ_TX_RELEASE.reset(token)
+
+
+async def end_read_transaction(
+    session: Optional[AsyncSession], *, enabled: bool = True
+) -> None:
+    """End an active read-only transaction before slow I/O or placement search."""
+    if not enabled or _SUPPRESS_READ_TX_RELEASE.get():
+        return
+    in_tx = getattr(session, "in_transaction", None)
+    if callable(in_tx) and in_tx() is True:
+        await session.commit()
+
+
 async def schedule_group(
     session: AsyncSession,
     config: Config,
@@ -167,30 +197,6 @@ async def schedule_group(
     # a host running one has fewer ports for the group — and a group is placed
     # onto cache-bearing hosts on purpose, not by accident.
     cache_instances = await cache_instances_in(session, model.cluster_id)
-    # The same narrowed list the tree was built from. `ClusterFilter` inside
-    # `GroupCapacity` would reach the same verdict, but it would reach it after
-    # the foreign workers have already been counted into the "matched N by
-    # cluster selector" line the refusal now carries — and a capacity function
-    # that measures workers the solver was never offered is one more place for
-    # the two to disagree.
-    resource_view = ResourceView(
-        model_instances, cache_resource_reservations(cache_instances)
-    )
-    capacity = GroupCapacity(
-        config,
-        model,
-        in_cluster,
-        model_instances,
-        cache_instances,
-        resource_view=resource_view,
-        backend_families=backend_families,
-        families_by_owner=families_by_owner,
-    )
-    # One chain, walked from the host upward. Picking which chain to walk used
-    # to be a step here — the layer name was looked up to decide whether the
-    # search followed the network rungs or the accelerator ones — and it is
-    # gone with the second chain: there is one tree, so there is one search.
-    request = gather_request(model)
     # Where this model's files already sit, read once and spent twice: it
     # orders the workers *inside* a domain and it ranks whole placements
     # *between* domains. The two pull the same way, so a placement assembled
@@ -209,6 +215,35 @@ async def schedule_group(
             e,
         )
         warm = set()
+    await end_read_transaction(session)
+    # The same narrowed list the tree was built from. `ClusterFilter` inside
+    # `GroupCapacity` would reach the same verdict, but it would reach it after
+    # the foreign workers have already been counted into the "matched N by
+    # cluster selector" line the refusal now carries — and a capacity function
+    # that measures workers the solver was never offered is one more place for
+    # the two to disagree.
+    resource_view = ResourceView(
+        model_instances, cache_resource_reservations(cache_instances)
+    )
+    port_snapshots = (
+        await worker_port_snapshots(in_cluster) if model.disaggregation else None
+    )
+    capacity = GroupCapacity(
+        config,
+        model,
+        in_cluster,
+        model_instances,
+        cache_instances,
+        resource_view=resource_view,
+        backend_families=backend_families,
+        families_by_owner=families_by_owner,
+        port_snapshots=port_snapshots,
+    )
+    # One chain, walked from the host upward. Picking which chain to walk used
+    # to be a step here — the layer name was looked up to decide whether the
+    # search followed the network rungs or the accelerator ones — and it is
+    # gone with the second chain: there is one tree, so there is one search.
+    request = gather_request(model)
     placement = await solve_group_placement(
         view.root,
         demands,
@@ -218,8 +253,13 @@ async def schedule_group(
         # The router, checked but never assigned here: it is created a pass
         # later by the dependency gate, from peer addresses that do not exist
         # yet. Passing it in is what stops a group being admitted onto hardware
-        # with no room for the one member that answers requests.
-        attendants=[RoleDemand(**d) for d in attendant_demands(model)],
+        # with no room for the one member that answers requests. Conductor
+        # has already been placed and is accounted for by the resource view.
+        attendants=[
+            RoleDemand(**d)
+            for d in attendant_demands(model)
+            if d['role'] != RoleNameEnum.KV_CONDUCTOR
+        ],
         # Rank, not decide: a worker the solver has already found roomier or
         # less loaded wins whatever this says.
         preference={worker_id: 0 for worker_id in warm},
@@ -240,18 +280,6 @@ async def schedule_group(
         reason = getattr(placement, "reason", "The group does not fit.")
         notes = capacity.notes_for(getattr(placement, "role", None))
         return None, [reason] + [f"\n{note}" for note in notes]
-
-    logger.info(
-        "Group %s placed in %s %r (%s)",
-        model.name,
-        placement.layer,
-        placement.domain,
-        # Read off the placement, so the line records what the ranking used
-        # rather than a second evaluation of the same terms. "not ranked" is
-        # itself worth logging: it says one domain fitted and there was
-        # nothing to choose between.
-        placement.score.describe() if placement.score else "not ranked",
-    )
 
     # Step 6's second half. `already` accumulates across roles for the same
     # reason the count does: the second role has to see what the first took, or
@@ -304,6 +332,24 @@ async def schedule_group(
                 )
             )
 
+    if port_snapshots is not None:
+        roles = {row.id: row.role for row in group_instances}
+        error = capacity.check_port_layout(
+            [
+                (roles[instance_id], candidate)
+                for instance_id, candidate in by_instance.items()
+            ]
+        )
+        if error:
+            return None, [error]
+
+    logger.info(
+        "Group %s placed in %s %r (%s)",
+        model.name,
+        placement.layer,
+        placement.domain,
+        placement.score.describe() if placement.score else "not ranked",
+    )
     return by_instance, []
 
 

@@ -18,6 +18,14 @@ from gpustack.server.db import async_session
 
 DEFAULT_MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 ARCHIVE_FORMAT_VERSION = 1
+# Year 3000 sentinel for disabled retries (MySQL DOUBLE compatible)
+_TERMINAL_RETRY_AT = 32503680000.0
+NON_AUTO_RETRYABLE_ERRORS = frozenset(
+    {
+        'archive_scope_budget_exceeded',
+        'archive_payload_too_large',
+    }
+)
 
 
 class BenchmarkPayloadError(RuntimeError):
@@ -266,19 +274,48 @@ class BenchmarkPayloadStore:
             record.retry_at = now + retry_seconds
             return True
 
-    async def fail(self, lease, reason: str, *, retry_seconds: float = 60) -> bool:
+    async def fail(
+        self,
+        lease,
+        reason: str,
+        *,
+        retry_seconds: float | None = 60,
+        retention_days: int | None = None,
+    ) -> bool:
         """Record a writer failure without replacing data or unsealing an archive."""
         async with self.sessions() as session, session.begin():
             record = await locked_payload(session, lease.benchmark_id)
             now = await database_now(session)
-            if not _same_lease(record, lease, now) or not _same_capture(record, lease):
+            if not _same_lease(record, lease, now):
+                return False
+            if retry_seconds is None:
+                if (
+                    record.write_seq != lease.write_seq
+                    or record.repair_requested != lease.repair_requested
+                ):
+                    return False
+            elif not _same_capture(record, lease):
                 return False
             code = (
                 reason if re.fullmatch('[a-z0-9_]{1,128}', reason) else 'capture_failed'
             )
             record.last_error = code
             record.lease_owner, record.lease_until = None, 0
-            record.retry_at = now + retry_seconds
+            if retry_seconds is None:
+                record.retry_at = _TERMINAL_RETRY_AT
+                record.repair_requested = False
+                record.sealed = True
+                if record.payload_sha256:
+                    record.state = 'partial'
+                    record.data_coverage = 'partial'
+                else:
+                    record.state = 'failed'
+                    record.data_coverage = 'none'
+                record.capture_complete = False
+                if retention_days and record.expires_at is None:
+                    record.expires_at = now + retention_days * 86400
+            else:
+                record.retry_at = now + retry_seconds
             return True
 
     async def publish(
@@ -340,12 +377,14 @@ class BenchmarkPayloadStore:
         now = await database_now(session)
         if not _available(record, now) or record.run_id != run_id:
             return False
+        if record.last_error == 'archive_scope_budget_exceeded':
+            return False
         if record.repair_requested:
             return True
         if not record.sealed and not record.last_error:
             return False
         record.repair_requested = record.sealed
-        if not record.sealed:
+        if not record.sealed or record.retry_at >= _TERMINAL_RETRY_AT:
             record.retry_at = 0
         record.last_error = None
         record.lease_owner, record.lease_until = None, 0

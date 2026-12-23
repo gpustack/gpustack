@@ -131,3 +131,4 @@ def test_stop_confirmation_capability_survives_worker_report(initial):
         else WorkerStatusStored.model_validate(fields)
     )
     assert payload.status.supports_router_cpu_recovery
+    assert "frozen_backend_family" in payload.status.pd_execution_features

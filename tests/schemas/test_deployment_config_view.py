@@ -83,6 +83,7 @@ def test_yaml_projections_share_the_configuration_view():
         name="qwen",
         source="huggingface",
         huggingface_repo_id="org/qwen",
+        backend="vLLM",
         roles=[RoleSpec(name="decode", env={}, backend_parameters=[])],
         speculative_config=SpeculativeConfig(enabled=False),
     )

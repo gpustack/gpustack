@@ -1,19 +1,24 @@
 import argparse
 import asyncio
+import gc
 import json
 import logging
 import multiprocessing
 import os
 import sys
-from typing import Any, Dict
+from contextlib import contextmanager
+from typing import Any, Dict, Iterator
+from urllib.parse import urlsplit
 
 import yaml
+from pydantic_settings import EnvSettingsSource
 
 from gpustack.config.config import set_global_config
 from gpustack import envs
 from gpustack.extension import Plugin, iter_plugin_classes, resolve_version_info
 from gpustack.logging import setup_application_logging
 from gpustack.utils.envs import get_gpustack_env, get_gpustack_env_bool
+from gpustack.utils.task import run_asyncio
 from gpustack.worker.worker import Worker
 from gpustack.config import Config
 from gpustack.server.server import Server
@@ -246,10 +251,44 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         ),
     )
     server_group.add_argument(
+        "--usage-ingest-port",
+        type=int,
+        help="Port to bind the gateway usage-ingest service to.",
+        default=get_gpustack_env("USAGE_INGEST_PORT"),
+    )
+    server_group.add_argument(
+        "--usage-ingest-address",
+        type=str,
+        help=(
+            "host:port the gateway sends usage reports to when the ingest "
+            "service runs outside this host, e.g. a Kubernetes Service. Set "
+            "together with --gateway-mode incluster or external; the embedded "
+            "gateway uses the loopback service."
+        ),
+        default=get_gpustack_env("USAGE_INGEST_ADDRESS"),
+    )
+    server_group.add_argument(
+        "--disable-usage-ingest",
+        action=OptionalBoolAction,
+        help=(
+            "Serve gateway usage reports from the API server instead of the "
+            "dedicated usage-ingest service."
+        ),
+        default=get_gpustack_env_bool("DISABLE_USAGE_INGEST"),
+    )
+    server_group.add_argument(
         "--bootstrap-password",
         type=str,
         help="Initial password for the default admin user. Random by default.",
         default=get_gpustack_env("BOOTSTRAP_PASSWORD"),
+    )
+    server_group.add_argument(
+        "--log-stream-timeout-seconds",
+        type=int,
+        help="Total timeout for live log requests in seconds. Defaults to the proxy "
+        "timeout (1800 seconds by default). Use 0 to disable the total timeout; "
+        "idle streams still time out after the proxy timeout.",
+        default=get_gpustack_env("LOG_STREAM_TIMEOUT_SECONDS"),
     )
     server_group.add_argument(
         "--ssl-keyfile",
@@ -276,6 +315,18 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         "this flag is retained for backwards compatibility with existing configurations "
         "and will be removed in a future release.",
         default=get_gpustack_env_bool("FORCE_AUTH_LOCALHOST"),
+    )
+    scheduler_validation_env = get_gpustack_env("SCHEDULER_VALIDATION")
+    server_group.add_argument(
+        "--scheduler-validation",
+        choices=("strict", "warn"),
+        default=(
+            scheduler_validation_env
+            if scheduler_validation_env and scheduler_validation_env.strip()
+            else None
+        ),
+        help="Enforce engine compatibility checks or warn and defer to the engine. "
+        "When unset, honor role and model preferences (strict by default).",
     )
     server_group.add_argument(
         "--disable-update-check",
@@ -379,6 +430,17 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         default=get_gpustack_env("TRACE_QUERY_URL"),
     )
     server_group.add_argument(
+        "--log-query-url",
+        help=(
+            "Loki HTTP base URL for querying exported system logs. "
+            "Set GPUSTACK_LOG_QUERY_AUTHORIZATION for HTTPS authentication."
+        ),
+    )
+    server_group.add_argument(
+        "--log-query-ca-file",
+        help="Custom CA bundle for HTTPS Loki queries.",
+    )
+    server_group.add_argument(
         "--disable-builtin-observability",
         action=OptionalBoolAction,
         help="Disable embedded Grafana and Prometheus services.",
@@ -455,6 +517,13 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         help='Allowlist for the X-Forwarded-Host header behind a reverse proxy. Specify the flag multiple times for multiple hosts. When unset, derived from --server-external-url. If both are unset, it defaults to "*" to trust any host (not recommended unless the server is only reachable via a trusted proxy).',
     )
 
+    server_group.add_argument(
+        "--jwt-token-expire-minutes",
+        type=int,
+        help="Lifetime of a Web UI session token in minutes. Defaults to 120.",
+        default=get_gpustack_env("JWT_TOKEN_EXPIRE_MINUTES"),
+    )
+
     # OIDC settings
     server_group.add_argument(
         "--oidc-issuer",
@@ -479,6 +548,12 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         type=str,
         help="The redirect URI configured in your OIDC application. This must be set to `<server-url>/auth/oidc/callback`.",
         default=get_gpustack_env("OIDC_REDIRECT_URI"),
+    )
+    server_group.add_argument(
+        "--oidc-pkce",
+        action=OptionalBoolAction,
+        help="Enable PKCE with S256 for OIDC login. Disabled by default.",
+        default=get_gpustack_env_bool("OIDC_PKCE"),
     )
     server_group.add_argument(
         "--oidc-skip-userinfo",
@@ -814,7 +889,8 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         "--proxy-mode",
         type=str,
         help="Proxy mode for server accessing model instances: "
-        "direct (server connects directly) or worker (via worker proxy). "
+        "direct (server connects directly), worker (via worker proxy), "
+        "or tunnel (worker dials out to the server; for workers behind firewall/NAT). "
         "Default value is direct for embedded worker, and worker for standalone worker.",
     )
 
@@ -897,6 +973,36 @@ def run(args: argparse.Namespace):
         sys.exit(1)
 
 
+@contextmanager
+def server_gc_threshold() -> Iterator[None]:
+    """Apply an optional generation 2 threshold only in the server process."""
+    value = envs.SERVER_GC_THRESHOLD2
+    if value is None:
+        yield
+        return
+
+    original = gc.get_threshold()
+    try:
+        threshold = int(value)
+        if threshold <= 0:
+            raise ValueError
+        gc.set_threshold(original[0], original[1], threshold)
+    except (ValueError, OverflowError):
+        logger.warning(
+            "GPUSTACK_SERVER_GC_THRESHOLD2 must be a positive integer in range. "
+            "Keeping GC thresholds %s.",
+            original,
+        )
+        yield
+        return
+
+    try:
+        logger.info("Server GC thresholds: %s", gc.get_threshold())
+        yield
+    finally:
+        gc.set_threshold(*original)
+
+
 def run_server(cfg: Config):
     server = Server(
         config=cfg,
@@ -904,7 +1010,8 @@ def run_server(cfg: Config):
     )
 
     try:
-        asyncio.run(server.start())
+        with server_gc_threshold():
+            run_asyncio(server.start())
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     except Exception:
@@ -929,7 +1036,7 @@ def load_config_from_yaml(yaml_file: str) -> Dict[str, Any]:
         return yaml.safe_load(file)
 
 
-def parse_args(args: argparse.Namespace) -> Config:
+def parse_args(args: argparse.Namespace, for_usage_ingest: bool = False) -> Config:
     config_data = {}
     if args.config_file:
         config_data.update(load_config_from_yaml(args.config_file))
@@ -939,6 +1046,24 @@ def parse_args(args: argparse.Namespace) -> Config:
     set_server_options(args, config_data)
     set_worker_options(args, config_data)
     _contribute_plugin_config(args, config_data)
+    if for_usage_ingest:
+        # Config.__init__ resolves the external-auth provider, which for OIDC
+        # fetches the discovery document over the network, and validates the
+        # TLS file settings. The ingest service authenticates reports with the
+        # derived gateway token over plain HTTP: it neither needs the
+        # provider nor should its startup depend on the IdP, and the TLS
+        # files the server mounts are not mounted in its pod.
+        for option in (
+            "oidc_issuer",
+            "saml_idp_server_url",
+            "cas_server_url",
+            "ssl_keyfile",
+            "ssl_certfile",
+            "ssl_ca_certfile",
+        ):
+            # None rather than absent, so an environment-provided value is
+            # overridden too.
+            config_data[option] = None
 
     try:
         cfg = Config(**config_data)
@@ -990,7 +1115,57 @@ def set_common_options(args, config_data: dict):
         set_config_option(args, config_data, option)
 
 
+def _log_query_origin(url: str) -> tuple:
+    try:
+        parsed = urlsplit(url.strip())
+        default_port = 443 if parsed.scheme == "https" else 80
+        return parsed.scheme, parsed.hostname, parsed.port or default_port
+    except (AttributeError, ValueError):
+        raise ValueError("Invalid log_query_url") from None
+
+
+def _set_log_query_options(args: argparse.Namespace, config_data: dict) -> None:
+    # Keep each credential bound to the origin that supplied it. Explicit
+    # empty values override lower-priority settings, including BaseSettings.
+    security = ("log_query_authorization", "log_query_ca_file")
+    fields = ("log_query_url", *security)
+    settings = EnvSettingsSource(Config)
+    env = {
+        key: settings.get_field_value(Config.model_fields[key], key)[0]
+        for key in fields
+    }
+    cli = {key: getattr(args, key, None) for key in fields}
+    resolved = {}
+    credential_urls = {}
+    for source in (config_data, env, cli):
+        url = source.get("log_query_url")
+        if isinstance(url, str) and not url.strip():
+            resolved.update(dict.fromkeys(fields))
+            credential_urls.clear()
+            continue
+        if url is not None:
+            resolved["log_query_url"] = url
+        for key in security:
+            value = source.get(key)
+            if value is not None:
+                resolved[key] = None if value == "" else value
+                credential_urls[key] = resolved.get("log_query_url")
+
+    url = resolved.get("log_query_url")
+    for key, bound_url in credential_urls.items():
+        if (
+            url
+            and bound_url
+            and resolved[key]
+            and url != bound_url
+            and _log_query_origin(url) != _log_query_origin(bound_url)
+        ):
+            raise ValueError(f"Set or clear {key} when changing the Loki origin")
+    config_data.update(resolved)
+
+
 def set_server_options(args, config_data: dict):
+    _set_log_query_options(args, config_data)
     for option in Config.model_fields:
         if option.startswith('benchmark_archive_'):
             set_config_option(args, config_data, option)
@@ -998,15 +1173,21 @@ def set_server_options(args, config_data: dict):
         "metrics_port",
         "database_port",
         "disable_metrics",
+        "usage_ingest_port",
+        "usage_ingest_address",
+        "disable_usage_ingest",
         "database_url",
         "redis_url",
         "disable_worker",
         "enable_worker",
         "bootstrap_password",
+        "jwt_token_expire_minutes",
+        "log_stream_timeout_seconds",
         "ssl_keyfile",
         "ssl_certfile",
         "ssl_ca_certfile",
         "force_auth_localhost",
+        "scheduler_validation",
         "disable_update_check",
         "disable_openapi_docs",
         "update_check_url",
@@ -1028,6 +1209,7 @@ def set_server_options(args, config_data: dict):
         "oidc_client_id",
         "oidc_client_secret",
         "oidc_redirect_uri",
+        "oidc_pkce",
         "external_auth_post_logout_redirect_key",
         "oidc_skip_userinfo",
         "oidc_use_userinfo",

@@ -1,8 +1,11 @@
+import asyncio
 import re
 import logging
 import copy
 import math
+from contextlib import asynccontextmanager
 from urllib.parse import urlparse
+from weakref import WeakValueDictionary
 from dataclasses import dataclass, field as dataclass_field
 from functools import partial
 from typing import (
@@ -16,10 +19,12 @@ from typing import (
     Literal,
     Callable,
     Set,
+    AsyncIterator,
+    Mapping,
 )
 from tenacity import retry, stop_after_attempt, wait_fixed
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from starlette.datastructures import Headers
 from gpustack.config.config import Config
 from gpustack.gateway.plugins import plugin_entry
@@ -44,10 +49,35 @@ from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
     get_ingress_fallback_envoyfilter,
 )
 from gpustack.schemas.models import (
+    BackendEnum,
     Model,
     ModelInstance,
     ModelInstancePublic,
+    ModelInstanceStateEnum,
+    RequestPriorityModeEnum,
+    RoleNameEnum,
+    RoleSpec,
+    get_backend,
+    get_engine_version,
+    get_backend_family,
+    is_image_or_video_model,
+    is_omni_model,
+    role_effective_model,
 )
+from gpustack.utils.command import (
+    flatten_to_argv,
+    safe_split,
+    sglang_low_priority_values_first,
+    BackendSeed,
+    engine_version_schedules_by_priority,
+    _iter_param_pairs,
+    SGLANG_LOW_PRIORITY_VALUES_FIRST_FLAGS,
+    SGLANG_PRIORITY_SCHEDULING_FLAGS,
+    sglang_priority_scheduling_state,
+    VLLM_SCHEDULING_POLICY_FLAGS,
+    vllm_priority_scheduling_state,
+)
+from gpustack.validation.pd.effective import resolve_parameters
 from gpustack.utils.model_instance_workers import (
     ModelInstanceEndpoint,
     get_model_instance_workloads,
@@ -81,8 +111,15 @@ default_mcp_bridge_name = "default"
 gpustack_ai_proxy_name = "gpustack-ai-proxy"
 gpustack_model_mapper_name = "gpustack-model-mapper"
 gpustack_generic_proxy_router_name = "gpustack-model-router"
+# Kinds of the shared gateway objects, used as the identity of their lock.
+# Writers of one object must name it with the same constant, or they take
+# different locks and the object is read-modify-written concurrently again.
+MCP_BRIDGE_KIND = "McpBridge"
+WASM_PLUGIN_KIND = "WasmPlugin"
 model_ingress_prefix = "ai-route-model-"
 model_route_ingress_prefix = "ai-route-route-"
+# Prefix of the EnvoyFilter an LB route carries, ahead of its ingress name.
+lb_envoy_filter_prefix = "gpustack-lb-"
 provider_id_prefix = "provider-"
 model_id_prefix = "model-"
 # AI proxy provider id prefix for self-hosted deployments. One provider per
@@ -156,9 +193,692 @@ class ModelAIProxyGroup:
     # is settled per instance, so a deployment spread over mismatched images
     # has to answer once for all of them.
     native_anthropic_api: bool = False
+    # The inference engine behind the deployment as ai-proxy names it
+    # (``vllm`` / ``sglang``), or None when the deployment does not run
+    # exactly one engine the plugin knows. Resolved by
+    # ``model_ai_proxy_engine``.
+    engine: Optional[str] = None
+    # The engine family ai-proxy should deliver the caller's request priority
+    # to, or None for a deployment it cannot be scheduled by. See
+    # :func:`request_priority_target`.
+    request_priority_target: Optional[str] = None
 
     def provider_id(self) -> str:
         return model_ai_proxy_provider_id(self.model_id)
+
+
+# Built-in backends ai-proxy's ``engine`` setting names. Only the engines the
+# plugin accepts are listed: any other value is reported by the plugin and
+# treated as unset, so rendering one would buy a log line and nothing else.
+_ai_proxy_engines: Dict[str, str] = {
+    BackendEnum.VLLM.value.lower(): "vllm",
+    BackendEnum.SGLANG.value.lower(): "sglang",
+}
+# Roles that front the engine rather than run one: a router or KV conductor
+# carries its own backend, which says nothing about the engine it fronts.
+_ai_proxy_engine_fronting_roles = frozenset(
+    {RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value}
+)
+
+
+def model_ai_proxy_engine(
+    model: Model,
+    backend_families: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """The ai-proxy ``engine`` of a deployment.
+
+    Read from the backend each member *effectively* runs: the deployment's
+    own backend for a role-less deployment, and ``get_backend(model, role)``
+    per non-fronting role otherwise -- a role that names no backend inherits
+    the deployment's, and an unset one is the vLLM default the scheduler
+    places it with. An independent backend answers by the family it declares
+    (``backend_family``), the same resolution the request-priority
+    translation reads, so one that declares itself vLLM or SGLang is
+    translated for like the built-in engine; one whose family cannot be
+    named is no engine the plugin knows. The provider entry is per Model, so
+    the answer has to hold for every instance of it: members that end up on
+    different engines render nothing, as does anything the plugin does not
+    know. The plugin then applies nothing that needs the engine, where a
+    guessed value would normalise payloads to a dialect the engine does not
+    speak.
+
+    Fronting roles (router, KV conductor) are skipped: they carry a backend
+    of their own that says nothing about the engine they front.
+    """
+    families = set()
+    for role in model.roles or []:
+        if role.name not in _ai_proxy_engine_fronting_roles:
+            families.add(_known_backend_family(model, backend_families, role))
+    if not families:
+        families.add(_known_backend_family(model, backend_families))
+    engines = {
+        _ai_proxy_engines.get(family.strip().lower()) if family else None
+        for family in families
+    }
+    if len(engines) != 1:
+        return None
+    (engine,) = engines
+    return engine
+
+
+# What ai-proxy writes for a ``requestPriorityTarget``. The names are the
+# engine families', but what they decide is the direction the engine reads a
+# priority in: ``vllm`` is the form for one that schedules the lower value
+# first -- the priority negated, and a header only vLLM reads -- and
+# ``sglang`` for one that schedules the higher value first. vLLM is always the
+# former and SGLang by default the latter. An SGLang started with its
+# direction inverted reads the former, so it is given that target; the header
+# it carries is one SGLang does not read.
+_LOW_VALUE_FIRST_TARGET = "vllm"
+_HIGH_VALUE_FIRST_TARGET = "sglang"
+
+
+@dataclass(frozen=True)
+class _PriorityEngine:
+    """What the gateway needs to know about one engine family's priority."""
+
+    # What the deployment's own parameters say about priority scheduling in
+    # the family: ``None`` where nothing does, and GPUStack then starts the
+    # engine with it on; ``False`` only where the deployment chose otherwise.
+    state: Callable[..., Optional[bool]]
+    # The parameter that turns it on.
+    parameter: str
+    # What the engine does to a request's priority without that parameter.
+    without: str
+    # The direction that is the family's own.
+    own_mode: RequestPriorityModeEnum
+    # The direction no parameter starts the family on, so none can be asked
+    # for it.
+    unreadable_mode: Optional[RequestPriorityModeEnum]
+    # The parameter that inverts the direction, where the family has one.
+    inverted_by: Optional[str]
+
+
+_PRIORITY_ENGINES = {
+    "vllm": _PriorityEngine(
+        state=vllm_priority_scheduling_state,
+        parameter="--scheduling-policy priority",
+        without="rejects a request that carries a non-zero priority",
+        own_mode=RequestPriorityModeEnum.DECREASE,
+        unreadable_mode=RequestPriorityModeEnum.INCREASE,
+        inverted_by=None,
+    ),
+    "sglang": _PriorityEngine(
+        state=sglang_priority_scheduling_state,
+        parameter="--enable-priority-scheduling",
+        without="drops the priority of a request",
+        own_mode=RequestPriorityModeEnum.INCREASE,
+        unreadable_mode=None,
+        inverted_by="--schedule-low-priority-values-first",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class _Engine:
+    """One engine that finally schedules a deployment's requests.
+
+    ``where`` is the role's name, or the empty string for the deployment's
+    own engine. ``family`` is the family the gateway can translate a
+    priority into -- ``vllm`` or ``sglang``, ``None`` for any other engine.
+    ``spec`` is the model whose parameters the engine is started with, the
+    role's own overrides where it has any. ``parameters`` is what the engine
+    is started with: the backend version's defaults, then the deployment's
+    own, so the last mention of a flag wins as it does for the engine.
+    ``version`` is the engine release where the backend names one, ``None``
+    for an independent backend's own key. ``argv`` is the command the worker
+    seeds the engine with, the deployment's run command or else its backend
+    version's.
+    """
+
+    where: str
+    family: Optional[str]
+    spec: Model
+    parameters: List[str]
+    version: Optional[str]
+    argv: Optional[List[str]]
+
+
+def _scheduling_engines(
+    model: Model,
+    backend_families: Optional[Mapping[str, str]] = None,
+    backend_seeds: Optional[Mapping[Tuple[str, Optional[str]], BackendSeed]] = None,
+) -> List[_Engine]:
+    """The engines that finally schedule ``model``'s requests.
+
+    A disaggregated deployment is entered through its router, which only
+    forwards, so there the prefill and decode roles decide; an ordinary
+    deployment has no engine roles and its own backend decides.
+
+    ``backend_seeds`` maps ``(backend name, version)`` to what that version
+    seeds the engine with, where the caller could load them. The run command
+    seeds either shape of deployment: the worker starts the engine with it
+    where the deployment has no command of its own. The default parameters
+    are the PD plan's to apply -- it resolves them into each role's own
+    words, the plan's defaults before the role's -- where a plain deployment
+    starts on its own parameters and run command alone. Parameters are
+    flattened as ``_flatten_backend_param`` flattens them, so a whole
+    pasted line reads as the token stream the engine gets. Absent, only the
+    deployment's own words are read.
+    """
+    roles = [
+        role
+        for role in model.roles or []
+        if role.name not in (RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value)
+    ]
+    engines = []
+    for role in roles or [None]:
+        spec = role_effective_model(model, role.name) if role is not None else model
+        known = _known_backend_family(model, backend_families, role)
+        family = known.lower() if known else None
+        if family not in _PRIORITY_ENGINES:
+            # No form the gateway could translate a priority into.
+            family = None
+        if family == "vllm" and is_omni_model(spec, known):
+            # Not known to take a priority.
+            family = None
+        if family == "sglang" and is_image_or_video_model(spec):
+            # A diffusion deployment is started on another command path, one
+            # that takes no scheduling flag; it drops the priority.
+            family = None
+        backend = get_backend(model, role)
+        seed = (backend_seeds or {}).get((backend, spec.backend_version))
+        command = spec.run_command or (seed.run_command if seed else None)
+        if role is not None:
+            # The PD plan resolves the backend version's defaults into the
+            # role's own words the way :func:`resolve_parameters` composes
+            # the launch plan the worker starts the role from: a default whose
+            # flag the role re-states or suppresses is dropped, not stacked,
+            # so a role that clears ``--schedule-low-priority-values-first``
+            # (or the scheduling policy) reaches the engine with the option
+            # gone -- higher-first -- rather than under the default the naive
+            # concatenation would have left in front of it. A plain
+            # deployment applies no version defaults and is read on its own
+            # parameters alone.
+            parameters, _ = resolve_parameters(
+                role,
+                model,
+                defaults=list(seed.parameters) if seed else [],
+                default_source="backend_default",
+                required={},
+            )
+        else:
+            parameters = flatten_to_argv(spec.backend_parameters)
+        # The container entrypoint the worker prepends to the arguments
+        # (``_get_configured_entrypoint``): a scheduling flag written there,
+        # or on the plan's frozen role entrypoint, reaches the engine before
+        # the run command and is read in that order.
+        entrypoints = getattr(model, "_frozen_pd_entrypoints", None) or {}
+        if role is not None and role.name in entrypoints:
+            entry = entrypoints.get(role.name) or []
+        else:
+            entry = list(seed.entrypoint) if seed else []
+        argv = [*entry, *(safe_split(command) if command else [])] or None
+        engines.append(
+            _Engine(
+                where=role.name if role is not None else "",
+                family=family,
+                spec=spec,
+                parameters=parameters,
+                version=get_engine_version(model, role),
+                argv=argv,
+            )
+        )
+    return engines
+
+
+def _sglang_engines(engines: List[_Engine], inverted: bool) -> List[_Engine]:
+    """The SGLang engines started with their direction inverted, or without.
+
+    Only SGLang has a parameter that inverts its direction; every other
+    family reads a priority the one way, whatever it was started with.
+    """
+    return [
+        engine
+        for engine in engines
+        if engine.family == "sglang"
+        and sglang_low_priority_values_first(engine.parameters, engine.argv) is inverted
+    ]
+
+
+def _priority_family(engines: List[_Engine]) -> Optional[str]:
+    """The one family every engine belongs to, or ``None``.
+
+    An engine that does not take a priority may reject a request carrying one,
+    so a mixed group gets no translation at all rather than a value that is
+    right for some of its members.
+    """
+    families = {engine.family for engine in engines}
+    if len(families) == 1 and None not in families:
+        return families.pop()
+    return None
+
+
+# The template variables a deployment can reference that always render to a
+# structural scalar -- a path, an integer, an address -- and so can never stand
+# for a scheduling flag however they are written out. Every other placeholder
+# (an environment value like ``{{extra_flags}}``, an option name, an unset
+# name) can expand to arbitrary text, so it is treated as flag-capable.
+_SCALAR_TEMPLATE_VARIABLES = frozenset(
+    {"model_path", "port", "worker_ip", "gpu_count", "gpu_ids"}
+)
+
+
+def _placeholder_is_flag_capable(word: str) -> bool:
+    """Whether a token holds a placeholder that could render to a flag.
+
+    A token whose every placeholder is a known scalar variable -- an address,
+    a path, a count -- cannot introduce a scheduling flag; anything else might,
+    because the engine's boolean flags take no value, so a placeholder written
+    after one is really a bare token that can stand for flags of its own.
+    """
+    for name in re.findall(r"{{\s*([^{}]+?)\s*}}", word or ""):
+        if name.split(".", 1)[0] not in _SCALAR_TEMPLATE_VARIABLES:
+            return True
+    return False
+
+
+def _argv_templated(argv: Optional[List[str]]) -> bool:
+    """Whether the words could change the scheduling policy once rendered.
+
+    The worker renders the run command and the backend parameters alike
+    before the engine sees them. A placeholder is held against the deployment
+    wherever it can name a policy: as an option name, as a scheduling flag's
+    value, or as any flag-capable token -- including one that follows a
+    boolean flag (``--enable-prefix-caching {{flags}}``), which takes no value
+    so the placeholder is really bare. A scalar variable's placeholder
+    (``--host {{worker_ip}}``) names nothing about scheduling and is not held.
+    """
+    flags = (
+        set(VLLM_SCHEDULING_POLICY_FLAGS)
+        | set(SGLANG_PRIORITY_SCHEDULING_FLAGS)
+        | set(SGLANG_LOW_PRIORITY_VALUES_FIRST_FLAGS)
+    )
+    words = argv or []
+    for key, value in _iter_param_pairs(words, tokenized=True):
+        if key in flags and value and _placeholder_is_flag_capable(value):
+            return True
+    return any(_placeholder_is_flag_capable(word) for word in words)
+
+
+def _unknown_policy(engine: _Engine) -> bool:
+    """Whether a placeholder stands where the policy would be read.
+
+    The worker renders backend parameters and the run command alike before
+    the engine sees them, and a ``{{policy}}`` may stand for a policy that
+    turns priority scheduling off. Where nothing else names the policy, the
+    engine's is not known.
+    """
+    return _argv_templated(engine.argv) or _argv_templated(engine.parameters)
+
+
+def _policy_overridable(engine: _Engine) -> bool:
+    """Whether a placeholder could still change a policy that read as set.
+
+    The engine resolves the last mention of its flag, and the worker assembles
+    the run command first and the deployment's own parameters after it, so the
+    last concrete scheduling flag in that combined stream is the policy read. A
+    flag-capable placeholder that comes after it -- a bare token, an option
+    name, or the operand of a boolean flag that took none -- can render to a
+    later flag that wins; one before the concrete flag cannot. A scalar
+    variable's placeholder is never such a threat.
+    """
+    flags = (
+        set(VLLM_SCHEDULING_POLICY_FLAGS)
+        | set(SGLANG_PRIORITY_SCHEDULING_FLAGS)
+        | set(SGLANG_LOW_PRIORITY_VALUES_FIRST_FLAGS)
+    )
+    stream = [*(engine.argv or []), *(engine.parameters or [])]
+    last = -1
+    for index, word in enumerate(stream):
+        name = word.lstrip("-").partition("=")[0]
+        if name in flags and "{{" not in word:
+            last = index
+    if last < 0:
+        # Nothing concrete to override: the policy is unknown, not this
+        # question's to answer. ``_state`` is only True here because the
+        # last scheduling value was readable, so this is the ``None``
+        # branch's concern elsewhere.
+        return False
+    return any(_placeholder_is_flag_capable(word) for word in stream[last + 1 :])
+
+
+def _engine_where(where: str) -> str:
+    """The start of a sentence naming an engine: a role's, or the deployment's."""
+    return f"Role {where} is" if where else "The deployment is"
+
+
+def _priority_mode(model: Model) -> RequestPriorityModeEnum:
+    """The deployment's mode, ``OFF`` for anything that is not one.
+
+    The column is NOT NULL, so this is not a stored spelling: a spec
+    assembled in memory for validation, from a patch and whatever stands in
+    for the stored row, may carry no mode at all.
+    """
+    try:
+        return RequestPriorityModeEnum(getattr(model, "request_priority_mode", None))
+    except ValueError:
+        return RequestPriorityModeEnum.OFF
+
+
+def _state(engine: _Engine) -> Optional[bool]:
+    """What the engine is started with, as far as its command says.
+
+    ``True`` where the deployment turned priority scheduling on, ``False``
+    where it named the parameter another way, ``None`` where it said
+    nothing and GPUStack's own flag is what would turn it on.
+    """
+    kind = _PRIORITY_ENGINES[engine.family]
+    return kind.state(engine.parameters, engine.argv)
+
+
+def _turned_on_everywhere(engines: List[_Engine], family: str) -> bool:
+    """Whether priority scheduling is on, on every engine of ``family``.
+
+    Read off the command the engine is started with: on where it turns it
+    on, off only where it names the parameter and sets it another way, and
+    on again where it says nothing -- GPUStack starts the engine with it on,
+    from the same ``request_priority_mode``; see
+    ``extend_*_priority_scheduling_arguments``.
+    """
+    return all(
+        # On where the deployment turned it on itself AND nothing after that
+        # can take it back off; on where it said nothing only if GPUStack
+        # adds the flag, which it does not for a command still to be
+        # rendered, nor for an engine version from before the flag. An
+        # independent backend is started through the family's launcher and
+        # gets the flag as a built-in one does.
+        #
+        # The ``is True`` branch needs the same placeholder guard as the
+        # ``is None`` one: ``_state`` reads the last flag it can see, and a
+        # trailing bare placeholder -- ``--scheduling-policy priority
+        # {{flags}}`` -- can expand to a later flag of its own that argparse
+        # then wins with. A turned-on read that such a word follows is not
+        # known turned on.
+        (_state(engine) is True and not _policy_overridable(engine))
+        or (
+            _state(engine) is None
+            and not _unknown_policy(engine)
+            and engine_version_schedules_by_priority(family, engine.version)
+        )
+        for engine in engines
+        if engine.family == family
+    )
+
+
+def _engines_before_the_flag(engines: List[_Engine], family: str) -> List[_Engine]:
+    """The engines known to predate their flag, among those GPUStack starts.
+
+    One the deployment left for GPUStack to start on priority scheduling,
+    whatever the mode: the worker adds no flag to such a version, so no
+    priority can be carried into it. A deployment that passed the flag
+    itself is read as it stands, as the engine is started with it.
+    """
+    return [
+        engine
+        for engine in engines
+        if engine.family == family
+        and _state(engine) is None
+        and not engine_version_schedules_by_priority(family, engine.version)
+    ]
+
+
+def _direction_readable(
+    engines: List[_Engine],
+    family: str,
+    mode: RequestPriorityModeEnum,
+) -> bool:
+    """Whether the engines, as started, read a priority the way ``mode`` says.
+
+    Every engine has to: handed one direction, an engine reading the other
+    would put the least urgent caller first. For SGLang the direction is
+    whichever way it was started; a family with no parameter to invert it
+    reads its own way only.
+    """
+    kind = _PRIORITY_ENGINES[family]
+    if mode == kind.unreadable_mode:
+        return False
+    if family != "sglang":
+        return True
+    low_value_first = _sglang_engines(engines, inverted=True)
+    high_value_first = _sglang_engines(engines, inverted=False)
+    if mode == RequestPriorityModeEnum.DECREASE:
+        return bool(low_value_first) and not high_value_first
+    if mode == RequestPriorityModeEnum.AUTO:
+        # AUTO follows whichever way every engine was started, inverted
+        # included; only a mix of the two is not one direction.
+        return bool(low_value_first) != bool(high_value_first)
+    return bool(high_value_first) and not low_value_first
+
+
+def request_priority_target(
+    model: Model,
+    backend_families: Optional[Mapping[str, str]] = None,
+    backend_seeds: Optional[Mapping[Tuple[str, Optional[str]], BackendSeed]] = None,
+) -> Optional[str]:
+    """The ``requestPriorityTarget`` of a deployment, or ``None`` for none.
+
+    Read off ``Model.request_priority_mode``. ``OFF`` has the gateway leave a
+    request's priority alone, so no engine is named and a priority a client
+    put in the request reaches the engine as sent. ``AUTO`` names a target
+    where priority scheduling is on every engine that finally schedules the
+    request -- which, with the mode on, GPUStack itself sees to, unless the
+    deployment set the engine's policy another way -- and follows whichever
+    direction those engines read a priority in. ``INCREASE`` and ``DECREASE``
+    state the direction instead of looking for it, and name a target whatever
+    the parameters say -- that is what they are for.
+
+    A target is named only where every engine belongs to one the gateway can
+    translate for and reads a priority the way the mode says; see
+    :func:`request_priority_problems` for what cannot be saved that way. It
+    is then the direction that decides which, not the family: see the two
+    targets above.
+    """
+    mode = _priority_mode(model)
+    if mode == RequestPriorityModeEnum.OFF:
+        return None
+    engines = _scheduling_engines(model, backend_families, backend_seeds)
+    family = _priority_family(engines)
+    if family is None or not _direction_readable(engines, family, mode):
+        # Cannot be saved this way; see request_priority_problems.
+        return None
+    if _engines_before_the_flag(engines, family):
+        # The worker starts no such engine on priority scheduling, whatever
+        # the mode says; see request_priority_problems.
+        return None
+    if mode == RequestPriorityModeEnum.AUTO and (
+        not _turned_on_everywhere(engines, family)
+        # SGLang's direction is read off the command too, and a placeholder
+        # may stand for the parameter that inverts it; vLLM reads one way
+        # whatever the command says.
+        or any(
+            _unknown_policy(engine) for engine in engines if engine.family == "sglang"
+        )
+    ):
+        return None
+    if family == _LOW_VALUE_FIRST_TARGET or _sglang_engines(engines, inverted=True):
+        return _LOW_VALUE_FIRST_TARGET
+    return _HIGH_VALUE_FIRST_TARGET
+
+
+def request_priority_problems(
+    model: Model,
+    backend_families: Optional[Mapping[str, str]] = None,
+    backend_seeds: Optional[Mapping[Tuple[str, Optional[str]], BackendSeed]] = None,
+) -> List[str]:
+    """Why ``Model.request_priority_mode`` cannot be used as set, if it cannot.
+
+    Empty when it can. A problem is what no engine parameter put right
+    afterwards would make work: an engine the gateway cannot translate for, a
+    direction the family has no parameter to be started on, and an SGLang
+    started the other way round from the direction the mode names. An engine
+    not started with priority scheduling on is the operator's to change
+    later, so that is a warning instead; see :func:`request_priority_warnings`.
+    """
+    mode = _priority_mode(model)
+    if mode == RequestPriorityModeEnum.OFF:
+        return []
+    engines = _scheduling_engines(model, backend_families, backend_seeds)
+    family = _priority_family(engines)
+    if family is None:
+        return [
+            f"request_priority_mode \"{mode.value}\" needs every engine of "
+            "the deployment to be vLLM or SGLang."
+        ]
+    before_the_flag = _engines_before_the_flag(engines, family)
+    if before_the_flag:
+        engine = before_the_flag[0]
+        return [
+            f"{_engine_where(engine.where)} {family} {engine.version}, from before "
+            f"{_PRIORITY_ENGINES[family].parameter}: GPUStack does not start it "
+            "with priority scheduling, so a caller's priority would be "
+            "refused or dropped. Upgrade the engine, or set request_priority_mode "
+            'to "OFF".'
+        ]
+    kind = _PRIORITY_ENGINES[family]
+    if mode == kind.unreadable_mode:
+        urgent = "lower" if family == "vllm" else "higher"
+        return [
+            f"{family} schedules the {urgent} priority value as the more urgent "
+            f"one. Use request_priority_mode \"AUTO\" or "
+            f"\"{kind.own_mode.value}\"."
+        ]
+    upright = _sglang_engines(engines, inverted=False)
+    inverted = _sglang_engines(engines, inverted=True)
+    decrease = RequestPriorityModeEnum.DECREASE.value
+    if mode == RequestPriorityModeEnum.DECREASE and upright:
+        return [
+            f"{_engine_where(upright[0].where)} not started with "
+            f"{kind.inverted_by}, so SGLang schedules the higher priority value "
+            f"first and a \"{decrease}\" priority would put the least urgent "
+            f"caller first. Add the parameter, or use request_priority_mode "
+            f"\"AUTO\" or "
+            f"\"{kind.own_mode.value}\"."
+        ]
+    if upright and inverted:
+        # One direction for the whole group, whatever the mode: handed a
+        # priority read one way by prefill and the other by decode, the least
+        # urgent caller goes first on one of them.
+        return [
+            f"{_engine_where(inverted[0].where)} started with {kind.inverted_by} and "
+            f"{_engine_where(upright[0].where)} not, so the engines read a priority "
+            "in different directions. Start every SGLang engine of the deployment "
+            "the same way."
+        ]
+    if inverted and mode not in (
+        RequestPriorityModeEnum.DECREASE,
+        RequestPriorityModeEnum.AUTO,
+    ):
+        return [
+            f"{_engine_where(inverted[0].where)} started with {kind.inverted_by}, "
+            "which inverts the direction of a priority: only "
+            f'"AUTO" and "{decrease}" read it right. Remove the parameter, '
+            f'or set request_priority_mode to "OFF", "AUTO" or "{decrease}".'
+        ]
+    return []
+
+
+def request_priority_warnings(
+    model: Model,
+    backend_families: Optional[Mapping[str, str]] = None,
+    backend_seeds: Optional[Mapping[Tuple[str, Optional[str]], BackendSeed]] = None,
+) -> List[str]:
+    """What leaves a deployment's priority unscheduled, or refused, though it
+    can be saved.
+
+    An engine the deployment itself started with priority scheduling off -- a
+    vLLM given ``--scheduling-policy fcfs`` -- while the mode is on. GPUStack
+    starts an engine on priority scheduling when the deployment says nothing,
+    and does not override a policy the deployment sets. Under ``AUTO`` the
+    gateway then publishes no priority for the deployment, and a caller's
+    class has no effect there. Under a stated direction it still does -- the
+    mode is the operator's word that the engine takes one -- and the engine
+    does what it does with a priority it was not started for: vLLM refuses
+    the request, SGLang drops the priority. This says which, with the way
+    out of it.
+    """
+    mode = _priority_mode(model)
+    if mode == RequestPriorityModeEnum.OFF:
+        return []
+    engines = _scheduling_engines(model, backend_families, backend_seeds)
+    family = _priority_family(engines)
+    if family is None:
+        # request_priority_problems has that to say.
+        return []
+    kind = _PRIORITY_ENGINES[family]
+    warnings = []
+    for engine in engines:
+        if engine.family != family:
+            continue
+        if not engine_version_schedules_by_priority(family, engine.version):
+            # request_priority_problems has that to say.
+            continue
+        if _state(engine) is None and _unknown_policy(engine):
+            warnings.append(
+                f"{_engine_where(engine.where)} started with a run command or backend "
+                "parameter that has a template placeholder, which may stand for a "
+                + "scheduling policy; "
+                f'under request_priority_mode "{mode.value}" the gateway carries no '
+                "priority into it unless the deployment's backend parameters "
+                f"name {kind.parameter}. Put the parameter there, or set "
+                'request_priority_mode to "OFF".'
+            )
+            continue
+        if _state(engine) is not False:
+            continue
+        if mode == RequestPriorityModeEnum.AUTO:
+            consequence = "the gateway publishes no priority for the deployment"
+        else:
+            consequence = (
+                f"the gateway still hands it the caller's priority, and {family} "
+                f"{kind.without}"
+            )
+        warnings.append(
+            f"{_engine_where(engine.where)} started with its own scheduling parameters, "
+            "which leave priority scheduling off while request_priority_mode is "
+            f'"{mode.value}": {consequence}. GPUStack does not override them. '
+            f"Remove the parameter so GPUStack starts it with {kind.parameter}, "
+            'or set request_priority_mode to "OFF".'
+        )
+    return warnings
+
+
+_priority_warnings_logged: Set[Tuple[Any, str]] = set()
+
+
+def log_request_priority_warnings(
+    model: Model,
+    backend_families: Optional[Mapping[str, str]] = None,
+    backend_seeds: Optional[Mapping[Tuple[str, Optional[str]], BackendSeed]] = None,
+) -> None:
+    """Log :func:`request_priority_warnings`, once per model and message.
+
+    The gateway configuration is rebuilt from the model on every event that
+    touches it, and the same engine would otherwise be reported on each.
+    """
+    for warning in request_priority_warnings(model, backend_families, backend_seeds):
+        key = (model.id, warning)
+        if key in _priority_warnings_logged:
+            continue
+        _priority_warnings_logged.add(key)
+        logger.warning("Model %s: %s", model.name, warning)
+
+
+def _known_backend_family(
+    model: Model,
+    backend_families: Optional[Mapping[str, str]],
+    role: Optional[RoleSpec] = None,
+) -> Optional[str]:
+    """The role's engine family, or ``None`` when it cannot be named.
+
+    An independent backend whose definition was not resolved has no family to
+    answer for. That is one more engine the gateway cannot name, not an
+    error: the caller treats it like any other engine it does not know.
+    """
+    try:
+        return get_backend_family(model, backend_families, role)
+    except ValueError:
+        return None
 
 
 @dataclass
@@ -166,6 +886,7 @@ class RoutePrefix:
     prefixes: List[str]
     support_legacy: bool = False
     additional_versions: Optional[List[str]] = None
+    strip_version: bool = False
 
     def flattened_prefixes(self) -> List[str]:
         versioned_prefixes = ["/v1"]
@@ -177,6 +898,8 @@ class RoutePrefix:
         for versioned_prefix in versioned_prefixes:
             for prefix in self.prefixes:
                 flattened.append(f"{versioned_prefix}{prefix}")
+        if self.strip_version:
+            flattened.extend(self.prefixes)
         return flattened
 
     def regex_prefixes(self) -> List[str]:
@@ -192,6 +915,10 @@ class RoutePrefix:
         /compatible-api/v1/reranks), while characters matched outside the
         groups would be dropped by the /$1$3 substitution.
         """
+        if self.strip_version:
+            return [
+                f"/()(?:v1)?(/)?({prefix.lstrip('/')}.*)" for prefix in self.prefixes
+            ]
         versioned_prefixes = [f"/(v1){'(-openai)?' if self.support_legacy else '()'}"]
         if self.additional_versions:
             versioned_prefixes.extend(
@@ -258,6 +985,9 @@ openai_model_prefixes: List[RoutePrefix] = [
     # optional), so model-name resolution applies, and ai-proxy passes
     # the body and the typed-answers response through untouched.
     RoutePrefix(["/systemone"]),
+    # vLLM serves these helpers at the worker root. strip_version keeps both
+    # the versioned and bare spellings routable and rewrites them to that root.
+    RoutePrefix(["/tokenize", "/detokenize"], strip_version=True),
 ]
 
 anthropic_model_exact: List[RoutePrefix] = [
@@ -835,7 +1565,62 @@ def diff_proxies(
     return need_update, total_list
 
 
-@retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
+# The gateway's embedded apiserver checks resourceVersion on a replace, but
+# not atomically: two replaces carrying the same version that arrive together
+# are both accepted, and the later one drops what the earlier one wrote.
+# Several objects are shared by concurrent reconciles -- every deployment's
+# registries live in one McpBridge, every deployment's ai-proxy entry in one
+# WasmPlugin -- so their read-modify-write is serialized per object here.
+# Each lock belongs to one event loop. Startup publishes on a separate
+# loop before the server loop starts. Writes from other replicas still
+# require an atomic version check in the store. With weak values, the key
+# and its loop reference disappear once the lock is no longer referenced.
+_shared_object_locks: WeakValueDictionary[
+    Tuple[asyncio.AbstractEventLoop, str, str, str], asyncio.Lock
+] = WeakValueDictionary()
+
+# The Kubernetes client has no default deadline. Bound how long one writer
+# may hold the lock. This bounds holding, not waiting: a writer queued behind
+# another one is not dropped while the holder finishes.
+_SHARED_OBJECT_HOLD_TIMEOUT_SECONDS = 15
+
+
+def shared_object_lock(kind: str, namespace: str, name: str) -> asyncio.Lock:
+    """Return the lock serializing read-modify-write of one gateway object."""
+    key = (asyncio.get_running_loop(), kind, namespace, name)
+    lock = _shared_object_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _shared_object_locks[key] = lock
+    return lock
+
+
+@asynccontextmanager
+async def hold_shared_object_lock(
+    kind: str, namespace: str, name: str
+) -> AsyncIterator[None]:
+    """Serialize one read-modify-write of a shared gateway object.
+
+    The deadline covers the time spent holding the lock, not the time spent
+    waiting for it, so a writer queued behind a healthy one is not dropped.
+    A writer that never answers gives up after the deadline and names the
+    object it was writing, so the caller can tell a timeout from a conflict.
+    """
+    lock = shared_object_lock(kind, namespace, name)
+    async with lock:
+        try:
+            async with asyncio.timeout(_SHARED_OBJECT_HOLD_TIMEOUT_SECONDS) as scope:
+                yield
+        except TimeoutError:
+            if scope.expired():
+                raise TimeoutError(
+                    f"Gateway object {kind} {namespace}/{name} did not respond "
+                    f"within {_SHARED_OBJECT_HOLD_TIMEOUT_SECONDS}s"
+                ) from None
+            raise
+
+
+@retry(stop=stop_after_attempt(5), wait=wait_fixed(2), reraise=True)
 async def ensure_mcp_bridge(
     client: NetworkingHigressIoV1Api,
     namespace: str,
@@ -847,57 +1632,64 @@ async def ensure_mcp_bridge(
     to_delete_proxies_prefix: Optional[str] = None,
     to_delete_proxies_names: Optional[List[str]] = None,
 ):
-    existing_bridge = None
-    try:
-        mcpbridge_dict = await client.get_mcpbridge(namespace, mcp_bridge_name)
-        existing_bridge = McpBridge.model_validate(mcpbridge_dict)
-    except ApiException as e:
-        if e.status != 404:
-            raise
-    if existing_bridge is None:
-        mcpbridge_body = McpBridge(
-            metadata={
-                "name": mcp_bridge_name,
-                "namespace": namespace,
-                "labels": managed_labels,
-            },
-            spec=McpBridgeSpec(registries=desired_registries, proxies=desired_proxies),
-        )
-        await client.create_mcpbridge(
-            namespace=namespace,
-            body=mcpbridge_body,
-        )
-        logger.info(f"Created MCP Bridge {mcp_bridge_name} in namespace {namespace}.")
-    else:
-        registry_need_update, registry_list = diff_registries(
-            existing=existing_bridge.spec.registries or [],
-            desired=desired_registries,
-            to_delete_prefix=to_delete_prefix,
-            to_delete_names=to_delete_names,
-        )
-        proxy_need_update = False
-        proxy_list = existing_bridge.spec.proxies or []
-        if desired_proxies is not None:
-            proxy_need_update, proxy_list = diff_proxies(
-                existing=existing_bridge.spec.proxies or [],
-                desired=desired_proxies,
-                to_delete_prefix=to_delete_proxies_prefix,
-                to_delete_names=to_delete_proxies_names,
+    # Merge against the latest snapshot. Lock one attempt so another writer
+    # can make progress during retry backoff.
+    async with hold_shared_object_lock(MCP_BRIDGE_KIND, namespace, mcp_bridge_name):
+        existing_bridge = None
+        try:
+            mcpbridge_dict = await client.get_mcpbridge(namespace, mcp_bridge_name)
+            existing_bridge = McpBridge.model_validate(mcpbridge_dict)
+        except ApiException as e:
+            if e.status != 404:
+                raise
+        if existing_bridge is None:
+            mcpbridge_body = McpBridge(
+                metadata={
+                    "name": mcp_bridge_name,
+                    "namespace": namespace,
+                    "labels": managed_labels,
+                },
+                spec=McpBridgeSpec(
+                    registries=desired_registries, proxies=desired_proxies
+                ),
             )
-
-        if registry_need_update or proxy_need_update:
-            registry_list.sort(key=lambda r: r.name or "")
-            proxy_list.sort(key=lambda r: r.name or "")
-            existing_bridge.spec.registries = registry_list
-            existing_bridge.spec.proxies = proxy_list
-            await client.edit_mcpbridge(
-                name=mcp_bridge_name,
+            await client.create_mcpbridge(
                 namespace=namespace,
-                body=existing_bridge,
+                body=mcpbridge_body,
             )
             logger.info(
-                f"Updated MCP Bridge {mcp_bridge_name} in namespace {namespace}."
+                f"Created MCP Bridge {mcp_bridge_name} in namespace {namespace}."
             )
+        else:
+            registry_need_update, registry_list = diff_registries(
+                existing=existing_bridge.spec.registries or [],
+                desired=desired_registries,
+                to_delete_prefix=to_delete_prefix,
+                to_delete_names=to_delete_names,
+            )
+            proxy_need_update = False
+            proxy_list = existing_bridge.spec.proxies or []
+            if desired_proxies is not None:
+                proxy_need_update, proxy_list = diff_proxies(
+                    existing=existing_bridge.spec.proxies or [],
+                    desired=desired_proxies,
+                    to_delete_prefix=to_delete_proxies_prefix,
+                    to_delete_names=to_delete_proxies_names,
+                )
+
+            if registry_need_update or proxy_need_update:
+                registry_list.sort(key=lambda r: r.name or "")
+                proxy_list.sort(key=lambda r: r.name or "")
+                existing_bridge.spec.registries = registry_list
+                existing_bridge.spec.proxies = proxy_list
+                await client.edit_mcpbridge(
+                    name=mcp_bridge_name,
+                    namespace=namespace,
+                    body=existing_bridge,
+                )
+                logger.info(
+                    f"Updated MCP Bridge {mcp_bridge_name} in namespace {namespace}."
+                )
 
 
 # Higress' spelling of the TLS version enum on an Ingress: dots, not the
@@ -1229,6 +2021,173 @@ def model_instances_registry_list(
     return registries
 
 
+def _is_pending_tunnel_worker(worker: Optional[Worker]) -> bool:
+    return (
+        worker is not None
+        and not maintenance_inference_path_unavailable(worker)
+        and worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL
+        and worker.get_proxy_address() is None
+    )
+
+
+def _pending_tunnel_workload_service_names(
+    model_instance: Union[ModelInstance, ModelInstancePublic],
+    workers: Optional[Dict[int, Worker]],
+) -> Set[str]:
+    endpoint_names: Set[str] = set()
+    has_pending_tunnel = False
+    for endpoint in model_instance_endpoints(model_instance):
+        worker = (workers or {}).get(endpoint.worker_id)
+        owns_endpoint = _owns_endpoint(worker, model_instance, endpoint)
+        if owns_endpoint and maintenance_inference_path_unavailable(worker):
+            continue
+        if owns_endpoint and _is_pending_tunnel_worker(worker):
+            has_pending_tunnel = True
+            endpoint_names.add(f"{endpoint.registry_name}.static")
+            continue
+        registry = model_instance_registry(
+            model_instance, worker=worker, endpoint=endpoint
+        )
+        if registry is None:
+            return set()
+        endpoint_names.add(registry.get_service_name())
+    return endpoint_names if has_pending_tunnel else set()
+
+
+def pending_tunnel_service_names(
+    model_instances: List[Union[ModelInstance, ModelInstancePublic]],
+    workers: Optional[Dict[int, Worker]] = None,
+) -> Set[str]:
+    """Return service names for RUNNING instances on TUNNEL workers whose
+    tunnel proxy address is not yet populated.
+
+    A worker restarting into tunnel mode updates ``proxy_mode`` before its
+    WebSocket tunnel connects and populates ``proxy_address``. Keeping the
+    deployment's static service names in ai-proxy across that window avoids
+    stripping upstream credential injection while routing transitions onto
+    the tunnel proxy.
+    """
+    names: Set[str] = set()
+    for model_instance in model_instances:
+        if model_instance.state != ModelInstanceStateEnum.RUNNING:
+            continue
+        if get_model_instance_workloads(model_instance) is not None:
+            names.update(
+                _pending_tunnel_workload_service_names(model_instance, workers)
+            )
+            continue
+        worker = (workers or {}).get(model_instance.worker_id)
+        if _is_pending_tunnel_worker(worker):
+            names.add(f"{model_instance_prefix(model_instance)}.static")
+    return names
+
+
+def _prospective_model_instance_endpoints(
+    model_instance: Union[ModelInstance, ModelInstancePublic],
+) -> List[ModelInstanceEndpoint]:
+    """Endpoints a managed instance will publish once it is RUNNING.
+
+    Mirrors ``model_instance_endpoints`` without its readiness gate: the
+    identity depends on the manifest's ids and allocated API ports, so it is
+    stable while the generation is still starting.
+    """
+    workloads = get_model_instance_workloads(model_instance)
+    if not workloads:
+        return []
+    component = workloads[0].component
+    if component is not None:
+        if component.kind == "vllm_hybrid":
+            return [
+                ModelInstanceEndpoint(
+                    model_instance.model_id,
+                    model_instance.id,
+                    workload.worker_id,
+                    workload.component.api_port,
+                    component="vllm_hybrid",
+                )
+                for workload in workloads
+                if workload.component is not None
+                and workload.component.api_port is not None
+            ]
+        smg = next(
+            (
+                workload.component
+                for workload in workloads
+                if workload.component is not None
+                and workload.component.kind == "sglang_smg"
+            ),
+            None,
+        )
+        if smg is not None and smg.api_port is not None:
+            return [
+                ModelInstanceEndpoint(
+                    model_instance.model_id,
+                    model_instance.id,
+                    model_instance.worker_id,
+                    smg.api_port,
+                    component="sglang_smg",
+                )
+            ]
+        return []
+    endpoints = []
+    for workload in workloads:
+        for placement in workload.dp_rank_placements:
+            if placement.node_rank == 0 and placement.api_port is not None:
+                endpoints.append(
+                    ModelInstanceEndpoint(
+                        model_instance.model_id,
+                        model_instance.id,
+                        workload.worker_id,
+                        placement.api_port,
+                        dp_rank=placement.dp_rank,
+                    )
+                )
+    return endpoints
+
+
+def _prospective_registry_service_name(
+    endpoint: ModelInstanceEndpoint,
+    workers: Optional[Dict[int, Worker]],
+) -> Optional[str]:
+    """Resolve an endpoint's service name from its worker's proxy identity."""
+    worker = (workers or {}).get(endpoint.worker_id)
+    if worker is None or maintenance_inference_path_unavailable(worker):
+        return None
+    name = endpoint.registry_name
+    if worker.proxy_mode == ModelInstanceProxyModeEnum.WORKER:
+        registry = _worker_reserve_proxy_registry(worker, name)
+        return registry.get_service_name() if registry is not None else None
+    if worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
+        registry = _worker_tunnel_proxy_registry(worker, name)
+        return registry.get_service_name() if registry is not None else None
+    address = worker.advertise_address or worker.ip
+    if not address:
+        return None
+    return f"{name}.{'static' if is_ipaddress(address) else 'dns'}"
+
+
+def prospective_model_instance_service_names(
+    model_instances: List[Union[ModelInstance, ModelInstancePublic]],
+    workers: Optional[Dict[int, Worker]] = None,
+) -> Set[str]:
+    """Service names a managed instance will publish once it is RUNNING.
+
+    ``model_instance_endpoints`` withdraws the whole generation until it is
+    RUNNING and ready, which is the rule ingress destinations need. The
+    service names themselves depend only on the manifest's ids and allocated
+    API ports, so ai-proxy can attach the upstream credential before routing
+    arrives. Legacy instances are left to the registry path, where an address
+    is what makes the name resolvable.
+    """
+    names: Set[str] = set()
+    for model_instance in model_instances:
+        for endpoint in _prospective_model_instance_endpoints(model_instance):
+            name = _prospective_registry_service_name(endpoint, workers)
+            if name is not None:
+                names.add(name)
+    return names
+
+
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
 async def ensure_model_ingress(
     ingress_name: str,
@@ -1346,7 +2305,7 @@ async def ensure_model_ingress(
             )
 
 
-@retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
+@retry(stop=stop_after_attempt(5), wait=wait_fixed(2), reraise=True)
 async def ensure_wasm_plugin(
     api: ExtensionsHigressIoV1Api,
     name: str,
@@ -1354,54 +2313,57 @@ async def ensure_wasm_plugin(
     spec_diff: Callable[[Optional[WasmPluginSpec]], WasmPluginSpec],
     extra_labels: Optional[Dict[str, str]] = None,
 ):
-    labels = copy.deepcopy(managed_labels)
-    if extra_labels:
-        labels.update(extra_labels)
-    current_plugin = None
-    try:
-        data: Dict[str, Any] = await api.get_wasmplugin(namespace=namespace, name=name)
-        current_plugin = WasmPlugin.model_validate(data)
-    except ApiException as e:
-        if e.status == 404:
-            current_plugin = None
-        else:
-            raise
-    current_spec = getattr(current_plugin, 'spec', None)
-    expected = spec_diff(copy.deepcopy(current_spec))
-    if expected is None:
-        # No owner can author this CR's spec (e.g. a capability whose
-        # module is unavailable): an absent CR stays absent rather than
-        # being created with an empty spec.
-        return
-    if current_plugin is None:
-        wasm_plugin_body = WasmPlugin(
-            metadata={
-                "name": name,
-                "namespace": namespace,
-                "labels": labels,
-            },
-            spec=expected,
-        )
-        await api.create_wasmplugin(
-            namespace=namespace,
-            body=wasm_plugin_body,
-        )
-        logger.info(f"Created WasmPlugin {name} in namespace {namespace}.")
-    elif match_labels(current_plugin.metadata.get("labels", {}), labels):
-        current_spec = (
-            current_plugin.spec.model_dump(exclude_none=True)
-            if current_plugin.spec
-            else {}
-        )
-        expected_spec = expected.model_dump(exclude_none=True) if expected else {}
-        if current_spec != expected_spec:
-            current_plugin.spec = expected
-            await api.edit_wasmplugin(
-                namespace=namespace,
-                name=name,
-                body=current_plugin,
+    async with hold_shared_object_lock(WASM_PLUGIN_KIND, namespace, name):
+        labels = copy.deepcopy(managed_labels)
+        if extra_labels:
+            labels.update(extra_labels)
+        current_plugin = None
+        try:
+            data: Dict[str, Any] = await api.get_wasmplugin(
+                namespace=namespace, name=name
             )
-            logger.info(f"Updated WasmPlugin {name} in namespace {namespace}.")
+            current_plugin = WasmPlugin.model_validate(data)
+        except ApiException as e:
+            if e.status == 404:
+                current_plugin = None
+            else:
+                raise
+        current_spec = getattr(current_plugin, 'spec', None)
+        expected = spec_diff(copy.deepcopy(current_spec))
+        if expected is None:
+            # No owner can author this CR's spec (e.g. a capability whose
+            # module is unavailable): an absent CR stays absent rather than
+            # being created with an empty spec.
+            return
+        if current_plugin is None:
+            wasm_plugin_body = WasmPlugin(
+                metadata={
+                    "name": name,
+                    "namespace": namespace,
+                    "labels": labels,
+                },
+                spec=expected,
+            )
+            await api.create_wasmplugin(
+                namespace=namespace,
+                body=wasm_plugin_body,
+            )
+            logger.info(f"Created WasmPlugin {name} in namespace {namespace}.")
+        elif match_labels(current_plugin.metadata.get("labels", {}), labels):
+            current_spec = (
+                current_plugin.spec.model_dump(exclude_none=True)
+                if current_plugin.spec
+                else {}
+            )
+            expected_spec = expected.model_dump(exclude_none=True) if expected else {}
+            if current_spec != expected_spec:
+                current_plugin.spec = expected
+                await api.edit_wasmplugin(
+                    namespace=namespace,
+                    name=name,
+                    body=current_plugin,
+                )
+                logger.info(f"Updated WasmPlugin {name} in namespace {namespace}.")
 
 
 async def cleanup_model_mapper(
@@ -1720,10 +2682,46 @@ async def cleanup_fallback_filters(
                 name=name, namespace=namespace
             )
             logger.info(
-                f"Deleted {reason} fallback filter {name} in namespace {namespace}."
+                f"Deleted {reason} EnvoyFilter {name} in namespace {namespace}."
             )
     except Exception as e:
-        logger.error(f"Error cleaning up {reason} fallback filters: {e}")
+        logger.error(f"Error cleaning up {reason} EnvoyFilters: {e}")
+
+
+async def cleanup_orphaned_fallback_filters(
+    resource_namespace: str,
+    gateway_namespace: str,
+    expected_names: List[str],
+    networking_istio_api: Optional[NetworkingIstioIoV1Alpha3Api] = None,
+    k8s_config: Optional[k8s_client.Configuration] = None,
+):
+    """Prune the route fallback and LB filters no live route owns.
+
+    ``expected_names`` are the ingress names of the live routes. The filters
+    belong in the gateway namespace, the only one where they apply to the
+    gateway workload, so any fallback filter found in a separate resource
+    namespace is an orphan whatever its name.
+    """
+    expected_by_namespace = {gateway_namespace: expected_names}
+    if resource_namespace != gateway_namespace:
+        expected_by_namespace[resource_namespace] = []
+    for namespace, expected in expected_by_namespace.items():
+        await cleanup_fallback_filters(
+            namespace=namespace,
+            expected_names=expected,
+            cleanup_prefix=model_route_ingress_prefix,
+            reason="orphaned",
+            networking_istio_api=networking_istio_api,
+            k8s_config=k8s_config,
+        )
+    await cleanup_fallback_filters(
+        namespace=gateway_namespace,
+        expected_names=[f"{lb_envoy_filter_prefix}{name}" for name in expected_names],
+        cleanup_prefix=f"{lb_envoy_filter_prefix}{model_route_ingress_prefix}",
+        reason="orphaned",
+        networking_istio_api=networking_istio_api,
+        k8s_config=k8s_config,
+    )
 
 
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
@@ -1732,7 +2730,22 @@ async def ensure_fallback_filter(
     ingress_name: str,
     namespace: str,
     networking_istio_api: NetworkingIstioIoV1Alpha3Api,
+    fallback_status_codes: Optional[List[str]] = None,
+    route_name: Optional[str] = None,
 ):
+    """Ensure the per-route fallback redirect EnvoyFilter of the legacy
+    (non-LB) fallback path, named after the route itself.
+
+    An LB route does not use it: its redirect policy rides the LB
+    reconciler's ``gpustack-lb-<route>`` filter, and the fallback plugin
+    calls this with ``DELETED`` to remove the legacy CR (the cleanup matches
+    every managed filter named after the route; the LB filter's prefix keeps
+    it out of that set).
+
+    ``namespace`` is the gateway's: an EnvoyFilter only applies to workloads
+    in its own namespace. ``route_name`` is the Istio route name to match,
+    namespace-qualified when the ingress lives outside the gateway namespace.
+    """
     if event_type == EventType.DELETED:
         await cleanup_fallback_filters(
             namespace=namespace,
@@ -1760,6 +2773,8 @@ async def ensure_fallback_filter(
         extra_req_headers={
             gpustack_fallback_path_header: f'%REQ({gpustack_original_path_header.upper()})%'
         },
+        fallback_status_codes=fallback_status_codes,
+        route_name=route_name,
     )
     if existing_filter is None:
         await networking_istio_api.create_envoyfilter(
@@ -1784,16 +2799,15 @@ async def ensure_fallback_filter(
             )
 
 
-# Anthropic capabilities added on top of the openai provider's own defaults.
-# Keys are the plugin's ``ApiName`` strings and their spelling is load-bearing:
-# ai-proxy matches them verbatim and drops keys it does not recognize without
-# complaining. Declaring them is what stops it converting an inbound
-# /v1/messages; the openai provider keeps its full default set either way,
-# which is why this is a top-up rather than a provider-type swap.
-_ai_proxy_anthropic_capabilities: Dict[str, str] = {
-    "anthropic/v1/messages": "/v1/messages",
-    "anthropic/v1/messages/count_tokens": "/v1/messages/count_tokens",
-}
+# The ai-proxy provider type GPUStack renders for its own model deployments.
+# The plugin ships it from 2.0.3-patched7 (gpustack-higress-plugins 0.6.0);
+# an older plugin treats an unknown type as a config error, so the wasm module
+# and this value move together with the package pin.
+ai_proxy_model_provider_type = "gpustack-model"
+
+# Protocol families the plugin's ``upstreamProtocols`` names.
+_ai_proxy_protocol_openai = "openai"
+_ai_proxy_protocol_anthropic = "anthropic"
 
 
 # Manifest name, which is also the ``gateway_plugin`` key -- the same name
@@ -1824,6 +2838,124 @@ class AiProxyOverride(BaseModel):
     tool_call_validation: Optional[Literal["off", "strict"]] = Field(
         default=None, alias="toolCallValidation"
     )
+
+
+# Headers whose value must never be recorded as a usage tag, whatever an
+# operator lists: the standard carriers of a credential, and GPUStack's own
+# ``X-GPUStack-*`` namespace — the auth token ``token_usage_plugin`` injects,
+# the identity the ext-auth plugin asserts once it has verified a key, and
+# whatever else is added there later. A recorded tag is returned by the
+# audit API and written into exports, so a value that authenticates a caller
+# must not be able to reach either through a configuration entry.
+#
+# An identifier is not refused for being an identifier: the caller's access
+# key is looked up by it and authenticates nothing on its own (the secret
+# key does), so a header that carries only that — Higress's ``X-Mse-Consumer``
+# among them — is attribution like any other.
+#
+# ``x-hi-original-auth`` is refused because it is not an identifier: ai-proxy
+# copies the caller's whole ``Authorization`` value into it so a fallback hop
+# can re-authenticate, and an internal redirect replays the request headers
+# as the previous pass left them, through the whole filter chain again. On
+# that pass the header is on the request before the usage plugin reads it.
+_CREDENTIAL_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "x-hi-original-auth",
+    }
+)
+_GATEWAY_HEADER_PREFIX = "x-gpustack-"
+
+
+class AttributionHeaderSpec(BaseModel):
+    """One ``attributionHeaders[]`` entry: a request header and the tag name
+    its value is stored under. ``attribute`` is optional — absent, the plugin
+    stores the value under the header's own (lower-cased) name, which is
+    what the default does for the user agent.
+
+    A header is read from the request as the caller sent it, so it is
+    attribution the caller controls: it can assert nothing about who they
+    are, and a header that carries a credential is refused here rather than
+    trusted to an operator's judgement.
+    """
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    header: str = Field(min_length=1)
+    # A tag key, so: no whitespace, and it starts with a letter or digit.
+    attribute: Optional[str] = Field(
+        default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+    )
+
+    @model_validator(mode="after")
+    def _refuse_credential_headers(self) -> "AttributionHeaderSpec":
+        # HTTP header names are case-insensitive, so the comparison is too.
+        name = self.header.strip().lower()
+        if name in _CREDENTIAL_HEADERS or name.startswith(_GATEWAY_HEADER_PREFIX):
+            raise ValueError(
+                f"header {self.header!r} carries a credential or is the "
+                "gateway's own; it cannot be recorded as a usage tag"
+            )
+        return self
+
+
+class TokenUsageOverride(BaseModel):
+    """``gateway_plugin["gpustack-token-usage"].config``.
+
+    Shaped like the CR's ``defaultConfig``. ``attribution_headers`` is the
+    list of request headers recorded as tags on every usage-detail row
+    (``user_agent``, an app id, …). A header is read from the request as the
+    caller sent it, so it is attribution the caller controls: a header that
+    carries a credential is refused, not trusted to the operator.
+    """
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    attribution_headers: Optional[List[AttributionHeaderSpec]] = Field(
+        default=None, alias="attributionHeaders"
+    )
+
+
+# Recorded unless the operator replaces the list: the client's user agent
+# is the first question asked of an audit row ("what was calling us"), and
+# unlike an end-user header it asserts nothing about who the caller is. No
+# ``attribute``: the tag is stored under the header's own name, ``user-agent``.
+DEFAULT_ATTRIBUTION_HEADERS = [AttributionHeaderSpec(header="user-agent")]
+
+
+def token_usage_override(cfg: Optional[Config]) -> TokenUsageOverride:
+    entry = plugin_entry("gpustack-token-usage", cfg)
+    if entry is None or not entry.config:
+        return TokenUsageOverride()
+    try:
+        return TokenUsageOverride.model_validate(entry.config)
+    except ValidationError as e:
+        # Each problem with where it is and what is wrong with it: an entry
+        # is refused for more than one reason, and "which field" alone does
+        # not tell an operator what to change.
+        problems = "; ".join(
+            ".".join(str(part) for part in error["loc"]) + ": " + error["msg"]
+            for error in e.errors()
+        )
+        raise ValueError(
+            "Invalid gateway_plugin.gpustack-token-usage.config: " + problems
+        ) from e
+
+
+def attribution_headers(cfg: Optional[Config]) -> List[Dict[str, str]]:
+    """The ``attributionHeaders`` CR value: the operator's list, else the default."""
+    override = token_usage_override(cfg)
+    specs = override.attribution_headers
+    if specs is None:
+        specs = DEFAULT_ATTRIBUTION_HEADERS
+    # An unset ``attribute`` is left out of the CR rather than sent as null:
+    # the plugin then stores under the header's own name, and the rendered
+    # config reads the way an operator would write it.
+    return [spec.model_dump(exclude_none=True) for spec in specs]
 
 
 def ai_proxy_override(cfg: Optional[Config]) -> AiProxyOverride:
@@ -1877,37 +3009,59 @@ def ai_proxy_model_provider_config(
     id: str,
     api_tokens: Optional[List[str]] = None,
     native_anthropic_api: bool = False,
+    engine: Optional[str] = None,
+    request_priority_target: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Build an openai-type provider entry for a self-hosted upstream.
+    """Build the ``gpustack-model`` provider entry for a self-hosted upstream.
 
     ``api_tokens`` makes ai-proxy hold the upstream credential statically:
-    ``apiTokens`` has the highest priority in its openai provider, so the
-    credential no longer has to be injected per request by ``/token-auth``.
-    Left empty, ai-proxy falls back to reading the inbound ``Authorization``
-    header, which is the pre-existing behavior.
+    ``apiTokens`` has the highest priority in the provider, so the credential
+    no longer has to be injected per request by ``/token-auth``. Left empty,
+    ai-proxy falls back to reading the inbound ``Authorization`` header.
 
-    ``native_anthropic_api`` adds the Anthropic surfaces to ``capabilities``.
-    The provider type stays ``openai`` either way: it carries the widest default
-    capability set of any provider and never rejects an API it has no capability
-    for, where the ``vllm`` provider would trade ~20 of those defaults for two
-    and turn every unlisted API into a gateway error. A top-up on ``openai`` is
-    strictly additive; a type swap is not. Decision deployments ride the same
-    entry: ``/v1/systemone`` is a path the plugin does not recognize, and an
-    unrecognized path passes through untouched (headers included) — the model
-    name mapping upstream of ai-proxy already settled the route-name to
-    served-name translation.
+    ``upstreamProtocols`` lists the protocol families the engine serves
+    natively, and is always written: with the field absent the plugin loads
+    both families, and a deployment whose engine has no ``/v1/messages`` route
+    would have its Claude requests passed through to it. An inbound request
+    in a family the entry does not list is translated instead (Claude to
+    OpenAI chat, or the reverse), so ``native_anthropic_api`` adds
+    ``anthropic`` to the list rather than topping up ``capabilities``.
+
+    Decision deployments ride the same entry: ``/v1/systemone`` is in the
+    type's own capability set, and its model mapping is settled upstream of
+    ai-proxy.
+
+    ``engine`` (``vllm`` / ``sglang``) is the key for what follows from the
+    engine itself -- the payload dialect of multimodal embeddings and rerank
+    bodies, and the request-priority direction. Omitted when the deployment
+    does not run a single engine the plugin knows.
+
+    ``request_priority_target`` names the engine the upstream runs, which is
+    what lets ai-proxy turn the caller's request priority into that engine's
+    scheduling input. Omitted, ai-proxy leaves the priority alone.
     """
-    return ai_proxy_types.AIProxyDefaultConfig(
+    dumped = ai_proxy_types.AIProxyDefaultConfig(
         type=ModelProviderTypeEnum.OPENAI,
         id=id,
         apiTokens=api_tokens or None,
-        capabilities=_ai_proxy_anthropic_capabilities if native_anthropic_api else None,
+        upstreamProtocols=(
+            [_ai_proxy_protocol_openai, _ai_proxy_protocol_anthropic]
+            if native_anthropic_api
+            else [_ai_proxy_protocol_openai]
+        ),
+        engine=engine,
+        requestPriorityTarget=request_priority_target,
         failover=ai_proxy_types.FailoverConfig(enabled=False),
         retryOnFailure=ai_proxy_types.EnableState(enabled=False),
         # ``exclude_unset`` keeps the nested configs down to the flags set here,
-        # matching the entries already in the CR; ``apiTokens`` is omitted by
-        # ``exclude_none`` alone.
+        # matching the entries already in the CR; ``apiTokens`` and ``engine``
+        # are omitted by ``exclude_none`` alone.
     ).model_dump(exclude_none=True, exclude_unset=True)
+    # ModelProviderTypeEnum has no value for the plugin's own type: it is the
+    # discriminator of user-created providers, which this is not. Assigned
+    # over the existing key so the entry keeps its key order.
+    dumped["type"] = ai_proxy_model_provider_type
+    return dumped
 
 
 def model_ai_proxy_plugin_spec(
@@ -1933,6 +3087,8 @@ def model_ai_proxy_plugin_spec(
                 provider_id,
                 api_tokens=group.api_tokens,
                 native_anthropic_api=group.native_anthropic_api,
+                engine=group.engine,
+                request_priority_target=group.request_priority_target,
             )
         )
         match_rules.append(
@@ -2069,48 +3225,58 @@ async def cleanup_ai_proxy_config(
     ) -> bool:
         return _match_rule_provider_id(rule) in kept_provider_ids
 
-    try:
-        extensions_api = ExtensionsHigressIoV1Api(k8s_client.ApiClient(k8s_config))
-        ai_proxy_data = await extensions_api.get_wasmplugin(
-            namespace=namespace,
-            name=gpustack_ai_proxy_name,
-        )
-        existing_plugin = WasmPlugin.model_validate(ai_proxy_data)
-        default_config = existing_plugin.spec.defaultConfig or {}
-        current_providers = default_config.get("providers", [])
-        filtered_providers = [
-            p for p in current_providers if p.get("id") and p.get("id") in ids_to_keep
-        ]
-        default_config["providers"] = filtered_providers
-        # The operator's whitelisted settings ride this write too, so removing
-        # one from config.yaml is recycled even if no model event reconciles
-        # the CR afterwards.
-        apply_ai_proxy_override(default_config, cfg)
-        existing_plugin.spec.defaultConfig = default_config
-        filtered_provider_ids = {
-            p.get("id") for p in filtered_providers if p.get("id") is not None
-        }
-        filtered_rules = []
-        for rule in existing_plugin.spec.matchRules or []:
-            if should_keep_rule(rule, filtered_provider_ids):
-                filtered_rules.append(rule)
-            else:
-                logger.info(
-                    f"Removing ai proxy rule with provider "
-                    f"{_match_rule_provider_id(rule)} and ingress {rule.ingress} "
-                    "as its route, deployment or provider no longer exists."
-                )
-        existing_plugin.spec.matchRules = filtered_rules
-        await extensions_api.edit_wasmplugin(
-            namespace=namespace,
-            name=gpustack_ai_proxy_name,
-            body=existing_plugin,
-        )
-    except k8s_client.ApiException as e:
-        logger.error(
-            f"Failed to cleanup gpustack AI proxy wasmplugin {gpustack_ai_proxy_name}: {e}"
-        )
-        raise
+    # The same ai-proxy CR the model, provider and route reconcilers write
+    # through ensure_wasm_plugin, so it takes the same lock: a cleanup that
+    # read the CR before one of those writes and replaced it afterwards would
+    # drop that write.
+    async with hold_shared_object_lock(
+        WASM_PLUGIN_KIND, namespace, gpustack_ai_proxy_name
+    ):
+        try:
+            extensions_api = ExtensionsHigressIoV1Api(k8s_client.ApiClient(k8s_config))
+            ai_proxy_data = await extensions_api.get_wasmplugin(
+                namespace=namespace,
+                name=gpustack_ai_proxy_name,
+            )
+            existing_plugin = WasmPlugin.model_validate(ai_proxy_data)
+            default_config = existing_plugin.spec.defaultConfig or {}
+            current_providers = default_config.get("providers", [])
+            filtered_providers = [
+                p
+                for p in current_providers
+                if p.get("id") and p.get("id") in ids_to_keep
+            ]
+            default_config["providers"] = filtered_providers
+            # The operator's whitelisted settings ride this write too, so removing
+            # one from config.yaml is recycled even if no model event reconciles
+            # the CR afterwards.
+            apply_ai_proxy_override(default_config, cfg)
+            existing_plugin.spec.defaultConfig = default_config
+            filtered_provider_ids = {
+                p.get("id") for p in filtered_providers if p.get("id") is not None
+            }
+            filtered_rules = []
+            for rule in existing_plugin.spec.matchRules or []:
+                if should_keep_rule(rule, filtered_provider_ids):
+                    filtered_rules.append(rule)
+                else:
+                    logger.info(
+                        f"Removing ai proxy rule with provider "
+                        f"{_match_rule_provider_id(rule)} and ingress {rule.ingress} "
+                        "as its route, deployment or provider no longer exists."
+                    )
+            existing_plugin.spec.matchRules = filtered_rules
+            await extensions_api.edit_wasmplugin(
+                namespace=namespace,
+                name=gpustack_ai_proxy_name,
+                body=existing_plugin,
+            )
+        except k8s_client.ApiException as e:
+            logger.error(
+                f"Failed to cleanup gpustack AI proxy wasmplugin "
+                f"{gpustack_ai_proxy_name}: {e}"
+            )
+            raise
 
 
 # Generic-proxy router plugin: defaultConfig.aliasNameMapping is a flat

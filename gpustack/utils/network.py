@@ -7,7 +7,7 @@ import random
 import socket
 import sys
 import time
-from typing import Optional, Set, Tuple, List, Union
+from typing import Any, Optional, Set, Tuple, List, Union
 from urllib.parse import urlparse
 import aiohttp
 import psutil
@@ -15,6 +15,9 @@ from datetime import datetime, timezone
 import ipaddress
 
 import requests
+
+from gpustack.utils.observation import observation_started_at
+from gpustack.utils.url_security import normalize_ip_address
 
 
 def normalize_route_path(path: str) -> str:
@@ -63,6 +66,47 @@ def is_ipaddress(ip_str: str) -> bool:
         return True
     except ValueError:
         return False
+
+
+def format_url_host(host: str) -> str:
+    """
+    Format a host for the authority component of a URL.
+
+    An IPv6 literal is wrapped in brackets so its colons are not mistaken for
+    the port separator. Hostnames, IPv4 addresses and already-bracketed
+    literals are returned unchanged.
+
+    Args:
+        host: A hostname or IP address.
+
+    Returns:
+        The host, ready to be followed by ``:port`` in a URL.
+    """
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return f"[{host}]" if address.version == 6 else host
+
+
+def host_cidr(ip: str) -> str:
+    """
+    Return the single-host CIDR for an address.
+
+    An IPv6 address gets a ``/128`` prefix. Anything else gets ``/32``, the
+    single-host prefix for IPv4.
+
+    Args:
+        ip: The address to describe.
+
+    Returns:
+        The address with its single-host prefix length, e.g. ``10.0.0.1/32``.
+    """
+    try:
+        prefixlen = ipaddress.ip_address(ip).max_prefixlen
+    except ValueError:
+        prefixlen = 32
+    return f"{ip}/{prefixlen}"
 
 
 def _egress_allowlist_parts(
@@ -125,22 +169,24 @@ def egress_disallowed_address(host: str, allowlist: List[str]) -> Optional[str]:
         # gaierror is an OSError; UnicodeError is what a hostname getaddrinfo
         # cannot encode raises before any query. Fail closed either way.
         return EGRESS_HOST_UNRESOLVED
+
     for info in infos:
         address = info[4][0]
-        # A literal IPv6 address may carry a scope id (fe80::1%eth0), which
-        # ipaddress.ip_address rejects.
-        if "%" in address:
-            address = address.split("%", 1)[0]
+        cleaned = address.split("%", 1)[0] if "%" in address else address
         try:
-            ip = ipaddress.ip_address(address)
+            raw_ip = ipaddress.ip_address(cleaned)
+            normalized_ip = normalize_ip_address(address)
         except ValueError:
             return address
-        # Membership across IP versions raises TypeError, and a dual-stack
-        # name resolves to both, so the versions must agree first.
+        candidates = (raw_ip,) if raw_ip == normalized_ip else (raw_ip, normalized_ip)
+        # Check both original and unwrapped IPv4-mapped forms so explicit IPv6
+        # allowlist entries (e.g. ::ffff:192.0.2.1/128) and IPv4 CIDRs both match.
         if not any(
-            ip.version == network.version and ip in network for network in networks
+            cand.version == network.version and cand in network
+            for cand in candidates
+            for network in networks
         ):
-            return address
+            return str(raw_ip)
     return None
 
 
@@ -540,6 +586,7 @@ def is_offline(
     last_update: Optional[datetime],
     timeout_seconds: int,
     now: Optional[datetime] = None,
+    since: Optional[datetime] = None,
 ) -> Tuple[bool, Optional[str]]:
     """
     Check if the last_update time is offline based on the timeout_seconds.
@@ -548,6 +595,10 @@ def is_offline(
         last_update: The last update time (UTC datetime). If None, it means no record.
         timeout_seconds: The threshold in seconds to consider offline.
         now: The current time (UTC datetime), defaults to datetime.now(timezone.utc)
+        since: Age the update from this instant instead when it is older. A
+            server that was not running cannot tell silence from its own
+            downtime, so the caller floors the clock at the moment it started
+            observing. The returned string still describes ``last_update``.
 
     Returns:
         Tuple[bool, Optional[str]]: (Whether offline, last_update readable string)
@@ -561,11 +612,33 @@ def is_offline(
         return True, "unknown"
 
     last_update_ts = int(last_update.timestamp())
+    if since is not None:
+        last_update_ts = max(last_update_ts, int(since.timestamp()))
     now_ts = int(now.timestamp())
 
     is_offline_flag = (now_ts - last_update_ts) > timeout_seconds
     last_update_str = last_update.strftime("%Y-%m-%d %H:%M:%S UTC")
     return is_offline_flag, last_update_str
+
+
+def is_heartbeat_offline(
+    worker: Any,
+    timeout_seconds: int,
+    now: Optional[datetime] = None,
+) -> Tuple[bool, Optional[str]]:
+    """
+    Check whether a worker's last heartbeat is older than ``timeout_seconds``.
+
+    Time before this process started observing the cluster does not count as
+    silence, so a server restart, upgrade or maintenance window does not make
+    every worker look offline. See ``gpustack.utils.observation``.
+    """
+    return is_offline(
+        worker.heartbeat_time,
+        timeout_seconds,
+        now,
+        since=observation_started_at(),
+    )
 
 
 def check_registry_reachable(address: str) -> bool:

@@ -12,18 +12,26 @@ from gpustack.schemas.models import (
     DistributedServerCoordinateModeEnum,
     DistributedServers,
     ModelInstance,
+    ModelInstanceLegacyStop,
     ModelInstancePublic,
     ModelInstanceStateEnum,
     ModelInstanceSubordinateWorker,
     Model,
+    ModelPublic,
+    PDRevisionStatus,
 )
 from gpustack.schemas.principals import PrincipalType
 from gpustack.server.services import ModelInstanceService
 from gpustack.schemas.workers import WorkerStateEnum
 from gpustack.server.bus import Event, EventType
+from gpustack.utils.model_instance_workers import model_instance_metrics_sources
 from gpustack.worker import serve_manager
 from gpustack_runtime.deployer import WorkloadStatusStateEnum
-from tests.utils.model import new_model, new_model_instance
+from tests.utils.model import (
+    new_model,
+    new_model_instance,
+    new_model_instance_workload,
+)
 
 
 @pytest.fixture
@@ -108,6 +116,60 @@ def recovery(monkeypatch, config):
         serve_manager, "get_meta_from_running_instance", lambda *args, **kwargs: {}
     )
     return state
+
+
+@pytest.mark.parametrize("versioned", [False, True])
+def test_started_instance_reports_running_when_model_metadata_changes(
+    recovery, monkeypatch, versioned
+):
+    from gpustack.schemas.models import DisaggregationSpec, PDModeEnum
+
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    instance.distributed_servers = None
+    client = recovery.clients[0]
+    original = client.models.get.return_value
+    base = {
+        **original.model_dump(),
+        "created_at": instance.created_at,
+        "updated_at": instance.updated_at,
+        "meta": {"input_modalities": ["text"]},
+        "disaggregation": (
+            DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL) if versioned else None
+        ),
+    }
+    cached = ModelPublic.model_validate({**base, "pd_revision_status": None})
+    fresh = ModelPublic.model_validate(
+        {
+            **base,
+            "pd_revision_status": (
+                PDRevisionStatus(saved_revision=1) if versioned else None
+            ),
+        }
+    )
+    client.models.get.side_effect = lambda id, use_cache=True: (
+        cached if use_cache else fresh
+    )
+    observed = {"max_model_len": 32768}
+    monkeypatch.setattr(serve_manager, "is_ready", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        serve_manager,
+        "get_meta_from_running_instance",
+        lambda *args, **kwargs: observed,
+    )
+
+    recovery.managers[0].sync_model_instances_state()
+
+    assert recovery.instance.state == ModelInstanceStateEnum.RUNNING
+    client.models.update.assert_called_once()
+    expected = observed if versioned else {"input_modalities": ["text"], **observed}
+    assert client.models.update.call_args.kwargs["model_update"].meta == expected
+    uncached_gets = [
+        call
+        for call in client.models.get.call_args_list
+        if call.kwargs.get("use_cache") is False
+    ]
+    assert len(uncached_gets) == (1 if versioned else 0)
 
 
 def test_cached_role_resolves_family_without_changing_current_recovery_round(
@@ -329,6 +391,302 @@ def test_legacy_group_failure_waits_for_real_stops_then_starts_one_round(
     s.managers[0].sync_model_instances_state()
     assert s.instance.state == ModelInstanceStateEnum.RUNNING
     assert s.instance.restart_count == 1
+
+
+@pytest.mark.parametrize(
+    "subordinate_state",
+    [
+        ModelInstanceStateEnum.PENDING,
+        ModelInstanceStateEnum.SCHEDULED,
+        ModelInstanceStateEnum.DOWNLOADING,
+        ModelInstanceStateEnum.INITIALIZING,
+    ],
+)
+def test_unlaunched_follower_absence_is_not_reported_as_a_failure(
+    recovery, monkeypatch, subordinate_state
+):
+    """A follower waiting for its turn has no workload by design.
+
+    INITIALIZE_LATER launches followers one at a time behind the main worker,
+    so while the instance is already STARTING the followers further down the
+    list have not been launched and own no container yet. INITIALIZING is one of
+    those pre-launch states: the start path has recorded no pid for it yet.
+    Its absence is neither reported as a failure nor left unlaunched.
+    """
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    member = instance.distributed_servers.subordinate_workers[0]
+    member.state = subordinate_state
+    assert member.pid is None
+    recovery.workload = None
+    follower = recovery.managers[1]
+    start = MagicMock()
+    monkeypatch.setattr(follower, "_start_model_instance", start)
+
+    follower.sync_model_instances_state()
+
+    recovery.clients[1].model_instances.update.assert_not_called()
+    start.assert_called_once()
+
+
+def test_launched_follower_with_missing_workload_still_fails(recovery):
+    """Once a launch is recorded, a missing workload is a real failure.
+
+    The pid is that record: the start path writes it as the process is spawned,
+    so a member that has one is past the window where absence is expected.
+    """
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    member = instance.distributed_servers.subordinate_workers[0]
+    member.state = ModelInstanceStateEnum.INITIALIZING
+    member.pid = 4242
+    recovery.workload = None
+
+    recovery.managers[1].sync_model_instances_state()
+
+    recovery.clients[1].model_instances.update.assert_called_once()
+    member = recovery.instance.distributed_servers.subordinate_workers[0]
+    assert member.state == ModelInstanceStateEnum.ERROR
+    assert member.state_message.startswith(serve_manager._WORKLOAD_FAILED_MESSAGE)
+
+
+@pytest.mark.parametrize(
+    "member_state",
+    [
+        ModelInstanceStateEnum.ERROR,
+        ModelInstanceStateEnum.RUNNING,
+        ModelInstanceStateEnum.UNREACHABLE,
+    ],
+)
+def test_absent_follower_in_a_post_launch_state_is_still_a_failure(
+    recovery, member_state
+):
+    """Only a pre-launch state explains a missing workload.
+
+    A member that already ran, or already failed, is not excused by a missing
+    pid: the workload really is gone and the reconciler reports it.
+    """
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    member = instance.distributed_servers.subordinate_workers[0]
+    member.state = member_state
+    member.pid = None
+    recovery.workload = None
+
+    recovery.managers[1].sync_model_instances_state()
+
+    recovery.clients[1].model_instances.update.assert_called_once()
+    assert (
+        recovery.instance.distributed_servers.subordinate_workers[0].state
+        == ModelInstanceStateEnum.ERROR
+    )
+
+
+def test_running_instance_does_not_excuse_an_unlaunched_follower(recovery):
+    """A RUNNING instance has every member RUNNING.
+
+    A member that never launched under it is an inconsistency, and skipping it
+    would leave the row PENDING forever with nothing reporting the problem.
+    """
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.RUNNING
+    instance.distributed_servers.subordinate_workers[0].state = (
+        ModelInstanceStateEnum.INITIALIZING
+    )
+    recovery.workload = None
+
+    recovery.managers[1].sync_model_instances_state()
+
+    recovery.clients[1].model_instances.update.assert_called_once()
+    assert (
+        recovery.instance.distributed_servers.subordinate_workers[0].state
+        == ModelInstanceStateEnum.ERROR
+    )
+
+
+def test_absent_follower_reports_the_absence_instead_of_the_instance(recovery):
+    """A follower that lost its container names itself, not the whole group.
+
+    Writing the shared instance row hides which node owns the problem, and it is
+    that row which then drives every other member to ERROR.
+    """
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    member = instance.distributed_servers.subordinate_workers[0]
+    member.state = ModelInstanceStateEnum.INITIALIZING
+    member.pid = 4242
+    recovery.workload = None
+
+    recovery.managers[1].sync_model_instances_state()
+
+    update = recovery.clients[1].model_instances.update.call_args.kwargs['model_update']
+    assert update.state == ModelInstanceStateEnum.STARTING
+    member = update.distributed_servers.subordinate_workers[0]
+    assert member.state == ModelInstanceStateEnum.ERROR
+    assert member.state_message
+
+
+@pytest.mark.parametrize(
+    "subordinate_state",
+    [
+        ModelInstanceStateEnum.PENDING,
+        ModelInstanceStateEnum.SCHEDULED,
+        ModelInstanceStateEnum.DOWNLOADING,
+        ModelInstanceStateEnum.INITIALIZING,
+    ],
+)
+def test_created_replay_starts_a_member_with_no_recorded_launch(
+    recovery, monkeypatch, subordinate_state
+):
+    """A replay adopts a member that has never recorded a launch.
+
+    The member is launched, not reported as failed, in every pre-launch state,
+    including under the group recovery policy that turns a recovery into an
+    ERROR report.
+    """
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    # Group recovery applies to a built-in engine only, and it is that policy
+    # which turns a recovery into a member ERROR report.
+    instance.backend = BackendEnum.VLLM
+    instance.distributed_servers.group_recovery = True
+    member = instance.distributed_servers.subordinate_workers[0]
+    member.state = subordinate_state
+    member.pid = None
+    recovery.workload = None
+    follower = recovery.managers[1]
+    start = MagicMock()
+    monkeypatch.setattr(follower, "_start_model_instance", start)
+
+    follower._dispatch_model_instance_event(
+        Event(type=EventType.CREATED, data=instance)
+    )
+
+    start.assert_called_once()
+    assert (
+        recovery.instance.distributed_servers.subordinate_workers[0].state
+        == subordinate_state
+    )
+
+
+def test_created_replay_waits_for_the_member_ahead_of_it(recovery, monkeypatch):
+    """Followers launch in list order, so a replay keeps that order too."""
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    ahead = ModelInstanceSubordinateWorker(
+        worker_id=3,
+        worker_name="worker-3",
+        worker_ip="10.0.0.3",
+        state=ModelInstanceStateEnum.INITIALIZING,
+    )
+    instance.distributed_servers.subordinate_workers.insert(0, ahead)
+    instance.distributed_servers.subordinate_workers[1].state = (
+        ModelInstanceStateEnum.PENDING
+    )
+    recovery.workload = None
+    follower = recovery.managers[1]
+    start = MagicMock()
+    monkeypatch.setattr(follower, "_start_model_instance", start)
+
+    follower._dispatch_model_instance_event(
+        Event(type=EventType.CREATED, data=instance)
+    )
+
+    start.assert_not_called()
+
+
+def test_created_replay_leaves_a_launched_follower_alone(recovery, monkeypatch):
+    """The replay only adopts a member that has not recorded a launch."""
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    member = instance.distributed_servers.subordinate_workers[0]
+    member.state = ModelInstanceStateEnum.INITIALIZING
+    member.pid = 4242
+    recovery.workload = None
+    follower = recovery.managers[1]
+    start = MagicMock()
+    monkeypatch.setattr(follower, "_start_model_instance", start)
+
+    follower._dispatch_model_instance_event(
+        Event(type=EventType.CREATED, data=instance)
+    )
+
+    start.assert_not_called()
+
+
+def test_created_replay_leaves_a_failed_instance_to_the_error_path(
+    recovery, monkeypatch
+):
+    """A replay must not start a follower whose instance has already failed."""
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.ERROR
+    instance.distributed_servers.subordinate_workers[0].state = (
+        ModelInstanceStateEnum.PENDING
+    )
+    recovery.workload = None
+    follower = recovery.managers[1]
+    start = MagicMock()
+    monkeypatch.setattr(follower, "_start_model_instance", start)
+
+    follower._dispatch_model_instance_event(
+        Event(type=EventType.CREATED, data=instance)
+    )
+
+    start.assert_not_called()
+    assert instance.id in follower._error_model_instances
+
+
+def test_sync_starts_an_unlaunched_follower_whose_turn_has_come(recovery, monkeypatch):
+    """The reconciler cannot rely on a replay to launch the member.
+
+    A member can miss the UPDATED event announcing its turn while the stream
+    stays up, so an unlaunched member whose predecessors are done is started
+    here instead of being skipped for as long as the instance lives.
+
+    The group-recovery launch gate sits below ``_start_model_instance``, so the
+    start path is left intact here: stubbing it would let a gate that rejects a
+    state ``_awaits_first_launch`` accepts keep the member unlaunched.
+    """
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    instance.backend = BackendEnum.VLLM
+    instance.distributed_servers.group_recovery = True
+    instance.distributed_servers.subordinate_workers[0].state = (
+        ModelInstanceStateEnum.INITIALIZING
+    )
+    recovery.workload = None
+    follower = recovery.managers[1]
+    launch = MagicMock()
+    monkeypatch.setattr(follower, "_launch_model_instance", launch)
+
+    follower.sync_model_instances_state()
+
+    launch.assert_called_once()
+
+
+def test_sync_keeps_waiting_while_a_member_ahead_is_not_ready(recovery, monkeypatch):
+    """A member is not launched ahead of the member before it."""
+    instance = recovery.instance
+    instance.state = ModelInstanceStateEnum.STARTING
+    ahead = ModelInstanceSubordinateWorker(
+        worker_id=3,
+        worker_name="worker-3",
+        worker_ip="10.0.0.3",
+        state=ModelInstanceStateEnum.INITIALIZING,
+    )
+    instance.distributed_servers.subordinate_workers.insert(0, ahead)
+    instance.distributed_servers.subordinate_workers[1].state = (
+        ModelInstanceStateEnum.PENDING
+    )
+    recovery.workload = None
+    follower = recovery.managers[1]
+    start = MagicMock()
+    monkeypatch.setattr(follower, "_start_model_instance", start)
+
+    follower.sync_model_instances_state()
+
+    start.assert_not_called()
+    recovery.clients[1].model_instances.update.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1082,3 +1440,644 @@ def test_failed_recovery_write_does_not_mutate_watch_cache(recovery, subordinate
         recovery.instance.distributed_servers.subordinate_workers[0].state
         == ModelInstanceStateEnum.RUNNING
     )
+
+
+@pytest.fixture
+def legacy_external_recovery(recovery, monkeypatch):
+    """An externally restarted workload using legacy instance reconciliation."""
+    recovery.instance.distributed_servers = None
+    recovery.instance.state = ModelInstanceStateEnum.ERROR
+    recovery.instance.state_message = (
+        "Inference workload stopped serving. (exit code 0)"
+    )
+    recovery.clients[0].models.get.return_value.restart_on_error = False
+    manager = recovery.managers[0]
+    monkeypatch.setattr(manager, "_start_model_instance", MagicMock())
+    monkeypatch.setattr(manager, "_stop_model_instance", MagicMock())
+    yield recovery
+    manager._start_model_instance.assert_not_called()
+    manager._stop_model_instance.assert_not_called()
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["empty", "registered"])
+def test_managed_workload_error_bypasses_legacy_recovery(
+    recovery, monkeypatch, registered
+):
+    state = recovery
+    state.instance.state = ModelInstanceStateEnum.ERROR
+    state.instance.state_message = "Inference workload stopped serving. (exit code 0)"
+    state.instance.distributed_servers = DistributedServers(
+        workloads=[new_model_instance_workload(state="running")] if registered else []
+    )
+    state.clients[0].models.get.return_value.restart_on_error = False
+    before = state.instance.model_copy(deep=True)
+    manager = state.managers[0]
+    managed_sync = MagicMock()
+    monkeypatch.setattr(manager, "_sync_managed_model_instance", managed_sync)
+
+    manager.sync_model_instances_state()
+
+    managed_sync.assert_called_once_with(
+        ModelInstancePublic.model_validate(before.model_dump())
+    )
+    state.get_workload.assert_not_called()
+    state.health.assert_not_called()
+    state.clients[0].model_instances.update.assert_not_called()
+    assert state.instance == before
+
+
+def test_legacy_stop_barrier_takes_priority_over_error_recovery(recovery, monkeypatch):
+    state = recovery
+    state.instance.state = ModelInstanceStateEnum.ERROR
+    state.instance.state_message = "Inference workload stopped serving. (exit code 0)"
+    state.instance.draining_since = datetime.now(timezone.utc)
+    state.instance.distributed_servers = DistributedServers(
+        legacy_stop=ModelInstanceLegacyStop(
+            token="11111111-1111-1111-1111-111111111111",
+            restart_count=state.instance.restart_count or 0,
+            worker_ids=[1],
+            worker_principal_ids={1: None},
+        )
+    )
+    before = state.instance.model_copy(deep=True)
+    manager = state.managers[0]
+    stop = MagicMock()
+    monkeypatch.setattr(manager, "_stop_model_instance", stop)
+
+    manager.sync_model_instances_state()
+
+    stop.assert_called_once_with(
+        ModelInstancePublic.model_validate(before.model_dump())
+    )
+    state.get_workload.assert_not_called()
+    state.health.assert_not_called()
+    state.clients[0].model_instances.update.assert_not_called()
+    assert state.instance == before
+
+
+@pytest.mark.parametrize("backend", list(BackendEnum) + ["community-engine"])
+@pytest.mark.parametrize("restart_on_error", [False, True])
+def test_legacy_external_start_uses_backend_readiness(
+    legacy_external_recovery, backend, restart_on_error
+):
+    state = legacy_external_recovery
+    manager = state.managers[0]
+    model = state.clients[0].models.get.return_value
+    model.backend = backend
+    manager._inference_backend_manager.get_backend_by_name.return_value.backend_name = (
+        backend
+    )
+    model.restart_on_error = restart_on_error
+    queued = state.instance.model_copy(deep=True)
+    manager._error_model_instances[queued.id] = queued
+    manager._restart_backoff_counts[queued.id] = 2
+
+    manager.sync_model_instances_state()
+
+    assert state.instance.state == ModelInstanceStateEnum.RUNNING
+    assert state.instance.state_message == ""
+    assert state.instance.restart_count == queued.restart_count
+    assert queued.id not in manager._error_model_instances
+    assert queued.id not in manager._restart_backoff_counts
+    state.health.assert_called_once()
+
+    # A queued restart must observe that recovery has already completed.
+    state.clients[0].model_instances.update.reset_mock()
+    manager._restart_error_model_instance(queued)
+    state.clients[0].model_instances.update.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [503, None])
+def test_external_start_waits_for_readiness(legacy_external_recovery, status):
+    state = legacy_external_recovery
+    if status is None:
+        state.health.side_effect = httpx.ConnectError("not ready")
+    else:
+        state.health.return_value.status_code = status
+    state.managers[0].sync_model_instances_state()
+    state.health.assert_called_once()
+    assert state.instance.state == ModelInstanceStateEnum.ERROR
+    state.clients[0].model_instances.update.assert_not_called()
+
+    state.health.side_effect = None
+    state.health.return_value.status_code = 200
+    state.managers[0].sync_model_instances_state()
+    assert state.instance.state == ModelInstanceStateEnum.RUNNING
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Inference health check failed.",
+        "Invalid configuration",
+        "Inference server exited or unhealthy.",
+        "Inference server exited or unhealthy. ImagePullBackOff",
+        "OOMKilled",
+        "",
+        None,
+    ],
+)
+def test_external_start_preserves_unclassified_errors(
+    legacy_external_recovery, message
+):
+    state = legacy_external_recovery
+    state.instance.state_message = message
+    state.managers[0].sync_model_instances_state()
+    state.health.assert_not_called()
+    state.clients[0].model_instances.update.assert_not_called()
+
+
+@pytest.mark.parametrize("status", list(WorkloadStatusStateEnum) + [None])
+def test_external_recovery_requires_running_workload(legacy_external_recovery, status):
+    state = legacy_external_recovery
+    state.workload = SimpleNamespace(state=status) if status else None
+    state.managers[0].sync_model_instances_state()
+    assert (state.instance.state == ModelInstanceStateEnum.RUNNING) == (
+        status == WorkloadStatusStateEnum.RUNNING
+    )
+    if status != WorkloadStatusStateEnum.RUNNING:
+        state.health.assert_not_called()
+        state.clients[0].model_instances.update.assert_not_called()
+
+
+def test_external_recovery_retries_after_failed_write(
+    legacy_external_recovery, monkeypatch
+):
+    state = legacy_external_recovery
+    manager = state.managers[0]
+    client = state.clients[0]
+    client.models.get.return_value.restart_on_error = True
+    state.instance.last_restart_time = datetime.now(timezone.utc)
+    queued = state.instance.model_copy(deep=True)
+    manager._error_model_instances[queued.id] = queued
+    manager._restart_backoff_counts[queued.id] = 6
+    observe_running = MagicMock(wraps=manager._restart_tracker.observe_running)
+    monkeypatch.setattr(manager._restart_tracker, "observe_running", observe_running)
+    persist = client.model_instances.update.side_effect
+    client.model_instances.update.side_effect = httpx.ConnectError("write unavailable")
+
+    manager.sync_model_instances_state()
+    client.model_instances.update.assert_called_once()
+    assert manager._restart_backoff_counts[queued.id] == 6
+    assert manager._error_model_instances[queued.id] is queued
+    observe_running.assert_not_called()
+
+    client.model_instances.update.side_effect = persist
+    manager._restart_error_model_instance(queued)
+    assert state.instance.state == ModelInstanceStateEnum.ERROR
+    client.model_instances.update.assert_called_once()
+
+    manager.sync_model_instances_state()
+    assert state.instance.state == ModelInstanceStateEnum.RUNNING
+    assert queued.id not in manager._error_model_instances
+    assert queued.id not in manager._restart_backoff_counts
+    observe_running.assert_called_once_with(queued.id)
+
+
+def test_custom_recovery_without_probe_matches_initial_readiness(
+    legacy_external_recovery,
+):
+    state = legacy_external_recovery
+    state.clients[0].models.get.return_value.backend = BackendEnum.CUSTOM
+    state.managers[0]._inference_backend_manager.get_backend_by_name.return_value = None
+    state.managers[0].sync_model_instances_state()
+    assert state.instance.state == ModelInstanceStateEnum.RUNNING
+    state.health.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "status, message, reason, exit_code, diagnosis, expected_message",
+    [
+        pytest.param(
+            WorkloadStatusStateEnum.INACTIVE,
+            "",
+            "",
+            0,
+            "",
+            "Inference workload stopped serving. (exit code 0)",
+            id="clean-exit",
+        ),
+        pytest.param(
+            WorkloadStatusStateEnum.UNHEALTHY,
+            "",
+            "",
+            None,
+            "",
+            "Inference workload stopped serving.",
+            id="unhealthy-without-exit",
+        ),
+        pytest.param(
+            WorkloadStatusStateEnum.FAILED,
+            "",
+            "OOMKilled",
+            137,
+            "",
+            "Inference workload stopped serving. OOMKilled (exit code 137)",
+            id="exit-reason",
+        ),
+        pytest.param(
+            WorkloadStatusStateEnum.FAILED,
+            "Inference server exited or unhealthy. Engine stopped",
+            "",
+            1,
+            "",
+            "Inference workload stopped serving. Engine stopped (exit code 1)",
+            id="existing-prefix",
+        ),
+        pytest.param(
+            WorkloadStatusStateEnum.FAILED,
+            "CrashLoopBackOff",
+            "Error",
+            1,
+            "\nCUDA out of memory",
+            "Inference workload stopped serving. CrashLoopBackOff (exit code 1)"
+            "\nCUDA out of memory",
+            id="runtime-message-with-log-diagnosis",
+        ),
+    ],
+)
+def test_external_stop_start_round_trip(
+    legacy_external_recovery,
+    monkeypatch,
+    status,
+    message,
+    reason,
+    exit_code,
+    diagnosis,
+    expected_message,
+):
+    state = legacy_external_recovery
+    manager = state.managers[0]
+    state.instance.state = ModelInstanceStateEnum.RUNNING
+    state.instance.state_message = ""
+    state.instance.ports = [8000]
+    monkeypatch.setattr(
+        manager, "_append_log_diagnosis", lambda mi, message: message + diagnosis
+    )
+    state.workload = SimpleNamespace(
+        state=status,
+        state_message=message,
+        exits=(
+            [
+                SimpleNamespace(
+                    name="default",
+                    exit_code=exit_code,
+                    reason=reason,
+                    started_at="2026-01-01T00:00:01Z",
+                )
+            ]
+            if exit_code is not None
+            else []
+        ),
+    )
+
+    manager.sync_model_instances_state()
+    assert state.instance.state == ModelInstanceStateEnum.ERROR
+    assert state.instance.state_message == expected_message
+    state.health.assert_not_called()
+    assert not model_instance_metrics_sources(state.instance)
+
+    state.workload = SimpleNamespace(state=WorkloadStatusStateEnum.RUNNING)
+    state.health.return_value.status_code = 503
+    manager.sync_model_instances_state()
+    assert state.instance.state == ModelInstanceStateEnum.ERROR
+    assert state.instance.state_message == expected_message
+    state.health.assert_called_once()
+    assert not model_instance_metrics_sources(state.instance)
+
+    state.health.return_value.status_code = 200
+    manager.sync_model_instances_state()
+    assert state.instance.state == ModelInstanceStateEnum.RUNNING
+    assert state.instance.state_message == ""
+    assert state.health.call_count == 2
+    assert [
+        (source.kind, source.metrics_port)
+        for source in model_instance_metrics_sources(state.instance)
+    ] == [("legacy", 8000)]
+
+
+@pytest.mark.parametrize(
+    "status, message, exit_, expected_message",
+    [
+        (None, "", None, "Inference server exited or unhealthy."),
+        ("Failed", "", None, "Inference server exited or unhealthy."),
+        (
+            "Failed",
+            "ImagePullBackOff",
+            SimpleNamespace(
+                name="default", reason="ImagePullBackOff", exit_code=None, started_at=""
+            ),
+            "ImagePullBackOff",
+        ),
+        (
+            "Failed",
+            "Allocate failed due to no enough sliced units",
+            None,
+            "Allocate failed due to no enough sliced units",
+        ),
+        (
+            "Inactive",
+            "",
+            SimpleNamespace(
+                name="sidecar",
+                reason="",
+                exit_code=0,
+                started_at="2026-01-01T00:00:01Z",
+            ),
+            "Inference server exited or unhealthy. (exit code 0)",
+        ),
+        pytest.param(
+            "Failed",
+            "",
+            SimpleNamespace(
+                name="default",
+                reason="StartError",
+                exit_code=128,
+                started_at="1970-01-01T00:00:00.000000Z",
+            ),
+            "StartError (exit code 128)",
+            id="containerd-start-error",
+        ),
+        pytest.param(
+            "Unhealthy",
+            "OCI runtime create failed",
+            SimpleNamespace(
+                name="default", reason="Error", exit_code=128, started_at=""
+            ),
+            "OCI runtime create failed (exit code 128)",
+            id="docker-start-failed-with-restart-policy",
+        ),
+        pytest.param(
+            "Failed",
+            "ImagePullBackOff: Back-off pulling image; manifest unknown",
+            SimpleNamespace(
+                name="default",
+                reason="OOMKilled",
+                exit_code=137,
+                started_at="2026-01-01T00:00:01Z",
+            ),
+            "ImagePullBackOff: Back-off pulling image; manifest unknown (exit code 137)",
+            id="image-pull-with-previous-exit",
+        ),
+    ],
+)
+def test_external_start_requires_evidence_of_inference_failure(
+    legacy_external_recovery, status, message, exit_, expected_message
+):
+    state = legacy_external_recovery
+    manager = state.managers[0]
+    state.instance.state = ModelInstanceStateEnum.STARTING
+    state.instance.state_message = ""
+    exits = [exit_] if exit_ else []
+    state.workload = (
+        SimpleNamespace(state=status, state_message=message, exits=exits)
+        if status
+        else None
+    )
+    manager.sync_model_instances_state()
+    assert state.instance.state == ModelInstanceStateEnum.ERROR
+    assert state.instance.state_message == expected_message
+
+    state.clients[0].model_instances.update.reset_mock()
+    state.workload = SimpleNamespace(state=WorkloadStatusStateEnum.RUNNING)
+    manager.sync_model_instances_state()
+    state.health.assert_not_called()
+    state.clients[0].model_instances.update.assert_not_called()
+    assert state.instance.state == ModelInstanceStateEnum.ERROR
+    assert state.instance.state_message == expected_message
+
+
+def test_role_recovery_uses_effective_probe(legacy_external_recovery):
+    from gpustack.schemas.models import RoleSpec
+
+    state = legacy_external_recovery
+    model = state.clients[0].models.get.return_value
+    state.instance.role = "prefill"
+    model.roles = [
+        RoleSpec(
+            name="prefill",
+            backend=BackendEnum.SGLANG,
+            replicas=2,
+            env={"GPUSTACK_MODEL_HEALTH_CHECK_PATH": "/prefill-ready"},
+        )
+    ]
+    state.managers[0].sync_model_instances_state()
+    assert state.health.call_args.args[0].endswith("/prefill-ready")
+    assert state.instance.state == ModelInstanceStateEnum.RUNNING
+
+
+def test_managed_router_recovery_keeps_router_probe(legacy_external_recovery):
+    from tests.worker.test_serve_manager import _group_model
+
+    state = legacy_external_recovery
+    state.instance.role = "router"
+    state.clients[0].models.get.return_value = _group_model()
+    manager = state.managers[0]
+    manager._inference_backend_manager.get_backend_by_name.return_value = None
+    state.health.return_value.status_code = 503
+    manager.sync_model_instances_state()
+    state.health.assert_called_once()
+    assert state.instance.state == ModelInstanceStateEnum.ERROR
+    state.health.return_value.status_code = 200
+    manager.sync_model_instances_state()
+    assert state.instance.state == ModelInstanceStateEnum.RUNNING
+
+
+@pytest.fixture(
+    params=[
+        DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
+        DistributedServerCoordinateModeEnum.RUN_FIRST,
+    ],
+    ids=lambda mode: mode.value,
+)
+def legacy_distributed_external_recovery(recovery, request, monkeypatch):
+    """Legacy distributed coordination without a managed workload manifest."""
+    state = recovery
+    state.instance.distributed_servers.mode = request.param
+    state.instance.state = ModelInstanceStateEnum.ERROR
+    state.instance.state_message = "Inference workload stopped serving. (exit code 0)"
+    state.clients[0].models.get.return_value.restart_on_error = False
+    for manager in state.managers:
+        monkeypatch.setattr(manager, "_start_model_instance", MagicMock())
+        monkeypatch.setattr(manager, "_stop_model_instance", MagicMock())
+    yield state
+    for manager in state.managers:
+        manager._start_model_instance.assert_not_called()
+        manager._stop_model_instance.assert_not_called()
+
+
+def test_propagated_error_recovery_respects_coordinate_mode(
+    legacy_distributed_external_recovery,
+):
+    state = legacy_distributed_external_recovery
+    state.instance.state_message = (
+        "Distributed serving error in subordinate worker 10.0.0.2: "
+        "Inference server exited or unhealthy."
+    )
+    sw = state.instance.distributed_servers.subordinate_workers[0]
+    sw.state = ModelInstanceStateEnum.RUNNING
+    sw.state_message = ""
+    before = state.instance.model_copy(deep=True)
+
+    state.managers[0].sync_model_instances_state()
+
+    if (
+        before.distributed_servers.mode
+        == DistributedServerCoordinateModeEnum.INITIALIZE_LATER
+    ):
+        state.health.assert_called_once()
+        state.clients[0].model_instances.update.assert_called_once()
+        assert state.instance.state == ModelInstanceStateEnum.RUNNING
+        assert state.instance.state_message == ""
+        assert state.instance.distributed_servers == before.distributed_servers
+    else:
+        state.health.assert_not_called()
+        state.clients[0].model_instances.update.assert_not_called()
+        assert state.instance == before
+
+
+def test_errored_legacy_group_waits_for_server_recovery(recovery):
+    instance = recovery.instance
+    instance.backend = BackendEnum.VLLM
+    instance.state = ModelInstanceStateEnum.ERROR
+    instance.state_message = "Inference workload stopped serving. (exit code 0)"
+    servers = instance.distributed_servers
+    servers.group_recovery = True
+    servers.subordinate_workers[0].state = ModelInstanceStateEnum.RUNNING
+    assert servers.legacy_stop is None
+
+    recovery.managers[0].sync_model_instances_state()
+
+    recovery.health.assert_not_called()
+    recovery.clients[0].model_instances.report_workloads.assert_not_called()
+    recovery.clients[0].model_instances.update.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "subordinate_state",
+    [
+        ModelInstanceStateEnum.ERROR,
+        ModelInstanceStateEnum.UNREACHABLE,
+        ModelInstanceStateEnum.PENDING,
+        ModelInstanceStateEnum.STARTING,
+    ],
+)
+def test_external_recovery_waits_for_distributed_dependencies(
+    legacy_distributed_external_recovery, subordinate_state
+):
+    state = legacy_distributed_external_recovery
+    sw = state.instance.distributed_servers.subordinate_workers[0]
+    sw.state = subordinate_state
+    sw.state_message = "subordinate unavailable"
+    before = state.instance.model_copy(deep=True)
+
+    state.managers[0].sync_model_instances_state()
+
+    state.health.assert_not_called()
+    assert state.instance.distributed_servers == before.distributed_servers
+    if subordinate_state == ModelInstanceStateEnum.UNREACHABLE:
+        # Connectivity failure still propagates through the distributed path.
+        assert state.instance.state == ModelInstanceStateEnum.UNREACHABLE
+        assert state.instance.state_message == (
+            "Distributed serving unreachable in subordinate worker "
+            "10.0.0.2: subordinate unavailable."
+        )
+        state.clients[0].model_instances.update.assert_called_once()
+    else:
+        assert state.instance == before
+        state.clients[0].model_instances.update.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [503, None])
+def test_external_error_after_subordinate_recovery_requires_main_readiness(
+    legacy_distributed_external_recovery, status
+):
+    state = legacy_distributed_external_recovery
+    main, subordinate = state.managers
+    error_message = state.instance.state_message
+    restart_count = state.instance.restart_count
+    queued = state.instance.model_copy(deep=True)
+    main._error_model_instances[queued.id] = queued
+
+    # Recover the subordinate before the main sync propagates its old state.
+    subordinate.sync_model_instances_state()
+    assert state.instance.distributed_servers.subordinate_workers[0].state == (
+        ModelInstanceStateEnum.RUNNING
+    )
+    assert state.instance.state == ModelInstanceStateEnum.ERROR
+    assert state.instance.state_message == error_message
+    state.health.assert_not_called()
+    recovered_peers = state.instance.distributed_servers.model_copy(deep=True)
+
+    if status is None:
+        state.health.side_effect = httpx.ConnectError("engine not ready")
+    else:
+        state.health.return_value.status_code = status
+    main.sync_model_instances_state()
+    state.health.assert_called_once()
+    state.clients[0].model_instances.update.assert_not_called()
+    assert state.instance.state == ModelInstanceStateEnum.ERROR
+    assert main._error_model_instances[queued.id] is queued
+
+    state.health.side_effect = None
+    state.health.return_value.status_code = 200
+    main.sync_model_instances_state()
+    assert state.health.call_count == 2
+    state.clients[0].model_instances.update.assert_called_once()
+    assert state.instance.state == ModelInstanceStateEnum.RUNNING
+    assert state.instance.state_message == ""
+    assert state.instance.restart_count == restart_count
+    assert state.instance.distributed_servers == recovered_peers
+    assert queued.id not in main._error_model_instances
+
+
+@pytest.mark.parametrize(
+    "message", ["Inference health check failed.", "Invalid configuration"]
+)
+def test_external_subordinate_recovery_preserves_unrelated_main_error(
+    legacy_distributed_external_recovery, message
+):
+    state = legacy_distributed_external_recovery
+    state.instance.state_message = message
+
+    state.managers[1].sync_model_instances_state()
+    assert state.instance.distributed_servers.subordinate_workers[0].state == (
+        ModelInstanceStateEnum.RUNNING
+    )
+    state.managers[0].sync_model_instances_state()
+
+    assert state.instance.state == ModelInstanceStateEnum.ERROR
+    assert state.instance.state_message == message
+    state.health.assert_not_called()
+    state.clients[0].model_instances.update.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "initial_state", [ModelInstanceStateEnum.UNREACHABLE, ModelInstanceStateEnum.ERROR]
+)
+def test_external_recovery_leaves_unreachable_recovery_on_existing_path(
+    legacy_distributed_external_recovery, initial_state
+):
+    state = legacy_distributed_external_recovery
+    state.instance.state = initial_state
+    main, subordinate = state.managers
+
+    # Main-first ordering propagates UNREACHABLE before the follower recovers.
+    main.sync_model_instances_state()
+    assert state.instance.state == ModelInstanceStateEnum.UNREACHABLE
+    state.health.assert_not_called()
+    subordinate.sync_model_instances_state()
+    assert state.instance.distributed_servers.subordinate_workers[0].state == (
+        ModelInstanceStateEnum.RUNNING
+    )
+    assert state.instance.state == ModelInstanceStateEnum.UNREACHABLE
+
+    state.health.return_value.status_code = 503
+    main.sync_model_instances_state()
+    state.health.assert_called_once()
+    assert state.instance.state == ModelInstanceStateEnum.UNREACHABLE
+    state.health.return_value.status_code = 200
+    main.sync_model_instances_state()
+    assert state.health.call_count == 2
+    assert state.instance.state == ModelInstanceStateEnum.RUNNING
+    assert state.instance.state_message == ""

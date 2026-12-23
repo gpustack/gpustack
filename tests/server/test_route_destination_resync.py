@@ -34,7 +34,7 @@ def _target(id: int):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "changed_fields, should_notify",
+    "changed_fields, changes_unknown, should_notify",
     [
         # The coordinator drops ``changed_fields`` on the wire and
         # ``Event`` defaults it to an empty dict, and the status
@@ -42,14 +42,18 @@ def _target(id: int):
         # controller sees the event -- a bare event (None or empty) must
         # still wake the route or the destination stays pinned to the old
         # member set.
-        (None, True),
-        ({}, True),
-        ({"description": (None, "x")}, False),
-        ({"ready_replicas": (1, 2)}, True),
+        (None, False, True),
+        ({}, False, True),
+        # ``changes_unknown`` is what the bus leaves once it has coalesced
+        # such a bare event with a later fielded one: the surviving delta
+        # is complete for its own fields and says nothing about the rest.
+        ({"description": (None, "x")}, True, True),
+        ({"description": (None, "x")}, False, False),
+        ({"ready_replicas": (1, 2)}, False, True),
     ],
 )
 async def test_bare_model_event_still_notifies_route_targets(
-    changed_fields, should_notify
+    changed_fields, changes_unknown, should_notify
 ):
     model = new_model(MODEL_ID, "base", huggingface_repo_id="repo/base")
 
@@ -72,6 +76,7 @@ async def test_bare_model_event_still_notifies_route_targets(
                 type=EventType.UPDATED,
                 data=model,
                 changed_fields=changed_fields,
+                changes_unknown=changes_unknown,
             ),
         )
 
@@ -109,7 +114,14 @@ async def test_plain_replica_endpoint_notify(changed_fields, should_notify):
     )
 
     notify = AsyncMock()
-    with patch("gpustack.server.controllers.notify_model_route_target", notify):
+    notify_ai_proxy = AsyncMock()
+    with (
+        patch("gpustack.server.controllers.notify_model_route_target", notify),
+        patch(
+            "gpustack.server.controllers.notify_model_ai_proxy_change",
+            notify_ai_proxy,
+        ),
+    ):
         await _notify_model_instance_endpoints(
             session=None,
             model=model,
@@ -121,8 +133,10 @@ async def test_plain_replica_endpoint_notify(changed_fields, should_notify):
         )
 
     assert notify.await_count == (1 if should_notify else 0)
+    assert notify_ai_proxy.await_count == (1 if should_notify else 0)
     if should_notify:
         assert "instance_endpoints" in notify.await_args.kwargs["event"].changed_fields
+        assert notify_ai_proxy.await_args.args[1] == {MODEL_ID}
 
 
 class _NullSession:
@@ -225,6 +239,19 @@ async def test_resync_reconciles_every_live_route():
     assert cleanups["cleanup_ingresses"].await_args.kwargs[
         "expected_names"
     ] == _expected(live.id, created_mid_sweep.id)
-    assert cleanups["cleanup_fallback_filters"].await_count == 1
+    # Fallback and LB filters live in the gateway namespace; no fallback
+    # filter is expected in GPUStack's own.
+    assert {
+        (call.kwargs["namespace"], call.kwargs["cleanup_prefix"]): call.kwargs[
+            "expected_names"
+        ]
+        for call in cleanups["cleanup_fallback_filters"].await_args_list
+    } == {
+        ("higress-system", "ai-route-route-"): _expected(live.id, created_mid_sweep.id),
+        ("gpustack", "ai-route-route-"): [],
+        ("higress-system", "gpustack-lb-ai-route-route-"): [
+            f"gpustack-lb-{name}" for name in _expected(live.id, created_mid_sweep.id)
+        ],
+    }
     assert cleanups["cleanup_model_mapper"].await_count == 1
     assert cleanups["cleanup_generic_proxy_router"].await_count == 1

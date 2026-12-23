@@ -78,7 +78,7 @@ The providers you can pick from are the ones this release carries, plus any an i
 3. In the `Provider Source` drawer, choose one of the three sources:
 
     - `Yaml File`: paste the content into the editor, or click `Import` to load a file into it.
-    - `URL`: fill in `Source URL`. The server fetches it when you save, and again when you click `Update Now`. It must be `http(s)`, must not carry credentials, must point at the file itself rather than at a repository page, and must be UTF-8 and no larger than 4 MB.
+    - `URL`: fill in `Source URL`. The server fetches it when you save, and again when you click `Update Now`. It must be `http(s)`, must not carry credentials, must point at the file itself rather than at a repository page, and must be UTF-8 and no larger than 16 MiB.
     - `Embedded`: go back to the providers this release carries.
 
 4. Click the `Save` button.

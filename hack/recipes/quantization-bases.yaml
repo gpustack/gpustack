@@ -1,0 +1,4 @@
+# Quantized checkpoints whose repository names do not follow a standard suffix.
+# Only link the same weights, never a different release, fine-tune or task.
+amd/gpt-oss-120b-w-mxfp4-a-fp8: openai/gpt-oss-120b
+nvidia/Gemma-4-26B-A4B-NVFP4: Google/gemma-4-26B-A4B-it

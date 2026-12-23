@@ -3,7 +3,15 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from typing import Any, ClassVar, Dict, List, Literal, Optional
-from pydantic import BaseModel
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field as PydanticField,
+    FiniteFloat,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import JSON, Column
 from sqlmodel import Field, ForeignKey, Integer, SQLModel, Text
 from sqlmodel.sql.sqltypes import AutoString
@@ -25,6 +33,37 @@ from gpustack.schemas.benchmark_monitoring import BenchmarkRunSnapshot
 
 DATASET_RANDOM = "Random"
 DATASET_SHAREGPT = "ShareGPT"
+DATASET_IMAGE_TEXT = "SyntheticImageText"
+SYNTHETIC_DATASETS = frozenset({DATASET_RANDOM, DATASET_IMAGE_TEXT})
+MAX_BENCHMARK_IMAGE_PIXELS_PER_REQUEST = 16_777_216
+
+
+class BenchmarkImageDataset(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    image_request_percent: int = PydanticField(strict=True, ge=1, le=100)
+    images_per_request: int = PydanticField(strict=True, ge=1, le=8)
+    width: int = PydanticField(strict=True, ge=1, le=4096)
+    height: int = PydanticField(strict=True, ge=1, le=4096)
+    format: Literal["jpeg", "png"]
+
+    @field_validator("format", mode="before")
+    @classmethod
+    def _normalize_format(cls, value):
+        return value.lower() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _limit_request_pixels(self):
+        if (
+            self.images_per_request * self.width * self.height
+            > MAX_BENCHMARK_IMAGE_PIXELS_PER_REQUEST
+        ):
+            raise ValueError(
+                "Images in a request must total at most "
+                f"{MAX_BENCHMARK_IMAGE_PIXELS_PER_REQUEST} pixels"
+            )
+        return self
+
 
 # Random-dataset seed range. The upper bound stays well below numpy's 2**32 seed
 # ceiling because a multi-stage run derives each stage's seed as base + stage
@@ -32,6 +71,12 @@ DATASET_SHAREGPT = "ShareGPT"
 # the last stages. Keep it in sync with genDatasetSeed() in the UI.
 DATASET_SEED_MIN = 1
 DATASET_SEED_MAX = 2**31 - 1
+
+# Upper bound on the per-point grid a single benchmark may upload. The ramp's own
+# budget is max_points and a manual stage list is user-sized, so this sits far
+# above any real curve — it exists so a malformed upload is rejected at the
+# boundary instead of turning into an unbounded write.
+MAX_BENCHMARK_RESULT_POINTS = 500
 
 
 def generate_dataset_seed() -> int:
@@ -303,8 +348,9 @@ class ModelInstanceSnapshot(ModelInstanceRuntimeInfo):
     run_command: Optional[str] = Field(sa_type=Text, default=None)
     env: Optional[Dict[str, str]] = Field(sa_type=JSON, default=None)
 
-    # Extended KV Cache configuration. Maps to LMCache in vLLM, and to SGLang's
-    # native HiCache (LMCache in shared mode).
+    # Extended KV Cache configuration. Maps to vLLM's CPU offload connector in local
+    # mode (or a cache service in shared mode), and to SGLang's native HiCache
+    # (LMCache in shared mode).
     extended_kv_cache: Optional[ExtendedKVCacheConfig] = Field(
         sa_type=pydantic_column_type(ExtendedKVCacheConfig), default=None
     )
@@ -344,7 +390,9 @@ class BenchmarkDeploymentMetadata:
     labels: dict[str, str]
 
 
-class BenchmarkBase(SQLModel):
+class BenchmarkConfigBase(SQLModel):
+    """Workload settings shared by persisted runs and portable configurations."""
+
     name: str = Field(index=True, unique=True)
     description: Optional[str] = Field(
         sa_type=Text,
@@ -353,11 +401,12 @@ class BenchmarkBase(SQLModel):
     )
 
     profile: Optional[str] = Field(default="Custom")
-    dataset_name: Optional[str] = Field(
-        default=None
-    )  # type selector / denormalized name: Random / ShareGPT
+    dataset_name: Optional[str] = Field(default=None)
     dataset_input_tokens: Optional[int] = Field(default=None)
     dataset_output_tokens: Optional[int] = Field(default=None)
+    dataset_image: Optional[BenchmarkImageDataset] = Field(
+        sa_type=pydantic_column_type(BenchmarkImageDataset), default=None
+    )
     # The seed actually used by this run — the single source of truth. Normally
     # filled by the client (the UI shows the value before submit); left None it
     # is generated server-side at creation, then frozen (a benchmark runs once).
@@ -383,7 +432,6 @@ class BenchmarkBase(SQLModel):
     dataset_output_min: Optional[int] = Field(default=None)
     dataset_output_max: Optional[int] = Field(default=None)
 
-    cluster_id: int = Field(default=None)
     # What the load is aimed at. A column rather than a derivation: it is part
     # of the configuration a clone or an export has to carry, and two runs of
     # one model in different modes are not comparable, so the report has to be
@@ -398,11 +446,6 @@ class BenchmarkBase(SQLModel):
     target_mode: BenchmarkTargetModeEnum = Field(
         default=BenchmarkTargetModeEnum.INSTANCE, sa_type=AutoString
     )
-    model_id: Optional[int] = Field(default=None)
-    model_name: Optional[str] = Field(
-        default=None
-    )  # denormalized field for easier query
-    model_instance_name: str
 
     request_rate: int = Field(default=10)  # requests per second
     total_requests: Optional[int] = Field(
@@ -492,10 +535,54 @@ class BenchmarkBase(SQLModel):
     max_error_rate: Optional[float] = Field(default=None)
     stop_on_saturation: Optional[bool] = Field(default=None)
 
-    # Server-derived from the target model instance on create (see
-    # validate_and_mutate_benchmark_in), so a client-supplied value is overwritten
-    # rather than honored. Kept here because the column is part of the config the
-    # export/clone round-trip carries.
+    # Custom environment variables passed to the benchmark container (e.g.
+    # PYPI_PACKAGES_INSTALL, PIP_INDEX_URL, GUIDELLM__*).
+    env: Optional[Dict[str, str]] = Field(sa_type=JSON, default=None)
+
+
+class BenchmarkTargetReference(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_name: Optional[str] = None
+    model_instance_name: Optional[str] = None
+    route_name: Optional[str] = None
+
+
+class BenchmarkConfig(BenchmarkConfigBase):
+    """Source names are hints for the caller, never a destination selection."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: Optional[BenchmarkTargetReference] = None
+
+
+class BenchmarkImportTarget(BenchmarkTargetReference):
+    """IDs, if supplied, refer only to the destination server."""
+
+    model_id: Optional[int] = None
+    cluster_id: Optional[int] = None
+
+
+class BenchmarkImport(BenchmarkConfig):
+    target: BenchmarkImportTarget
+
+    def to_create(self) -> "BenchmarkCreate":
+        fields = self.model_dump(exclude={"source", "target"}, exclude_unset=True)
+        # An explicit seed without a random flag is pinned on ordinary create.
+        if (
+            fields.get("dataset_seed_random")
+            and self.dataset_name in SYNTHETIC_DATASETS
+        ):
+            fields.pop("dataset_seed", None)
+        return BenchmarkCreate(**fields, **self.target.model_dump(exclude_none=True))
+
+
+class BenchmarkBase(BenchmarkConfigBase):
+    cluster_id: int = Field(default=None)
+    model_id: Optional[int] = Field(default=None)
+    model_name: Optional[str] = Field(default=None)
+    model_instance_name: str
+    # Server-derived from the target model instance on create.
     worker_id: Optional[int] = Field(default=None)
 
     def get_deployment_metadata(
@@ -504,14 +591,18 @@ class BenchmarkBase(SQLModel):
         """
         Get the deployment metadata for the benchmark.
         """
+        labels = {
+            "benchmark-name": self.name,
+            "model-instance-name": self.model_instance_name or "",
+            "type": "benchmark",
+        }
+        run_id = getattr(self, "run_id", None)
+        if run_id:
+            labels["benchmark-run-id"] = run_id
 
         return BenchmarkDeploymentMetadata(
             name=self.name,
-            labels={
-                "benchmark-name": self.name,
-                "model-instance-name": self.model_instance_name or "",
-                "type": "benchmark",
-            },
+            labels=labels,
         )
 
 
@@ -728,6 +819,44 @@ class BenchmarkResult(BenchmarkResultBase, BaseModelMixin, table=True):
     __tablename__ = 'benchmark_results'
 
 
+class BenchmarkRequestModalityStats(BaseModel):
+    """A stage's observations of requests sent with a shared time denominator."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_total: Optional[int] = PydanticField(default=None, strict=True, ge=0)
+    request_successful: Optional[int] = PydanticField(default=None, strict=True, ge=0)
+    request_errored: Optional[int] = PydanticField(default=None, strict=True, ge=0)
+    request_incomplete: Optional[int] = PydanticField(default=None, strict=True, ge=0)
+    requests_per_second_mean: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    time_to_first_token_mean: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    time_to_first_token_p50: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    time_to_first_token_p95: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    time_to_first_token_p99: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    request_latency_mean: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    request_latency_p50: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    request_latency_p95: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    request_latency_p99: Optional[FiniteFloat] = PydanticField(default=None, ge=0)
+    image_count: Optional[int] = PydanticField(default=None, strict=True, ge=0)
+    image_pixels: Optional[int] = PydanticField(default=None, strict=True, ge=0)
+    image_bytes: Optional[int] = PydanticField(default=None, strict=True, ge=0)
+
+
+class BenchmarkImageWorkload(BaseModel):
+    """The image generator and seed used for this measured point."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    generator_version: str = PydanticField(min_length=1, max_length=64)
+    seed: int = PydanticField(strict=True, ge=0, le=2**32 - 1)
+
+
+BenchmarkRequestModalities = Dict[
+    Literal["image", "text"], BenchmarkRequestModalityStats
+]
+_MODALITY_STATS = TypeAdapter(BenchmarkRequestModalities)
+
+
 class BenchmarkResultCreate(BenchmarkResultGrid):
     """
     The write contract for one uploaded point.
@@ -740,6 +869,23 @@ class BenchmarkResultCreate(BenchmarkResultGrid):
     """
 
     raw_metrics: Optional[Dict[str, Any]] = None
+
+    @field_validator("raw_metrics")
+    @classmethod
+    def _validate_request_modalities(cls, metrics):
+        if metrics is not None and metrics.get("request_modalities") is not None:
+            classes = _MODALITY_STATS.validate_python(metrics["request_modalities"])
+            metrics = {
+                **metrics,
+                "request_modalities": {
+                    name: stats.model_dump(exclude_unset=True)
+                    for name, stats in classes.items()
+                },
+            }
+        if metrics is not None and metrics.get("image_workload") is not None:
+            workload = BenchmarkImageWorkload.model_validate(metrics["image_workload"])
+            metrics = {**metrics, "image_workload": workload.model_dump()}
+        return metrics
 
 
 class BenchmarkResultPublic(BenchmarkResultBase):

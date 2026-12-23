@@ -63,7 +63,7 @@ def _collect(
     http = SimpleNamespace(get=Mock(return_value=response, side_effect=server_failure))
     client = SimpleNamespace(
         http_client=SimpleNamespace(get_httpx_client=lambda: http),
-        model_instances=SimpleNamespace(list=lambda: SimpleNamespace(items=[])),
+        model_instances=SimpleNamespace(list_cached=lambda: SimpleNamespace(items=[])),
     )
     exporter = MetricExporter(
         cfg=SimpleNamespace(worker_metrics_port=10151),
@@ -89,7 +89,10 @@ def _identity_exporter():
     response.json.return_value = {'id': 7, 'me': True, 'owner_principal_id': 17}
     http = Mock()
     http.get.return_value = response
-    client = SimpleNamespace(http_client=SimpleNamespace(get_httpx_client=lambda: http))
+    client = SimpleNamespace(
+        http_client=SimpleNamespace(get_httpx_client=lambda: http),
+        model_instances=SimpleNamespace(list_cached=lambda: SimpleNamespace(items=[])),
+    )
     exporter = MetricExporter(
         cfg=SimpleNamespace(worker_metrics_port=10151),
         collector=None,

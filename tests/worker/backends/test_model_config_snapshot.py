@@ -9,12 +9,15 @@ import pytest
 from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.models import (
     BackendEnum,
+    DistributedServerCoordinateModeEnum,
     DistributedServers,
     Model,
     ModelConfigSnapshot,
     ModelInstance,
     ModelInstancePublic,
     ModelInstanceStateEnum,
+    ModelInstanceSubordinateWorker,
+    ModelPublic,
     RoleSpec,
     SourceEnum,
     role_effective_model,
@@ -211,6 +214,36 @@ def test_model_read_failure_still_aborts_initialization(monkeypatch, config):
     assert "Model unavailable" in update.state_message
 
 
+def test_follower_initialization_failure_reports_only_its_own_member(
+    monkeypatch, config
+):
+    """One follower's failure must not be written to the shared instance row.
+
+    That row drives the whole group: recording a follower's failure there fails
+    every other node and names the wrong owner. The follower has its own entry.
+    """
+    instance, client, _ = _startup(monkeypatch, config, worker_id=2)
+    instance.distributed_servers = DistributedServers(
+        mode=DistributedServerCoordinateModeEnum.INITIALIZE_LATER,
+        subordinate_workers=[
+            ModelInstanceSubordinateWorker(worker_id=2, worker_name="worker-2")
+        ],
+    )
+    client.model_instances.get.return_value = instance
+    client.models.get.side_effect = RuntimeError("Model unavailable")
+
+    with pytest.raises(SystemExit) as error:
+        VLLMServer(client, instance, config, 2, InferenceBackend(backend_name="vllm"))
+
+    assert error.value.code == 1
+    update = client.model_instances.update.call_args.kwargs["model_update"]
+    assert update.state == ModelInstanceStateEnum.STARTING
+    member = update.distributed_servers.subordinate_workers[0]
+    assert member.worker_id == 2
+    assert member.state == ModelInstanceStateEnum.ERROR
+    assert "Model unavailable" in member.state_message
+
+
 @pytest.mark.parametrize("failure_stage", ["read", "write"])
 def test_failed_snapshot_on_restart_cannot_reuse_previous_launch(
     monkeypatch, config, failure_stage
@@ -310,3 +343,80 @@ def test_child_rebinds_family_before_capturing_launch_inputs(monkeypatch, config
     assert server._model.backend_version == "nightly"
     assert snapshot.backend_parameters == ["--A"]
     assert "backend_family" not in snapshot.model_dump()
+
+
+@pytest.mark.parametrize(
+    "bound,live_family",
+    [(False, "vLLM"), (True, "vLLM"), (True, "SGLang"), (True, None)],
+)
+def test_child_uses_bound_engine_and_environment(monkeypatch, bound, live_family):
+    from gpustack.schemas.pd_modes import PDMode
+    from gpustack.schemas.pd_mode_resolution import PDResolvedRole
+
+    now = datetime.now(timezone.utc)
+    role = RoleSpec(
+        name="prefill",
+        backend="vendor",
+        backend_version="nightly",
+        env={"KEEP": "saved"},
+        env_mode="replace",
+        default_suppressions={"env": ["NCCL_DEBUG"]} if bound else None,
+    )
+    model = ModelPublic.model_validate(
+        _model(roles=[role], created_at=now, updated_at=now)
+    )
+    if bound:
+        model._frozen_pd_mode = PDMode(name="vllm-nixl")
+        model._frozen_pd_engine_roles = {
+            "prefill": PDResolvedRole(
+                backend="vendor",
+                backend_family="vLLM",
+                command_source="backend_version",
+            )
+        }
+    monkeypatch.setattr(base, "read_model_for_instance", lambda *a, **kw: model)
+    server = object.__new__(VLLMServer)
+    server._clientset = MagicMock()
+    server._config = SimpleNamespace(data_dir="/worker")
+    server._model_instance = SimpleNamespace(
+        role="prefill",
+        group_id="group",
+        distributed_servers=None,
+        pd_revision_id=1 if bound else None,
+    )
+    server.inference_backend = InferenceBackend.model_validate(
+        {
+            "backend_name": "vendor",
+            "backend_family": live_family,
+            "default_env": {"NCCL_DEBUG": "INFO"},
+            "version_configs": {"nightly": {"env": {"ADDED_LATER": "1"}}},
+        }
+    )
+    server.get_model()
+
+    assert server._backend_family == BackendEnum.VLLM
+    assert server._uses_backend_family()
+    expected = {"KEEP": "saved"}
+    if not bound:
+        expected.update(NCCL_DEBUG="INFO", ADDED_LATER="1")
+    assert server._model_env_for_launch(None) == expected
+
+
+@pytest.mark.parametrize(
+    "repository,expected",
+    [
+        ("docker.io/gpustack/runner", "docker.io/gpustack/runner"),
+        ("gpustack/runner", "quay.io/gpustack/runner"),
+    ],
+)
+def test_bound_manifest_mirrors_only_an_unqualified_repository(repository, expected):
+    digest = "@sha256:" + "a" * 64
+    server = SimpleNamespace(
+        _resolve_image=lambda backend: (repository + digest, None),
+        _model_instance=SimpleNamespace(pd_revision_id=7),
+        _config=SimpleNamespace(
+            system_default_container_registry="quay.io", container_namespace=None
+        ),
+        _fallback_registry="quay.io",
+    )
+    assert InferenceServer._get_configured_image(server) == expected + digest

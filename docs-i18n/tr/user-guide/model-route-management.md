@@ -72,8 +72,36 @@ Ayarlar:
 
 Küçük ve büyük bir model arasında uçtan uca bir yönlendirme örneği için [LB Politikalarıyla Yönlendirme](../tutorials/routing-with-lb-policies.md) konusuna bakın.
 
-Yedek hedefler (`fallback_status_codes`) ayrı bir yedekleme eklentisi tarafından işlenir ve LB adayı seçimine katılmaz. Bir rota, LB adayları arasındaki trafik dağıtımını olağanüstü durum kurtarma için yedek hedeflerle birleştirebilir.
+### Hedef Grupları { #target-groups }
 
+Hedef grupları, ağırlıklar veya ilke eklentileri uygulanmadan önce her istek için rotanın aday havuzunu daraltır. Her hedef, grup adlarından oluşan bir `groups` listesi taşır; rotanın LB eklentisi yapılandırması bu grupları `plugins.lb.groups` altında sıralı bir `{name, match}` girdi listesi olarak tanımlar:
+
+- `name` — hedeflerin katılmak için kullandığı seçici; küçük harf DNS etiketi stili (`a-z`, `0-9`, `-`, harfle başlar, en fazla 63 karakter), rota içinde benzersizdir.
+- `match` — birlikte VE'lenen koşullar; tüm koşulları sağlayan ilk grup kazanır ve yalnızca adını listeleyen hedefler aday olarak kalır. Koşullar:
+    - `headers[]` — `exact` veya `prefix` seçeneklerinden tam olarak biriyle istek başlığı `name`.
+    - `context_length` — istek gövdesinin bayt cinsinden uzunluğu `min` / `max` aralığında. Ölçülemeyen bir sınır hiçbir zaman eşleşmez; bu durumda istek tam havuzda kalır.
+    - `context_tokens` — isteğin **tahmini** prompt token sayısı `min` / `max` aralığında: baytlardan türetilmiş bir oran değil, ağ geçidinin proxy yönlendiricisinin istek metni üzerinde yaptığı gerçek belirteç sayımı. Yönlendiricinin ölçmediği istekler hiçbir sınırla eşleşmez. `context_length` ile karşılıklı dışlar (eklenti yalnızca baytları değerlendirir, token sınırlarını yok sayar); bu koşulu içeren bir LB eklentisi sürümü ve `gpustack-generic-proxy-router` 1.3.0 veya üzeri gerekir. Yönlendirici varsayılan olarak ölçüm yapar; etkinleştirmek için ayrı bir ağ geçidi ayarı gerekmez.
+    - `has_image` — `true` / `false`: istek görüntü içerik parçaları taşıyor mu. `false` gerçek bir koşuldur ("bu havuz görme desteklemez"), "ayarlanmadı" değil. `context_tokens` ile aynı eklenti sürümünü gerektirir.
+    - Boş bir `match` her şeyle eşleşir: her istek grubun üyelerine daraltılır.
+
+`match.model` desteklenmez ve 422 ile reddedilir: bir rota tek bir model adına hizmet verir, bu nedenle istenen modele göre gruplandırmanın ayırt edeceği bir şey yoktur.
+
+Hiçbir grupla eşleşmeyen istek, gruplu olsun veya olmasın tam aday havuzu tarafından karşılanır. Bir hedef birden fazla gruba ait olabilir. Yedek hedefler hiçbir zaman gruplara katılmaz. Bir LB rotasında `fallback_status_codes` yalnızca hedefi yedekleme katmanı adayı olarak işaretler — kodların kendisi karşılaştırılmaz; hangi grup eşleşmiş olursa olsun yedekleme katmanına yalnızca ana katman tükendiğinde veya bütçesi harcandığında geçilir.
+
+Adlar rota işlenirken çözülür: rotanın tanımlamadığı bir adı listeleyen hedef yalnızca tam havuzda kalır ve hiçbir hedefin listelemediği bir tanım bırakılır (sunucu günlüğünde bir uyarıyla). Tipik kullanımlar, bir trafik sınıfını (bir kiracı başlığı, uzun bağlam isteği) belirli hedeflere sabitlemek ve geri kalan her şeyin ağırlıklı dağılımı korumasını sağlamaktır.
+
+### Yeniden Seçim Bütçesi { #re-selection-budget }
+
+Bir gönderim yönlendirilebilir bir durum koduyla başarısız olduğunda istek rotaya yeniden girer ve LB eklentisi onu **başka bir** adaya yönlendirir. Bunu iki bütçe sınırlar, katman başına bir tane:
+
+- `plugins.lb.max_reselections`: isteğin başka bir **ana katman** adayına kaç kez yönlendirilebileceği. Ayarlanmadıysa uyarlanabilir varsayılan geçerlidir: yedekleme katmanı **olmayan** bir rotada yönlendirilebilir hatalarda ana havuz boşaltılır — küme başına bir yeniden seçim — böylece geçici bir arıza (örneği Envoy'da kümesi oluşmadan yapıya kaydeden bir ölçekleme, dağıtım ortasında ölen bir uç nokta) sağlıklı bir eş tarafından emilir; yedekleme katmanı **olan** bir rotada ayarlanmamış 0 demektir: ilk hata doğrudan o katmana gider, kurulumun istediği de budur.
+- `plugins.lb.fallback_max_reselections`: ilk hedeften sonra başka bir **yedekleme katmanı** adayına kaç kez yönlendirilebileceği. Ayarlanmamış 0 olarak işlenir: yedekleme katmanının ilk hedefi tüm denemedir.
+
+Bunlar yeniden seçim sayar, yeniden deneme saymaz: aynı kümeye istek hiçbir zaman iki kez gönderilmez, dolayısıyla üç kümeli bir havuz bütçeden bağımsız olarak üç denemede durur. Açık bir `max_reselections: 0`, yedekleme katmanı olmayan rotalarda bile ana katman yeniden seçimini kapatır — ilk hata istemciye (veya yedekleme katmanına) ulaşır. İki bütçe bağımsız sayılır: ana bütçenin tükenmesi bir yedek hedefe ulaşılıp ulaşılmayacağını belirlemez. İkisi de tükendiğinde LB eklentisi ek yönlendirme yapmadan `no_candidate` 503 yanıtını anında verir.
+
+Neyin yeniden denenabilir olduğu havuza bağlıdır. Yedekleme katmanı olmayan bir rota yalnızca `503` durumunda yeniden girer — isteğin bir motora hiç ulaşmadığını gösteren, Envoy'nun ürettiği durum kodu (küme bulunamadı, bağlantı hatası, sağlıklı üst akış yok). Diğer her hata — çok uzun bir istem için `400`, motordan `500`, sağlayıcıdan `401` veya `429` — ilk denemeden sonra istemciye değişmeden ulaşır. Üst akıştan dönen bir `503` bu eşleştiriciyle sentezlenenden ayırt edilemediğinden, havuz boşaltma varsayılanı yalnızca GPUStack tarafından yönetilen örneklerden oluşan havuzlarda etkindir; burada `503` motorun kullanılamadığı anlamına gelir ve sağlıklı bir eşe geçmek doğru yanıttır. Bir sağlayıcı adayı gerçekten `503` ile yük atar ve çoğunlukla uyulması gereken bir `Retry-After` ipucu taşır; bu yüzden sağlayıcı içeren havuz açık seçimi korur: onu da boşaltmak için `max_reselections` değerini elle belirleyin. Yedekleme katmanı olan rota daha geniş 4xx/5xx tetikleyicisini korur; bu katmana girmek bu hataların yanıtıdır. Tek kümeli bir rota bütçeden bağımsız olarak hiçbir yönlendirme politikası kurmaz: isteğin gidecek yeri yoktur.
+
+Yedek hedefler (`fallback_status_codes`), rotanın LB aday havuzunun yedekleme katmanını oluşturur: normal trafiğe katılmazlar ve yalnızca ana katman tükendiğinde veya bütçesi harcandığında kullanılırlar.
 ## Rota Erişimini Yetkilendir { #authorize-route-access }
 
 1. `Routes` sayfasına gidin.

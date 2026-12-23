@@ -1,0 +1,98 @@
+{{- if and .Values.server.enabled .Values.server.usageIngest.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-usage-ingest
+  namespace: {{ .Release.Namespace }}
+  labels:
+{{ include "chart_labels" . | indent 4 }}
+spec:
+  replicas: {{ .Values.server.usageIngest.replicas }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}-usage-ingest
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}-usage-ingest
+{{ include "chart_labels" . | indent 8 }}
+    spec:
+      # Same reason as the server: Kubernetes' injected <SERVICE>_PORT link
+      # vars collide with GPUSTACK_* settings.
+      enableServiceLinks: false
+      {{- with (include "image_pull_secrets" . | trim) }}
+      {{- nindent 6 . }}
+      {{- end }}
+      containers:
+        - name: usage-ingest
+          # The image ENTRYPOINT is s6-overlay's `/init gpustack start`, which
+          # would swallow these arguments as `gpustack start` options; run the
+          # service directly, as the plugin-server deployment does.
+          command: ["gpustack", "serve-usage"]
+          env:
+            - name: GPUSTACK_GATEWAY_MODE
+              value: incluster
+            - name: GPUSTACK_DISABLE_WORKER
+              value: 'true'
+            - name: GPUSTACK_USAGE_INGEST_PORT
+              value: "{{ .Values.server.usageIngest.port }}"
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.namespace
+          # The gateway token is derived from the server's JWT secret, so the
+          # service has to see the same Secret; the ConfigMap carries the
+          # database URL and any GPUSTACK_* overrides the server was given.
+          envFrom:
+            - secretRef:
+                name: {{ .Release.Name }}-jwt-key
+                optional: false
+            - configMapRef:
+                name: server-config
+                optional: true
+          ports:
+            - containerPort: {{ .Values.server.usageIngest.port }}
+              name: http
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          image: {{ include "gpustack.image" . }}:{{ include "gpustack.imageTag" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          resources:
+            {{- toYaml .Values.server.usageIngest.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: false
+            runAsNonRoot: false
+          # The service only writes its own directories here; nothing needs to
+          # survive a restart.
+          volumeMounts:
+            - mountPath: /var/lib/gpustack
+              name: usage-ingest-data
+            {{- with .Values.server.usageIngest.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      securityContext: {}
+      terminationGracePeriodSeconds: 10
+      volumes:
+        - name: usage-ingest-data
+          emptyDir: {}
+        {{- with .Values.server.usageIngest.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+{{- end }}

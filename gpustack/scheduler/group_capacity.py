@@ -24,29 +24,35 @@ reactions from an operator.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from enum import Enum
 import logging
-from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Mapping
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Set, Tuple, Mapping
 
 from gpustack.utils.inference_backend import ScopedBackendFamilies
-from gpustack.schemas.models import ModelInstance, get_backend_family, find_role
+from gpustack.schemas.models import (
+    ModelInstance,
+    RoleEffectiveModel,
+    _ROLE_OVERRIDE_FIELDS,
+    find_role,
+    get_backend_family,
+)
+from gpustack.schemas.port_reservations import WorkerPortAvailability
 from gpustack.config.config import Config
 from gpustack.scheduler import port_budget
+from gpustack.scheduler.calculator import reuse_pretrained_configs
 from gpustack.policies.base import MemberResourceClaim, WorkerFilterChain
+from gpustack.policies.event_recorder.recorder import quiet_selector_info_logs
+from gpustack.policies.lookup_table import reuse_lookup_tensors
 from gpustack.policies.utils import (
     group_workers_by_gpu_memory_size,
+    reuse_model_weight_sizes,
     worker_largest_gpu_memory,
 )
-from gpustack.policies.worker_filters.backend_framework_filter import (
-    BackendFrameworkFilter,
-)
-from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
-from gpustack.policies.worker_filters.gpu_matching_filter import GPUMatchingFilter
-from gpustack.policies.worker_filters.label_matching_filter import LabelMatchingFilter
-from gpustack.policies.worker_filters.local_path_filter import LocalPathFilter
-from gpustack.policies.worker_filters.pd_mode_filter import PDModeRuntimeFilter
-from gpustack.policies.worker_filters.status_filter import StatusFilter
+from gpustack.policies.worker_filters.local_path_filter import reuse_path_checks
 from gpustack.schemas.models import (
     Model,
+    RoleNameEnum,
     role_effective_model,
     role_container_resources,
     role_takes_no_accelerator,
@@ -54,7 +60,13 @@ from gpustack.schemas.models import (
 from gpustack.schemas.workers import Worker
 from gpustack.policies.resource_view import ResourceView, worker_cpu_millicores
 from gpustack.utils.unit import cores_to_millicores
-from gpustack.scheduler.offer_slot import _stand_in_for, count_offer_slots
+from gpustack.scheduler.offer_slot import OfferSlot, _stand_in_for, count_offer_slots
+from gpustack.scheduler.pd_artifact_platform import filter_pd_artifact_workers
+from gpustack.utils.model_ports import (
+    PDPortScopeUnsupportedError,
+    port_accelerator_counts,
+)
+from gpustack.utils.network import parse_port_range
 
 logger = logging.getLogger(__name__)
 
@@ -102,15 +114,39 @@ class GroupCapacity:
         backend_families: Optional[Mapping[str, str]] = None,
         families_by_owner: Optional[ScopedBackendFamilies] = None,
         resource_view: ResourceView,
+        port_snapshots: Optional[Dict[int, WorkerPortAvailability]] = None,
     ):
         self._config = config
         self._model = model
+        self._pretrained_configs: Dict[Any, Any] = {}
+        self._model_weight_sizes: Dict[Any, int] = {}
+        self._lookup_tensors: Dict[Any, Dict[str, Dict[str, Any]]] = {}
+        self._path_checks: Dict[Any, Optional[bool]] = {}
         self._families = backend_families
         self._families_by_owner = families_by_owner or {}
         self._workers = {w.id: w for w in workers}
         # Cache bindings contribute ports; RAM/VRAM come from resource_view.
         self._cache_instances = list(cache_instances)
         self._model_instances = list(model_instances)
+        # None means the caller does not observe Worker ports (evaluation, or
+        # a deployment with no PD bands), and the persisted count against the
+        # configured range stands in. A mapping means it does: a Worker absent
+        # from it could not report, and is not placeable for a member that
+        # needs ports, exactly as on the single-instance path.
+        self._ports_observed = port_snapshots is not None
+        self._port_snapshots = {
+            worker_id: snapshot.model_copy(
+                update={
+                    "unavailable_ports": sorted(
+                        set(snapshot.unavailable_ports)
+                        | port_budget.reserved_ports_on(
+                            worker_id, self._model_instances, self._cache_instances
+                        )
+                    )
+                }
+            )
+            for worker_id, snapshot in (port_snapshots or {}).items()
+        }
         self._resource_view = resource_view.with_model_instances(self._model_instances)
         # worker_id -> ports already spoken for there. Computed on first use
         # and kept, because a solve asks about the same workers once per role.
@@ -118,6 +154,9 @@ class GroupCapacity:
         # Rebuilt per counting pass from what the solve has committed;
         # empty until the first role is placed.
         self._committed_ports: Dict[int, int] = {}
+        # worker_id -> the concrete ports this solve's committed members take
+        # there, first-fit in commit order, as `check_port_layout` assigns them.
+        self._committed_layout: Dict[int, Set[int]] = {}
         # role -> {worker_id: worker}, after that role's filters.
         self._eligible: Dict[Optional[str], Dict[int, Worker]] = {}
         self._projected: Dict[Optional[str], "_RoleProjection"] = {}
@@ -159,6 +198,15 @@ class GroupCapacity:
         # A primary may have several spanning candidates. Until commit chooses
         # one, charge their widest port band on every possible host.
         self._spanning_port_demands: Dict[tuple, Tuple[int, Set[int]]] = {}
+        # (projection_key, worker_id, placed_on_worker) -> (limit, OfferSlot).
+        # Avoids re-running selectors for identical worker/role state across layers.
+        self._worker_offer_cache: Dict[tuple, Tuple[int, OfferSlot]] = {}
+        self._projection_keys: Dict[str, tuple] = {}
+        self._incomplete_workers: Dict[str, Set[int]] = {}
+
+    def incomplete_workers(self, role: str) -> Set[int]:
+        """Workers whose measured slot count for `role` is a lower bound."""
+        return set(self._incomplete_workers.get(role, ()))
 
     async def __call__(
         self,
@@ -225,7 +273,9 @@ class GroupCapacity:
         # single-instance path answered the same question with "Matched 0/3
         # workers by label selector".
         projected = self._projected[role]
-        instances = self._model_instances + self._translate(already_placed)
+        translated = self._translate(already_placed)
+        instances = self._model_instances + translated
+        placed_by_worker = _placed_by_worker(translated)
         limit = self._limit_for(role)
         # VRAM crosses roles through `_translate`; ports did not. `_share_out`
         # deals two roles onto the same roomiest worker by design, and the
@@ -235,6 +285,7 @@ class GroupCapacity:
         # members wedge in `starting`, which is the wedge this budget exists
         # to prevent.
         self._committed_ports = self._committed_port_demand(already_placed)
+        self._committed_layout = self._committed_port_layout(already_placed)
 
         out: Dict[int, int] = {}
         for worker_id in worker_ids:
@@ -271,21 +322,18 @@ class GroupCapacity:
                     role, [f"Worker {worker.name}: CPU capacity unavailable."]
                 )
                 continue
-            offer = await count_offer_slots(
-                make_selector=lambda instances_now, p=projected: (
-                    self._selector(
-                        p.model,
-                        instances_now,
-                        p.cpu_only,
-                        p.ram_claim,
-                        p.cpu_millicores,
-                        backend_family=p.backend_family,
-                    )
-                ),
-                workers=[worker],
-                model_instances=instances,
-                limit=limit,
+            offer = await self._worker_offer(
+                role,
+                projected,
+                worker,
+                instances,
+                limit,
+                placed_by_worker.get(worker_id, ()),
             )
+            if offer.unavailable:
+                self._incomplete_workers.setdefault(role, set()).add(worker_id)
+            elif role in self._incomplete_workers:
+                self._incomplete_workers[role].discard(worker_id)
             if offer.placements:
                 # Learned here so `_translate` can turn the solver's commits
                 # into something the allocation accounting can read. The whole
@@ -306,7 +354,7 @@ class GroupCapacity:
                 role,
                 worker_id,
                 offer,
-                len(getattr(first, "gpu_indexes", None) or []) if first else 0,
+                port_accelerator_counts(first)[0] if first else 0,
             )
 
         # Narrowed before the spanning fallback below, and it cannot divert a
@@ -525,20 +573,8 @@ class GroupCapacity:
             # reads on the way here hold for a role no worker can host.
             return measured
 
-        offer = await count_offer_slots(
-            make_selector=lambda instances_now, p=self._projected[role]: (
-                self._selector(
-                    p.model,
-                    instances_now,
-                    p.cpu_only,
-                    p.ram_claim,
-                    p.cpu_millicores,
-                    backend_family=p.backend_family,
-                )
-            ),
-            workers=usable,
-            model_instances=instances,
-            limit=limit,
+        offer = await self._count_offer_slots(
+            self._projected[role], usable, instances, limit
         )
         self._remember_notes(role, offer.notes)
         self._remember_claim(role, offer.claim)
@@ -546,44 +582,44 @@ class GroupCapacity:
             return measured
 
         out = dict(measured)
+        # Several combinations may share a primary or subordinate machine.
+        # Every one is kept, in order, so the n-th commit there is charged the
+        # n-th combination's cards; the machines they cover are merged for
+        # `commit` to search. Track cumulative ports and concrete port layouts
+        # per machine across all accepted spanning offers in this pass so
+        # shared subordinates are accounted for even across different primaries.
+        spanning_offers: Dict[tuple, List[object]] = {}
+        committed_ports: Dict[int, int] = {}
+        committed_layout: Dict[int, Set[int]] = {}
         for candidate in offer.placements:
             primary = candidate.worker.id
-            span = [primary] + [
-                subordinate.worker_id
-                for subordinate in (
-                    getattr(candidate, "subordinate_workers", None) or []
-                )
-            ]
-            self._offers[(role, primary)] = [candidate]
-            self._spans[(role, primary)] = span
-            # The cap is the tightest of the machines the member lands on,
-            # not the primary's. A member needs its side-channel ports on every
-            # host that carries one of its ranks, so a host short of them stops
-            # the whole combination rather than a fraction of it.
-            cards = len(getattr(candidate, "gpu_indexes", None) or [])
-            gpu_per_node = [cards] + [
-                len(getattr(worker, "gpu_indexes", None) or [])
-                for worker in (getattr(candidate, "subordinate_workers", None) or [])
-            ]
-            demand = port_budget.member_port_demand(
-                self._projected[role].model,
+            subordinates = getattr(candidate, "subordinate_workers", None) or []
+            span = [primary, *(subordinate.worker_id for subordinate in subordinates)]
+            gpu_per_node = port_accelerator_counts(candidate, subordinates)
+            cards = gpu_per_node[0]
+            fits, demand, layout = self._fit_spanning_port_budget(
                 role,
+                primary,
                 cards,
                 gpu_per_node=gpu_per_node,
-                backend_family=self._projected[role].backend_family,
+                span=span,
+                extra_ports=committed_ports,
+                extra_layout=committed_layout,
             )
-            widest, hosts = self._spanning_port_demands.get((role, primary), (0, set()))
-            self._spanning_port_demands[(role, primary)] = (
-                max(widest, demand),
-                hosts.union(span),
+            if not fits:
+                continue
+            self._record_spanning_offer(
+                role,
+                primary,
+                candidate,
+                span,
+                demand,
+                layout,
+                spanning_offers,
+                committed_ports,
+                committed_layout,
             )
-            allowed = min(
-                self._within_port_budget(
-                    role, worker_id, offer, cards, gpu_per_node=gpu_per_node
-                )
-                for worker_id in span
-            )
-            out[primary] = min(out.get(primary, 0) + 1, max(allowed, 0))
+            out[primary] = out.get(primary, 0) + 1
         logger.debug(
             "Role %r does not fit on any single machine; %d combination(s) of "
             "%d machines each",
@@ -646,6 +682,17 @@ class GroupCapacity:
         """
         if claim is not None and role not in self._claims:
             self._claims[role] = claim
+            logger.info(
+                "Calculated resource claim for model %s role %s, VRAM claim: %s, RAM claim: %s",
+                getattr(
+                    self._model,
+                    "readable_source",
+                    getattr(self._model, "name", ""),
+                ),
+                role,
+                claim.vram,
+                claim.ram,
+            )
 
     async def demand_for(
         self, role: str, worker_ids: Sequence[int]
@@ -733,25 +780,135 @@ class GroupCapacity:
                     out[machine] = out.get(machine, 0) + demand
                 continue
             offers = self._offers.get((role, worker_id)) or []
-            cards = len(getattr(offers[0], "gpu_indexes", None) or []) if offers else 0
-            gpu_per_node = [cards] + [
-                len(getattr(worker, "gpu_indexes", None) or [])
-                for worker in (
-                    getattr(offers[0], "subordinate_workers", None) or []
-                    if offers
-                    else []
+            first = offers[0] if offers else None
+            gpu_per_node = (
+                port_accelerator_counts(
+                    first, getattr(first, "subordinate_workers", None)
                 )
-            ]
+                if first
+                else [0]
+            )
             demand = port_budget.member_port_demand(
                 self._projected[role].model,
                 role,
-                cards,
+                gpu_per_node[0],
                 gpu_per_node=gpu_per_node,
-                backend_family=self._projected[role].backend_family,
+                backend_family=getattr(self._projected[role], "backend_family", None),
             )
             for machine in self._spans.get((role, worker_id), [worker_id]):
                 out[machine] = out.get(machine, 0) + demand
         return out
+
+    def _record_spanning_offer(
+        self,
+        role: str,
+        primary: int,
+        candidate,
+        span: List[int],
+        demand: int,
+        layout: Optional[Set[int]],
+        spanning_offers: Dict[tuple, List[object]],
+        committed_ports: Dict[int, int],
+        committed_layout: Dict[int, Set[int]],
+    ) -> None:
+        for machine in span:
+            committed_ports[machine] = committed_ports.get(machine, 0) + demand
+        if layout:
+            for machine in span:
+                committed_layout.setdefault(machine, set()).update(layout)
+        key = (role, primary)
+        known = spanning_offers.setdefault(key, [])
+        known.append(candidate)
+        self._offers[key] = list(known)
+        self._spans[key] = list(
+            dict.fromkeys([*(self._spans[key] if len(known) > 1 else []), *span])
+        )
+        widest, hosts = self._spanning_port_demands.get(key, (0, set()))
+        self._spanning_port_demands[key] = (max(widest, demand), hosts.union(span))
+
+    def _spanning_snapshots_for_one(
+        self,
+        role: str,
+        workers: List[int],
+        demand: int,
+        extra_ports: Dict[int, int],
+    ) -> Optional[List[WorkerPortAvailability]]:
+        snapshots: List[WorkerPortAvailability] = []
+        for machine in workers:
+            snapshot = self._port_snapshots.get(machine)
+            port_range = getattr(self._config, "service_port_range", None)
+            if snapshot is not None:
+                snapshots.append(snapshot)
+                port_range = snapshot.port_range
+                try:
+                    low, high = parse_port_range(port_range)
+                except ValueError as exc:
+                    self._remember_notes(role, [f"Worker {machine}: {exc}"])
+                    return None
+                taken = sum(low <= port <= high for port in snapshot.unavailable_ports)
+            else:
+                taken = self._persisted_port_count(machine)
+            taken += self._committed_ports.get(machine, 0) + extra_ports.get(machine, 0)
+            capacity = port_budget.port_capacity(port_range, demand, taken)
+            if capacity is not None and capacity < 1:
+                logger.debug(
+                    "Port budget caps role %r on %s",
+                    role,
+                    port_budget.describe(machine, capacity, demand, taken),
+                )
+                return None
+        return snapshots
+
+    def _fit_spanning_port_budget(
+        self,
+        role: str,
+        worker_id: int,
+        cards: int,
+        *,
+        gpu_per_node: List[int],
+        span: List[int],
+        extra_ports: Dict[int, int],
+        extra_layout: Dict[int, Set[int]],
+    ) -> Tuple[bool, int, Optional[Set[int]]]:
+        """Check whether one spanning candidate fits on top of cumulative primary state."""
+        projected = self._projected[role].model
+        workers = span or [worker_id]
+        try:
+            requests = port_budget.member_port_requests(
+                projected,
+                role,
+                gpu_per_node or [cards],
+                backend_family=getattr(self._projected[role], "backend_family", None),
+            )
+        except (ValueError, PDPortScopeUnsupportedError) as exc:
+            self._remember_notes(role, [str(exc)])
+            return False, 0, None
+        demand = sum(count for count, _ in requests)
+        if (
+            self._ports_observed
+            and demand
+            and any(machine not in self._port_snapshots for machine in workers)
+        ):
+            self._remember_notes(role, [_port_unknown(workers)])
+            return False, demand, None
+        snapshots = self._spanning_snapshots_for_one(role, workers, demand, extra_ports)
+        if snapshots is None:
+            return False, demand, None
+        if not snapshots or not requests:
+            return True, demand, None
+        planned: Set[int] = set()
+        for machine in workers:
+            planned.update(self._committed_layout.get(machine, ()))
+            planned.update(extra_layout.get(machine, ()))
+        try:
+            layout = port_budget.find_port_layout(snapshots, requests, planned)
+        except ValueError as exc:
+            self._remember_notes(role, [str(exc)])
+            return False, demand, None
+        if layout is None:
+            self._remember_notes(role, [self._port_layout_shortfall(role, workers)])
+            return False, demand, None
+        return True, demand, set(layout)
 
     def _within_port_budget(
         self,
@@ -760,6 +917,7 @@ class GroupCapacity:
         offer,
         cards: int,
         gpu_per_node: Optional[List[int]] = None,
+        span: Optional[List[int]] = None,
     ) -> int:
         """`offer.slots`, capped by what the host has ports for.
 
@@ -784,35 +942,179 @@ class GroupCapacity:
         # The role's projection, which is what the worker's own resolver
         # receives: `backend_parameters` there are the role's effective ones.
         projected = self._projected[role].model
-        demand = port_budget.member_port_demand(
-            projected,
-            role,
-            cards,
-            gpu_per_node=gpu_per_node,
-            backend_family=self._projected[role].backend_family,
-        )
+        workers = span or [worker_id]
+        try:
+            requests = port_budget.member_port_requests(
+                projected,
+                role,
+                gpu_per_node or [cards],
+                backend_family=getattr(self._projected[role], "backend_family", None),
+            )
+        except (ValueError, PDPortScopeUnsupportedError) as exc:
+            self._remember_notes(role, [str(exc)])
+            return 0
+        demand = sum(count for count, _ in requests)
+        allowed = offer.slots
+        if (
+            self._ports_observed
+            and demand
+            and any(machine not in self._port_snapshots for machine in workers)
+        ):
+            self._remember_notes(role, [_port_unknown(workers)])
+            return 0
+        snapshots = []
+        for machine in workers:
+            snapshot = self._port_snapshots.get(machine)
+            port_range = getattr(self._config, "service_port_range", None)
+            if snapshot is not None:
+                snapshots.append(snapshot)
+                port_range = snapshot.port_range
+                try:
+                    low, high = parse_port_range(port_range)
+                except ValueError as exc:
+                    self._remember_notes(role, [f"Worker {machine}: {exc}"])
+                    return 0
+                taken = sum(low <= port <= high for port in snapshot.unavailable_ports)
+            else:
+                taken = self._persisted_port_count(machine)
+            # Commit counts remain conservative during search. The final
+            # candidates are checked together at concrete port numbers below.
+            taken += self._committed_ports.get(machine, 0)
+            capacity = port_budget.port_capacity(port_range, demand, taken)
+            if capacity is not None and capacity < allowed:
+                logger.debug(
+                    "Port budget caps role %r on %s",
+                    role,
+                    port_budget.describe(machine, capacity, demand, taken),
+                )
+                allowed = capacity
+        if not snapshots or not requests:
+            return allowed
+        return self._layouts_that_fit(role, workers, snapshots, requests, allowed)
 
+    def _layouts_that_fit(
+        self,
+        role: str,
+        workers: List[int],
+        snapshots: List[WorkerPortAvailability],
+        requests: List[Tuple[int, Optional[int]]],
+        allowed: int,
+    ) -> int:
+        """How many of `allowed` members get concrete bands on `workers`.
+
+        Searched around the ports this solve's committed members already took
+        there, so a host they fragmented is capped here rather than refused
+        whole by `check_port_layout` after the solve.
+        """
+        if not allowed:
+            self._remember_notes(role, [self._port_layout_shortfall(role, workers)])
+            return 0
+        planned: Set[int] = {
+            port
+            for machine in workers
+            for port in self._committed_layout.get(machine, ())
+        }
+        for slot in range(allowed):
+            try:
+                layout = port_budget.find_port_layout(snapshots, requests, planned)
+            except ValueError as exc:
+                self._remember_notes(role, [str(exc)])
+                return 0
+            if layout is None:
+                self._remember_notes(role, [self._port_layout_shortfall(role, workers)])
+                return slot
+            planned.update(layout)
+        return allowed
+
+    def _persisted_port_count(self, worker_id: int) -> int:
         if worker_id not in self._ports_taken:
             self._ports_taken[worker_id] = port_budget.ports_taken_on(
                 worker_id, self._model_instances, self._cache_instances
             )
-        # Added on the read rather than written back: the cache holds what the
-        # snapshot saw, and what this solve has committed changes per role.
-        taken = self._ports_taken[worker_id] + self._committed_ports.get(worker_id, 0)
-        allowed = port_budget.port_capacity(
-            getattr(self._config, "service_port_range", None),
-            demand,
-            taken,
-        )
-        if allowed is None or allowed >= offer.slots:
-            return offer.slots
+        return self._ports_taken[worker_id]
 
-        logger.debug(
-            "Port budget caps role %r on %s",
-            role,
-            port_budget.describe(worker_id, allowed, demand, taken),
+    @staticmethod
+    def _port_layout_shortfall(role: str, workers: List[int]) -> str:
+        return (
+            f"Workers {workers} cannot fit the required common contiguous "
+            f"service-port bands for role '{role}'."
         )
-        return allowed
+
+    def _committed_port_layout(
+        self, already_placed: Sequence[object]
+    ) -> Dict[int, Set[int]]:
+        """Concrete ports of the members this solve has committed so far.
+
+        The count above caps a host by how many ports are free; this is where
+        they are. Without it the band search for the next role starts from
+        the snapshot alone, accepts a host whose free ports the committed
+        members' contiguous bands have already fragmented, and the group is
+        then refused whole by `check_port_layout` instead of moving on.
+        Assigned in commit order with the same first-fit rule, so the search
+        and the final check reserve the same ports.
+        """
+        reserved: Dict[int, Set[int]] = {}
+        if not self._ports_observed:
+            return reserved
+        seen: Dict[tuple, int] = {}
+        for entry in already_placed:
+            role = getattr(entry, "role", None)
+            key = (role, getattr(entry, "worker_id", None))
+            index = seen.get(key, 0)
+            seen[key] = index + 1
+            offers = self._offers.get(key) or []
+            if role not in self._projected or not offers:
+                continue
+            candidate = offers[index] if index < len(offers) else offers[-1]
+            self._reserve_layout(reserved, role, candidate)
+        return reserved
+
+    def _reserve_layout(
+        self, reserved: Dict[int, Set[int]], role: str, candidate
+    ) -> Optional[str]:
+        """Assign one member's bands after `reserved`; return why it cannot."""
+        subordinates = candidate.subordinate_workers or []
+        workers = [candidate.worker.id, *(worker.worker_id for worker in subordinates)]
+        try:
+            requests = port_budget.member_port_requests(
+                self._projected[role].model,
+                role,
+                port_accelerator_counts(candidate, subordinates),
+                backend_family=getattr(self._projected[role], "backend_family", None),
+            )
+        except (ValueError, PDPortScopeUnsupportedError) as exc:
+            return str(exc)
+        if not requests:
+            return None
+        if any(worker not in self._port_snapshots for worker in workers):
+            return _port_unknown(workers)
+        planned = {port for worker in workers for port in reserved.get(worker, ())}
+        try:
+            layout = port_budget.find_port_layout(
+                [self._port_snapshots[worker] for worker in workers],
+                requests,
+                planned,
+            )
+        except ValueError as exc:
+            return str(exc)
+        if layout is None:
+            return self._port_layout_shortfall(role, workers)
+        for worker in workers:
+            reserved.setdefault(worker, set()).update(layout)
+        return None
+
+    def check_port_layout(
+        self, placements: Sequence[Tuple[str, object]]
+    ) -> Optional[str]:
+        """Check the chosen members together before any candidate is persisted."""
+        if not self._ports_observed:
+            return None
+        reserved: Dict[int, Set[int]] = {}
+        for role, candidate in placements:
+            error = self._reserve_layout(reserved, role, candidate)
+            if error:
+                return error
+        return None
 
     def _translate(self, already_placed: Sequence[object]) -> List[object]:
         """The solver's commits, in the shape the allocation accounting reads.
@@ -886,10 +1188,112 @@ class GroupCapacity:
                 _stand_in_for(
                     offers[index],
                     self._projected[role].model,
-                    backend_family=self._projected[role].backend_family,
+                    backend_family=getattr(
+                        self._projected[role], "backend_family", None
+                    ),
                 )
             )
         return out
+
+    @contextmanager
+    def _placement_metadata_scope(self):
+        with (
+            reuse_pretrained_configs(self._pretrained_configs),
+            reuse_model_weight_sizes(self._model_weight_sizes),
+            reuse_lookup_tensors(self._lookup_tensors),
+            reuse_path_checks(self._path_checks),
+            quiet_selector_info_logs(),
+        ):
+            yield
+
+    def _projection_cache_key(self, role: str) -> tuple:
+        cached = self._projection_keys.get(role)
+        if cached is not None:
+            return cached
+        projected = self._projected[role]
+        model = projected.model
+        selector = getattr(model, "gpu_selector", None)
+        has_gpu_selector = bool(selector and getattr(selector, "gpu_ids", None))
+        replicas = int(getattr(model, "replicas", None) or 1)
+        overrides = tuple(
+            (field, _canonical_value(getattr(model, field, None)))
+            for field in sorted(_ROLE_OVERRIDE_FIELDS - {"replicas"})
+        )
+        key = (
+            projected.cpu_only,
+            projected.ram_claim,
+            projected.cpu_millicores,
+            projected.backend_family,
+            isinstance(model, RoleEffectiveModel),
+            replicas > 1,
+            replicas if has_gpu_selector else None,
+            overrides,
+        )
+        self._projection_keys[role] = key
+        return key
+
+    async def _worker_offer(
+        self,
+        role: str,
+        projected: _RoleProjection,
+        worker: Worker,
+        instances: Sequence[object],
+        limit: int,
+        worker_placed_key: tuple,
+    ) -> OfferSlot:
+        cache_key = (self._projection_cache_key(role), worker.id, worker_placed_key)
+        entry = self._worker_offer_cache.get(cache_key)
+        if entry is not None:
+            cached_limit, cached_offer = entry
+            if cached_offer.unavailable is not None and cached_offer.slots == 0:
+                return OfferSlot(
+                    worker_id=cached_offer.worker_id,
+                    slots=0,
+                    placements=[],
+                    unavailable=cached_offer.unavailable,
+                    notes=list(cached_offer.notes),
+                    claim=cached_offer.claim,
+                )
+            if cached_offer.slots >= limit:
+                return OfferSlot(
+                    worker_id=cached_offer.worker_id,
+                    slots=limit,
+                    placements=list(cached_offer.placements[:limit]),
+                    unavailable=None,
+                    notes=list(cached_offer.notes),
+                    claim=cached_offer.claim,
+                )
+            if cached_offer.slots < cached_limit and cached_offer.unavailable is None:
+                return cached_offer
+
+        offer = await self._count_offer_slots(projected, [worker], instances, limit)
+        if offer.unavailable is None or offer.slots == 0:
+            self._worker_offer_cache[cache_key] = (limit, offer)
+        return offer
+
+    async def _count_offer_slots(
+        self,
+        projected: _RoleProjection,
+        workers: Sequence[Worker],
+        instances: Sequence[object],
+        limit: int,
+    ) -> OfferSlot:
+        # Metadata and path checks are shared for the solve, while each slot still
+        # reads the resource view with the instances already placed for that trial.
+        with self._placement_metadata_scope():
+            return await count_offer_slots(
+                make_selector=lambda instances_now: self._selector(
+                    projected.model,
+                    instances_now,
+                    projected.cpu_only,
+                    projected.ram_claim,
+                    projected.cpu_millicores,
+                    backend_family=projected.backend_family,
+                ),
+                workers=workers,
+                model_instances=instances,
+                limit=limit,
+            )
 
     def _selector(
         self,
@@ -952,16 +1356,15 @@ class GroupCapacity:
             ),
         )
 
+        from gpustack.scheduler.scheduler import placement_worker_filters
+
         chain = WorkerFilterChain(
-            [
-                ClusterFilter(model),
-                GPUMatchingFilter(model),
-                LabelMatchingFilter(model, backend_family=family),
-                StatusFilter(model),
-                BackendFrameworkFilter(model),
-                LocalPathFilter(model),
-                PDModeRuntimeFilter(model),
-            ]
+            placement_worker_filters(
+                model, role, backend_family=family, cpu_only=cpu_only
+            )
+        )
+        platform_workers, platform_messages = filter_pd_artifact_workers(
+            self._model, role, list(self._workers.values())
         )
         try:
             # The second half of that tuple is why a worker is not here, in
@@ -972,18 +1375,19 @@ class GroupCapacity:
             # refusal could count members but never say that the count is zero
             # because a selector matched nothing — the two paths described the
             # same cluster and only one of them named the reason.
-            kept, messages = await chain.filter(list(self._workers.values()))
+            with self._placement_metadata_scope():
+                kept, messages = await chain.filter(platform_workers)
         except Exception as e:
             # A broken filter is not an empty cluster. Returning nothing here
             # would make every domain look too small and the refusal would
             # blame capacity.
             logger.warning(
-                "Could not filter workers for role %r; treating every worker "
-                "as eligible and letting the selectors decide: %s",
+                "Could not filter workers for role %r; letting the selectors "
+                "decide among platform-compatible workers: %s",
                 role,
                 e,
             )
-            kept = list(self._workers.values())
+            kept = platform_workers
             # No messages either: the chain stopped part-way, so whatever it
             # had said so far describes a narrowing that was then thrown away.
             # Repeating it beside a fleet we are deliberately treating as
@@ -994,7 +1398,7 @@ class GroupCapacity:
         # this runs once per role (the result is cached on `_eligible`) while
         # `notes_for` runs once per refusal read.
         filter_notes = self._filter_notes.setdefault(role, [])
-        for message in messages:
+        for message in platform_messages + messages:
             text = (message or "").strip()
             if text and text not in filter_notes:
                 filter_notes.append(text)
@@ -1053,21 +1457,7 @@ class GroupCapacity:
             ]
             if not span:
                 return []
-            offer = await count_offer_slots(
-                make_selector=lambda instances_now, p=projected: (
-                    self._selector(
-                        p.model,
-                        instances_now,
-                        p.cpu_only,
-                        p.ram_claim,
-                        p.cpu_millicores,
-                        backend_family=p.backend_family,
-                    )
-                ),
-                workers=span,
-                model_instances=instances,
-                limit=count,
-            )
+            offer = await self._count_offer_slots(projected, span, instances, count)
             if offer.slots < count:
                 # The winning solve said this fits, and the two passes read
                 # one snapshot of the instance list -- taken when this object
@@ -1099,6 +1489,67 @@ class GroupCapacity:
             cursor[worker_id] = index + 1
             out.append(by_worker[worker_id][index])
         return out
+
+
+def _canonical_value(value: Any) -> Any:
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    if isinstance(value, Mapping):
+        return tuple(sorted((str(k), _canonical_value(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_canonical_value(v) for v in value)
+    if isinstance(value, (set, frozenset)):
+        return tuple(sorted((_canonical_value(v) for v in value), key=repr))
+    if hasattr(value, "model_dump"):
+        return _canonical_value(value.model_dump())
+    if hasattr(value, "__dict__"):
+        return _canonical_value(vars(value))
+    return repr(value)
+
+
+def _placed_by_worker(translated: Sequence[object]) -> Dict[int, tuple]:
+    by_worker: Dict[int, List[tuple]] = {}
+    for entry in translated:
+        servers = getattr(entry, "distributed_servers", None)
+        has_workloads = getattr(servers, "workloads", None) is not None
+        backend_family = getattr(entry, "backend_family", None)
+        entry_gpu_type = getattr(entry, "gpu_type", None)
+        entry_model = getattr(entry, "model", None)
+        model_backend = getattr(entry_model, "backend", None)
+        worker_id = getattr(entry, "worker_id", None)
+        if worker_id is not None:
+            by_worker.setdefault(worker_id, []).append(
+                (
+                    "primary",
+                    entry_gpu_type,
+                    tuple(getattr(entry, "gpu_indexes", None) or ()),
+                    _canonical_value(getattr(entry, "computed_resource_claim", None)),
+                    backend_family,
+                    has_workloads,
+                    _canonical_value(model_backend),
+                )
+            )
+        for sub in getattr(servers, "subordinate_workers", None) or ():
+            sub_id = getattr(sub, "worker_id", None)
+            if sub_id is not None:
+                by_worker.setdefault(sub_id, []).append(
+                    (
+                        "subordinate",
+                        getattr(sub, "gpu_type", None) or entry_gpu_type,
+                        tuple(getattr(sub, "gpu_indexes", None) or ()),
+                        _canonical_value(getattr(sub, "computed_resource_claim", None)),
+                        backend_family,
+                        has_workloads,
+                        _canonical_value(model_backend),
+                    )
+                )
+    return {wid: tuple(items) for wid, items in by_worker.items()}
+
+
+def _port_unknown(workers: Sequence[int]) -> str:
+    return f"Cannot establish port availability for Workers {list(workers)}."
 
 
 def role_demands(model: Model) -> List[dict]:
@@ -1135,7 +1586,7 @@ def role_demands(model: Model) -> List[dict]:
 
 
 def attendant_demands(model: Model) -> List[dict]:
-    """The group's members that occupy no accelerator -- the router.
+    """The group's members that occupy no accelerator.
 
     The complement of `role_demands`, and the two must stay complementary: a
     role counted in both would be placed twice, and a role in neither is the
@@ -1150,7 +1601,12 @@ def attendant_demands(model: Model) -> List[dict]:
     in it; they are checked after the gang is placed, against what it left.
     """
     return [
-        {"role": spec.name, "replicas": max(int(spec.replicas or 0), 0), "weight": 0.0}
+        {
+            "role": spec.name,
+            "replicas": max(int(spec.replicas or 0), 0),
+            "weight": 0.0,
+            "cluster_wide": spec.name == RoleNameEnum.KV_CONDUCTOR,
+        }
         for spec in model.roles or []
         if role_takes_no_accelerator(model, spec.name)
         and max(int(spec.replicas or 0), 0) > 0

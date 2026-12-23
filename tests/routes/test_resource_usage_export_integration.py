@@ -19,7 +19,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.exceptions import register_handlers
@@ -433,14 +433,20 @@ async def test_gpu_export_streams_allocations_once_across_batches(
         session.add(repeated)
         await session.commit()
 
-    stream = AsyncSession.stream
+    session_stream = AsyncSession.stream
+    conn_stream = AsyncConnection.stream
     streamed = []
 
-    async def count_stream(session, statement, *args, **kwargs):
+    async def count_session_stream(session, statement, *args, **kwargs):
         streamed.append(statement)
-        return await stream(session, statement, *args, **kwargs)
+        return await session_stream(session, statement, *args, **kwargs)
 
-    monkeypatch.setattr(AsyncSession, "stream", count_stream)
+    async def count_conn_stream(conn, statement, *args, **kwargs):
+        streamed.append(statement)
+        return await conn_stream(conn, statement, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncSession, "stream", count_session_stream)
+    monkeypatch.setattr(AsyncConnection, "stream", count_conn_stream)
     monkeypatch.setattr(resource_routes.envs, "USAGE_EXPORT_STREAM_CHUNK_ROWS", 1)
     url = "/usage/gpu-instances/breakdown"
     payload = {**RANGE, "group_by": ["date", "instance"], "instance_ids": [4]}
@@ -453,7 +459,7 @@ async def test_gpu_export_streams_allocations_once_across_batches(
     assert response.status_code == 200, response.text
     assert len(streamed) == 1
     async with AsyncSession(engine) as session:
-        result = await stream(session, streamed[0])
+        result = await session_stream(session, streamed[0])
         assert len(await result.all()) == 4
     if preview:
         rows = [

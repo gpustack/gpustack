@@ -1,4 +1,6 @@
+import json
 import re
+from dataclasses import dataclass, field
 import sys
 import sysconfig
 from os.path import dirname, abspath, join
@@ -8,6 +10,7 @@ import shlex
 
 from gpustack_runtime.deployer.__utils__ import compare_versions
 
+from gpustack.utils.template import placeholders
 from gpustack.utils.version import version_in_range
 
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on", "t", "y"})
@@ -536,8 +539,12 @@ def _mask_json_segments(text: str):
     json_id = 0
 
     while i < n:
-        # Look for pattern: '=' followed by JSON start ('{' or '[')
-        if text[i] == "=" and i + 1 < n and text[i + 1] in "{[":
+        separator = text[i]
+        if (
+            (separator == "=" or separator.isspace())
+            and i + 1 < n
+            and text[i + 1] in "{["
+        ):
             start = i + 1
             j = start
 
@@ -571,8 +578,19 @@ def _mask_json_segments(text: str):
 
                 j += 1
 
-            # Extract the JSON segment
             json_text = text[start:j]
+            if separator != "=":
+                # The space form also occurs in editable PD defaults. Only
+                # mask JSON-shaped values to preserve ordinary shell syntax.
+                candidate = json_text
+                for name in placeholders(json_text):
+                    candidate = candidate.replace("{{" + name + "}}", "null")
+                try:
+                    json.loads(candidate)
+                except (ValueError, RecursionError):
+                    result.append(separator)
+                    i += 1
+                    continue
 
             # Wrap the id in ASCII Unit Separator (\x1f) so the placeholder
             # cannot collide with any legitimate user input — \x1f is a control
@@ -585,7 +603,7 @@ def _mask_json_segments(text: str):
             mapping[placeholder] = json_text
 
             # Replace JSON with placeholder in result
-            result.append("=" + placeholder)
+            result.append(separator + placeholder)
             i = j
             continue
 
@@ -721,6 +739,204 @@ def backend_version_in_range(
     return version_in_range(version, version_range) is True
 
 
+# How vLLM spells its scheduling policy flag, both ways round.
+VLLM_SCHEDULING_POLICY_FLAGS = ["scheduling-policy", "scheduling_policy"]
+
+# How SGLang spells the flag that turns priority scheduling on.
+SGLANG_PRIORITY_SCHEDULING_FLAGS = [
+    "enable-priority-scheduling",
+    "enable_priority_scheduling",
+]
+
+# How SGLang spells the flag that inverts the direction of a priority.
+SGLANG_LOW_PRIORITY_VALUES_FIRST_FLAGS = [
+    "schedule-low-priority-values-first",
+    "schedule_low_priority_values_first",
+]
+
+
+@dataclass(frozen=True)
+class BackendSeed:
+    """What a backend version seeds an engine with. The run command, where the
+    deployment has none of its own, seeds any engine; the default parameters
+    are the PD plan's to resolve into a role's own words, the defaults first,
+    and no plain deployment's command line sees them. The entrypoint is the
+    container override the worker prepends to the arguments, scheduling words
+    and all. The gateway reads what the launcher applies, so the two cannot
+    disagree about a scheduling policy."""
+
+    run_command: Optional[str] = None
+    parameters: List[str] = field(default_factory=list)
+    entrypoint: List[str] = field(default_factory=list)
+
+
+# The first engine versions that take the priority scheduling flags. The
+# worker starts an engine on the flag only from these, and the gateway
+# reads the same answer under AUTO, so the two cannot disagree.
+VLLM_PRIORITY_SCHEDULING_MIN_VERSION = "0.9.2"
+SGLANG_PRIORITY_SCHEDULING_MIN_VERSION = "0.5.3"
+_PRIORITY_SCHEDULING_MIN_VERSIONS = {
+    "vllm": VLLM_PRIORITY_SCHEDULING_MIN_VERSION,
+    "sglang": SGLANG_PRIORITY_SCHEDULING_MIN_VERSION,
+}
+
+
+def engine_version_schedules_by_priority(
+    family: str, backend_version: Optional[str]
+) -> bool:
+    """Whether an engine of ``family`` at ``backend_version`` knows the flag.
+
+    False only where the version is known and predates the flag, which is
+    where starting it with the flag would fail. A version that names no
+    release -- ``auto``, an independent backend's own key, none -- is taken
+    to be current: it is the catalog's latest, or not this family's version
+    at all.
+    """
+    minimum = _PRIORITY_SCHEDULING_MIN_VERSIONS.get(family)
+    if minimum is None:
+        return True
+    version = (backend_version or "").lower().removesuffix("-custom")
+    if "+" not in version:
+        # A CUDA build tag such as 0.9.1-cu128 denotes 0.9.1+cu128; left as
+        # a hyphen it names no release, and an engine from before the flag
+        # would pass as current.
+        version = re.sub(r"-(cu[0-9]+)$", lambda m: "+" + m.group(1), version)
+    return version_in_range(version, f">={minimum}") is not False
+
+
+def _bool_flag_on(
+    parameters: Optional[List[str]],
+    argv: Optional[List[str]],
+    flags: List[str],
+) -> Optional[bool]:
+    """The state of a boolean flag, or ``None`` where neither source has it.
+
+    The flag is read from the deployment's own parameters first, then from a
+    command line already seeded with them -- the engine is started with the
+    parameters after that command, so theirs is the value it runs with. Only
+    the source that mentions the flag is consulted, and within it the last
+    value wins: a bare flag turns it on, one set to a false value turns it
+    off.
+    """
+    for source, tokenized in ((parameters, False), (argv, True)):
+        # The last mention is the one the engine runs with. A value that is
+        # a template placeholder is not a value yet -- the worker substitutes
+        # it before the engine sees it, and ``{{on}}`` may stand for
+        # ``false`` -- so that mention makes the state unknown here rather
+        # than falling back to an earlier one.
+        values = [
+            value
+            for key, value in _iter_param_pairs(source or [], tokenized=tokenized)
+            if key in flags
+        ]
+        if values:
+            value = values[-1]
+            if value and "{{" in value:
+                return None
+            return value is None or value.lower() not in _FALSY_VALUES
+    return None
+
+
+def sglang_low_priority_values_first(
+    backend_parameters: Optional[List[str]], argv: Optional[List[str]] = None
+) -> bool:
+    """Whether the deployment started SGLang scheduling the lower value first.
+
+    With ``--schedule-low-priority-values-first`` a larger priority means
+    less urgent -- vLLM's direction -- where the gateway's translation for
+    SGLang assumes the engine's default, the opposite. Read like the flag
+    that turns priority scheduling on; see :func:`_bool_flag_on`.
+    """
+    return (
+        _bool_flag_on(backend_parameters, argv, SGLANG_LOW_PRIORITY_VALUES_FIRST_FLAGS)
+        is True
+    )
+
+
+def vllm_priority_scheduling_state(
+    backend_parameters: Optional[List[str]], argv: Optional[List[str]] = None
+) -> Optional[bool]:
+    """What the deployment's own parameters say about vLLM priority scheduling.
+
+    ``None`` where neither source names ``--scheduling-policy``: nothing is
+    said, and GPUStack starts the engine on ``priority`` itself; see
+    :func:`extend_vllm_priority_scheduling_arguments`. ``True`` or ``False``
+    where the deployment chose a policy, and that is what the engine runs
+    with -- GPUStack does not override it.
+    """
+    policy = find_last_parameter(backend_parameters or [], VLLM_SCHEDULING_POLICY_FLAGS)
+    if policy is None:
+        policy = find_last_parameter(
+            argv or [], VLLM_SCHEDULING_POLICY_FLAGS, tokenized=True
+        )
+    if policy is None:
+        return None
+    if "{{" in policy:
+        # A placeholder the worker substitutes: not a policy that can be
+        # read here.
+        return None
+    return policy.lower() == "priority"
+
+
+def sglang_priority_scheduling_state(
+    backend_parameters: Optional[List[str]], argv: Optional[List[str]] = None
+) -> Optional[bool]:
+    """What the deployment's own parameters say about SGLang priority scheduling.
+
+    ``None`` where nothing names the flag and GPUStack starts the engine with
+    it on; see :func:`extend_sglang_priority_scheduling_arguments`. Otherwise
+    the state the deployment set, which is what the engine runs with.
+    """
+    return _bool_flag_on(backend_parameters, argv, SGLANG_PRIORITY_SCHEDULING_FLAGS)
+
+
+def request_priority_injection_enabled(model: Any) -> bool:
+    """Whether ``model``'s ``request_priority_mode`` has the engine started on
+    priority scheduling by GPUStack.
+
+    Anything but ``OFF`` does: the mode is one switch for the whole chain --
+    the engine's parameters here, the gateway's translation of a caller's
+    priority there. A spec with no mode at all is off.
+    """
+    mode = getattr(model, "request_priority_mode", None)
+    value = getattr(mode, "value", mode)
+    # Spelled out rather than imported: ``schemas.models`` reads this module.
+    return value is not None and str(value) != "OFF"
+
+
+def extend_vllm_priority_scheduling_arguments(
+    arguments: List[str], backend_parameters: Optional[List[str]]
+) -> bool:
+    """Start vLLM on priority scheduling, unless the deployment chose a policy.
+
+    Added only where nothing else names ``--scheduling-policy``: a deployment
+    that passed ``fcfs`` meant it, and a version's command that already sets
+    one is left to it. Returns whether the parameter was added.
+    """
+    if vllm_priority_scheduling_state(backend_parameters, arguments) is not None:
+        return False
+    extend_args_no_exist(arguments, ("--scheduling-policy", "priority"))
+    return True
+
+
+def extend_sglang_priority_scheduling_arguments(
+    arguments: List[str], backend_parameters: Optional[List[str]]
+) -> bool:
+    """Turn SGLang priority scheduling on, unless the deployment set the flag.
+
+    Added only where nothing else names ``--enable-priority-scheduling``, so a
+    deployment that passed it, or a version's command that carries it, is left
+    alone. Returns whether the parameter was added.
+    """
+    if (
+        _bool_flag_on(backend_parameters, arguments, SGLANG_PRIORITY_SCHEDULING_FLAGS)
+        is not None
+    ):
+        return False
+    extend_args_no_exist(arguments, "--enable-priority-scheduling")
+    return True
+
+
 def should_default_to_ray(
     backend_version: Optional[str], image_name: Optional[str] = None
 ) -> bool:
@@ -773,3 +989,52 @@ def resolve_executor_backend(
         return "mp" if user_value == "mp" else "ray"
 
     return "ray" if should_default_to_ray(backend_version, image_name) else "mp"
+
+
+def build_pypi_packages_install_script(fail_fast: bool = False) -> str:
+    """Return the POSIX shell snippet that installs `PYPI_PACKAGES_INSTALL` packages.
+
+    Uses `uv pip install --system` when `uv` is available (bridging `PIP_INDEX_URL`
+    and `PIP_EXTRA_INDEX_URL` into `UV_*`), falling back to `pip install`, and
+    unsets `PYPI_PACKAGES_INSTALL` afterward.
+
+    When `fail_fast` is True, exits non-zero if neither `uv` nor `pip` is found
+    on `PATH`.
+    """
+    missing_tool_msg = (
+        "Warning: neither uv nor pip found; cannot install PYPI_PACKAGES_INSTALL"
+    )
+    missing_tool_exit = "\n        exit 1" if fail_fast else ""
+    return f"""if [ -n "${{PYPI_PACKAGES_INSTALL:-}}" ]; then
+    if command -v uv >/dev/null 2>&1; then
+        echo "Installing additional PyPI packages..."
+        export UV_HTTP_TIMEOUT="${{UV_HTTP_TIMEOUT:-500}}"
+        export UV_NO_CACHE="${{UV_NO_CACHE:-1}}"
+        if [ -n "${{PIP_INDEX_URL:-}}" ]; then
+            export UV_DEFAULT_INDEX="${{PIP_INDEX_URL}}"
+            export UV_INDEX_URL="${{PIP_INDEX_URL}}"
+        fi
+        if [ -n "${{PIP_EXTRA_INDEX_URL:-}}" ]; then
+            export UV_INDEX="${{PIP_EXTRA_INDEX_URL}}"
+            export UV_EXTRA_INDEX_URL="${{PIP_EXTRA_INDEX_URL}}"
+        fi
+        set -f
+        uv pip install --system ${{PYPI_PACKAGES_INSTALL}}
+        set +f
+        uv pip tree --system || true
+    elif command -v pip >/dev/null 2>&1; then
+        echo "Installing additional PyPI packages..."
+        export PIP_DISABLE_PIP_VERSION_CHECK=1
+        export PIP_ROOT_USER_ACTION=ignore
+        export PIP_TIMEOUT="${{PIP_TIMEOUT:-500}}"
+        export PIP_NO_CACHE_DIR="${{PIP_NO_CACHE_DIR:-1}}"
+        set -f
+        pip install ${{PYPI_PACKAGES_INSTALL}}
+        set +f
+        pip freeze || true
+    else
+        echo "{missing_tool_msg}" >&2{missing_tool_exit}
+    fi
+    unset PYPI_PACKAGES_INSTALL
+fi
+"""

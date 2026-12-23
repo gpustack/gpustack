@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from huggingface_hub.errors import StrictDataclassFieldValidationError
 from transformers import AutoConfig, PretrainedConfig
 from transformers.integrations.heterogeneity.configuration_utils import (
     AmbiguousGlobalPerLayerAttributeError,
@@ -25,7 +26,7 @@ CATALOG_CASES = json.loads((FIXTURES / "catalog" / "manifest.json").read_text())
 ]
 # These checkpoints require the data-only fallback with the pinned Transformers.
 CUSTOM_CONFIGS = {
-    "DeepSeek-V4.1-Flash-1017",
+    "DeepSeek-V4.1-Flash-1214",
     "MiMo-V2.6-Pro-MOPD",
     "Kimi-K3",
     "Nemotron-3-Nano-Omni-30B-A3B-Reasoning",
@@ -176,7 +177,8 @@ def test_chatglm_aliases_preserve_explicit_fields(
 
 
 @pytest.mark.parametrize(
-    "wrapper", ["flat", "text_config", "llm_config", "thinker_config"]
+    "wrapper",
+    ["flat", "text_config", "llm_config", "thinker_config", "language_config"],
 )
 def test_incomplete_custom_metadata_preserves_unknown_fields(wrapper):
     text = {"model_type": "custom", "num_hidden_layers": 20, "hidden_size": 2048}
@@ -206,7 +208,9 @@ def test_explicit_context_fallback_is_not_reported_as_model_metadata():
     assert model_config.get_max_model_len(config, default=4096) == 4096
 
 
-@pytest.mark.parametrize("wrapper", ["llm_config", "text_config", "thinker_config"])
+@pytest.mark.parametrize(
+    "wrapper", ["llm_config", "text_config", "thinker_config", "language_config"]
+)
 @pytest.mark.parametrize(
     "text_length,root_length,expected",
     [
@@ -221,6 +225,7 @@ def test_text_dimensions_preserve_root_length_fallback(
 ):
     text = {
         "model_type": "custom_text",
+        "num_hidden_layers": 30,
         "num_attention_heads": 16,
         "hidden_size": 2048,
         "max_position_embeddings": text_length,
@@ -240,6 +245,7 @@ def test_text_dimensions_preserve_root_length_fallback(
     )
     assert params.derived_max_seq_len == expected
     assert params.architectures == ["CustomMultimodal"]
+    assert params.num_hidden_layers == 30
     assert params.num_attention_heads == 16
     assert params.hidden_size == 2048
     assert raw == original
@@ -312,7 +318,9 @@ def test_unusable_scaled_length_preserves_declared_length(factor):
     assert model_config.get_max_model_len(config, default=None) == 8192
 
 
-@pytest.mark.parametrize("wrapper", ["llm_config", "text_config", "thinker_config"])
+@pytest.mark.parametrize(
+    "wrapper", ["llm_config", "text_config", "thinker_config", "language_config"]
+)
 @pytest.mark.parametrize("root_architecture", [None, ["InternVLChatModel"]])
 def test_language_parameters_preserve_root_architecture(wrapper, root_architecture):
     text = {
@@ -427,11 +435,21 @@ def test_attention_models_do_not_read_global_ssm_dimensions(nested, field):
     assert raw == original
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("sensitive-checkpoint-content"),
+        StrictDataclassFieldValidationError(
+            "num_attention_heads", TypeError("sensitive-checkpoint-content")
+        ),
+    ],
+    ids=lambda error: type(error).__name__,
+)
 def test_native_parse_failure_reports_reason_without_checkpoint_content(
-    monkeypatch, caplog
+    monkeypatch, caplog, error
 ):
     def unavailable(*args, **kwargs):
-        raise ValueError("sensitive-checkpoint-content")
+        raise error
 
     monkeypatch.setattr(CONFIG_MAPPING["llama"], "from_dict", unavailable)
     with caplog.at_level(logging.DEBUG, logger=model_config.__name__):
@@ -444,7 +462,7 @@ def test_native_parse_failure_reports_reason_without_checkpoint_content(
         )
     assert config.num_attention_heads == 8
     assert model_config.get_max_model_len(config, default=None) == 8192
-    assert "installed config loading failed (ValueError)" in caplog.text
+    assert f"installed config loading failed ({type(error).__name__})" in caplog.text
     assert "sensitive-checkpoint-content" not in caplog.text
 
 
@@ -466,6 +484,30 @@ def test_native_parse_failure_cannot_mutate_fallback_metadata(monkeypatch):
     assert parsed.num_attention_heads == 8
     assert parsed.quantization_config == original["quantization_config"]
     assert raw == original
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_special_float_tags_are_decoded_before_native_parsing(nested):
+    text = {
+        "model_type": "nemotron_h",
+        "time_step_limit": [0.0, {"__float__": "Infinity"}],
+    }
+    raw = {"model_type": "custom", "text_config": text} if nested else text
+    config = model_config.get_hf_text_config(
+        model_config.safe_pretrained_config_from_dict(raw)
+    )
+    assert isinstance(config, CONFIG_MAPPING["nemotron_h"])
+    assert list(config.time_step_limit) == [0.0, float("inf")]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [{"__float__": "Infinity", "unit": "s"}, {"__float__": "inf"}, {"__float__": [1]}],
+)
+def test_dicts_that_are_not_float_tags_stay_data(value):
+    raw = {"model_type": "custom", "time_step_limit": [0.0, value]}
+    config = model_config.safe_pretrained_config_from_dict(raw)
+    assert config.time_step_limit == [0.0, value]
 
 
 @pytest.mark.parametrize("known", [False, True])

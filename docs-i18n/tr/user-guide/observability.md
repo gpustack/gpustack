@@ -124,7 +124,9 @@ Tempo, saklama süresi dolan blokları düzenli temizlik sırasında siler. Sakl
 
 Saklanan blokların kaplayacağı alanı hesaplamak için saniyede alınan iz sayısını, iz başına diskteki ortalama blok baytı ve saniye cinsinden saklama süresiyle çarpın. Örnek hesapta saniyede 10 istek, %100 örnekleme, örneklenen istek başına bir iz ve iz başına diskte 1.000 blok baytı varsayın. Bu, günde yaklaşık 864 MB ve yedi günde yaklaşık 6,05 GB blok alanı demektir. Örnek olarak %50 ek alan ayrıldığında toplam yaklaşık 9,1 GB olur. Gerekli birim kapasitesini ve ek alanı belirlemek için temsili bir iş yükünde iz başına blok baytını ve WAL, blok birleştirme ve silinmeyi bekleyen blokların en yüksek alan kullanımını ölçün.
 
-Dağıtım ayrıntılarındaki `Request Tracing` sekmesi başlangıçta son 24 saati arar. İzleri görüntülemek için kuruluş sahibi rolü veya platform yöneticisi yetkisi gerekir. GPUStack, dağıtım metrikleriyle aynı model görünürlüğü kurallarını uygular. Sonuçlar arasında gezinin veya İstek Kimliğini ya da İz Kimliğini GPUStack veya Tempo'da göründüğü biçimde yapıştırın. Günlük aktarımı yapılandırılmışsa istek ayrıntılarındaki İstek Kimliğini kopyalayıp günlük arka ucunuzda arayın. Harici Tempo için sorgu uç noktasını `GPUSTACK_TRACE_QUERY_URL` veya `tracing.queryURL` ile ayarlayın.
+Dağıtım ayrıntılarındaki `Request Tracing` sekmesi başlangıçta son 24 saati arar. İzleri görüntülemek için kuruluş sahibi rolü veya platform yöneticisi yetkisi gerekir. GPUStack, dağıtım metrikleriyle aynı model görünürlüğü kurallarını uygular. Sonuçlar arasında gezinin veya İstek Kimliğini ya da İz Kimliğini GPUStack veya Tempo'da göründüğü biçimde yapıştırın. Tüm hedefleri aynı modeli gösteren bir rotadan gelen 503 yanıtı burada motor metrikleri olmadan hata olarak görünür. Günlük aktarımı yapılandırılmışsa istek ayrıntılarındaki İstek Kimliğini kopyalayıp günlük arka ucunuzda arayın. Harici Tempo için sorgu uç noktasını `GPUSTACK_TRACE_QUERY_URL` veya `tracing.queryURL` ile ayarlayın.
+
+Varsayılan **Platform istekleri** kapsamında her satır bir modele gelen bir isteği gösterir. Yedek modele geçildiğinde her iki modelde de bir kayıt görünebilir. Ayrı Prefill ve Decode işlemleri dahil her çağrıyı incelemek için **Yönlendirici çağrıları** veya **Motor çağrıları** seçeneğini kullanın. Platform ve yönlendirici isteklerini HTTP durumuna göre filtreleyebilirsiniz. HTTP 200 alındıktan sonra akış kesilirse istek hem 2xx hem de bağlantısı kesilen istekler filtresiyle eşleşir. Nihai sonucu, yeniden denemeleri ve motor sürelerini görmek için satırı açın.
 
 Harici Tempo kullanırken her GPUStack kurulumu için ayrı bir Tempo kiracısı veya ayrı bir Tempo örneği gerekir. Bir kuruluma ait tüm iz yazma ve sorgulama işlemlerini aynı kiracıya yönlendirin. Model kimlikleri yalnızca ilgili GPUStack kurulumu içinde benzersizdir. Kiracı paylaşılırsa kullanıcılar başka bir kurulumda aynı model kimliğine ait istekleri görebilir.
 
@@ -165,7 +167,7 @@ Docker, Tempo ve Alloy'u GPUStack kapsayıcısında çalıştırır. Tempo, WAL 
 
 Yerleşik Higress ağ geçidi varsayılan olarak JSON biçiminde erişim günlüğü yazar. Biçimi değiştirmek için Helm values dosyasında `higress-core.meshConfig.accessLogEncoding` ve `higress-core.meshConfig.accessLogFormat` değerlerini ayarlayın.
 
-Tempo ve Alloy imajları, varsayılan değeri `docker.io` olan `global.hub` ayarını kullanır. Özel bir kayıt defterine yansıtırken `grafana/tempo` ve `grafana/alloy` depo yollarını koruyun.
+Tempo ve Alloy imajları, varsayılan değeri `docker.io` olan `global.hub` ayarını kullanır. Özel bir kayıt defterine yansıtırken `gpustack/mirrored-tempo` ve `gpustack/mirrored-alloy` depo yollarını koruyun.
 
 Chart, Tempo'yu Sunucu Pod'larından ayrı çalıştırır ve varsayılan olarak `/var/tempo` yoluna bir `emptyDir` bağlar. Tempo Pod'u değiştirildiğinde bu birimde saklanan izler kaybolur. Pod değişimlerinde izleri korumak için `tracing.tempo.existingClaim` değerini sürümün ad alanındaki mevcut bir PVC'ye ayarlayın. Birim, `10001` UID'si veya grubu tarafından yazılabilir olmalıdır. Blok saklama süresini değiştirmek için `tracing.tempo.retention` değerini ayarlayın ve sürümü yükseltin. Saklama süresi boş veya geçersizse `168h` kullanılır.
 
@@ -194,7 +196,9 @@ logging:
     - '\b1[3-9][0-9]{9}\b'
 ```
 
-Kuralları uygulamak için Docker konteynerlerini yeniden oluşturun veya Helm sürümünü yükseltin. Günlük sisteminizde aktarılan kayıtları `request_id` ile kontrol edin. Kurallar GPUStack tarafından yönetilen Alloy'un yeni aktardığı kayıtlara uygulanır. Özgün kayıtlara `docker logs`, `kubectl logs` veya çalışma zamanının günlük dosyalarından erişebilirsiniz. Daha önce aktarılmış kayıtlar ve izler bu kuralların kapsamı dışındadır. Geçersiz kurallar Alloy'un günlük aktarımını durdurabilir. Bu durumda GPUStack isteklere hizmet vermeyi sürdürür.
+Kuralları uygulamak için Docker konteynerlerini yeniden oluşturun veya Helm sürümünü yükseltin. Günlük sisteminizde aktarılan kayıtları `request_id` ile kontrol edin. Kurallar GPUStack tarafından yönetilen Alloy'un yeni aktardığı kayıtlara uygulanır. Özgün kayıtlara `docker logs`, `kubectl logs` veya çalışma zamanının günlük dosyalarından erişebilirsiniz. Daha önce aktarılmış kayıtlar ve izler bu kuralların kapsamı dışındadır.
+
+Docker günlük aktarımında hatalı biçimlendirilmiş `GPUSTACK_LOG_REDACT_PATTERNS`, GPUStack hizmetleri başlamadan önce ön çalıştırma adımının çıkmasına neden olur; bu nedenle konteyner başlatmayı tamamlayamaz. Değer, her girdisi boş olmayan bir dize olan geçerli bir JSON dizisi olmalıdır. Konteyner günlüğü `Failed to pre-check the configuration: GPUSTACK_LOG_REDACT_PATTERNS must be a JSON array of strings` hatasını bildirir veya sorunlu girdiyi `GPUSTACK_LOG_REDACT_PATTERNS[<index>] must be a non-empty RE2 expression` olarak tanımlar. JSON'u veya belirtilen girdiyi düzeltin ve ardından konteyneri yeniden oluşturun. Bu ön çalıştırma denetimi boş olmayan RE2 ifadelerini derlemez; Alloy'un derleyemediği bir ifade, GPUStack isteklere hizmet vermeye devam ederken günlük aktarımını yine de durdurabilir.
 
 ### Bir İsteği Bulma { #look-up-a-request }
 
@@ -231,6 +235,23 @@ Veri saklama ve erişim ayarlarını harici platformda yönetin. Kiracı kullan�
 !!! tip "PD motor günlüklerini bulma"
 
     SGLang Mooncake için her iki motorun günlüklerini `request_id` ile bulun ve gönderim denemelerini `pd_attempt_id` ile ayırt edin. vLLM NIXL için giriş kaydını `request_id` ile bulun, ardından buradaki `pd_coordinator_id` değerini iki motorun günlüklerinde arayın. Giriş kaydında bu alan yoksa isteğin zamanı ve model örneğiyle Prefill günlüklerini daraltın ve doğruladığınız kayıttaki `pd_coordinator_id` değerini kopyalayın.
+
+### Sistem Sağlığı ve Aktarılan Günlük Sorguları { #system-health-and-exported-log-queries }
+
+Platform yöneticileri, GPUStack'in REST API'si, yerleşik [Asistan](assistant.md) veya [MCP Sunucusu](../integrations/mcp-server.md) aracılığıyla kontrol düzlemi sağlığını inceleyebilir ve aktarılan Loki günlüklerini doğrudan sorgulayabilir:
+
+- **Kontrol düzlemi sağlığı** (`GET /v2/system/health`, `inspect_system_health` aracı): Veritabanı yoklama gecikmesini, Event Bus abone kuyruğu doygunluğunu, sağlıksız worker'ları ve model örneklerini ve günlük aktarımı, günlük sorgulama, izleme ve iz sorgulamanın yapılandırılıp yapılandırılmadığını döndürür. Günlük sorgu arka ucu olmadan da çalışır.
+- **Aktarılan sistem günlükleri** (`GET /v2/system/logs`, `query_system_logs` aracı): Sınırlı yapılandırılmış filtrelerle Loki'den aktarılan günlükleri sorgular (`service`: `all`, `gpustack.server`, `gpustack.worker`, `higress` veya `gpustack.engine`; en düşük önem düzeyi `severity` (`ERROR`, `WARNING` veya `INFO`); `request_id`; `trace_id`; `worker_id`; `model_id`; `model_instance_id`; `keyword`; en fazla 24 saatlik zaman penceresi, varsayılan `15m`; `limit` en fazla 100). Döndürülen tanılama metninde bulunan kimlik bilgileri maskelenir.
+
+`/v2/system/logs` ve `query_system_logs` özelliklerini etkinleştirmek için GPUStack Sunucusunda Loki temel URL'sini yapılandırın:
+
+- `--log-query-url` / `GPUSTACK_LOG_QUERY_URL`: Loki HTTP(S) temel URL'si (örneğin `https://loki.example.com:3100`).
+- `GPUSTACK_LOG_QUERY_AUTHORIZATION`: Kimlik doğrulamalı HTTPS Loki uç noktaları için isteğe bağlı `Authorization` başlık değeri.
+- `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE`: HTTPS Loki uç noktaları için isteğe bağlı özel CA paketi yolu.
+
+Hem `GPUSTACK_LOG_QUERY_AUTHORIZATION` hem de `--log-query-ca-file` / `GPUSTACK_LOG_QUERY_CA_FILE`, `https://` şemalı bir `GPUSTACK_LOG_QUERY_URL` gerektirir.
+
+Komut satırı seçenekleri ortam değişkenlerinden, ortam değişkenleri de YAML ayarlarından önceliklidir. Loki adresinin şemasını, ana makinesini veya bağlantı noktasını değiştirirken devralınan yetkilendirme başlığını ve CA dosyası yolunu aynı yapılandırma kaynağında yeniden ayarlayın veya açıkça boş bırakın. Aksi hâlde sunucu başlamaz. Kimlik doğrulaması gerektiren bir adrese geçerken URL ile kimlik bilgilerini ortam değişkenlerinde birlikte ayarlayın.
 
 ## Eski Oluşturma Kurulumlarından Geçiş { #migration-from-older-compose-setups }
 
@@ -355,6 +376,11 @@ Bu ölçümler, metrics_config.yaml'da tanımlandığı gibi çeşitli çalışm
 | gpustack:model_instance_status              | Gauge | Her model örneğinin durumu (durum etiketiyle).             |
 | gpustack:model_instance_restart_count       | Gauge | Model örneği yeniden başlatma sayısı.                                 |
 | gpustack:model_instance_latest_restart_time | Gauge | Unix zaman damgası saniyesi olarak model örneği en son yeniden başlatma süresi. |
+| gpustack:server_gc_full_duration_seconds    | Histogram | Sunucuda tam çöp toplama (2. nesil) işleminin saniye cinsinden süresi. |
+
+Büyük kümelerde sık yapılan tam çöp toplama işlemleri API isteklerini geciktirebilir. Sunucu metrikleri etkinken her sunucunun tam çöp toplamaya ayırdığı zamanın yüzdesini tahmin etmek için `100 * rate(gpustack:server_gc_full_duration_seconds_sum[15m])` sorgusunu kullanın. Bu değeri istek gecikmesi ve sürecin yerleşik bellek kullanımı (RSS) ile karşılaştırın.
+
+Sunucu varsayılan olarak Python'un çöp toplama eşiklerini korur. Tam çöp toplama sıklığını azaltmayı denemek için sunucuda [`GPUSTACK_SERVER_GC_THRESHOLD2=500`](../environment-variables.md#server-garbage-collection) ayarını yapın ve sunucuyu yeniden başlatın. `threshold2` sonundaki `2`, Python'un en eski neslini belirtir. Eşik, 1. nesil toplama sayısına dayanır. Python tam toplama için [başka koşulları](https://docs.python.org/3.11/library/gc.html#gc.set_threshold) da değerlendirir. Worker eşikleri korunur. Daha yüksek bir eşik, erişilemeyen nesnelerin bellekte daha uzun kalmasına ve bellek kullanımının artmasına yol açabilir. Tek bir toplama işleminin süresini sınırlamaz. Ayarı geri almak için değişkeni kaldırıp sunucuyu yeniden başlatın.
 
 ### Olay Veri Yolu Metrikleri { #event-bus-metrics }
 

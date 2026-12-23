@@ -124,6 +124,9 @@ GPUStack, yapay zeka çıkarımı için çok çeşitli hızlandırıcıları des
     <div class="logo-tile" data-tooltip="T-Head PPU">
         <img src="../assets/logos/thead.png" alt="T-Head" class="off-glb">
     </div>
+    <div class="logo-tile" data-tooltip="Intel GPU">
+        <img src="../assets/logos/intel.png" alt="Intel" class="off-glb">
+    </div>
 </div>
 
 Ayrıntılı gereksinimler ve kurulum talimatları için [Yükleme Gereksinimleri](installation/requirements.md) belgelerine bakın.

@@ -129,6 +129,48 @@ class WorkerFilesystemClient:
         )
         return json.loads(body).get("size", 0)
 
+    async def read_safetensors_tensors(
+        self,
+        worker: Worker,
+        path: str,
+        marker: Optional[str] = None,
+        *,
+        pattern: Optional[str] = None,
+        require_index: bool = False,
+    ) -> Dict[str, Dict]:
+        """
+        Read the dtype and data_offsets of matching weight tensors on a worker.
+
+        Args:
+            worker: The worker to query
+            path: The model directory path
+            marker: Substring of the dot-prefixed tensor names to match
+            pattern: Regular expression matching tensor names
+            require_index: Only scan shards selected by a valid root safetensors index
+
+        Returns:
+            Tensor names mapped to their dtype and data_offsets
+        """
+        params = {"path": path}
+        if pattern is not None:
+            params["pattern"] = pattern
+        elif marker is not None:
+            params["marker"] = marker
+        else:
+            raise ValueError("Either marker or pattern must be specified")
+        if require_index:
+            params["require_index"] = "true"
+        _, body = await request_to_worker(
+            worker=worker,
+            method="GET",
+            path="files/safetensors-tensors",
+            proxy_client=self._http_client,
+            no_proxy_client=self._http_client_no_proxy,
+            params=params,
+            timeout=aiohttp.ClientTimeout(total=_TIMEOUT, sock_connect=5),
+        )
+        return json.loads(body)
+
     async def parse_gguf(
         self,
         worker: Worker,

@@ -1,13 +1,12 @@
 import logging
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlencode, urlparse
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlencode
 
-import aiohttp
 from sqlalchemy.orm import selectinload
-from fastapi import APIRouter, Request, status
+from fastapi import APIRouter, Request
 from fastapi.responses import RedirectResponse, StreamingResponse
+from gpustack_runtime.detector.ascend import get_ascend_cann_variant
 
-from gpustack import envs
 from gpustack.policies.worker_filters.label_matching_filter import label_matching
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.exceptions import (
@@ -23,9 +22,12 @@ from gpustack.api.tenant import (
 )
 from gpustack.routes.models import assert_cluster_belongs_to_org
 from gpustack.schemas.cache_providers import (
+    ASCEND_DEFAULT_VARIANT,
+    CPU_BACKEND,
     CUSTOM_VERSION,
     CacheProvider,
     CacheProviderL2Backend,
+    CacheProviderVersionConfig,
     localized_default,
     resolved_field_values,
 )
@@ -47,7 +49,7 @@ from gpustack.schemas.cache_services import (
     CacheServiceUpdate,
     CacheServicesPublic,
 )
-from gpustack.schemas.common import Pagination
+from gpustack.schemas.common import DatabaseId, Pagination
 from gpustack.config.config import get_global_config
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.models import (
@@ -57,7 +59,7 @@ from gpustack.schemas.models import (
     shared_cache_service_ids_by_role,
 )
 from gpustack.schemas.principals import PrincipalType, platform_principal_id
-from gpustack.schemas.workers import SystemReserved, Worker
+from gpustack.schemas.workers import SystemReserved, Worker, WorkerStateEnum
 from gpustack.server.cache_provider_catalog import (
     get_cache_provider,
     get_cache_providers,
@@ -72,9 +74,18 @@ from gpustack.monitoring.cache import (
     collect_cache_service_metrics,
 )
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
-from gpustack.server.worker_request import stream_to_worker
+from gpustack.server.worker_request import (
+    build_log_stream_timeout,
+    format_log_stream_exception,
+    stream_to_worker,
+)
 from gpustack.utils.grafana import resolve_grafana_base_url
 from gpustack.utils.unit import byte_to_gib
+from gpustack.utils.url_security import (
+    CredentialsInURLError,
+    URLSecurityError,
+    validate_http_url,
+)
 from gpustack.worker.logs import LogOptionsDep
 
 logger = logging.getLogger(__name__)
@@ -293,9 +304,9 @@ def _reject_placeholder_secrets(
 async def get_cache_services(
     ctx: TenantContextDep,
     params: ListParamsDep,
-    id: Optional[int] = None,
-    cluster_id: Optional[int] = None,
-    worker_id: Optional[int] = None,
+    id: Optional[DatabaseId] = None,
+    cluster_id: Optional[DatabaseId] = None,
+    worker_id: Optional[DatabaseId] = None,
     state: Optional[CacheServiceStateEnum] = None,
     provider_name: Optional[str] = None,
     search: Optional[str] = None,
@@ -475,7 +486,6 @@ async def _proxy_instance_logs(
 ):
     """Proxy the instance's container logs from its worker. The worker
     resolves the workload name from the (service, instance) id pair."""
-    timeout = aiohttp.ClientTimeout(total=envs.PROXY_TIMEOUT, sock_connect=5)
     params = {
         "tail": log_options.tail,
         "follow": log_options.follow,
@@ -490,17 +500,14 @@ async def _proxy_instance_logs(
                 message="offset cannot be combined with tail or follow"
             )
         params.update(offset=log_options.offset, limit=log_options.limit)
-    if not log_options.follow:
-        # A bounded-memory download can outlast a total request deadline.
-        timeout = aiohttp.ClientTimeout(total=None, sock_connect=5, sock_read=120)
-
-    def on_exception(e: Exception, t: aiohttp.ClientTimeout) -> tuple[str, int]:
-        msg = (
-            f"Unable to read logs: {type(e).__name__}"
-            if not isinstance(e, TimeoutError)
-            else "Log stream timed out. Please reopen the log page."
-        )
-        return f"{msg}\n", status.HTTP_500_INTERNAL_SERVER_ERROR
+    timeout = build_log_stream_timeout(
+        follow=log_options.follow,
+        timeout_seconds=(
+            request.app.state.server_config.log_stream_timeout_seconds
+            if log_options.follow
+            else None
+        ),
+    )
 
     return StreamingResponseWithStatusCode(
         stream_to_worker(
@@ -511,7 +518,7 @@ async def _proxy_instance_logs(
             no_proxy_client=request.app.state.http_client_no_proxy,
             params=params,
             timeout=timeout,
-            on_exception=on_exception,
+            on_exception=format_log_stream_exception,
             raw=True,
         ),
         media_type="application/octet-stream",
@@ -848,10 +855,170 @@ async def _validate_cache_service_memory(
             )
 
 
+def _worker_runtimes(worker: Worker) -> List[Tuple[str, Optional[str]]]:
+    """Derive reported (backend, variant) coordinates for a worker.
+
+    Returns an empty list when the worker has not reported GPU inventory yet
+    (``status is None``, ``status.gpu_devices is None``, or a provisioning
+    placeholder with an empty device list and no reported host capacity), so
+    unreported workers are not misclassified as CPU-only.
+    """
+    status = worker.status
+    if status is None or status.gpu_devices is None:
+        return []
+    if status.gpu_devices:
+        runtimes: List[Tuple[str, Optional[str]]] = []
+        for device in status.gpu_devices:
+            backend = (device.type or "").strip().lower()
+            if not backend:
+                continue
+            variant = None
+            if backend == "cann":
+                arch_family = getattr(device, "arch_family", None)
+                resolved = get_ascend_cann_variant(arch_family) if arch_family else None
+                variant = (
+                    resolved.lower() if resolved else None
+                ) or ASCEND_DEFAULT_VARIANT
+            runtimes.append((backend, variant))
+        return runtimes
+    state = getattr(worker, "state", None)
+    if isinstance(state, WorkerStateEnum) and state.is_provisioning:
+        return []
+    cpu = getattr(status, "cpu", None)
+    memory = getattr(status, "memory", None)
+    if (cpu is not None and (cpu.total or 0) > 0) or (
+        memory is not None and (memory.total or 0) > 0
+    ):
+        return [(CPU_BACKEND, None)]
+    return []
+
+
+def _select_target_workers(
+    workers: Sequence[Worker],
+    service: CacheServiceBase,
+    provider: CacheProvider,
+) -> List[Worker]:
+    """Select the cluster workers that enabled components will place on.
+
+    Matches placement in ``CacheServiceController``: workers are filtered by
+    ``worker_selector`` and ordered with ``worker_id`` first; enabled
+    ``per_node`` components run on every matching worker, while enabled
+    ``replicas`` components take the first ``replica_count`` workers.
+    """
+    matched = sorted(
+        (
+            worker
+            for worker in workers
+            if label_matching(service.worker_selector or {}, worker.labels or {})
+        ),
+        key=lambda worker: (worker.id != service.worker_id, worker.id),
+    )
+    if not matched:
+        return []
+
+    fields = service.config.fields if service.config else None
+    selected_ids = set()
+    for component, topology in provider.component_layouts().items():
+        if not provider.component_enabled(component, fields):
+            continue
+        if topology == "per_node":
+            return matched
+        replicas = provider.component_replica_count(component, fields)
+        for worker in matched[:replicas]:
+            selected_ids.add(worker.id)
+
+    return [worker for worker in matched if worker.id in selected_ids]
+
+
+def _has_runtime_version_split(
+    provider: CacheProvider,
+    default_config: CacheProviderVersionConfig,
+) -> bool:
+    """Whether another declared version covers a runtime the default does not."""
+    if not provider.versions or len(provider.versions) <= 1:
+        return False
+    if not default_config.runtime_images:
+        return False
+    default_runtimes = set(default_config.runtime_images)
+    return any(
+        not cfg.runtime_images or bool(set(cfg.runtime_images) - default_runtimes)
+        for cfg in provider.versions.values()
+    )
+
+
+async def _resolve_and_validate_provider_version(
+    session: SessionDep,
+    cache_service_in: CacheServiceCreate,
+    provider: Optional[CacheProvider],
+    *,
+    omitted_version: bool,
+) -> None:
+    """Pin an omitted version and verify runtime compatibility on create.
+
+    For providers whose accelerator families sit on different package versions,
+    omitted versions are resolved against target workers' reported runtimes and
+    deferred while GPU inventory is still unreported. Explicit (and resolved)
+    versions carrying ``runtime_images`` are rejected when target workers have
+    reported runtimes and none can run the version.
+    """
+    if provider is None or cache_service_in.provider_version == CUSTOM_VERSION:
+        return
+
+    version_config, resolved_version = provider.get_version_config(
+        cache_service_in.provider_version
+    )
+    if version_config is None:
+        return
+
+    runtime_split = omitted_version and _has_runtime_version_split(
+        provider, version_config
+    )
+    if not runtime_split and omitted_version:
+        cache_service_in.provider_version = resolved_version
+
+    if not runtime_split and not version_config.runtime_images:
+        return
+
+    workers = await Worker.all_by_fields(
+        session,
+        {"cluster_id": cache_service_in.cluster_id},
+        extra_conditions=[Worker.deleted_at.is_(None)],
+    )
+    target_workers = _select_target_workers(workers, cache_service_in, provider)
+    runtimes = [rt for worker in target_workers for rt in _worker_runtimes(worker)]
+
+    if runtime_split:
+        if not runtimes:
+            cache_service_in.provider_version = None
+            return
+        resolved = provider.default_version_for_runtimes(runtimes)
+        if resolved:
+            cache_service_in.provider_version = resolved
+            version_config, _ = provider.get_version_config(resolved)
+
+    if (
+        version_config is not None
+        and version_config.runtime_images
+        and runtimes
+        and not any(
+            version_config.supports_runtime(backend, variant)
+            for backend, variant in runtimes
+        )
+    ):
+        raise BadRequestException(
+            message=(
+                f"Cache provider '{provider.name}' version "
+                f"'{cache_service_in.provider_version}' has no compatible image "
+                "for the target workers"
+            )
+        )
+
+
 def _validate_cache_service_provider(
     cache_service_in: CacheServiceCreate,
     provider: Optional[CacheProvider],
     creating: bool = True,
+    pin_default: bool = True,
 ) -> None:
     """Reject provider/version combinations the catalog can't serve."""
     if provider is None:
@@ -916,7 +1083,7 @@ def _validate_cache_service_provider(
     # On the way in only. An edit carries the fields it changes, so an absent
     # version means "unchanged" — assigning one here would enter
     # model_fields_set and write today's default over what the service pins.
-    if creating:
+    if creating and pin_default:
         cache_service_in.provider_version = resolved_version
 
 
@@ -1176,21 +1343,21 @@ def _validate_management_url(
         raise BadRequestException(
             message="config.management_url must be at most 2048 characters"
         )
-    # urlparse accepts whitespace inside the netloc, so guard separately
-    parsed = urlparse(management_url)
-    if (
-        parsed.scheme not in ("http", "https")
-        or not parsed.netloc
-        or any(ch.isspace() for ch in management_url)
-    ):
-        raise BadRequestException(
-            message="config.management_url must be a valid http(s) URL"
+    try:
+        validate_http_url(
+            management_url,
+            allowed_schemes=("http", "https"),
+            allow_credentials=False,
+            max_length=None,
         )
-    # a display-only link must not smuggle credentials into stored config
-    if parsed.username or parsed.password:
+    except CredentialsInURLError:
         raise BadRequestException(
             message="config.management_url must not embed credentials"
-        )
+        ) from None
+    except URLSecurityError:
+        raise BadRequestException(
+            message="config.management_url must be a valid http(s) URL"
+        ) from None
 
 
 async def _validate_cache_service_placement(
@@ -1392,16 +1559,20 @@ async def create_cache_service(
     # Resolved once and handed to every check below: they all judge the same
     # declaration, and the catalog is a table now.
     provider = await get_cache_provider(session, cache_service_in.provider_name)
-    _validate_cache_service_provider(cache_service_in, provider)
+    omitted_version = not cache_service_in.provider_version
+    _validate_cache_service_provider(cache_service_in, provider, pin_default=False)
     _validate_cache_service_custom_version(cache_service_in, provider)
     _validate_cache_service_config(cache_service_in, provider)
     _validate_management_url(cache_service_in, provider)
     _validate_fields(cache_service_in, provider)
-    _validate_resource_claims(cache_service_in, provider)
     _validate_cache_service_l2_storage(cache_service_in, provider)
     _validate_cache_service_worker_selector(cache_service_in)
     _reject_placeholder_secrets(cache_service_in, provider)
     await _validate_cache_service_placement(session, cache_service_in, provider)
+    await _resolve_and_validate_provider_version(
+        session, cache_service_in, provider, omitted_version=omitted_version
+    )
+    _validate_resource_claims(cache_service_in, provider)
     await _validate_cache_service_memory(session, cache_service_in, provider)
 
     cache_service_dict = cache_service_in.model_dump()

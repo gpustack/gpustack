@@ -71,15 +71,21 @@ gpustack start [OPTIONS]
 | `--database-port` değer                          | `5432`                                           | Yerleşik PostgresSQL veritabanının portu. |
 | `--metrics-port` değer                           | `10161`                                          | Sunucu metriklerinin yayımlanacağı port. |
 | `--disable-metrics`                              | `False`                                          | Sunucu metriklerini devre dışı bırakır. |
+| `--usage-ingest-port` değer                       | `30081`                                          | Ağ geçidi kullanım alma servisinin bağlandığı port. |
+| `--usage-ingest-address` değer                    | (boş)                                            | Alma servisi bu ana makinenin dışında çalıştığında ağ geçidinin kullanım raporlarını gönderdiği `host:port` (örneğin Kubernetes'te bir Service). Belirtilmezse gömülü ağ geçidi için loopback servisi, aksi halde API sunucusu kullanılır. |
+| `--disable-usage-ingest`                         | `False`                                          | Ağ geçidi kullanım raporlarını ayrı bir alma servisi yerine API sunucusunda işler. |
 | `--disable-worker`                               | (boş)                                          | (KULLANIMDAN KALDIRILDI) GPUStack sunucusunun yerleşik worker'ını devre dışı bırakır. Yeni kurulumlarda varsayılan olarak yerleşik worker bulunmaz. Gerekirse '--enable-worker' ile etkinleştirin. İki bayrak da ayarlanmazsa geriye uyumluluk için v2.0.1 öncesindeki eski kurulumlarda yerleşik worker varsayılan olarak etkinleştirilir. |
 | `--enable-worker`                                | `False`                                          | GPUStack sunucusunun yerleşik worker'ını etkinleştirir. |
 | `--bootstrap-password` değer                     | Otomatik oluşturulur.                                  | Varsayılan yönetici kullanıcısının ilk parolası. |
+| `--jwt-token-expire-minutes` değer | `120` | Her web arayüzü oturum belirtecinin ve çerezinin dakika cinsinden geçerlilik süresi (1 ile 525600 arası). Etkin oturumlar süre dolmadan yenilenebilir. Şu ortam değişkeniyle de ayarlanabilir `GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES`. |
+| `--log-stream-timeout-seconds` değer | `GPUSTACK_PROXY_TIMEOUT_SECONDS` (varsayılan `1800`) | Çalışana gönderilen canlı günlük isteğinin saniye cinsinden toplam zaman aşımı. Model örnekleri, benchmark'lar ve KV Cache için geçerlidir. `0`, toplam süre sınırını kaldırır; çıktısı olmayan boşta kalmış akışlar yine de `GPUSTACK_PROXY_TIMEOUT_SECONDS` (varsayılan `1800`) sonunda zaman aşımına uğrar. Şu ortam değişkeniyle de ayarlanabilir `GPUSTACK_LOG_STREAM_TIMEOUT_SECONDS`. |
 | `--database-url` değer                           | Yerleşik PostgreSQL.                             | Veritabanının URL'si. PostgreSQL 13.0+, MySQL 8.0.36+ ve openGauss (postgresql:// şeması) ile OceanBase (mysql:// şeması) gibi uyumlu veritabanları desteklenir. Örnek: postgresql://username:password@host:port/dbname veya mysql://username:password@host:port/dbname |
 | `--redis-url` değer                              | None                                             | Hızlı ve paylaşılan duruma ihtiyaç duyan özellikler (LB eklentisinin paylaşılan durum arka ucu) için harici Redis URL'si. Biçim: `redis://host[:port][/db]`. Kimlik bilgileri ağ geçidi CR'sine yazılacağı için kabul edilmez; TLS (`rediss://`) desteklenmez. |
 | `--ssl-keyfile` değer                            | (boş)                                          | SSL anahtar dosyasının yolu. |
 | `--ssl-certfile` değer                           | (boş)                                          | SSL sertifika dosyasının yolu. |
 | `--ssl-ca-certfile` değer                        | (boş)                                          | Worker'ların GPUStack sunucusunu doğrulamak için kullandığı PEM CA paketinin yolu. Sunucu sertifikası özel bir CA tarafından imzalanmışsa gereklidir. |
 | `--force-auth-localhost`                         | (ayarlanmamış)                                          | (Kullanımdan kaldırıldı, etkisiz) Localhost üzerinden gelen çağrıların kimliği her zaman doğrulanır. Geriye uyumluluk için korunmuştur ve gelecekteki bir sürümde kaldırılacaktır. |
+| `--scheduler-validation` | (ayarlanmamış) | Tüm dağıtımlarda [motor uyumluluk kontrolleri](../environment-variables.md#engine-compatibility-checks) için `strict` veya `warn` modunu zorunlu kılar. Model ve rol ayarlarını kullanmak için bu seçeneği ayarlamayın. |
 | `--disable-update-check`                         | `False`                                          | Güncelleme denetimini devre dışı bırakır. |
 | `--ota-server-url` değer                         | (boş)                                          | Resmî içerik kaynaklarının okunduğu OTA sunucusunun URL'si. İndeks ve dosyalar doğrudan bu URL altında bulunur, örneğin https://ota.example.com/gpustack. Varsayılan, genel OTA sunucusudur. Ağınızdan erişilemiyorsa kendi kopyanızı belirtin veya kurum içi dağıtımı kendi deponuzdan beslemek için bu ayarı kullanın. Üç içerik türünün tamamını kapsar; `Official` durumları ve otomatik güncellemeleri korunur. Arayüzdeki `Reset to Official Source` işlemi bu adrese döner. [OTA İçerik Güncellemeleri](../user-guide/ota-content-updates.md) bölümüne bakın. |
 | `--disable-openapi-docs`                         | `False`                                          | Otomatik oluşturulan OpenAPI belge uç noktalarını devre dışı bırakır: /docs adresindeki Swagger UI, /redoc adresindeki ReDoc ve /openapi.json adresindeki ham belirtim. |
@@ -94,6 +100,7 @@ gpustack start [OPTIONS]
 | `--oidc-client-secret` değer                     | (boş)                                          | OpenID Connect istemci sırrı. |
 | `--oidc-redirect-uri` değer                      | (boş)                                          | OIDC uygulamanızda yapılandırılan yönlendirme URI'si. `<server-url>/auth/oidc/callback` olarak ayarlanmalıdır. |
 | `--external-auth-post-logout-redirect-key` değer | (boş)                                          | Farklı IdP'lerde oturum kapatma sonrası yönlendirme için kullanılan ortak parametre adı. Hem OIDC hem SAML için uygulanır. |
+| `--oidc-pkce`                                    | `False`                                          | OIDC ile giriş için `S256` yöntemiyle PKCE etkinleştirir. |
 | `--oidc-skip-userinfo`                           | `False`                                          | OIDC userinfo_endpoint isteğini atlar ve bilgileri doğrudan başlıktan ayrıştırmayı dener. |
 | `--oidc-use-userinfo`                            | (boş)                                          | [Kullanımdan kaldırıldı] Kimlik doğrulamadan sonra kullanıcı ayrıntılarını almak için UserInfo uç noktasını kullanır. |
 | `--saml-idp-server-url` değer                    | (boş)                                          | SAML kimlik sağlayıcısı sunucu URL'si. |
@@ -124,6 +131,8 @@ gpustack start [OPTIONS]
 | `--gateway-concurrency` değer                    | `16`                                             | Yerleşik ağ geçidinin eş zamanlı bağlantı sayısı. |
 | `--disable-builtin-observability`                | `False`                                          | Yerleşik Grafana ve Prometheus servislerini devre dışı bırakır. |
 | `--trace-query-url` value | (boş) | Dağıtım ayrıntılarından Tempo'yu sorgulamak için HTTP(S) temel URL'si. |
+| `--log-query-url` değer | (boş) | `/v2/system/logs` ve platform tanılama araçları üzerinden aktarılan sistem günlüklerini sorgulamak için Loki HTTP(S) temel URL'si. HTTPS kimlik doğrulaması için `GPUSTACK_LOG_QUERY_AUTHORIZATION` ayarlayın. |
+| `--log-query-ca-file` değer | (boş) | HTTPS Loki sorguları için özel CA paketi yolu (`--log-query-url`, `https://` kullanmalıdır). |
 | `--builtin-prometheus-port` değer                | `19090`                                          | Yerleşik Prometheus servisinin portu. |
 | `--builtin-grafana-port` değer                   | `13000`                                          | Yerleşik Grafana servisinin portu. |
 | `--prometheus-url` değer                         | (boş)                                          | Sorgulanacak harici Prometheus'un temel URL'si. Ayarlanmazsa etkin olan yerleşik servis kullanılır. Gözlemlenebilirliği kendi yığınına devreden bir dağıtımda metriklere bağlı özellikleri (model ve PD panoları, bant genişliği öz denetimi) çalışır tutmak için ayarlayın. |
@@ -198,6 +207,9 @@ metrics_port: 10161
 disable_metrics: false
 enable_worker: false
 bootstrap_password: your_admin_password
+jwt_token_expire_minutes: 120
+# If omitted, the log stream timeout inherits GPUSTACK_PROXY_TIMEOUT_SECONDS.
+# log_stream_timeout_seconds: 1800
 database_url: postgresql://username:password@host:port/dbname
 # database_url: mysql://username:password@host:port/dbname
 ssl_keyfile: /path/to/keyfile

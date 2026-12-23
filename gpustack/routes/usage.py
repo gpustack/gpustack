@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 from dataclasses import dataclass
 from functools import partial
@@ -9,13 +10,14 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 
 from fastapi import APIRouter
 from sqlalchemy import Date, Select, and_, asc, cast, desc
+from sqlalchemy.ext.asyncio import AsyncSession as SAAsyncSession
 from sqlmodel import func, or_, select
 
 from gpustack import envs
 from gpustack.api.exceptions import ForbiddenException, InvalidException
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.model_routes import ModelRoute
-from gpustack.schemas.model_usage import ModelUsage
+from gpustack.schemas.model_usage import ModelUsage, OperationEnum
 from gpustack.schemas.users import User
 from gpustack.schemas.principals import (
     OrgRole,
@@ -41,6 +43,8 @@ from gpustack.schemas.usage import (
     USAGE_METRIC_AVG_TOKENS_PER_REQUEST,
     USAGE_METRIC_INPUT_CACHED_TOKENS,
     USAGE_METRIC_DATE,
+    USAGE_METRIC_IMAGE_COUNT,
+    USAGE_METRIC_IMAGE_PIXELS,
     USAGE_METRIC_INPUT_TOKENS,
     USAGE_METRIC_LAST_ACTIVE,
     USAGE_METRIC_MODELS_CALLED,
@@ -111,6 +115,20 @@ METRIC_OPTIONS = [
     UsageOption(key=USAGE_METRIC_INPUT_CACHED_TOKENS, label="Input Cached Tokens"),
     UsageOption(key=USAGE_METRIC_TOTAL_TOKENS, label="Total Tokens"),
     UsageOption(key=USAGE_METRIC_API_REQUESTS, label="API Requests"),
+    UsageOption(key=USAGE_METRIC_IMAGE_COUNT, label="Images Generated"),
+    UsageOption(key=USAGE_METRIC_IMAGE_PIXELS, label="Image Pixels"),
+]
+
+# Operations a caller can scope usage to. Labels follow the operation, not
+# the endpoint: ``image_generation`` covers both generations and edits.
+OPERATION_OPTIONS = [
+    UsageOption(key=OperationEnum.CHAT_COMPLETION.value, label="Chat Completion"),
+    UsageOption(key=OperationEnum.COMPLETION.value, label="Completion"),
+    UsageOption(key=OperationEnum.EMBEDDING.value, label="Embedding"),
+    UsageOption(key=OperationEnum.RERANK.value, label="Rerank"),
+    UsageOption(key=OperationEnum.IMAGE_GENERATION.value, label="Image Generation"),
+    UsageOption(key=OperationEnum.AUDIO_SPEECH.value, label="Text to Speech"),
+    UsageOption(key=OperationEnum.AUDIO_TRANSCRIPTION.value, label="Speech to Text"),
 ]
 GRANULARITY_OPTIONS = [
     UsageOption(key=USAGE_GRANULARITY_DAY, label="Day"),
@@ -152,6 +170,10 @@ def _metric_columns() -> Dict[str, Any]:
             0,
         ),
         USAGE_METRIC_API_REQUESTS: func.coalesce(func.sum(ModelUsage.request_count), 0),
+        USAGE_METRIC_IMAGE_COUNT: func.coalesce(func.sum(ModelUsage.image_count), 0),
+        USAGE_METRIC_IMAGE_PIXELS: func.coalesce(
+            func.sum(ModelUsage.image_pixel_count), 0
+        ),
         # "Models called" counts distinct logical model endpoints — i.e.
         # distinct routes the caller hit. Untracked usage (NULL
         # ``model_route_id``) is dropped by COUNT(DISTINCT ...) and shows
@@ -655,8 +677,11 @@ def _resolve_effective_scope(user: User, ctx, requested_scope: str) -> str:
     return USAGE_SCOPE_ALL
 
 
-def _self_scope_consumer_condition(user_id: int, org_id: int):
-    """Consumer-side scoping for the ``self`` view.
+def _self_scope_consumer_condition(user_id: int, org_id: int, model=ModelUsage):
+    """Consumer-side scoping for the ``self`` view, on ``model``'s columns.
+
+    Shared by the token breakdown (``ModelUsage``) and the per-request audit
+    list (``ModelUsageDetails``), which carry the same consumer column.
 
     In personal scope (``org_id`` is the caller's own USER-principal) the
     caller's un-attributed rows (``consumer_principal_id IS NULL``) are
@@ -670,10 +695,10 @@ def _self_scope_consumer_condition(user_id: int, org_id: int):
     """
     if org_id == user_id:
         return or_(
-            ModelUsage.consumer_principal_id == org_id,
-            ModelUsage.consumer_principal_id.is_(None),
+            model.consumer_principal_id == org_id,
+            model.consumer_principal_id.is_(None),
         )
-    return ModelUsage.consumer_principal_id == org_id
+    return model.consumer_principal_id == org_id
 
 
 def _apply_usage_scope_and_filters(
@@ -720,6 +745,11 @@ def _apply_usage_scope_and_filters(
     # nothing rather than silently ignoring the filter.
     if group_member_user_ids is not None:
         statement = statement.where(ModelUsage.user_id.in_(group_member_user_ids))
+    # Operation narrows *what* was consumed, never *whose* usage is visible,
+    # so it is open to every scope.
+    operations = getattr(filters, "operations", None)
+    if operations:
+        statement = statement.where(ModelUsage.operation.in_(operations))
     return statement
 
 
@@ -736,11 +766,21 @@ def _date_scoped_statement(
 
 
 def _exclude_incomplete_api_key_identity(statement: Select) -> Select:
+    # An empty-string comparison becomes UNKNOWN in openGauss A mode. Fall
+    # back to length there without changing other databases' collation rules.
     return (
         statement.where(ModelUsage.api_key_name.is_not(None))
-        .where(ModelUsage.api_key_name != "")
+        .where(
+            func.coalesce(
+                ModelUsage.api_key_name != "", func.length(ModelUsage.api_key_name) > 0
+            )
+        )
         .where(ModelUsage.access_key.is_not(None))
-        .where(ModelUsage.access_key != "")
+        .where(
+            func.coalesce(
+                ModelUsage.access_key != "", func.length(ModelUsage.access_key) > 0
+            )
+        )
     )
 
 
@@ -753,6 +793,19 @@ async def _get_first_row(session, statement: Select):
     return rows[0] if rows else None
 
 
+async def _stream_result(session, statement: Select):
+    """Stream a Core ``Select`` over the session's underlying connection.
+
+    Reuses the session's active connection and transaction while bypassing
+    ORM session-level row wrapping, reducing per-row GC pressure on large
+    exports. Falls back to ``session.stream`` for non-SQLAlchemy stubs.
+    """
+    if isinstance(session, SAAsyncSession):
+        conn = await session.connection()
+        return await conn.stream(statement)
+    return await session.stream(statement)
+
+
 def _summary_from_row(row: Any) -> UsageSummary:
     if row is None:
         return UsageSummary()
@@ -763,6 +816,8 @@ def _summary_from_row(row: Any) -> UsageSummary:
         total_tokens=int(getattr(row, USAGE_METRIC_TOTAL_TOKENS, 0) or 0),
         api_requests=int(getattr(row, USAGE_METRIC_API_REQUESTS, 0) or 0),
         models_called=int(getattr(row, USAGE_METRIC_MODELS_CALLED, 0) or 0),
+        image_count=int(getattr(row, USAGE_METRIC_IMAGE_COUNT, 0) or 0),
+        image_pixels=int(getattr(row, USAGE_METRIC_IMAGE_PIXELS, 0) or 0),
     )
 
 
@@ -962,6 +1017,7 @@ async def get_usage_meta(  # noqa: C901
         metrics=METRIC_OPTIONS,
         granularities=GRANULARITY_OPTIONS,
         group_bys=group_by_options,
+        operations=OPERATION_OPTIONS,
         filters=UsageFilters(
             users=user_options,
             api_keys=api_key_options,
@@ -1085,6 +1141,8 @@ def _build_breakdown_item(
         total_tokens=total_tokens,
         api_requests=api_requests,
         avg_tokens_per_request=total_tokens / api_requests if api_requests else 0,
+        image_count=int(getattr(row, USAGE_METRIC_IMAGE_COUNT, 0) or 0),
+        image_pixels=int(getattr(row, USAGE_METRIC_IMAGE_PIXELS, 0) or 0),
         last_active=getattr(row, USAGE_METRIC_LAST_ACTIVE, None),
     )
     if USAGE_GROUP_BY_DATE in group_bys:
@@ -1233,6 +1291,8 @@ async def _build_breakdown_statement(
         ),
         metric_columns[USAGE_METRIC_TOTAL_TOKENS].label(USAGE_METRIC_TOTAL_TOKENS),
         metric_columns[USAGE_METRIC_API_REQUESTS].label(USAGE_METRIC_API_REQUESTS),
+        metric_columns[USAGE_METRIC_IMAGE_COUNT].label(USAGE_METRIC_IMAGE_COUNT),
+        metric_columns[USAGE_METRIC_IMAGE_PIXELS].label(USAGE_METRIC_IMAGE_PIXELS),
         metric_columns[USAGE_METRIC_MODELS_CALLED].label(USAGE_METRIC_MODELS_CALLED),
         func.count(func.distinct(ModelUsage.access_key)).label(
             USAGE_METRIC_API_KEYS_USED
@@ -1374,6 +1434,31 @@ async def _resolve_identities(
             cache.checked_orgs |= org_ids
 
 
+def _build_export_batch(
+    partition,
+    group_by: List[str],
+    granularity: str,
+    existing_by_dim: Dict[str, set],
+    org_info: Dict[int, tuple],
+    carries_organization: bool,
+) -> List[List[Any]]:
+    return [
+        export_row(
+            _build_breakdown_item(
+                group_by,
+                row,
+                granularity,
+                existing_by_dim,
+                org_info,
+                carries_organization,
+            ),
+            group_by,
+            carries_organization,
+        )
+        for row in partition
+    ]
+
+
 async def _stream_export_rows(
     session, query: BreakdownQuery, group_by: List[str]
 ) -> AsyncIterator[List[Any]]:
@@ -1412,7 +1497,7 @@ async def _stream_export_rows(
             yield enrich_session
 
     async with _enricher() as enrich_session:
-        result = await session.stream(query.items_statement)
+        result = await _stream_result(session, query.items_statement)
         try:
             partitions = result.partitions(envs.USAGE_EXPORT_STREAM_CHUNK_ROWS)
             while True:
@@ -1436,24 +1521,20 @@ async def _stream_export_rows(
                             query.carries_organization,
                         )
                 with timer.stage("build"):
-                    batch_rows = [
-                        export_row(
-                            _build_breakdown_item(
-                                group_by,
-                                row,
-                                query.granularity,
-                                cache.existing_by_dim,
-                                cache.org_info,
-                                query.carries_organization,
-                            ),
-                            group_by,
-                            query.carries_organization,
-                        )
-                        for row in partition
-                    ]
+                    batch_rows = await asyncio.to_thread(
+                        _build_export_batch,
+                        partition,
+                        group_by,
+                        query.granularity,
+                        cache.existing_by_dim,
+                        cache.org_info,
+                        query.carries_organization,
+                    )
+                partition = None
                 for row in batch_rows:
                     rows_out += 1
                     yield row
+                batch_rows = None
         finally:
             # Reached on the normal end of the stream and on an abandoned
             # download alike: the cursor is server-side, so leaving it open

@@ -40,16 +40,22 @@ _GENERATED_SECRET_KEY_RE = re.compile(f"^[0-9a-f]{{{GENERATED_SECRET_KEY_BYTES *
 #
 #   /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[!@#$%^&*_+.])[a-zA-Z\d!@#$%^&*_+.]{6,64}$/
 #
-# The length bound and the allowlist of permitted characters in that regex are
-# the UI's own. A client may be stricter than the server; the server is the
-# authority, and NIST SP 800-63B argues against capping length or restricting
-# the alphabet there.
+# The upper length bound and the allowlist of permitted characters in that
+# regex are the UI's own; the lower bound is enforced here as well, as
+# ``PASSWORD_MIN_LENGTH``. A client may be stricter than the server; the server
+# is the authority, and NIST SP 800-63B argues against capping length or
+# restricting the alphabet there.
 #
 # Both the validator and ``generate_secure_password`` read this, and they have
 # to agree: ``gpustack reset-admin-password`` submits a generated password
 # through the regular UserUpdate path, so anything the generator can emit that
 # the validator would reject turns that command into a 422.
 PASSWORD_SPECIAL_CHARACTERS = "!@#$%^&*_+."
+
+# The shortest password the API accepts, matching the lower bound of the UI's
+# check above. There is no matching maximum: argon2 hashes the whole string, and
+# NIST SP 800-63B asks for long passwords to be accepted.
+PASSWORD_MIN_LENGTH = 6
 
 
 def _as_text(value: Union[str, bytes]) -> str:
@@ -344,6 +350,7 @@ def migrated_token_key_pair(token: str) -> Tuple[str, str]:
 
 
 AUTH_CACHE_HEADER = "x-gpustack-auth-cache"
+DEFAULT_JWT_TOKEN_EXPIRE_MINUTES = 120
 
 
 class JWTManager:
@@ -354,10 +361,14 @@ class JWTManager:
         expires_delta: Optional[timedelta] = None,
     ):
         if expires_delta is None:
-            expires_delta = timedelta(minutes=envs.JWT_TOKEN_EXPIRE_MINUTES)
+            expires_delta = timedelta(minutes=DEFAULT_JWT_TOKEN_EXPIRE_MINUTES)
         self.secret_key = secret_key
         self.algorithm = algorithm
         self.expires_delta = expires_delta
+
+    @property
+    def expires_in_seconds(self) -> int:
+        return int(self.expires_delta.total_seconds())
 
     def create_jwt_token(self, username: str):
         to_encode = {"sub": username}

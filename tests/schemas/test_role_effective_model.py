@@ -12,6 +12,7 @@ the database.
 from datetime import datetime
 
 import pytest
+from pydantic import ValidationError
 
 from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.models import (
@@ -20,6 +21,7 @@ from gpustack.schemas.models import (
     role_takes_no_accelerator,
     ExtendedKVCacheConfig,
     GPUSelector,
+    GPUTypeSelector,
     KVCacheModeEnum,
     Model,
     ModelConfigSnapshot,
@@ -269,6 +271,29 @@ def test_nested_override_objects_are_projected():
     assert role_effective_model(model, "decode").gpu_selector is None
 
 
+@pytest.mark.parametrize(
+    "selector",
+    [
+        {"gpu_selector": GPUSelector(gpu_ids=["engine-node:cuda:0"])},
+        {"gpu_type_selector": GPUTypeSelector(type="accelerator-large")},
+    ],
+)
+def test_router_projection_drops_deployment_gpu_pins(selector):
+    model = _model(
+        roles=_pd_roles(),
+        worker_selector={"pool": "shared"},
+        **selector,
+    )
+
+    router = role_effective_model(model, "router")
+    assert router.gpu_selector is None
+    assert router.gpu_type_selector is None
+    assert router.worker_selector == {"pool": "shared"}
+    engine = role_effective_model(model, "prefill")
+    assert engine.gpu_selector == model.gpu_selector
+    assert engine.gpu_type_selector == model.gpu_type_selector
+
+
 def test_every_role_override_field_is_projected():
     # Derived, not listed, so adding an override to RoleSpec cannot silently
     # fail to be projected. This test is what makes that claim true.
@@ -444,6 +469,146 @@ def test_backend_family_falls_back_to_backend_identity(backend, family):
     families = {"vLLM": BackendEnum.SGLANG, "vllm": BackendEnum.SGLANG}
     assert get_backend_family(model, families) == family
     assert model.backend == backend
+
+
+@pytest.mark.parametrize(
+    "backend,canonical",
+    [
+        ("vllm", BackendEnum.VLLM),
+        ("sglang", BackendEnum.SGLANG),
+        ("mindie", BackendEnum.ASCEND_MINDIE),
+        ("voxbox", BackendEnum.VOX_BOX),
+        ("custom", BackendEnum.CUSTOM),
+        ("vendor-vllm", "vendor-vllm"),
+        (None, None),
+    ],
+)
+def test_new_and_evaluated_specs_canonicalize_builtin_backend_names(backend, canonical):
+    values = {
+        "name": "test-model",
+        "source": "local_path",
+        "local_path": "/model",
+        "backend": backend,
+        "roles": [
+            RoleSpec(name="decode", backend="vllm"),
+            RoleSpec(name="prefill", backend="vendor-vllm"),
+        ],
+    }
+
+    for schema in (ModelCreate, ModelSpec):
+        if schema is ModelCreate and backend is None:
+            with pytest.raises(ValidationError) as error:
+                schema(**values)
+            assert [e["loc"] for e in error.value.errors()] == [("backend",)]
+            continue
+
+        spec = schema(**values)
+        assert spec.backend == canonical
+        assert [role.backend for role in spec.roles] == [
+            BackendEnum.VLLM,
+            "vendor-vllm",
+        ]
+
+
+@pytest.mark.parametrize("schema", [ModelCreate, ModelSpec])
+def test_specs_reject_non_string_backend(schema):
+    with pytest.raises(ValidationError):
+        schema(
+            name="test-model",
+            source="local_path",
+            local_path="/model",
+            backend=123,
+        )
+
+
+def test_canonicalize_helpers_preserve_unchanged_fields_set():
+    from gpustack.schemas.models import (
+        canonicalize_model_backend_names,
+        canonicalize_role_backends,
+    )
+
+    role = RoleSpec(name="decode")
+    roles = [role]
+    assert canonicalize_role_backends(roles) is roles
+    assert "backend" not in role.model_fields_set
+
+    model = _model(backend="vLLM", roles=[role])
+    assert canonicalize_model_backend_names(model) is model
+
+
+def test_engine_command_changed_ignores_builtin_backend_case_only():
+    from gpustack.routes.models import _engine_command_changed
+
+    before = {
+        "backend": "vLLM",
+        "roles": [{"name": "prefill", "backend": "vLLM"}],
+    }
+    update = ModelUpdate.model_validate(
+        {
+            "name": "test-model",
+            "source": "local_path",
+            "local_path": "/model",
+            "backend": "vllm",
+            "roles": [{"name": "prefill", "backend": "vllm"}],
+        }
+    )
+    assert not _engine_command_changed(before, update)
+
+    changed = ModelUpdate.model_validate(
+        {
+            "name": "test-model",
+            "source": "local_path",
+            "local_path": "/model",
+            "backend": "SGLang",
+            "roles": [{"name": "prefill", "backend": "vllm"}],
+        }
+    )
+    assert _engine_command_changed(before, changed)
+
+
+def test_engine_command_changed_detects_legacy_to_canonical_backend():
+    from gpustack.routes.models import _engine_command_changed
+
+    before = {
+        "backend": "vllm",
+        "roles": [{"name": "prefill", "backend": "vllm"}],
+    }
+    promoted = ModelUpdate.model_validate(
+        {
+            "name": "test-model",
+            "source": "local_path",
+            "local_path": "/model",
+            "backend": "vLLM",
+            "roles": [{"name": "prefill", "backend": "vLLM"}],
+        }
+    )
+    assert _engine_command_changed(before, promoted)
+
+    echo = ModelUpdate.model_validate(
+        {
+            "name": "test-model",
+            "source": "local_path",
+            "local_path": "/model",
+            "backend": "vllm",
+            "roles": [{"name": "prefill", "backend": "vllm"}],
+        }
+    )
+    assert not _engine_command_changed(before, echo)
+
+
+def test_update_preserves_legacy_backend_echo_for_round_trips():
+    payload = {
+        "name": "legacy-model",
+        "source": "local_path",
+        "local_path": "/model",
+        "backend": "vllm",
+        "roles": [{"name": "decode", "backend": "vllm"}],
+    }
+
+    update = ModelUpdate.model_validate(payload)
+
+    assert update.backend == "vllm"
+    assert update.roles[0].backend == "vllm"
 
 
 def test_custom_backend_requires_resolved_family_context():
@@ -633,6 +798,42 @@ def test_backend_family_context_stays_out_of_orm_api_and_snapshot():
         )
 
 
+@pytest.mark.parametrize("role_name", ["prefill", "router"])
+def test_every_frozen_plan_input_survives_projection(role_name):
+    from gpustack.schemas.models import FROZEN_PD_ATTRS
+
+    model = _model(roles=_pd_roles())
+    now = datetime(2026, 8, 21, 10, 0, 0)
+    public = ModelPublic.model_validate(
+        model, update={"created_at": now, "updated_at": now}
+    )
+    values = {name: object() for name in FROZEN_PD_ATTRS}
+    for name, value in values.items():
+        setattr(public, name, value)
+
+    projected = role_effective_model(public, role_name)
+
+    assert {name: getattr(projected, name) for name in FROZEN_PD_ATTRS} == values
+
+
+def test_a_raw_model_projection_leaves_kv_conductor_configuration_unknown():
+    model = _model(roles=_pd_roles())
+    projected = role_effective_model(model, "prefill")
+
+    assert projected._configured_kv_conductor is None
+    assert projected._frozen_pd_role_platforms == {}
+
+    now = datetime(2026, 8, 21, 10, 0, 0)
+    public = ModelPublic.model_validate(
+        model, update={"created_at": now, "updated_at": now}
+    )
+    assert public._configured_kv_conductor is None
+    assert role_effective_model(public, "prefill")._configured_kv_conductor is None
+
+    public._configured_kv_conductor = False
+    assert role_effective_model(public, "prefill")._configured_kv_conductor is False
+
+
 def test_the_projection_is_unhashable_just_like_a_model():
     # Not an oversight: SQLModel sets __hash__ = None on a table class, so
     # `Model` is unhashable too (ModelInstance overrides it to go into a
@@ -643,9 +844,9 @@ def test_the_projection_is_unhashable_just_like_a_model():
 
     assert Model.__hash__ is None
     with pytest.raises(TypeError):
-        {projected}
+        hash(projected)
     with pytest.raises(TypeError):
-        {model}
+        hash(model)
 
 
 # --- which roles take no accelerator --------------------------------------- #

@@ -48,9 +48,11 @@ from gpustack.schemas.runner_source import (
     merged_runners,
     merged_service_runners,
     normalize_runner_json,
-    proposed_runner_versions,
     reconcile_runner_overrides,
+    runner_entries_from_sources,
+    runner_versions,
 )
+from gpustack.schemas.router_source import RouterImageSource
 from gpustack.schemas.source import SourceContent, SourceTypeEnum, validate_icon
 
 # --- the source model (source.py) -------------------------------------------
@@ -95,7 +97,12 @@ def test_a_source_stores_a_document_larger_than_mysql_text():
     so the refresh dies on "Data too long for column 'content'". PostgreSQL and
     SQLite have no limit and keep the type they had.
     """
-    for source_cls in (CatalogSource, InferenceBackendSource, InferenceRunnerSource):
+    for source_cls in (
+        CatalogSource,
+        InferenceBackendSource,
+        InferenceRunnerSource,
+        RouterImageSource,
+    ):
         content = source_cls.__table__.c.content.type
         assert content.compile(dialect=mysql.dialect()) == "LONGTEXT"
         assert content.compile(dialect=postgresql.dialect()) == "TEXT"
@@ -456,6 +463,8 @@ def test_normalize_backend_yaml_validates():
         normalize_backend_yaml(
             yaml.safe_dump([{"version_configs": {"v1": {}}}])
         )  # no name
+    with pytest.raises(ValueError, match="backend_name must be a string"):
+        normalize_backend_yaml(yaml.safe_dump([_backend(42, {"v1": "img:v1"})]))
     with pytest.raises(ValueError):
         normalize_backend_yaml(yaml.safe_dump([_backend("foo", {})]))  # empty versions
     with pytest.raises(ValueError):
@@ -470,6 +479,40 @@ def test_normalize_backend_yaml_validates():
             normalize_backend_yaml(
                 yaml.safe_dump([_backend(reserved, {"v1": "img:v1"})])
             )
+
+
+@pytest.mark.parametrize(
+    "name,kind",
+    [
+        (" vllm ", "engine"),
+        ("SGLang ", "engine"),
+        (" MiNdIe", "engine"),
+        (" sgl-router ", "Router"),
+        (" SgLaNg Router ", "Router"),
+    ],
+)
+def test_community_source_rejects_padded_reserved_names_in_strict_mode(name, kind):
+    cards = [_backend(n, {"v1": "img:v1"}) for n in (name, "vendor-vllm")]
+    raw = yaml.safe_dump(cards)
+    with pytest.raises(ValueError, match=f"built-in {kind}"):
+        normalize_backend_yaml(raw, strict=True)
+
+    # Reconciliation must still read all cards in a previously stored source.
+    stored = SourceContent("custom", SourceTypeEnum.URL, raw)
+    versions = {(name, "v1"), ("vendor-vllm", "v1")}
+    assert compute_disappearing_backend_versions([stored], versions) == set()
+
+
+@pytest.mark.parametrize("name", ["   ", "\t", "\u3000"])
+def test_community_source_rejects_blank_names_on_write(name):
+    cards = [_backend(n, {"v1": "img:v1"}) for n in (name, "vendor")]
+    raw = yaml.safe_dump(cards)
+    with pytest.raises(ValueError, match="missing backend_name"):
+        normalize_backend_yaml(raw, strict=True)
+
+    stored = SourceContent("custom", SourceTypeEnum.URL, raw)
+    versions = {(name, "v1"), ("vendor", "v1")}
+    assert compute_disappearing_backend_versions([stored], versions) == set()
 
 
 @pytest.mark.parametrize("family", ["vLLM", "SGLang", None])
@@ -1080,6 +1123,40 @@ async def test_falling_back_to_the_packaged_catalog_keeps_nothing():
     await engine.dispose()
 
 
+@pytest.mark.asyncio
+async def test_reconcile_runner_overrides_invalidates_evaluation_defaults_revision(
+    monkeypatch,
+):
+    """Updating runner overrides must bump evaluation_defaults_revision so
+    cached Auto-version compatibility verdicts are not served stale."""
+    invalidated = []
+
+    async def fake_delete_cache(fn):
+        invalidated.append(fn)
+
+    monkeypatch.setattr(runner_source, "delete_cache_by_key", fake_delete_cache)
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(
+            SQLModel.metadata.create_all,
+            tables=[RunnerOverrideEntry.__table__, Model.__table__],
+        )
+    async with AsyncSession(engine) as session:
+        await reconcile_runner_overrides(
+            session,
+            [
+                _runner_source(
+                    "official",
+                    SourceTypeEnum.OFFICIAL,
+                    _vllm_entry("0.32.0"),
+                )
+            ],
+        )
+    await engine.dispose()
+
+    assert invalidated == [runner_source.evaluation_defaults_revision]
+
+
 def test_an_override_row_carries_the_probed_package_versions():
     """These rows stand in for the packaged catalog whole, and a cache provider
     reads its release line off what each image was probed to carry. Dropping
@@ -1104,6 +1181,122 @@ def test_an_override_row_without_a_probe_carries_none():
     (entry,) = runner_source._parse_runner_json(json.dumps([_entry("1.0.0")]))
 
     assert entry.dependencies is None
+    assert entry.artifact is None
+    runner = runner_source._to_runner(entry)
+    assert type(runner) is Runner
+    assert "bundles" not in runner.to_dict()
+
+
+@pytest.mark.asyncio
+async def test_runner_source_round_trips_digest_bound_artifact_facts():
+    manifest = "sha256:" + "a" * 64
+    launcher = {
+        "name": "vllm-router",
+        "version": "0.1.17",
+        "entrypoint": "/opt/venv/bin/vllm-router",
+        "args": [],
+        "launch_mode": "python_launcher",
+        "cli_flags": ["--enable-igw"],
+    }
+    entry = {
+        **_entry("1.0.0"),
+        "dependencies": {"lmcache": "0.5.4", "vllm-router": "0.1.17"},
+        "image_manifest_digest": manifest,
+        "image_index_digest": "sha256:" + "b" * 64,
+        "dependency_probe": {
+            "schema_version": 1,
+            "status": "complete",
+            "checked": ["nixl"],
+            "mapping_digest": "sha256:" + "c" * 64,
+            "image_manifest_digest": manifest,
+            "platform": "linux/amd64",
+            "source_revision": "0123456789abcdef",
+        },
+        "bundles": [
+            {
+                "name": "vllm-router",
+                "version": "0.1.17",
+                "entrypoint": "/usr/local/bin/vllm-router",
+                "args": [],
+                "launch_mode": "native_binary",
+                "cli_flags": ["--epd-config"],
+            },
+            launcher,
+            dict(launcher, version="0.1.15", entrypoint="/usr/bin/vllm-router"),
+        ],
+    }
+    canonical = normalize_runner_json(json.dumps([entry]), strict=True)
+    (saved,) = runner_source._parse_runner_json(canonical, strict=True)
+    assert saved.dependencies == entry["dependencies"]
+    assert saved.artifact.manifest_digest == manifest
+    assert saved.artifact.index_digest == entry["image_index_digest"]
+    assert saved.artifact.dependency_probe == entry["dependency_probe"]
+    native, compact, former_launcher = saved.artifact.router_entrypoints
+    assert native == entry["bundles"][0]
+    assert compact == {
+        **{key: value for key, value in launcher.items() if key != "version"},
+        "dependency": "vllm-router",
+    }
+    assert former_launcher == entry["bundles"][2]
+    assert json.loads(canonical)[0]["bundles"] == entry["bundles"]
+
+    public = runner_source.RunnerOverrideEntryPublic.model_validate(
+        saved, from_attributes=True
+    )
+    assert "artifact" not in public.model_dump()
+    assert public.bundles == entry["bundles"]
+    assert public.image_manifest_digest == manifest
+    assert public.dependency_probe == entry["dependency_probe"]
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(RunnerOverrideEntry.__table__.create)
+        async with AsyncSession(engine) as session:
+            await reconcile_runner_overrides(
+                session,
+                [SourceContent("official", SourceTypeEnum.OFFICIAL, canonical)],
+            )
+        async with AsyncSession(engine) as session:
+            rows = await RunnerOverrideEntry.paginated_by_query(session)
+            assert rows.items[0].artifact == saved.artifact
+            response = runner_source.RunnerOverrideEntriesPublic.model_validate(
+                rows, from_attributes=True
+            )
+            assert response.items[0].model_dump(
+                include={"dependencies", "bundles", "image_manifest_digest"}
+            ) == {
+                "dependencies": entry["dependencies"],
+                "bundles": entry["bundles"],
+                "image_manifest_digest": manifest,
+            }
+    finally:
+        await engine.dispose()
+
+    runner = runner_source._to_runner(saved)
+    assert runner.dependencies["lmcache"] == "0.5.4"
+    assert runner.to_dict()["bundles"] == entry["bundles"]
+    assert runner_source._entry_from_runner(runner).artifact == saved.artifact
+    assert runner_source._to_runner(public).to_dict() == runner.to_dict()
+    assert runner_source.merged_runners([saved])[0].to_dict() == runner.to_dict()
+
+
+def test_invalid_artifact_error_identifies_the_runner_source_entry():
+    source = [_entry("1.0.0"), dict(_entry("2.0.0"), bundles="invalid")]
+
+    with pytest.raises(ValueError, match=r"entry #1 is invalid"):
+        normalize_runner_json(json.dumps(source), strict=True)
+
+
+def test_runner_source_preserves_an_observed_empty_bundle_list():
+    entry = dict(_entry("1.0.0"), bundles=[])
+    (saved,) = runner_source._parse_runner_json(json.dumps([entry]), strict=True)
+    assert saved.artifact.router_entrypoints == []
+    public = runner_source.RunnerOverrideEntryPublic.model_validate(
+        saved, from_attributes=True
+    )
+    assert public.bundles == []
+    assert runner_source._to_runner(saved).to_dict()["bundles"] == []
 
 
 def test_normalize_runner_json_leaves_the_source_stamp_out():
@@ -1112,6 +1305,167 @@ def test_normalize_runner_json_leaves_the_source_stamp_out():
     "download the baseline, PUT it back unchanged" round-trip."""
     text = normalize_runner_json(json.dumps([_entry("1.0.0")]))
     assert "source_name" not in text and "source_type" not in text
+
+
+def test_parse_runner_json_coerces_null_optional_string_fields():
+    entry = dict(
+        _entry("1.0.0"),
+        backend_version=None,
+        original_backend_version=None,
+        backend_variant=None,
+    )
+    (parsed,) = runner_source._parse_runner_json(json.dumps([entry]), strict=True)
+    assert parsed.backend_version == ""
+    assert parsed.original_backend_version == ""
+    assert parsed.backend_variant == ""
+
+
+@pytest.mark.asyncio
+async def test_runner_and_router_overrides_round_trip_null_as_empty_string_for_opengauss():
+    """Simulate openGauss A-compat storing '' as NULL on optional string columns."""
+    from sqlalchemy import text as sa_text
+    from gpustack.schemas.router_source import (
+        RouterOverrideEntry,
+        reconcile_router_overrides,
+    )
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(RunnerOverrideEntry.__table__.create)
+            await connection.run_sync(RouterOverrideEntry.__table__.create)
+            # Mirror openGauss sql_compatibility = A converting '' to NULL on insert.
+            await connection.execute(
+                sa_text(
+                    """
+                    CREATE TRIGGER runner_empty_to_null
+                    AFTER INSERT ON runner_override_entries
+                    BEGIN
+                        UPDATE runner_override_entries
+                        SET
+                            backend_version = NULLIF(backend_version, ''),
+                            original_backend_version = NULLIF(original_backend_version, ''),
+                            backend_variant = NULLIF(backend_variant, '')
+                        WHERE id = NEW.id;
+                    END
+                    """
+                )
+            )
+            await connection.execute(
+                sa_text(
+                    """
+                    CREATE TRIGGER router_empty_to_null
+                    AFTER INSERT ON router_override_entries
+                    BEGIN
+                        UPDATE router_override_entries
+                        SET variant = NULLIF(variant, '')
+                        WHERE id = NEW.id;
+                    END
+                    """
+                )
+            )
+
+        runner_payload = json.dumps(
+            [
+                dict(
+                    _entry("0.8.3"),
+                    backend="corex",
+                    backend_version="",
+                    original_backend_version="",
+                    backend_variant="",
+                )
+            ]
+        )
+        router_payload = json.dumps(
+            [
+                {
+                    "service": "vllm-router",
+                    "service_version": "0.1.0",
+                    "variant": "",
+                    "platform": "linux/amd64",
+                    "docker_image": "gpustack/mirrored-vllm-router:v0.1.0",
+                }
+            ]
+        )
+
+        async with AsyncSession(engine) as session:
+            await reconcile_runner_overrides(
+                session,
+                [SourceContent("official", SourceTypeEnum.OFFICIAL, runner_payload)],
+            )
+            await reconcile_router_overrides(
+                session,
+                [SourceContent("official", SourceTypeEnum.OFFICIAL, router_payload)],
+            )
+
+        # Verify raw DB actually holds NULL (just like openGauss A-compat).
+        async with engine.connect() as connection:
+            raw_runner = (
+                await connection.execute(
+                    sa_text(
+                        "SELECT backend_version, original_backend_version, backend_variant "
+                        "FROM runner_override_entries"
+                    )
+                )
+            ).one()
+            assert raw_runner == (None, None, None)
+            raw_router = (
+                await connection.execute(
+                    sa_text("SELECT variant FROM router_override_entries")
+                )
+            ).one()
+            assert raw_router == (None,)
+
+        # Verify ORM, pagination, Pydantic public schema, and Runner conversion all see "".
+        async with AsyncSession(engine) as session:
+            (runner_row,) = await RunnerOverrideEntry.all(session)
+            assert runner_row.backend_version == ""
+            assert runner_row.original_backend_version == ""
+            assert runner_row.backend_variant == ""
+
+            page = await RunnerOverrideEntry.paginated_by_query(session)
+            public = runner_source.RunnerOverrideEntriesPublic.model_validate(
+                page, from_attributes=True
+            )
+            assert public.items[0].backend_variant == ""
+            assert public.items[0].backend_version == ""
+            assert public.items[0].original_backend_version == ""
+
+            (merged,) = runner_source.merged_runners([runner_row], backend_variant="")
+            assert merged.backend_variant == ""
+            assert merged.backend_version == ""
+
+            (router_row,) = await RouterOverrideEntry.all(session)
+            assert router_row.variant == ""
+    finally:
+        await engine.dispose()
+
+
+def test_runner_source_does_not_hide_cpu_engines_or_mix_role_image():
+    """Runner catalog is purely inference engines: ``backend='cpu'`` rows are
+    preserved rather than hidden as routers, and ``role_image`` is not part of
+    the runner schema."""
+    cpu_engine = {
+        "backend": "cpu",
+        "service": "voxbox",
+        "service_version": "0.1.0",
+        "platform": "linux/amd64",
+        "docker_image": "gpustack/runner:cpu-voxbox0.1.0",
+    }
+    normalized = normalize_runner_json(json.dumps([cpu_engine]), strict=True)
+    entries = runner_source._parse_runner_json(normalized, strict=True)
+    assert [r.docker_image for r in merged_runners(entries, backend="cpu")] == [
+        cpu_engine["docker_image"]
+    ]
+
+    with_role = {
+        **cpu_engine,
+        "role_image": {"programs": []},
+    }
+    with pytest.raises(ValueError, match="unknown runner field"):
+        normalize_runner_json(json.dumps([with_role]), strict=True)
+    lenient = normalize_runner_json(json.dumps([with_role]))
+    assert "role_image" not in json.loads(lenient)[0]
 
 
 # --- shared: one unreadable document ---------------------------------------
@@ -1131,7 +1485,7 @@ def test_an_unreadable_source_is_skipped_without_taking_out_the_kind():
     assert [entry.name for entry in entries] == ["Qwen"]
 
     runner = _runner_source("good", SourceTypeEnum.OFFICIAL, _entry("1.0.0"))
-    assert proposed_runner_versions([unreadable, runner]) >= {
+    assert runner_versions(runner_entries_from_sources([unreadable, runner])) >= {
         (_SYNTHETIC_SERVICE, "1.0.0")
     }
 
@@ -1150,7 +1504,7 @@ def test_an_unreadable_source_is_skipped_without_taking_out_the_kind():
     with pytest.raises(ValueError, match="no catalog source could be read"):
         build_catalog_entries([unreadable])
     with pytest.raises(ValueError, match="no runner source could be read"):
-        proposed_runner_versions([unreadable])
+        runner_entries_from_sources([unreadable])
     with pytest.raises(ValueError, match="no backend source could be read"):
         compute_disappearing_backend_versions([unreadable], set())
 
@@ -1247,7 +1601,9 @@ def test_a_document_from_a_newer_gpustack_still_loads(caplog):
     runner = _runner_source(
         "newer", SourceTypeEnum.OFFICIAL, dict(_entry("1.0.0"), runtime_flavor="new")
     )
-    assert (_SYNTHETIC_SERVICE, "1.0.0") in proposed_runner_versions([runner])
+    assert (_SYNTHETIC_SERVICE, "1.0.0") in runner_versions(
+        runner_entries_from_sources([runner])
+    )
     assert "runtime_flavor" not in normalize_runner_json(runner.content)
 
     # community backend: an added card-level key.
@@ -1360,3 +1716,45 @@ def test_the_same_document_is_refused_on_the_way_in_through_the_api():
     assert normalize_backend_yaml(
         bare_framework, strict=True
     ) == normalize_backend_yaml(bare_framework)
+
+
+@pytest.mark.asyncio
+async def test_downgrade_converts_a_frameworkless_source_version():
+    """A source version that declares no framework normalizes to ``[]``, which
+    still marks it source-owned. Dropping the backend must convert it like any
+    other source version: leaving ``built_in_frameworks=[]`` in place would keep
+    the catalog marker on a now-custom row and fail the manual-marker rejection
+    on every later PUT."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(
+            SQLModel.metadata.create_all, tables=[InferenceBackend.__table__]
+        )
+
+    async with AsyncSession(engine) as session:
+        await InferenceBackend.create(
+            session,
+            InferenceBackend(
+                backend_name="foo",
+                owner_principal_id=None,
+                backend_source=BackendSourceEnum.COMMUNITY,
+                enabled=True,
+                version_configs=VersionConfigDict(
+                    root={
+                        "v1": VersionConfig(image_name="img:v1", built_in_frameworks=[])
+                    }
+                ),
+            ),
+        )
+
+        # The source stops publishing "foo"; the row carries user state (enabled).
+        await reconcile_backend(session, [])
+
+        row = await InferenceBackend.one_by_fields(
+            session, {"backend_name": "foo", "owner_principal_id": None}
+        )
+        assert row is not None
+        assert row.backend_source == BackendSourceEnum.CUSTOM
+        version = row.version_configs.root["v1"]
+        assert version.built_in_frameworks is None
+        assert version.custom_framework is None

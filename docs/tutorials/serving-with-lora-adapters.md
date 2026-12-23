@@ -63,7 +63,7 @@ Both adapters declare `Qwen/Qwen3-8B` as their base model. This is a hard requir
 
 ## Step 2: Invoke a LoRA Adapter
 
-After deployment, GPUStack automatically creates a Model Route for each LoRA adapter, named `<base-model-name>:<adapter-name>`. In this tutorial that yields three routes — the base `qwen3-8b`, plus `qwen3-8b:devops` and `qwen3-8b:medical`. Each LoRA route appears alongside the base model's own Model Route on the `Model Routes` page and is tagged with a `LoRA` badge for easy identification.
+After deployment, GPUStack automatically creates a Model Route for each LoRA adapter, named `<base-model-name>:<adapter-name>`. In this tutorial that yields three routes — the base `qwen3-8b`, plus `qwen3-8b:devops` and `qwen3-8b:medical`. Each LoRA route appears alongside the base model's own Model Route on the `Model Routes` page and is tagged with a `LoRA` badge for easy identification. Each LoRA route belongs to the base model's organization; outside the `default` organization it is addressed with the organization prefix, like the organization's other Model Routes (for example, `team-a/qwen3-8b:devops`).
 
 ![Screenshot: Model Routes page listing the base route and both LoRA adapter routes](../assets/tutorials/serving-with-lora-adapters/3-model-routes-list.png)
 
@@ -97,13 +97,17 @@ curl http://<your-gpustack-server>/v1/chat/completions \
 
 Replace `<your-gpustack-server>` with your server address and `<your-api-key>` with an API key created on the `API Keys` page. Sending `"model": "qwen3-8b"` instead targets the base model with no adapter applied.
 
+!!! note "Upgrading from an earlier version"
+
+    After the upgrade, each existing LoRA route of a deployment outside the `default` organization moves into the deployment's organization and is addressed as `<organization-name>/<base-model-name>:<adapter-name>` (for example, `team-a/qwen3-8b:devops`); the bare `<base-model-name>:<adapter-name>` no longer reaches it. The upgrade leaves a route where it is, still addressed by its bare name, when the route has a target other than its deployment or the deployment's organization already has a model route of that name; in the latter case it logs the warning `LoRA model route <id> ('<route-name>') keeps its current owner`. Before you change any client, check the upgrade log for that warning and confirm that the route is listed on the `Model Routes` page of the deployment's organization. Only for routes that moved, update client configuration to send the organization-prefixed name, and review API keys limited to `Allowed models` whose list contains the bare name: the upgrade does not change API keys, so replace that name with the organization-prefixed name; otherwise those keys lose access to the adapter.
+
 ## Step 3: Manage LoRA Adapters
 
 You can adjust the LoRA configuration after the deployment is created:
 
 - **Add an adapter**: Edit the deployed model and save. Instances already in the `Running` state must be restarted before the newly added adapter is mounted and served.
 - **Remove an adapter**: Delete the corresponding entry from the deployed model. GPUStack automatically removes the matching Model Route once no `Running` instance is still using the adapter.
-- **Name conflicts**: If two different base models add adapters whose names resolve to the same Model Route, submission is rejected with a conflict error. Rename one of the adapters to recover.
+- **Name conflicts**: Model Route names are unique within an organization. If two different base models in the same organization add adapters whose names resolve to the same Model Route, submission is rejected with a conflict error. Rename one of the adapters to recover. Other organizations can use the same base model and adapter names.
 
 
 ## Backend Compatibility & Limits

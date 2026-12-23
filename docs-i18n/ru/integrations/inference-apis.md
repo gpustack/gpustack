@@ -17,6 +17,7 @@ GPUStack предоставляет [OpenAI-совместимые API](https://
 Поддерживаются следующие конечные точки API:
 
 - [x] [Список моделей](https://platform.openai.com/docs/api-reference/models/list)
+- [x] [Получить модель](https://platform.openai.com/docs/api-reference/models/retrieve)
 - [x] [Создать завершение](https://platform.openai.com/docs/api-reference/completions/create)
 - [x] [Завершение создания чата](https://platform.openai.com/docs/api-reference/chat/create)
 - [x] [Создать ответ](https://platform.openai.com/docs/api-reference/responses/create)

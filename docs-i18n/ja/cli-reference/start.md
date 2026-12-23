@@ -74,12 +74,15 @@ gpustack start [OPTIONS]
 | `--disable-worker`                               | （空）                                          | （非推奨）GPUStackサーバーの組み込みワーカーを無効にします。新規インストールでは、デフォルトで組み込みワーカーは存在しません。必要な場合は'--enable-worker'で有効にしてください。どちらのフラグも設定されていない場合、後方互換性のため、v2.0.1より前の既存インストールでは組み込みワーカーがデフォルトで有効になります。 |
 | `--enable-worker`                                | `False`                                          | GPUStackサーバーの組み込みワーカーを有効にします。 |
 | `--bootstrap-password` 値                     | 自動生成。                                  | デフォルトの管理者ユーザーの初期パスワード。 |
+| `--jwt-token-expire-minutes` 値 | `120` | Web UI の各セッショントークンとその Cookie の有効期間（分、1〜525600）。使用中のセッションは有効期限前に更新できます。 次の環境変数でも設定できます `GPUSTACK_JWT_TOKEN_EXPIRE_MINUTES`. |
+| `--log-stream-timeout-seconds` 値 | `GPUSTACK_PROXY_TIMEOUT_SECONDS` (デフォルトは `1800`) | Worker へのリアルタイムログリクエストの合計時間上限（秒）。モデルインスタンス、ベンチマーク、KV Cache に適用されます。`0` を指定すると合計時間の上限が無効になりますが、出力のないアイドルストリームは引き続き `GPUSTACK_PROXY_TIMEOUT_SECONDS`（デフォルトは `1800`）でタイムアウトします。 次の環境変数でも設定できます `GPUSTACK_LOG_STREAM_TIMEOUT_SECONDS`. |
 | `--database-url` 値                           | 組み込みPostgreSQL。                             | データベースのURL。PostgreSQL 13.0+、MySQL 8.0.36+、およびopenGauss（postgresql://スキーム）やOceanBase（mysql://スキーム）などの互換データベースをサポートします。例：postgresql://username:password@host:port/dbnameまたはmysql://username:password@host:port/dbname |
 | `--redis-url` 値                              | None                                             | 共有された高速な状態を必要とする機能（LBプラグインの共有状態バックエンド）で使用する外部RedisのURL。形式：`redis://host[:port][/db]`。認証情報はゲートウェイCRに保存されてしまうため受け付けません。TLS（`rediss://`）はサポートしていません。 |
 | `--ssl-keyfile` 値                            | （空）                                          | SSLキーファイルのパス。 |
 | `--ssl-certfile` 値                           | （空）                                          | SSL証明書ファイルのパス。 |
 | `--ssl-ca-certfile` 値                        | （空）                                          | ワーカーがGPUStackサーバーを検証するために使用するPEM形式のCAバンドルのパス。サーバー証明書がプライベートCAで署名されている場合に必要です。 |
 | `--force-auth-localhost`                         | （未設定）                                          | （非推奨、効果なし）localhostからの呼び出しも常に認証されます。後方互換性のために残されており、将来のリリースで削除されます。 |
+| `--scheduler-validation` | （未設定） | すべてのデプロイで[エンジンの互換性チェック](../environment-variables.md#engine-compatibility-checks)に `strict` または `warn` を適用します。モデルやロールの設定を使用する場合は未設定にします。 |
 | `--disable-update-check`                         | `False`                                          | 更新チェックを無効にします。 |
 | `--ota-server-url` 値                         | （空）                                          | 公式コンテンツソースを読み込むOTAサーバーのURL。インデックスとファイルは、そのURLの直下に配置します（例：https://ota.example.com/gpustack）。デフォルトは公開OTAサーバーです。ネットワークから到達できない場合は自分で用意したコピーを指定でき、独自リポジトリーから内部環境に配信する場合にも使用できます。3種類のコンテンツすべてに適用され、`Official`の状態と自動更新は維持されます。UIの`Reset to Official Source`でもこのURLに戻ります。[OTAコンテンツの更新](../user-guide/ota-content-updates.md)を参照してください。 |
 | `--disable-openapi-docs`                         | `False`                                          | 自動生成されるOpenAPIドキュメントのエンドポイント（/docsのSwagger UI、/redocのReDoc、/openapi.jsonの未加工の仕様）を無効にします。 |
@@ -94,6 +97,7 @@ gpustack start [OPTIONS]
 | `--oidc-client-secret` 値                     | （空）                                          | OpenID Connectのクライアントシークレット。 |
 | `--oidc-redirect-uri` 値                      | （空）                                          | OIDCアプリケーションに設定したリダイレクトURI。`<server-url>/auth/oidc/callback`に設定する必要があります。 |
 | `--external-auth-post-logout-redirect-key` 値 | （空）                                          | 各IdPのログアウト後リダイレクトに使用する共通のパラメーター名。OIDCとSAMLの両方に適用されます。 |
+| `--oidc-pkce`                                    | `False`                                          | OIDC ログインで `S256` 方式の PKCE を有効にします。 |
 | `--oidc-skip-userinfo`                           | `False`                                          | OIDCのuserinfo_endpointへのリクエストを省略し、代わりにヘッダーから直接解析を試みます。 |
 | `--oidc-use-userinfo`                            | （空）                                          | ［非推奨］認証後にUserInfoエンドポイントを使用してユーザー情報を取得します。 |
 | `--saml-idp-server-url` 値                    | （空）                                          | SAML Identity ProviderのサーバーURL。 |
@@ -124,6 +128,8 @@ gpustack start [OPTIONS]
 | `--gateway-concurrency` 値                    | `16`                                             | 組み込みゲートウェイの同時接続数。 |
 | `--disable-builtin-observability`                | `False`                                          | 組み込みGrafanaおよびPrometheusサービスを無効にします。 |
 | `--trace-query-url` value | (空) | デプロイの詳細画面から Tempo に問い合わせるための HTTP(S) ベース URL。 |
+| `--log-query-url` 値 | （空） | `/v2/system/logs` およびプラットフォーム診断ツール経由でエクスポート済みシステムログを検索するための Loki の HTTP(S) ベース URL。HTTPS 認証には `GPUSTACK_LOG_QUERY_AUTHORIZATION` を設定します。 |
+| `--log-query-ca-file` 値 | （空） | HTTPS での Loki クエリーに使用するカスタム CA バンドルのパス（`--log-query-url` は `https://` である必要があります）。 |
 | `--builtin-prometheus-port` 値                | `19090`                                          | 組み込みPrometheusサービスのポート。 |
 | `--builtin-grafana-port` 値                   | `13000`                                          | 組み込みGrafanaサービスのポート。 |
 | `--prometheus-url` 値                         | （空）                                          | クエリー先となる外部PrometheusのベースURL。未設定の場合、有効になっていれば組み込みPrometheusを使用します。可観測性を独自のスタックに委譲する構成でも、メトリクスに依存する機能（モデルとPDのダッシュボード、帯域幅のセルフチェック）を動作させるために設定します。 |
@@ -198,6 +204,9 @@ metrics_port: 10161
 disable_metrics: false
 enable_worker: false
 bootstrap_password: your_admin_password
+jwt_token_expire_minutes: 120
+# If omitted, the log stream timeout inherits GPUSTACK_PROXY_TIMEOUT_SECONDS.
+# log_stream_timeout_seconds: 1800
 database_url: postgresql://username:password@host:port/dbname
 # database_url: mysql://username:password@host:port/dbname
 ssl_keyfile: /path/to/keyfile

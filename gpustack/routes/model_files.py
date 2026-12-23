@@ -18,10 +18,14 @@ from gpustack.api.tenant import (
     TenantContext,
     assert_cluster_visible,
     assert_cluster_writable,
+    assert_org_owned_writable,
     assert_resource_visible,
     tenant_list_conditions,
 )
 from gpustack.schemas.clusters import Cluster
+from gpustack.schemas.common import DatabaseId
+from gpustack.schemas.models import ModelSource
+from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.workers import Worker
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
@@ -36,6 +40,11 @@ from gpustack.schemas.model_files import (
 )
 
 router = APIRouter()
+_TOKENIZER_FILE_IDENTITY_FIELDS = frozenset(ModelSource.model_fields) | {
+    "local_dir",
+    "is_lora",
+    "base_model",
+}
 
 
 async def _authorize_model_file_worker(
@@ -101,14 +110,24 @@ async def get_model_files(
     ctx: TenantContextDep,
     params: ModelFileListParams = Depends(),
     search: str = None,
-    worker_id: int = None,
+    worker_id: DatabaseId = None,
+    include_tokenizer_only: bool = False,
 ):
     fields = {"worker_id": worker_id} if worker_id else {}
 
     if params.watch:
-        filter_func = (
-            (lambda data: search_model_file_filter(data, search)) if search else None
+        # Old Worker clients treat all replayed files as full weight downloads.
+        # Require an explicit protocol opt-in even when the Worker previously
+        # advertised support and has just been downgraded.
+        include_tokenizers = include_tokenizer_only or (
+            getattr(ctx.user, "kind", None) != PrincipalType.SYSTEM
         )
+
+        def filter_func(data: ModelFile) -> bool:
+            return (include_tokenizers or not data.tokenizer_only) and (
+                not search or search_model_file_filter(data, search)
+            )
+
         return StreamingResponse(
             tenant_streaming(ModelFile, ctx, fields=fields, filter_func=filter_func),
             media_type="text/event-stream",
@@ -231,12 +250,18 @@ async def update_model_file(
     assert_resource_visible(
         ctx, model_file, not_found_message=f"Model file {id} not found"
     )
+    assert_org_owned_writable(ctx, model_file, resource_label="model file")
     # The target worker fixes both the tenant scope and the event destination.
     if (
         "worker_id" in model_file_in.model_fields_set
         and model_file_in.worker_id != model_file.worker_id
     ):
         raise InvalidException(message="The target worker cannot be changed")
+    if model_file.tokenizer_only and any(
+        getattr(model_file_in, name) != getattr(model_file, name)
+        for name in _TOKENIZER_FILE_IDENTITY_FIELDS & model_file_in.model_fields_set
+    ):
+        raise InvalidException(message="Tokenizer file identity cannot be changed")
 
     try:
         await model_file.update(session, model_file_in)
@@ -261,6 +286,7 @@ async def delete_model_file(
     assert_resource_visible(
         ctx, model_file, not_found_message=f"Model file {id} not found"
     )
+    assert_org_owned_writable(ctx, model_file, resource_label="model file")
 
     if model_file.instances:
         model_instance_names = ", ".join(
@@ -289,6 +315,7 @@ async def reset_model_file(session: SessionDep, ctx: TenantContextDep, id: int):
     assert_resource_visible(
         ctx, model_file, not_found_message=f"Model file {id} not found"
     )
+    assert_org_owned_writable(ctx, model_file, resource_label="model file")
 
     try:
         model_file.state = ModelFileStateEnum.DOWNLOADING

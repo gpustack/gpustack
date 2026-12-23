@@ -261,11 +261,11 @@ role required by its transport or store.
 
 | Mode | No cache | In-process cache | Cache service |
 | --- | --- | --- | --- |
-| `vllm-nixl` (NVIDIA default) | `NixlConnector` | `NixlConnector` + `LMCacheConnectorV1` | Prefill only: `NixlConnector` + LMCache; LMCache only |
-| `vllm-mooncake` (NVIDIA) | `MooncakeConnector` | `MooncakeConnector` + `LMCacheConnectorV1` | `MooncakeConnector` + `MooncakeStoreConnector`; Mooncake only |
+| `vllm-nixl` (NVIDIA default) | `NixlConnector` | `NixlConnector` + `SimpleCPUOffloadConnector` | Prefill only: `NixlConnector` + LMCache; LMCache only |
+| `vllm-mooncake` (NVIDIA) | `MooncakeConnector` | `MooncakeConnector` + `SimpleCPUOffloadConnector` | `MooncakeConnector` + `MooncakeStoreConnector`; Mooncake only |
 | `vllm-ascend-mooncake` | Model-selected Mooncake PD connector | PD connector + `SimpleCPUOffloadConnector` | PD connector + `AscendStoreConnector`; Mooncake only |
 
-The in-process LMCache child uses `kv_both` on both roles. Shared LMCache is
+The in-process `SimpleCPUOffloadConnector` child uses `kv_both` on both roles. Shared LMCache is
 supported on prefill only for NIXL. Its MP connector can load a cached prefix
 even when MultiConnector assigns the request's load to NIXL; the second async
 completion can crash decode ([vLLM #53049](https://github.com/vllm-project/vllm/issues/53049)).
@@ -321,6 +321,28 @@ metrics; transfer counters are read on prefill. GPUStack allocates a unique
 prefill bootstrap port and passes
 it to the router. With vllm-router 0.1.15, membership changes restart the router
 to refresh bootstrap metadata; they may briefly interrupt traffic.
+
+### Tokenizer files for the standalone SGLang Router
+
+The standalone `sgl-router` uses the model tokenizer for prefix matching when
+KV Event Routing is enabled. The Router mounts its tokenizer directory
+read-only on Docker and Kubernetes.
+
+- For Hugging Face and ModelScope models, the Router Worker downloads the
+  tokenizer files into its model cache under `_tokenizers`. These files use a
+  separate ModelFile record from the model weights.
+- For a `local_path` model, make the model directory available at the specified
+  path on each eligible Router Worker. Include `tokenizer.json` and
+  `tokenizer_config.json`. The Router runs as UID and GID 1000 and needs
+  permission to traverse the directory and read the files. Directory mode
+  `0755` and file mode `0644` work with standard ownership. On Kubernetes,
+  GPUStack uses a read-only subpath when the directory is part of the Worker
+  volume and a read-only host path for other node-local directories.
+- The recipe's `--no-tokenizer` launch skips the model download and tokenizer
+  mount.
+
+Update both the Server and Router Worker to use the tokenizer-only download
+path for remote models.
 
 ## Networking requirements
 
@@ -416,9 +438,10 @@ evaluation errors. A catalog model spec can supply this value as a default.
 Deployment previews still validate inputs, report which roles must span
 machines, and estimate resources when possible.
 
-For PD, the flag skips the early accelerator type check and the P/D pairing
-checks during preview, save, and scheduler analysis. GPUStack still validates
-the deployment structure. Actual scheduling checks worker eligibility and
+For PD, the flag skips the early accelerator type check. It also skips the
+P/D pairing checks when no [engine validation policy](../environment-variables.md#engine-compatibility-checks)
+is configured. With a policy, both roles must allow warnings to defer an
+engine compatibility check. GPUStack still validates the deployment structure. Actual scheduling checks worker eligibility and
 allocates resources and ports.
 
 By default, GPUStack checks these settings when saving a deployment.
@@ -436,6 +459,14 @@ By default, GPUStack checks these settings when saving a deployment.
   `custom` injects no connector configuration at all, so there is nothing to
   compose the cache into — write the combined configuration yourself.
 - **Scheduled scaling and disaggregation cannot be combined.**
+
+Model evaluation warns when only Prefill or Decode enables multi-token prediction
+(MTP) on a hybrid recurrent/attention model with `vllm-nixl` or a Qwen3 Gated
+DeltaNet model with `vllm-mooncake`. The engines can start successfully and
+then fail on the first KV transfer if their cache layouts differ. Configure
+compatible MTP on both roles or disable it on both. You can still submit the
+deployment if your runtime supports the pairing. For custom launch settings,
+check your runtime's connector requirements.
 
 For `vllm-nixl`, compatibility checks include role-specific environment variables.
 `VLLM_KV_CACHE_LAYOUT` accepts equivalent aliases (`NHD`/`LBNHC` and
@@ -480,10 +511,33 @@ and HMA restrictions.
 - All members of a group must use the same GPU type; a group mixing card types
   cannot be admitted atomically.
 - Roles are limited to prefill, decode and router.
-- **Prefix-aware routing is used to pick prefill, and not to pick decode.**
-  Prefill is where a shared prefix pays off, so the built-in modes route it by
-  approximate prefix match; decode holds a request for its whole generation,
-  so it is balanced round-robin to distribute requests. All built-in modes,
-  including `vllm-ascend-mooncake`, explicitly set `--prefill-policy cache_aware`
-  and `--decode-policy round_robin`. Override these in the router role's
-  parameters when a different routing policy is needed.
+- **Routing policy.** With `--enable-igw`, the `vllm-nixl` and
+  `vllm-ascend-mooncake` modes use one global policy for Prefill and Decode.
+  Set `--policy` on the Router role to change it. The default is `cache_aware`.
+  Use `--prefill-policy` and `--decode-policy` for modes that support separate
+  stage policies, including static `vllm-mooncake` and the SGLang modes.
+
+### HTTP 403 on render requests
+
+With `cache_aware`, vLLM Router may ask both Prefill and Decode engines to
+render a prompt before routing a `/v1/chat/completions` request. If a vLLM
+engine runs without `--enable-scale-out`, its access log may show HTTP 403
+for the Router's `POST /v1/chat/completions/render`. Look for
+`Scale-out endpoints are disabled` in that engine's startup log to confirm
+that the scale-out endpoints are disabled.
+
+The Router classifies this 403 as `preparation_rejected` and skips the
+`/tokenize` fallback. Without prompt tokens for prefix scoring, the Router
+may choose the least loaded worker for the affected stage. The original
+chat request can still succeed.
+
+When both stages use `cache_aware`, the Router's Prometheus counter
+`vllm_router_kv_routing_inputs_total{transport="pd_decode",result="preparation_rejected"}`
+counts only Decode preparation rejections. It does not identify HTTP status
+codes or count Prefill rejections or failed chats.
+
+- If you do not need cache-aware routing and the Router uses a global policy,
+  set `--policy round_robin` on the Router role.
+- To keep cache-aware routing, consider `--enable-scale-out` on the affected
+  vLLM engines. Check access controls first because this flag also enables
+  other endpoints.

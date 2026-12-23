@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, FastAPI, Request
 from httpx import ASGITransport, AsyncClient
 
 from gpustack.api.auth import get_current_user, inference_scope
+from gpustack.api.exceptions import register_handlers
 from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.routes import openai as openai_route
 from gpustack.schemas.api_keys import PermissionScope
@@ -105,3 +106,77 @@ async def test_model_list_respects_key_permissions(
         for name in names
         if await service.model_allowed_for_user(name, user.id, key if use_key else None)
     ] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path_id,allowed_names,expected_id",
+    [
+        ("qwen3", None, "qwen3"),
+        ("team-a/qwen3", None, "team-a/qwen3"),
+        # The OpenAI Python SDK percent-encodes the slash in an Org-prefixed id.
+        ("team-a%2Fqwen3", None, "team-a/qwen3"),
+        ("team-a/qwen3", ["team-a/qwen3"], "team-a/qwen3"),
+        ("team-a/qwen3", ["qwen3"], None),
+        ("missing", None, None),
+    ],
+)
+async def test_model_retrieve_matches_list(path_id, allowed_names, expected_id):
+    user = SimpleNamespace(id=7, is_admin=False)
+    key = SimpleNamespace(
+        allowed_model_names=allowed_names, scope=[PermissionScope.INFERENCE]
+    )
+    ctx = TenantContext(
+        user=user,
+        is_platform_admin=False,
+        current_principal_id=42,
+        org_role=None,
+    )
+    routes = [
+        SimpleNamespace(
+            name="qwen3",
+            owner_principal_id=owner_id,
+            created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            meta=None,
+        )
+        for owner_id in [None, 42]
+    ]
+    session = MagicMock()
+    session.exec = AsyncMock(
+        side_effect=[
+            MagicMock(all=MagicMock(return_value=routes)),
+            MagicMock(
+                all=MagicMock(return_value=[SimpleNamespace(id=42, name="team-a")])
+            ),
+        ]
+        * 2
+    )
+
+    async def current_user(request: Request):
+        request.state.api_key = key
+        return user
+
+    app = FastAPI()
+    register_handlers(app)
+    router = APIRouter(dependencies=[Depends(inference_scope)])
+    router.include_router(openai_route.get_api_router(), prefix="/v1")
+    app.include_router(router)
+    app.dependency_overrides[get_current_user] = current_user
+    app.dependency_overrides[get_session] = lambda: session
+    app.dependency_overrides[get_tenant_context] = lambda: ctx
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(f"/v1/models/{path_id}")
+        # The list also answers with a trailing slash.
+        listing = await client.get("/v1/models/")
+
+    assert listing.status_code == 200
+    listed = {model["id"]: model for model in listing.json()["data"]}
+    if expected_id is None:
+        assert response.status_code == 404
+        assert response.json()["error"]["message"] == "Model not found"
+    else:
+        assert response.status_code == 200
+        assert response.json() == listed[expected_id]
