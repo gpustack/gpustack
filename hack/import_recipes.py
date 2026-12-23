@@ -75,7 +75,15 @@ import httpx
 import yaml
 from packaging.specifiers import SpecifierSet
 from PIL import Image, ImageOps
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, TypeAdapter, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
@@ -83,7 +91,10 @@ if str(REPOSITORY_ROOT) not in sys.path:
 
 from gpustack.schemas.recipes import (  # noqa: E402
     RecipeContributor,
+    RecipeDisaggregation,
     RecipeOrigin,
+    RecipeVariant,
+    public_env,
 )
 from gpustack.server.sources.core import MAX_SOURCE_BYTES  # noqa: E402
 from gpustack.utils.recipes import (  # noqa: E402
@@ -97,6 +108,7 @@ from gpustack.utils.recipes import (  # noqa: E402
     quantization_key,
 )
 from gpustack.validation.recipe_disaggregation import (  # noqa: E402
+    validate_recipe_disaggregation,
     validate_recipe_document,
 )
 
@@ -588,29 +600,55 @@ def references_external_repo(params: Iterable[str]) -> bool:
     return bool(external_repos(params))
 
 
+_PARALLEL_FLAGS = {
+    "--tensor-parallel-size": "tp",
+    "--tp": "tp",
+    "--pipeline-parallel-size": "pp",
+    "--data-parallel-size": "dp",
+    "--dp": "dp",
+}
+_ENGINE_PARALLEL_FLAGS = {
+    "vLLM": {
+        **_PARALLEL_FLAGS,
+        "--pp": "pp",
+        "--prefill-context-parallel-size": "pcp",
+        "--pcp": "pcp",
+    },
+    "SGLang": {
+        **_PARALLEL_FLAGS,
+        "--tp-size": "tp",
+        "--pp-size": "pp",
+        "--dp-size": "dp",
+        "--attn-dp-size": "dpa",
+        "--attention-data-parallel-size": "dpa",
+        "--ep-size": "ep",
+        "--ep": "ep",
+        "--expert-parallel-size": "ep",
+    },
+}
+
+
 def _parallel_sizes(backend: str, params: List[str]) -> Dict[str, int]:
-    values: Dict[str, int] = {}
+    # Role arguments follow shared settings. The last spelling of an axis
+    # wins, including when an engine accepts both short and long aliases.
+    flags = _ENGINE_PARALLEL_FLAGS[backend]
+    sizes = dict.fromkeys(flags.values(), 1)
+    explicit_attention = False
     for param in params:
         name, _, value = param.partition("=")
-        if value.isdigit():
-            values[name] = int(value)
-    if backend == "SGLang":
-        return {
-            "tp": values.get("--tp-size") or values.get("--tensor-parallel-size") or 1,
-            "pp": values.get("--pp-size")
-            or values.get("--pipeline-parallel-size")
-            or 1,
-            "dpa" if "--enable-dp-attention" in params else "dp": (
-                values.get("--dp-size") or values.get("--data-parallel-size") or 1
-            ),
-            "ep": values.get("--ep-size") or values.get("--expert-parallel-size") or 1,
-        }
-    return {
-        "tp": values.get("--tensor-parallel-size") or 1,
-        "pp": values.get("--pipeline-parallel-size") or 1,
-        "pcp": values.get("--prefill-context-parallel-size") or 1,
-        "dp": values.get("--data-parallel-size") or 1,
-    }
+        axis = flags.get(name.replace("_", "-"))
+        if axis and value.isdigit():
+            sizes[axis] = int(value) or 1
+            explicit_attention |= axis == "dpa"
+    # Legacy DP attention reuses the TP group. An explicit attention degree
+    # leaves --dp as the number of independent model replicas.
+    if (
+        backend == "SGLang"
+        and not explicit_attention
+        and "--enable-dp-attention" in params
+    ):
+        sizes["dpa"] = sizes.pop("dp")
+    return sizes
 
 
 def required_gpus(backend: str, params: List[str]) -> int:
@@ -631,7 +669,7 @@ _PARALLEL_LABELS = {
 
 
 def maintained_strategy(
-    backend: str, params: List[str], gpu_count: int = 1
+    backend: str, params: List[str], gpu_count: int = 1, worker_count: int = 1
 ) -> Dict[str, str]:
     """Describe the launch layout without assuming a performance objective."""
     sizes = _parallel_sizes(backend, params)
@@ -643,9 +681,11 @@ def maintained_strategy(
     # vLLM enables expert parallelism without specifying a separate degree.
     if backend == "vLLM" and "--enable-expert-parallel" in params:
         axes.append("ep")
+    layout = MULTI_NODE if worker_count > 1 else SINGLE_NODE
+    label = " + ".join(_PARALLEL_LABELS[axis] for axis in axes)
     return {
-        "strategy": "single_node_" + "_".join(axes),
-        "strategy_label": " + ".join(_PARALLEL_LABELS[axis] for axis in axes),
+        "strategy": layout + "_" + "_".join(axes),
+        "strategy_label": f"Multi-node {label}" if worker_count > 1 else label,
         "strategy_short": ", ".join(
             f"{axis.upper()}={sizes[axis]}" if axis in sizes else axis.upper()
             for axis in axes
@@ -2582,10 +2622,45 @@ def hardware_key(hardware: Dict[str, Any]) -> tuple:
     )
 
 
-class MaintainedProfile(BaseModel):
-    """One single-worker launch shared by one or more GPU models."""
+def _check_launch_settings(
+    backend: str, params: List[str], env: Dict[str, str], *, disaggregated: bool
+) -> None:
+    flags = set()
+    for param in params:
+        name, _, value = param.partition("=")
+        if not re.fullmatch(r"--[\w.-]+", name):
+            raise ValueError("use --flag or --flag=value")
+        flag = name.replace("_", "-")
+        flags.add(flag)
+        if flag in _ENGINE_PARALLEL_FLAGS[backend] and not re.fullmatch(
+            r"[1-9][0-9]*", value
+        ):
+            raise ValueError(f"{flag} requires a positive integer")
+    if flags.intersection(PLATFORM_FLAGS[backend]):
+        raise ValueError("GPUStack sets the deployment flags")
+    if public_env(env) != env:
+        raise ValueError("Set credentials on the deployment, outside the recipe.")
+    if strip_platform_env(env) != env or set(env).intersection(MODELSCOPE_ENV):
+        raise ValueError("GPUStack sets the deployment environment")
+    if references_external_repo(params):
+        raise ValueError("a maintained profile cannot add another checkpoint")
+    if disaggregated and (
+        flags.intersection(
+            PD_FLAGS
+            | {"--kv-connector", "--pd-disaggregation", "--vllm-pd-disaggregation"}
+        )
+        or any(
+            f.startswith(("--disaggregation-", "--kv-transfer-config.")) for f in flags
+        )
+        or set(env).intersection(PD_ENV)
+    ):
+        raise ValueError("GPUStack sets the disaggregation connection settings")
 
-    model_config = ConfigDict(extra="forbid", strict=True)
+
+class MaintainedProfile(BaseModel):
+    """A reviewed launch shared by one or more accelerator models."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
     contributor: Optional[RecipeContributor] = None
     issue: Optional[int] = Field(
@@ -2611,7 +2686,15 @@ class MaintainedProfile(BaseModel):
     hardware: List[str] = Field(
         min_length=1, description="IDs from hardware.yaml that use this same launch."
     )
-    gpu_count: int = Field(ge=1, description="Number of GPUs on a single worker.")
+    gpu_count: Optional[int] = Field(
+        default=None, ge=1, description="GPUs per worker. Inferred for P/D and E/P/D."
+    )
+    worker_count: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Workers per deployment. Defaults to one or the sum of engine workers.",
+    )
+    disaggregation: Optional[RecipeDisaggregation] = None
     backend_parameters: List[str] = Field(
         default_factory=list, description="One --flag or --flag=value per item."
     )
@@ -2619,6 +2702,13 @@ class MaintainedProfile(BaseModel):
         default_factory=dict,
         description="Public environment settings without credentials.",
     )
+
+    @field_validator("disaggregation", mode="before")
+    @classmethod
+    def validate_group(cls, value: Any) -> Optional[RecipeDisaggregation]:
+        if value is None:
+            return None
+        return RecipeDisaggregation.model_validate(value, strict=True, extra="forbid")
 
     @model_validator(mode="after")
     def validate_credit(self) -> "MaintainedProfile":
@@ -2647,23 +2737,45 @@ class MaintainedProfile(BaseModel):
     def validate_launch(self) -> "MaintainedProfile":
         if self.backend_version is not None and not SpecifierSet(self.backend_version):
             raise ValueError("specify a backend version")
-        if any(
-            not p.startswith("--") or " " in p.partition("=")[0]
-            for p in self.backend_parameters
-        ):
-            raise ValueError("use --flag or --flag=value")
-        if (
-            strip_platform_params(self.backend, self.backend_parameters)
-            != self.backend_parameters
-        ):
-            raise ValueError("GPUStack sets the deployment flags")
-        if strip_platform_env(self.env) != self.env or set(self.env).intersection(
-            MODELSCOPE_ENV
-        ):
-            raise ValueError("GPUStack sets the deployment environment")
-        if references_external_repo(self.backend_parameters):
-            raise ValueError("a maintained profile cannot add another checkpoint")
+        pd = self.disaggregation
+        _check_launch_settings(
+            self.backend,
+            self.backend_parameters,
+            self.env,
+            disaggregated=pd is not None,
+        )
+        if pd:
+            for role in pd.roles:
+                _check_launch_settings(
+                    self.backend, role.backend_parameters, role.env, disaggregated=True
+                )
+        self.layout()
         return self
+
+    def layout(self) -> Tuple[int, int]:
+        """Cards per worker and total workers, matching the recipe editor."""
+        if self.disaggregation is None:
+            if self.gpu_count is None:
+                raise ValueError("gpu_count is required for an aggregated launch")
+            return self.gpu_count, self.worker_count or 1
+
+        members = self.disaggregation.members
+        if not members:
+            raise ValueError("disaggregation requires engine roles")
+        if self.worker_count == 1:
+            # Co-location is explicit. Each replica must fit on this worker.
+            if any(r.worker_count != 1 for r in members):
+                raise ValueError("a role spans more than the declared worker_count")
+            cards = sum(r.gpu_count * r.replicas for r in members)
+            workers = 1
+        else:
+            cards = max(r.gpu_count for r in members)
+            workers = sum(r.worker_count * r.replicas for r in members)
+        if self.gpu_count is not None and self.gpu_count != cards:
+            raise ValueError("gpu_count disagrees with engine roles")
+        if self.worker_count is not None and self.worker_count != workers:
+            raise ValueError("worker_count disagrees with engine roles")
+        return cards, workers
 
 
 REPO_PATTERN = r"^[a-zA-Z0-9_][\w.-]*/[a-zA-Z0-9_][\w.-]*$"
@@ -2944,8 +3056,31 @@ PROFILE_FILE = TypeAdapter(Union[ProfileList, StandaloneProfiles])
 
 def profile_schema() -> dict:
     """Offer hardware completion from the same mapping the importer reads."""
+    from gpustack.schemas.models import RoleNameEnum
+    from gpustack.server.pd.mode_catalog import load_pd_mode_catalog
+
     schema = PROFILE_FILE.json_schema()
-    hardware = schema["$defs"]["MaintainedProfile"]["properties"]["hardware"]
+    definitions = schema["$defs"]
+    # Maintained files are reviewed against the current schema. Unknown fields
+    # must fail here even when a deployed server can ignore newer API fields.
+    for definition in definitions.values():
+        if definition.get("type") == "object":
+            definition["additionalProperties"] = False
+    pd = definitions["RecipeDisaggregation"]
+    pd["required"] = ["mode", "roles"]
+    pd["properties"]["mode"]["enum"] = sorted(
+        set(load_pd_mode_catalog().recipes) - {"custom"}
+    )
+    pd["properties"]["roles"]["minItems"] = 2
+    definitions["RecipeRole"]["properties"]["name"]["enum"] = [
+        role.value for role in RoleNameEnum
+    ]
+    profile = definitions["MaintainedProfile"]
+    profile["anyOf"] = [
+        {"required": [key], "properties": {key: {"type": kind}}}
+        for key, kind in [("gpu_count", "integer"), ("disaggregation", "object")]
+    ]
+    hardware = profile["properties"]["hardware"]
     hardware["items"]["enum"] = sorted(load_hardware())
     hardware["uniqueItems"] = True
     return {
@@ -3047,9 +3182,88 @@ def _profile_target(
     return recipe, model, card.source, content.profiles
 
 
+def _profile_topology(variant: dict) -> str:
+    """A maintained profile supplements upstream coverage per deployment layout."""
+    pd = variant.get("disaggregation")
+    if pd:
+        return f"{pd.get('topology', 'pd')}:{pd['mode']}"
+    return MULTI_NODE if variant["hardware"].get("worker_count", 1) > 1 else SINGLE_NODE
+
+
+def _profile_slot(variant: dict) -> tuple:
+    return (
+        variant["repo_id"].lower(),
+        variant["backend"],
+        hardware_key(variant["hardware"]),
+        _profile_topology(variant),
+    )
+
+
+def _maintained_variant(
+    profile: MaintainedProfile, entry: dict, model: dict, source: str
+) -> dict:
+    repo = model["repo_id"]
+    variant = {
+        "name": f"gpustack:{profile.backend.lower()}:{repo}:{entry['id']}",
+        "repo_id": repo,
+        **({"source": source} if source == "model_scope" else {}),
+        "quantization_key": model.get("quantization_key"),
+        **profile.model_dump(
+            exclude={
+                "hardware",
+                "gpu_count",
+                "worker_count",
+                "contributor",
+                "issue",
+                "contribution_url",
+            },
+            exclude_defaults=True,
+        ),
+        "hardware": entry,
+    }
+    topology = _profile_topology(variant)
+    if topology != SINGLE_NODE:
+        variant["name"] += f":{topology}"
+    if pd := profile.disaggregation:
+        from gpustack.server.pd.mode_catalog import get_pd_mode
+
+        mode = get_pd_mode(pd.mode)
+        if not mode or pd.mode == "custom":
+            raise ValueError(f"expected a managed PD mode, got {pd.mode}")
+        variant.update(
+            strategy=topology,
+            label=mode.transport or pd.mode,
+            strategy_label=mode.transport or pd.mode,
+            strategy_short="E/P/D" if pd.topology == "epd" else "P/D",
+        )
+    else:
+        variant.update(
+            maintained_strategy(
+                profile.backend,
+                profile.backend_parameters,
+                entry["gpu_count"],
+                entry.get("worker_count", 1),
+            )
+        )
+    variant["verification"] = PROVIDED
+    variant["origin"] = profile.origin().model_dump(exclude_defaults=True)
+    return variant
+
+
 def _validate_gpu_count(profile: MaintainedProfile, entry: dict) -> None:
     """Check the launch topology for the target accelerator."""
     params = profile.backend_parameters
+    if pd := profile.disaggregation:
+        for role in pd.members:
+            effective = params + role.backend_parameters
+            if (
+                required_gpus(profile.backend, effective)
+                != role.gpu_count * role.worker_count
+            ):
+                raise ValueError(
+                    f"{role.name}: gpu_count * worker_count must match parallelism per replica"
+                )
+        return
     count = required_gpus(profile.backend, params)
     if "--omni" in params and any(p.startswith("--deploy-config=") for p in params):
         from gpustack.policies.omni_profiles import (
@@ -3069,7 +3283,8 @@ def _validate_gpu_count(profile: MaintainedProfile, entry: dict) -> None:
         if count > 1 and count != plan.required_gpus:
             raise ValueError("parallelism flags conflict with the Omni deploy config")
         count = plan.required_gpus
-    if count != profile.gpu_count:
+    cards, workers = profile.layout()
+    if count != cards * workers:
         raise ValueError("gpu_count must match the launch topology")
 
 
@@ -3084,6 +3299,17 @@ def _require_runner(profile: MaintainedProfile, entry: dict) -> None:
         raise ValueError(
             f"no runner for {profile.backend} {constraint} on {entry['id']}"
         )
+
+    if profile.disaggregation:
+        for role in profile.disaggregation.members:
+            if (
+                role.backend_version is not None
+                and role.backend_version not in versions
+            ):
+                raise ValueError(
+                    f"no runner for {role.name} {profile.backend} "
+                    f"{role.backend_version} on {entry['id']}"
+                )
 
 
 def _profile_files(directory: Path) -> Iterable[Path]:
@@ -3115,7 +3341,7 @@ def add_maintained(
     hardware = load_hardware()
     owners = profile_owners(document)
     covered = {
-        (v["repo_id"].lower(), v["backend"], hardware_key(v["hardware"]))
+        _profile_slot(v)
         for recipe in document["recipes"]
         for v in recipe["variants"]
         if v.get("hardware")
@@ -3140,54 +3366,40 @@ def add_maintained(
                 raise ValueError(f"{path}: missing catalog icon {asset}")
         repo = model["repo_id"]
         for profile in profiles:
+            layout = profile.layout()
             for card in profile.hardware:
-                entry = hardware_entry(hardware, card, profile.gpu_count)
+                entry = hardware_entry(hardware, card, *layout)
                 if not entry:
                     raise ValueError(f"{path}: unknown hardware {card}")
-                slot = (repo.lower(), profile.backend, hardware_key(entry))
+                variant = _maintained_variant(profile, entry, model, source)
+                slot = _profile_slot(variant)
                 if slot in seen:
                     raise ValueError(
-                        f"{path}: duplicate {profile.backend} profile for {card}"
+                        f"{path}: duplicate {profile.backend} profile "
+                        f"for {card} ({_profile_topology(variant)})"
                     )
                 seen.add(slot)
+                _validate_gpu_count(profile, entry)
                 if slot in covered:
+                    # Shadowed profiles can return on the next upstream refresh.
+                    validate_recipe_disaggregation(
+                        RecipeVariant.model_validate(variant)
+                    )
                     logger.info(
-                        "%s: upstream covers %s on %s", repo, profile.backend, card
+                        "%s: upstream covers %s on %s (%s)",
+                        repo,
+                        profile.backend,
+                        card,
+                        _profile_topology(variant),
                     )
                     continue
-                _validate_gpu_count(profile, entry)
                 _require_runner(profile, entry)
                 if recipe["name"] not in existing:
                     document["recipes"].append(recipe)
                     existing[recipe["name"]] = recipe
                 elif existing[recipe["name"]] is not recipe:
                     raise ValueError(f"{path}: conflicting recipe name {repo}")
-                recipe["variants"].append(
-                    {
-                        "name": f"gpustack:{profile.backend.lower()}:{repo}:{card}",
-                        "repo_id": repo,
-                        **({"source": source} if source == "model_scope" else {}),
-                        "quantization_key": model.get("quantization_key"),
-                        **profile.model_dump(
-                            exclude={
-                                "hardware",
-                                "gpu_count",
-                                "contributor",
-                                "issue",
-                                "contribution_url",
-                            },
-                            exclude_defaults=True,
-                        ),
-                        "hardware": entry,
-                        **maintained_strategy(
-                            profile.backend,
-                            profile.backend_parameters,
-                            profile.gpu_count,
-                        ),
-                        "verification": PROVIDED,
-                        "origin": profile.origin().model_dump(exclude_defaults=True),
-                    }
-                )
+                recipe["variants"].append(variant)
     validate_recipe_document(document)
 
 
