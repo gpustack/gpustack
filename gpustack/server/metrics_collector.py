@@ -138,6 +138,11 @@ class _SpillFile:
     # Set while a replay batch from this file is being written, so the
     # ring-buffer eviction cannot delete it under the write.
     in_use: bool = False
+    # A delete attempt failed, so the file is non-evictable until a later
+    # retry. The first failure is logged; retries stay quiet.
+    delete_failed: bool = False
+    delete_warned: bool = False
+    delete_retry_at: float = 0.0
 
 
 class _LogThrottle:
@@ -203,6 +208,8 @@ _spill_total_bytes: int = 0
 # concurrent overflows cannot each create a writer.
 _spill_writer_lock: Optional[Tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = None
 _SPILL_WRITER_STOP_SECONDS = 1.0
+# How long an undeletable spill file waits before its next delete retry.
+_SPILL_DELETE_RETRY_SECONDS = 60.0
 # Files replayed per flush tick, so a backlog of one-row files cannot hold one
 # tick open indefinitely while still draining many of them.
 _REPLAY_MAX_FILES_PER_TICK = 100
@@ -1171,6 +1178,14 @@ def _load_spill_data_files(
                         path=entry,
                         size=size,
                         offset=offset,
+                        # The startup unlink already logged the failure; the
+                        # next attempt waits so a stuck directory is not
+                        # hammered on every replay tick.
+                        delete_failed=True,
+                        delete_warned=True,
+                        delete_retry_at=(
+                            time.monotonic() + _SPILL_DELETE_RETRY_SECONDS
+                        ),
                     )
                 )
                 continue
@@ -1254,67 +1269,44 @@ def _spill_dropped_details(
 
 
 def _make_spill_room(needed_bytes: int) -> bool:
-    """Drop oldest spill files until ``needed_bytes`` fit under the cap.
+    """Admit ``needed_bytes`` under the spill cap, evicting only when needed.
 
-    Returns whether the new payload fits. A file whose batch is being
-    replayed is skipped, so eviction cannot pull the file out from under the
-    write. A victim leaves the accounting only after its file is gone: if the
-    unlink fails the incoming spill is rejected, because an untracked file
-    would let the ring outgrow its cap and replay rows nothing owns. Caller
-    must hold ``_spill_disk_lock``.
+    The order is the invariant:
+
+    1. A payload larger than the whole cap never fits.
+    2. If the tracked total already has room, admit it without looking at the
+       file list: the common case must not pay for a large ring.
+    3. Otherwise compute the pinned bytes: a file whose batch is being
+       replayed and a file whose unlink keeps failing both keep their bytes.
+       If the payload cannot fit beside them, reject it without deleting
+       anything, because no eviction can help.
+    4. Only then evict, consumed files first (they hold no audit rows), and
+       only files that are neither in use nor pending a delete retry. The
+       byte total drops only after the data file is actually gone.
+
+    Caller must hold ``_spill_disk_lock``.
     """
     global _spill_total_bytes
 
     max_bytes = envs.USAGE_DETAILS_SPILL_MAX_BYTES
     if needed_bytes > max_bytes:
         return False
+    if _spill_total_bytes + needed_bytes <= max_bytes:
+        return True
+
     pinned_bytes = sum(
-        spill_file.size for spill_file in _spill_files if spill_file.in_use
+        spill_file.size
+        for spill_file in _spill_files
+        if spill_file.in_use or spill_file.delete_failed
     )
     if pinned_bytes + needed_bytes > max_bytes:
         # No eviction can make room for this payload, so do not delete a
         # retained file for nothing.
         return False
-    total = _spill_total_bytes
-    if total + needed_bytes > max_bytes:
-        # Fully consumed files carry no audit rows, so delete them before any
-        # retained file. One whose unlink fails stays tracked and is skipped
-        # by the selector below.
-        index = 0
-        while index < len(_spill_files):
-            spill_file = _spill_files[index]
-            if not spill_file.in_use and spill_file.offset >= spill_file.size:
-                if _remove_spill_file(spill_file):
-                    total -= spill_file.size
-                    _spill_total_bytes = total
-                    del _spill_files[index]
-                    continue
-            index += 1
-    dropped = 0
-    while total + needed_bytes > max_bytes:
-        index = next(
-            (
-                i
-                for i, f in enumerate(_spill_files)
-                if not f.in_use and f.offset < f.size
-            ),
-            None,
-        )
-        if index is None:
-            break
-        victim = _spill_files[index]
-        if not _remove_spill_file(victim):
-            return False
-        # Remove by identity, not by the captured index: a replay cannot
-        # mutate the list while the lock is held, but the identity check keeps
-        # the invariant independent of that.
-        for position, candidate in enumerate(_spill_files):
-            if candidate is victim:
-                del _spill_files[position]
-                break
-        total -= victim.size
-        _spill_total_bytes = total
-        dropped += 1
+
+    dropped = _evict_spill_files(needed_bytes, max_bytes, consumed_only=True)
+    if _spill_total_bytes + needed_bytes > max_bytes:
+        dropped += _evict_spill_files(needed_bytes, max_bytes, consumed_only=False)
     if dropped:
         logger.warning(
             "Usage-details spill reached its %d-byte cap; deleted %d oldest "
@@ -1326,14 +1318,59 @@ def _make_spill_room(needed_bytes: int) -> bool:
     return _spill_total_bytes + needed_bytes <= max_bytes
 
 
+def _evict_spill_files(
+    needed_bytes: int, max_bytes: int, *, consumed_only: bool
+) -> int:
+    """Delete evictable files until the payload fits; return how many went.
+
+    A file is evictable when no replay batch holds it and no earlier unlink
+    failed. ``consumed_only`` restricts the pass to fully consumed files, so
+    no retained audit row is deleted before admission is known to be
+    affordable. A file whose delete fails is left in place and in the byte
+    accounting, so the ring cannot outgrow its cap.
+
+    Caller must hold ``_spill_disk_lock``.
+    """
+    global _spill_total_bytes
+    dropped = 0
+    index = 0
+    while _spill_total_bytes + needed_bytes > max_bytes and index < len(_spill_files):
+        spill_file = _spill_files[index]
+        consumed = spill_file.offset >= spill_file.size
+        if spill_file.in_use or spill_file.delete_failed or consumed != consumed_only:
+            index += 1
+            continue
+        if not _remove_spill_file(spill_file):
+            index += 1
+            continue
+        # Remove by identity: the list cannot change under the lock, but the
+        # invariant should not depend on the captured index staying valid.
+        for position, candidate in enumerate(_spill_files):
+            if candidate is spill_file:
+                del _spill_files[position]
+                break
+        _spill_total_bytes = max(0, _spill_total_bytes - spill_file.size)
+        dropped += 1
+    return dropped
+
+
 def _remove_spill_file(spill_file: _SpillFile) -> bool:
-    """Delete a spill file and its offset sidecar.
+    """Delete a spill file and its offset sidecar, retrying at a bounded rate.
 
     Returns whether the data file is gone. On failure the file stays tracked
-    so a later eviction can try again.
+    so a later eviction can try again. The first failure is logged; later
+    attempts wait out ``_SPILL_DELETE_RETRY_SECONDS`` so a stuck directory is
+    not unlinked and logged on every replay tick.
     """
-    if not _unlink_spill_data(spill_file.path):
+    now = time.monotonic()
+    if spill_file.delete_failed and now < spill_file.delete_retry_at:
         return False
+    if not _unlink_spill_data(spill_file.path, warn=not spill_file.delete_warned):
+        spill_file.delete_failed = True
+        spill_file.delete_warned = True
+        spill_file.delete_retry_at = now + _SPILL_DELETE_RETRY_SECONDS
+        return False
+    spill_file.delete_failed = False
     _unlink_quietly(_spill_offset_path(spill_file.path))
     return True
 
@@ -1345,15 +1382,18 @@ def _remove_spill_paths(data: Path, offset: Path) -> bool:
     return True
 
 
-def _unlink_spill_data(path: Path) -> bool:
+def _unlink_spill_data(path: Path, warn: bool = True) -> bool:
     try:
         path.unlink()
     except FileNotFoundError:
         return True
     except OSError:
-        logger.warning(
-            "Could not remove usage-details spill file %s", path, exc_info=True
-        )
+        if warn:
+            logger.warning(
+                "Could not remove usage-details spill file %s",
+                path,
+                exc_info=True,
+            )
         return False
     return True
 
@@ -1510,6 +1550,40 @@ def _release_spill_file(spill_file: _SpillFile) -> None:
         spill_file.in_use = False
 
 
+async def _claim_spill_file_for_replay() -> Optional[_SpillFile]:
+    """Claim the oldest replayable file without tying the claim to the caller.
+
+    The claim runs in its own task. If the flusher is cancelled while the
+    claim waits for the disk lock, the claim still completes: a claimed file
+    is released in the task's done callback, so an abandoned claim cannot
+    leave a file in use for the rest of the process. An empty claim releases
+    nothing.
+    """
+    claim_task = asyncio.create_task(asyncio.to_thread(_claim_spill_file))
+    try:
+        return await asyncio.shield(claim_task)
+    except asyncio.CancelledError:
+
+        def release_claim(task: "asyncio.Task") -> None:
+            if task.cancelled():
+                return
+            exc = task.exception()
+            if exc is not None:
+                logger.error(
+                    "Could not claim a usage-details spill file for replay.",
+                    exc_info=exc,
+                )
+                return
+            claimed = task.result()
+            if claimed is not None:
+                asyncio.get_running_loop().run_in_executor(
+                    None, _release_spill_file, claimed
+                )
+
+        claim_task.add_done_callback(release_claim)
+        raise
+
+
 async def _read_next_replay_batch(
     spill_file: _SpillFile,
     limit: Optional[int] = None,
@@ -1565,7 +1639,7 @@ async def replay_usage_details_spill() -> int:
     for _ in range(_REPLAY_MAX_FILES_PER_TICK):
         if written >= budget:
             break
-        spill_file = await asyncio.to_thread(_claim_spill_file)
+        spill_file = await _claim_spill_file_for_replay()
         if spill_file is None:
             break
         try:
@@ -1600,7 +1674,9 @@ async def replay_usage_details_spill() -> int:
             await asyncio.to_thread(_advance_spill_file, spill_file, next_offset)
             written += len(batch)
         finally:
-            await asyncio.to_thread(_release_spill_file, spill_file)
+            # The release must survive a second cancellation: the shield
+            # keeps the worker job alive even when this await is interrupted.
+            await asyncio.shield(asyncio.to_thread(_release_spill_file, spill_file))
     if written:
         logger.debug("Replayed %d usage-detail row(s) from the spill backlog.", written)
     return written

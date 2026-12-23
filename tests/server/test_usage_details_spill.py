@@ -13,6 +13,7 @@ twice.
 import asyncio
 import json
 import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -1106,6 +1107,7 @@ async def test_an_undeletable_consumed_file_stays_accounted_and_does_not_block(
     assert mc._spill_total_bytes == first.stat().st_size
 
     monkeypatch.setattr(Path, "unlink", real_unlink)
+    mc._spill_files[0].delete_retry_at = 0.0
     assert await mc.replay_usage_details_spill() == 0
 
     assert not first.exists()
@@ -1182,3 +1184,113 @@ def test_consumed_files_are_deleted_before_retained_files(spill_dir, monkeypatch
     assert retained.exists()
     assert not consumed.exists()
     assert mc._spill_total_bytes == retained_size
+
+
+def test_a_failed_delete_is_logged_once_and_retried_later(
+    spill_dir, monkeypatch, caplog
+):
+    path = _write_spill_file(spill_dir, 1, [_metric(REQUEST_ID)])
+    size = path.stat().st_size
+    _track_spill_files(mc._SpillFile(seq=1, path=path, size=size, offset=size))
+    real_unlink = Path.unlink
+    attempts = []
+
+    def stubborn_unlink(self, *args, **kwargs):
+        if self.name == "spill-1.jsonl":
+            attempts.append(self)
+            raise OSError(1, "permission denied")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", stubborn_unlink)
+
+    with caplog.at_level("WARNING"):
+        assert mc._claim_spill_file() is None
+        assert mc._claim_spill_file() is None
+
+    assert len(attempts) == 1
+    assert caplog.text.count("Could not remove usage-details spill file") == 1
+    assert mc._spill_files[0].delete_failed is True
+    assert mc._spill_files[0].delete_retry_at > time.monotonic()
+
+
+def test_an_undeletable_consumed_file_is_pinned_with_the_retained_bytes(
+    spill_dir, monkeypatch
+):
+    consumed_path = _write_spill_file(spill_dir, 1, [_metric("a" * 36)])
+    retained_path = _write_spill_file(spill_dir, 2, [_metric("b" * 36)])
+    _track_spill_files(
+        mc._SpillFile(
+            seq=1,
+            path=consumed_path,
+            size=60,
+            offset=60,
+            delete_failed=True,
+            delete_warned=True,
+        ),
+        mc._SpillFile(seq=2, path=retained_path, size=40),
+    )
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_SPILL_MAX_BYTES", 100)
+
+    assert mc._make_spill_room(50) is False
+
+    assert consumed_path.exists()
+    assert retained_path.exists()
+    assert [spill_file.seq for spill_file in mc._spill_files] == [1, 2]
+    assert mc._spill_total_bytes == 100
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_flusher_does_not_leave_a_file_in_use(
+    spill_dir, db, monkeypatch
+):
+    path = _write_spill_file(spill_dir, 1, [_metric(REQUEST_ID)])
+    _track_spill_files(mc._SpillFile(seq=1, path=path, size=path.stat().st_size))
+    started = threading.Event()
+    claimed = threading.Event()
+    real_claim = mc._claim_spill_file
+
+    def blocking_claim():
+        started.set()
+        spill_file = real_claim()
+        claimed.set()
+        return spill_file
+
+    monkeypatch.setattr(mc, "_claim_spill_file", blocking_claim)
+
+    mc._spill_disk_lock.acquire()
+    try:
+        replay = asyncio.create_task(mc.replay_usage_details_spill())
+        while not started.is_set():
+            await asyncio.sleep(0)
+        replay.cancel()
+        await asyncio.gather(replay, return_exceptions=True)
+    finally:
+        mc._spill_disk_lock.release()
+
+    for _ in range(500):
+        if claimed.is_set():
+            break
+        await asyncio.sleep(0.01)
+    assert claimed.is_set()
+    for _ in range(500):
+        if not mc._spill_files[0].in_use:
+            break
+        await asyncio.sleep(0.01)
+    assert mc._spill_files[0].in_use is False
+
+
+def test_a_payload_that_already_fits_does_not_scan_the_ring(spill_dir, monkeypatch):
+    class NoScanList(list):
+        def __iter__(self):
+            raise AssertionError(
+                "the ring must not be scanned when the payload already fits"
+            )
+
+    path = _write_spill_file(spill_dir, 1, [_metric("a" * 36)])
+    mc._spill_files = NoScanList([mc._SpillFile(seq=1, path=path, size=50)])
+    mc._spill_total_bytes = 50
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_SPILL_MAX_BYTES", 100)
+
+    assert mc._make_spill_room(20) is True
+
+    assert path.exists()
