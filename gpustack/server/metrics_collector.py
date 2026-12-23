@@ -60,16 +60,10 @@ _DETAIL_NULLABLE_COLUMNS = tuple(
 # buffer is the only source of truth: both writes are derived from the same
 # drained batch, so a report cannot be counted by one and missed by the other.
 gateway_details_buffer: List["ModelUsageMetrics"] = []
-# ``request_id`` of every report this process has accepted and not yet seen
-# written: the ones held in ``gateway_details_buffer`` plus the ones a flush
-# has drained but whose write has not resolved. Kept beside the buffer and
-# guarded by the same lock. It is the whole deduplication window -- once the
-# write resolves the id leaves it, and a report that arrives after that is
-# written again. Only reports that carry a usable id are in it, so a report
-# without one costs nothing.
-gateway_details_request_ids: Set[str] = set()
-# Single lock guarding the details buffer and its dedup ids; ingest writes
-# them together, so they must be drained together too.
+# Keep a draining report reserved even if a fallback arrives and is then
+# evicted before the write resolves. Both indexes refer to the rows themselves.
+gateway_details_by_id: Dict[str, "ModelUsageMetrics"] = {}
+_writing_by_id: Dict[str, "ModelUsageMetrics"] = {}
 gateway_buffers_lock = asyncio.Lock()
 
 # Throttle state for the "missing model_route_id" warning. A regressed
@@ -554,6 +548,57 @@ def _dedup_request_id(metric: ModelUsageMetrics) -> Optional[str]:
     return _bounded_reported_id(metric.request_id, "request_id", warn=False) or None
 
 
+def _has_final_usage(metric: ModelUsageMetrics) -> bool:
+    # A failed connection can look like a completed 200 with no usage.
+    # Conversely, an incomplete stream can carry estimated input tokens.
+    return (
+        metric.completed
+        and _resolve_status_code(metric) == USAGE_STATUS_OK
+        and (
+            metric.input_token > 0
+            or metric.output_token > 0
+            or metric.total_token > 0
+            or metric.image_count > 0
+            or metric.image_pixel_count > 0
+        )
+    )
+
+
+def _prefer_fallback(current: ModelUsageMetrics, candidate: ModelUsageMetrics) -> bool:
+    return (
+        current.model_route_id == candidate.model_route_id
+        and current.user_id == candidate.user_id
+        and current.organization_id == candidate.organization_id
+        and current.access_key == candidate.access_key
+        and not _has_final_usage(current)
+        and _has_final_usage(candidate)
+    )
+
+
+def _still_pending(detail: ModelUsageMetrics) -> bool:
+    request_id = _dedup_request_id(detail)
+    return request_id is None or gateway_details_by_id.get(request_id) is detail
+
+
+def _buffer_reports_locked(
+    prepared: List[Tuple[ModelUsageMetrics, Optional[str]]],
+) -> int:
+    duplicates = 0
+    for detail, request_id in prepared:
+        if request_id is not None:
+            current = gateway_details_by_id.get(request_id) or _writing_by_id.get(
+                request_id
+            )
+            if current is not None and not _prefer_fallback(current, detail):
+                duplicates += 1
+                continue
+            gateway_details_by_id[request_id] = detail
+        # Append in arrival order. Superseded rows are filtered at drain or
+        # eviction, avoiding a scan of the entire buffer on each fallback.
+        gateway_details_buffer.append(detail)
+    return duplicates
+
+
 async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
     # Validate and normalize the complete batch before mutating shared buffers
     # so a failure on any item cannot leave partial updates behind and cause
@@ -568,23 +613,26 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
     missing_route_id_count = 0
     missing_route_id_sample: Optional[ModelUsageMetrics] = None
     batch_duplicate_count = 0
-    buffer_duplicate_count = 0
 
     # Deduplication, first layer: a report repeated inside the batch it
     # arrived in.
-    batch_request_ids: Set[str] = set()
-    unique: List[Tuple[ModelUsageMetrics, Optional[str]]] = []
-    for incoming in metrics:
+    batch_positions: Dict[str, int] = {}
+    for position, incoming in enumerate(metrics):
         request_id = _dedup_request_id(incoming)
-        if request_id is not None:
-            if request_id in batch_request_ids:
-                batch_duplicate_count += 1
+        if request_id is None:
+            continue
+        current = batch_positions.get(request_id)
+        if current is not None:
+            batch_duplicate_count += 1
+            if not _prefer_fallback(metrics[current], incoming):
                 continue
-            batch_request_ids.add(request_id)
-        unique.append((incoming, request_id))
+        batch_positions[request_id] = position
 
     prepared: List[Tuple[ModelUsageMetrics, Optional[str]]] = []
-    for incoming, request_id in unique:
+    for position, incoming in enumerate(metrics):
+        request_id = _dedup_request_id(incoming)
+        if request_id is not None and batch_positions[request_id] != position:
+            continue
         if incoming.model_route_id is None:
             missing_route_id_count += 1
             if missing_route_id_sample is None:
@@ -611,25 +659,7 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
         prepared.append((detail, request_id))
 
     async with gateway_buffers_lock:
-        for detail, request_id in prepared:
-            if request_id is not None:
-                # Second layer: a report this process has accepted and not yet
-                # seen written — buffered, or drained by a flush whose write
-                # has not resolved. A duplicate is dropped before it is
-                # buffered, so the flush can never count it twice.
-                #
-                # The key is a downstream request id, not a report id: a
-                # fallback pass is an internal redirect of one downstream
-                # request and reports twice under the same id, so the second
-                # report is dropped while the first is still in this window.
-                # That is the trade this deduplication makes — one row per
-                # downstream request within a flush window, instead of one per
-                # filter-chain run.
-                if request_id in gateway_details_request_ids:
-                    buffer_duplicate_count += 1
-                    continue
-                gateway_details_request_ids.add(request_id)
-            gateway_details_buffer.append(detail)
+        buffer_duplicate_count = _buffer_reports_locked(prepared)
         _trim_details_buffer_locked()
         _maybe_warn_missing_route_id(missing_route_id_count, missing_route_id_sample)
         _maybe_warn_duplicate_reports(batch_duplicate_count, buffer_duplicate_count)
@@ -691,14 +721,18 @@ def _trim_details_buffer_locked() -> int:
     ``gateway_buffers_lock``.
     """
     cap = envs.USAGE_DETAILS_BUFFER_MAX_SIZE
+    if len(gateway_details_buffer) <= cap:
+        return 0
+    gateway_details_buffer[:] = [r for r in gateway_details_buffer if _still_pending(r)]
     overflow = len(gateway_details_buffer) - cap
     if overflow <= 0:
         return 0
     dropped = gateway_details_buffer[:overflow]
     del gateway_details_buffer[:overflow]
-    gateway_details_request_ids.difference_update(
-        _dedup_request_id(metric) for metric in dropped
-    )
+    for row in dropped:
+        request_id = _dedup_request_id(row)
+        if request_id is not None:
+            del gateway_details_by_id[request_id]
     if (count := _DETAILS_OVERFLOW_THROTTLE.hit()) is not None:
         logger.warning(
             "gateway_details_buffer exceeded cap (%d) %d time(s) in the last "
@@ -785,8 +819,10 @@ def _maybe_warn_missing_route_id(
 
 async def flush_gateway_metrics():
     async with gateway_buffers_lock:
-        pending_details = list(gateway_details_buffer)
+        pending_details = [r for r in gateway_details_buffer if _still_pending(r)]
         gateway_details_buffer.clear()
+        _writing_by_id.update(gateway_details_by_id)
+        gateway_details_by_id.clear()
 
     if not pending_details:
         return
@@ -816,45 +852,30 @@ async def flush_gateway_metrics():
                 len(pending_details),
             )
         async with gateway_buffers_lock:
-            # Reports accepted during the write are newer than the drained batch.
-            gateway_details_buffer[:0] = pending_details
-            # The ids stayed registered while the write was in flight; the
-            # rows are back in the buffer, so the window is re-armed explicitly.
-            gateway_details_request_ids.update(
-                request_id
-                for request_id in (
-                    _dedup_request_id(metric) for metric in pending_details
-                )
-                if request_id is not None
-            )
+            # Prepend the drained rows, except where the buffer already has
+            # final usage for the same request.
+            restored = []
+            for row in pending_details:
+                request_id = _dedup_request_id(row)
+                if request_id is not None:
+                    if _writing_by_id.get(request_id) is not row:
+                        continue
+                    del _writing_by_id[request_id]
+                    if request_id in gateway_details_by_id:
+                        continue
+                    gateway_details_by_id[request_id] = row
+                restored.append(row)
+            gateway_details_buffer[:0] = restored
             _trim_details_buffer_locked()
         if not isinstance(e, Exception):
             raise
         return
 
-    await _release_request_ids(
-        {
-            request_id
-            for request_id in (_dedup_request_id(metric) for metric in pending_details)
-            if request_id is not None
-        }
-    )
-
-
-async def _release_request_ids(request_ids: Set[str]) -> None:
-    """Stop treating ``request_ids`` as buffered by this process.
-
-    Called only after a successful write: the committed rows are what the next
-    lookup finds. The ids outlive the drain deliberately -- while the write is
-    in flight the row is neither in the buffer nor in the database, and a
-    report that arrives again in that window is still a duplicate. A failed
-    write leaves them registered, because the failure path restores the
-    drained details to the buffer without re-aggregating them.
-    """
-    if not request_ids:
-        return
     async with gateway_buffers_lock:
-        gateway_details_request_ids.difference_update(request_ids)
+        for row in pending_details:
+            request_id = _dedup_request_id(row)
+            if request_id is not None and _writing_by_id.get(request_id) is row:
+                del _writing_by_id[request_id]
 
 
 async def flush_gateway_metrics_to_db():

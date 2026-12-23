@@ -13,8 +13,8 @@ part of this.
 
 The key is the reported ``request_id``, which identifies a *downstream*
 request rather than a filter-chain run. A fallback pass is an internal
-redirect of one downstream request and reports twice under the same id, so
-the second report is dropped while the first is still in the window.
+redirect of one downstream request. Final usage takes precedence over an
+empty or incomplete report while both are buffered.
 """
 
 import asyncio
@@ -47,7 +47,7 @@ from gpustack.server.metrics_collector import (
     accumulate_gateway_metrics,
     flush_gateway_metrics,
     gateway_details_buffer,
-    gateway_details_request_ids,
+    gateway_details_by_id,
 )
 
 NOW = datetime(2026, 12, 1, 12, 0, 0)
@@ -73,7 +73,7 @@ def _metric(**overrides):
 
 @pytest.fixture(autouse=True)
 def clear_buffers():
-    for buffers in (gateway_details_buffer, gateway_details_request_ids):
+    for buffers in (gateway_details_buffer, gateway_details_by_id):
         buffers.clear()
     mc._BATCH_DUPLICATE_REPORT_THROTTLE.reset()
     mc._BUFFER_DUPLICATE_REPORT_THROTTLE.reset()
@@ -81,7 +81,7 @@ def clear_buffers():
     mc._oversized_reported_id_warned_at.clear()
     mc._oversized_reported_id_suppressed.clear()
     yield
-    for buffers in (gateway_details_buffer, gateway_details_request_ids):
+    for buffers in (gateway_details_buffer, gateway_details_by_id):
         buffers.clear()
 
 
@@ -111,6 +111,15 @@ async def db(monkeypatch):
             Model(
                 id=1,
                 name="qwen3-0.6b",
+                source="huggingface",
+                created_at=NOW,
+                updated_at=NOW,
+            )
+        )
+        s.add(
+            Model(
+                id=2,
+                name="primary",
                 source="huggingface",
                 created_at=NOW,
                 updated_at=NOW,
@@ -191,11 +200,8 @@ async def test_a_report_repeated_beside_a_buffered_one_is_stored_once(db):
 
 
 @pytest.mark.asyncio
-async def test_a_fallback_pass_reusing_the_request_id_is_dropped_in_the_window(db):
-    # A fallback pass is an internal redirect of one downstream request and
-    # reports again under the same id, with different token counts. The
-    # second report is dropped while the first is still buffered, so neither
-    # the audit trail nor the rollup records the pass.
+async def test_two_final_reports_for_one_request_keep_the_first_in_the_window(db):
+    # Different token counts alone are no reason to replace final usage.
     await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
     await accumulate_gateway_metrics(
         [_metric(request_id=REQUEST_ID, input_token=3, output_token=4)]
@@ -209,6 +215,155 @@ async def test_a_fallback_pass_reusing_the_request_id_is_dropped_in_the_window(d
     assert rollup.request_count == 1
     assert rollup.prompt_token_count == 10
     assert rollup.completion_token_count == 5
+
+
+def _fallback_reports(stream, response_id):
+    failed = _metric(
+        request_id=REQUEST_ID,
+        model_id=2,
+        model='primary',
+        completed=not stream,
+        status_code=500 if stream else 200,
+        input_token=0,
+        output_token=0,
+        total_token=0,
+        request_content_bytes=28,
+    )
+    success = _metric(
+        request_id=REQUEST_ID,
+        upstream_response_id=response_id,
+        status_code=200,
+        input_token=21,
+        output_token=3 if response_id else 0,
+        total_token=24 if response_id else 21,
+    )
+    return failed, success
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stream,response_id", [(False, "chat"), (True, "sse"), (False, None)]
+)
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_successful_fallback_supplies_the_detail_and_rollup(
+    db, stream, response_id, split, reverse
+):
+    failed, success = _fallback_reports(stream, response_id)
+    reports = [success, failed] if reverse else [failed, success]
+    if split:
+        for report in reports:
+            await accumulate_gateway_metrics([report])
+    else:
+        await accumulate_gateway_metrics(reports)
+    await flush_gateway_metrics()
+
+    (row,) = await _details(db)
+    assert row.request_id == REQUEST_ID
+    assert row.model_id == success.model_id
+    assert row.upstream_response_id == response_id
+    assert row.completed and row.status_code == 200
+    assert row.prompt_token_count == success.input_token
+    assert row.completion_token_count == success.output_token
+    (rollup,) = await _rollups(db)
+    assert rollup.model_id == success.model_id
+    assert rollup.request_count == 1
+    assert rollup.prompt_token_count == success.input_token
+    assert rollup.completion_token_count == success.output_token
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write_fails", [False, True])
+async def test_fallback_arriving_during_flush_keeps_its_own_reservation(
+    db, monkeypatch, write_fails
+):
+    failed, success = _fallback_reports(True, "fallback")
+    store = mc.store_usage_metrics
+
+    async def delayed_store(rollups, details):
+        await accumulate_gateway_metrics([failed, success])
+        if write_fails:
+            raise RuntimeError("write failed")
+        await store(rollups, details)
+
+    await accumulate_gateway_metrics([failed])
+    with monkeypatch.context() as patch:
+        patch.setattr(mc, "store_usage_metrics", delayed_store)
+        await flush_gateway_metrics()
+    assert [r.upstream_response_id for r in gateway_details_buffer] == ['fallback']
+    await accumulate_gateway_metrics([success])
+    await flush_gateway_metrics()
+
+    rows = await _details(db)
+    assert len(rows) == (1 if write_fails else 2)
+    assert [r.upstream_response_id for r in rows if r.completed] == ["fallback"]
+    assert sum(r.completion_token_count for r in await _rollups(db)) == 3
+    assert not gateway_details_by_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("split", [False, True])
+async def test_fallback_keeps_its_arrival_order_at_the_buffer_cap(
+    db, monkeypatch, split
+):
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+    failed, success = _fallback_reports(False, "winner")
+    other = _metric(request_id=OTHER_REQUEST_ID)
+    if split:
+        await accumulate_gateway_metrics([failed])
+        await accumulate_gateway_metrics([other, success])
+    else:
+        await accumulate_gateway_metrics([failed, other, success])
+    await flush_gateway_metrics()
+
+    (row,) = await _details(db)
+    assert row.upstream_response_id == "winner"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("write_fails", [False, True])
+async def test_evicted_fallback_does_not_release_a_write_in_flight(
+    db, monkeypatch, write_fails
+):
+    failed, success = _fallback_reports(True, "winner")
+    store = mc.store_usage_metrics
+
+    async def delayed_store(rollups, details):
+        await accumulate_gateway_metrics(
+            [success, _metric(request_id=OTHER_REQUEST_ID)]
+        )
+        await accumulate_gateway_metrics([failed])
+        if write_fails:
+            raise RuntimeError("write failed")
+        await store(rollups, details)
+
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+    await accumulate_gateway_metrics([failed])
+    with monkeypatch.context() as patch:
+        patch.setattr(mc, "store_usage_metrics", delayed_store)
+        await flush_gateway_metrics()
+    await flush_gateway_metrics()
+
+    ids = [r.request_id for r in await _details(db)]
+    assert ids.count(OTHER_REQUEST_ID) == 1
+    assert ids.count(REQUEST_ID) == (0 if write_fails else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field", ["user_id", "model_route_id", "organization_id", "access_key"]
+)
+async def test_an_unrelated_report_cannot_supersede_the_original(monkeypatch, field):
+    failed, success = _fallback_reports(True, "unrelated")
+    value = 99 if field.endswith("_id") and field != "organization_id" else "other"
+    captured = _capture_flush(monkeypatch)
+    await accumulate_gateway_metrics([failed])
+    await accumulate_gateway_metrics([success.model_copy(update={field: value})])
+    await flush_gateway_metrics()
+
+    (row,) = captured["details"]
+    assert row.model_id == failed.model_id
+    assert not row.completed
 
 
 @pytest.mark.asyncio
@@ -259,7 +414,7 @@ async def test_a_failed_flush_rebuffers_the_batch_without_duplicating_it(
     await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
     await flush_gateway_metrics()
     assert len(gateway_details_buffer) == 1
-    assert gateway_details_request_ids == {REQUEST_ID}
+    assert gateway_details_by_id.keys() == {REQUEST_ID}
 
     await flush_gateway_metrics()
     assert len(await _details(db)) == 1
@@ -393,7 +548,7 @@ async def test_a_duplicate_is_never_buffered(db, monkeypatch):
     await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
 
     assert len(gateway_details_buffer) == 1
-    assert gateway_details_request_ids == {REQUEST_ID}
+    assert gateway_details_by_id.keys() == {REQUEST_ID}
 
     captured = _capture_flush(monkeypatch)
     await flush_gateway_metrics()
@@ -419,7 +574,7 @@ async def test_an_evicted_report_can_be_accepted_again_and_counted_once(
     assert [metric.request_id for metric in gateway_details_buffer] == [
         OTHER_REQUEST_ID
     ]
-    assert gateway_details_request_ids == {OTHER_REQUEST_ID}
+    assert gateway_details_by_id.keys() == {OTHER_REQUEST_ID}
     assert "gateway_details_buffer exceeded cap" in caplog.text
 
     await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
@@ -466,7 +621,7 @@ async def test_trim_keeps_the_newest_rows_at_the_cap(monkeypatch, caplog):
         )
 
     assert [metric.request_id for metric in gateway_details_buffer] == ids[-3:]
-    assert gateway_details_request_ids == set(ids[-3:])
+    assert gateway_details_by_id.keys() == set(ids[-3:])
 
 
 @pytest.mark.asyncio
