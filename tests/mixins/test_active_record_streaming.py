@@ -578,3 +578,49 @@ async def test_streaming_strips_relationship_orms_excluded_fields_and_isolates_d
         shared_event, None, None, None, None, mutate_changed_fields, None
     )
     assert shared_event.changed_fields == {"name": ("a", "b")}
+
+
+def test_copy_event_data_preserves_private_summary_counts():
+    from datetime import datetime, timezone
+    from gpustack.mixins.active_record import _copy_event_data
+    from gpustack.schemas.clusters import (
+        Cluster,
+        ClusterPublic,
+        WorkerPool,
+        WorkerPoolPublic,
+    )
+
+    now = datetime.now(timezone.utc)
+    cluster = Cluster(
+        id=1, name="c1", owner_principal_id=1, created_at=now, updated_at=now
+    )
+    cluster._workers = 5
+    cluster._ready_workers = 4
+    cluster._gpus = 32
+    cluster._models = 2
+
+    copied_cluster = _copy_event_data(cluster)
+    public_cluster = ClusterPublic.model_validate(copied_cluster)
+    assert public_cluster.workers == 5
+    assert public_cluster.ready_workers == 4
+    assert public_cluster.gpus == 32
+    assert public_cluster.models == 2
+
+    pool = WorkerPool(
+        id=2,
+        name="p1",
+        cluster_id=1,
+        owner_principal_id=1,
+        instance_type="gpu-1",
+        os_image="ubuntu-22.04",
+        image_name="gpustack/gpustack:dev",
+        created_at=now,
+        updated_at=now,
+    )
+    pool._workers = 3
+    pool._ready_workers = 2
+
+    copied_pool = _copy_event_data(pool)
+    public_pool = WorkerPoolPublic.model_validate(copied_pool)
+    assert public_pool.workers == 3
+    assert public_pool.ready_workers == 2

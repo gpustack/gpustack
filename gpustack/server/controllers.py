@@ -28,11 +28,19 @@ from pydantic import BaseModel
 from gpustack.api.exceptions import ConflictException
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlalchemy import func, inspect as sa_inspect, literal_column
+from sqlalchemy import func, inspect as sa_inspect
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
 from gpustack.server.cache_service_resources import load_resource_view
+from gpustack.server.cluster_load import (
+    load_cluster_summary_counts as _load_cluster_summary_counts,
+    load_worker_pool_counts as _load_worker_pool_counts,
+    populate_cluster_summary_counts,
+)
+from gpustack.server.cluster_load import (  # noqa: F401
+    raw_gpu_device_count as _raw_gpu_device_count,
+)
 from gpustack.schemas.models import DistributedServers
 from gpustack.utils.vllm_topology import vllm_lb_mode, manual_dp_enabled
 from gpustack.config.config import (
@@ -6333,71 +6341,6 @@ async def calculate_model_destinations(
     )
 
 
-def _raw_gpu_device_count(raw_status: Any) -> int:
-    """Count gpu_devices entries from a raw JSON status column without
-    hydrating ``WorkerStatus``."""
-    if raw_status is None:
-        return 0
-    if isinstance(raw_status, (str, bytes, bytearray)):
-        try:
-            raw_status = json.loads(raw_status)
-        except (TypeError, ValueError) as e:
-            logger.warning("Failed to parse raw worker status JSON: %s", e)
-            return 0
-    if isinstance(raw_status, dict):
-        devices = raw_status.get("gpu_devices")
-        return len(devices) if isinstance(devices, list) else 0
-    devices = getattr(raw_status, "gpu_devices", None)
-    return len(devices) if devices else 0
-
-
-async def _load_worker_pool_counts(
-    session: AsyncSession, worker_pool_id: int
-) -> Tuple[int, int]:
-    """Compute (workers, ready_workers) for a worker pool without hydrating Worker rows."""
-    res = await session.exec(
-        select(Worker.state).where(Worker.worker_pool_id == worker_pool_id)
-    )
-    states = res.all() if res is not None else []
-    if not isinstance(states, list):
-        return 0, 0
-    total = len(states)
-    ready = sum(
-        1 for st in states if getattr(st, "value", st) == WorkerStateEnum.READY.value
-    )
-    return total, ready
-
-
-async def _load_cluster_summary_counts(
-    session: AsyncSession, cluster_id: int
-) -> Tuple[int, int, int, int]:
-    """Compute (workers, ready_workers, gpus, models) for a cluster using
-    lightweight column projections instead of eager-loading full Worker/Model ORM rows.
-    """
-    worker_res = await session.exec(
-        select(Worker.state, literal_column("workers.status")).where(
-            Worker.cluster_id == cluster_id
-        )
-    )
-    rows = worker_res.all() if worker_res is not None else []
-    if not isinstance(rows, list):
-        rows = []
-    total_workers = len(rows)
-    ready_workers = 0
-    total_gpus = 0
-    for st, raw_status in rows:
-        if getattr(st, "value", st) == WorkerStateEnum.READY.value:
-            ready_workers += 1
-        total_gpus += _raw_gpu_device_count(raw_status)
-
-    model_res = await session.exec(
-        select(func.count(Model.id)).where(Model.cluster_id == cluster_id)
-    )
-    raw_models = model_res.one() if model_res is not None else 0
-    total_models = raw_models if isinstance(raw_models, int) else 0
-    return total_workers, ready_workers, total_gpus, total_models
-
-
 class WorkerController:
     def __init__(self, cfg: Config):
         self._provisioning = WorkerProvisioningController(cfg)
@@ -8045,6 +7988,7 @@ class WorkerPoolController:
             if cluster.state == ClusterStateEnum.PENDING:
                 cluster.state = ClusterStateEnum.PROVISIONING
                 cluster.state_message = None
+                await populate_cluster_summary_counts(session, cluster)
                 await cluster.update(session=session, auto_commit=False)
             await session.commit()
             logger.info(
@@ -8215,6 +8159,7 @@ class WorkerProvisioningController:
             worker.state = WorkerStateEnum.INITIALIZING
             if worker.cluster.state != ClusterStateEnum.PROVISIONED:
                 worker.cluster.state = ClusterStateEnum.PROVISIONED
+                await populate_cluster_summary_counts(session, worker.cluster)
                 await worker.cluster.update(session=session, auto_commit=False)
             worker.state_message = "Initializing: installing required drivers and software. The worker will start automatically after setup."
         else:
@@ -8474,6 +8419,7 @@ class ClusterController:
                 cluster.state_message = (
                     "No workers have been provisioned for this cluster yet."
                 )
+                await populate_cluster_summary_counts(session, cluster)
                 await cluster.update(session=session, auto_commit=True)
 
     async def _ensure_worker_mcp_bridge(self, event: Event):

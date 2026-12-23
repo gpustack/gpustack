@@ -1545,3 +1545,138 @@ async def test_partial_dict_missing_route_field_broadcasts_to_indexed_subscriber
     assert (await sub_c2.receive()).id == 55
     bus.unsubscribe("modelinstance", sub_c1)
     bus.unsubscribe("modelinstance", sub_c2)
+
+
+@pytest.mark.asyncio
+async def test_coordinator_event_enriches_cluster_and_worker_pool_summary_counts():
+    """Cross-instance coordinator enrichment for cluster and workerpool topics
+    must populate lightweight summary counts before routing to watch subscribers."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlmodel.ext.asyncio.session import AsyncSession
+
+    from gpustack.schemas.clusters import (
+        Cluster,
+        ClusterPublic,
+        WorkerPool,
+        WorkerPoolPublic,
+    )
+    from gpustack.schemas.models import Model, SourceEnum
+    from gpustack.schemas.workers import (
+        GPUDeviceStatus,
+        MemoryInfo,
+        Worker,
+        WorkerStateEnum,
+        WorkerStatus,
+    )
+
+    clear_all_caches()
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Cluster.__table__.create)
+            await conn.run_sync(WorkerPool.__table__.create)
+            await conn.run_sync(Worker.__table__.create)
+            await conn.run_sync(Model.__table__.create)
+
+        def _gpu_status(count: int) -> WorkerStatus:
+            return WorkerStatus(
+                gpu_devices=[
+                    GPUDeviceStatus(
+                        index=i,
+                        name="NVIDIA A100",
+                        vendor="nvidia",
+                        memory=MemoryInfo(total=80 * 1024**3, used=0),
+                    )
+                    for i in range(count)
+                ]
+            )
+
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            session.add_all(
+                [
+                    Cluster(id=1, name="ha-cluster", owner_principal_id=1),
+                    WorkerPool(
+                        id=10,
+                        name="ha-pool",
+                        cluster_id=1,
+                        owner_principal_id=1,
+                        instance_type="gpu-1",
+                        os_image="ubuntu-22.04",
+                        image_name="gpustack/gpustack:dev",
+                    ),
+                    Worker(
+                        id=101,
+                        name="w1",
+                        hostname="h1",
+                        cluster_id=1,
+                        worker_pool_id=10,
+                        owner_principal_id=1,
+                        ip="10.0.0.1",
+                        ifname="eth0",
+                        port=10150,
+                        metrics_port=10151,
+                        worker_uuid="uuid-101",
+                        state=WorkerStateEnum.READY,
+                        status=_gpu_status(4),
+                    ),
+                    Worker(
+                        id=102,
+                        name="w2",
+                        hostname="h2",
+                        cluster_id=1,
+                        worker_pool_id=10,
+                        owner_principal_id=1,
+                        ip="10.0.0.2",
+                        ifname="eth0",
+                        port=10150,
+                        metrics_port=10151,
+                        worker_uuid="uuid-102",
+                        state=WorkerStateEnum.NOT_READY,
+                        status=_gpu_status(2),
+                    ),
+                    Model(
+                        id=1,
+                        name="m1",
+                        cluster_id=1,
+                        owner_principal_id=1,
+                        source=SourceEnum.HUGGING_FACE,
+                        huggingface_repo_id="org/m1",
+                        backend="vllm",
+                    ),
+                ]
+            )
+            await session.commit()
+
+        bus = EventBus()
+        bus.set_coordinator(_FakeDistributedCoordinator())
+        cluster_sub = bus.subscribe("cluster", source="streaming")
+        pool_sub = bus.subscribe("workerpool", source="streaming")
+
+        with patch(
+            "gpustack.server.db.async_session",
+            lambda: AsyncSession(engine, expire_on_commit=False),
+        ):
+            await bus._process_coordinator_event(
+                Event(type=EventType.UPDATED, data={"id": 1}, id=1), "cluster"
+            )
+            await bus._process_coordinator_event(
+                Event(type=EventType.UPDATED, data={"id": 10}, id=10), "workerpool"
+            )
+
+        cluster_event = await asyncio.wait_for(cluster_sub.receive(), timeout=1)
+        cluster_pub = ClusterPublic.model_validate(cluster_event.data)
+        assert (
+            cluster_pub.workers,
+            cluster_pub.ready_workers,
+            cluster_pub.gpus,
+            cluster_pub.models,
+        ) == (2, 1, 6, 1)
+
+        pool_event = await asyncio.wait_for(pool_sub.receive(), timeout=1)
+        pool_pub = WorkerPoolPublic.model_validate(pool_event.data)
+        assert (pool_pub.workers, pool_pub.ready_workers) == (2, 1)
+
+        bus.unsubscribe("cluster", cluster_sub)
+        bus.unsubscribe("workerpool", pool_sub)
+    finally:
+        await engine.dispose()
