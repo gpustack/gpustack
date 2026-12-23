@@ -75,13 +75,17 @@ import httpx
 import yaml
 from packaging.specifiers import SpecifierSet
 from PIL import Image, ImageOps
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, TypeAdapter, model_validator
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from gpustack.schemas.recipes import RecipeDocument  # noqa: E402
+from gpustack.schemas.recipes import (  # noqa: E402
+    RecipeContributor,
+    RecipeDocument,
+    RecipeOrigin,
+)
 from gpustack.server.sources.core import MAX_SOURCE_BYTES  # noqa: E402
 from gpustack.utils.recipes import (  # noqa: E402
     MAINTAINED_RECIPE_SOURCE as SOURCE_GPUSTACK,
@@ -2578,6 +2582,19 @@ class MaintainedProfile(BaseModel):
 
     model_config = ConfigDict(extra="forbid", strict=True)
 
+    contributor: Optional[RecipeContributor] = None
+    issue: Optional[int] = Field(
+        default=None,
+        gt=0,
+        description=(
+            "Submission issue number in gpustack/gpustack. "
+            "Without contributor, show Community only."
+        ),
+    )
+    contribution_url: Optional[HttpUrl] = Field(
+        default=None,
+        description="Public link to the contribution, overriding the issue.",
+    )
     backend: Literal["vLLM", "SGLang"]
     backend_version: Optional[str] = Field(
         default=None,
@@ -2597,6 +2614,29 @@ class MaintainedProfile(BaseModel):
         default_factory=dict,
         description="Public environment settings without credentials.",
     )
+
+    @model_validator(mode="after")
+    def validate_credit(self) -> "MaintainedProfile":
+        url = self.contribution_url
+        if url and not self.contributor:
+            raise ValueError("a contribution link requires a contributor")
+        if url and (url.username or url.password):
+            raise ValueError("a contribution link cannot contain credentials")
+        return self
+
+    def origin(self) -> RecipeOrigin:
+        """Publish the reviewed link without adding attribution to launch settings."""
+        url = None
+        if self.contribution_url:
+            url = str(self.contribution_url)
+        elif self.issue and self.contributor:
+            url = f"https://github.com/gpustack/gpustack/issues/{self.issue}"
+        return RecipeOrigin(
+            source=SOURCE_GPUSTACK,
+            community=bool(self.issue or self.contributor),
+            contributor=self.contributor,
+            url=url,
+        )
 
     @model_validator(mode="after")
     def validate_launch(self) -> "MaintainedProfile":
@@ -3121,7 +3161,14 @@ def add_maintained(
                         **({"source": source} if source == "model_scope" else {}),
                         "quantization_key": model.get("quantization_key"),
                         **profile.model_dump(
-                            exclude={"hardware", "gpu_count"}, exclude_defaults=True
+                            exclude={
+                                "hardware",
+                                "gpu_count",
+                                "contributor",
+                                "issue",
+                                "contribution_url",
+                            },
+                            exclude_defaults=True,
                         ),
                         "hardware": entry,
                         **maintained_strategy(
@@ -3130,7 +3177,7 @@ def add_maintained(
                             profile.gpu_count,
                         ),
                         "verification": PROVIDED,
-                        "origin": {"source": SOURCE_GPUSTACK},
+                        "origin": profile.origin().model_dump(exclude_defaults=True),
                     }
                 )
     RecipeDocument.model_validate(document)

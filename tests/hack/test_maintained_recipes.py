@@ -279,6 +279,60 @@ def profile(tmp_path, monkeypatch):
     return path
 
 
+@pytest.mark.parametrize(
+    "credit,expected_url",
+    [
+        ({}, None),
+        ({"issue": 1234}, "https://github.com/gpustack/gpustack/issues/1234"),
+        (
+            {"issue": 1234, "contribution_url": "https://example.org/run#metrics"},
+            "https://example.org/run#metrics",
+        ),
+        ({"contribution_url": "https://example.org/pr/1"}, "https://example.org/pr/1"),
+    ],
+)
+def test_community_credit_is_scoped_to_the_contributed_profile(
+    tmp_path, profile, credit, expected_url
+):
+    entry = yaml.safe_load(profile.read_text())[0]
+    profiles = [
+        dict(entry, hardware=["bw"], contributor="Example-Dev", **credit),
+        dict(entry, hardware=["k100_ai"]),
+    ]
+    Draft202012Validator(importer.profile_schema()).validate(profiles)
+    profile.write_text(yaml.safe_dump(profiles))
+    recipe = {
+        "name": "Org/Model",
+        "title": "Model",
+        "models": [{"repo_id": "Org/Model"}],
+        "variants": [],
+    }
+    document = {"recipes": [recipe]}
+    importer.add_maintained(document, tmp_path)
+    community, default = RecipeDocument.model_validate(document).recipes[0].variants
+    assert community.origin.source == default.origin.source == importer.SOURCE_GPUSTACK
+    assert community.origin.community
+    assert not default.origin.community
+    assert community.origin.contributor == "Example-Dev"
+    assert community.origin.url == expected_url
+    assert default.origin.contributor is None
+    assert default.origin.url is None
+    assert {"contributor", "issue", "contribution_url"}.isdisjoint(
+        recipe["variants"][0]
+    )
+
+
+def test_uncredited_community_profile_publishes_no_identifying_link(profile):
+    entry = yaml.safe_load(profile.read_text())[0]
+    entry["issue"] = 1234
+    Draft202012Validator(importer.profile_schema()).validate([entry])
+    origin = importer.MaintainedProfile.model_validate(entry).origin()
+    assert origin.model_dump(exclude_defaults=True) == {
+        "source": importer.SOURCE_GPUSTACK,
+        "community": True,
+    }
+
+
 def test_unconstrained_launch_still_requires_a_runner(tmp_path, profile, monkeypatch):
     entries = yaml.safe_load(profile.read_text())
     del entries[0]["backend_version"]
@@ -344,6 +398,12 @@ def test_a_bare_profile_cannot_introduce_a_checkpoint(tmp_path, profile):
     [
         {"gpu_count": 4},
         {"backend": "Other"},
+        {"contributor": "@someone"},
+        {"contributor": "org/repo"},
+        {"contribution_url": "https://example.org/pr/1"},
+        {"contributor": "example", "issue": 0},
+        {"contributor": "example", "contribution_url": "file:///report"},
+        {"contributor": "example", "contribution_url": "https://user@example.org"},
         {"backend_version": "latest"},
         {"backend_version": " "},
         {"backend_parameters": ["--port=8000"]},
