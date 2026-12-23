@@ -255,7 +255,7 @@ def _joined(params: Iterable[str], recognized: Callable[[str], bool]) -> List[st
                 # An unclosed quote: left as written, for the engine to report.
                 pass
         for token in tokens:
-            if pending is not None and not is_parameter_key(token):
+            if pending is not None and not is_parameter_key(token.lstrip()):
                 joined.append(f"{pending}={token}")
                 pending = None
                 continue
@@ -264,15 +264,26 @@ def _joined(params: Iterable[str], recognized: Callable[[str], bool]) -> List[st
                 joined.append(pending)
                 pending = None
             name, sep, value = token.partition("=")
-            if not recognized(_flag_name(name)):
+            flag = _flag_name(name.lstrip())
+            if not recognized(flag):
                 joined.append(token)
             elif sep:
-                joined.append(f"{_flag_name(name)}={value}")
+                joined.append(f"{flag}={value}")
             else:
-                pending = _flag_name(name)
+                pending = flag
     if pending is not None:
         joined.append(pending)
     return joined
+
+
+def encoder_parameters(params: List[str]) -> List[str]:
+    """Keep shared engine settings but omit P/D-only speculative options."""
+    joined = _joined(params, lambda key: key.startswith("--speculative-"))
+    return [
+        arg
+        for arg in joined
+        if not arg.lstrip().startswith(("--speculative-", "--speculative_"))
+    ]
 
 
 def external_repo_parameters(params: Iterable[str]) -> Iterable[Tuple[str, List[str]]]:

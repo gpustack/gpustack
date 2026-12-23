@@ -241,7 +241,7 @@ API クライアントでは、`GET /v2/model-sets` で数値 ID を持つカタ
 | hardware | hardware | 任意。想定するカードと 1 レプリカが使う枚数。省略するとどのハードウェアにも提示されます。 |
 | backend_parameters | list of str | バックエンドのパラメータ。`--flag=value` の形式です。 |
 | env | map of str to str | 任意。環境変数。 |
-| disaggregation | disaggregation | 任意。prefill と decode を別々のメンバーで処理します。デプロイに使う GPUStack の PD `mode`（`vllm-nixl` など）と、その `roles`（prefill、decode、および任意で、そのモード用に GPUStack が実行するルーターと、それに追加する内容）。デプロイ独自のルーター（バックエンド、イメージ、起動コマンド）はレシピに含まれず、そのようなデプロイをレシピとして保存するときに通知されます。上記のパラメータと環境変数は両方のロールで使われ、`hardware` は両方のロールを合わせたハードウェアを表します。 |
+| disaggregation | disaggregation | 任意。`mode`、`roles`、`topology` を指定します。既定は `pd` で、独立したマルチモーダルエンコーダーを使う場合は `epd` です。`GET /v2/pd-recipes` で対応する組み合わせを確認できます。 |
 | features | list of str | 任意。この構成でオンにできるレシピの機能（同じバックエンドのもの）の名前。 |
 | default_features | list of str | 任意。既定でオンの機能。 |
 | default_modes | map of str to str | 任意。モードを持つ機能について、この構成で最初に使うモード。機能の `default_mode` より優先されます。 |
@@ -265,10 +265,36 @@ API クライアントでは、`GET /v2/model-sets` で数値 ID を持つカタ
 
 | フィールド | 型 | 説明 |
 | --- | --- | --- |
-| name | string | `prefill`、`decode`、`router` のいずれか。PD モードの router は GPUStack が自動で追加します。`router` ロールはそれに追加する内容で、自身の `backend_parameters` と `env` だけを使い、モデルのパラメータは引き継がず、`gpu_count` と `worker_count` も使いません。 |
+| name | string | `prefill` と `decode` が各 1 つ必要です。E/P/D の場合のみ `encoder` が 1 つ必要です。`router` は省略できます。Ascend P/D で MindIE-Motor の KV イベントルーティングを使う場合は `kv-conductor` を設定できます。 |
+| replicas | int | エンジンごとのレプリカ数。既定は `1` です。Router と KV Conductor は各 1 レプリカで、アクセラレータを使用しません。 |
 | gpu_count | int | ロールのメンバーがまたがる各ワーカーで使うカードの枚数。 |
 | worker_count | int | 任意。メンバーがまたがるワーカーの数。既定値は `1`。 |
-| backend_parameters, env | list / map | 任意。構成自身のパラメータと環境変数に加えてロールが使うもの。 |
+| backend_parameters, env | list / map | エンジンは共有設定に個別設定を追加します。投機的デコードは Prefill と Decode にのみ適用されます。CPU サービスは独自の設定を使用します。 |
+| backend, backend_version | string | 管理対象のルーターやロールのバージョンを指定します。エンジンは構成のバックエンドを使用します。 |
+| resources | map | CPU サービスのコア数とメモリ容量（バイト）。 |
+| extended_kv_cache | map | 対応するエンジンのローカルキャッシュ。共有サービス ID、ワーカーや GPU の割り当て、マウント、カスタムコマンドはデプロイ先で指定します。 |
+| default_suppressions | map | 除外する既定の引数名と環境変数名。 |
+
+ルーターとトポロジーが対応している場合は `features: [kv_event_routing]` を指定できます。`vendor`、`readiness`（`any_per_role` または `all`）、`kv_load_failure_policy`（`fail` または対応時の `recompute`）も任意です。対象クラスターでバージョンと構成が検証されます。画像入力に対応するモデルの例です。
+
+```yaml
+disaggregation:
+  mode: vllm-nixl
+  topology: epd
+  roles:
+    - name: encoder
+      replicas: 2
+      backend_parameters: ["--tensor-parallel-size=1"]
+    - name: prefill
+      gpu_count: 4
+      backend_parameters: ["--tensor-parallel-size=4"]
+    - name: decode
+      gpu_count: 4
+      backend_parameters: ["--tensor-parallel-size=4"]
+    - name: router
+      backend: vLLM Router
+      resources: {cpu: 2, memory: 2147483648}
+```
 
 レシピの各機能には次のフィールドがあります。
 

@@ -41,6 +41,7 @@ from gpustack.server.custom_recipes import (
 )
 from gpustack.server.sources.core import order_source_contents, sha256_of
 from gpustack.utils.compat_importlib import pkg_resources
+from gpustack.validation.recipe_disaggregation import validate_recipe_document
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +68,7 @@ def load_recipe_document(raw: str) -> RecipeDocument:
     if not isinstance(data, dict):
         raise ValueError("the recipe document must be a YAML mapping with recipes")
     try:
-        return RecipeDocument(**data)
+        return validate_recipe_document(data)
     except Exception as e:
         raise ValueError(f"the recipe document is unreadable: {e}")
 
@@ -90,6 +91,7 @@ def _inline_recipe_fields(content: Optional[str]) -> Dict[str, Optional[str]]:
     recipes = data.get("recipes") if isinstance(data, dict) else None
     if recipes is None:
         return dict(NO_RECIPES)
+    validate_recipe_document({"recipes": recipes})
     return recipe_fields(
         yaml.safe_dump({"recipes": recipes}, sort_keys=False, allow_unicode=True)
     )

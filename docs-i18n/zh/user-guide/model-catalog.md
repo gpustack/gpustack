@@ -245,7 +245,7 @@ GPUStack 依次从自定义目录、官方目录和内置目录中选取配方�
 | hardware | hardware | 可选。配置所针对的显卡以及一个副本占用的数量。省略时适用于任何硬件。 |
 | backend_parameters | list of str | 后端参数，格式为 `--flag=value`。 |
 | env | map of str to str | 可选。环境变量。 |
-| disaggregation | disaggregation | 可选。由不同的成员分别承担 prefill 和 decode：部署时使用的 GPUStack PD `mode`（如 `vllm-nixl`）及其 `roles`：prefill、decode，以及可选的 GPUStack 为该模式运行的 router，写明配置要加给它的内容。部署自带的 Router（后端、镜像或启动命令）不属于配方；将这样的部署保存为配方时会给出提示。上面的参数和环境变量在两个角色中都会使用，`hardware` 描述两个角色合起来的硬件。 |
+| disaggregation | disaggregation | 可选。指定 `mode`、`roles` 和 `topology`。拓扑默认为 `pd`，使用独立多模态编码器时选 `epd`。可通过 `GET /v2/pd-recipes` 查看支持的组合。 |
 | features | list of str | 可选。该配置可以开启的配方功能（同一后端的）名称。 |
 | default_features | list of str | 可选。默认开启的功能。 |
 | default_modes | map of str to str | 可选。对于有模式的功能，该配置默认使用的模式，优先于功能自身的 `default_mode`。 |
@@ -269,10 +269,36 @@ GPUStack 依次从自定义目录、官方目录和内置目录中选取配方�
 
 | 字段 | 类型 | 描述 |
 | --- | --- | --- |
-| name | string | `prefill`、`decode` 或 `router`。PD 模式的 router 由 GPUStack 自动添加；`router` 角色写明要加给它的内容，只用自己的 `backend_parameters` 和 `env`，不带模型的参数，也不使用 `gpu_count`、`worker_count`。 |
+| name | string | 必须各有一个 `prefill` 和 `decode`。仅 E/P/D 需要且必须有一个 `encoder`。省略 `router` 时由平台提供。昇腾 P/D 的 MindIE-Motor 启用 KV 事件路由后，可通过 `kv-conductor` 调整对应服务。 |
+| replicas | int | 每个引擎角色的副本数，默认为 `1`。Router 和 KV Conductor 各运行一个副本，不占用加速卡。 |
 | gpu_count | int | 该角色的成员在它跨越的每个 worker 上占用的显卡数量。 |
 | worker_count | int | 可选。该成员跨越的 worker 数量。默认为 `1`。 |
-| backend_parameters, env | list / map | 可选。该角色在配置自身的参数和环境变量之外额外使用的内容。 |
+| backend_parameters, env | list / map | 引擎角色在共享设置上追加参数并覆盖环境变量。推测解码仅适用于 Prefill 和 Decode。CPU 服务使用各自的设置。 |
+| backend, backend_version | string | 选择托管的 Router 或指定角色版本。引擎角色使用配置指定的推理后端。 |
+| resources | map | CPU 服务需要的 CPU 核数和内存字节数。 |
+| extended_kv_cache | map | 设置支持的引擎角色的本地缓存。共享缓存服务 ID、Worker 与 GPU 绑定、挂载和自定义命令在目标部署中配置。 |
+| default_suppressions | map | 列出要省略的默认参数名和环境变量名。 |
+
+所选 Router 和拓扑支持时，可用 `features: [kv_event_routing]` 开启 KV 事件路由。还可设置 `vendor`、`readiness`（`any_per_role` 或 `all`）和 `kv_load_failure_policy`（`fail`，支持时可选 `recompute`）。GPUStack 在目标集群解析版本并校验部署。以下示例适用于支持图像输入的模型。
+
+```yaml
+disaggregation:
+  mode: vllm-nixl
+  topology: epd
+  roles:
+    - name: encoder
+      replicas: 2
+      backend_parameters: ["--tensor-parallel-size=1"]
+    - name: prefill
+      gpu_count: 4
+      backend_parameters: ["--tensor-parallel-size=4"]
+    - name: decode
+      gpu_count: 4
+      backend_parameters: ["--tensor-parallel-size=4"]
+    - name: router
+      backend: vLLM Router
+      resources: {cpu: 2, memory: 2147483648}
+```
 
 配方中的每个功能包含以下字段：
 

@@ -165,6 +165,43 @@ def test_a_catalog_must_publish_a_valid_recipe_document(strict):
         normalize_catalog_yaml(_catalog(recipes=[recipe]), strict=strict)
 
 
+def _pd_document(vendors):
+    variant = _variant(
+        "pd",
+        disaggregation={
+            "mode": "vllm-ascend-mooncake",
+            "roles": [{"name": "prefill"}, {"name": "decode"}],
+        },
+        gpu_filters={"vendor": vendors},
+    )
+    return _catalog(recipes=[{"name": "org/A", "title": "A", "variants": [variant]}])
+
+
+@pytest.mark.asyncio
+async def test_inline_and_standalone_recipes_must_share_a_vendor_with_the_mode():
+    incompatible = normalize_catalog_yaml(_pd_document(["nvidia"]), strict=True)
+    with pytest.raises(ValueError, match="vendor"):
+        await catalog_recipes.inline_recipe_fields(incompatible)
+    with pytest.raises(ValueError, match="vendor"):
+        catalog_recipes.load_recipe_document(incompatible)
+
+    compatible = normalize_catalog_yaml(_pd_document(["nvidia", "Ascend"]), strict=True)
+    fields = await catalog_recipes.inline_recipe_fields(compatible)
+    assert catalog_recipes.load_recipe_document(fields["recipe_content"]).recipes
+
+
+def test_parsing_a_recipe_does_not_require_the_deployment_catalog(monkeypatch):
+    from gpustack.validation import recipe_disaggregation
+
+    def unavailable():
+        raise recipe_disaggregation.PDModeCatalogError("missing")
+
+    monkeypatch.setattr(recipe_disaggregation, "load_pd_mode_catalog", unavailable)
+    content = normalize_catalog_yaml(_pd_document("ascend"), strict=True)
+    with pytest.raises(ValueError, match="PD mode catalog is unavailable"):
+        catalog_recipes.load_recipe_document(content)
+
+
 def test_a_catalog_whose_recipes_are_all_unreadable_lists_none():
     content = normalize_catalog_yaml(
         _catalog(model_sets=[{"name": "Set"}], recipes=[{"name": "org/A"}])

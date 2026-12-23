@@ -45,6 +45,8 @@ from gpustack.schemas.model_evaluations import ModelEvaluationResult
 from gpustack.schemas.model_sets import ModelSet, ModelSetPublic, ModelSpec
 from gpustack.schemas.models import ModelSource, SourceEnum
 from gpustack.schemas.recipes import (
+    CPU_ROLES,
+    ENCODER_ROLE,
     ROUTER_ROLE,
     Recipe,
     RecipeBackendFit,
@@ -59,6 +61,7 @@ from gpustack.schemas.recipes import (
     RecipeOrigin,
     RecipePublic,
     RecipeRenderResponse,
+    RecipeRole,
     RecipeSummary,
     RecipeVariant,
     RecipeVariantFit,
@@ -84,6 +87,7 @@ from gpustack.utils.recipes import (
     MODELSLIM_DESCRIPTION,
     checkpoint_aliases,
     declares_quantization,
+    encoder_parameters,
     external_repo_parameters,
     external_repos,
     model_fingerprint,
@@ -1314,6 +1318,8 @@ def declared_vendors(variant: RecipeVariant) -> List[str]:
     """The vendors a variant is limited to; empty when it names none."""
     if variant.hardware:
         return [variant.hardware.vendor.lower()]
+    if variant.disaggregation and variant.disaggregation.vendor:
+        return [variant.disaggregation.vendor.lower()]
     if variant.gpu_filters and variant.gpu_filters.vendor:
         return [v.lower() for v in variant.gpu_filters.vendor]
     return []
@@ -1352,22 +1358,29 @@ def spanned_workers(variant: RecipeVariant) -> int:
     return 1
 
 
+def _shared_layout(variant: RecipeVariant) -> bool:
+    """A group layout that does not assign each role its own workers."""
+    hardware = variant.hardware
+    if not hardware or not variant.disaggregation:
+        return False
+    members = variant.disaggregation.members
+    return hardware.worker_count != sum(
+        r.worker_count * r.replicas for r in members
+    ) or hardware.gpu_count != max((r.gpu_count for r in members), default=0)
+
+
 def _worker_requirements(variant: RecipeVariant) -> List[Tuple[int, int]]:
     """Minimum cards per worker and the number of workers needing at least that many."""
     hardware = variant.hardware
-    if not variant.disaggregation:
+    if not variant.disaggregation or _shared_layout(variant):
         return [(hardware.gpu_count, hardware.worker_count)] if hardware else []
+    return _role_requirements(variant.disaggregation.members)
 
+
+def _role_requirements(members: List[RecipeRole]) -> List[Tuple[int, int]]:
     counts = Counter()
-    for role in variant.disaggregation.members:
+    for role in members:
         counts[role.gpu_count] += role.worker_count * role.replicas
-    # An explicit group layout can put both roles on the same worker.
-    # Use per-role counts only when the hardware summarizes distinct workers.
-    if hardware and (
-        hardware.worker_count != sum(counts.values())
-        or hardware.gpu_count != max(counts, default=0)
-    ):
-        return [(hardware.gpu_count, hardware.worker_count)]
 
     # A worker needed for eight GPUs also counts towards the two-GPU
     # threshold. Cumulative demand prevents counting that worker twice.
@@ -1565,11 +1578,41 @@ def _worker_memory(variant: RecipeVariant, workers: List[Worker]) -> List[List[i
 
 
 def largest_worker_vram_gb(variant: RecipeVariant, workers: List[Worker]) -> int:
-    """The GPU memory, in GB, of the cluster's best-equipped workers on the
-    cards of a variant's vendors, as many as one replica spans: what it can
-    take at most."""
-    memory = _worker_memory(variant, workers)
-    requirements = _worker_requirements(variant)
+    """Upper bound on memory available for full checkpoints, in GiB."""
+    return _checkpoint_capacity(variant, _worker_memory(variant, workers))[0]
+
+
+def _checkpoint_capacity(
+    variant: RecipeVariant, memory: List[List[int]]
+) -> Tuple[int, int]:
+    """Memory and worker count for the roles loading the full checkpoint."""
+    pd = variant.disaggregation
+    if not pd or pd.topology != "epd":
+        return _available_vram_gb(
+            memory, _worker_requirements(variant)
+        ), spanned_workers(variant)
+
+    members = [role for role in pd.members if role.name != ENCODER_ROLE]
+    requirements = _role_requirements(members)
+    spans = requirements[-1][1]
+    hardware = variant.hardware
+    if hardware and _shared_layout(variant):
+        # A shared layout does not say which workers host P/D. Bound capacity
+        # by both the group layout and the number of cards P/D can actually use.
+        spans = min(spans, hardware.worker_count)
+        requirements = [(hardware.gpu_count, spans)]
+        cards = sum(r.gpu_count * r.worker_count * r.replicas for r in members)
+        sizes = sorted(
+            (size for row in memory for size in row[: hardware.gpu_count]), reverse=True
+        )
+        limit = sum(sizes[:cards]) // (1024**3)
+        return min(limit, _available_vram_gb(memory, requirements)), spans
+    return _available_vram_gb(memory, requirements), spans
+
+
+def _available_vram_gb(
+    memory: List[List[int]], requirements: List[Tuple[int, int]]
+) -> int:
     if not requirements:
         return max(map(sum, memory), default=0) // (1024**3)
     # For roles taking two and eight cards, count the first two cards on
@@ -1634,7 +1677,6 @@ def static_fit(
             messages=[f"The cluster has no {' or '.join(vendors)} accelerators."],
             missing_vendors=vendors,
         )
-    spans = spanned_workers(variant)
     memory = _worker_memory(variant, workers)
     for per_worker, required_workers in _worker_requirements(variant):
         equipped = sum(len(row) >= per_worker for row in memory)
@@ -1650,15 +1692,19 @@ def static_fit(
                 available_workers=equipped,
                 gpus_per_worker=per_worker,
             )
-    # Each prefill and decode replica loads the model once, even when that
-    # replica spans several workers. The router loads no weights.
+    # Only P/D replicas need the full checkpoint. Encoder cards count toward
+    # placement above, but the checkpoint estimate cannot size the vision tower.
     members = (
-        sum(role.replicas for role in variant.disaggregation.members)
+        sum(
+            role.replicas
+            for role in variant.disaggregation.members
+            if role.name != ENCODER_ROLE
+        )
         if variant.disaggregation
         else 1
     )
     required = (variant.vram_gb or 0) * members
-    available = largest_worker_vram_gb(variant, workers) if required else 0
+    available, spans = _checkpoint_capacity(variant, memory) if required else (0, 0)
     if required and required > available:
         largest = (
             "the largest worker has"
@@ -2029,7 +2075,7 @@ def _with_features(
 
 def launched_parameters(recipe: Recipe, variant: RecipeVariant) -> List[str]:
     """Every parameter a variant launches with as written: its own, its
-    default features', and each of its prefill and decode roles'."""
+    default features', and each of its engine roles'."""
     params, _, _ = _with_features(recipe, variant, {})
     if variant.disaggregation:
         for role in variant.disaggregation.members:
@@ -2065,6 +2111,14 @@ def _speculative(
     return rest, spec
 
 
+def _role_settings(role: RecipeRole) -> Dict[str, Any]:
+    return role.model_dump(
+        mode="json",
+        exclude={"gpu_count", "worker_count", "env", "backend_parameters"},
+        exclude_none=True,
+    )
+
+
 def _disaggregated_roles(
     recipe: Recipe,
     variant: RecipeVariant,
@@ -2082,8 +2136,11 @@ def _disaggregated_roles(
     if not variant.disaggregation:
         return []
     roles: List[Dict[str, Any]] = []
-    for role in variant.disaggregation.members:
-        role_params = params + role.backend_parameters
+    pd = variant.disaggregation
+    for role in pd.members:
+        encoder = role.name == ENCODER_ROLE
+        shared = encoder_parameters(params) if encoder else params
+        role_params = shared + role.backend_parameters
         role_env = {**env, **role.env}
         role_params, speculative = _speculative(
             recipe, variant.backend, role_params, source
@@ -2092,25 +2149,30 @@ def _disaggregated_roles(
             role_params, role_env = launch_on_modelscope(
                 recipe, variant.backend, role_params, role_env
             )
-        rendered: Dict[str, Any] = {
-            "name": role.name,
-            "replicas": role.replicas,
-            "backend_parameters": role_params,
-            "env": role_env,
-        }
-        if speculative:
+        rendered = _role_settings(role)
+        rendered.update(backend_parameters=role_params, env=role_env)
+        if encoder:
+            # Explicitly opt out of model-level settings that an encoder cannot run.
+            rendered.update(
+                speculative_config={"enabled": False},
+                extended_kv_cache={"enabled": False},
+            )
+        elif speculative:
             rendered["speculative_config"] = speculative
         roles.append(rendered)
-    router: Dict[str, Any] = {"name": ROUTER_ROLE, "replicas": 1}
-    extra = variant.disaggregation.router
-    if extra:
-        router["replicas"] = extra.replicas
-    if extra and (extra.backend_parameters or extra.env):
-        # Its own, which take no model's: a router loads none.
-        router.update(
-            backend_parameters=list(extra.backend_parameters), env=dict(extra.env)
-        )
-    roles.append(router)
+
+    # CPU services run independently of the model's launch settings.
+    services = {r.name: r for r in pd.roles if r.name in CPU_ROLES}
+    services.setdefault(ROUTER_ROLE, RecipeRole(name=ROUTER_ROLE))
+    for name in CPU_ROLES:
+        if service := services.get(name):
+            rendered = _role_settings(service)
+            if service.backend_parameters or service.env:
+                rendered.update(
+                    backend_parameters=list(service.backend_parameters),
+                    env=dict(service.env),
+                )
+            roles.append(rendered)
     return roles
 
 
@@ -2160,7 +2222,9 @@ def render_variant(
     if variant.hardware:
         distributed = variant.hardware.worker_count > 1
     if variant.disaggregation:
-        fields["disaggregation"] = {"mode": variant.disaggregation.mode}
+        fields["disaggregation"] = variant.disaggregation.model_dump(
+            mode="json", exclude={"roles"}, exclude_defaults=True
+        )
         fields["roles"] = roles
         # A member spanning workers is what is distributed; the group's
         # members sit on workers of their own whether or not one does.
