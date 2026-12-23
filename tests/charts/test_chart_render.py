@@ -1395,6 +1395,64 @@ class TestImagePullSecret:
         assert "would be discarded" in error
 
 
+@pytest.mark.parametrize(
+    "override,nvidia,mthreads,denglin",
+    [
+        (None, "nvidia", "mthreads", "dlrt"),
+        ("global.manufacturers.nvidia.runtimeName=runc", "runc", "mthreads", "dlrt"),
+        (
+            "gpustack-operator.global.manufacturers.mthreads.runtimeName=mt",
+            "nvidia",
+            "mt",
+            "dlrt",
+        ),
+        ("global.manufacturers.denglin.runtimeName=dl", "nvidia", "mthreads", "dl"),
+        ("global.manufacturers.nvidia.runtimeName=", None, "mthreads", "dlrt"),
+        ("global.manufacturers.mthreads=null", "nvidia", None, "dlrt"),
+        (
+            "global.manufacturers.nvidia.runtimeInjectsDriver=false",
+            None,
+            "mthreads",
+            "dlrt",
+        ),
+    ],
+)
+def test_worker_runtime_classes_match_operator(override, nvidia, mthreads, denglin):
+    overrides = ["--set", override] if override else []
+    docs = render(
+        "--set",
+        "worker.enabled=true,worker.gpuVendors={nvidia,mthreads,denglin,amd,ascend}",
+        *overrides,
+    )
+    pods = {
+        doc["metadata"]["name"]: doc["spec"]["template"]["spec"]
+        for doc in docs
+        if doc["kind"] == "DaemonSet"
+    }
+    classes = {
+        doc["metadata"]["name"]: doc["handler"]
+        for doc in docs
+        if doc["kind"] == "RuntimeClass"
+    }
+    for vendor, expected in (
+        ("nvidia", nvidia),
+        ("mthreads", mthreads),
+        ("denglin", denglin),
+    ):
+        pod = pods[f"gpustack-worker-{vendor}"]
+        if expected is None:
+            assert vendor not in classes
+            assert "runtimeClassName" not in pod
+            continue
+        runtime = pod["runtimeClassName"]
+        assert runtime == expected
+        assert classes[runtime] == expected
+    assert "runtimeClassName" not in pods["gpustack-worker"]
+    assert "runtimeClassName" not in pods["gpustack-worker-amd"]
+    assert "ascend" in classes
+    assert "runtimeClassName" not in pods["gpustack-worker-ascend"]
+
+
 class TestWorkerEnvironment:
     """The worker's environment is a contract with the runtime, not a detail.
 
