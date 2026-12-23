@@ -21,13 +21,15 @@ _SECRET_KEY = (
 )
 _SHORT_SECRET_KEY = r"(?:key|auth|pass)"
 _SECRET_FIELD = re.compile(_SECRET_KEY, re.I)
-_SECRET_FLAG = re.compile(rf"--?(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})", re.I)
+# A single dash inside a name such as --cache-key is not a flag boundary.
+_SECRET_FLAG_PATTERN = rf"(?:--|(?<!\w)-)(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})"
+_SECRET_FLAG = re.compile(_SECRET_FLAG_PATTERN, re.I)
 _JSON_SECRET_FIELD = re.compile(rf"(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})", re.I)
 _CREDENTIAL = re.compile(
     rf"""(?ix)
     (?P<key>\b{_SECRET_KEY}\b)["']?\s*[:=]\s*(?:(?:bearer|basic)\s+)?
         (?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}}\]]+)
-    | (?P<flag>--{_SECRET_KEY})[ \t]+(?:"[^"]*"|'[^']*'|[^\s,;]+)
+    | (?P<flag>{_SECRET_FLAG_PATTERN})[ \t]+(?:"[^"]*"|'[^']*'|[^\s,;]+)
     | (?P<scheme>\b(?:bearer|basic))\s+[^\s"',;]+
     | \bgpustack_[a-z0-9-]+_[a-z0-9_-]+
     | \b(?-i:hf_|sk-|gh[pousr]_|github_pat_|xox[baprs]-)[a-z0-9_-]+
@@ -41,7 +43,7 @@ _SECRET_QUERY = re.compile(
 # Opaque values do not have a safe delimiter for the end of a credential.
 _EMBEDDED_CREDENTIAL = re.compile(
     rf"""(?ix)(?:\b(?:{_SECRET_KEY}|key|auth)|(?<=["'?&])pass)(?:\\?["'])?\s*[:=]
-    | --(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})[ \t]+
+    | {_SECRET_FLAG_PATTERN}[ \t]+
     | \b(?:bearer|basic)[ \t]+\S+"""
 )
 

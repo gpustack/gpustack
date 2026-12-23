@@ -302,3 +302,12 @@ def test_generic_redaction_preserves_cache_keys_and_progress_counts():
 
     assert redact_text(text) == text
     assert redact_parameters(parameters) == parameters
+
+
+@pytest.mark.parametrize("flag", ["-password", "-api-key", "-auth", "--key"])
+def test_embedded_credential_flags_are_masked(flag):
+    command = f"serve {flag} argument-canary --port 8000"
+
+    assert redact_text(command) == f"serve {flag} {_MASK} --port 8000"
+    assert mask_env_values({"OPTIONS": command}) == {"OPTIONS": _MASK}
+    assert redact_parameters(["--options", command]) == ["--options", _MASK]
