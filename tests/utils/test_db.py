@@ -199,6 +199,7 @@ def test_opengauss_sha256_auth_hint(error_message, expected_hint):
     hint = db_utils.opengauss_sha256_auth_hint(RuntimeError(error_message))
     if expected_hint:
         assert hint == db_utils.OPENGAUSS_SHA256_AUTH_HINT
+        assert "gs_guc reload" in hint
     else:
         assert hint is None
 
@@ -211,7 +212,9 @@ async def test_is_opengauss_adds_hint_on_sasl_auth_failure(monkeypatch):
         )
 
     monkeypatch.setattr(db_utils.asyncpg, "connect", _fail_sasl)
-    with pytest.raises(RuntimeError, match="password_encryption_type = 1"):
+    with pytest.raises(
+        RuntimeError, match=r"password_encryption_type = 1.*gs_guc reload"
+    ):
         await db_utils.is_opengauss("postgresql://user:pw@h:5432/gpustack")
 
 
@@ -232,7 +235,9 @@ def test_connect_with_opengauss_auth_hint_wraps_postgresql_sasl_error():
         "none of the server's SASL authentication mechanisms are supported"
     )
 
-    with pytest.raises(RuntimeError, match="password_encryption_type = 1"):
+    with pytest.raises(
+        RuntimeError, match=r"password_encryption_type = 1.*gs_guc reload"
+    ):
         db_utils.connect_with_opengauss_auth_hint(connectable)
 
 
