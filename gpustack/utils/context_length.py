@@ -122,9 +122,9 @@ def split_command_arguments(command: Optional[str]) -> List[str]:
 
 
 def vllm_placement_arguments(model: ModelSpecBase) -> List[str]:
-    """Read deployment flags in launch order without changing the stored command."""
+    """Read launch flags after the caller has selected the vLLM family."""
     command = getattr(model, "run_command", None)
-    if not command or (model.backend and model.backend != BackendEnum.VLLM):
+    if not command:
         return combine_vllm_argv(model.backend_parameters)
 
     # The worker owns these values. Neither a placeholder nor an env entry
@@ -422,7 +422,7 @@ def placement_parallelism(
         model.backend_version,
         model.image_name,
         strict=True,
-        user=vllm_placement_parallelism(model),
+        user=vllm_placement_parallelism(model) if family == BackendEnum.VLLM else None,
     )
 
 
