@@ -561,6 +561,41 @@ def test_environment_handed_to_the_runtime_separately_is_the_one_recorded(
     assert snapshot.injected_env == {"HOME": "/tmp", "TMPDIR": "/tmp"}
 
 
+def test_worker_masks_credentials_before_reporting_launch_configuration(monkeypatch):
+    server = _env_server(
+        monkeypatch,
+        user_env={"API_KEY": "configured-canary"},
+        host_env={},
+        pd_env={},
+    )
+    server._get_configured_env()
+    arguments = [
+        "--api-key",
+        "credential-canary --flag-shaped-fragment",
+        "--port",
+        "8000",
+        "--label",
+        "configured-canary",
+    ]
+
+    server._record_injected_parameters(arguments)
+
+    recorded = server._update_model_instance.call_args.kwargs
+    assert recorded["injected_backend_parameters"] == [
+        "--api-key=••••••",
+        "--port=8000",
+        "--label=••••••",
+    ]
+    assert arguments[1] == "credential-canary --flag-shaped-fragment"
+    server._record_workload_env(
+        _plan({}), {"ALIAS": "configured-canary", "OMP_NUM_THREADS": "1"}
+    )
+    assert _recorded_snapshots(server)[-1].injected_env == {
+        "ALIAS": "••••••",
+        "OMP_NUM_THREADS": "1",
+    }
+
+
 def test_launch_without_a_bound_snapshot_records_no_environment(monkeypatch):
     server = _env_server(
         monkeypatch,

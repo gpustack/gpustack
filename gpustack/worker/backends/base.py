@@ -90,7 +90,11 @@ from gpustack.utils.model_instance_workers import (
 )
 from gpustack.utils.config import apply_registry_override_to_image
 from gpustack.utils.envs import filter_env_vars, launch_added_env
-from gpustack.utils.redaction import mask_env_values
+from gpustack.utils.redaction import (
+    credential_env_values,
+    mask_env_values,
+    redact_parameters,
+)
 from gpustack.utils.template import deployment_variables, render, render_values
 from gpustack.utils.hub import get_pretrained_config
 from gpustack.utils.context_length import distributed_ray_or_sglang_parallelism
@@ -2336,11 +2340,15 @@ exec "$@"
             injected_parameters: Backend parameters GPUStack added to the command.
         """
         try:
+            secrets = credential_env_values(
+                getattr(self, "_configured_launch_env", None) or {}
+            )
+            reported = redact_parameters(
+                injected_parameters or [], secrets, tokenized=True
+            )
             self._update_model_instance(
                 self._model_instance.id,
-                injected_backend_parameters=(
-                    format_backend_parameters(injected_parameters) or None
-                ),
+                injected_backend_parameters=format_backend_parameters(reported) or None,
             )
         except Exception as e:
             # Exception text can contain configuration values; log only its type.
@@ -2386,12 +2394,15 @@ exec "$@"
         snapshot = getattr(self, "_model_config_snapshot", None)
         if snapshot is None or snapshot.launch_identity is None:
             return
+        configured = getattr(self, "_configured_launch_env", None)
         added = launch_added_env(
             env,
-            configured=getattr(self, "_configured_launch_env", None),
+            configured=configured,
             inherited=getattr(self, "_inherited_launch_env", None),
         )
-        injected = mask_env_values(added) or None
+        injected = (
+            mask_env_values(added, credential_env_values(configured or {})) or None
+        )
         if injected == snapshot.injected_env:
             return
         try:

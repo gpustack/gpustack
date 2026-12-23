@@ -434,6 +434,7 @@ class TestTrustRemoteCodeDetection:
     )
     def test_detects_in_run_command(self, config, monkeypatch, run_command):
         snap = _snapshot("mi", worker_id=10, run_command=run_command)
+        snap = type(snap).model_validate_json(snap.model_dump_json())
         runner = self._init_runner(
             config, monkeypatch, [snap], target_name="mi", worker_id=10
         )

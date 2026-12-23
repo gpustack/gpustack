@@ -1,7 +1,6 @@
 import json
 import logging
 import os
-import shlex
 import sys
 from typing import Dict, List, Optional
 from urllib.parse import urlencode, urlparse
@@ -30,9 +29,10 @@ from gpustack.schemas.benchmark import (
     generate_dataset_seed,
 )
 from gpustack.utils.command import (
+    TRUST_REMOTE_CODE_PARAMS,
     build_pypi_packages_install_script,
     find_bool_parameter,
-    safe_split,
+    run_command_trust_remote_code,
     sanitize_args,
 )
 from gpustack.utils.config import apply_registry_override_to_image
@@ -72,22 +72,6 @@ _LEGACY_BENCHMARK_RUNNER_TAGS = {
 # path only has to make sense in the container -- nothing is written on the host.
 PROGRESS_CA_BUNDLE_PATH = "/etc/gpustack/progress-ca-bundle.crt"
 
-_TRUST_REMOTE_CODE_PARAMS = ["trust-remote-code", "trust_remote_code"]
-
-
-def _run_command_trust_remote_code(run_command: Optional[str]) -> bool:
-    """Return whether a model's run_command enables trust-remote-code."""
-    if not run_command or not run_command.strip():
-        return False
-    try:
-        tokens = safe_split(run_command)
-    except ValueError:
-        try:
-            tokens = shlex.split(run_command)
-        except ValueError:
-            tokens = run_command.split()
-    return find_bool_parameter(tokens, _TRUST_REMOTE_CODE_PARAMS, tokenized=True)
-
 
 def _snapshot_trust_remote_code(
     *snapshots: Optional[ModelInstanceSnapshot],
@@ -108,9 +92,9 @@ def _snapshot_trust_remote_code(
             getattr(snap, "backend_parameters", None),
             getattr(snap, "injected_backend_parameters", None),
         ):
-            if params and find_bool_parameter(params, _TRUST_REMOTE_CODE_PARAMS):
+            if params and find_bool_parameter(params, TRUST_REMOTE_CODE_PARAMS):
                 return True
-        if _run_command_trust_remote_code(getattr(snap, "run_command", None)):
+        if run_command_trust_remote_code(getattr(snap, "run_command", None)):
             return True
     return False
 
@@ -728,7 +712,7 @@ class BenchmarkRunner:
         trust_remote_code = getattr(self, "_trust_remote_code", None)
         if trust_remote_code is None:
             trust_remote_code = find_bool_parameter(
-                self._model_backend_parameters, _TRUST_REMOTE_CODE_PARAMS
+                self._model_backend_parameters, TRUST_REMOTE_CODE_PARAMS
             )
         if trust_remote_code:
             command_args.extend(

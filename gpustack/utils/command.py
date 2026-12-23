@@ -682,6 +682,23 @@ def is_parameter_key(token: str) -> bool:
         return True
 
 
+TRUST_REMOTE_CODE_PARAMS = ["trust-remote-code", "trust_remote_code"]
+
+
+def run_command_trust_remote_code(run_command: Optional[str]) -> bool:
+    """Read the tokenizer trust flag without running the deployment command."""
+    if not run_command or not run_command.strip():
+        return False
+    try:
+        tokens = safe_split(run_command)
+    except ValueError:
+        try:
+            tokens = shlex.split(run_command)
+        except ValueError:
+            tokens = run_command.split()
+    return find_bool_parameter(tokens, TRUST_REMOTE_CODE_PARAMS, tokenized=True)
+
+
 def flatten_to_argv(parameters: Optional[List[str]]) -> List[str]:
     """
     Reduce a ``backend_parameters`` list to its argv-equivalent flat token list.

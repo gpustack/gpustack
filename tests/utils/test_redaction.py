@@ -23,6 +23,7 @@ _MASK = "••••••"
         # Suffixes the export sanitizer already treats as credentials.
         ("REDIS_PASS", "opaque", _MASK),
         ("db_pass", "opaque", _MASK),
+        ("Redis_Pass", "opaque", _MASK),
         ("SERVICE_KEY", "opaque", _MASK),
         # Neutral names known to carry the Worker's credentials.
         ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer abc", _MASK),
@@ -38,10 +39,23 @@ _MASK = "••••••"
         # A bare `auth` or `key` field inside an otherwise neutral value.
         ("VLLM_EXTRA_CONFIG", '{"auth": "opaque-secret"}', _MASK),
         ("SERVICE_URL", "https://host/?key=opaque-secret", _MASK),
+        ("SERVICE_URL", "https://host/?api%5Fkey=opaque-secret", _MASK),
+        (
+            "SERVICE_URL",
+            "https://host/?cache-key=index",
+            "https://host/?cache-key=index",
+        ),
         ("SERVICE_CONFIG", "api_key=first-canary,second-canary", _MASK),
         ("SERVICE_CONFIG", 'api_key="first-canary""second-canary"', _MASK),
         ("SERVICE_CONFIG", '{"auth":{"nested":"example-canary"}}', _MASK),
         ("SERVICE_CONFIG", r'{"api\u005fkey":"example-canary"}', _MASK),
+        ("SERVICE_CONFIG", r'{"note":"api\u005fkey=example-canary"}', _MASK),
+        (
+            "SERVICE_CONFIG",
+            r'{"endpoints":["https:\/\/user:example-canary@host/path"]}',
+            _MASK,
+        ),
+        ("SERVICE_CONFIG", r'{"db\u002epassword":"example-canary"', _MASK),
         (
             "SERVICE_CONFIG",
             r'{"connection":{"db\u002epassword":"example-canary"},"connection":{}}',
@@ -72,6 +86,9 @@ def test_mask_env_values_is_idempotent():
         "clientSecret",
         "accessToken",
         "secretAccessKey",
+        "dbPassword",
+        "refreshToken",
+        "someService.accessToken",
         "private_key",
         "privateKey",
         "db_pass",
@@ -294,6 +311,106 @@ def test_redact_parameters_screens_child_command_after_separator():
         _MASK,
         "--dtype=auto",
     ]
+
+
+def test_mask_env_values_masks_aliases_of_explicit_credentials():
+    env = {
+        "API_TOKEN": "opaque-test-canary",
+        "ALIAS": "opaque-test-canary",
+        "TEST": "123",
+    }
+
+    assert mask_env_values(env) == {"API_TOKEN": _MASK, "ALIAS": _MASK, "TEST": "123"}
+
+
+@pytest.mark.parametrize(
+    "name", ["api%5Fkey", "db.password", "refreshToken", "X-Amz-Signature", "sig"]
+)
+def test_redact_parameters_masks_complete_query_values_and_retains_neighbors(name):
+    url = f"https://host/?cache-key=index&{name}=example%26canary&mode=fast#section"
+
+    assert flatten_to_argv(redact_parameters([f"--url={url}"])) == [
+        f"--url=https://host/?cache-key=index&{name}={_MASK}&mode=fast#section"
+    ]
+
+
+def test_redact_parameters_masks_userinfo_before_parsing_query_delimiters():
+    url = "https://user:part&sub=credential-canary@host/path?api%5Fkey=query-canary&mode=fast"
+
+    assert flatten_to_argv(redact_parameters([f"--url={url}"])) == [
+        f"--url=https://***@host/path?api%5Fkey={_MASK}&mode=fast"
+    ]
+
+
+def test_redact_parameters_classifies_query_before_masking_known_names():
+    value = "https://host/?api_key=example-canary&mode=fast"
+
+    redacted = redact_parameters([f"--url={value}"], ("api_key",))
+
+    assert flatten_to_argv(redacted) == [
+        f"--url=https://host/?{_MASK}={_MASK}&mode=fast"
+    ]
+
+
+def test_known_url_encoded_values_are_masked_in_arguments_and_environment():
+    url = "https://host/?alias=example%2Bcanary&mode=fast"
+    secrets = ("example+canary",)
+
+    assert flatten_to_argv(redact_parameters([f"--url={url}"], secrets)) == [
+        f"--url=https://host/?alias={_MASK}&mode=fast"
+    ]
+    assert mask_env_values({"URL": url}, secrets) == {"URL": _MASK}
+
+
+def test_decoded_json_strings_and_duplicates_are_screened_in_both_sources():
+    nested = r'{"refresh\u0054oken":"structured-canary","maxTokens":100}'
+    value = json.dumps({"nested": nested, "cacheKey": "index"})
+    parameter = flatten_to_argv(redact_parameters([f"--config={value}"]))[0]
+    sanitized = json.loads(parameter.partition("=")[2])
+
+    assert sanitized["cacheKey"] == "index"
+    assert json.loads(sanitized["nested"]) == {"refreshToken": _MASK, "maxTokens": 100}
+    assert mask_env_values({"SETTINGS": value}) == {"SETTINGS": _MASK}
+    duplicate = f'{{"value":{json.dumps(nested)},"value":"public"}}'
+    assert mask_env_values({"SETTINGS": duplicate}) == {"SETTINGS": _MASK}
+
+
+def test_known_credentials_are_masked_in_json_keys_and_numeric_literals():
+    value = '{"opaque-key":{"count":1.23e4,"limit":40},"mode":"fast"}'
+    redacted = redact_parameters([f"--config={value}"], ("opaque-key", "1.23e4"))
+
+    payload = json.loads(flatten_to_argv(redacted)[0].partition("=")[2])
+    assert payload == {_MASK: {"count": _MASK, "limit": 40}, "mode": "fast"}
+
+
+def test_urls_in_json_keys_are_sanitized():
+    config = json.dumps({"https://user:credential-canary@host/path": "fast"})
+    (parameter,) = flatten_to_argv(redact_parameters([f"--config={config}"]))
+
+    assert json.loads(parameter.partition("=")[2]) == {"https://***@host/path": "fast"}
+
+
+def test_templated_json_with_ordinary_settings_is_preserved():
+    row = '--config {"prefill": {{roles.prefill.tensor_parallel_size}}, "mode": "fast"}'
+
+    assert redact_parameters([row, "--trust-remote-code"]) == [
+        row,
+        "--trust-remote-code",
+    ]
+
+
+def test_redact_parameters_preserves_flags_following_a_custom_toggle():
+    parameters = ["--auth --trust-remote-code", "--port", "8000"]
+
+    assert redact_parameters(parameters) == parameters
+
+
+def test_rebuilt_shell_row_preserves_benign_embedded_json_argument():
+    row = "--password synthetic-canary --option=VAR={\"note\": \"Ada's model\"} --trust-remote-code"
+    original = flatten_to_argv([row])
+    expected = [original[0], _MASK, *original[2:]]
+
+    assert flatten_to_argv(redact_parameters([row])) == expected
 
 
 def test_generic_redaction_preserves_cache_keys_and_progress_counts():

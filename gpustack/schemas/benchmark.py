@@ -2,7 +2,7 @@ import random
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Any, ClassVar, Dict, List, Literal, Optional
+from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -31,7 +31,12 @@ from gpustack.schemas.models import (
 
 from gpustack.schemas.workers import GPUDeviceInfo, OperatingSystemInfo
 from gpustack.schemas.benchmark_monitoring import BenchmarkRunSnapshot
-from gpustack.utils.redaction import mask_env_values, redact_parameters
+from gpustack.utils.command import run_command_trust_remote_code
+from gpustack.utils.redaction import (
+    credential_env_values,
+    mask_env_values,
+    redact_parameters,
+)
 
 DATASET_RANDOM = "Random"
 DATASET_SHAREGPT = "ShareGPT"
@@ -375,13 +380,30 @@ class ModelInstanceSnapshot(ModelInstanceRuntimeInfo):
     # Redact when saving or serving reports, including snapshots read from storage.
     @field_serializer("backend_parameters", "injected_backend_parameters")
     def _serialize_parameters(self, value: Optional[List[str]]) -> Optional[List[str]]:
-        return redact_parameters(value) if value is not None else None
+        if value is None:
+            return None
+        return redact_parameters(value, self._credential_values())
 
     @field_serializer("env", "injected_env")
     def _serialize_env(
         self, value: Optional[Dict[str, str]]
     ) -> Optional[Dict[str, str]]:
-        return mask_env_values(value) if value is not None else None
+        if value is None:
+            return None
+        return mask_env_values(value, self._credential_values())
+
+    @field_serializer("run_command")
+    def _serialize_run_command(self, value: Optional[str]) -> Optional[str]:
+        # Shell source can contain credentials in arbitrary positions. A
+        # benchmark needs only the tokenizer setting extracted by the runner.
+        if not value:
+            return value
+        if run_command_trust_remote_code(value):
+            return "[redacted] --trust-remote-code"
+        return "[redacted]"
+
+    def _credential_values(self) -> Tuple[str, ...]:
+        return credential_env_values(self.env or {}, self.injected_env or {})
 
 
 class WorkerSnapshot(BaseModel):

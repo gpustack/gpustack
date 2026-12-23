@@ -25,6 +25,7 @@ from gpustack.schemas.models import (
     SpeculativeConfig,
     role_effective_model,
 )
+from gpustack.utils.command import run_command_trust_remote_code
 
 
 @pytest.mark.parametrize('schema', [BenchmarkPublic, BenchmarkFullPublic])
@@ -48,6 +49,7 @@ def test_benchmark_serialization_masks_both_sources_of_launch_configuration(sche
                     "ports": [8000],
                     "backend_parameters": [
                         "--max-model-len=4096",
+                        "--label=configured-env-canary",
                         "--dtype float16 --auth",
                         "configured-argument-canary",
                         "second-configured-argument-canary",
@@ -66,7 +68,9 @@ def test_benchmark_serialization_masks_both_sources_of_launch_configuration(sche
                     "injected_env": {
                         "OMP_NUM_THREADS": "1",
                         "OPTIONS": "api_key=injected-env-canary,second-injected-env-canary",
+                        "ALIAS": "configured-env-canary",
                     },
+                    "run_command": "vllm serve --api-key script-canary --trust-remote-code",
                 }
             }
         }
@@ -87,6 +91,7 @@ def test_benchmark_serialization_masks_both_sources_of_launch_configuration(sche
     mask = "••••••"
     assert member["backend_parameters"] == [
         "--max-model-len=4096",
+        f"--label={mask}",
         "--dtype float16 --auth",
         mask,
         mask,
@@ -95,7 +100,13 @@ def test_benchmark_serialization_masks_both_sources_of_launch_configuration(sche
     ]
     assert member["injected_backend_parameters"] == ["--port=8000", f"--api-key={mask}"]
     assert member["env"] == {"TEST": "123", "TEST_PASS": mask, "EXTRA": mask}
-    assert member["injected_env"] == {"OMP_NUM_THREADS": "1", "OPTIONS": mask}
+    assert member["injected_env"] == {
+        "OMP_NUM_THREADS": "1",
+        "OPTIONS": mask,
+        "ALIAS": mask,
+    }
+    assert run_command_trust_remote_code(member["run_command"])
+    assert "script-canary" in snapshot.instances["mi-1"].run_command
     assert "canary" not in report.model_dump_json()
 
 
@@ -479,6 +490,12 @@ async def test_export_benchmark_serializes_shared_cache_mode(monkeypatch):
         name="bm",
         model_instance_name="mi-1",
         dataset_name="Random",
+        env={
+            "BENCH_TOKEN": "benchmark-export-canary",
+            "ALIAS": "benchmark-export-canary",
+            "SETTINGS": r'{"refresh\u0054oken":"nested-export-canary"}',
+            "MODE": "fast",
+        },
         snapshot=BenchmarkSnapshot(
             instances={
                 "mi-1": ModelInstanceSnapshot(
@@ -488,6 +505,7 @@ async def test_export_benchmark_serializes_shared_cache_mode(monkeypatch):
                     ports=None,
                     injected_backend_parameters=["--api-key=test-canary,second-canary"],
                     env={"SERVICE_CONFIG": "api_key=test-canary,second-canary"},
+                    run_command="serve --api-key command-export-canary",
                     extended_kv_cache=ExtendedKVCacheConfig(
                         enabled=True,
                         mode=KVCacheModeEnum.SHARED,
@@ -514,4 +532,5 @@ async def test_export_benchmark_serializes_shared_cache_mode(monkeypatch):
     assert cache["mode"] == "shared"
     assert cache["cache_service_id"] == 7
     assert exported["snapshot"]["instances"]["mi-1"]["config_source"] == "current_model"
+    assert exported["env"] == {"ALIAS": "••••••", "SETTINGS": "••••••", "MODE": "fast"}
     assert "canary" not in response.body.decode()

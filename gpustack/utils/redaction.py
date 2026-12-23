@@ -7,6 +7,7 @@ import json
 import re
 import shlex
 from typing import Any, Dict, Iterable, List, Tuple
+from urllib.parse import unquote_plus
 
 from gpustack.utils.command import flatten_to_argv, is_parameter_key
 from gpustack.utils.envs import redact_url_credentials, sanitize_env
@@ -25,7 +26,6 @@ _SECRET_FIELD = re.compile(_SECRET_KEY, re.I)
 _SECRET_FLAG_PATTERN = (
     rf"(?:--|(?<!\w)-)(?:[\w.-]+\.)?(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})"
 )
-_SECRET_FLAG = re.compile(_SECRET_FLAG_PATTERN, re.I)
 _JSON_SECRET_FIELD = re.compile(rf"(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})", re.I)
 _CREDENTIAL = re.compile(
     rf"""(?ix)
@@ -40,9 +40,12 @@ _CREDENTIAL = re.compile(
     | \b(?:\w+_)?env["']?\s*[:=]\s*\{{[^}}]*\}}
     """
 )
-_SECRET_QUERY = re.compile(
-    rf"""([?&](?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})=)[^&#"<>\s]+""", re.I
+_QUERY_FIELD = re.compile(
+    r"""(?P<prefix>[?&](?P<key>[^=?&#"'<>\s]+)=)(?P<value>[^&#"<>\s]+)"""
 )
+_SIGNED_QUERY_NAMES = frozenset({"sig", "x-amz-signature", "x-goog-signature"})
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_JSON_FIELD = re.compile(r'("(?:\\.|[^"\\])*")\s*:')
 # Opaque values do not have a safe delimiter for the end of a credential.
 _EMBEDDED_CREDENTIAL = re.compile(
     rf"""(?ix)(?:\b(?:{_SECRET_KEY}|key|auth)|(?<=["'?&])pass)(?:\\?["'])?\s*[:=]
@@ -82,61 +85,129 @@ def redact_text(
     return _CREDENTIAL.sub(_masked_match if keep_keys else "[redacted]", text)
 
 
-def _redact_parameter_text(value: str, secrets: Tuple[str, ...]) -> str:
-    parts = _SECRET_QUERY.split(_mask_known_values(value, secrets))
-    if any(_EMBEDDED_CREDENTIAL.search(text) for text in parts[::2]):
-        return _MASK
-    return "".join(
-        redact_text(part) if index % 2 == 0 else part + _MASK
-        for index, part in enumerate(parts)
+def _is_credential_name(name: str) -> bool:
+    field = name.rsplit(".", 1)[-1]
+    return bool(
+        _JSON_SECRET_FIELD.fullmatch(field)
+        or _JSON_SECRET_FIELD.fullmatch(_CAMEL_BOUNDARY.sub("_", field))
     )
+
+
+def _contains_embedded_credential(value: str) -> bool:
+    key, separator, _ = value.partition("=")
+    return bool(
+        _EMBEDDED_CREDENTIAL.search(value)
+        or (separator and _is_credential_name(key.strip()))
+    )
+
+
+def _is_credential_query_field(field: re.Match[str], secrets: Tuple[str, ...]) -> bool:
+    name = unquote_plus(field["key"])
+    value = unquote_plus(field["value"])
+    return (
+        name.lower() in _SIGNED_QUERY_NAMES
+        or _is_credential_name(name)
+        or _contains_embedded_credential(value)
+        or _mask_known_values(value, secrets) != value
+    )
+
+
+def _redact_parameter_text(value: str, secrets: Tuple[str, ...]) -> str:
+    # Userinfo can itself contain query-like delimiters.
+    value = redact_url_credentials(value)
+    start = 0
+    parts = []
+    for field in _QUERY_FIELD.finditer(value):
+        preceding = value[start : field.start()]
+        if _contains_embedded_credential(preceding):
+            return _MASK
+        masked = (
+            _MASK
+            if _is_credential_query_field(field, secrets)
+            else redact_text(field["value"], secrets)
+        )
+        parts.extend(
+            (
+                redact_text(preceding, secrets),
+                _mask_known_values(field["prefix"], secrets),
+                masked,
+            )
+        )
+        start = field.end()
+    remainder = value[start:]
+    if _contains_embedded_credential(remainder):
+        return _MASK
+    parts.append(redact_text(remainder, secrets))
+    return "".join(parts)
 
 
 def _is_json_credential_field(name: str) -> bool:
     field = name.rsplit(".", 1)[-1]
-    return bool(_JSON_SECRET_FIELD.fullmatch(field)) or field not in sanitize_env(
-        {field: ""}
-    )
+    return _is_credential_name(field) or field not in sanitize_env({field: ""})
 
 
-def _has_json_credential(value: str) -> bool:
-    if not value.lstrip().startswith(("{", "[")):
-        return False
+def _redact_malformed_json(value: str, secrets: Tuple[str, ...]) -> str:
+    # Templates can contain valid field names before they produce valid JSON.
+    for match in _JSON_FIELD.finditer(value):
+        try:
+            if _is_json_credential_field(json.loads(match[1])):
+                return _MASK
+        except ValueError:
+            continue
+    return _redact_parameter_text(value, secrets)
 
-    has_credential = False
 
-    def inspect_object(pairs):
-        nonlocal has_credential
-        # Inspect decoded keys before duplicate entries can be discarded.
-        has_credential |= any(_is_json_credential_field(key) for key, _ in pairs)
+def _redact_json(value: str, secrets: Tuple[str, ...]) -> str:
+    changed = False
+
+    def redact_leaf(item):
+        if isinstance(item, list):
+            return [redact_leaf(child) for child in item]
+        if isinstance(item, str):
+            return _redact_parameter_value(item, secrets)
+        # Objects are handled by read_object, from the bottom up.
+        if secrets and (item is None or isinstance(item, (int, float))):
+            scalar = json.dumps(item)
+            if _mask_known_values(scalar, secrets) != scalar:
+                return _MASK
+        return item
+
+    def read_object(pairs):
+        nonlocal changed
+        result = {}
+        # Inspect duplicate values before the last key wins in the JSON object.
+        for key, item in pairs:
+            redacted_key = _redact_parameter_text(key, secrets)
+            redacted = _MASK if _is_json_credential_field(key) else redact_leaf(item)
+            changed |= redacted_key != key or redacted != item
+            result[redacted_key] = redacted
+        return result
+
+    def read_number(number):
+        nonlocal changed
+        if _mask_known_values(number, secrets) != number:
+            changed = True
+            return _MASK
+        return json.loads(number)
 
     try:
-        json.loads(value, object_pairs_hook=inspect_object)
-    except ValueError:
-        pass
-    except RecursionError:
-        return True
-    return has_credential
-
-
-def _redact_parameter_json(value: Any, secrets: Tuple[str, ...]) -> Any:
-    if isinstance(value, dict):
-        return {
-            key: (
-                _MASK
-                if _is_json_credential_field(key)
-                else _redact_parameter_json(item, secrets)
-            )
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [_redact_parameter_json(item, secrets) for item in value]
-    if isinstance(value, str):
-        return _redact_parameter_text(value, secrets)
-    if secrets:
-        scalar = json.dumps(value)
-        if _mask_known_values(scalar, secrets) != scalar:
+        number_hooks = (
+            {"parse_int": read_number, "parse_float": read_number} if secrets else {}
+        )
+        parsed = json.loads(
+            value,
+            object_pairs_hook=read_object,
+            **number_hooks,
+        )
+        redacted = redact_leaf(parsed)
+        if changed or redacted != parsed:
+            return json.dumps(redacted, ensure_ascii=False)
+        if _mask_known_values(value, secrets) != value:
             return _MASK
+    except RecursionError:
+        return _MASK
+    except ValueError:
+        return _redact_malformed_json(value, secrets)
     return value
 
 
@@ -144,24 +215,7 @@ def _redact_parameter_value(value: str, secrets: Tuple[str, ...]) -> str:
     if value in secrets:
         return _MASK
     if value.lstrip().startswith(("{", "[")):
-        has_duplicates = False
-
-        def read_object(pairs):
-            nonlocal has_duplicates
-            obj = dict(pairs)
-            has_duplicates |= len(obj) != len(pairs)
-            return obj
-
-        try:
-            parsed = json.loads(value, object_pairs_hook=read_object)
-            redacted = _redact_parameter_json(parsed, secrets)
-            if has_duplicates or redacted != parsed:
-                return json.dumps(redacted, ensure_ascii=False)
-            return value
-        except RecursionError:
-            return _MASK
-        except ValueError:
-            pass
+        return _redact_json(value, secrets)
     return _redact_parameter_text(value, secrets)
 
 
@@ -176,7 +230,10 @@ def _quote_parameter_value(value: str) -> str:
             return value
         except (ValueError, RecursionError):
             pass
-    return shlex.quote(value)
+    # Break literal adjacency to an embedded JSON fragment before shell quoting.
+    return "".join(
+        shlex.quote(part) for part in re.split(r"(?<=[=\s])(?=[{\[])", value)
+    )
 
 
 def _quote_parameter(token: str) -> str:
@@ -201,7 +258,7 @@ def _render_parameter_row(row: str, tokens: List[str]) -> List[str]:
 
 
 def redact_parameters(
-    parameters: List[str], secrets: Tuple[str, ...] = ()
+    parameters: List[str], secrets: Tuple[str, ...] = (), *, tokenized: bool = False
 ) -> List[str]:
     """Mask complete credential operands while preserving argv and row grouping."""
     result = []
@@ -209,7 +266,7 @@ def redact_parameters(
     awaiting_credential = False
     for row in parameters:
         try:
-            tokens = flatten_to_argv([row])
+            tokens = [row] if tokenized else flatten_to_argv([row])
         except ValueError:
             # A malformed shell row can hide a credential flag and its operands.
             result.append(_MASK)
@@ -230,9 +287,16 @@ def redact_parameters(
                 credential_option = (
                     _is_json_credential_field(key)
                     if "." in key
-                    else bool(_SECRET_FLAG.fullmatch(key))
+                    else _is_credential_name(key.lstrip("-"))
                 )
-                awaiting_credential = credential_option and not separator
+                # Short names can be toggles on custom backends. Their positional
+                # values are screened without swallowing an adjacent real flag.
+                awaiting_credential = (
+                    credential_option
+                    and not separator
+                    and key.lstrip("-").rsplit(".", 1)[-1].lower()
+                    not in {"key", "auth", "pass"}
+                )
                 token = _mask_known_values(key, secrets)
                 if separator:
                     value = (
@@ -249,7 +313,9 @@ def redact_parameters(
                 )
             redacted.append(token)
 
-        if redacted == tokens:
+        if tokenized:
+            result.extend(redacted)
+        elif redacted == tokens:
             result.append(row)
         else:
             result.extend(_render_parameter_row(row, redacted))
@@ -290,7 +356,38 @@ _SECRET_ENV_KEY = re.compile(
 )
 
 
-def mask_env_values(env: Dict[str, Any]) -> Dict[str, str]:
+def _is_credential_env_name(key: str) -> bool:
+    return key != "TOKENIZERS_PARALLELISM" and (
+        key not in sanitize_env({key: ""})
+        or bool(_SECRET_ENV_KEY.search(key))
+        or _is_credential_name(key)
+    )
+
+
+def credential_env_values(*envs: Dict[str, Any]) -> Tuple[str, ...]:
+    """Find explicit credential values that can also appear under other names."""
+    values = {
+        value
+        for env in envs
+        for key, value in env.items()
+        if isinstance(value, str) and _is_credential_env_name(key)
+    }
+    return tuple(sorted(values - {"", _MASK, "[redacted]"}, key=len, reverse=True))
+
+
+def _has_embedded_env_credential(value: str, secrets: Tuple[str, ...]) -> bool:
+    if value.lstrip().startswith(("{", "[")):
+        return _redact_json(value, secrets) != value
+    value = redact_url_credentials(value)
+    return any(
+        _is_credential_query_field(field, secrets)
+        for field in _QUERY_FIELD.finditer(value)
+    ) or _contains_embedded_credential(_QUERY_FIELD.sub("", value))
+
+
+def mask_env_values(
+    env: Dict[str, Any], secrets: Tuple[str, ...] = ()
+) -> Dict[str, str]:
     """
     Keep every variable name visible and mask the values that may be credentials.
 
@@ -299,10 +396,12 @@ def mask_env_values(env: Dict[str, Any]) -> Dict[str, str]:
 
     Args:
         env: Environment variables to protect.
+        secrets: Additional known sensitive values from related settings.
 
     Returns:
         A copy with credential-like values replaced by a mask.
     """
+    secrets = credential_env_values(env) + secrets
     return {
         key: (
             _MASK
@@ -310,11 +409,9 @@ def mask_env_values(env: Dict[str, Any]) -> Dict[str, str]:
             # Every name the export sanitizer withholds (credential suffixes
             # such as `_PASS`, exporter headers, `GPUSTACK_*`), anything
             # naming a credential, and values carrying an embedded credential.
-            or key not in sanitize_env({key: ""})
-            or (key != "TOKENIZERS_PARALLELISM" and _SECRET_ENV_KEY.search(key))
-            or _EMBEDDED_CREDENTIAL.search(value)
-            or _has_json_credential(value)
-            else redact_text(value)
+            or _is_credential_env_name(key)
+            or _has_embedded_env_credential(value, secrets)
+            else redact_text(value, secrets)
         )
         for key, value in env.items()
     }
@@ -323,12 +420,11 @@ def mask_env_values(env: Dict[str, Any]) -> Dict[str, str]:
 def _visible_env(key: str, value: Any, secrets: Tuple[str, ...] = ()) -> bool:
     return (
         (key in _DIAGNOSTIC_ENV_NAMES or key.startswith(_DIAGNOSTIC_ENV_PREFIXES))
-        and (key == "TOKENIZERS_PARALLELISM" or not _SECRET_ENV_KEY.search(key))
+        and not _is_credential_env_name(key)
         and isinstance(value, str)
         and len(value) <= 200
         and (not value or value.isprintable())
-        and not _EMBEDDED_CREDENTIAL.search(value)
-        and not _has_json_credential(value)
+        and not _has_embedded_env_credential(value, secrets)
         and redact_text(value, secrets) == value
     )
 
