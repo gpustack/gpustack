@@ -44,8 +44,8 @@ def _target(
         role_status=None,
         provider_id=21 if provider else None,
         visible_provider_id=21 if provider else None,
-        updated_at=STABLE_SINCE,
-        route_updated_at=STABLE_SINCE,
+        created_at=STABLE_SINCE,
+        assignment_at=None,
         overridden_model_name=None,
         state="active" if active else "unavailable",
         fallback_status_codes=["5xx"] if backup else [],
@@ -248,6 +248,8 @@ def test_batch_scopes_parents_deduplicates_and_keeps_empty_routes(api):
     assert "model_routes.owner_principal_id = 9" in parent
     assert "model_routes.deleted_at IS NULL" in parent
     assert "model_route_targets.deleted_at IS NULL" in target
+    assert "target_assignment_changed_at" in target
+    assert "updated_at" not in target
     assert "LEFT OUTER JOIN models" in target
     assert "models.deleted_at IS NULL" in target
     assert "models.owner_principal_id = model_routes.owner_principal_id" in target
@@ -272,6 +274,7 @@ def test_batch_omits_usage_if_control_only_requested(api):
     assert item["control"]["backup"]["local_ready"] == 1
     assert item["usage"] is None
     assert api.session.exec.await_count == 2
+    assert "target_assignment_changed_at" not in _sql(api.session.exec.await_args)
 
 
 def test_batch_reads_usage_once_for_authorized_backup_routes_only(api):
@@ -291,6 +294,9 @@ def test_batch_reads_usage_once_for_authorized_backup_routes_only(api):
                 model_id=12,
                 provider_id=None,
                 last_at=at,
+                has_failure=0,
+                invalid_time=0,
+                first_start=at,
             )
         ),
     ]
@@ -338,6 +344,7 @@ def test_invisible_resource_has_no_detail_link(api, unscoped, provider):
     assert response.status_code == 200, response.text
     assert "987665" not in response.text
     assert "private-target" not in response.text
+    assert response.json()["usage"]["status"] == "partial"
     control = response.json()["control"]
     if not provider:
         assert control["primary"]["deployments"] is None

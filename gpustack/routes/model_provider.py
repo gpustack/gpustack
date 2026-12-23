@@ -7,6 +7,7 @@ from typing import List, Dict, Any, Optional, Union
 from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from sqlmodel import col, select
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 from gpustack import envs
@@ -55,12 +56,14 @@ from gpustack.api.exceptions import (
     InvalidException,
 )
 from gpustack.api.tenant import (
+    TenantContext,
     assert_resource_visible,
     tenant_list_conditions,
 )
 from gpustack.schemas.principals import platform_principal_id
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.server.route_observations.assignment import mark_assignment_change
 from openai.types import Model as OAIModel
 from openai.pagination import SyncPage
 
@@ -340,6 +343,30 @@ def deleted_model_names(
     return deleted_names
 
 
+async def _lock_removed_model_routes(
+    session: AsyncSession,
+    ctx: TenantContext,
+    provider: ModelProvider,
+    deleted_models: List[str],
+) -> List[ModelRoute]:
+    """Lock affected routes between the provider and target locks."""
+    ids = await session.exec(
+        select(ModelRoute.id)
+        .join(ModelRouteTarget, ModelRouteTarget.route_id == ModelRoute.id)
+        .where(
+            *tenant_list_conditions(ctx, ModelRoute),
+            ModelRoute.owner_principal_id == provider.owner_principal_id,
+            ModelRoute.deleted_at.is_(None),
+            ModelRouteTarget.provider_id == provider.id,
+            ModelRouteTarget.deleted_at.is_(None),
+            col(ModelRouteTarget.overridden_model_name).in_(deleted_models),
+        )
+    )
+    return await ModelRoute.all_by_ids(
+        session, ids.all(), for_update=True, refresh=True
+    )
+
+
 @router.put(
     "/{id}",
     response_model=ModelProviderPublic,
@@ -424,12 +451,29 @@ async def update_model_provider(
                 api_tokens=input.api_tokens or [],
             )
         if len(deleted_models) > 0:
-            targets = await ModelRouteTarget.all_by_field(
-                session=session, field="provider_id", value=id, for_update=True
+            # Removing one model can make a shared provider ID unambiguous.
+            # Its earlier reports cannot be credited to the surviving target.
+            routes = await _lock_removed_model_routes(
+                session, ctx, provider, deleted_models
             )
+            targets = await ModelRouteTarget.all_by_field(
+                session=session,
+                field="provider_id",
+                value=id,
+                for_update=True,
+                refresh=True,
+            )
+            removed_from = set()
             for target in targets:
                 if target.overridden_model_name in deleted_models:
+                    removed_from.add(target.route_id)
                     await target.delete(session=session, auto_commit=False)
+            changed = [
+                r for r in routes if r.id in removed_from and r.deleted_at is None
+            ]
+            for route in changed:
+                mark_assignment_change(route)
+            await ModelRoute.batch_update(session, changed, auto_commit=False)
         await provider.update(
             session=session, source=input_dict, auto_commit=len(deleted_models) == 0
         )

@@ -8668,8 +8668,24 @@ async def sync_categories_and_meta(
                 if route.meta and key in route.meta:
                     merged_meta[key] = route.meta[key]
         if route.categories != model.categories or route.meta != merged_meta:
+            # A target writer can commit a new assignment while the derived
+            # fields are being read. Keep plugin state from the locked row.
+            locked = await ModelRoute.one_by_id(
+                session, route.id, for_update=True, refresh=True
+            )
+            if (
+                not locked
+                or locked.deleted_at is not None
+                or locked.created_model_id != model.id
+            ):
+                continue
+            for key in plugin_meta_keys:
+                if key in (locked.meta or {}):
+                    merged_meta[key] = locked.meta[key]
+                else:
+                    merged_meta.pop(key, None)
             await ModelRouteService(session).update(
-                model_route=route,
+                model_route=locked,
                 source={"categories": model.categories, "meta": merged_meta},
                 auto_commit=True,
             )

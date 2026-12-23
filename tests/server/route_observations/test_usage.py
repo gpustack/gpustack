@@ -24,8 +24,8 @@ def target(mid=1, *, rid=6, owner=12, backup=False, **extra):
         deployment_id=mid,
         provider_id=None,
         visible_provider_id=None,
-        updated_at=OLD,
-        route_updated_at=OLD,
+        created_at=OLD,
+        assignment_at=None,
         overridden_model_name=None,
         name=f"t{mid}",
         fallback_status_codes=["4xx", "5xx"] if backup else [],
@@ -112,12 +112,15 @@ async def test_one_request_one_outcome_with_direct_backup_and_failed_reports(tar
         [report(None, 1)],
         [report("m", 1, None)],
         [report("m", 1, started_at=None)],
+        [report("m", 1, started_at=NOW)],
         [report("m", 2, started_at=OLD)],
         [report("m", 1), report("m", 2)],
         [report("m", 2), report("m", 1, 500, user_id=99)],
         [report("m", 2), report("m", 1, 500, api_key_id=1)],
         [report("m", 2), report("m", 1, 500, operation="other")],
-        [report("m", 1), report("m", 1, 500)],
+        [report("m", 1), report("m", 1, 500, at=TIME + timedelta(seconds=1))],
+        [report("m", 1), report("m", 1, at=TIME + timedelta(seconds=1))],
+        [report("m", 1), report("m", 1, started_at=TIME)],
         [report("m", 1), report("m", 2, 500)],
         [report("m", 1, 500), report("m", 2, at=NOW)],
         [
@@ -132,6 +135,28 @@ def test_uncertain_chain_is_not_a_confirmed_outcome(targets, group):
     assert detail.window.unknown == 1
     assert detail.usage.status == "insufficient"
     assert detail.usage.last_backup_at is None
+
+
+@pytest.mark.parametrize("mid", [1, 2])
+@pytest.mark.parametrize("reverse", [True, False])
+def test_reselection_within_one_target_counts_once(targets, mid, reverse):
+    reports = [
+        report("a", mid, 500, at=TIME - timedelta(seconds=2)),
+        report("a", mid, 500, at=TIME - timedelta(seconds=1)),
+        report("a", mid, 200),
+        report("a", mid, 200),
+    ]
+    if reverse:
+        reports.reverse()
+    detail = usage._aggregate(targets, usage._evidence(targets, NOW), reports)
+    assert detail.usage.status == "available"
+    assert detail.window.requests == 1
+    assert detail.window.unknown == detail.window.no_success == 0
+    assert detail.window.primary_success == int(mid == 1)
+    assert (
+        detail.window.backup_requests == detail.window.backup_success == int(mid == 2)
+    )
+    assert detail.targets[mid - 1].requests == detail.targets[mid - 1].success == 1
 
 
 @pytest.mark.parametrize("length", [1, 5, 15])
@@ -216,6 +241,21 @@ async def test_skip_usage_for_primary_only_list_and_ambiguous_sources():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("alias", [False, True])
+async def test_missing_backup_mapping_is_partial_even_without_reports(targets, alias):
+    if alias:
+        targets[1].overridden_model_name = "model:adapter"
+    else:
+        targets[1].deployment_id = None
+    summary = (await usage.summaries(session_with(), {6: targets}))[6]
+    detail = await usage.detail(session_with(report("a", 1)), targets)
+    assert summary.status == detail.usage.status == "partial"
+    assert summary.last_backup_at is detail.usage.last_backup_at is None
+    assert detail.window.requests == 1
+    assert [r.target_id for r in detail.targets] == [1]
+
+
+@pytest.mark.asyncio
 async def test_page_reads_latest_per_source_once_and_scopes_owner_and_revision(targets):
     session = session_with(
         SimpleNamespace(
@@ -223,6 +263,9 @@ async def test_page_reads_latest_per_source_once_and_scopes_owner_and_revision(t
             model_id=2,
             provider_id=None,
             last_at=TIME,
+            has_failure=0,
+            invalid_time=0,
+            first_start=TIME,
         )
     )
     groups = {6: targets, 7: [target(3, rid=7, owner=8, backup=True)]}
@@ -241,18 +284,31 @@ async def test_page_reads_latest_per_source_once_and_scopes_owner_and_revision(t
         assert "GROUP BY" in sql and "max(" in sql and "request_id" not in sql
         assert "owner_principal_id = 12" in sql and "owner_principal_id = 8" in sql
         assert "model_route_id IN (6)" in sql and "model_route_id IN (7)" in sql
-    targets[1].updated_at = TIME + timedelta(seconds=1)
+    targets[0].assignment_at = (TIME + timedelta(seconds=1)).isoformat()
+    session = session_with(
+        SimpleNamespace(
+            model_route_id=6,
+            model_id=2,
+            provider_id=None,
+            last_at=None,
+            invalid_time=0,
+            first_start=TIME,
+            has_failure=0,
+        )
+    )
     result = (await usage.summaries(session, {6: targets}))[6]
     assert result.last_backup_at is None
     assert result.status == "partial"
-    assert session.exec.await_count == 2
-    sql = str(session.exec.await_args.args[0])
-    assert sql.count("model_usage_details.started_at >=") == 2
+    session.exec.assert_awaited_once()
+    assert (
+        TIME + timedelta(seconds=1)
+        in session.exec.await_args.args[0].compile().params.values()
+    )
 
 
 @pytest.mark.asyncio
 async def test_incomplete_window_after_role_change(targets):
-    targets[1].updated_at = TIME - timedelta(seconds=5)
+    targets[0].assignment_at = (TIME - timedelta(seconds=5)).isoformat()
     session = session_with(
         report("a", 2, at=TIME - timedelta(seconds=6)), report("b", 1)
     )
@@ -260,6 +316,26 @@ async def test_incomplete_window_after_role_change(targets):
     assert result.usage.status == "partial"
     assert result.usage.last_backup_at is None
     assert result.window.requests == result.window.unknown == 1
+
+
+@pytest.mark.asyncio
+async def test_readiness_recovery_does_not_erase_backup_activity(targets):
+    targets[0].state = "unavailable"
+    targets[0].assignment_at = OLD.isoformat()
+    key = usage._key(targets)
+    targets[0].state = "active"
+    targets[0].updated_at = targets[0].route_updated_at = NOW
+    assert usage._key(targets) == key
+    detail = await usage.detail(session_with(report("a", 2)), targets)
+    assert detail.usage.last_backup_at == TIME
+    assert detail.usage.status == "available"
+    assert detail.window.backup_success == 1
+
+
+@pytest.mark.parametrize("stamp", ["wrong", "2026-01-01", NOW.isoformat()])
+def test_unusable_assignment_timestamp_suppresses_attribution(targets, stamp):
+    targets[0].assignment_at = stamp
+    assert usage._evidence(targets, NOW).status == "insufficient"
 
 
 @pytest.mark.asyncio
@@ -289,3 +365,28 @@ async def test_summary_volume_budget_reports_reason(targets, monkeypatch):
     result = await usage.summaries(session_with(object(), object()), {6: targets})
     assert result[6].status == "limited"
     assert result[6].limit_reason == "volume"
+
+
+@pytest.mark.asyncio
+async def test_explicit_retry_only_bypasses_cached_timeout(targets, monkeypatch):
+    session = session_with(report("ok", 2))
+    session.exec.side_effect = TimeoutError
+    timeout = await usage.detail(session, targets)
+    session.exec.side_effect = None
+    assert await usage.detail(session, targets) == timeout
+    session.exec.assert_awaited_once()
+    first, second = await asyncio.gather(
+        usage.detail(session, targets, retry_timeout=True),
+        usage.detail(session, targets, retry_timeout=True),
+    )
+    assert first == second and first.window.backup_success == 1
+    assert await usage.detail(session, targets, retry_timeout=True) == first
+    assert session.exec.await_count == 2
+    monkeypatch.setattr(usage, "_MAX_REPORTS", 0)
+    volume = await usage.detail(session, targets, window_minutes=5)
+    assert volume.usage.limit_reason == "volume"
+    assert (
+        await usage.detail(session, targets, window_minutes=5, retry_timeout=True)
+        == volume
+    )
+    assert session.exec.await_count == 3

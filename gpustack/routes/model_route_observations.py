@@ -86,7 +86,9 @@ async def _summaries(
 ) -> List[obs.RouteSummary]:
     if not owners:
         return []
-    groups = await control.target_groups(session, owners, ctx=ctx)
+    groups = await control.target_groups(
+        session, owners, ctx=ctx, include_usage=include_usage
+    )
     evidence = await usage.summaries(session, groups) if include_usage else {}
     return [
         obs.RouteSummary(
@@ -233,12 +235,17 @@ async def get_route_observation_detail(
     ctx: TenantContextDep,
     route_id: obs.RouteId,
     window_minutes: obs.WindowMinutes = obs.DEFAULT_WINDOW_MINUTES,
+    retry_timeout: bool = False,
 ) -> obs.RouteObservationDetail:
     route = await _managed_route(session, ctx, route_id)
     owners = {route_id: route.owner_principal_id}
-    groups = await control.target_groups(session, owners, ctx=ctx, include_names=True)
+    groups = await control.target_groups(
+        session, owners, ctx=ctx, include_names=True, include_usage=True
+    )
     rows = groups[route_id]
-    detail = await usage.detail(session, rows, window_minutes=window_minutes)
+    detail = await usage.detail(
+        session, rows, window_minutes=window_minutes, retry_timeout=retry_timeout
+    )
     return obs.RouteObservationDetail(
         route_id=route_id,
         as_of=datetime.now(timezone.utc),

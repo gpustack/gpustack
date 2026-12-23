@@ -17,6 +17,7 @@ from gpustack.schemas.model_route_observations import (
 from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget, TargetStateEnum
 from gpustack.schemas.models import Model
 from gpustack.schemas.model_provider import ModelProvider
+from gpustack.server.route_observations.assignment import ASSIGNMENT_KEY
 
 
 async def target_groups(
@@ -25,6 +26,7 @@ async def target_groups(
     *,
     ctx: TenantContext,
     include_names: bool = False,
+    include_usage: bool = False,
 ) -> Dict[int, List[Row]]:
     """Recheck ownership against the parent before projecting child fields."""
     groups = {route_id: [] for route_id in owners}
@@ -35,9 +37,17 @@ async def target_groups(
         select(
             target.route_id,
             target.id,
-            target.updated_at,
+            target.created_at,
             target.overridden_model_name,
-            col(ModelRoute.updated_at).label("route_updated_at"),
+            *(
+                [
+                    col(ModelRoute.meta)[ASSIGNMENT_KEY]
+                    .as_string()
+                    .label("assignment_at")
+                ]
+                if include_usage
+                else []
+            ),
             col(Model.id).label("deployment_id"),
             col(ModelProvider.id).label("visible_provider_id"),
             Model.replicas,

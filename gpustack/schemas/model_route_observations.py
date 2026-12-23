@@ -59,6 +59,8 @@ class UsageEvidence(BaseModel):
 
     status: Literal["available", "partial", "insufficient", "limited"]
     limit_reason: Optional[Literal["volume", "timeout"]] = None
+    # A retained failure may be the only report left after ingest deduplication.
+    attempts_may_be_missing: bool = False
     start: datetime
     end: datetime
     last_backup_at: Optional[datetime] = None
