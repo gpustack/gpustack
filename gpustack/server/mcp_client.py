@@ -213,6 +213,13 @@ class _PinnedResolver(AbstractResolver):
     async def resolve(self, host, port=0, family=socket.AF_INET):
         results = self._addresses.get((host, port)) or self._addresses.get((host, 0))
         if not results:
+            # aiohttp may ask for port 0 or for a port other than the one the
+            # URL named; the validated set is still the one for this host.
+            for (candidate_host, _port), candidate in self._addresses.items():
+                if candidate_host == host:
+                    results = candidate
+                    break
+        if not results:
             raise OSError(f"no validated address for {host!r}")
         return results
 
@@ -237,13 +244,40 @@ async def _read_limited(response: aiohttp.ClientResponse, limit: int) -> bytes:
     return b"".join(chunks)
 
 
-def _extract_result(message: Any) -> Any:
+# A JSON-RPC error text is persisted in state_message and shown in the UI, so
+# it is bounded and stripped of every credential this client itself sent.
+_UPSTREAM_ERROR_MAX_CHARS = 512
+
+
+def _secret_values(auth: Optional[McpUpstreamAuth]) -> List[str]:
+    values: List[str] = []
+    if auth is None:
+        return values
+    for value in (auth.token, auth.password):
+        if value:
+            values.append(value)
+    if auth.headers:
+        values.extend(value for value in auth.headers.values() if value)
+    return values
+
+
+def _safe_upstream_error(detail: Any, auth: Optional[McpUpstreamAuth]) -> str:
+    text = detail if isinstance(detail, str) else json.dumps(detail, default=str)
+    for secret in _secret_values(auth):
+        if secret:
+            text = text.replace(secret, "[redacted]")
+    if len(text) > _UPSTREAM_ERROR_MAX_CHARS:
+        text = text[:_UPSTREAM_ERROR_MAX_CHARS] + "..."
+    return f"upstream MCP error: {text}"
+
+
+def _extract_result(message: Any, auth: Optional[McpUpstreamAuth] = None) -> Any:
     if not isinstance(message, dict):
         raise McpClientError("malformed JSON-RPC response")
     if message.get("error") is not None:
         error = message["error"]
         detail = error.get("message") if isinstance(error, dict) else error
-        raise McpClientError(f"upstream MCP error: {detail}")
+        raise McpClientError(_safe_upstream_error(detail, auth))
     return message.get("result")
 
 
@@ -507,7 +541,9 @@ def _tools_from_result(result: Any) -> List[DiscoveredTool]:
     return tools
 
 
-async def _list_tools(call, request_id: int, max_tools: int) -> List[DiscoveredTool]:
+async def _list_tools(
+    call, request_id: int, max_tools: int, auth: McpUpstreamAuth
+) -> List[DiscoveredTool]:
     """Page through ``tools/list`` until the server stops offering a cursor."""
     tools: List[DiscoveredTool] = []
     cursor: Optional[str] = None
@@ -518,7 +554,9 @@ async def _list_tools(call, request_id: int, max_tools: int) -> List[DiscoveredT
         params: Optional[Dict[str, Any]] = (
             None if cursor is None else {"cursor": cursor}
         )
-        result = _extract_result(await call(_request(request_id, "tools/list", params)))
+        result = _extract_result(
+            await call(_request(request_id, "tools/list", params)), auth
+        )
         tools.extend(_tools_from_result(result))
         if len(tools) >= max_tools:
             return tools[:max_tools]
@@ -537,7 +575,7 @@ async def _discover_streamable(
     max_tools: int,
 ) -> List[DiscoveredTool]:
     message, session_id = await _post_json(session, url, _initialize_payload(1), auth)
-    result = _extract_result(message)
+    result = _extract_result(message, auth)
     negotiated = result.get("protocolVersion") if isinstance(result, dict) else None
     if isinstance(negotiated, str) and negotiated:
         session.protocol_version = negotiated
@@ -579,7 +617,7 @@ async def _discover_streamable(
             except ValueError as e:
                 raise McpClientError(f"malformed upstream response: {e}") from e
 
-    return await _list_tools(call, 2, max_tools)
+    return await _list_tools(call, 2, max_tools, auth)
 
 
 async def _discover_sse(
@@ -640,14 +678,14 @@ async def _discover_sse(
                 return await reader.wait(future, timeout)
 
             message = await call(_initialize_payload(1))
-            result = _extract_result(message)
+            result = _extract_result(message, auth)
             negotiated = (
                 result.get("protocolVersion") if isinstance(result, dict) else None
             )
             if isinstance(negotiated, str) and negotiated:
                 session.protocol_version = negotiated
             await post(_notification("notifications/initialized"))
-            return await _list_tools(call, 2, max_tools)
+            return await _list_tools(call, 2, max_tools, auth)
         finally:
             reader.close()
 

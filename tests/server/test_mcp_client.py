@@ -1,5 +1,6 @@
 import asyncio
 import ipaddress
+import socket
 from types import SimpleNamespace
 
 import pytest
@@ -374,3 +375,43 @@ async def test_concurrent_discoveries_share_one_lock(cache_state):
     assert len(seen) == 2
     assert seen[0] is seen[1]
     assert "k" not in mcp_client._cache_locks
+
+
+def test_an_rpc_error_redacts_the_configured_secrets_and_is_bounded():
+    auth = McpUpstreamAuth(
+        type="headers",
+        token="bearer-secret",
+        password="basic-secret",
+        headers={"x-api-key": "header-secret"},
+    )
+    detail = "rejected bearer-secret basic-secret header-secret " + "x" * 1000
+
+    with pytest.raises(McpClientError) as raised:
+        mcp_client._extract_result({"error": {"message": detail}}, auth)
+
+    message = str(raised.value)
+    assert "bearer-secret" not in message
+    assert "basic-secret" not in message
+    assert "header-secret" not in message
+    assert "[redacted]" in message
+    assert len(message) < 600
+
+
+@pytest.mark.asyncio
+async def test_the_pinned_resolver_falls_back_to_any_port_for_the_host():
+    from aiohttp.abc import ResolveResult
+
+    result = ResolveResult(
+        hostname="mcp.example.com",
+        host="93.184.216.34",
+        port=443,
+        family=socket.AF_INET,
+        proto=0,
+        flags=socket.AI_NUMERICHOST,
+    )
+    resolver = mcp_client._PinnedResolver({("mcp.example.com", 443): [result]})
+
+    assert await resolver.resolve("mcp.example.com", 0) == [result]
+    assert await resolver.resolve("mcp.example.com", 80) == [result]
+    with pytest.raises(OSError):
+        await resolver.resolve("other.example.com", 443)
