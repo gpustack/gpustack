@@ -22,7 +22,9 @@ _SECRET_KEY = (
 _SHORT_SECRET_KEY = r"(?:key|auth|pass)"
 _SECRET_FIELD = re.compile(_SECRET_KEY, re.I)
 # A single dash inside a name such as --cache-key is not a flag boundary.
-_SECRET_FLAG_PATTERN = rf"(?:--|(?<!\w)-)(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})"
+_SECRET_FLAG_PATTERN = (
+    rf"(?:--|(?<!\w)-)(?:[\w.-]+\.)?(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})"
+)
 _SECRET_FLAG = re.compile(_SECRET_FLAG_PATTERN, re.I)
 _JSON_SECRET_FIELD = re.compile(rf"(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})", re.I)
 _CREDENTIAL = re.compile(
@@ -43,7 +45,7 @@ _SECRET_QUERY = re.compile(
 # Opaque values do not have a safe delimiter for the end of a credential.
 _EMBEDDED_CREDENTIAL = re.compile(
     rf"""(?ix)(?:\b(?:{_SECRET_KEY}|key|auth)|(?<=["'?&])pass)(?:\\?["'])?\s*[:=]
-    | {_SECRET_FLAG_PATTERN}[ \t]+
+    | {_SECRET_FLAG_PATTERN}[= \t]
     | \b(?:bearer|basic)[ \t]+\S+"""
 )
 
@@ -224,7 +226,11 @@ def redact_parameters(
                 token = _MASK
                 awaiting_credential = False
             elif is_parameter_key(key) and not any(char.isspace() for char in key):
-                credential_option = bool(_SECRET_FLAG.fullmatch(key))
+                credential_option = (
+                    _is_json_credential_field(key)
+                    if "." in key
+                    else bool(_SECRET_FLAG.fullmatch(key))
+                )
                 awaiting_credential = credential_option and not separator
                 token = _mask_known_values(key, secrets)
                 if separator:

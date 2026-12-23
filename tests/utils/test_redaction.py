@@ -311,3 +311,23 @@ def test_embedded_credential_flags_are_masked(flag):
     assert redact_text(command) == f"serve {flag} {_MASK} --port 8000"
     assert mask_env_values({"OPTIONS": command}) == {"OPTIONS": _MASK}
     assert redact_parameters(["--options", command]) == ["--options", _MASK]
+
+
+@pytest.mark.parametrize("flag", ["--settings.api_key", "--ServerApp.token"])
+def test_redact_parameters_masks_dotted_credentials(flag):
+    assert redact_parameters([f"{flag}=opaque-value", flag, "opaque-value"]) == [
+        f"{flag}={_MASK}",
+        flag,
+        _MASK,
+    ]
+    public = ["--settings.cache-key=index", "--ServerApp.port", "8000"]
+    assert redact_parameters(public) == public
+
+
+@pytest.mark.parametrize(
+    "option", ["--pass=opaque-value", "--settings.api_key opaque-value"]
+)
+def test_embedded_credential_options_are_masked(option):
+    command = f"client {option}"
+    assert mask_env_values({"EXTRA_ARGS": command}) == {"EXTRA_ARGS": _MASK}
+    assert redact_parameters(["--options", command]) == ["--options", _MASK]
