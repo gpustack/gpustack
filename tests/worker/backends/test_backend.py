@@ -6377,9 +6377,15 @@ def test_accelerator_free_plan_conversion_skips_model_instance_type(monkeypatch)
 
 
 @pytest.mark.parametrize(
-    'repository', ['vllm/vllm-router', 'docker.io/vllm/vllm-router']
+    'repository,expected_repository',
+    [
+        ('vllm/vllm-router', 'mirror.example.org/vllm/vllm-router'),
+        ('docker.io/vllm/vllm-router', 'docker.io/vllm/vllm-router'),
+    ],
 )
-def test_bound_image_uses_registry_override_without_replacing_its_digest(repository):
+def test_bound_image_uses_registry_override_without_replacing_its_digest(
+    repository, expected_repository
+):
     server = _StubServer.__new__(_StubServer)
     server._model_instance = types.SimpleNamespace(pd_revision_id=1)
     server._config = types.SimpleNamespace(
@@ -6389,12 +6395,7 @@ def test_bound_image_uses_registry_override_without_replacing_its_digest(reposit
     digest = 'sha256:' + 'a' * 64
     server._resolve_image = lambda _backend: (f'{repository}@{digest}', None)
 
-    resolved_repository = (
-        repository
-        if repository.startswith('docker.io/')
-        else f'mirror.example.org/{repository}'
-    )
-    assert server._get_configured_image() == f'{resolved_repository}@{digest}'
+    assert server._get_configured_image() == f'{expected_repository}@{digest}'
 
 
 def test_smg_recovery_plan_is_pure_cpu_and_preserves_resolved_image():
