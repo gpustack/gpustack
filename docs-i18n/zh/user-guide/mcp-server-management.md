@@ -47,4 +47,4 @@ SSE 服务仅对 Claude 提供；Codex 和 Cursor 使用 Streamable HTTP。
 - 工具发现由控制面发起，而不是网关。目标地址必须能从 Server 访问。
 - 工具发现会拒绝 loopback、link-local（含云 metadata）、多播、保留地址以及未列入允许范围的私网地址。如需注册私网中的 MCP 服务，请将其 CIDR 列入 `GPUSTACK_MCP_ALLOW_PRIVATE_CIDRS`。
 - 发现响应限制为 1 MB 和 500 个工具，超时 15 秒，内存缓存 30 秒。
-- `x-gpustack-mcp-server` 头由网关在路由层写入；客户端伪造的同名头会被覆盖，不会被信任。
+- 授权根据请求路径（`/mcp/{owner_name}/{slug}`）识别 MCP 服务器，该路径由网关在认证之前得出；不对应任何在线服务器的路径会被拒绝。没有任何请求头用于指定服务器，因此客户端伪造的同名头永远不会被信任。

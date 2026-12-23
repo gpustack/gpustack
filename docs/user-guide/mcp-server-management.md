@@ -67,5 +67,7 @@ SSE servers are offered to Claude only; Codex and Cursor speak Streamable HTTP.
   `GPUSTACK_MCP_ALLOW_PRIVATE_CIDRS`.
 - Discovery responses are limited to 1 MB and 500 tools, with a 15-second
   timeout and a 30-second in-memory cache.
-- The `x-gpustack-mcp-server` header is written by the gateway at the route
-  layer; a client-supplied copy is overwritten, never trusted.
+- Authorization identifies the server from the request path
+  (`/mcp/{owner_name}/{slug}`), which the gateway derives before authentication
+  runs; a path that names no live server is refused. No header names the server,
+  so a client-supplied one is never trusted.

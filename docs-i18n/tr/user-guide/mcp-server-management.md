@@ -47,4 +47,4 @@ SSE sunucuları yalnızca Claude'a sunulur; Codex ve Cursor Streamable HTTP kull
 - Araç keşfi ağ geçidinden değil, kontrol düzleminden çalışır. Hedefe sunucudan erişilebilir olmalıdır.
 - Araç keşfi loopback, link-local (bulut metaverileri dahil), multicast, ayrılmış ve listelenmemiş özel adresleri reddeder. Özel bir ağda MCP sunucusu kaydetmek için CIDR'lerini `GPUSTACK_MCP_ALLOW_PRIVATE_CIDRS` içinde listelemeniz gerekir.
 - Keşif yanıtları 1 MB ve 500 araçla, 15 saniyelik zaman aşımı ve 30 saniyelik bellek içi önbellekle sınırlıdır.
-- `x-gpustack-mcp-server` başlığı ağ geçidi tarafından rota katmanında yazılır; istemci tarafından gönderilen bir kopyanın üzerine yazılır ve asla güvenilmez.
+- Yetkilendirme, MCP sunucusunu ağ geçidinin kimlik doğrulamadan önce türettiği istek yolundan (`/mcp/{owner_name}/{slug}`) belirler; canlı bir sunucuyla eşleşmeyen bir yol reddedilir. Sunucuyu adlandıran bir başlık yoktur, dolayısıyla istemcinin gönderdiği bir başlık asla güvenilmez.
