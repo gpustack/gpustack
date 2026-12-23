@@ -114,9 +114,9 @@ def iter_url_credentials(value: str) -> Iterable[str]:
     """Yield credential aliases in URL userinfo, skipping generic account names."""
     for match in _URL_CREDENTIALS_RE.finditer(value):
         # Split before decoding so escaped colons and literal plus signs survive.
-        username, separator, password = match.group(2).partition(":")
+        username, _, password = match.group(2).partition(":")
         components = (password,)
-        if not separator or unquote(username).lower() not in _COMMON_URL_USERNAMES:
+        if unquote(username).lower() not in _COMMON_URL_USERNAMES:
             components = (username, password)
         for component in components:
             if component and component != "***":

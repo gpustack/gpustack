@@ -267,7 +267,7 @@ def test_redact_parameters_keeps_pending_values_after_an_option_like_known_secre
         _MASK,
         _MASK,
         "--port=8000",
-        "--known-canary-option=true",
+        f"{_MASK}-option=true",
     ]
 
 
@@ -511,6 +511,9 @@ def test_operational_environment_values_do_not_mask_other_launch_settings():
         ("APP_KEY", "app-credential-canary"),
         ("API_KEY", "123456789"),
         ("REDIS_PASSWORD", "739281"),
+        ("REDIS_PASSWORD", "q"),
+        ("API_KEY", "xy"),
+        ("HF_TOKEN", "abc"),
     ],
 )
 def test_explicit_credentials_are_masked_under_other_names(name, value):
@@ -768,3 +771,20 @@ def test_url_credentials_are_masked_across_fields(alias):
     assert redact_parameters([f"--label={alias}"], credential_env_values(env)) == [
         f"--label={_MASK}"
     ]
+
+
+def test_option_names_mask_embedded_credentials_without_matching_short_substrings():
+    env = {"API_KEY": "opaque-canary", "DB_PASSWORD": "ort"}
+    for secrets in (credential_env_values(env), collect_secrets({"env": env})):
+        assert redact_parameters(
+            ["--my-api-opaque-canary=fast", "--port=8000", "--label=ort"],
+            secrets,
+            tokenized=True,
+        ) == [f"--my-api-{_MASK}=fast", "--port=8000", f"--label={_MASK}"]
+
+
+@pytest.mark.parametrize("username", ["admin", "%74oken", "git"])
+def test_generic_username_without_password_is_only_masked_in_url(username):
+    env = {"URL": f"https://{username}@host", "LABEL": "admin token git"}
+    assert credential_env_values(env) == ()
+    assert mask_env_values(env) == {"URL": "https://***@host", "LABEL": env["LABEL"]}

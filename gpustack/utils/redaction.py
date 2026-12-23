@@ -372,7 +372,7 @@ def redact_parameters(
                 awaiting_credential = credential_option and name.rsplit(".", 1)[
                     -1
                 ].lower() not in {"key", "auth", "pass"}
-                token = _MASK if key in secrets else key
+                token = _mask_known_values(key, secrets)
                 if separator:
                     value = (
                         _MASK if sensitive else _redact_parameter_value(value, secrets)
@@ -483,9 +483,13 @@ _COMMON_ENV_VALUES = _REDACTION_PLACEHOLDERS | frozenset(
 )
 
 
-def _can_seed_env_secret(value: str) -> bool:
+def _can_seed_env_secret(value: str, *, explicit: bool = False) -> bool:
     stripped = value.strip()
-    return len(stripped) >= 4 and stripped.lower() not in _COMMON_ENV_VALUES
+    return (
+        bool(stripped)
+        and (explicit or len(stripped) >= 4)
+        and stripped.lower() not in _COMMON_ENV_VALUES
+    )
 
 
 def _is_common_env_value(value: str) -> bool:
@@ -568,20 +572,22 @@ def credential_env_values(*envs: Dict[str, Any]) -> Tuple[str, ...]:
         for key, value in env.items():
             if not isinstance(value, str):
                 continue
-            if _is_credential_env_name(key):
+            # Short passwords and tokens are matched at word boundaries. Generic
+            # auth switches and opaque settings still need the length guard.
+            explicit = _is_credential_name(key) and key.lower() not in {"auth", "key"}
+            if _is_credential_env_name(key) and _can_seed_env_secret(
+                value, explicit=explicit
+            ):
                 values.add(value)
             try:
-                values.update(_embedded_values(value, key))
+                values.update(
+                    filter(_can_seed_env_secret, _embedded_values(value, key))
+                )
             except RecursionError:
                 # Keep deeply nested settings opaque, as in _redact_json.
-                values.add(value)
-    return tuple(
-        sorted(
-            filter(_can_seed_env_secret, values),
-            key=len,
-            reverse=True,
-        )
-    )
+                if _can_seed_env_secret(value):
+                    values.add(value)
+    return tuple(sorted(values, key=len, reverse=True))
 
 
 def _has_embedded_env_credential(value: str, secrets: Tuple[str, ...]) -> bool:
