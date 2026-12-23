@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
@@ -304,6 +305,56 @@ async def test_starting_managed_instance_gets_prospective_ai_proxy_services():
             "model-5-1-dp0.static",
             "model-5-1-dp1.static",
         }
+
+
+@pytest.mark.asyncio
+async def test_sync_model_ai_proxy_serializes_deployment_writes():
+    """The Model and route controllers both write this CR; a slow discovery
+    pass must not overwrite a newer rule after the route is exposed."""
+    model = _model()
+    events = []
+
+    async def slow_services(session, model):
+        events.append("enter")
+        await asyncio.sleep(0.01)
+        events.append("exit")
+        return {"model-5-1.static"}
+
+    async def fake_ensure(api, name, namespace, spec_diff, extra_labels=None):
+        events.append("write")
+
+    with (
+        patch(
+            "gpustack.server.controllers.Model.one_by_id",
+            AsyncMock(return_value=model),
+        ),
+        patch(
+            "gpustack.server.controllers.ModelRouteTarget.all_by_field",
+            AsyncMock(return_value=[_target(1)]),
+        ),
+        patch(
+            "gpustack.server.controllers.calculate_model_ai_proxy_services",
+            slow_services,
+        ),
+        patch(
+            "gpustack.server.controllers.Cluster.one_by_id",
+            AsyncMock(return_value=_cluster()),
+        ),
+        patch(
+            "gpustack.server.controllers.load_model_backend_families",
+            AsyncMock(return_value={}),
+        ),
+        patch(
+            "gpustack.server.controllers.mcp_handler.ensure_wasm_plugin",
+            side_effect=fake_ensure,
+        ),
+    ):
+        await asyncio.gather(
+            sync_model_ai_proxy(_Cfg(), None, object(), model.id),
+            sync_model_ai_proxy(_Cfg(), None, object(), model.id),
+        )
+
+    assert events == ["enter", "exit", "write", "enter", "exit", "write"]
 
 
 def test_prospective_service_names_match_running_endpoints():

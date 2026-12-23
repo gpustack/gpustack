@@ -3153,6 +3153,7 @@ def compare_and_append_proxy_match_rules(
     expected_rules: List[WasmPluginMatchRule],
     operating_id_prefix: Optional[str] = None,
     owned_provider_ids: Optional[Set[str]] = None,
+    additive_provider_ids: Optional[Set[str]] = None,
 ) -> List[WasmPluginMatchRule]:
     """Merge ``expected_rules`` into the existing list.
 
@@ -3163,11 +3164,21 @@ def compare_and_append_proxy_match_rules(
     per-deployment service-only rule, or the older per-route ingress-keyed
     one, which is how a legacy entry retires in the same write). Rules of
     providers nobody owns are never touched.
+
+    ``additive_provider_ids`` keeps the services already on the provider's
+    rule: a caller that writes before the ingress withdraws a service must not
+    prune it early. The exact-service pass runs after the withdrawal.
     """
     to_keep_config = []
     owned = owned_provider_ids or set()
+    additive = additive_provider_ids or set()
+    existing_services: Dict[str, Set[str]] = {}
     for rule in existing_rules:
         provider_id: Optional[str] = _match_rule_provider_id(rule)
+        if provider_id is not None and provider_id in additive:
+            existing_services.setdefault(provider_id, set()).update(rule.service or [])
+    for rule in existing_rules:
+        provider_id = _match_rule_provider_id(rule)
         if (
             provider_id is not None
             and operating_id_prefix is not None
@@ -3178,7 +3189,14 @@ def compare_and_append_proxy_match_rules(
             continue
         to_keep_config.append(rule)
 
-    return_rules = expected_rules.copy()
+    return_rules = []
+    for rule in expected_rules:
+        provider_id = _match_rule_provider_id(rule)
+        if provider_id in additive and provider_id in existing_services:
+            services = set(rule.service or [])
+            services.update(existing_services[provider_id])
+            rule = rule.model_copy(update={"service": sorted(services)})
+        return_rules.append(rule)
     return_rules.extend(to_keep_config)
     return_rules.sort(key=_match_rule_sort_key)
     return return_rules
@@ -3422,6 +3440,7 @@ def ai_proxy_diff_spec(
     operating_id_prefix: Optional[str] = None,
     owned_provider_ids: Optional[Set[str]] = None,
     cfg: Optional[Config] = None,
+    additive_provider_ids: Optional[Set[str]] = None,
 ) -> WasmPluginSpec:
     if current_spec is None:
         return current_spec
@@ -3432,6 +3451,7 @@ def ai_proxy_diff_spec(
         expected_rules=expected_match_rules,
         operating_id_prefix=operating_id_prefix,
         owned_provider_ids=owned_provider_ids,
+        additive_provider_ids=additive_provider_ids,
     )
     # Providers are merged against the *resulting* rules so a deployment
     # provider disappears together with the last rule referencing it.

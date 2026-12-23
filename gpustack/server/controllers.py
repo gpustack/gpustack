@@ -7,6 +7,7 @@ import asyncio
 from collections import defaultdict
 from dataclasses import replace
 from datetime import datetime, timezone
+from weakref import WeakKeyDictionary
 from importlib.resources import files
 from functools import partial
 from typing import (
@@ -800,6 +801,7 @@ class ModelController:
             session=session,
             extensions_api=self._higress_extension_api,
             model_id=model.id,
+            additive=True,
         )
 
     def _affects_decision_catalogue(self, model: Model, event: Event) -> bool:
@@ -5919,11 +5921,36 @@ async def ensure_route_generic_proxy_router_config(
     )
 
 
+_ai_proxy_model_locks: (
+    "WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[int, asyncio.Lock]]"
+) = WeakKeyDictionary()
+
+
+def _model_ai_proxy_lock(model_id: int) -> asyncio.Lock:
+    """One lock per event loop and deployment.
+
+    The Model and route controllers both write this CR. Serializing the whole
+    discovery-to-write pass, not only the CR update, keeps a slow read from
+    overwriting a newer rule after the route is exposed.
+    """
+    loop = asyncio.get_running_loop()
+    locks = _ai_proxy_model_locks.get(loop)
+    if locks is None:
+        locks = {}
+        _ai_proxy_model_locks[loop] = locks
+    lock = locks.get(model_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[model_id] = lock
+    return lock
+
+
 async def sync_model_ai_proxy(
     cfg: Config,
     session: AsyncSession,
     extensions_api: ExtensionsHigressIoV1Api,
     model_id: int,
+    additive: bool = False,
 ) -> None:
     """Reconcile ONE deployment's ai-proxy entry.
 
@@ -5943,7 +5970,25 @@ async def sync_model_ai_proxy(
     The caller is the Model controller: model and instance events own
     the ai-proxy CR, and route CRUD enqueues the affected models when a
     reference appears or disappears (see notify_model_ai_proxy_change).
+
+    ``additive`` keeps services already on the provider's rule. The route
+    controller uses it before writing the ingress, where a withdrawn replica
+    may still be routable for a moment; the exact-service pass runs after the
+    ingress no longer names the service.
     """
+    async with _model_ai_proxy_lock(model_id):
+        await _sync_model_ai_proxy_locked(
+            cfg, session, extensions_api, model_id, additive
+        )
+
+
+async def _sync_model_ai_proxy_locked(
+    cfg: Config,
+    session: AsyncSession,
+    extensions_api: ExtensionsHigressIoV1Api,
+    model_id: int,
+    additive: bool,
+) -> None:
     owned_provider_ids = {mcp_handler.model_ai_proxy_provider_id(model_id)}
 
     group: Optional[mcp_handler.ModelAIProxyGroup] = None
@@ -6004,6 +6049,7 @@ async def sync_model_ai_proxy(
             expected_providers=expected_providers,
             expected_match_rules=expected_match_rules,
             owned_provider_ids=owned_provider_ids,
+            additive_provider_ids=owned_provider_ids if additive else None,
             cfg=cfg,
         ),
     )
@@ -9611,7 +9657,7 @@ class ModelRouteController:
             # sync targets will update model route record so make sure to do it before other operations
             updated = await self._sync_targets(session, event)
             if not self._disable_gateway and not updated:
-                await self._sync_route_ai_proxy(session, model_route)
+                await self._sync_route_ai_proxy(session, model_route, additive=True)
                 await sync_gateway(
                     cfg=self._config,
                     session=session,
@@ -9621,10 +9667,11 @@ class ModelRouteController:
                     model_route=model_route,
                     istio_networking_api=self._networking_istio_api,
                 )
+                await self._sync_route_ai_proxy(session, model_route, additive=False)
             await distribute_models_to_user(session, model_route, event)
 
     async def _sync_route_ai_proxy(
-        self, session: AsyncSession, model_route: ModelRoute
+        self, session: AsyncSession, model_route: ModelRoute, *, additive: bool
     ) -> None:
         """Write every referenced deployment's provider rule before the ingress.
 
@@ -9632,6 +9679,10 @@ class ModelRouteController:
         ingress that exposes the services. Awaiting the rule here makes the
         ordering a completion guarantee: a reconcile that adds a service cannot
         write the ingress before that service's provider rule exists.
+
+        The pre-ingress pass is additive so it cannot strip a service the
+        current ingress still routes to; the pass after the ingress is the
+        exact-service prune.
         """
         targets = await ModelRouteTarget.all_by_field(
             session, "route_id", model_route.id
@@ -9649,4 +9700,5 @@ class ModelRouteController:
                 session=session,
                 extensions_api=self._higress_extension_api,
                 model_id=model_id,
+                additive=additive,
             )

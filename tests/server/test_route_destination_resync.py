@@ -161,15 +161,19 @@ async def test_route_ai_proxy_sync_covers_live_target_models():
         ),
         patch("gpustack.server.controllers.sync_model_ai_proxy", sync),
     ):
-        await controller._sync_route_ai_proxy(None, ModelRoute(id=1, name="r"))
+        await controller._sync_route_ai_proxy(
+            None, ModelRoute(id=1, name="r"), additive=True
+        )
 
     assert [call.kwargs["model_id"] for call in sync.await_args_list] == [5, 6]
+    assert all(call.kwargs["additive"] is True for call in sync.await_args_list)
 
 
 @pytest.mark.asyncio
-async def test_route_reconcile_writes_ai_proxy_before_the_ingress():
+async def test_route_reconcile_writes_then_prunes_ai_proxy():
     """The route controller owns the ingress that exposes a service, so it
-    awaits the provider rule before calling the gateway writer."""
+    awaits the additive provider rule before calling the gateway writer, then
+    prunes services the new ingress no longer names."""
     controller = ModelRouteController.__new__(ModelRouteController)
     controller._disable_gateway = False
     controller._config = object()
@@ -188,8 +192,8 @@ async def test_route_reconcile_writes_ai_proxy_before_the_ingress():
     async def fake_sync_targets(session, event):
         return False
 
-    async def fake_ai_proxy(session, route):
-        order.append("ai_proxy")
+    async def fake_ai_proxy(session, route, *, additive):
+        order.append(("ai_proxy", additive))
 
     async def fake_gateway(**kwargs):
         order.append("gateway")
@@ -203,7 +207,9 @@ async def test_route_reconcile_writes_ai_proxy_before_the_ingress():
             controller, "_sync_targets", AsyncMock(side_effect=fake_sync_targets)
         ),
         patch.object(
-            controller, "_sync_route_ai_proxy", AsyncMock(side_effect=fake_ai_proxy)
+            controller,
+            "_sync_route_ai_proxy",
+            AsyncMock(side_effect=fake_ai_proxy),
         ),
         patch(
             "gpustack.server.controllers.sync_gateway",
@@ -218,7 +224,7 @@ async def test_route_reconcile_writes_ai_proxy_before_the_ingress():
             Event(type=EventType.UPDATED, data=ModelRoute(id=1, name="r"))
         )
 
-    assert order == ["ai_proxy", "gateway"]
+    assert order == [("ai_proxy", True), "gateway", ("ai_proxy", False)]
 
 
 class _NullSession:

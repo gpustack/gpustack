@@ -424,6 +424,86 @@ def test_reconcile_replaces_stale_rules_of_the_same_provider():
     assert _rule_keys(result) == [("gpustack-model-5", (), ("model-5-1.static",))]
 
 
+def test_additive_reconcile_keeps_services_the_ingress_still_routes():
+    """A pre-ingress write must not remove a service the current ingress can
+    still reach: the old rule's services merge into the fresh one, and the
+    exact pass after the ingress withdraws them."""
+    live = _spec(
+        providers=[ai_proxy_model_provider_config("gpustack-model-5", ["token"])],
+        match_rules=[
+            _service_rule(
+                "gpustack-model-5",
+                ["model-5-1.static", "model-5-2.static"],
+            )
+        ],
+    )
+    providers, rules = model_ai_proxy_plugin_spec(
+        [
+            ModelAIProxyGroup(
+                model_id=5, api_tokens=["token"], service_names={"model-5-1.static"}
+            )
+        ]
+    )
+
+    result = ai_proxy_diff_spec(
+        live,
+        expected_providers=providers,
+        expected_match_rules=rules,
+        owned_provider_ids={"gpustack-model-5"},
+        additive_provider_ids={"gpustack-model-5"},
+    )
+
+    assert _rule_keys(result) == [
+        ("gpustack-model-5", (), ("model-5-1.static", "model-5-2.static"))
+    ]
+
+
+def test_exact_reconcile_prunes_withdrawn_services():
+    live = _spec(
+        providers=[ai_proxy_model_provider_config("gpustack-model-5", ["token"])],
+        match_rules=[
+            _service_rule(
+                "gpustack-model-5",
+                ["model-5-1.static", "model-5-2.static"],
+            )
+        ],
+    )
+    providers, rules = model_ai_proxy_plugin_spec(
+        [
+            ModelAIProxyGroup(
+                model_id=5, api_tokens=["token"], service_names={"model-5-1.static"}
+            )
+        ]
+    )
+
+    result = ai_proxy_diff_spec(
+        live,
+        expected_providers=providers,
+        expected_match_rules=rules,
+        owned_provider_ids={"gpustack-model-5"},
+    )
+
+    assert _rule_keys(result) == [("gpustack-model-5", (), ("model-5-1.static",))]
+
+
+def test_additive_reconcile_still_removes_a_rule_with_no_reference():
+    live = _spec(
+        providers=[ai_proxy_model_provider_config("gpustack-model-5", ["token"])],
+        match_rules=[_service_rule("gpustack-model-5", ["model-5-1.static"])],
+    )
+
+    result = ai_proxy_diff_spec(
+        live,
+        expected_providers=[],
+        expected_match_rules=[],
+        owned_provider_ids={"gpustack-model-5"},
+        additive_provider_ids={"gpustack-model-5"},
+    )
+
+    assert _rule_keys(result) == []
+    assert _provider_ids(result) == []
+
+
 def test_route_removal_retires_only_the_legacy_per_route_entry():
     live = _spec(
         providers=[
