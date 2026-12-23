@@ -89,6 +89,43 @@ def test_omni_stage_devices_determine_count_and_strategy(config, card, count):
         )
 
 
+@pytest.mark.parametrize("flag", ["--deploy-config", "--deploy_config"])
+def test_bundled_omni_devices_must_be_on_one_worker(profile, flag):
+    entry = {
+        "backend": "vLLM",
+        "hardware": ["ascend_910c"],
+        "gpu_count": 1,
+        "worker_count": 4,
+        "backend_parameters": ["--omni", f"{flag}=glm_image.yaml"],
+    }
+    with pytest.raises(ValueError, match="single worker"):
+        _build_profiles(profile, [entry])
+
+
+def test_omni_without_bundled_devices_uses_parallelism(profile):
+    entry = {
+        "backend": "vLLM",
+        "hardware": ["h100"],
+        "gpu_count": 2,
+        "worker_count": 2,
+        "backend_parameters": ["--omni", "--tp=4"],
+    }
+    (variant,) = _build_profiles(profile, [entry]).variants
+    assert variant.strategy == "multi_node_tp"
+
+
+def test_omni_worker_limit_applies_to_effective_role_parameters(profile):
+    entry = _disaggregated(mode="vllm-ascend-mooncake")
+    entry.update(hardware=["ascend_910c"], backend_parameters=["--omni"])
+    for role in entry["disaggregation"]["roles"]:
+        role.update(
+            worker_count=4,
+            backend_parameters=["--deploy-config=glm_image.yaml", "--tp=4"],
+        )
+    with pytest.raises(ValueError, match="single worker"):
+        _build_profiles(profile, [entry])
+
+
 def check_omni_runner(variant, version):
     from gpustack_runner import list_runners
     from gpustack_runtime.detector import ManufacturerEnum, manufacturer_to_backend
@@ -578,6 +615,52 @@ def test_invalid_managed_role_fails_the_build(profile, change, reason):
 
 
 @pytest.mark.parametrize(
+    "flag",
+    [
+        "--ec-transfer-config={}",
+        "--ec_transfer_config.ec_role=ec_producer",
+        "--encoder-bootstrap-port=5011",
+        "--encoder-transfer-backend=zmq_to_scheduler",
+        "--encoder-only",
+        "--language-only",
+        "--prometheus-host=127.0.0.1",
+        "--prometheus-port=9090",
+        "--prefill=http://worker:8000",
+        "--decode=http://worker:8001",
+        "--encoder=http://worker:8002",
+        "--epd-config={}",
+        "--worker-urls=http://worker:8000",
+    ],
+)
+def test_managed_group_owns_connection_flags(flag):
+    entry = _disaggregated("epd")
+    with pytest.raises(ValueError, match="connection settings"):
+        importer.MaintainedProfile(**entry, backend_parameters=[flag])
+
+
+@pytest.mark.parametrize("name", ["HCCL_IF_IP", "ASCEND_RT_VISIBLE_DEVICES"])
+def test_ascend_connection_env_is_cluster_specific(profile, name):
+    entry = _disaggregated(mode="vllm-ascend-mooncake")
+    entry["hardware"] = ["ascend_910c"]
+    entry["disaggregation"]["roles"][0]["env"] = {name: "0"}
+    with pytest.raises(ValueError, match="connection settings"):
+        _build_profiles(profile, [entry])
+
+
+def test_managed_group_keeps_engine_and_router_tuning(profile):
+    entry = _disaggregated(mode="vllm-ascend-mooncake")
+    entry.update(hardware=["ascend_910c"], env={"HCCL_BUFFSIZE": "512"})
+    entry["disaggregation"]["roles"].append(
+        {"name": "router", "backend_parameters": ["--prefill-policy=cache_aware"]}
+    )
+    (variant,) = _build_profiles(profile, [entry]).variants
+    assert variant.env == {"HCCL_BUFFSIZE": "512"}
+    assert variant.disaggregation.router.backend_parameters == [
+        "--prefill-policy=cache_aware"
+    ]
+
+
+@pytest.mark.parametrize(
     "override,reason",
     [
         ({"worker_count": 3}, "worker_count"),
@@ -609,6 +692,66 @@ def test_invalid_group_fails_the_build(profile, override, reason):
 )
 def test_effective_parallel_degrees_use_the_last_alias(backend, flags, expected):
     assert importer.required_gpus(backend, flags) == expected
+
+
+@pytest.mark.parametrize(
+    "backend,params,strategy",
+    [
+        (
+            "SGLang",
+            ["--tp_size=4", "--dp_size=2", "--enable_dp_attention"],
+            "single_node_tp_dpa",
+        ),
+        (
+            "vLLM",
+            ["--tensor_parallel_size=4", "--enable_expert_parallel"],
+            "single_node_tp_ep",
+        ),
+    ],
+)
+def test_parallel_aliases_match_published_launch(profile, backend, params, strategy):
+    assert importer.required_gpus(backend, params) == 4
+    assert importer.maintained_strategy(backend, params)["strategy"] == strategy
+    tuning = '--custom_option={"key_name":"some_value"}'
+    entry = {
+        "backend": backend,
+        "hardware": ["h100"],
+        "gpu_count": 4,
+        "backend_parameters": [*params, tuning],
+    }
+    (variant,) = _build_profiles(profile, [entry]).variants
+    assert variant.strategy == strategy
+    assert variant.backend_parameters == [p.replace("_", "-") for p in params] + [
+        tuning
+    ]
+
+
+@pytest.mark.parametrize(
+    "backend,flag",
+    [("SGLang", "--enable_dp_attention=false"), ("vLLM", "--enable-expert-parallel=0")],
+)
+def test_parallel_switches_cannot_take_values(backend, flag):
+    with pytest.raises(ValueError, match="without a value"):
+        importer.MaintainedProfile(
+            backend=backend, hardware=["h100"], gpu_count=1, backend_parameters=[flag]
+        )
+
+
+def test_role_parallel_aliases_use_the_same_spelling_as_shared_flags(profile):
+    from gpustack.utils.model_instance_workers import sglang_parallelism
+
+    entry = _disaggregated(mode="sglang-mooncake")
+    entry.update(backend="SGLang", backend_parameters=["--tp_size=4"])
+    for role in entry["disaggregation"]["roles"]:
+        role.update(
+            gpu_count=4, backend_parameters=["--dp_size=2", "--enable_dp_attention"]
+        )
+    (variant,) = _build_profiles(profile, [entry]).variants
+    assert variant.backend_parameters == ["--tp-size=4"]
+    for role in variant.disaggregation.members:
+        assert role.backend_parameters == ["--dp-size=2", "--enable-dp-attention"]
+        args = variant.backend_parameters + role.backend_parameters
+        assert sglang_parallelism(args) == (2, 1, True)
 
 
 def test_shadowed_profile_still_requires_a_valid_role_set(profile):

@@ -250,6 +250,10 @@ config. For multi-stage models, check device assignments before adding
 parallelism flags. Several stages can share a single device. If the stages
 use different devices, name the bundled file with `--deploy-config` so the
 build can check the card count against the scheduler's platform settings.
+Bundled deploy configs use device indices local to one worker. Keep
+`worker_count: 1` for each such launch and set `gpu_count` to the number
+of cards its stages use on that worker.
+
 PPU Omni launches require the HGGC 13.0 vLLM 0.33.0 image with the Omni
 package. Pull the refreshed image on workers that cached the same tag
 without Omni.

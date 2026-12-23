@@ -626,6 +626,15 @@ _ENGINE_PARALLEL_FLAGS = {
         "--expert-parallel-size": "ep",
     },
 }
+_PARALLEL_SWITCH = {
+    "SGLang": "--enable-dp-attention",
+    "vLLM": "--enable-expert-parallel",
+}
+
+
+def _parallel_switch_enabled(backend: str, params: List[str]) -> bool:
+    switch = _PARALLEL_SWITCH[backend]
+    return any(p.replace("_", "-") == switch for p in params if "=" not in p)
 
 
 def _parallel_sizes(backend: str, params: List[str]) -> Dict[str, int]:
@@ -645,7 +654,7 @@ def _parallel_sizes(backend: str, params: List[str]) -> Dict[str, int]:
     if (
         backend == "SGLang"
         and not explicit_attention
-        and "--enable-dp-attention" in params
+        and _parallel_switch_enabled(backend, params)
     ):
         sizes["dpa"] = sizes.pop("dp")
     return sizes
@@ -679,7 +688,7 @@ def maintained_strategy(
             return {"strategy": "multi_stage", "strategy_label": "Multi-stage"}
         return {"strategy": "single_gpu", "strategy_label": "Single GPU"}
     # vLLM enables expert parallelism without specifying a separate degree.
-    if backend == "vLLM" and "--enable-expert-parallel" in params:
+    if backend == "vLLM" and _parallel_switch_enabled(backend, params):
         axes.append("ep")
     layout = MULTI_NODE if worker_count > 1 else SINGLE_NODE
     label = " + ".join(_PARALLEL_LABELS[axis] for axis in axes)
@@ -2622,20 +2631,51 @@ def hardware_key(hardware: Dict[str, Any]) -> tuple:
     )
 
 
+# Managed groups get role identities, peer addresses and local device bindings
+# from the target cluster. Policy and performance settings remain tunable.
+_MANAGED_PD_FLAGS = PD_FLAGS | {
+    "--kv-connector",
+    "--pd-disaggregation",
+    "--vllm-pd-disaggregation",
+    "--ec-transfer-config",
+    "--encoder-bootstrap-port",
+    "--encoder-transfer-backend",
+    "--encoder-only",
+    "--language-only",
+    "--prometheus-host",
+    "--prometheus-port",
+    "--prefill",
+    "--decode",
+    "--encoder",
+    "--epd-config",
+    "--worker-urls",
+}
+_MANAGED_PD_ENV = PD_ENV | {"HCCL_IF_IP", "ASCEND_RT_VISIBLE_DEVICES"}
+
+
 def _check_launch_settings(
     backend: str, params: List[str], env: Dict[str, str], *, disaggregated: bool
-) -> None:
+) -> List[str]:
+    """Validate portable settings and publish known flags in their runtime spelling."""
     flags = set()
+    normalized = []
     for param in params:
-        name, _, value = param.partition("=")
+        name, sep, value = param.partition("=")
         if not re.fullmatch(r"--[\w.-]+", name):
             raise ValueError("use --flag or --flag=value")
         flag = name.replace("_", "-")
         flags.add(flag)
-        if flag in _ENGINE_PARALLEL_FLAGS[backend] and not re.fullmatch(
-            r"[1-9][0-9]*", value
-        ):
-            raise ValueError(f"{flag} requires a positive integer")
+        if flag in _ENGINE_PARALLEL_FLAGS[backend]:
+            if not re.fullmatch(r"[1-9][0-9]*", value):
+                raise ValueError(f"{flag} requires a positive integer")
+            name = flag
+        elif flag == _PARALLEL_SWITCH[backend]:
+            if sep:
+                raise ValueError(f"{flag} is a flag without a value")
+            name = flag
+        elif backend == "vLLM" and flag == "--deploy-config":
+            name = flag
+        normalized.append(name + sep + value)
     if flags.intersection(PLATFORM_FLAGS[backend]):
         raise ValueError("GPUStack sets the deployment flags")
     if public_env(env) != env:
@@ -2645,16 +2685,15 @@ def _check_launch_settings(
     if references_external_repo(params):
         raise ValueError("a maintained profile cannot add another checkpoint")
     if disaggregated and (
-        flags.intersection(
-            PD_FLAGS
-            | {"--kv-connector", "--pd-disaggregation", "--vllm-pd-disaggregation"}
+        any(
+            f.partition(".")[0] in _MANAGED_PD_FLAGS
+            or f.startswith("--disaggregation-")
+            for f in flags
         )
-        or any(
-            f.startswith(("--disaggregation-", "--kv-transfer-config.")) for f in flags
-        )
-        or set(env).intersection(PD_ENV)
+        or set(env).intersection(_MANAGED_PD_ENV)
     ):
         raise ValueError("GPUStack sets the disaggregation connection settings")
+    return normalized
 
 
 class MaintainedProfile(BaseModel):
@@ -2738,7 +2777,7 @@ class MaintainedProfile(BaseModel):
         if self.backend_version is not None and not SpecifierSet(self.backend_version):
             raise ValueError("specify a backend version")
         pd = self.disaggregation
-        _check_launch_settings(
+        self.backend_parameters = _check_launch_settings(
             self.backend,
             self.backend_parameters,
             self.env,
@@ -2746,7 +2785,7 @@ class MaintainedProfile(BaseModel):
         )
         if pd:
             for role in pd.roles:
-                _check_launch_settings(
+                role.backend_parameters = _check_launch_settings(
                     self.backend, role.backend_parameters, role.env, disaggregated=True
                 )
         self.layout()
@@ -3250,40 +3289,56 @@ def _maintained_variant(
     return variant
 
 
+def _launch_gpu_count(
+    backend: str, params: List[str], env: Dict[str, str], workers: int, entry: dict
+) -> int:
+    count = required_gpus(backend, params)
+    if "--omni" not in params or not any(
+        flag_name(p) == "--deploy-config" for p in params
+    ):
+        return count
+
+    # Bundled stage devices are logical GPU slots local to one worker.
+    if workers != 1:
+        raise ValueError("a bundled Omni deploy config requires a single worker")
+    from gpustack.policies.omni_profiles import (
+        resolve_omni_memory_plan,
+        resolve_omni_platform,
+    )
+
+    # Stage device assignments can span cards without tensor parallelism.
+    plan = resolve_omni_memory_plan(
+        SimpleNamespace(env=env, categories=[]),
+        profile=None,
+        platform=resolve_omni_platform(SimpleNamespace(vendor=entry["vendor"])),
+        declared_arguments=params,
+    )
+    if not plan.has_explicit_topology:
+        raise ValueError("use a bundled Omni deploy config with known devices")
+    if count > 1 and count != plan.required_gpus:
+        raise ValueError("parallelism flags conflict with the Omni deploy config")
+    return plan.required_gpus
+
+
 def _validate_gpu_count(profile: MaintainedProfile, entry: dict) -> None:
     """Check the launch topology for the target accelerator."""
     params = profile.backend_parameters
     if pd := profile.disaggregation:
         for role in pd.members:
-            effective = params + role.backend_parameters
-            if (
-                required_gpus(profile.backend, effective)
-                != role.gpu_count * role.worker_count
-            ):
+            count = _launch_gpu_count(
+                profile.backend,
+                params + role.backend_parameters,
+                {**profile.env, **role.env},
+                role.worker_count,
+                entry,
+            )
+            if count != role.gpu_count * role.worker_count:
                 raise ValueError(
                     f"{role.name}: gpu_count * worker_count must match parallelism per replica"
                 )
         return
-    count = required_gpus(profile.backend, params)
-    if "--omni" in params and any(p.startswith("--deploy-config=") for p in params):
-        from gpustack.policies.omni_profiles import (
-            resolve_omni_memory_plan,
-            resolve_omni_platform,
-        )
-
-        # Stage device assignments can span cards without tensor parallelism.
-        plan = resolve_omni_memory_plan(
-            SimpleNamespace(env=profile.env, categories=[]),
-            profile=None,
-            platform=resolve_omni_platform(SimpleNamespace(vendor=entry["vendor"])),
-            declared_arguments=params,
-        )
-        if not plan.has_explicit_topology:
-            raise ValueError("use a bundled Omni deploy config with known devices")
-        if count > 1 and count != plan.required_gpus:
-            raise ValueError("parallelism flags conflict with the Omni deploy config")
-        count = plan.required_gpus
     cards, workers = profile.layout()
+    count = _launch_gpu_count(profile.backend, params, profile.env, workers, entry)
     if count != cards * workers:
         raise ValueError("gpu_count must match the launch topology")
 
