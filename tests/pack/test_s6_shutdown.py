@@ -2,10 +2,16 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 
 import pytest
 
 from gpustack.usage_ingest import _SHUTDOWN_BUDGET_SECONDS
+
+_UNIX_ONLY = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="s6-overlay shell tests require a Unix-like environment with bash",
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 S6_RC_DIR = REPO_ROOT / "pack" / "rootfs" / "etc" / "s6-overlay" / "s6-rc.d"
@@ -128,6 +134,7 @@ def _run_base_sh_handler(
     return result, recorded_exit_code, halt_marker.exists()
 
 
+@_UNIX_ONLY
 @pytest.mark.parametrize(
     (
         "wanted_up",
@@ -205,6 +212,7 @@ def test_handle_service_exit(
         assert expected_stderr in result.stderr
 
 
+@_UNIX_ONLY
 @pytest.mark.parametrize(
     ("exit_code", "exit_signal", "expected_stderr"),
     [
