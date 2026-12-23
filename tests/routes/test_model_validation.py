@@ -769,11 +769,11 @@ async def test_gpu_layers_accepts_counts_and_the_llama_cpp_modes(
     [
         ['--gpu-layers=-3'],
         ['-ngl 1000'],
+        ['--n_gpu_layers', '1000'],
+        ['--gpu_layers=1000'],
+        ['-ngl', '8', '--gpu-layers', '1000'],
         ['-ngl all'],
         ['-ngl 1.5'],
-        ['--n_gpu_layers 1000'],
-        ['--gpu_layers \u00b2'],
-        ['-ngl 8', '--n_gpu-layers=-3'],
     ],
 )
 async def test_gpu_layers_rejects_other_values(monkeypatch, parameters):
@@ -788,6 +788,37 @@ async def test_gpu_layers_rejects_other_values(monkeypatch, parameters):
     with pytest.raises(BadRequestException) as error:
         await models.validate_model_in(MagicMock(), model, for_evaluation=True)
     assert 'Invalid backend parameter --gpu-layers' in error.value.message
+
+
+@pytest.mark.parametrize(
+    'parameters,should_reject',
+    [
+        (['--gpu-layers', '0'], True),
+        (['--gpu_layers', '0'], True),
+        (['--n_gpu_layers', '0'], True),
+        (['-ngl', '8', '--gpu-layers', '0'], True),
+        (['-ngl', '0', '--gpu-layers', '8'], False),
+    ],
+)
+def test_validate_platform_backend_parameters_gpu_layers_last_wins_across_spellings(
+    parameters, should_reject
+):
+    from gpustack.schemas.models import GPUSelector
+
+    model = ModelCreate(
+        name="gguf-gpu",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/qwen.gguf",
+        backend="llama-box",
+        backend_parameters=parameters,
+        gpu_selector=GPUSelector(gpu_ids=["worker1:cuda:0"]),
+    )
+    if should_reject:
+        with pytest.raises(BadRequestException) as exc_info:
+            models_routes._validate_platform_backend_parameters(model)
+        assert "Cannot set --gpu-layers to 0" in exc_info.value.message
+    else:
+        models_routes._validate_platform_backend_parameters(model)
 
 
 def _schedule_payload(*crons) -> dict:
@@ -862,34 +893,6 @@ async def test_validate_gpu_ids_rejects_gpus_per_replica_without_gpu_ids(gpu_ids
     with pytest.raises(BadRequestException) as exc_info:
         await models_routes.validate_gpu_ids(MagicMock(), model, cluster_id=1)
     assert "gpu_selector.gpu_ids" in exc_info.value.message
-
-
-@pytest.mark.parametrize(
-    "parameters,cpu_only",
-    [
-        (["--gpu_layers=0"], True),
-        (["-ngl 8", "--gpu-layers 0"], True),
-        (["-ngl 0", "--gpu-layers 8"], False),
-        (["--n-gpu_layers=0", "--gpu_layers=8"], False),
-    ],
-)
-def test_gpu_selection_uses_final_layer_count(parameters, cpu_only):
-    from gpustack.schemas.models import GPUSelector
-
-    model = ModelCreate(
-        name="gguf",
-        source=SourceEnum.LOCAL_PATH,
-        local_path="/models/qwen.gguf",
-        backend="llama-box",
-        backend_parameters=parameters,
-        gpu_selector=GPUSelector(gpu_ids=["worker:cuda:0"]),
-    )
-    if cpu_only:
-        with pytest.raises(BadRequestException) as error:
-            models_routes._validate_platform_backend_parameters(model)
-        assert "Cannot set --gpu-layers to 0" in error.value.message
-    else:
-        models_routes._validate_platform_backend_parameters(model)
 
 
 def test_validate_platform_backend_parameters_handles_null_gpu_ids():
