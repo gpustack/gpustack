@@ -29,7 +29,6 @@ from typing import Any, Dict, List, Optional, Tuple
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from gpustack import envs
-from gpustack.api.auth import GATEWAY_MCP_SERVER_HEADER
 from gpustack.api.auth import GATEWAY_AUTH_TOKEN_HEADER
 from gpustack.config.config import Config
 from gpustack.gateway.client import (
@@ -379,10 +378,13 @@ def ext_auth_default_config(
                     # nothing and does not depend on plugin behavior.
                     {"exact": AUTH_CACHE_HEADER},
                     {"exact": GATEWAY_AUTH_TOKEN_HEADER},
-                    # MCP: /token-auth resolves the server by this id rather
-                    # than by parsing the request path. Written at the route
-                    # layer, so it is authoritative by the time it is read.
-                    {"exact": GATEWAY_MCP_SERVER_HEADER},
+                    # No MCP server header on purpose. /token-auth reads the
+                    # server off x-original-uri / x-forwarded-uri, which the
+                    # plugin sets from the request path after the client's
+                    # headers are copied. The ingress used to name the server
+                    # in a route-layer header instead, but Envoy applies route
+                    # mutations in the router filter, after this plugin runs,
+                    # so the server saw the client's copy.
                 ],
                 # The asserted-identity headers are absent on purpose: their
                 # values are computed per request from what the plugin resolved,

@@ -97,11 +97,6 @@ GATEWAY_REQUEST_PRIORITY_HEADER = "X-GPUStack-Request-Priority"
 # fresh from source.address on every authorization call, overwriting any
 # client-supplied copy, so it names the connection the client is actually on.
 GATEWAY_DOWNSTREAM_CONN_HEADER = "X-GPUStack-Downstream-Conn"
-# Which MCP server an authorization call is about. The MCP ingress writes it
-# at the route layer (request-header-control-update), so a client-supplied
-# value is overwritten rather than trusted; /token-auth reads it to find the
-# server row without parsing the request path.
-GATEWAY_MCP_SERVER_HEADER = "x-gpustack-mcp-server"
 basic_auth = HTTPBasic(auto_error=False)
 bearer_auth = HTTPBearer(auto_error=False)
 api_key_header_auth = APIKeyHeader(name="X-API-Key", auto_error=False)

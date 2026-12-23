@@ -107,10 +107,9 @@ def test_the_ingress_routes_the_public_path_by_prefix():
     assert annotations["higress.io/mcp-server-match-rule-value"] == "/mcp/default/docs"
     assert annotations["higress.io/mcp-server-upstream-type"] == "streamable"
     assert annotations["higress.io/destination"] == "mcp-server-7.dns:443"
-    assert (
-        annotations["higress.io/request-header-control-update"]
-        == "x-gpustack-mcp-server 7"
-    )
+    # /token-auth authorizes the path the plugin derives, so the server id
+    # does not travel in a header -- and never reaches the external upstream.
+    assert "higress.io/request-header-control-update" not in annotations
     assert annotations["higress.io/upstream-vhost"] == "mcp.example.com"
     # A Streamable server's own path is whatever its endpoint URL names.
     assert annotations["higress.io/rewrite-target"] == "/mcp"

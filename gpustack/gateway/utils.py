@@ -1285,9 +1285,11 @@ def generate_mcp_server_ingress(
 
     Higress matches an MCP route by path (its ``McpServer`` model has no
     header routing), and the public path is globally unique per server, so a
-    single ``PathPrefix`` is both necessary and sufficient. The header the
-    authorization server reads is written here, at the route layer, so a
-    client-supplied copy is overwritten rather than trusted.
+    single ``PathPrefix`` is both necessary and sufficient. That path is also
+    what ``/token-auth`` authorizes: the gateway plugin derives it from the
+    request before ext-auth runs, so no server id needs to travel in a header
+    -- a route-layer write would only reach the upstream, and would hand an
+    internal id to the external MCP server.
     """
     transport_value = "sse" if server.transport == "sse" else "streamable"
     if transport_value == "sse":
@@ -1306,10 +1308,6 @@ def generate_mcp_server_ingress(
         "higress.io/mcp-server-match-rule-value": public_path,
         "higress.io/mcp-server-upstream-type": transport_value,
         "higress.io/destination": registry.get_service_name_with_port(),
-        # Set semantics: whatever the client sent under this name is replaced.
-        "higress.io/request-header-control-update": (
-            f"x-gpustack-mcp-server {server.id}"
-        ),
         "higress.io/ignore-path-case": "false",
         **(tls_protocol_annotations or {}),
     }
