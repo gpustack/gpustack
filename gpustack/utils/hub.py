@@ -501,6 +501,13 @@ def read_repo_file_content(  # noqa: C901
         return None
 
 
+# Files the transformers Trainer saves beside the weights to resume training.
+# https://github.com/huggingface/transformers/blob/main/src/transformers/trainer.py
+_TRAINING_STATE_FILE_PATTERN = re.compile(
+    r"training_args\.bin|optimizer\.(pt|bin)|(scheduler|scaler)\.pt|rng_state(_\d+)?\.pth"
+)
+
+
 def sum_weight_file_sizes(files: Iterable[Tuple[str, int]]) -> int:
     """
     Sum the sizes of the weight files that hold one copy of the model weights.
@@ -513,6 +520,9 @@ def sum_weight_file_sizes(files: Iterable[Tuple[str, int]]) -> int:
       are any, and is the only copy in Mistral-format repositories. Examples:
       https://huggingface.co/mistralai/Voxtral-Small-24B-2507 (duplicate),
       https://huggingface.co/mistralai/Pixtral-12B-2409 (only copy)
+    - optimizer.pt and the other files a training checkpoint keeps for resuming are
+      not weights. Engines skip them, and optimizer.pt alone is often larger than
+      the model.
 
     Args:
         files: The (file name, size) pairs of one directory.
@@ -523,6 +533,7 @@ def sum_weight_file_sizes(files: Iterable[Tuple[str, int]]) -> int:
         name: size
         for name, size in files
         if name.endswith((".safetensors", ".bin", ".pt", ".pth"))
+        and not _TRAINING_STATE_FILE_PATTERN.fullmatch(name)
     }
     has_other_safetensors = any(
         name.endswith(".safetensors") and name != "consolidated.safetensors"

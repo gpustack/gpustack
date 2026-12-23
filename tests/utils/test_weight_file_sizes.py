@@ -59,6 +59,29 @@ WEIGHT_FILE_CASES = [
         70,
         id="pt-beside-safetensors-still-counts",
     ),
+    pytest.param(
+        {
+            "model.safetensors": 100,
+            "optimizer.pt": 200,
+            "rng_state.pth": 1,
+            "scaler.pt": 1,
+            "scheduler.pt": 1,
+            "training_args.bin": 1,
+        },
+        100,
+        id="training-checkpoint-counts-only-the-weights",
+    ),
+    pytest.param(
+        {
+            "pytorch_model.bin": 100,
+            "optimizer.bin": 200,
+            "rng_state_0.pth": 1,
+            "rng_state_1.pth": 1,
+            "training_args.bin": 1,
+        },
+        100,
+        id="bin-training-checkpoint-counts-only-the-weights",
+    ),
 ]
 
 
