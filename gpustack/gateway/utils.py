@@ -117,6 +117,8 @@ MCP_BRIDGE_KIND = "McpBridge"
 WASM_PLUGIN_KIND = "WasmPlugin"
 model_ingress_prefix = "ai-route-model-"
 model_route_ingress_prefix = "ai-route-route-"
+# Prefix of the EnvoyFilter an LB route carries, ahead of its ingress name.
+lb_envoy_filter_prefix = "gpustack-lb-"
 provider_id_prefix = "provider-"
 model_id_prefix = "model-"
 # AI proxy provider id prefix for self-hosted deployments. One provider per
@@ -2571,10 +2573,10 @@ async def cleanup_fallback_filters(
                 name=name, namespace=namespace
             )
             logger.info(
-                f"Deleted {reason} fallback filter {name} in namespace {namespace}."
+                f"Deleted {reason} EnvoyFilter {name} in namespace {namespace}."
             )
     except Exception as e:
-        logger.error(f"Error cleaning up {reason} fallback filters: {e}")
+        logger.error(f"Error cleaning up {reason} EnvoyFilters: {e}")
 
 
 async def cleanup_orphaned_fallback_filters(
@@ -2584,10 +2586,11 @@ async def cleanup_orphaned_fallback_filters(
     networking_istio_api: Optional[NetworkingIstioIoV1Alpha3Api] = None,
     k8s_config: Optional[k8s_client.Configuration] = None,
 ):
-    """Prune the route fallback filters no live route owns.
+    """Prune the route fallback and LB filters no live route owns.
 
-    The filters belong in the gateway namespace, the only one where they
-    apply to the gateway workload, so any found in a separate resource
+    ``expected_names`` are the ingress names of the live routes. The filters
+    belong in the gateway namespace, the only one where they apply to the
+    gateway workload, so any fallback filter found in a separate resource
     namespace is an orphan whatever its name.
     """
     expected_by_namespace = {gateway_namespace: expected_names}
@@ -2602,6 +2605,14 @@ async def cleanup_orphaned_fallback_filters(
             networking_istio_api=networking_istio_api,
             k8s_config=k8s_config,
         )
+    await cleanup_fallback_filters(
+        namespace=gateway_namespace,
+        expected_names=[f"{lb_envoy_filter_prefix}{name}" for name in expected_names],
+        cleanup_prefix=f"{lb_envoy_filter_prefix}{model_route_ingress_prefix}",
+        reason="orphaned",
+        networking_istio_api=networking_istio_api,
+        k8s_config=k8s_config,
+    )
 
 
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
