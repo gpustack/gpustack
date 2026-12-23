@@ -82,11 +82,13 @@ from gpustack.utils.recipes import (
     MAINTAINED_RECIPE_SOURCE,
     MODELSLIM,
     MODELSLIM_DESCRIPTION,
+    checkpoint_aliases,
     declares_quantization,
     external_repo_parameters,
     external_repos,
     model_fingerprint,
     names_repo,
+    quantization_bases,
     quantization_key,
     split_speculative,
 )
@@ -184,48 +186,81 @@ class RecipeIndex:
         modelscope = bool(catalog) and only_modelscope([m for m, _, _ in catalog])
         if modelscope:
             upstream = [r for r in map(on_modelscope, upstream) if r is not None]
-        by_repo: Dict[str, List[Recipe]] = {}
-        for recipe in upstream:
-            for repo in recipe_repos(recipe):
-                by_repo.setdefault(repo, []).append(recipe)
-        by_name = {model_key(recipe.name): recipe for recipe in upstream}
-
-        joined: Set[str] = set()
-        for model_set, source_type, source_name in catalog:
-            # A skipped card must not claim any upstream checkpoints.
-            rid = recipe_id(model_set.name)
-            if index._id_taken(rid, model_set.name):
-                continue
-            recipe = catalog_recipe(model_set, source_type, source_name)
-            all_specs = len(recipe.variants) == len(model_set.specs)
-            # A set of ModelScope ids among Hugging Face ones deploys the
-            # upstream recipes from ModelScope too.
-            from_modelscope = not modelscope and only_modelscope([model_set])
-            for candidate in _set_upstream(model_set, by_repo, by_name):
-                if candidate.name in joined:
-                    continue
-                joined.add(candidate.name)
-                if from_modelscope:
-                    candidate = on_modelscope(candidate)
-                if candidate is not None:
-                    join_upstream(recipe, candidate)
-            index._add_catalog_recipe(rid, recipe, all_specs)
-
-        for recipe in sorted(
-            (r for r in upstream if r.name not in joined),
-            key=lambda r: (r.model_created_at or r.first_synced_at or date.min, r.name),
-            reverse=True,
-        ):
-            index._add_standalone_recipe(recipe)
+        index._join_catalog(upstream, catalog, modelscope)
         for recipe in index.recipes.values():
             recipe._catalog_on_modelscope = modelscope
         return index
 
-    def _add_standalone_recipe(self, recipe: Recipe) -> None:
+    def _join_catalog(
+        self,
+        upstream: List[Recipe],
+        catalog: List[Tuple[ModelSet, SourceTypeEnum, str]],
+        modelscope: bool,
+    ) -> None:
+        # A card can declare several checkpoints. Reserve exact matches before
+        # assigning quantizations, independently of the catalog display order.
+        owners: Dict[str, str] = {}
+        cards = {}
+        for model_set, source_type, source_name in catalog:
+            rid = recipe_id(model_set.name)
+            if self._id_taken(rid, model_set.name):
+                continue
+            if rid in cards:
+                logger.warning(
+                    "Skipping recipe %s because %s already uses ID %s",
+                    model_set.name,
+                    cards[rid][0].name,
+                    rid,
+                )
+                continue
+            cards[rid] = (model_set, source_type, source_name)
+            for repo in _set_repos(model_set):
+                owners.setdefault(model_key(repo), rid)
+
+        assigned: Dict[str, List[Recipe]] = {}
+        remaining: Dict[str, Tuple[Recipe, bool]] = {}
+        for recipe in upstream:
+            reserved = recipe_id(recipe.name) in cards
+            for rid, part, publish in _partition_recipe(recipe, owners, reserved):
+                if rid:
+                    assigned.setdefault(rid, []).append(part)
+                    continue
+                # A split-off checkpoint may also have a document of its own.
+                key = model_key(part.name)
+                if key in remaining:
+                    other, has_card = remaining[key]
+                    if has_card:
+                        part, other = other, part
+                    part = part.model_copy(deep=True)
+                    join_upstream(part, other)
+                    publish = publish or has_card
+                remaining[key] = part, publish
+
+        for rid, (model_set, source_type, source_name) in cards.items():
+            recipe = catalog_recipe(model_set, source_type, source_name)
+            all_specs = len(recipe.variants) == len(model_set.specs)
+            for candidate in assigned.get(rid, []):
+                if not modelscope and only_modelscope([model_set]):
+                    candidate = on_modelscope(candidate)
+                if candidate is not None:
+                    join_upstream(recipe, candidate)
+            self._add_catalog_recipe(rid, recipe, all_specs)
+
+        for recipe, publish in sorted(
+            remaining.values(),
+            key=lambda item: (
+                item[0].model_created_at or item[0].first_synced_at or date.min,
+                item[0].name,
+            ),
+            reverse=True,
+        ):
+            self._add_standalone_recipe(recipe, publish)
+
+    def _add_standalone_recipe(self, recipe: Recipe, publish: bool) -> None:
         # A maintained profile without a hub page relies on its catalog card.
         # A custom launch still needs an index entry for checkpoint identification.
         sources = {v.origin.source for v in recipe.variants}
-        if not recipe.home and MAINTAINED_RECIPE_SOURCE in sources:
+        if publish and not recipe.home and MAINTAINED_RECIPE_SOURCE in sources:
             sources.remove(MAINTAINED_RECIPE_SOURCE)
             if not sources:
                 return
@@ -233,7 +268,7 @@ class RecipeIndex:
         if self._id_taken(rid, recipe.name):
             return
         self._add_recipe(rid, recipe)
-        if sources - {CUSTOM_RECIPE_SOURCE}:
+        if publish and sources - {CUSTOM_RECIPE_SOURCE}:
             self.upstream_only.append(rid)
 
     def _add_catalog_recipe(self, rid: str, recipe: Recipe, all_specs: bool) -> None:
@@ -275,19 +310,109 @@ class RecipeIndex:
             ids.append(rid)
 
 
-def _set_upstream(
-    model_set: ModelSet,
-    by_repo: Dict[str, List[Recipe]],
-    by_name: Dict[str, Recipe],
-) -> List[Recipe]:
-    """The upstream recipes a catalog model set joins: those naming one of its
-    checkpoints, then one an admin made for the model, named as the set is,
-    whose checkpoints may be none of the set's."""
-    repos = sorted({model_key(repo) for repo in _set_repos(model_set)})
-    named = by_name.get(model_key(model_set.name))
-    return [c for repo in repos for c in by_repo.get(repo, [])] + (
-        [named] if named else []
-    )
+def _checkpoint_roots(bases: Dict[str, str]) -> Dict[str, str]:
+    """Follow quantizations of intermediate formats without joining cyclic chains."""
+    roots: Dict[str, Optional[str]] = {}
+    for repo in bases:
+        path = set()
+        current = repo
+        while current in bases and current not in roots and bases[current] != current:
+            if current in path:
+                # No member of a cycle can establish the original weights.
+                roots[current] = None
+                break
+            path.add(current)
+            current = bases[current]
+        root = roots.get(current, current)
+        for item in path:
+            roots[item] = root
+    return {repo: roots.get(repo) or repo for repo in bases}
+
+
+def _checkpoint_destinations(
+    recipe: Recipe, owners: Dict[str, str], aliases: Dict[str, str]
+) -> Dict[str, Tuple[Optional[str], str]]:
+    """Map each repository to its catalog card or standalone base checkpoint.
+
+    A single document can span releases, tasks and parameter sizes. Neither a
+    shared fingerprint nor its title establishes that two weights are the same.
+    """
+
+    def key(repo: str) -> str:
+        return model_key(aliases.get(model_key(repo), repo))
+
+    targets = {model_key(hf): owners[ms] for ms, hf in aliases.items() if ms in owners}
+
+    def owner(repo: str) -> Optional[str]:
+        return owners.get(repo) or targets.get(repo)
+
+    repos = {m.repo_id for m in recipe.models} | {v.repo_id for v in recipe.variants}
+    inferred = quantization_bases(repos, recipe.modelscope_ids)
+    bases = {key(repo): key(inferred.get(repo, repo)) for repo in repos}
+    for model in recipe.models:
+        if model.base_repo_id:
+            bases[key(model.repo_id)] = key(model.base_repo_id)
+
+    bases = _checkpoint_roots(bases)
+
+    # A catalog may name only a quantized edition. Its siblings can join
+    # only when there is a single destination for the same base weights.
+    groups: Dict[str, Set[str]] = {}
+    for repo, root in bases.items():
+        if card := owner(repo):
+            groups.setdefault(root, set()).add(card)
+
+    destinations = {}
+    for repo in repos | {recipe.name}:
+        checkpoint = key(repo)
+        root = bases.get(checkpoint, checkpoint)
+        candidates = groups.get(root, set())
+        rid = owners.get(model_key(repo)) or owner(checkpoint) or owner(root)
+        if not rid and len(candidates) == 1:
+            rid = next(iter(candidates))
+        destinations[repo] = (rid, "" if rid else root)
+    return destinations
+
+
+def _partition_recipe(
+    recipe: Recipe, owners: Dict[str, str], reserved: bool
+) -> Iterable[Tuple[Optional[str], Recipe, bool]]:
+    """Yield each card's portion and keep other releases in the recipe list.
+
+    Only a document outside the catalog can supply an additional card, and
+    only for its primary checkpoint, whose metadata describes that card.
+    """
+    aliases = checkpoint_aliases(recipe.modelscope_ids)
+    destinations = _checkpoint_destinations(recipe, owners, aliases)
+    joined = any(rid for rid, _ in destinations.values())
+    if (
+        not joined
+        and not reserved
+        and all(v.origin.source == CUSTOM_RECIPE_SOURCE for v in recipe.variants)
+    ):
+        # A custom collection can be named independently of its checkpoints.
+        yield None, recipe, False
+        return
+
+    parts: Dict[Tuple[Optional[str], str], List[RecipeVariant]] = {}
+    for variant in recipe.variants:
+        parts.setdefault(destinations[variant.repo_id], []).append(variant)
+
+    for group, variants in parts.items():
+        rid, root = group
+        primary = group == destinations[recipe.name]
+        models = [m for m in recipe.models if destinations[m.repo_id] == group]
+        update = {"variants": variants, "models": models}
+        if not rid and (not primary or reserved):
+            # Keep the same identity as an independent document on either hub.
+            # Only the deployable variants use the mirror's repository name.
+            names = [aliases.get(model_key(v.repo_id), v.repo_id) for v in variants]
+            repo = next((name for name in names if model_key(name) == root), names[0])
+            update.update(name=repo, title=repo.split("/")[-1])
+            if recipe.home:
+                # Only the primary checkpoint owns the document's hub page.
+                update["home"] = None
+        yield rid, recipe.model_copy(update=update), primary and not joined
 
 
 def recipe_repos(recipe: Recipe) -> Set[str]:
@@ -529,9 +654,11 @@ def join_upstream(recipe: Recipe, upstream: Recipe) -> None:
         if variant.name in taken and variant.origin.source == CUSTOM_RECIPE_SOURCE:
             recipe.variants = [v for v in recipe.variants if v.name != variant.name]
         elif variant.name in taken:
-            variant = variant.model_copy(
-                update={"name": f"{recipe_id(upstream.name)}:{variant.name}"}
-            )
+            base = f"{recipe_id(upstream.name)}:{variant.name}"
+            name, n = base, 2
+            while name in taken:
+                name, n = f"{base}-{n}", n + 1
+            variant = variant.model_copy(update={"name": name})
         taken.add(variant.name)
         joined.append(variant)
     recipe.variants[:0] = joined
@@ -548,9 +675,9 @@ def join_upstream(recipe: Recipe, upstream: Recipe) -> None:
         if own is None:
             # A copy: another upstream recipe joining may fill it in.
             recipe.models.append(model.model_copy())
-        elif not own.fingerprint and model.fingerprint:
-            # A catalog spec names its checkpoint but never read it.
-            own.fingerprint = model.fingerprint
+        else:
+            own.base_repo_id = own.base_repo_id or model.base_repo_id
+            own.fingerprint = own.fingerprint or model.fingerprint
             own.quantization_key = own.quantization_key or model.quantization_key
     recipe.modelscope_ids = {**upstream.modelscope_ids, **recipe.modelscope_ids}
     if recipe.first_synced_at is None:
@@ -1254,31 +1381,33 @@ def _worker_requirements(variant: RecipeVariant) -> List[Tuple[int, int]]:
 
 def preference(
     variant: RecipeVariant, fit: RecipeFitEnum, card_repos: Set[str]
-) -> Tuple[int, bool, bool, bool]:
-    """How a variant ranks among those offered, best first: by how well it
-    fits the cluster, then one made in the UI or a custom catalog ahead of
-    the ones the platform ships, then one
-    serving from a single worker ahead of one spanning several or split into
-    prefill and decode, then one deploying a checkpoint of ``card_repos``
-    (lower-cased) ahead of the recipe's other checkpoints."""
+) -> Tuple[bool, bool, int, bool, bool]:
+    """Prefer deployable configurations of the selected weights, then hardware
+    fit, custom configurations and single-worker launches within each group.
+    """
     return (
+        fit == RecipeFitEnum.INCOMPATIBLE,
+        bool(card_repos) and model_key(variant.repo_id) not in card_repos,
         _FIT_RANK[fit],
         variant.origin.source not in _OWN_SOURCES,
         spanned_workers(variant) > 1 or variant.disaggregation is not None,
-        bool(card_repos) and variant.repo_id.lower() not in card_repos,
     )
 
 
-def _card_repos(recipe: Recipe) -> Set[str]:
-    """The checkpoints a recipe's catalog card is for, lower-cased: those its
-    own catalog specs deploy, or, for a card only upstream recipes make, the
-    model the recipe is named by."""
-    catalog = {CATALOG_SOURCE, CUSTOM_CATALOG_SOURCE}
-    repos = {v.repo_id.lower() for v in recipe.variants if v.origin.source in catalog}
-    if repos or recipe.generic:
-        return repos
-    named = [recipe.name, recipe.modelscope_ids.get(recipe.name)]
-    return {r.lower() for r in named if r}
+def _preferred_repos(recipe: Recipe, source: Optional[ModelSource]) -> Set[str]:
+    """Prefer the form's checkpoint or, absent one, the card's own specs."""
+    if source:
+        repos = {model_key(source.model_source_key)}
+    else:
+        catalog = {CATALOG_SOURCE, CUSTOM_CATALOG_SOURCE}
+        repos = {
+            model_key(v.repo_id) for v in recipe.variants if v.origin.source in catalog
+        }
+        if not repos and not recipe.generic:
+            repos.add(model_key(recipe.name))
+    return repos | {
+        alias for pair in _aliases(recipe) if repos & pair for alias in pair
+    }
 
 
 def _quick_fit(variant: RecipeVariant, static: "_StaticFit") -> RecipeVariantFit:
@@ -1840,9 +1969,7 @@ async def evaluate_recipe(
     backend_rank = {b.backend: i for i, b in enumerate(response.backends)}
     # From its card, each variant deploys its own checkpoint: the card's first.
     # A form's model goes first among those written for its checkpoint.
-    card_repos = (
-        {source.model_source_key.rstrip("/").lower()} if source else _card_repos(recipe)
-    )
+    card_repos = _preferred_repos(recipe, source)
     order = {v.name: i for i, v in enumerate(judged)}
     response.variants.sort(
         key=lambda fit: (
