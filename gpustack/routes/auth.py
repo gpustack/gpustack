@@ -37,7 +37,10 @@ from gpustack.api.auth import (
 )
 from gpustack.server.deps import CurrentUserDep, SessionDep
 from gpustack.server.passwords import change_password, is_password_change_required
-from gpustack.server.services import sync_user_group_memberships
+from gpustack.server.services import (
+    delete_accessible_model_cache,
+    sync_user_group_memberships,
+)
 from onelogin.saml2.auth import OneLogin_Saml2_Auth
 from fastapi.responses import RedirectResponse
 from lxml import etree
@@ -1041,6 +1044,9 @@ async def _sync_oidc_groups_if_enabled(
         session, user.id, AuthProviderEnum.OIDC, group_names
     )
     await session.commit()
+    # The sync may have added or removed groups, and with them routes the
+    # user can reach; the cached accessible-model set no longer holds.
+    await delete_accessible_model_cache(user.id)
 
 
 async def _sync_saml_groups_if_enabled(
@@ -1057,6 +1063,9 @@ async def _sync_saml_groups_if_enabled(
         session, user.id, AuthProviderEnum.SAML, group_names
     )
     await session.commit()
+    # The sync may have added or removed groups, and with them routes the
+    # user can reach; the cached accessible-model set no longer holds.
+    await delete_accessible_model_cache(user.id)
 
 
 def _coerce_group_claim(raw) -> List[str]:
