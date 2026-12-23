@@ -35,9 +35,9 @@ def _ctx(is_admin=True, accessible_cluster_ids=None):
 
 
 def _create(**kwargs):
-    from gpustack.schemas.models import ModelCreate, SourceEnum
+    from gpustack.schemas.models import ModelCreateDraft, SourceEnum
 
-    return ModelCreate(
+    return ModelCreateDraft(
         name="m1",
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="org/repo",

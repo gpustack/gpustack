@@ -46,6 +46,7 @@ from gpustack.schemas.model_routes import (
 from gpustack.schemas.model_revisions import ModelRevision
 from gpustack.schemas.models import (
     BackendEnum,
+    ExtendedKVCacheConfig,
     GPUSelector,
     LoraListEntry,
     Model,
@@ -91,6 +92,7 @@ def _ctx(current_principal_id, is_admin=False, accessible_cluster_ids=None):
 def _model_create(cluster_id=None):
     return ModelCreate(
         name="m1",
+        backend=BackendEnum.VLLM,
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="org/repo",
         cluster_id=cluster_id,
@@ -869,20 +871,35 @@ async def test_legacy_builtin_image_rejects_changed_version_without_clearing_ima
 
 
 @pytest.mark.asyncio
-async def test_null_backend_does_not_clear_runtime_settings(monkeypatch):
+@pytest.mark.parametrize("backend", [None, "", " \t\n"])
+async def test_update_cannot_clear_an_explicit_backend(monkeypatch, backend):
     model = _stored_model(
         BackendEnum.VLLM,
         image_name="vllm/vllm-openai:nightly",
         run_command="--max-model-len=8192",
     )
 
-    source = await _capture_update_patch(
-        monkeypatch, model, _model_update(backend=None)
-    )
+    with pytest.raises(BadRequestException) as error:
+        await _capture_update_patch(monkeypatch, model, _model_update(backend=backend))
+    assert "backend cannot be cleared" in error.value.message
+    assert model.backend == BackendEnum.VLLM
+    assert model.image_name == "vllm/vllm-openai:nightly"
+    assert model.run_command == "--max-model-len=8192"
 
-    assert source.backend is None
-    assert source.image_name == "vllm/vllm-openai:nightly"
-    assert source.run_command is None
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [None, "", BackendEnum.SGLANG])
+@pytest.mark.parametrize("echo", [False, True])
+async def test_update_preserves_omitted_or_unchanged_backend(
+    monkeypatch, backend, echo
+):
+    model = _stored_model(backend)
+    fields = {"backend": backend} if echo else {}
+    source = await _capture_update_patch(
+        monkeypatch, model, _model_update(replicas=2, **fields)
+    )
+    assert source.backend == backend
+    assert ("backend" in source.model_fields_set) == echo
     assert not {"image_name", "run_command"} & source.model_fields_set
 
 
@@ -1853,6 +1870,33 @@ async def test_import_preserves_unchanged_legacy_backend_spelling(
 async def test_import_enabling_pd_canonicalizes_legacy_backends(
     engine, monkeypatch, backend_fields
 ):
+    await _import_overwriting_with_pd(engine, monkeypatch, backend_fields, {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field,stored_value",
+    [
+        (
+            "lora_list",
+            [LoraListEntry(lora_name="legacy:sql", lora_repo_name="org/sql")],
+        ),
+        ("scaling_schedule", _scaling_schedule()),
+        ("extended_kv_cache", ExtendedKVCacheConfig(enabled=True)),
+        ("backend_parameters", ["--data-parallel-multi-port-external-lb", "--dp=2"]),
+    ],
+)
+async def test_import_pd_overwrite_uses_document_defaults(
+    engine, monkeypatch, field, stored_value
+):
+    await _import_overwriting_with_pd(
+        engine, monkeypatch, {"backend": "vLLM"}, {field: stored_value}
+    )
+
+
+async def _import_overwriting_with_pd(
+    engine, monkeypatch, backend_fields, stored_fields
+):
     from gpustack.server.pd import plan_commit
     from gpustack.server.pd.mode_resolver import resolve_pd_deployment
 
@@ -1892,7 +1936,15 @@ async def test_import_enabling_pd_canonicalizes_legacy_backends(
   - name: router
   disaggregation: {mode: vllm-nixl, topology: pd}
 """
-    document = yaml.safe_dump([{**yaml.safe_load(document)[0], **backend_fields}])
+    spec = {**yaml.safe_load(document)[0], **backend_fields}
+    if {"extended_kv_cache", "backend_parameters"} & stored_fields.keys():
+        spec["disaggregation"]["mode"] = "custom"
+        spec["roles"][-1].update(
+            backend="Custom",
+            image_name="example/router:release",
+            run_command="router --port {{port}}",
+        )
+    document = yaml.safe_dump([spec])
     (loaded,) = load_deployments(document)
     expected_backend = loaded.entry.backend
     assert expected_backend != "vllm"
@@ -1912,13 +1964,14 @@ async def test_import_enabling_pd_canonicalizes_legacy_backends(
                 backend="vllm",
                 distributed_inference_across_workers=False,
                 roles=[RoleSpec(name="decode", backend="vllm")],
+                **stored_fields,
             ),
         )
         result = await _import(session, ctx, document, dry_run=True, versioned_pd=True)
         (entry,) = result.entries
         preview = entry.pd_preview
-        assert preview.can_commit
         assert result.valid, entry.errors
+        assert preview.can_commit
         assert entry.desired.get("backend") == expected_backend
         assert entry.desired["roles"][1]["backend"] == "vLLM"
 
@@ -1939,6 +1992,8 @@ async def test_import_enabling_pd_canonicalizes_legacy_backends(
         assert row.roles[0].backend is None
         assert row.roles[1].backend == "vLLM"
         assert row.distributed_inference_across_workers is False
+        for field in stored_fields:
+            assert getattr(row, field) == getattr(loaded.entry, field)
 
 
 @pytest.mark.asyncio

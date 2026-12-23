@@ -1592,7 +1592,9 @@ class ModelWriteBase(ModelBase):
     pd_plan_commit: Optional[PDPlanCommit] = Field(default=None, exclude=True)
 
 
-class ModelCreate(ModelWriteBase):
+class ModelCreateDraft(ModelWriteBase):
+    """A deployment form can request a placement preview before selecting an engine."""
+
     enable_model_route: Optional[bool] = Field(default=None)
 
     @field_validator("backend", mode="before")
@@ -1641,6 +1643,10 @@ class ModelCreate(ModelWriteBase):
             if category not in known:
                 raise ValueError(f"Invalid category: {category}")
         return v
+
+
+class ModelCreate(ModelCreateDraft):
+    backend: str = PydanticField(pattern=r"\S")
 
 
 class ModelUpdate(ModelWriteBase):
@@ -2136,6 +2142,15 @@ class ModelConfigSnapshot(BaseModel):
     env: Optional[Dict[str, str]] = None
     image_name: Optional[str] = None
     launch_image: Optional[str] = None
+    # Report overrides protect references to launch-only credentials without
+    # changing the inputs used for scheduling and runtime configuration.
+    report_backend_parameters: Optional[List[str]] = None
+    report_env: Optional[Dict[str, str]] = None
+    # Read from the Worker arguments before they are redacted for reporting.
+    injected_trust_remote_code: Optional[bool] = None
+    injected_env: Optional[Dict[str, str]] = None
+    """Variables the Worker set for this launch beyond `env` and the inherited
+    host environment, with credential values masked."""
     run_command: Optional[str] = None
     extended_kv_cache: Optional[ExtendedKVCacheConfig] = None
     speculative_config: Optional[SpeculativeConfig] = None
@@ -3274,10 +3289,12 @@ def get_backend(model: ModelSpecBase, role: Optional[RoleSpec] = None) -> str:
     if model.backend:
         return model.backend
 
-    if is_gguf_model(model):
-        return BackendEnum.CUSTOM
+    return default_backend(model)
 
-    return BackendEnum.VLLM
+
+def default_backend(model: ModelSource) -> BackendEnum:
+    """Resolve an unselected engine from the deployment's model source."""
+    return BackendEnum.CUSTOM if is_gguf_model(model) else BackendEnum.VLLM
 
 
 def get_engine_version(

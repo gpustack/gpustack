@@ -36,9 +36,11 @@ The draft stores the export under `document` in
 Review the hardware, test results and additional notes on the issue. Confirm
 the public checkpoint and check the launch settings for private or
 environment-specific values. Convert each accepted configuration into a
-maintained profile using the steps below. Multi-worker and disaggregated
-exports can be reviewed without flattening their topology into a single
-worker profile.
+maintained profile using the steps below. For [multi-worker and disaggregated
+launches](#multi-worker-and-disaggregated-launches), map the exported hardware
+to IDs in `hardware.yaml` and keep role settings under `disaggregation`.
+Convert split flag and value pairs to `--flag=value`. Review each role's
+arguments and environment before publishing.
 
 Copy the staged issue number (e.g. `issue: 1234`) into each contributed
 profile. Check the latest **Credit in GPUStack** answer on the issue before
@@ -94,11 +96,90 @@ Use [hardware.yaml](hardware.yaml) to look up device IDs. Add a separate
 list entry when a different device needs different parameters. See
 [Qwen3-8B](qwen/qwen3-8b.yaml) for a file with two backends.
 
-GPUStack accepts one maintained profile per checkpoint, backend and hardware
-matcher. Changing only the number of cards does not create another slot.
-If an upstream recipe covers the same combination, the build logs the
-overlap and uses the upstream launch. Check the generated diff to confirm
-your contribution takes effect.
+For the same checkpoint, backend and hardware matcher, single-worker,
+multi-worker, P/D and E/P/D launches can coexist. Each disaggregated mode
+(e.g. `vllm-nixl` and `vllm-mooncake`) is distinct within its topology.
+GPUStack accepts one maintained profile per combination. Changes to counts,
+router settings or tuning flags alone do not create another entry.
+If upstream covers the same combination, the build logs the overlap and
+uses the upstream launch. Check the generated diff to confirm your
+contribution takes effect.
+
+## Multi-worker and disaggregated launches
+
+These examples illustrate the file format. Validate the launch on the
+target hardware before contributing it.
+
+For an aggregated deployment, set `gpu_count` **per worker** and
+`worker_count` for the whole launch (default `1`). The following example
+uses eight GPUs across two workers.
+
+```yaml
+- backend: vLLM
+  hardware: [h100]
+  gpu_count: 4
+  worker_count: 2
+  backend_parameters: [--tensor-parallel-size=4, --pipeline-parallel-size=2]
+```
+
+For P/D, choose a managed mode from `GET /v2/pd-recipes` and supply
+`prefill` and `decode`. For a model accepting images, E/P/D also requires
+`topology: epd` and an `encoder`. Omit the top-level counts to derive them
+from the roles. GPUStack supplies the default router when omitted.
+
+```yaml
+- backend: SGLang
+  hardware: [h100]
+  disaggregation:
+    mode: sglang-mooncake
+    roles:
+      - name: prefill
+        gpu_count: 4
+        worker_count: 2
+        backend_parameters: [--tp-size=8]
+      - name: decode
+        gpu_count: 4
+        backend_parameters: [--tp-size=4]
+
+- backend: vLLM
+  hardware: [h100]
+  disaggregation:
+    mode: vllm-nixl
+    topology: epd
+    roles:
+      - name: encoder
+        replicas: 2
+        backend_parameters: [--tensor-parallel-size=1]
+      - name: prefill
+        gpu_count: 4
+        backend_parameters: [--tensor-parallel-size=4]
+      - name: decode
+        gpu_count: 4
+        backend_parameters: [--tensor-parallel-size=4]
+      - name: router
+        backend: vLLM Router
+        resources: {cpu: 2, memory: 2147483648}
+```
+
+- Role counts default to one. Each engine replica uses `gpu_count` cards
+  on each of its `worker_count` workers. Its parallelism flags must use
+  exactly that product. `replicas` multiplies the number of workers.
+- The P/D example uses three workers. The E/P/D example uses four, two
+  with one card each and two with four each. The hardware summary uses
+  the largest per-worker count. Router and KV Conductor use no GPUs.
+- To describe all engine replicas on one worker, set top-level
+  `worker_count: 1`. Each role must fit on one worker. The group uses the
+  sum of the cards for all engine replicas. Explicit counts must agree
+  with the layout. These counts describe hardware fit. The scheduler chooses
+  placement during deployment.
+- Shared arguments and environment apply to engines. Put role-specific
+  settings on each role. Use the [deployment recipe fields](../docs/user-guide/model-catalog.md)
+  for supported routing features, readiness and local cache settings.
+  Leave host addresses, device bindings, transfer connectors and shared
+  cache service IDs to the target cluster.
+- A role's `backend_version` pins an exact release. The build checks engine
+  pins against the packaged Runner. Deployment preview resolves effective
+  versions, router images and placement for the target cluster.
 
 ## Add a new checkpoint
 
@@ -150,7 +231,7 @@ build uses the same card formatter as the upstream recipes.
 
 ## Launch and validation
 
-Each entry describes one worker. Omit `backend_version` when the latest
+Omit top-level `backend_version` when the latest
 packaged Runner for each target device meets the launch requirements.
 Use a PEP 440 constraint only when the launch needs a different version.
 The build checks that a packaged Runner is available on each target device.
@@ -169,6 +250,10 @@ config. For multi-stage models, check device assignments before adding
 parallelism flags. Several stages can share a single device. If the stages
 use different devices, name the bundled file with `--deploy-config` so the
 build can check the card count against the scheduler's platform settings.
+Bundled deploy configs use device indices local to one worker. Keep
+`worker_count: 1` for each such launch and set `gpu_count` to the number
+of cards its stages use on that worker.
+
 PPU Omni launches require the HGGC 13.0 vLLM 0.33.0 image with the Omni
 package. Pull the refreshed image on workers that cached the same tag
 without Omni.

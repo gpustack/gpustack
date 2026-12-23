@@ -77,6 +77,20 @@ def _check_settings(node: dict) -> None:
         raise SubmissionError(_REASONS[errors[0]])
 
 
+def _check_suppressions(value) -> None:
+    # Suppressions list optional setting names. They carry no environment values.
+    if not isinstance(value, dict) or set(value) - {"env", "backend_parameters"}:
+        raise SubmissionError(_PRIVACY)
+    for names in value.values():
+        if not isinstance(names, list) or not all(
+            isinstance(name, str)
+            and re.fullmatch(r"(?:--)?[\w.][\w.-]*", name)
+            and redact_text(name) == name
+            for name in names
+        ):
+            raise SubmissionError(_PRIVACY)
+
+
 def _check_public(value, depth: int = 0) -> None:
     """Check every variant, role and feature, including nested feature modes."""
     if depth > 32:
@@ -88,6 +102,9 @@ def _check_public(value, depth: int = 0) -> None:
         if {"backend_parameters", "args", "env"} & value.keys():
             _check_settings(value)
         for key, item in value.items():
+            if key == "default_suppressions" and item is not None:
+                _check_suppressions(item)
+                continue
             if key in ("origin", "verification", "contributor", "contribution_url"):
                 raise SubmissionError(
                     "Remove attribution and verification fields. Use the issue's credit option."

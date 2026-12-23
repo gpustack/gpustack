@@ -53,6 +53,7 @@ from gpustack.schemas.models import (
     Model,
     ModelInstance,
     ModelInstancePublic,
+    ModelInstanceStateEnum,
     RequestPriorityModeEnum,
     RoleNameEnum,
     RoleSpec,
@@ -117,6 +118,8 @@ MCP_BRIDGE_KIND = "McpBridge"
 WASM_PLUGIN_KIND = "WasmPlugin"
 model_ingress_prefix = "ai-route-model-"
 model_route_ingress_prefix = "ai-route-route-"
+# Prefix of the EnvoyFilter an LB route carries, ahead of its ingress name.
+lb_envoy_filter_prefix = "gpustack-lb-"
 provider_id_prefix = "provider-"
 model_id_prefix = "model-"
 # AI proxy provider id prefix for self-hosted deployments. One provider per
@@ -2066,6 +2069,8 @@ def pending_tunnel_service_names(
     """
     names: Set[str] = set()
     for model_instance in model_instances:
+        if model_instance.state != ModelInstanceStateEnum.RUNNING:
+            continue
         if get_model_instance_workloads(model_instance) is not None:
             names.update(
                 _pending_tunnel_workload_service_names(model_instance, workers)
@@ -2074,6 +2079,112 @@ def pending_tunnel_service_names(
         worker = (workers or {}).get(model_instance.worker_id)
         if _is_pending_tunnel_worker(worker):
             names.add(f"{model_instance_prefix(model_instance)}.static")
+    return names
+
+
+def _prospective_model_instance_endpoints(
+    model_instance: Union[ModelInstance, ModelInstancePublic],
+) -> List[ModelInstanceEndpoint]:
+    """Endpoints a managed instance will publish once it is RUNNING.
+
+    Mirrors ``model_instance_endpoints`` without its readiness gate: the
+    identity depends on the manifest's ids and allocated API ports, so it is
+    stable while the generation is still starting.
+    """
+    workloads = get_model_instance_workloads(model_instance)
+    if not workloads:
+        return []
+    component = workloads[0].component
+    if component is not None:
+        if component.kind == "vllm_hybrid":
+            return [
+                ModelInstanceEndpoint(
+                    model_instance.model_id,
+                    model_instance.id,
+                    workload.worker_id,
+                    workload.component.api_port,
+                    component="vllm_hybrid",
+                )
+                for workload in workloads
+                if workload.component is not None
+                and workload.component.api_port is not None
+            ]
+        smg = next(
+            (
+                workload.component
+                for workload in workloads
+                if workload.component is not None
+                and workload.component.kind == "sglang_smg"
+            ),
+            None,
+        )
+        if smg is not None and smg.api_port is not None:
+            return [
+                ModelInstanceEndpoint(
+                    model_instance.model_id,
+                    model_instance.id,
+                    model_instance.worker_id,
+                    smg.api_port,
+                    component="sglang_smg",
+                )
+            ]
+        return []
+    endpoints = []
+    for workload in workloads:
+        for placement in workload.dp_rank_placements:
+            if placement.node_rank == 0 and placement.api_port is not None:
+                endpoints.append(
+                    ModelInstanceEndpoint(
+                        model_instance.model_id,
+                        model_instance.id,
+                        workload.worker_id,
+                        placement.api_port,
+                        dp_rank=placement.dp_rank,
+                    )
+                )
+    return endpoints
+
+
+def _prospective_registry_service_name(
+    endpoint: ModelInstanceEndpoint,
+    workers: Optional[Dict[int, Worker]],
+) -> Optional[str]:
+    """Resolve an endpoint's service name from its worker's proxy identity."""
+    worker = (workers or {}).get(endpoint.worker_id)
+    if worker is None or maintenance_inference_path_unavailable(worker):
+        return None
+    name = endpoint.registry_name
+    if worker.proxy_mode == ModelInstanceProxyModeEnum.WORKER:
+        registry = _worker_reserve_proxy_registry(worker, name)
+        return registry.get_service_name() if registry is not None else None
+    if worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
+        registry = _worker_tunnel_proxy_registry(worker, name)
+        return registry.get_service_name() if registry is not None else None
+    address = worker.advertise_address or worker.ip
+    if not address:
+        return None
+    return f"{name}.{'static' if is_ipaddress(address) else 'dns'}"
+
+
+def prospective_model_instance_service_names(
+    model_instances: List[Union[ModelInstance, ModelInstancePublic]],
+    workers: Optional[Dict[int, Worker]] = None,
+) -> Set[str]:
+    """Service names a managed instance will publish once it is RUNNING.
+
+    ``model_instance_endpoints`` withdraws the whole generation until it is
+    RUNNING and ready, which is the rule ingress destinations need. The
+    service names themselves depend only on the manifest's ids and allocated
+    API ports, so ai-proxy can attach the upstream credential before routing
+    arrives. Legacy instances are left to the registry path, where an address
+    is what makes the name resolvable.
+    """
+    names: Set[str] = set()
+    for model_instance in model_instances:
+        for endpoint in _prospective_model_instance_endpoints(model_instance):
+            name = _prospective_registry_service_name(endpoint, workers)
+            if name is not None:
+                names.add(name)
     return names
 
 
@@ -2571,10 +2682,10 @@ async def cleanup_fallback_filters(
                 name=name, namespace=namespace
             )
             logger.info(
-                f"Deleted {reason} fallback filter {name} in namespace {namespace}."
+                f"Deleted {reason} EnvoyFilter {name} in namespace {namespace}."
             )
     except Exception as e:
-        logger.error(f"Error cleaning up {reason} fallback filters: {e}")
+        logger.error(f"Error cleaning up {reason} EnvoyFilters: {e}")
 
 
 async def cleanup_orphaned_fallback_filters(
@@ -2584,10 +2695,11 @@ async def cleanup_orphaned_fallback_filters(
     networking_istio_api: Optional[NetworkingIstioIoV1Alpha3Api] = None,
     k8s_config: Optional[k8s_client.Configuration] = None,
 ):
-    """Prune the route fallback filters no live route owns.
+    """Prune the route fallback and LB filters no live route owns.
 
-    The filters belong in the gateway namespace, the only one where they
-    apply to the gateway workload, so any found in a separate resource
+    ``expected_names`` are the ingress names of the live routes. The filters
+    belong in the gateway namespace, the only one where they apply to the
+    gateway workload, so any fallback filter found in a separate resource
     namespace is an orphan whatever its name.
     """
     expected_by_namespace = {gateway_namespace: expected_names}
@@ -2602,6 +2714,14 @@ async def cleanup_orphaned_fallback_filters(
             networking_istio_api=networking_istio_api,
             k8s_config=k8s_config,
         )
+    await cleanup_fallback_filters(
+        namespace=gateway_namespace,
+        expected_names=[f"{lb_envoy_filter_prefix}{name}" for name in expected_names],
+        cleanup_prefix=f"{lb_envoy_filter_prefix}{model_route_ingress_prefix}",
+        reason="orphaned",
+        networking_istio_api=networking_istio_api,
+        k8s_config=k8s_config,
+    )
 
 
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2))

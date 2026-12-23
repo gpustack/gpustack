@@ -43,7 +43,10 @@ from gpustack.api.tenant import (
 )
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.server.bus import Event, event_field
-from gpustack.server.cluster_load import populate_clusters_load
+from gpustack.server.cluster_load import (
+    populate_cluster_summary_counts,
+    populate_clusters_load,
+)
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.server.worker_request import stream_to_worker
@@ -1049,15 +1052,12 @@ async def update_cluster(
     await check_topology_layers_not_stranded(session, cluster, input)
 
     try:
+        await populate_cluster_summary_counts(session, cluster)
         await cluster.update(session=session, source=input)
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to update cluster: {e}")
 
-    return await Cluster.one_by_id(
-        session,
-        id,
-        options=CLUSTER_LOAD_OPTIONS,
-    )
+    return cluster
 
 
 async def check_topology_layers_not_stranded(
@@ -1190,12 +1190,14 @@ async def set_default_cluster(session: SessionDep, ctx: TenantContextDep, id: in
         )
         for dc in existing_defaults:
             if dc.id != cluster.id:
+                await populate_cluster_summary_counts(session, dc)
                 await dc.update(
                     session=session,
                     source={"is_default": False},
                     auto_commit=False,
                 )
         # Set this cluster as the Org's default.
+        await populate_cluster_summary_counts(session, cluster)
         await cluster.update(
             session=session,
             source={"is_default": True},

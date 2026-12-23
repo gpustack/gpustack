@@ -27,6 +27,7 @@ from gpustack.validation.scheduler import (
 
 
 def _model(**changes):
+    changes.setdefault("backend", "vLLM")
     return ModelCreate(
         name="model", source="huggingface", huggingface_repo_id="org/model", **changes
     )

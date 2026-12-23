@@ -12,7 +12,6 @@ from gpustack.schemas.models import (
     role_backend_field,
     role_takes_no_accelerator,
 )
-from gpustack.utils.command import format_backend_parameters
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.runtime import set_container_rdma
 from gpustack.utils.model_instance_workers import WORKLOAD_RESTART_COUNT_LABEL
@@ -115,16 +114,7 @@ class CustomServer(InferenceServer):
 
         command_args, injected = self._build_command_args(entrypoint=command)
 
-        try:
-            self._update_model_instance(
-                self._model_instance.id,
-                injected_backend_parameters=format_backend_parameters(injected) or None,
-            )
-        except Exception as e:
-            logger.warning(
-                "Failed to persist injected backend parameters for "
-                f"{self._model_instance.name}: {e}"
-            )
+        self._record_injected_parameters(injected, env)
 
         self._create_workload(
             deployment_metadata=deployment_metadata,
@@ -215,6 +205,14 @@ class CustomServer(InferenceServer):
                 # Keep the image's init entrypoint in front of the router.
                 command_args = router_command + command_args
 
+        command_script = None
+        if not accelerator_free and not managed_router and command:
+            command_script = self._get_shm_huge_advise_command_script(env)
+            if command_script:
+                command, command_args = self._override_entrypoint(
+                    command, command_args, command_script
+                )
+
         run_container = Container(
             image=image,
             name="default",
@@ -223,6 +221,7 @@ class CustomServer(InferenceServer):
             execution=ContainerExecution(
                 privileged=not accelerator_free,
                 command=command,
+                command_script=command_script,
                 args=command_args,
                 run_as_user=container_config.user,
                 run_as_group=container_config.group,
@@ -288,11 +287,13 @@ class CustomServer(InferenceServer):
             # point caches (such as a Hub tokenizer download) at a writable path.
             runtime_env.setdefault('HOME', '/tmp')
             runtime_env.setdefault('TMPDIR', '/tmp')
+            self._record_workload_env(workload_plan, runtime_env)
             deployer = private_cpu_deployer(
                 runtime_env, tokenizer_directory=tokenizer_directory
             )
             deployer.create(workload=workload_plan)
         else:
+            self._record_workload_env(workload_plan)
             create_workload(workload_plan)
 
         logger.info(

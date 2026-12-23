@@ -495,7 +495,14 @@ def test_new_and_evaluated_specs_canonicalize_builtin_backend_names(backend, can
         ],
     }
 
-    for spec in (ModelCreate(**values), ModelSpec(**values)):
+    for schema in (ModelCreate, ModelSpec):
+        if schema is ModelCreate and backend is None:
+            with pytest.raises(ValidationError) as error:
+                schema(**values)
+            assert [e["loc"] for e in error.value.errors()] == [("backend",)]
+            continue
+
+        spec = schema(**values)
         assert spec.backend == canonical
         assert [role.backend for role in spec.roles] == [
             BackendEnum.VLLM,

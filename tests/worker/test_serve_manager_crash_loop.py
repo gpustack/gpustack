@@ -627,3 +627,79 @@ def test_sglang_components_diagnose_only_failed_engine(
         assert "state_message" not in kwargs
         manager._schedule_managed_stop.assert_not_called()
         manager._schedule_managed_task.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "log_line,expected_fragment",
+    [
+        (
+            "RuntimeError: aclrtHostRegisterV2 failed: rc=107017 size=24576643584\n",
+            "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB",
+        ),
+        (
+            "RuntimeError: aclrtHostRegisterV2 failed: rc=207001 size=98308270592\n",
+            "huge=advise",
+        ),
+    ],
+)
+def test_managed_workload_surfaces_ascend_host_register_diagnosis(
+    tmp_path, log_line, expected_fragment
+):
+    manager = _manager(tmp_path)
+    mi = _instance()
+    mi.distributed_servers = DistributedServers(
+        workloads=[
+            ModelInstanceWorkload(
+                name="mi-dp0",
+                worker_id=1,
+                state=ModelInstanceWorkloadStateEnum.RUNNING,
+                dp_rank_placements=[
+                    DPRankPlacement(
+                        dp_rank=0,
+                        node_rank=0,
+                        gpu_indexes=[0],
+                        api_port=40000,
+                    )
+                ],
+            )
+        ]
+    )
+    manager._read_container_log = MagicMock(return_value=log_line)
+    manager._clientset.model_instances.get.return_value = mi
+    manager._observe_managed_workloads = MagicMock(
+        return_value=[
+            ModelInstanceWorkload(
+                name="mi-dp0",
+                worker_id=1,
+                state=ModelInstanceWorkloadStateEnum.FAILED,
+                dp_rank_placements=[
+                    DPRankPlacement(
+                        dp_rank=0,
+                        node_rank=0,
+                        gpu_indexes=[0],
+                        api_port=40000,
+                    )
+                ],
+            )
+        ]
+    )
+    manager._managed_runtime_workloads = MagicMock(
+        return_value={
+            "mi-dp0": [
+                SimpleNamespace(
+                    state=WorkloadStatusStateEnum.FAILED,
+                    state_message="",
+                    exits=[SimpleNamespace(exit_code=1, restart_count=0)],
+                )
+            ]
+        }
+    )
+    manager._report_managed_workloads = MagicMock(return_value=mi)
+    manager._hold_managed_instance = MagicMock()
+    manager._schedule_managed_stop = MagicMock()
+
+    manager._sync_registered_workloads(mi, mi)
+
+    _, kwargs = manager._report_managed_workloads.call_args
+    assert kwargs["state"] == ModelInstanceStateEnum.ERROR
+    assert expected_fragment in kwargs["state_message"]

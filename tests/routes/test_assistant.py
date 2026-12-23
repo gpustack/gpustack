@@ -1311,6 +1311,7 @@ def test_deployment_action_preserves_unset_payload_fields():
         "name": "deployment",
         "source": "local_path",
         "local_path": "/model",
+        "backend": "vLLM",
         "cluster_id": 1,
         "enable_model_route": None,
     }
@@ -2526,6 +2527,7 @@ def test_remove_last_inherited_variable_projects_an_empty_role_environment():
         source="local_path",
         local_path="/model",
         cluster_id=1,
+        backend="vLLM",
         env={"REMOVE": "base"},
         roles=[RoleSpec(name="decode", env_mode="merge"), RoleSpec(name="prefill")],
     )
@@ -3035,6 +3037,7 @@ async def test_deployment_headroom_uses_the_available_gpu_label_pool():
         source="local_path",
         local_path="/model",
         cluster_id=1,
+        backend="vLLM",
         gpu_selector={"label_selector": {"pool": "fast"}, "gpus_per_replica": 2},
     )
     await planner._deployment_gpu_headroom(spec, None)

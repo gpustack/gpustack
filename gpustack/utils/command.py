@@ -8,6 +8,8 @@ import shutil
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 import shlex
 
+from huggingface_hub.utils import HFValidationError, validate_repo_id
+
 from gpustack_runtime.deployer.__utils__ import compare_versions
 
 from gpustack.utils.template import placeholders
@@ -680,6 +682,75 @@ def is_parameter_key(token: str) -> bool:
         return False
     except ValueError:
         return True
+
+
+TRUST_REMOTE_CODE_PARAMS = ["trust-remote-code", "trust_remote_code"]
+
+
+def is_model_path_operand(value: str) -> bool:
+    """Recognize an explicit, unmasked positional model reference."""
+    if any(mask in value for mask in ("••••••", "[redacted]", REDACTED)):
+        return False
+    if value.startswith(("/", "./", "../", "~/")) or value in (
+        "{{model_path}}",
+        "{{model_name}}",
+    ):
+        return True
+    if value.count("/") != 1:
+        return False
+    try:
+        validate_repo_id(value)
+    except HFValidationError:
+        return False
+    return True
+
+
+def trust_remote_code_enabled(
+    parameters: Optional[List[str]], *, tokenized: bool = False
+) -> bool:
+    """Recognize an explicit tokenizer trust setting, including in old reports."""
+    try:
+        tokens = (parameters or []) if tokenized else flatten_to_argv(parameters)
+    except ValueError:
+        return False
+
+    # The final explicit setting wins, including a negative alias.
+    for index in reversed(range(len(tokens))):
+        token = tokens[index]
+        if not is_parameter_key(token):
+            continue
+        key, inline, value = token.lstrip("-").partition("=")
+        if key.replace("_", "-") == "no-trust-remote-code":
+            return False
+        if key not in TRUST_REMOTE_CODE_PARAMS:
+            continue
+        if inline:
+            return value.strip().lower() in _TRUTHY_VALUES
+        if index + 1 == len(tokens) or is_parameter_key(tokens[index + 1]):
+            return True
+        # A standalone switch may precede a positional model path. Never
+        # infer consent from an unknown or masked operand.
+        operand = tokens[index + 1]
+        return (
+            operand == "--"
+            or is_model_path_operand(operand)
+            or operand.strip().lower() in _TRUTHY_VALUES
+        )
+    return False
+
+
+def run_command_trust_remote_code(run_command: Optional[str]) -> bool:
+    """Read the tokenizer trust flag without running the deployment command."""
+    if not run_command or not run_command.strip():
+        return False
+    try:
+        tokens = safe_split(run_command)
+    except ValueError:
+        try:
+            tokens = shlex.split(run_command)
+        except ValueError:
+            return False
+    return trust_remote_code_enabled(tokens, tokenized=True)
 
 
 def flatten_to_argv(parameters: Optional[List[str]]) -> List[str]:

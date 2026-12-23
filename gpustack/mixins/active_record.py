@@ -89,6 +89,14 @@ def _copy_event_data(data: Any, memo: Optional[dict] = None) -> Any:
     }
     copied = data.__class__(**values)
     memo[id(data)] = copied
+    private = getattr(data, "__pydantic_private__", None)
+    if private:
+        target_private = getattr(copied, "__pydantic_private__", None)
+        if target_private is None:
+            target_private = {}
+            object.__setattr__(copied, "__pydantic_private__", target_private)
+        for key, value in private.items():
+            target_private[key] = _copy_field_value(value, memo)
     for relationship in state.mapper.relationships:
         if relationship.key not in state.dict:
             continue

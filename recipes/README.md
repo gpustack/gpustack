@@ -17,6 +17,10 @@ A separately published quantization has its own file.
 | [Qwen3-Coder-Next](qwen/qwen3-coder-next.yaml) | Four cards on one worker with tensor parallelism |
 | [GLM-Image](zai-org/glm-image.yaml) | Two vLLM-Omni stages assigned to separate cards |
 
+For multi-worker launches, P/D and E/P/D, see the
+[layout examples](CONTRIBUTING.md#multi-worker-and-disaggregated-launches).
+They show how to size each role and keep cluster-specific settings out of a profile.
+
 Use `make build-recipes` for local contributions. It rebuilds the packaged
 [recipe document](../gpustack/assets/model-recipes.yaml) and editor schema
 from local files. Maintainers use `make sync-recipes` to refresh upstream

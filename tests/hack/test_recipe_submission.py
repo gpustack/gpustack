@@ -77,10 +77,12 @@ def test_export_can_be_pasted_verbatim_with_multiple_variants_and_roles(fenced):
     recipe["variants"].append(
         {
             **launch,
-            "name": "pd",
+            "name": "epd",
             "disaggregation": {
                 "mode": "vllm-nixl",
+                "topology": "epd",
                 "roles": [
+                    {"name": "encoder", "default_suppressions": {"env": ["OPTIONAL"]}},
                     {"name": "prefill", "replicas": 2},
                     {"name": "decode", "env": {"OMP_NUM_THREADS": "8"}},
                     {
@@ -286,3 +288,19 @@ def test_workflow_distinguishes_closed_reviews_from_merged_submissions(pulls, ex
         ["jq", "-r", job["env"]["PR_STATE"]], input=json.dumps(pulls), text=True
     )
     assert result.strip() == expected
+
+
+@pytest.mark.parametrize(
+    "names", [["NAME=private"], ["--flag=/local/path"], {"NAME": "value"}]
+)
+def test_suppressed_defaults_are_names_only(names):
+    doc = yaml.safe_load(EXAMPLE)
+    doc["recipes"][0]["variants"][0]["disaggregation"] = {
+        "mode": "vllm-nixl",
+        "roles": [
+            {"name": "prefill", "default_suppressions": {"env": names}},
+            {"name": "decode"},
+        ],
+    }
+    with pytest.raises(submission.SubmissionError):
+        submission.parse_submission(issue(yaml.safe_dump(doc)))

@@ -112,6 +112,7 @@ from gpustack.utils.grafana import (
     build_model_dashboard_url,
     resolve_grafana_base_url,
 )
+from gpustack.utils.redaction import credential_env_values, mask_env_values
 from gpustack.utils.snapshot import (
     create_model_instance_snapshot,
     create_worker_snapshot,
@@ -2133,7 +2134,7 @@ async def export_benchmark_configs(
         if fields["target_mode"] is None:
             fields["target_mode"] = BenchmarkTargetModeEnum.INSTANCE
         if benchmark.env is not None:
-            fields["env"] = sanitize_env(benchmark.env) or None
+            fields["env"] = _export_benchmark_env(benchmark.env)
         source = BenchmarkTargetReference(
             model_name=benchmark.model_name,
             model_instance_name=benchmark.model_instance_name,
@@ -2141,6 +2142,10 @@ async def export_benchmark_configs(
         )
         configs.append(BenchmarkConfig(**fields, source=source))
     return configs
+
+
+def _export_benchmark_env(env: Dict[str, str]) -> Optional[Dict[str, str]]:
+    return mask_env_values(sanitize_env(env), credential_env_values(env)) or None
 
 
 @router.post("/export")
@@ -2204,7 +2209,7 @@ async def export_benchmarks(
         if isinstance(eb.get('snapshot'), dict):
             eb['snapshot'].pop('monitoring', None)
         if isinstance(eb.get('env'), dict):
-            eb['env'] = sanitize_env(eb['env']) or None
+            eb['env'] = _export_benchmark_env(eb['env'])
         if b.dataset_name == DATASET_IMAGE_TEXT:
             eb["stage_results"] = image_stages[b.id]
         exported_benchmarks.append(order_benchmark_export_fields(eb))

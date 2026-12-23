@@ -139,6 +139,7 @@ from gpustack.schemas.models import (
     apply_decision_image_input_meta,
     Model,
     ModelCreate,
+    ModelCreateDraft,
     ModelSpecBase,
     ModelUpdate,
     ModelPublic,
@@ -2106,7 +2107,7 @@ class SpanningPreview(BaseModel):
 
 @router.post("/spanning-roles", response_model=SpanningPreview)
 async def preview_spanning_roles(
-    session: SessionDep, ctx: TenantContextDep, model_in: ModelCreate
+    session: SessionDep, ctx: TenantContextDep, model_in: ModelCreateDraft
 ):
     """Answer «will a member of this have to occupy more than one machine».
 
@@ -2929,12 +2930,11 @@ async def _prepare_import_pd_plan(
         return None
     if request.versioned_pd and request.dry_run:
         resolution_input = canonicalize_model_backend_names(deployment)
-        if stored is not None and "backend" not in deployment.model_fields_set:
-            # Imports replace the whole spec. Make the document default explicit
-            # so role validation cannot inherit the stored backend as on a PUT.
-            resolution_input = resolution_input.model_copy(
-                update={"backend": resolution_input.backend}
-            )
+        if stored is not None:
+            # Overwrites replace omitted document fields with their defaults.
+            # Mark them on a copy so PD validation cannot inherit stored values.
+            resolution_input = resolution_input.model_copy()
+            resolution_input.model_fields_set.update(OVERWRITABLE_FIELDS)
         resolve_options = {"stored": stored} if stored is not None else {}
         resolution = await load_pd_deployment_resolution(
             session,
@@ -4149,6 +4149,10 @@ def _canonicalize_update_backends(model: Model, model_in: ModelUpdate) -> bool:
     """Report whether PD normalization alone rewrote the deployment backend."""
     fields_set = model_in.model_fields_set
     if "backend" in fields_set and model_in.backend != model.backend:
+        if not (model_in.backend or "").strip():
+            raise BadRequestException(
+                message="The deployment backend cannot be cleared."
+            )
         model_in.backend = canonical_builtin_backend_name(model_in.backend)
     if "roles" in fields_set:
         model_in.roles = canonicalize_changed_role_backends(model_in.roles, model.roles)

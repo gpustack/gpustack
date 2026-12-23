@@ -2,6 +2,7 @@ import itertools
 import logging
 import math
 import os
+import re
 import copy
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -40,7 +41,7 @@ from gpustack.schemas.models import (
     require_backend_family,
 )
 from gpustack.schemas.workers import Worker
-from gpustack.utils.command import find_parameter
+from gpustack.utils.command import find_last_parameter
 from gpustack.utils.convert import safe_int
 from gpustack.utils.gpu import parse_gpu_id, group_gpu_ids_by_worker
 from gpustack.utils.inference_backend import ScopedBackendFamilies
@@ -171,7 +172,7 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         no share, as llama.cpp does.
         """
         try:
-            weights = [float(x) for x in tensor_split.split(",")]
+            weights = [float(x) for x in re.split(r"[,/]+", tensor_split.rstrip(",/"))]
         except ValueError:
             return None
         if not all(math.isfinite(weight) and weight >= 0 for weight in weights):
@@ -187,8 +188,8 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         self._param_gpu_layers = None
         self._param_ctx_size = None
         if model.backend_parameters:
-            self._param_tensor_split = find_parameter(
-                model.backend_parameters, ["ts", "tensor-split"]
+            self._param_tensor_split = find_last_parameter(
+                model.backend_parameters, ["ts", "tensor-split", "tensor_split"]
             )
             if self._param_tensor_split:
                 # llama.cpp parses --tensor-split values as relative split
@@ -210,8 +211,17 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
                 else:
                     self._param_tensor_split_weights = weights
 
-            _param_gpu_layers = find_parameter(
-                model.backend_parameters, ["ngl", "gpu-layers", "n-gpu-layers"]
+            _param_gpu_layers = find_last_parameter(
+                model.backend_parameters,
+                [
+                    "ngl",
+                    "gpu-layers",
+                    "gpu_layers",
+                    "n-gpu-layers",
+                    "n_gpu_layers",
+                    "n-gpu_layers",
+                    "n_gpu-layers",
+                ],
             )
             if _param_gpu_layers:
                 gpu_layers = safe_int(_param_gpu_layers, default=None)
@@ -221,8 +231,8 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
                 if gpu_layers is not None and (gpu_layers >= 0 or gpu_layers == -2):
                     self._param_gpu_layers = gpu_layers
 
-            _param_ctx_size = find_parameter(
-                self._model.backend_parameters, ["ctx-size", "c"]
+            _param_ctx_size = find_last_parameter(
+                model.backend_parameters, ["ctx-size", "ctx_size", "c"]
             )
             if _param_ctx_size:
                 # The context size is a number of tokens, not a number of bytes.

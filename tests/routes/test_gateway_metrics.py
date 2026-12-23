@@ -115,7 +115,7 @@ def test_report_gateway_metrics_rejects_out_of_range_timestamp_in_batch(
     from gpustack.server import metrics_collector as mc
 
     monkeypatch.setattr(mc, "gateway_details_buffer", [])
-    monkeypatch.setattr(mc, "gateway_details_request_ids", set())
+    monkeypatch.setattr(mc, "gateway_details_by_id", {})
 
     app = FastAPI()
     app.state.server_config = config
@@ -136,7 +136,7 @@ def test_report_gateway_metrics_rejects_out_of_range_timestamp_in_batch(
 
     assert response.status_code == 422
     assert mc.gateway_details_buffer == []
-    assert mc.gateway_details_request_ids == set()
+    assert mc.gateway_details_by_id == {}
 
 
 @pytest.mark.asyncio
@@ -146,7 +146,7 @@ async def test_accumulate_gateway_metrics_is_atomic_on_normalization_error(monke
     from gpustack.server import metrics_collector as mc
 
     monkeypatch.setattr(mc, "gateway_details_buffer", [])
-    monkeypatch.setattr(mc, "gateway_details_request_ids", set())
+    monkeypatch.setattr(mc, "gateway_details_by_id", {})
 
     first = mc.ModelUsageMetrics(model="qwen3-4b", input_token=10, output_token=5)
     second = mc.ModelUsageMetrics(model="qwen3-4b", input_token=20, output_token=8)
@@ -168,7 +168,7 @@ async def test_accumulate_gateway_metrics_is_atomic_on_normalization_error(monke
         await mc.accumulate_gateway_metrics([first, second, third])
 
     assert mc.gateway_details_buffer == []
-    assert mc.gateway_details_request_ids == set()
+    assert mc.gateway_details_by_id == {}
 
 
 @pytest.mark.asyncio
@@ -178,7 +178,7 @@ async def test_accumulate_gateway_metrics_clones_each_report(monkeypatch):
     from gpustack.server import metrics_collector as mc
 
     monkeypatch.setattr(mc, "gateway_details_buffer", [])
-    monkeypatch.setattr(mc, "gateway_details_request_ids", set())
+    monkeypatch.setattr(mc, "gateway_details_by_id", {})
 
     copy_count = 0
     real_model_copy = mc.ModelUsageMetrics.model_copy

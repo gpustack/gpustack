@@ -27,7 +27,7 @@ from gpustack.server.metrics_collector import (
     create_or_update_model_usage,
     flush_gateway_metrics,
     gateway_details_buffer,
-    gateway_details_request_ids,
+    gateway_details_by_id,
     store_usage_metrics,
 )
 
@@ -151,7 +151,7 @@ def test_consumer_api_key_path_ignores_org_header():
 @pytest.fixture(autouse=True)
 def clear_buffer():
     gateway_details_buffer.clear()
-    gateway_details_request_ids.clear()
+    gateway_details_by_id.clear()
     _DETAILS_OVERFLOW_THROTTLE.reset()
     _BATCH_DUPLICATE_REPORT_THROTTLE.reset()
     _BUFFER_DUPLICATE_REPORT_THROTTLE.reset()
@@ -159,7 +159,7 @@ def clear_buffer():
     _oversized_reported_id_suppressed.clear()
     yield
     gateway_details_buffer.clear()
-    gateway_details_request_ids.clear()
+    gateway_details_by_id.clear()
 
 
 def _capture_flush(monkeypatch):
@@ -743,7 +743,7 @@ async def test_failed_flush_retries_all_usage_and_newest_details(
     else:
         # Everything was evicted, so there is no usage left to retry.
         retry.assert_not_awaited()
-    assert not gateway_details_buffer and not gateway_details_request_ids
+    assert not gateway_details_buffer and not gateway_details_by_id
 
 
 @pytest.mark.asyncio
@@ -787,7 +787,7 @@ async def test_cancelled_flush_rebuffers_the_drained_batch_before_newer_reports(
         "other",
         "newer",
     ]
-    assert gateway_details_request_ids == {"report", "other", "newer"}
+    assert gateway_details_by_id.keys() == {"report", "other", "newer"}
 
     # A retry of a re-buffered report is still a duplicate.
     await accumulate_gateway_metrics([report])
@@ -812,7 +812,7 @@ async def test_interrupted_flush_puts_the_drained_batch_back(monkeypatch, caplog
     metric = ModelUsageMetrics(model="qwen3-0.6b", model_id=1, user_id=2, input_token=1)
     async with mc.gateway_buffers_lock:
         mc.gateway_details_buffer.clear()
-        mc.gateway_details_request_ids.clear()
+        mc.gateway_details_by_id.clear()
     try:
         await mc.accumulate_gateway_metrics([metric])
         with caplog.at_level("WARNING", logger="gpustack.server.metrics_collector"):
@@ -820,11 +820,11 @@ async def test_interrupted_flush_puts_the_drained_batch_back(monkeypatch, caplog
                 await mc.flush_gateway_metrics()
         async with mc.gateway_buffers_lock:
             assert len(mc.gateway_details_buffer) == 1
-            assert len(mc.gateway_details_request_ids) == 0
+            assert len(mc.gateway_details_by_id) == 0
     finally:
         async with mc.gateway_buffers_lock:
             mc.gateway_details_buffer.clear()
-            mc.gateway_details_request_ids.clear()
+            mc.gateway_details_by_id.clear()
     assert "re-buffering" in caplog.text
 
 

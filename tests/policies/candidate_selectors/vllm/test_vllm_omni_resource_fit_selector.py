@@ -9,6 +9,9 @@ from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector 
 from gpustack.policies.candidate_selectors.vllm_omni_resource_fit_selector import (
     VLLMOmniResourceFitSelector,
 )
+from gpustack.policies.candidate_selectors.vllm_resource_fit_selector import (
+    VLLMResourceFitSelector,
+)
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.utils import estimate_diffusion_model_vram
 from gpustack.schemas.models import (
@@ -1480,7 +1483,7 @@ async def test_set_model_gpus_per_replica_clamps_single_replica_manual_overcommi
     )
     assert isinstance(built_omni, VLLMOmniResourceFitSelector)
 
-    # Non-Omni text models with backend=None keep their existing CustomBackend dispatch.
+    # The same backend default uses the regular vLLM selector for text.
     plain_text_model = _make_model(
         "Qwen/Qwen3-8B",
         [CategoryEnum.LLM],
@@ -1490,7 +1493,7 @@ async def test_set_model_gpus_per_replica_clamps_single_replica_manual_overcommi
     built_plain = build_candidate_selector(
         config, plain_text_model, [], resource_view=ResourceView([])
     )
-    assert type(built_plain) is CustomBackendResourceFitSelector
+    assert type(built_plain) is VLLMResourceFitSelector
 
 
 @pytest.mark.asyncio

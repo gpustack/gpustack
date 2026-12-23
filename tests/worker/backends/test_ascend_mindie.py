@@ -520,3 +520,71 @@ def test_mindie_worker_follows_placement_and_keeps_resource_and_rendering_checks
     decision.mode = "strict"
     with pytest.raises(argparse.ArgumentTypeError, match="power of 2"):
         server._prepare_backend_parameters(3, 3, 8192, args[:1], {})
+
+
+def test_serving_script_env_applies_the_scripts_own_settings():
+    from gpustack.worker.backends.ascend_mindie import serving_script_env
+
+    effective = serving_script_env(
+        {
+            "MINDIE_LOG_TO_STDOUT": "0",
+            "MINDIE_LLM_LOG_LEVEL": "DEBUG",
+            "ATB_LOG_LEVEL": "",
+            "X": "1",
+        }
+    )
+
+    # Fixed exports replace the launch's value.
+    assert effective["MINDIE_LOG_TO_STDOUT"] == "1"
+    # Re-exported variables keep the launch's value or take the fallback.
+    assert effective["MINDIE_LLM_LOG_LEVEL"] == "DEBUG"
+    assert effective["MINDIE_LOG_LEVEL"] == "INFO"
+    # `${NAME:-fallback}` also replaces an empty value.
+    assert effective["ATB_LOG_LEVEL"] == "ERROR"
+    assert effective["X"] == "1"
+    # A shell-only fallback is absent from the engine environment.
+    assert "CANN_HOME" not in effective
+
+
+def test_serving_script_env_applies_fallback_to_an_inherited_empty_cann_home():
+    from gpustack.worker.backends.ascend_mindie import serving_script_env
+
+    # Shell assignments retain the export status of inherited variables.
+    assert serving_script_env({"CANN_HOME": ""})["CANN_HOME"] == "/usr/local/Ascend"
+
+
+@pytest.mark.parametrize("script", [True, False])
+def test_mindie_records_the_environment_after_its_serving_script(monkeypatch, script):
+    server = AscendMindIEServer.__new__(AscendMindIEServer)
+    server._model_instance = SimpleNamespace(name="mindie-test")
+    server._get_configured_image = Mock(return_value="image")
+    server._override_entrypoint = lambda command, args, script: (command, args)
+    server._get_configured_resources = Mock(return_value={})
+    server._get_configured_mounts = Mock(return_value=[])
+    server._get_configured_ports = Mock(return_value=[])
+    server._get_container_env_config = Mock(
+        return_value=SimpleNamespace(user=0, group=0, shm_size_gib=1)
+    )
+    server._should_enable_rdma = Mock(return_value=False)
+    server._host_ipc_enabled = Mock(return_value=False)
+    server._resolve_shm_size = Mock(return_value=None)
+    server._format_shm_size_for_log = Mock(return_value="")
+    server._transform_workload_plan = lambda plan: plan
+    server._record_injected_env = Mock()
+    monkeypatch.setattr(
+        "gpustack.worker.backends.ascend_mindie.create_workload", Mock()
+    )
+    env = {"MINDIE_LOG_TO_STDOUT": "0"}
+
+    server._create_workload(
+        deployment_metadata=SimpleNamespace(name="mindie-test", distributed=False),
+        command=["mindieservice_daemon"],
+        command_script="#!/usr/bin/bash" if script else None,
+        command_args=[],
+        env=env,
+        config_files=[],
+        working_dir="/",
+    )
+
+    (recorded,) = server._record_injected_env.call_args.args
+    assert recorded["MINDIE_LOG_TO_STDOUT"] == ("1" if script else "0")

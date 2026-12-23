@@ -590,3 +590,34 @@ def test_sigbus_exit_code_does_not_override_earlier_fatal_log_diagnosis():
 
     assert found is not None
     assert found.signature == "accelerator out of memory"
+
+
+def test_ascend_host_register_rc_107017_diagnoses_shm_exhaustion():
+    line = (
+        "RuntimeError: Engram shared-memory initialization failed: rank 0: "
+        "RuntimeError: aclrtHostRegisterV2 failed: rc=107017 size=24576643584"
+    )
+    found = diagnose(f"INFO starting\n{line}\n")
+
+    assert found is not None
+    assert found.signature == "ascend host memory shm exhausted"
+    assert "/dev/shm" in found.summary
+    assert "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB" in found.summary
+    assert "GPUSTACK_HOST_IPC=false" in found.summary
+    assert found.line == line
+
+
+def test_ascend_host_register_rc_207001_diagnoses_driver_registration_failure():
+    line = (
+        "RuntimeError: Engram shared-memory initialization failed: rank 0: "
+        "RuntimeError: aclrtHostRegisterV2 failed: rc=207001 size=98308270592"
+    )
+    found = diagnose(f"INFO starting\n{line}\n")
+
+    assert found is not None
+    assert found.signature == "ascend host memory registration failed"
+    assert "huge=advise" in found.summary
+    assert "GPUSTACK_HOST_IPC=true" in found.summary
+    assert "HCCL_BUFFSIZE" in found.summary
+    assert "tensor parallelism" in found.summary
+    assert found.line == line

@@ -184,7 +184,7 @@ create a new Secret, and update the Helm value to roll the Tempo and Server Pods
 | higressPlugins.image.tag                 | "" (follows image.tag)            | Required together with repository when pinning a dedicated image          |
 | higressPlugins.image.pullPolicy          | IfNotPresent                      | Higress plugins image pull policy                                         |
 | higressPlugins.resources                 | limits 2000m / 1024Mi             | Plugin-server pod resources; the limits carry the gateway start-up wasm download burst |
-| worker.gpuVendors                        | [nvidia]                          | List of GPU vendors; `[]` renders the CPU worker DaemonSet only           |
+| worker.gpuVendors                        | [nvidia]                          | GPU vendors; `[]` renders the CPU DaemonSet only; unknown names fail      |
 | worker.intel.nodeSelector                | {}                                | `intel` vendor only: replaces the class-scoped NFD GPU label and skips the bundled `NodeFeatureRule` |
 | worker.intel.injectionPolicy             | ""                                | `intel` vendor only: how model Pods get their cards (`Env`, `Auto`, `KDP`); empty leaves it to the runtime (`Auto`) |
 | worker.cpuEnabled                        | true                              | Render the CPU worker DaemonSet; `false` requires a GPU vendor            |

@@ -1054,6 +1054,7 @@ def _mock_worker(name, gpu_count, total_memory=80 * 1024**3):
 def _mock_model(backend_parameters=None, backend_version="0.18.0"):
     model = MagicMock()
     model.backend = "vLLM"
+    model.run_command = None
     model.backend_parameters = backend_parameters
     model.backend_version = backend_version
     model.name = "test-model"

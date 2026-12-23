@@ -25,6 +25,7 @@ from transformers.integrations.heterogeneity.configuration_utils import (
 from gpustack.schemas.models import (
     BackendEnum,
     CategoryEnum,
+    ModelSpecBase,
     is_image_or_video_model,
     is_omni_model,
 )
@@ -36,7 +37,10 @@ from gpustack.utils.command import (
     flatten_to_argv,
 )
 from gpustack.utils.model_config import get_hf_text_config, get_max_model_len
+from gpustack.utils.template import deployment_variables, render
+from gpustack.utils.vllm_kv_cache import combine_vllm_argv
 from gpustack.utils.vllm_topology import (
+    MultinodeUserParallelism,
     managed_lb_parallelism,
     parse_user_parallelism,
     validate_multinode_topology,
@@ -115,6 +119,30 @@ def split_command_arguments(command: Optional[str]) -> List[str]:
         return shlex.split(command)
     except ValueError:
         return command.split()
+
+
+def vllm_placement_arguments(model: ModelSpecBase) -> List[str]:
+    """Read deployment flags in launch order without changing the stored command."""
+    command = getattr(model, "run_command", None)
+    if not command or (model.backend and model.backend != BackendEnum.VLLM):
+        return combine_vllm_argv(model.backend_parameters)
+
+    # The worker owns these values. Neither a placeholder nor an env entry
+    # named gpu_count tells us how many cards will be assigned.
+    variables = dict(model.env or {})
+    for name in deployment_variables():
+        variables[name] = "{{" + name + "}}"
+    rendered = render(command, variables, context="run command")
+    return combine_vllm_argv(
+        model.backend_parameters, split_command_arguments(rendered)
+    )
+
+
+def vllm_placement_parallelism(model: ModelSpecBase) -> MultinodeUserParallelism:
+    """Use the same dimensions to size a replica and validate its allocation."""
+    return parse_user_parallelism(
+        vllm_placement_arguments(model), last_wins=True, tokenized=True
+    )
 
 
 def has_explicit_context_length(
@@ -277,8 +305,9 @@ def _resolve_vllm_parallelism(
     executor_params: Optional[Sequence[str]] = None,
     *,
     strict: bool = False,
+    user: Optional[MultinodeUserParallelism] = None,
 ) -> CandidateParallelism:
-    parsed = parse_user_parallelism(params, last_wins=True, tokenized=True)
+    parsed = user or parse_user_parallelism(params, last_wins=True, tokenized=True)
     pcp = max(1, parsed.pcp or 1)
     if vllm_lb_mode(params, tokenized=True) != "internal":
         try:
@@ -393,6 +422,7 @@ def placement_parallelism(
         model.backend_version,
         model.image_name,
         strict=True,
+        user=vllm_placement_parallelism(model),
     )
 
 
@@ -627,9 +657,8 @@ def estimate_available_kv_bytes_per_gpu(
             * _resolve_memory_utilization(backend_parameters, backend_family)
         )
     else:
-        # Selectors only inspect model.backend_parameters for utilization flags.
-        # When run_command specifies a tighter utilization, clamp against the
-        # physical GPU total so KV sizing does not budget at the selector's 0.9.
+        # A resolved launch template can impose a tighter utilization limit
+        # than the deployment flags available during placement.
         explicit_util = _explicit_memory_utilization(backend_parameters, backend_family)
         if explicit_util is not None:
             min_physical_total = _candidate_min_physical_gpu_total(

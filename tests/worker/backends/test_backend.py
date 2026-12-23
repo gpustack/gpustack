@@ -1171,6 +1171,42 @@ def test_vllm_workload_creation_uses_the_selected_lifecycle(
     ]
 
 
+def test_managed_vllm_records_the_environment_its_workload_runs_with():
+    """The record is taken from the finished plan, after the managed layout
+    has rewritten the DP coordinator variables."""
+    from unittest.mock import MagicMock
+
+    backend, _ = _external_backend()
+    backend._model.env = {}
+    backend._get_configured_mounts = lambda: []
+    backend._get_configured_ports = lambda: []
+    backend._get_configured_files = lambda: []
+    backend._get_container_env_config = lambda env: types.SimpleNamespace(
+        user=0, group=0, shm_size_gib=1
+    )
+    backend._host_ipc_enabled = lambda: False
+    backend._transform_workload_plan = lambda plan: plan
+    backend._workload_plan_callback = MagicMock()
+    backend._record_injected_env = MagicMock()
+
+    backend._create_workload(
+        backend._model_instance.get_deployment_metadata(7),
+        ["vllm", "serve"],
+        '#!/bin/sh\nexec "$@"',
+        ["/models/moe"],
+        {"VLLM_PORT": "41000", "VLLM_DP_MASTER_PORT": "41001"},
+        "image",
+    )
+
+    (recorded,) = backend._record_injected_env.call_args.args
+    _, plans = backend._workload_plan_callback.call_args.args
+    final = {item.name: item.value for item in plans[0].containers[0].envs}
+    assert recorded == final
+    assert "VLLM_PORT" not in recorded
+    assert recorded["VLLM_DP_MASTER_IP"] == "10.0.0.7"
+    assert recorded["VLLM_DP_MASTER_PORT"] != "41001"
+
+
 @pytest.mark.parametrize("grace", [1, 10, 30, 120])
 def test_external_supervisor_shutdown_finishes_before_container_deadline(grace):
     backend, plan = _external_backend()
