@@ -503,6 +503,18 @@ def test_community_source_rejects_padded_reserved_names_in_strict_mode(name, kin
     assert compute_disappearing_backend_versions([stored], versions) == set()
 
 
+@pytest.mark.parametrize("name", ["   ", "\t", "\u3000"])
+def test_community_source_rejects_blank_names_on_write(name):
+    cards = [_backend(n, {"v1": "img:v1"}) for n in (name, "vendor")]
+    raw = yaml.safe_dump(cards)
+    with pytest.raises(ValueError, match="missing backend_name"):
+        normalize_backend_yaml(raw, strict=True)
+
+    stored = SourceContent("custom", SourceTypeEnum.URL, raw)
+    versions = {(name, "v1"), ("vendor", "v1")}
+    assert compute_disappearing_backend_versions([stored], versions) == set()
+
+
 @pytest.mark.parametrize("family", ["vLLM", "SGLang", None])
 def test_normalize_backend_yaml_keeps_family(family):
     card = _backend("foo", {"nightly": "img:nightly"}, backend_family=family)

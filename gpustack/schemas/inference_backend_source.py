@@ -178,14 +178,14 @@ def _parse_backend_yaml(
             raise ValueError(f"entry #{index} must be a mapping")
         # ``str``: a YAML key can be an int, and the report below sorts them.
         unknown_fields.update(str(key) for key in config if key not in _RECOGNIZED_KEYS)
-        name = config.get("backend_name")
-        if not name:
-            raise ValueError(f"entry #{index} is missing backend_name")
+        name = config.get("backend_name") or ""
         if not isinstance(name, str):
             raise ValueError(f"entry #{index} backend_name must be a string")
         # Both reservation checks ignore case. Trim only the lookup key for
         # incoming cards and keep stored identities intact during reconciliation.
         lookup_name = name if stored else name.strip()
+        if not lookup_name:
+            raise ValueError(f"entry #{index} is missing backend_name")
         if not _accept_community_backend_name(lookup_name, strict=strict):
             continue
         version_configs = config.get("version_configs")
