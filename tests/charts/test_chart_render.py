@@ -1126,6 +1126,68 @@ class TestServerAndWorker:
         }
 
 
+class TestWorkerProbes:
+    """Worker probes are values, so a worker that is slow to register or busy
+    under load can be tuned without patching the DaemonSet."""
+
+    @staticmethod
+    def _worker_container(docs: list[dict]) -> dict:
+        return next(
+            doc["spec"]["template"]["spec"]["containers"][0]
+            for doc in docs
+            if doc["kind"] == "DaemonSet"
+            and doc["metadata"]["name"] == "gpustack-worker"
+        )
+
+    def test_worker_defers_liveness_with_a_startup_probe(self):
+        container = self._worker_container(render("--set", "worker.enabled=true"))
+        assert container["startupProbe"] == {
+            "httpGet": {"path": "/healthz", "port": "api"},
+            "periodSeconds": 10,
+            "timeoutSeconds": 2,
+            "failureThreshold": 30,
+        }
+        assert container["readinessProbe"] == {
+            "httpGet": {"path": "/readyz", "port": "api"},
+            "initialDelaySeconds": 5,
+            "periodSeconds": 10,
+            "timeoutSeconds": 5,
+            "failureThreshold": 3,
+            "successThreshold": 1,
+        }
+        assert container["livenessProbe"] == {
+            "httpGet": {"path": "/healthz", "port": "api"},
+            "initialDelaySeconds": 10,
+            "periodSeconds": 10,
+            "timeoutSeconds": 5,
+            "failureThreshold": 5,
+            "successThreshold": 1,
+        }
+
+    def test_worker_probes_merge_partial_overrides_and_can_be_disabled(self):
+        container = self._worker_container(
+            render(
+                "--set",
+                "worker.enabled=true",
+                "--set",
+                "worker.readinessProbe.timeoutSeconds=9",
+                "--set",
+                "worker.livenessProbe=null",
+            )
+        )
+        readiness = dict(container["readinessProbe"])
+        assert readiness.pop("timeoutSeconds") == 9
+        assert readiness == {
+            "httpGet": {"path": "/readyz", "port": "api"},
+            "initialDelaySeconds": 5,
+            "periodSeconds": 10,
+            "failureThreshold": 3,
+            "successThreshold": 1,
+        }
+        assert "livenessProbe" not in container
+        assert container["startupProbe"]["failureThreshold"] == 30
+
+
 @pytest.mark.parametrize(
     "certmanager, override, expected",
     [
