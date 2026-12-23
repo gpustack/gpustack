@@ -746,6 +746,21 @@ ENV CAMBRICON_VISIBLE_DEVICES="all" \
     LD_LIBRARY_PATH="/usr/local/neuware/lib64:${LD_LIBRARY_PATH}" \
     GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES="/usr/local/neuware;${GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES}"
 
+## Active all Denglin devices detection,
+## works with (default) Denglin container runtime (dlrt) and privileged mode.
+## DLRT injects libdlml.so and the device nodes only when a device-selection
+## variable is present, so the image declares all devices for detection.
+## See https://github.com/gpustack/gpustack/issues/7066.
+## Runs:
+## - With container runtime installed:
+##   + If installed Denglin container runtime (dlrt) as default runtime, try with:
+##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --privileged ...
+##   + If there are multiple container runtimes installed, try with:
+##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --privileged --runtime dlrt ...
+## - Without container runtime installed:
+##   Denglin detection is unavailable: DLML reaches the container only through dlrt.
+ENV DENGLIN_DEVICES="all"
+
 ## Active all Hygon devices detection,
 ## works with (default) Hygon container runtime and privileged mode.
 ## See https://github.com/Project-HAMi/dcu-dcgm/blob/master/pkg/dcgm/include/rocm_smi.h.
