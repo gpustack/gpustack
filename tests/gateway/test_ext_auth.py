@@ -26,8 +26,10 @@ import pytest
 from gpustack import envs
 from gpustack.security import LEGACY_TOKEN_ACCESS_KEY
 from gpustack.config.config import GatewayPluginEntry
+from gpustack.api.auth import GATEWAY_MCP_SERVER_HEADER
 from gpustack.gateway.client import WasmPluginMatchRule, WasmPluginSpec
 from gpustack.gateway.ext_auth import (
+    ext_auth_default_config,
     ext_auth_init_spec_diff,
     ext_auth_reconcile_spec_diff,
     mcp_server_prefix,
@@ -794,6 +796,21 @@ def test_the_route_gate_is_anchored():
         r"^default/ai\-route\-route\-",
         r"^default/mcp\-server\-",
     ]
+
+
+def test_the_authorization_call_forwards_no_client_supplied_org_header():
+    """``X-Organization-Id`` is a management-API header the client chooses.
+    Forwarding it to /token-auth would let a caller pick the Org the MCP
+    authorization is evaluated in; the server does not read it there, so it
+    must not be in the allow-list at all."""
+    config = ext_auth_default_config(_cfg(), MagicMock())
+    allowed = [
+        entry["exact"]
+        for entry in config["authz"]["authorization_request"]["allowed_headers"]
+    ]
+    assert "X-Organization-Id" not in allowed
+    # The gateway-asserted MCP server id is the header the branch needs.
+    assert GATEWAY_MCP_SERVER_HEADER in allowed
 
 
 def test_startup_keeps_the_tables_the_database_owns():

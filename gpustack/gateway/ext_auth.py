@@ -383,9 +383,6 @@ def ext_auth_default_config(
                     # than by parsing the request path. Written at the route
                     # layer, so it is authoritative by the time it is read.
                     {"exact": GATEWAY_MCP_SERVER_HEADER},
-                    # MCP: lets the authorization call resolve the caller's
-                    # acting Org the way the management API does.
-                    {"exact": "X-Organization-Id"},
                 ],
                 # The asserted-identity headers are absent on purpose: their
                 # values are computed per request from what the plugin resolved,
