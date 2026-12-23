@@ -10,6 +10,7 @@ was first accepted, so replaying through accumulation would bill the request
 twice.
 """
 
+import asyncio
 import json
 import threading
 from contextlib import asynccontextmanager
@@ -74,6 +75,10 @@ def _jsonl(path):
     return [json.loads(line) for line in path.read_text().splitlines() if line]
 
 
+async def _wait_for_spill_writer():
+    await mc.wait_for_spill_writer()
+
+
 @pytest.fixture(autouse=True)
 def reset_state():
     for buffers in (
@@ -85,9 +90,14 @@ def reset_state():
     mc._usage_details_spill_dir = None
     mc._spill_files = []
     mc._spill_next_seq = 1
+    mc._spill_pending = None
+    mc._spill_writer_task = None
+    mc._spill_pending_rows = 0
+    mc._spill_writing = False
     mc._SPILL_OVERFLOW_THROTTLE.reset()
     mc._SPILL_WRITE_FAILURE_THROTTLE.reset()
     mc._SPILL_REPLAY_FAILURE_THROTTLE.reset()
+    mc._SPILL_BACKLOG_THROTTLE.reset()
     yield
     for buffers in (
         gateway_metrics_buffer,
@@ -98,6 +108,10 @@ def reset_state():
     mc._usage_details_spill_dir = None
     mc._spill_files = []
     mc._spill_next_seq = 1
+    mc._spill_pending = None
+    mc._spill_writer_task = None
+    mc._spill_pending_rows = 0
+    mc._spill_writing = False
 
 
 @pytest_asyncio.fixture
@@ -228,6 +242,7 @@ async def test_trim_spills_evicted_rows_as_json_lines(spill_dir, monkeypatch):
 
     await accumulate_gateway_metrics([_metric(REQUEST_ID)])
     await accumulate_gateway_metrics([_metric(OTHER_REQUEST_ID)])
+    await _wait_for_spill_writer()
 
     # The buffer stays bounded and the evicted row is on disk, not in memory.
     assert [metric.request_id for metric in gateway_details_buffer] == [
@@ -249,6 +264,7 @@ async def test_trim_never_leaves_a_tmp_file_behind(spill_dir, monkeypatch):
 
     await accumulate_gateway_metrics([_metric(REQUEST_ID)])
     await accumulate_gateway_metrics([_metric(OTHER_REQUEST_ID)])
+    await _wait_for_spill_writer()
 
     assert list(spill_dir.glob("*.tmp")) == []
     assert list(spill_dir.glob("*.jsonl")) == [_spill_path(spill_dir, 1)]
@@ -266,6 +282,7 @@ async def test_disk_full_falls_back_to_dropping(spill_dir, monkeypatch, caplog):
     with caplog.at_level("CRITICAL"):
         await accumulate_gateway_metrics([_metric(REQUEST_ID)])
         await accumulate_gateway_metrics([_metric(OTHER_REQUEST_ID)])
+        await _wait_for_spill_writer()
 
     assert [metric.request_id for metric in gateway_details_buffer] == [
         OTHER_REQUEST_ID
@@ -284,10 +301,12 @@ async def test_a_retry_after_spill_is_accepted_and_replay_restores_the_audit_row
 
     await accumulate_gateway_metrics([_metric(REQUEST_ID)])
     await accumulate_gateway_metrics([_metric(OTHER_REQUEST_ID)])
+    await _wait_for_spill_writer()
     # The original is already spilled, so the retry is outside the dedup
     # window: it is accepted and the rollup counts the request again. Replay
     # restores the original audit row afterwards.
     await accumulate_gateway_metrics([_metric(REQUEST_ID, input_token=99)])
+    await _wait_for_spill_writer()
     # The retry itself evicts OTHER_REQUEST_ID, so both originals are on disk.
     assert _spill_path(spill_dir, 1).exists()
     assert _spill_path(spill_dir, 2).exists()
@@ -433,6 +452,7 @@ async def test_spill_cap_drops_the_oldest_file(spill_dir, monkeypatch, caplog):
     with caplog.at_level("WARNING"):
         await accumulate_gateway_metrics([_metric("c" * 36)])
         await accumulate_gateway_metrics([_metric("d" * 36)])
+        await _wait_for_spill_writer()
 
     assert not first.exists()
     assert second.exists()
@@ -448,6 +468,7 @@ async def test_restart_replays_spilled_rows(spill_dir, db, monkeypatch):
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
     await accumulate_gateway_metrics([_metric(REQUEST_ID)])
     await accumulate_gateway_metrics([_metric(OTHER_REQUEST_ID)])
+    await _wait_for_spill_writer()
     assert _spill_path(spill_dir, 1).exists()
 
     # A restart loses the in-memory buffer, dedup set and file index; the
@@ -503,6 +524,7 @@ async def test_a_new_spill_does_not_inherit_an_orphan_offset(
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
     await accumulate_gateway_metrics([_metric(REQUEST_ID)])
     await accumulate_gateway_metrics([_metric(OTHER_REQUEST_ID)])
+    await _wait_for_spill_writer()
     assert _spill_path(spill_dir, 1).exists()
 
     # A restart must not read the leftover sidecar as "this file is consumed".
@@ -533,6 +555,7 @@ async def test_spill_disk_work_runs_off_the_event_loop(spill_dir, monkeypatch):
 
     await accumulate_gateway_metrics([_metric(REQUEST_ID)])
     await accumulate_gateway_metrics([_metric(OTHER_REQUEST_ID)])
+    await _wait_for_spill_writer()
 
     assert seen["thread"] != threading.main_thread().ident
     assert seen["lock_held"] is False
@@ -648,6 +671,7 @@ async def test_a_failed_ring_deletion_rejects_the_new_spill(
     with caplog.at_level("CRITICAL"):
         await accumulate_gateway_metrics([_metric("b" * 36)])
         await accumulate_gateway_metrics([_metric("c" * 36)])
+        await _wait_for_spill_writer()
 
     assert first.exists()
     assert not _spill_path(spill_dir, 2).exists()
@@ -662,6 +686,7 @@ async def test_a_failed_flush_keeps_the_rollup_of_a_spilled_row(
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
     await accumulate_gateway_metrics([_metric(REQUEST_ID)])
     await accumulate_gateway_metrics([_metric(OTHER_REQUEST_ID)])
+    await _wait_for_spill_writer()
     # REQUEST_ID is spilled; only OTHER_REQUEST_ID remains in the details
     # buffer, so a rebuild from details alone would lose the first rollup.
     assert _spill_path(spill_dir, 1).exists()
@@ -706,3 +731,78 @@ async def test_a_failed_unlink_does_not_replay_the_last_batch_again(
     assert await mc.replay_usage_details_spill() == 0
 
     assert [row.request_id for row in await _details(db)] == [REQUEST_ID]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_request_does_not_lose_the_spill_write(
+    spill_dir, monkeypatch
+):
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+    started = threading.Event()
+    release = threading.Event()
+    real = mc._spill_dropped_details
+
+    def blocked_write(dropped):
+        started.set()
+        release.wait(timeout=5)
+        return real(dropped)
+
+    monkeypatch.setattr(mc, "_spill_dropped_details", blocked_write)
+
+    request = asyncio.create_task(
+        accumulate_gateway_metrics([_metric(REQUEST_ID), _metric(OTHER_REQUEST_ID)])
+    )
+    while not started.is_set():
+        await asyncio.sleep(0)
+    request.cancel()
+    await asyncio.gather(request, return_exceptions=True)
+
+    # The collector owns the row, so cancelling the request leaves its id
+    # held until the write resolves.
+    assert gateway_details_request_ids == {REQUEST_ID, OTHER_REQUEST_ID}
+
+    release.set()
+    await mc.wait_for_spill_writer()
+
+    assert _spill_path(spill_dir, 1).exists()
+    assert gateway_details_request_ids == {OTHER_REQUEST_ID}
+
+
+@pytest.mark.asyncio
+async def test_a_full_spill_backlog_drops_the_batch_and_releases_ids(
+    spill_dir, monkeypatch, caplog
+):
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_SPILL_PENDING_MAX_ROWS", 1)
+    started = threading.Event()
+    release = threading.Event()
+    real = mc._spill_dropped_details
+
+    def blocked_write(dropped):
+        started.set()
+        release.wait(timeout=5)
+        return real(dropped)
+
+    monkeypatch.setattr(mc, "_spill_dropped_details", blocked_write)
+
+    await accumulate_gateway_metrics([_metric(REQUEST_ID), _metric(OTHER_REQUEST_ID)])
+    while not started.is_set():
+        await asyncio.sleep(0)
+
+    # The first overflow holds the single pending slot and keeps its id.
+    assert mc._spill_pending_rows == 1
+    assert gateway_details_request_ids == {REQUEST_ID, OTHER_REQUEST_ID}
+
+    with caplog.at_level("CRITICAL"):
+        await accumulate_gateway_metrics([_metric("c" * 36)])
+
+    assert "spill backlog is full" in caplog.text
+    # The dropped batch released its id; the queued one is still owned.
+    assert gateway_details_request_ids == {REQUEST_ID, "c" * 36}
+
+    release.set()
+    await mc.wait_for_spill_writer()
+
+    assert _spill_path(spill_dir, 1).exists()
+    assert gateway_details_request_ids == {"c" * 36}
+    assert mc._spill_pending_rows == 0

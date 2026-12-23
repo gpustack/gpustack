@@ -22,6 +22,8 @@ from gpustack.server.metrics_collector import (
     gateway_details_buffer,
     gateway_metrics_buffer,
     gateway_buffers_lock,
+    start_usage_details_spill_writer,
+    stop_usage_details_spill_writer,
 )
 
 logger = logging.getLogger(__name__)
@@ -97,6 +99,7 @@ def create_usage_ingest_app(cfg: Config) -> FastAPI:
         # The server migrated the schema; this process only connects. Running
         # init_db here would drop and recreate shared views under a live API.
         await connect_db(cfg.get_database_url())
+        await start_usage_details_spill_writer()
         stop = asyncio.Event()
         flusher = asyncio.create_task(_flush_until_stopped(stop))
         try:
@@ -135,6 +138,9 @@ def create_usage_ingest_app(cfg: Config) -> FastAPI:
                     )
                 except Exception:
                     logger.exception("Error flushing gateway metrics on shutdown")
+            await stop_usage_details_spill_writer(
+                timeout=max(deadline - loop.time(), 0.0)
+            )
             async with gateway_buffers_lock:
                 unflushed = len(gateway_metrics_buffer), len(gateway_details_buffer)
             if unflushed != (0, 0):

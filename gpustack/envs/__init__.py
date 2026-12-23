@@ -651,6 +651,15 @@ USAGE_DETAILS_SPILL_MAX_BYTES = int(
 USAGE_DETAILS_REPLAY_BATCH_SIZE = max(
     1, int(os.getenv("GPUSTACK_USAGE_DETAILS_REPLAY_BATCH_SIZE", 1000))
 )
+# Rows a process may hold in the pending spill backlog while the single
+# background writer drains them. The details buffer cap bounds the buffer, but
+# evicted rows wait here for disk; this caps that wait so a slow disk during a
+# database outage cannot grow memory without bound. A batch that does not fit
+# is dropped with a throttled CRITICAL log and its dedup ids are released,
+# the same fallback as a failed spill write. 0 disables spill backlog.
+USAGE_DETAILS_SPILL_PENDING_MAX_ROWS = max(
+    0, int(os.getenv("GPUSTACK_USAGE_DETAILS_SPILL_PENDING_MAX_ROWS", 10000))
+)
 
 # ``resource_events`` hot/cold archival — same shape as the model_usage_details
 # pair above. The events table grows much slower (lifecycle events, not per

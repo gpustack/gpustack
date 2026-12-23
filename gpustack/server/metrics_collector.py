@@ -170,6 +170,7 @@ class _LogThrottle:
 _SPILL_OVERFLOW_THROTTLE = _LogThrottle(60.0)
 _SPILL_WRITE_FAILURE_THROTTLE = _LogThrottle(60.0)
 _SPILL_REPLAY_FAILURE_THROTTLE = _LogThrottle(60.0)
+_SPILL_BACKLOG_THROTTLE = _LogThrottle(60.0)
 _BATCH_DUPLICATE_REPORT_THROTTLE = _LogThrottle(60.0)
 _BUFFER_DUPLICATE_REPORT_THROTTLE = _LogThrottle(60.0)
 
@@ -183,6 +184,15 @@ _spill_next_seq: int = 1
 # updates all touch the same directory. Held inside worker threads only, so
 # the event loop never waits on it.
 _spill_disk_lock = threading.Lock()
+# Pending spill writes and the single task that owns them. A request only
+# enqueues; it never waits on disk, so a cancelled request cannot take an
+# already-acknowledged audit row with it. The writer releases the dedup ids
+# when the write resolves.
+_spill_pending: Optional[asyncio.Queue] = None
+_spill_writer_task: Optional[asyncio.Task] = None
+_spill_pending_rows: int = 0
+_spill_writing: bool = False
+_SPILL_WRITER_STOP_SECONDS = 1.0
 
 
 # Maximum UnixMilli representable across all IANA timezone offsets (UTC-12 to
@@ -758,21 +768,25 @@ def _trim_details_buffer_locked() -> List["ModelUsageMetrics"]:
 
 
 async def _spill_dropped_rows(dropped: List["ModelUsageMetrics"]) -> None:
-    """Spill ``dropped`` off the event loop, then release their dedup ids.
+    """Hand ``dropped`` to the background spill writer.
 
-    The ids stay registered for the duration of the write. Afterwards they are
-    released whether the write succeeded or not: a spilled row is out of this
-    process's dedup window, so a retry that arrives before replay completes is
-    accepted and may count the rollup a second time -- the same trade a full
-    spill ring makes. Replay only restores the audit row.
+    The ids stay registered until the writer resolves the write. Afterwards
+    they are released whether the write succeeded or not: a spilled row is out
+    of this process's dedup window, so a retry that arrives before replay
+    completes is accepted and may count the rollup a second time -- the same
+    trade a full spill ring makes. Replay only restores the audit row.
+
+    A request only enqueues and returns; it never waits on the write, so a
+    cancelled request cannot lose an already-acknowledged row. The pending
+    backlog is capped separately from the details buffer: when it is full the
+    batch is dropped here and its ids are released, matching the disk-full
+    fallback.
     """
+    global _spill_pending_rows
     if not dropped:
         return
     if _usage_details_spill_dir is None:
-        async with gateway_buffers_lock:
-            gateway_details_request_ids.difference_update(
-                _dedup_request_id(metric) for metric in dropped
-            )
+        await _release_dropped_ids(dropped)
         if (count := _SPILL_OVERFLOW_THROTTLE.hit()) is not None:
             logger.warning(
                 "gateway_details_buffer exceeded cap (%d) %d time(s) in the "
@@ -786,17 +800,44 @@ async def _spill_dropped_rows(dropped: List["ModelUsageMetrics"]) -> None:
             )
         return
 
-    try:
-        spilled_count, file_count, total_bytes = await asyncio.to_thread(
-            _spill_dropped_details, dropped
-        )
-    finally:
-        # The write owns the rows until it resolves; after that they are
-        # either on disk or gone, and either way a retry may be accepted.
-        async with gateway_buffers_lock:
-            gateway_details_request_ids.difference_update(
-                _dedup_request_id(metric) for metric in dropped
+    await start_usage_details_spill_writer()
+    if _spill_pending_rows + len(dropped) > envs.USAGE_DETAILS_SPILL_PENDING_MAX_ROWS:
+        await _release_dropped_ids(dropped)
+        if (count := _SPILL_BACKLOG_THROTTLE.hit()) is not None:
+            logger.critical(
+                "Usage-details spill backlog is full (%d row(s) pending, cap "
+                "%d); dropped %d evicted detail row(s) (%d drop(s) in the last "
+                "~%ds). Likely cause: a slow or full spill directory during a "
+                "database outage.",
+                _spill_pending_rows,
+                envs.USAGE_DETAILS_SPILL_PENDING_MAX_ROWS,
+                len(dropped),
+                count,
+                int(_SPILL_BACKLOG_THROTTLE.interval),
             )
+        return
+
+    _spill_pending_rows += len(dropped)
+    _spill_pending.put_nowait(dropped)
+
+
+async def _release_dropped_ids(dropped: List["ModelUsageMetrics"]) -> None:
+    """Stop treating ``dropped`` as inside the dedup window."""
+    if not dropped:
+        return
+    async with gateway_buffers_lock:
+        gateway_details_request_ids.difference_update(
+            _dedup_request_id(metric) for metric in dropped
+        )
+
+
+def _log_spill_write(
+    dropped: List["ModelUsageMetrics"],
+    spilled_count: int,
+    file_count: int,
+    total_bytes: int,
+) -> None:
+    """Report one resolved spill write: all rows, or how many were dropped."""
     if spilled_count == len(dropped):
         if (count := _SPILL_OVERFLOW_THROTTLE.hit()) is not None:
             logger.warning(
@@ -827,6 +868,97 @@ async def _spill_dropped_rows(dropped: List["ModelUsageMetrics"]) -> None:
         )
 
 
+async def start_usage_details_spill_writer() -> None:
+    """Start this process's single spill writer if it is not running.
+
+    The writer is owned by the collector, not by any request: it is created
+    with the flush loop and lazily by the first overflow, and it survives the
+    coroutine that enqueued a batch. A task left on a previous event loop is
+    abandoned; tests and a reconfigured process start a fresh one.
+    """
+    global _spill_pending, _spill_writer_task, _spill_pending_rows, _spill_writing
+    if _usage_details_spill_dir is None:
+        return
+    if (
+        _spill_writer_task is not None
+        and not _spill_writer_task.done()
+        and _spill_writer_task.get_loop() is asyncio.get_running_loop()
+    ):
+        return
+    _spill_pending = asyncio.Queue()
+    _spill_pending_rows = 0
+    _spill_writing = False
+    _spill_writer_task = asyncio.create_task(_spill_writer_loop(_spill_pending))
+
+
+async def stop_usage_details_spill_writer(
+    timeout: float = _SPILL_WRITER_STOP_SECONDS,
+) -> None:
+    """Drain the pending spill writes and stop the writer.
+
+    Bounded so a slow disk cannot hold shutdown open; on timeout the writer is
+    cancelled and whatever was still pending is lost, as the process is
+    exiting anyway.
+    """
+    global _spill_writer_task
+    task = _spill_writer_task
+    if task is None or task.done():
+        return
+    if _spill_pending is not None:
+        _spill_pending.put_nowait(None)
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+    except asyncio.TimeoutError:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        logger.error(
+            "Usage-details spill writer did not finish within %.1fs; " "abandoning it.",
+            timeout,
+        )
+    except asyncio.CancelledError:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
+async def _spill_writer_loop(queue: "asyncio.Queue") -> None:
+    """Write queued spill batches in order and release their ids afterwards."""
+    global _spill_pending_rows, _spill_writing
+    while True:
+        dropped = await queue.get()
+        if dropped is None:
+            queue.task_done()
+            return
+        _spill_writing = True
+        try:
+            try:
+                spilled_count, file_count, total_bytes = await asyncio.to_thread(
+                    _spill_dropped_details, dropped
+                )
+            except Exception:
+                logger.exception(
+                    "Could not write %d evicted usage-detail row(s) to the "
+                    "usage-details spill directory; dropping them.",
+                    len(dropped),
+                )
+                spilled_count, file_count, total_bytes = 0, 0, 0
+            _log_spill_write(dropped, spilled_count, file_count, total_bytes)
+        finally:
+            _spill_pending_rows = max(0, _spill_pending_rows - len(dropped))
+            await _release_dropped_ids(dropped)
+            _spill_writing = False
+            queue.task_done()
+
+
+async def wait_for_spill_writer() -> None:
+    """Wait until the pending spill backlog has been written and released."""
+    while _spill_pending_rows > 0 or _spill_writing:
+        task = _spill_writer_task
+        if task is None or task.done():
+            return
+        await asyncio.sleep(0)
+
+
 def configure_usage_details_spill(data_dir: Optional[str], process_name: str) -> bool:
     """Point the details-buffer spill at a directory and scan what is there.
 
@@ -842,6 +974,11 @@ def configure_usage_details_spill(data_dir: Optional[str], process_name: str) ->
         evicted rows instead of writing them.
     """
     global _usage_details_spill_dir, _spill_files, _spill_next_seq
+    global _spill_pending, _spill_writer_task, _spill_pending_rows, _spill_writing
+    _spill_pending = None
+    _spill_writer_task = None
+    _spill_pending_rows = 0
+    _spill_writing = False
     configured = envs.USAGE_DETAILS_SPILL_DIR
     if configured:
         spill_dir = Path(configured)
@@ -1446,17 +1583,21 @@ async def _release_request_ids(request_ids: Set[Optional[str]]) -> None:
 
 
 async def flush_gateway_metrics_to_db():
-    while True:
-        await asyncio.sleep(FLUSH_INTERVAL_SECONDS)
-        try:
-            await flush_gateway_metrics()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            # Never let a flush error escape this loop -- an unhandled
-            # exception propagates through the server's asyncio.gather and
-            # crashes the whole process. Log and retry on the next tick.
-            logger.exception("Error in gateway metrics flush loop")
+    await start_usage_details_spill_writer()
+    try:
+        while True:
+            await asyncio.sleep(FLUSH_INTERVAL_SECONDS)
+            try:
+                await flush_gateway_metrics()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Never let a flush error escape this loop -- an unhandled
+                # exception propagates through the server's asyncio.gather and
+                # crashes the whole process. Log and retry on the next tick.
+                logger.exception("Error in gateway metrics flush loop")
+    finally:
+        await stop_usage_details_spill_writer()
 
 
 # Named lock that serializes rollup writes across processes for the duration
