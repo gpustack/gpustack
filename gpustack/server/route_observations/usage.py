@@ -218,6 +218,7 @@ async def summaries(
     values = {i: _recent[k] for i, k in keys.items() if k in _recent}
     if len(values) == len(keys):
         return values
+    missing = {}
     try:
         async with asyncio.timeout(_READ_SECONDS):
             async with _scan:
@@ -232,7 +233,12 @@ async def summaries(
             values[i] = obs.UsageEvidence(
                 start=end - _WINDOW, end=end, status="limited", limit_reason="timeout"
             )
-            values[i] = _recent.setdefault(keys[i], values[i])
+            # A timeout spent waiting for another page's scan gives no
+            # reason to block this page's next lookup for the cache TTL.
+            if i in missing:
+                values[i] = _recent.setdefault(keys[i], values[i])
+            else:
+                values[i] = _recent.get(keys[i], values[i])
     return values
 
 

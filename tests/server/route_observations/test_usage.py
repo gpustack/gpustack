@@ -364,6 +364,20 @@ async def test_budget_failure_is_not_zero_traffic(targets, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_summary_lock_wait_does_not_cache_an_unattempted_scan(
+    targets, monkeypatch
+):
+    session = session_with()
+    monkeypatch.setattr(usage, "_READ_SECONDS", 0.01)
+    async with usage._scan:
+        result = (await usage.summaries(session, {6: targets}))[6]
+    assert result.limit_reason == "timeout"
+    session.exec.assert_not_awaited()
+    assert (await usage.summaries(session, {6: targets}))[6].status == "available"
+    session.exec.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_summary_volume_budget_reports_reason(targets, monkeypatch):
     monkeypatch.setattr(usage, "_MAX_SOURCES", 1)
     result = await usage.summaries(session_with(object(), object()), {6: targets})
