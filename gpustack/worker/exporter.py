@@ -15,6 +15,7 @@ from prometheus_client.core import (
     GaugeMetricFamily,
     InfoMetricFamily,
 )
+from gpustack.api.exceptions import ServiceUnavailableException
 from gpustack.client.generated_clientset import ClientSet
 from gpustack.config.config import Config
 from gpustack.logging import setup_logging, uvicorn_log_config
@@ -334,16 +335,7 @@ class MetricExporter(Collector):
         # (compute_worker_allocated against the ModelInstance table). We
         # recompute here purely to keep the Prometheus metric working,
         # using the same helper to guarantee identical math.
-        allocated_vram: dict[int, int] = {}
-        try:
-            clientset = self._clientset_getter()
-            if clientset is not None:
-                model_instances = clientset.model_instances.list()
-                allocated_vram = compute_worker_allocated(
-                    model_instances.items, self._worker_id_getter()
-                ).vram
-        except Exception as e:
-            logger.error(f"Failed to compute allocated GPU memory for metrics: {e}")
+        allocated_vram = self._collect_allocated_vram()
 
         if status.gpu_devices is not None:
             for i, d in enumerate(status.gpu_devices):
@@ -444,6 +436,27 @@ class MetricExporter(Collector):
         yield filesystem_total
         yield filesystem_used
         yield filesystem_utilization_rate
+
+    def _collect_allocated_vram(self) -> dict[int, int]:
+        if self._clientset_getter is None:
+            return {}
+        try:
+            clientset = self._clientset_getter()
+            if clientset is None:
+                return {}
+            model_instances = clientset.model_instances.list_cached()
+            return compute_worker_allocated(
+                model_instances.items, self._worker_id_getter()
+            ).vram
+        except ServiceUnavailableException:
+            logger.debug(
+                "Model instance cache is not synchronized; omitting "
+                "allocated GPU memory for metrics."
+            )
+            return {}
+        except Exception as e:
+            logger.error(f"Failed to compute allocated GPU memory for metrics: {e}")
+            return {}
 
     def _worker_registration(self):
         if self._worker_uuid_getter is None:
