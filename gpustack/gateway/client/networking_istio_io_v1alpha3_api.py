@@ -450,13 +450,21 @@ def get_ingress_fallback_envoyfilter(
     include_response_headers: bool = True,
     max_internal_redirects: Optional[int] = None,
     fallback_status_codes: Optional[List[str]] = None,
+    route_name: Optional[str] = None,
 ) -> EnvoyFilter:
+    """Build the per-route fallback redirect EnvoyFilter.
+
+    ``route_name`` is the Istio route name the patch matches: the
+    namespace-qualified ingress name when the ingress lives outside the
+    gateway namespace. It defaults to ``ingress_name``, the bare name that
+    also names the CR and is the ``fallback_header`` value.
+    """
     object_match = EnvoyConfigObjectMatch(
         context=MatchContextEnum.GATEWAY,
         routeConfiguration=RouteConfigurationMatch(
             vhost=VirtualHostMatch(
                 route=VirtualHostMatchRoute(
-                    name=ingress_name,
+                    name=route_name or ingress_name,
                 ),
             ),
         ),

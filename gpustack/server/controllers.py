@@ -9468,11 +9468,10 @@ class ModelRouteController:
                     reason="orphaned",
                     networking_api=self._networking_api,
                 )
-                await mcp_handler.cleanup_fallback_filters(
-                    namespace=self._config.get_namespace(),
+                await mcp_handler.cleanup_orphaned_fallback_filters(
+                    resource_namespace=self._config.get_namespace(),
+                    gateway_namespace=self._config.gateway_namespace,
                     expected_names=expected,
-                    cleanup_prefix=mcp_handler.model_route_ingress_prefix,
-                    reason="orphaned",
                     networking_istio_api=self._networking_istio_api,
                 )
                 await mcp_handler.cleanup_model_mapper(

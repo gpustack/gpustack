@@ -2577,6 +2577,33 @@ async def cleanup_fallback_filters(
         logger.error(f"Error cleaning up {reason} fallback filters: {e}")
 
 
+async def cleanup_orphaned_fallback_filters(
+    resource_namespace: str,
+    gateway_namespace: str,
+    expected_names: List[str],
+    networking_istio_api: Optional[NetworkingIstioIoV1Alpha3Api] = None,
+    k8s_config: Optional[k8s_client.Configuration] = None,
+):
+    """Prune the route fallback filters no live route owns.
+
+    The filters belong in the gateway namespace, the only one where they
+    apply to the gateway workload, so any found in a separate resource
+    namespace is an orphan whatever its name.
+    """
+    expected_by_namespace = {gateway_namespace: expected_names}
+    if resource_namespace != gateway_namespace:
+        expected_by_namespace[resource_namespace] = []
+    for namespace, expected in expected_by_namespace.items():
+        await cleanup_fallback_filters(
+            namespace=namespace,
+            expected_names=expected,
+            cleanup_prefix=model_route_ingress_prefix,
+            reason="orphaned",
+            networking_istio_api=networking_istio_api,
+            k8s_config=k8s_config,
+        )
+
+
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
 async def ensure_fallback_filter(
     event_type: EventType,
@@ -2584,6 +2611,7 @@ async def ensure_fallback_filter(
     namespace: str,
     networking_istio_api: NetworkingIstioIoV1Alpha3Api,
     fallback_status_codes: Optional[List[str]] = None,
+    route_name: Optional[str] = None,
 ):
     """Ensure the per-route fallback redirect EnvoyFilter of the legacy
     (non-LB) fallback path, named after the route itself.
@@ -2593,6 +2621,10 @@ async def ensure_fallback_filter(
     calls this with ``DELETED`` to remove the legacy CR (the cleanup matches
     every managed filter named after the route; the LB filter's prefix keeps
     it out of that set).
+
+    ``namespace`` is the gateway's: an EnvoyFilter only applies to workloads
+    in its own namespace. ``route_name`` is the Istio route name to match,
+    namespace-qualified when the ingress lives outside the gateway namespace.
     """
     if event_type == EventType.DELETED:
         await cleanup_fallback_filters(
@@ -2622,6 +2654,7 @@ async def ensure_fallback_filter(
             gpustack_fallback_path_header: f'%REQ({gpustack_original_path_header.upper()})%'
         },
         fallback_status_codes=fallback_status_codes,
+        route_name=route_name,
     )
     if existing_filter is None:
         await networking_istio_api.create_envoyfilter(

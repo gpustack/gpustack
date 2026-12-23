@@ -47,6 +47,14 @@ async def _fallback_targets(ctx: RouteReconcileContext) -> List[ModelRouteTarget
     ]
 
 
+def _ingress_prefix(ctx: RouteReconcileContext) -> str:
+    """Higress qualifies an ingress name with ``<namespace>/`` when the
+    ingress lives outside the gateway's own namespace."""
+    if ctx.cfg.get_namespace() == ctx.cfg.gateway_namespace:
+        return ""
+    return f"{ctx.cfg.get_namespace()}/"
+
+
 class FallbackPlugin(RoutePlugin):
     name = "fallback"
 
@@ -86,9 +94,7 @@ class FallbackPlugin(RoutePlugin):
         else would retire its rules before the startup cleanup pass."""
         from gpustack.gateway import utils as mcp_handler
 
-        prefix = f"{ctx.cfg.get_namespace()}/"
-        if ctx.cfg.get_namespace() == ctx.cfg.gateway_namespace:
-            prefix = ""
+        prefix = _ingress_prefix(ctx)
         full_ingress_name = f"{prefix}{ctx.ingress_name}"
         if ctx.event_is_delete:
             collector.set_rules(
@@ -182,7 +188,7 @@ class FallbackPlugin(RoutePlugin):
             await mcp_handler.ensure_fallback_filter(
                 event_type=EventType.DELETED,
                 ingress_name=ctx.ingress_name,
-                namespace=ctx.cfg.get_namespace(),
+                namespace=ctx.cfg.gateway_namespace,
                 networking_istio_api=ctx.istio_networking_api,
             )
             return
@@ -237,9 +243,10 @@ class FallbackPlugin(RoutePlugin):
         await mcp_handler.ensure_fallback_filter(
             event_type=fallback_event_type,
             ingress_name=ctx.ingress_name,
-            namespace=ctx.cfg.get_namespace(),
+            namespace=ctx.cfg.gateway_namespace,
             networking_istio_api=ctx.istio_networking_api,
             fallback_status_codes=fallback_status_codes,
+            route_name=f"{_ingress_prefix(ctx)}{ctx.ingress_name}",
         )
 
 
