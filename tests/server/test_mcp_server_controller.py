@@ -1,0 +1,143 @@
+"""The MCP server controller's gateway write ordering.
+
+Two properties matter more than the writes themselves. A live server's
+credential transformer rule must exist before its Ingress does, because the
+Ingress is what exposes the route and the transformer is what stops the
+caller's GPUStack key from reaching the external MCP server. And a disabled or
+deleted server loses its Ingress before it loses the rule, for the same reason
+in reverse: while the route is still landing, the rule is still guarding it.
+"""
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from gpustack.schemas.config import GatewayModeEnum
+from gpustack.schemas.mcp_servers import McpServerStateEnum
+from gpustack.server.mcp_server_controller import McpServerController
+
+
+def _server(**overrides):
+    fields = {
+        "id": 7,
+        "owner_principal_id": 1,
+        "slug": "docs",
+        "endpoint_url": "https://mcp.example.com/mcp",
+        "transport": "streamable_http",
+        "upstream_path": None,
+        "auth": None,
+        "enabled": True,
+        "state": McpServerStateEnum.READY,
+        "state_message": None,
+        "deleted_at": None,
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def _controller():
+    cfg = MagicMock()
+    cfg.gateway_mode = GatewayModeEnum.external
+    cfg.gateway_namespace = "higress-system"
+    cfg.get_namespace.return_value = "default"
+    controller = McpServerController(cfg)
+    controller._networking_api = MagicMock()
+    controller._extensions_api = MagicMock()
+    controller._higress_api = MagicMock()
+    return controller
+
+
+@pytest.mark.asyncio
+async def test_a_live_server_writes_its_transformer_rule_before_its_ingress(
+    monkeypatch,
+):
+    calls = []
+    controller = _controller()
+
+    async def _enabled(*args, **kwargs):
+        calls.append("config")
+
+    async def _ingress(**kwargs):
+        calls.append("ingress")
+
+    async def _registries(servers):
+        calls.append("registries")
+
+    async def _transformer(server):
+        calls.append("transformer")
+
+    monkeypatch.setattr(
+        "gpustack.server.mcp_server_controller.ensure_mcp_server_enabled", _enabled
+    )
+    monkeypatch.setattr(
+        "gpustack.server.mcp_server_controller.ensure_mcp_server_ingress", _ingress
+    )
+    controller._ensure_registries_for_servers = _registries
+    controller._ensure_transformer_rules_for_server = _transformer
+    controller._owner_name = AsyncMock(return_value="default")
+
+    await controller._reconcile_live_server(_server())
+
+    assert calls == ["config", "registries", "transformer", "ingress"]
+
+
+@pytest.mark.asyncio
+async def test_a_transformer_failure_never_exposes_the_ingress(monkeypatch):
+    calls = []
+    controller = _controller()
+
+    async def _enabled(*args, **kwargs):
+        calls.append("config")
+
+    async def _ingress(**kwargs):
+        calls.append("ingress")
+
+    async def _registries(servers):
+        calls.append("registries")
+
+    async def _transformer(server):
+        raise RuntimeError("wasm unavailable")
+
+    async def _mark_state(server, state, message):
+        calls.append(("state", state))
+
+    monkeypatch.setattr(
+        "gpustack.server.mcp_server_controller.ensure_mcp_server_enabled", _enabled
+    )
+    monkeypatch.setattr(
+        "gpustack.server.mcp_server_controller.ensure_mcp_server_ingress", _ingress
+    )
+    controller._ensure_registries_for_servers = _registries
+    controller._ensure_transformer_rules_for_server = _transformer
+    controller._mark_state = _mark_state
+    controller._owner_name = AsyncMock(return_value="default")
+
+    await controller._reconcile_live_server(_server())
+
+    assert "ingress" not in calls
+    assert calls[-1] == ("state", McpServerStateEnum.ERROR)
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_server_loses_its_ingress_before_its_rule(monkeypatch):
+    calls = []
+    controller = _controller()
+
+    async def _bridge(**kwargs):
+        calls.append("registry")
+
+    async def _prune(server_id):
+        calls.append("transformer")
+
+    monkeypatch.setattr(
+        "gpustack.server.mcp_server_controller.ensure_mcp_bridge", _bridge
+    )
+    controller._prune_transformer_rule = _prune
+    controller._networking_api.delete_namespaced_ingress = AsyncMock(
+        side_effect=lambda **kwargs: calls.append("ingress")
+    )
+
+    await controller._reconcile_deleted_server(7)
+
+    assert calls.index("ingress") < calls.index("transformer")

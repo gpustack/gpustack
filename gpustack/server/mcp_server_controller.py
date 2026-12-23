@@ -208,6 +208,12 @@ class McpServerController:
                 cfg=self._config, api_client=self._networking_api.api_client
             )
             await self._ensure_registries_for_servers([server])
+            # The credential rule has to exist before the route does: an
+            # ingress whose transformer write failed would forward the
+            # caller's GPUStack key to the external MCP server. A failure
+            # here is recorded as ERROR and retried on the next reconcile,
+            # leaving the ingress untouched.
+            await self._ensure_transformer_rules_for_server(server)
             await ensure_mcp_server_ingress(
                 ingress_name=mcp_server_ingress_name(server.id),
                 ingress_class_name=self._config.gateway_ingress_class,
@@ -218,7 +224,6 @@ class McpServerController:
                 event_type=EventType.UPDATED,
                 networking_api=self._networking_api,
             )
-            await self._ensure_transformer_rules_for_server(server)
             # A discovery pass may have marked the server UNREACHABLE. That is
             # a statement about the upstream, which a gateway write neither
             # confirms nor cures, so it is left alone here and only
