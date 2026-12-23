@@ -246,6 +246,7 @@ async def test_draft_weights_affect_single_gpu_admission(
     "backend,params,config",
     [
         ("vLLM", ['--speculative-config={"model":"org/draft"}'], None),
+        ("vLLM", ['--speculative-config={"model":"org/draft","method":null}'], None),
         (
             "vLLM",
             ["--speculative_config.model", "org/draft"],
@@ -288,6 +289,119 @@ async def test_backend_parameters_can_supply_the_draft(backend, params, config):
         ):
             assert await estimate_model_vram(model, session=session) == 26 * GIB
     catalog.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params,uses_draft",
+    [
+        (['--speculative-config={"method":"mtp","model":null}'], False),
+        (["--speculative-config.model=null"], False),
+        (['--speculative-config={"num_speculative_tokens":4}'], True),
+    ],
+)
+async def test_vllm_draft_override_distinguishes_null_from_omission(params, uses_draft):
+    model = deployment(
+        "vLLM",
+        env={"VLLM_USE_MODELSCOPE": "1"},
+        backend_parameters=params,
+        speculative_config=SpeculativeConfig(
+            enabled=True, algorithm="eagle3", draft_model="org/draft"
+        ),
+    )
+    async with mock_async_session() as session:
+        with (
+            patch(
+                "gpustack.utils.model_source.get_catalog_draft_models", return_value=[]
+            ) as catalog,
+            patch(
+                "gpustack.policies.utils.get_model_weight_size", return_value=10 * GIB
+            ) as weights,
+        ):
+            claim = await estimate_model_vram(model, session=session)
+    assert claim == (26 if uses_draft else 14) * GIB
+    assert weights.call_count == (2 if uses_draft else 1)
+    if uses_draft:
+        assert weights.call_args.args[0].source == model.source
+    assert catalog.await_count == int(uses_draft)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "family,env,base,expected",
+    [
+        ("vLLM", {"VLLM_USE_MODELSCOPE": " True "}, "huggingface", "model_scope"),
+        ("vLLM", {"VLLM_USE_MODELSCOPE": "yes"}, "model_scope", "huggingface"),
+        ("vLLM", {}, "model_scope", "huggingface"),
+        ("SGLang", {"SGLANG_USE_MODELSCOPE": "yes"}, "huggingface", "model_scope"),
+        ("SGLang", {"VLLM_USE_MODELSCOPE": "1"}, "model_scope", "huggingface"),
+    ],
+)
+async def test_parameter_draft_uses_engine_hub(family, env, base, expected):
+    model = Model(
+        name="base",
+        source=base,
+        model_scope_model_id="org/base" if base == "model_scope" else None,
+        huggingface_repo_id="org/base" if base == "huggingface" else None,
+        backend=family,
+        env=env,
+        backend_parameters=(
+            ["--speculative-config.model=org/draft"]
+            if family == "vLLM"
+            else [
+                "--speculative-algorithm=EAGLE3",
+                "--speculative-draft-model=org/draft",
+            ]
+        ),
+    )
+    async with mock_async_session() as session:
+        with patch(
+            "gpustack.policies.utils.get_model_weight_size", return_value=10 * GIB
+        ) as weights:
+            assert await estimate_model_vram(model, session=session) == 26 * GIB
+    draft = weights.call_args.args[0]
+    assert draft.model_source_key == "org/draft"
+    assert draft.source == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "env,frozen,expected",
+    [
+        ({}, False, "model_scope"),
+        ({"VLLM_USE_MODELSCOPE": "false"}, False, "huggingface"),
+        ({}, True, "huggingface"),
+    ],
+)
+async def test_parameter_draft_respects_backend_version_defaults(env, frozen, expected):
+    model = deployment(
+        "my-engine",
+        env,
+        backend_version="release",
+        backend_parameters=["--speculative-config.model=org/draft"],
+    )
+    if frozen:
+        model._frozen_pd_mode = "pd"
+    definition = SimpleNamespace(
+        resolve_target_version=lambda version: {"release": "v1"}[version],
+        get_backend_env=lambda version: {"v1": {"VLLM_USE_MODELSCOPE": "1"}}[version],
+    )
+    async with mock_async_session() as session:
+        with (
+            patch(
+                "gpustack.utils.model_source.load_backend_definition",
+                new=AsyncMock(return_value=definition),
+            ) as load,
+            patch(
+                "gpustack.policies.utils.get_model_weight_size", return_value=10 * GIB
+            ) as weights,
+        ):
+            claim = await estimate_model_vram(
+                model, session=session, backend_family=BackendEnum.VLLM
+            )
+    assert claim == 26 * GIB
+    assert weights.call_args.args[0].source == expected
+    assert load.await_count == int(not env and not frozen)
 
 
 @pytest.mark.asyncio
