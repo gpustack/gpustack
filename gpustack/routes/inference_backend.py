@@ -1243,6 +1243,22 @@ async def get_inference_backend_by_name(
     return backend
 
 
+def _reject_reserved_backend_name(
+    backend_name: str, owner_principal_id: Optional[int]
+) -> None:
+    # Orgs may extend built-in engines. Router names are reserved in every scope.
+    lookup_name = backend_name.strip()
+    if is_built_in_pd_router(lookup_name) or (
+        owner_principal_id is None and is_built_in_backend(lookup_name)
+    ):
+        raise BadRequestException(
+            message=(
+                f"Backend name {backend_name} duplicates with built-in backends "
+                "(case-insensitive). Please use another name."
+            ),
+        )
+
+
 @router.post("", response_model=InferenceBackend)
 async def create_inference_backend(
     session: SessionDep,
@@ -1266,17 +1282,7 @@ async def create_inference_backend(
         resource_label="inference backend",
     )
 
-    # Platform-scoped rows can't shadow a built-in name (case-insensitive)
-    # — the seeding controller owns those. Org-scoped rows MAY use the same
-    # name to extend / override a built-in for that Org.
-    if is_built_in_pd_router(backend_in.backend_name) or (
-        target_org_id is None and is_built_in_backend(backend_in.backend_name)
-    ):
-        raise BadRequestException(
-            message=(
-                f"Backend name {backend_in.backend_name} duplicates with built-in backends (case-insensitive). Please use another name."
-            ),
-        )
+    _reject_reserved_backend_name(backend_in.backend_name, target_org_id)
 
     backend_in.backend_source = BackendSourceEnum.CUSTOM
     backend_in.enabled = True
@@ -1643,6 +1649,8 @@ async def create_inference_backend_from_yaml(  # noqa: C901
         # Validate required fields
         if not req_yaml_data.get("backend_name"):
             raise BadRequestException(message="backend_name is required in YAML")
+        if not isinstance(req_yaml_data["backend_name"], str):
+            raise BadRequestException(message="backend_name must be a string")
 
         target_org_id = req_yaml_data.get("owner_principal_id")
         validate_owner_principal(
@@ -1651,15 +1659,7 @@ async def create_inference_backend_from_yaml(  # noqa: C901
             resource_label="inference backend",
         )
 
-        # Platform rows can't shadow built-in names; Org rows may extend them.
-        if is_built_in_pd_router(req_yaml_data["backend_name"]) or (
-            target_org_id is None and is_built_in_backend(req_yaml_data["backend_name"])
-        ):
-            raise BadRequestException(
-                message=(
-                    f"Backend name {req_yaml_data['backend_name']} duplicates with built-in backends (case-insensitive). Please use another name."
-                ),
-            )
+        _reject_reserved_backend_name(req_yaml_data["backend_name"], target_org_id)
         req_yaml_data["backend_source"] = BackendSourceEnum.CUSTOM
         req_yaml_data["enabled"] = True
 
