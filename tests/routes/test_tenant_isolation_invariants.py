@@ -35,7 +35,6 @@ from gpustack.schemas.clusters import CloudCredential
 from gpustack.schemas.principals import OrgRole, PrincipalType
 from tests.routes.test_tenant_isolation_matrix import RUNTIME_ISOLATION_COVERED_TABLES
 
-
 # Non-admin routes mounted on v1_base_router whose handlers intentionally do not
 # take a TenantContext parameter (nor a route-local sub-dependency using one).
 # Adding a new non-tenant handler under v1_base_router requires explicit review
@@ -64,6 +63,10 @@ AUDITED_NON_TENANT_BASE_ROUTES: FrozenSet[HttpRouteKey] = frozenset(
         ("POST", "/model-providers/get-models"),
         ("POST", "/model-providers/test-decision-model"),
         ("POST", "/model-providers/test-model"),
+        # Stateless connectivity check against an unsaved MCP endpoint (no DB
+        # queries; SSRF-guarded by GPUSTACK_MCP_ALLOW_PRIVATE_CIDRS and the
+        # route's existing owner-role write gate).
+        ("POST", "/mcp-servers/probe"),
         # Worker bootstrap registration authorized via cluster/worker principal.
         ("POST", "/workers"),
     }
