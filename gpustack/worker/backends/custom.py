@@ -215,6 +215,14 @@ class CustomServer(InferenceServer):
                 # Keep the image's init entrypoint in front of the router.
                 command_args = router_command + command_args
 
+        command_script = None
+        if not accelerator_free and not managed_router and command:
+            command_script = self._get_shm_huge_advise_command_script(env)
+            if command_script:
+                command, command_args = self._override_entrypoint(
+                    command, command_args, command_script
+                )
+
         run_container = Container(
             image=image,
             name="default",
@@ -223,6 +231,7 @@ class CustomServer(InferenceServer):
             execution=ContainerExecution(
                 privileged=not accelerator_free,
                 command=command,
+                command_script=command_script,
                 args=command_args,
                 run_as_user=container_config.user,
                 run_as_group=container_config.group,

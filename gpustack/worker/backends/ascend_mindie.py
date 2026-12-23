@@ -30,6 +30,7 @@ from gpustack.validation.scheduler import EngineCompatibilityError, EngineValida
 from gpustack.utils.runtime import set_container_rdma
 from gpustack.worker.backends.base import (
     InferenceServer,
+    build_shm_huge_advise_script,
     is_ascend_310p,
     is_ascend_a5,
 )
@@ -1950,8 +1951,7 @@ class AscendMindIEServer(InferenceServer):
             f"Created Ascend MindIE container workload: {deployment_metadata.name}"
         )
 
-    @staticmethod
-    def _get_serving_command_script(env: dict[str, str]) -> Optional[str]:
+    def _get_serving_command_script(self, env: dict[str, str]) -> Optional[str]:
         """
         Get serving command script for the MindIE service.
         """
@@ -1962,6 +1962,12 @@ class AscendMindIEServer(InferenceServer):
         ):
             return None
 
+        shm_huge_advise_step = (
+            build_shm_huge_advise_script()
+            if self._should_enable_shm_huge_advise(env)
+            else ""
+        )
+
         return (
             """#!/usr/bin/bash
 
@@ -1970,6 +1976,7 @@ class AscendMindIEServer(InferenceServer):
 #
 
 """
+            + shm_huge_advise_step
             + build_pypi_packages_install_script()
             + """
 #

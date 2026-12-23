@@ -179,6 +179,8 @@ _MANAGED_DIAGNOSTIC_SIGNATURES = (
     "no memory left for kv cache",
     "bus error",
     "no space left on device",
+    "ascend host memory shm exhausted",
+    "ascend host memory registration failed",
 )
 
 # Member states in which this worker has not launched its follower yet.
