@@ -1549,6 +1549,65 @@ async def test_update_targets_keeps_omitted_fields(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_update_targets_keeps_state_when_reference_is_unchanged(monkeypatch):
+    # A weight or fallback edit leaves the target pointing at the same model,
+    # so its state is preserved: flipping it UNAVAILABLE would drain the
+    # route's destinations and tear down its gateway artifacts for a pass.
+    captured = _capture_target_updates(monkeypatch)
+    existing = ModelRouteTarget(
+        id=1,
+        name="r1-abcde",
+        route_name="r1",
+        route_id=1,
+        model_id=5,
+        weight=100,
+        state=TargetStateEnum.ACTIVE,
+    )
+
+    await model_routes.update_model_route_targets(
+        session=MagicMock(),
+        targets=[
+            ModelRouteTargetUpdateItem(
+                id=1,
+                model_id=5,
+                weight=0,
+                fallback_status_codes=["4xx", "5xx"],
+            )
+        ],
+        existing_target_map={1: existing},
+    )
+
+    assert len(captured) == 1
+    assert "state" not in captured[0]
+    assert existing.state is TargetStateEnum.ACTIVE
+
+
+@pytest.mark.asyncio
+async def test_update_targets_revalidates_when_model_reference_changes(monkeypatch):
+    # Pointing the target at a different deployment still needs the controller
+    # to re-derive readiness, so the state goes UNAVAILABLE as before.
+    captured = _capture_target_updates(monkeypatch)
+    existing = ModelRouteTarget(
+        id=1,
+        name="r1-abcde",
+        route_name="r1",
+        route_id=1,
+        model_id=5,
+        weight=1,
+        state=TargetStateEnum.ACTIVE,
+    )
+
+    await model_routes.update_model_route_targets(
+        session=MagicMock(),
+        targets=[ModelRouteTargetUpdateItem(id=1, model_id=6, weight=1)],
+        existing_target_map={1: existing},
+    )
+
+    assert len(captured) == 1
+    assert captured[0]["state"] is TargetStateEnum.UNAVAILABLE
+
+
+@pytest.mark.asyncio
 async def test_update_targets_returns_targets_when_update_returns_none(monkeypatch):
     """The batch helper returns the updated targets themselves; the return value
     of ``update()`` carries nothing that callers may rely on."""
