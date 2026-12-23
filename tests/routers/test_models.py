@@ -1617,14 +1617,13 @@ async def test_pd_role_inherits_canonical_engine_after_dropping_override(
                 "gpustack.validation.pd.runtime.cluster_vendors",
                 AsyncMock(return_value={"nvidia"}),
             )
+            document = yaml.safe_dump([{**draft, **settings}])
+            (loaded,) = load_deployments(document)
+            assert loaded.entry.backend != model.backend
             result = await _import(
-                session,
-                ctx,
-                yaml.safe_dump([{**draft, **settings}]),
-                dry_run=True,
-                versioned_pd=True,
+                session, ctx, document, dry_run=True, versioned_pd=True
             )
-            assert result.entries[0].desired.get("backend") is None
+            assert result.entries[0].desired.get("backend") == loaded.entry.backend
             return
         if operation == "import":
             document = yaml.safe_dump([{**draft, **settings}])
