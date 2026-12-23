@@ -23,8 +23,12 @@ _MASK = "••••••"
         ("TOKENIZERS_PARALLELISM", "false", "false"),
         # Credential-named variables, whatever the value looks like.
         ("LMCACHE_RESP_PASSWORD", "hunter2", _MASK),
+        ("AWS_ACCESS_KEY_ID", "opaque-access-key-id", _MASK),
         ("AWS_SECRET_ACCESS_KEY", "abc", _MASK),
+        ("DATABASE_PASSWORD_B64", "opaque-encoded-password", _MASK),
         ("HF_TOKEN", "hf_x", _MASK),
+        ("BEARER", "opaque-bearer", _MASK),
+        ("HTTP_AUTH_HEADER", "opaque-auth-header", _MASK),
         ("PASS", "opaque", _MASK),
         # Suffixes the export sanitizer already treats as credentials.
         ("REDIS_PASS", "opaque", _MASK),
@@ -180,6 +184,22 @@ def test_redact_parameters_masks_the_complete_inline_credential(row):
     assert redact_parameters([row, "--dtype float16"]) == [
         f"--api-key={_MASK}",
         "--dtype float16",
+    ]
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        ["--api-key=argument-canary", "/models/qwen3", "--port", "8000"],
+        ["--api-key=argument-canary /models/qwen3 --port 8000"],
+    ],
+)
+def test_inline_credential_options_preserve_following_positionals(parameters):
+    assert flatten_to_argv(redact_parameters(parameters)) == [
+        f"--api-key={_MASK}",
+        "/models/qwen3",
+        "--port",
+        "8000",
     ]
 
 
@@ -438,6 +458,72 @@ def test_generic_redaction_preserves_cache_keys_and_progress_counts():
     assert redact_parameters(parameters) == parameters
 
 
+def test_operational_environment_values_do_not_mask_other_launch_settings():
+    env = {
+        "GPUSTACK_MODEL_INFERENCE_HEALTH_CHECK_TIMEOUT": "1",
+        "GPUSTACK_PORT": "8000",
+        "GPUSTACK_DEBUG": "false",
+        "GPUSTACK_OPAQUE_RUNTIME_SETTING": "/var/cache/models",
+        "VLLM_SKIP_TOKENIZER_INIT": "1",
+        "TOKENIZER_MODE": "auto",
+        "NCCL_IB_PKEY": "0",
+        "GUIDELLM__MAX_TOKENS": "128",
+        "AUTH_ENABLED": "false",
+        "OMP_NUM_THREADS": "1",
+        "UCX_NET_DEVICES": "mlx5_0:1",
+        "VLLM_NIXL_SIDE_CHANNEL_HOST": "10.0.0.1",
+    }
+    args = [
+        "--tensor-parallel-size 1",
+        "--gpu-memory-utilization 0.1",
+        "--dtype auto",
+        "--enable-auto-tool-choice",
+        "--host=0.0.0.0",
+        "--model=/var/cache/models",
+    ]
+
+    assert credential_env_values(env) == ()
+    assert redact_parameters(args, credential_env_values(env)) == args
+    assert mask_env_values(env) == {
+        key: _MASK if key.startswith("GPUSTACK_") else value
+        for key, value in env.items()
+    }
+
+
+@pytest.mark.parametrize("value", ["0", "1", "0.1", "-1.0e-3", "false", "auto", "off"])
+def test_common_values_under_credential_names_are_not_global_secrets(value):
+    env = {"API_TOKEN": value, "SETTING": value}
+
+    assert credential_env_values(env) == ()
+    assert mask_env_values(env) == {"API_TOKEN": _MASK, "SETTING": value}
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "cache_key",
+        "cache-key",
+        "cacheKey",
+        "lookup_key",
+        "eos_token",
+        "bosToken",
+        "pad-token",
+        "fusion_pass",
+    ],
+)
+def test_public_structured_fields_are_preserved_across_naming_conventions(name):
+    payload = json.dumps({name: "public-value", "api_key": "argument-canary"})
+    parameters = [f"--config={payload}", f"--settings.{name}=public-value"]
+
+    redacted = flatten_to_argv(redact_parameters(parameters))
+
+    assert json.loads(redacted[0].partition("=")[2]) == {
+        name: "public-value",
+        "api_key": _MASK,
+    }
+    assert redacted[1] == f"--settings.{name}=public-value"
+
+
 @pytest.mark.parametrize("flag", ["-password", "-api-key", "-auth", "--key"])
 def test_embedded_credential_flags_are_masked(flag):
     command = f"serve {flag} argument-canary --port 8000"
@@ -497,11 +583,11 @@ def test_runtime_settings_do_not_mask_unrelated_launch_values():
     env = {
         "GPUSTACK_MODEL_RUNTIME_UID": "0",
         "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB": "1",
-        "GPUSTACK_API_TOKEN": "2",
+        "GPUSTACK_API_TOKEN": "token-canary",
     }
     args = ["--host=0.0.0.0", "--tensor-parallel-size=1"]
     assert redact_parameters(args, credential_env_values(env)) == args
-    assert mask_env_values({**env, "COPY": "2", "PORT": "1000"}) == {
+    assert mask_env_values({**env, "COPY": "token-canary", "PORT": "1000"}) == {
         **dict.fromkeys(env, _MASK),
         "COPY": _MASK,
         "PORT": "1000",

@@ -15,18 +15,34 @@ from gpustack.utils.envs import redact_url_credentials, sanitize_env
 _MASK = "••••••"
 _SECRET_KEY = (
     r"(?:[\w-]{1,64}[-_]pass|(?:[\w-]{1,64}[-_])?"
-    r"(?:private[-_]?key|api[-_]?key|access[-_]?key|secret[-_]?key|password|passwd|secret"
+    r"(?:private[-_]?key|api[-_]?key|access[-_]?key(?:[-_]?id)?|secret[-_]?key|service[-_]?key"
+    r"|password|passwd|secret"
     r"|client[-_]?secret|access[-_]?token|secret[-_]?access[-_]?key"
     r"|credentials?|authorization|cookie|progress-auth|token|gpustack_session"
     r"|gpustack_oidc_state|gpustack_sso_login))"
 )
 _SHORT_SECRET_KEY = r"(?:key|auth|pass)"
 _SECRET_FIELD = re.compile(_SECRET_KEY, re.I)
-# A single dash inside a name such as --cache-key is not a flag boundary.
+# Do not restart the flag match at every dash within a long run of dashes.
 _SECRET_FLAG_PATTERN = (
-    rf"(?:--|(?<!\w)-)(?:[\w.-]+\.)?(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})"
+    rf"(?<![\w-])--?(?:[\w.-]{{1,64}}\.)?(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})"
 )
 _JSON_SECRET_FIELD = re.compile(rf"(?:{_SECRET_KEY}|{_SHORT_SECRET_KEY})", re.I)
+_PUBLIC_CONFIG_FIELDS = frozenset(
+    {
+        "bos_token",
+        "cls_token",
+        "decoder_start_token",
+        "eos_token",
+        "forced_bos_token",
+        "forced_eos_token",
+        "fusion_pass",
+        "mask_token",
+        "pad_token",
+        "sep_token",
+        "unk_token",
+    }
+)
 _CREDENTIAL = re.compile(
     rf"""(?ix)
     (?:(?P<key>\b{_SECRET_KEY}\b)["']?\s*[:=]|(?P<inline_flag>{_SECRET_FLAG_PATTERN})=)
@@ -86,10 +102,10 @@ def redact_text(
 
 
 def _is_credential_name(name: str) -> bool:
-    field = name.rsplit(".", 1)[-1]
-    return bool(
+    field = _CAMEL_BOUNDARY.sub("_", name.rsplit(".", 1)[-1]).replace("-", "_").lower()
+    field = field.removesuffix("_base64").removesuffix("_b64")
+    return field not in _PUBLIC_CONFIG_FIELDS and bool(
         _JSON_SECRET_FIELD.fullmatch(field)
-        or _JSON_SECRET_FIELD.fullmatch(_CAMEL_BOUNDARY.sub("_", field))
     )
 
 
@@ -148,7 +164,7 @@ def _redact_parameter_text(value: str, secrets: Tuple[str, ...]) -> str:
 
 def _is_json_credential_field(name: str) -> bool:
     field = name.rsplit(".", 1)[-1]
-    return _is_credential_name(field) or field not in sanitize_env({field: ""})
+    return _is_credential_env_name(field) or field.upper().startswith("GPUSTACK_")
 
 
 def _redact_malformed_json(value: str, secrets: Tuple[str, ...]) -> str:
@@ -289,25 +305,22 @@ def redact_parameters(
                 token = _MASK
                 awaiting_credential = False
             elif is_parameter_key(key) and not any(char.isspace() for char in key):
-                credential_option = (
-                    _is_json_credential_field(key)
-                    if "." in key
-                    else _is_credential_name(key.lstrip("-"))
+                name = key.lstrip("-")
+                sensitive = (
+                    _is_json_credential_field(name)
+                    if "." in name
+                    else _is_credential_name(name)
                 )
+                credential_option = sensitive and not separator
                 # Short names can be toggles on custom backends. Their positional
                 # values are screened without swallowing an adjacent real flag.
-                awaiting_credential = (
-                    credential_option
-                    and not separator
-                    and key.lstrip("-").rsplit(".", 1)[-1].lower()
-                    not in {"key", "auth", "pass"}
-                )
+                awaiting_credential = credential_option and name.rsplit(".", 1)[
+                    -1
+                ].lower() not in {"key", "auth", "pass"}
                 token = _mask_known_values(key, secrets)
                 if separator:
                     value = (
-                        _MASK
-                        if credential_option
-                        else _redact_parameter_value(value, secrets)
+                        _MASK if sensitive else _redact_parameter_value(value, secrets)
                     )
                     token = f"{token}={value}"
             else:
@@ -355,32 +368,57 @@ _DIAGNOSTIC_ENV_NAMES = {
     "TZ",
     "LANG",
 }
-_SECRET_ENV_KEY = re.compile(
-    r"TOKEN|KEY|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE|BEARER|\APASS\Z",
-    re.IGNORECASE,
+_CREDENTIAL_HEADER_ENV = frozenset(
+    {"OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"}
+)
+_CREDENTIAL_ENV_SUFFIX = re.compile(
+    r"(?:^|[_-])(?:auth(?:[_-]headers?)?|bearer)(?:[_-](?:base64|b64))?$", re.I
 )
 
 
 def _is_credential_env_name(key: str) -> bool:
-    return key != "TOKENIZERS_PARALLELISM" and (
-        key not in sanitize_env({key: ""})
-        or bool(_SECRET_ENV_KEY.search(key))
+    return (
+        key.upper() in _CREDENTIAL_HEADER_ENV
+        or bool(_CREDENTIAL_ENV_SUFFIX.search(key))
         or _is_credential_name(key)
     )
 
 
-# Reserved settings stay hidden in exports, but their values are common in argv.
-_RUNTIME_SETTINGS = {
-    "GPUSTACK_MODEL_RUNTIME_UID",
-    "GPUSTACK_MODEL_RUNTIME_GID",
-    "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB",
-    "GPUSTACK_HOST_IPC",
-    "GPUSTACK_DISABLE_ENGINE_TRACING",
-    "GPUSTACK_DISABLE_METRICS",
-    "GPUSTACK_ENABLE_CUDA_MINOR_VERSION_COMPATIBILITY",
-    "GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED",
-    "GPUSTACK_SKIP_MODEL_EVALUATION",
-}
+def _is_withheld_env_name(key: str) -> bool:
+    return key not in sanitize_env({key: ""}) or _is_credential_env_name(key)
+
+
+_COMMON_ENV_VALUES = frozenset(
+    {
+        "",
+        "auto",
+        "none",
+        "null",
+        "true",
+        "false",
+        "yes",
+        "no",
+        "on",
+        "off",
+        "info",
+        "debug",
+        "error",
+        "warning",
+        _MASK,
+        "[redacted]",
+    }
+)
+
+
+def _is_common_env_value(value: str) -> bool:
+    value = value.strip().lower()
+    if value in _COMMON_ENV_VALUES:
+        return True
+    try:
+        float(value)
+    except ValueError:
+        return False
+    return True
 
 
 def credential_env_values(*envs: Dict[str, Any]) -> Tuple[str, ...]:
@@ -390,10 +428,10 @@ def credential_env_values(*envs: Dict[str, Any]) -> Tuple[str, ...]:
         for env in envs
         for key, value in env.items()
         if isinstance(value, str)
-        and key not in _RUNTIME_SETTINGS
         and _is_credential_env_name(key)
+        and not _is_common_env_value(value)
     }
-    return tuple(sorted(values - {"", _MASK, "[redacted]"}, key=len, reverse=True))
+    return tuple(sorted(values, key=len, reverse=True))
 
 
 def _has_embedded_env_credential(value: str, secrets: Tuple[str, ...]) -> bool:
@@ -430,7 +468,7 @@ def mask_env_values(
             # Every name the export sanitizer withholds (credential suffixes
             # such as `_PASS`, exporter headers, `GPUSTACK_*`), anything
             # naming a credential, and values carrying an embedded credential.
-            or _is_credential_env_name(key)
+            or _is_withheld_env_name(key)
             or _has_embedded_env_credential(value, secrets)
             else redact_text(value, secrets)
         )
@@ -441,7 +479,7 @@ def mask_env_values(
 def _visible_env(key: str, value: Any, secrets: Tuple[str, ...] = ()) -> bool:
     return (
         (key in _DIAGNOSTIC_ENV_NAMES or key.startswith(_DIAGNOSTIC_ENV_PREFIXES))
-        and not _is_credential_env_name(key)
+        and not _is_withheld_env_name(key)
         and isinstance(value, str)
         and len(value) <= 200
         and (not value or value.isprintable())
@@ -465,10 +503,7 @@ def _private_env_values(env: dict) -> Iterable[str]:
         if not isinstance(value, str) or _visible_env(key, value):
             continue
         # Common switches and log levels should not become global replacement terms.
-        if not _SECRET_ENV_KEY.search(key) and (
-            value.isdecimal()
-            or value.lower() in {"true", "false", "info", "debug", "error", "warning"}
-        ):
+        if _is_common_env_value(value):
             continue
         yield value
 
