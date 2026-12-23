@@ -450,7 +450,9 @@ async def _authorize_mcp_server(
     layer, so the header names the server the request is about without parsing
     the path. The policy check mirrors a model route: PUBLIC admits anonymous,
     AUTHED any authenticated caller, ALLOWED_PRINCIPALS the grant rows, with a
-    platform admin admitted everywhere.
+    platform admin admitted everywhere. A key narrowed to specific models is
+    refused even on a PUBLIC server: MCP has no model to match, so the
+    restriction can never be satisfied and must not degrade to a blanket grant.
     """
     raw_server_id = request.headers.get(GATEWAY_MCP_SERVER_HEADER)
     if raw_server_id is None:
@@ -468,6 +470,19 @@ async def _authorize_mcp_server(
             credentials_exception()
             if user is None
             else NotFoundException(message="MCP server not found")
+        )
+
+    if api_key is not None and getattr(api_key, "allowed_model_names", None):
+        logger.info(
+            "Denied MCP server %s to a key restricted to specific models",
+            server.id,
+        )
+        raise (
+            credentials_exception()
+            if user is None
+            else ForbiddenException(
+                message=f"Not allowed to access MCP server {server.slug}"
+            )
         )
 
     allowed = await mcp_server_allowed_for_user(session, server, user)

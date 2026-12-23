@@ -30,6 +30,7 @@ from gpustack.api.auth import (
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
     GATEWAY_DOWNSTREAM_CONN_HEADER,
+    GATEWAY_MCP_SERVER_HEADER,
     GATEWAY_REQUEST_PRIORITY_HEADER,
 )
 from gpustack.api.exceptions import ForbiddenException, UnauthorizedException
@@ -217,6 +218,49 @@ async def test_form_b_skips_authentication_and_keeps_the_consumer(
     # The gateway already holds the identity it asserted; handing it a ref back
     # would be noise, and the header must never travel further than the plugin.
     assert GATEWAY_ASSERTED_KEY_REF_HEADER not in response.headers
+
+
+@pytest.mark.asyncio
+async def test_a_model_restricted_key_is_denied_on_the_mcp_branch(monkeypatch):
+    """An MCP request has no model, so a key narrowed to a model list can
+    never satisfy the restriction. It must be denied with the same 403 shape
+    as a model denial, not silently treated as an unrestricted key."""
+    server = SimpleNamespace(
+        id=7,
+        slug="docs",
+        enabled=True,
+        deleted_at=None,
+        access_policy=AccessPolicyEnum.PUBLIC,
+    )
+
+    async def _one_by_id(session, server_id):
+        return server
+
+    async def _allowed(session, server, user):
+        return True
+
+    monkeypatch.setattr("gpustack.routes.token.McpServer.one_by_id", _one_by_id)
+    monkeypatch.setattr("gpustack.routes.token.mcp_server_allowed_for_user", _allowed)
+    _install_asserted_lookups(
+        monkeypatch,
+        _api_key(allowed_model_names=["other/model"]),
+        _principal(),
+    )
+    _forbid_credential_auth(monkeypatch)
+
+    with pytest.raises(ForbiddenException) as raised:
+        await server_auth(
+            _request(
+                {
+                    GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                    GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+                    GATEWAY_MCP_SERVER_HEADER: "7",
+                }
+            ),
+            session=object(),
+        )
+
+    assert raised.value.message == "Not allowed to access MCP server docs"
 
 
 @pytest.mark.asyncio
