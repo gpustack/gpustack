@@ -393,7 +393,7 @@ class ScheduleCandidatesSelector(ABC):
         """
         pass
 
-    def _allows_missing_pretrained_config(self) -> bool:
+    def _uses_legacy_vllm_defaults(self) -> bool:
         # An unselected backend can pass metadata evaluation without a config.
         # Honor explicit validation policies even for those legacy deployments.
         return (
@@ -402,18 +402,40 @@ class ScheduleCandidatesSelector(ABC):
             and not self._model.scheduler_validation
             and not server_validation()
             and not getattr(self._config, "scheduler_validation", None)
-            and (
-                is_llm_model(self._model)
-                or (
-                    (is_embedding_model(self._model) or is_reranker_model(self._model))
-                    and (get_vram_claim_from_model_env(self._model) or 0) > 0
-                )
+        )
+
+    def _allows_missing_pretrained_config(self) -> bool:
+        return self._uses_legacy_vllm_defaults() and (
+            is_llm_model(self._model)
+            or (
+                (is_embedding_model(self._model) or is_reranker_model(self._model))
+                and (get_vram_claim_from_model_env(self._model) or 0) > 0
             )
+        )
+
+    def _allows_missing_worker_config(self) -> bool:
+        categories = self._model.categories or []
+        return (
+            self._uses_legacy_vllm_defaults()
+            and (
+                CategoryEnum.SPEECH_TO_TEXT in categories
+                or CategoryEnum.DECISION in categories
+            )
+            and (get_vram_claim_from_model_env(self._model) or 0) > 0
         )
 
     async def _load_pretrained_config(
         self, workers: List[Worker]
     ) -> Optional[PretrainedConfig]:
+        # Only a confirmed absence on every matching worker is optional here.
+        # Keep transport and parsing failures out of the legacy fallback.
+        if self._allows_missing_worker_config():
+            return await get_pretrained_config_with_workers(
+                self._model,
+                workers,
+                backend_family=self._backend_family,
+                allow_missing_worker_config=True,
+            )
         try:
             return await get_pretrained_config_with_workers(
                 self._model, workers, backend_family=self._backend_family
@@ -436,7 +458,10 @@ class ScheduleCandidatesSelector(ABC):
         try:
             pretrained_config = await self._load_pretrained_config(workers)
             self._pretrained_config = pretrained_config
-            if pretrained_config is None and self._allows_missing_pretrained_config():
+            if pretrained_config is None and (
+                self._allows_missing_pretrained_config()
+                or self._allows_missing_worker_config()
+            ):
                 logger.warning(
                     "Pretrained config unavailable for %s. Estimating resources without architecture metadata.",
                     self._model.name,
