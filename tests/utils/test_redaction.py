@@ -661,6 +661,7 @@ def test_named_header_operands_are_fully_masked(option):
         ("VLLM_CONFIG", '{"auth_headers":"X-Custom=opaque-value"}'),
         ("HTTP_AUTH_HEADERS", '{"X-Custom":"opaque-value"}'),
         ("OPTIONS", "Authorization: Bearer opaque-value"),
+        ("URL", "https://host/?proxy=https%3A%2F%2Falice%3Aopaque-value%40host"),
         ("URL", "https://host/?sig=opaque%2Dvalue&mode=fast"),
         ("URL", "https://host/?config=" + quote_plus('{"password":"opaque-value"}')),
     ],
@@ -687,3 +688,22 @@ def test_denied_trust_applies_to_both_reading_orders(row):
         assert not find_bool_parameter(
             reported, TRUST_REMOTE_CODE_PARAMS, last_wins=last
         )
+
+
+@pytest.mark.parametrize(
+    "alias", ["al%69ce", "alice", "opaque%3Apass+word", "opaque:pass+word"]
+)
+def test_url_credentials_are_masked_across_fields(alias):
+    env = {
+        "UPSTREAM_URL": "https://al%69ce:opaque%3Apass+word@host/path",
+        "LABEL": alias,
+        "MODE": "fast",
+    }
+    assert mask_env_values(env) == {
+        "UPSTREAM_URL": "https://***@host/path",
+        "LABEL": _MASK,
+        "MODE": "fast",
+    }
+    assert redact_parameters([f"--label={alias}"], credential_env_values(env)) == [
+        f"--label={_MASK}"
+    ]

@@ -15,7 +15,11 @@ from gpustack.utils.command import (
     is_model_path_operand,
     is_parameter_key,
 )
-from gpustack.utils.envs import redact_url_credentials, sanitize_env
+from gpustack.utils.envs import (
+    iter_url_credentials,
+    redact_url_credentials,
+    sanitize_env,
+)
 
 _MASK = "••••••"
 _SECRET_KEY = (
@@ -523,9 +527,11 @@ def _embedded_values(value: str, key: str = "") -> Iterable[str]:
             yield from _structured_values(parsed, _is_credential_env_name(key))
             return
 
+    yield from iter_url_credentials(value)
     for field in _QUERY_FIELD.finditer(value):
         name = unquote_plus(field["key"])
         decoded = unquote_plus(field["value"])
+        yield from iter_url_credentials(decoded)
         if name.lower() in _SIGNED_QUERY_NAMES or _is_credential_env_name(name):
             yield field["value"]
             yield decoded

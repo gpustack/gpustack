@@ -2,7 +2,8 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
+from urllib.parse import unquote
 
 SKIP_MODEL_EVALUATION_ENV = "GPUSTACK_SKIP_MODEL_EVALUATION"
 _URL_CREDENTIALS_RE = re.compile(r"(://)([^/\s?#]+)@")
@@ -92,6 +93,16 @@ def should_skip_model_evaluation(env: Optional[Dict[str, str]]) -> bool:
 
 def is_docker_env() -> bool:
     return os.path.exists("/.dockerenv")
+
+
+def iter_url_credentials(value: str) -> Iterable[str]:
+    """Yield URL userinfo components in their original and decoded forms."""
+    for match in _URL_CREDENTIALS_RE.finditer(value):
+        # Split before decoding so escaped colons and literal plus signs survive.
+        for component in match.group(2).split(":", 1):
+            if component and component != "***":
+                yield component
+                yield unquote(component)
 
 
 def redact_url_credentials(value: str) -> str:
