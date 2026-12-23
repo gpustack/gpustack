@@ -217,6 +217,14 @@ def _gguf_parser_env(model: Model) -> dict:
     return env
 
 
+def _parse_draft_gpu_layers(value: str) -> int:
+    if value == "auto":
+        return -1
+    if value == "all":
+        return -2
+    return int(value)
+
+
 class NoExitArgumentParser(argparse.ArgumentParser):
     def error(self, message):
         raise argparse.ArgumentError(None, message)
@@ -381,8 +389,9 @@ class GGUFParserCommandMutableParameters:
         parser.add_argument(
             "--gpu-layers-draft",
             "--n-gpu-layers-draft",
+            "--spec-draft-ngl",
             "-ngld",
-            type=int,
+            type=_parse_draft_gpu_layers,
             required=False,
         )
         parser.add_argument(
@@ -396,6 +405,13 @@ class GGUFParserCommandMutableParameters:
             "-nkvo",
             action='store_true',
             required=False,
+        )
+        parser.add_argument(
+            "--kv-offload",
+            "-kvo",
+            dest="no_kv_offload",
+            action='store_false',
+            default=False,
         )
         parser.add_argument(
             "--split-mode",

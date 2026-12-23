@@ -128,16 +128,43 @@ def test_extend_command_keeps_flash_attention_off_for_auto():
         # gguf-parser rejects -1 (llama.cpp "auto"), so it is left out.
         (['-ngld -1'], None),
         (['--gpu-layers-draft=-1'], None),
+        (['-ngld auto'], None),
+        (['--gpu-layers-draft=all'], -2),
+        (['--n-gpu-layers-draft', 'auto'], None),
+        (['--spec-draft-ngl all'], -2),
+        (['--spec-draft-ngl=0'], 0),
+        (['-ngld 8 --spec-draft-ngl auto'], None),
+        (['--spec-draft-ngl all -ngld 8'], 8),
         (['-ngld -2'], -2),
         (['--gpu-layers-draft=8'], 8),
     ],
 )
 def test_from_args_reads_the_draft_gpu_layers(backend_parameters, expected):
-    params = _parse(backend_parameters)
+    params = _parse(['-c 16384', '-ctk q8_0', *backend_parameters])
     assert params.gpu_layers_draft == expected
     command = []
     params.extend_command(command)
-    assert '--gpu-layers-draft=-1' not in command
+    assert '--ctx-size=16384' in command
+    assert '--cache-type-k=q8_0' in command
+    layers = [arg for arg in command if arg.startswith('--gpu-layers-draft=')]
+    assert layers == ([] if expected is None else [f'--gpu-layers-draft={expected}'])
+
+
+@pytest.mark.parametrize(
+    'backend_parameters,expected',
+    [
+        ([], 'false'),
+        (['--no-kv-offload'], 'true'),
+        (['--no-kv-offload --kv-offload'], 'false'),
+        (['-nkvo', '-kvo'], 'false'),
+        (['-kvo --no-kv-offload'], 'true'),
+        (['--kv-offload', '-nkvo'], 'true'),
+    ],
+)
+def test_last_kv_offload_switch_wins(backend_parameters, expected):
+    command = []
+    _parse(backend_parameters).extend_command(command)
+    assert f'--no-kv-offload={expected}' in command
 
 
 @pytest.mark.asyncio
