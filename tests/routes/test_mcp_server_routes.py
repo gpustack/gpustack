@@ -1,0 +1,207 @@
+"""Error handling and event publication on the MCP server routes.
+
+The database error text is not safe for a caller: a failed insert or update
+carries the bound parameters, and the auth block is one of them. Every failure
+ answers with a fixed message. The one exception is the unique-slug race, which
+ is a conflict the caller can act on and is reported as 409.
+"""
+
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from sqlalchemy.exc import IntegrityError
+
+from gpustack.api.exceptions import (
+    AlreadyExistsException,
+    InternalServerErrorException,
+)
+from gpustack.routes.mcp_servers import (
+    create_mcp_server,
+    update_mcp_server,
+    update_mcp_server_access,
+)
+from gpustack.schemas.mcp_servers import (
+    McpAuthorizationUpdate,
+    McpPrincipalRef,
+    McpServer,
+    McpServerCreate,
+    McpServerUpdate,
+)
+from gpustack.schemas.model_routes import AccessPolicyEnum
+from gpustack.schemas.principals import PrincipalType
+
+
+class _FakeSession:
+    def __init__(self):
+        self.rolled_back = False
+        self.committed = False
+
+    async def rollback(self):
+        self.rolled_back = True
+
+    async def commit(self):
+        self.committed = True
+
+    async def refresh(self, obj):
+        return None
+
+
+def _ctx():
+    return SimpleNamespace(
+        current_principal_id=1,
+        user=SimpleNamespace(id=1, kind=PrincipalType.USER),
+    )
+
+
+def _create_input():
+    return McpServerCreate(
+        name="docs",
+        slug="docs",
+        endpoint_url="https://mcp.example.com/mcp",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_unique_slug_race_is_reported_as_a_409(monkeypatch):
+    monkeypatch.setattr(McpServer, "one_by_fields", AsyncMock(return_value=None))
+
+    async def _create(*args, **kwargs):
+        raise IntegrityError(
+            "INSERT INTO mcp_servers",
+            {"auth": '{"token": "upstream-secret"}'},
+            Exception("duplicate key"),
+        )
+
+    monkeypatch.setattr(McpServer, "create", _create)
+    session = _FakeSession()
+
+    with pytest.raises(AlreadyExistsException) as raised:
+        await create_mcp_server(
+            session=session, ctx=_ctx(), input=_create_input(), request=None
+        )
+
+    assert "already exists" in raised.value.message
+    assert session.rolled_back is True
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_create_failure_hides_the_database_error(monkeypatch):
+    monkeypatch.setattr(McpServer, "one_by_fields", AsyncMock(return_value=None))
+
+    async def _create(*args, **kwargs):
+        raise RuntimeError("bound auth token: upstream-secret")
+
+    monkeypatch.setattr(McpServer, "create", _create)
+    session = _FakeSession()
+
+    with pytest.raises(InternalServerErrorException) as raised:
+        await create_mcp_server(
+            session=session, ctx=_ctx(), input=_create_input(), request=None
+        )
+
+    assert "upstream-secret" not in raised.value.message
+    assert raised.value.message == "Failed to create MCP server 'docs'"
+
+
+@pytest.mark.asyncio
+async def test_an_update_failure_hides_the_database_error(monkeypatch):
+    server = SimpleNamespace(id=7, owner_principal_id=1)
+
+    async def _update(session, source=None, auto_commit=True):
+        raise RuntimeError("bound auth token: upstream-secret")
+
+    server.update = _update
+    monkeypatch.setattr(
+        "gpustack.routes.mcp_servers._visible_server", AsyncMock(return_value=server)
+    )
+    session = _FakeSession()
+
+    with pytest.raises(InternalServerErrorException) as raised:
+        await update_mcp_server(
+            session=session,
+            ctx=_ctx(),
+            id=7,
+            input=McpServerUpdate(
+                name="docs", endpoint_url="https://m.example.com/mcp"
+            ),
+            request=None,
+        )
+
+    assert "upstream-secret" not in raised.value.message
+    assert raised.value.message == "Failed to update MCP server 7"
+
+
+@pytest.mark.asyncio
+async def test_set_access_saves_through_active_record(monkeypatch):
+    """A direct column assignment commits without an update event, so a
+    tightening such as PUBLIC -> ALLOWED_PRINCIPALS would only reach the auth
+    reconciler on its periodic pass. The write has to go through update()."""
+    server = SimpleNamespace(
+        id=7,
+        owner_principal_id=1,
+        access_policy=AccessPolicyEnum.PUBLIC,
+        update=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.mcp_servers._visible_server", AsyncMock(return_value=server)
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.mcp_servers._list_server_principals",
+        AsyncMock(return_value=[]),
+    )
+    session = _FakeSession()
+
+    await update_mcp_server_access(
+        session=session,
+        ctx=_ctx(),
+        id=7,
+        access_request=McpAuthorizationUpdate(
+            access_policy=AccessPolicyEnum.ALLOWED_PRINCIPALS
+        ),
+        request=None,
+    )
+
+    server.update.assert_awaited_once_with(
+        session,
+        source={"access_policy": AccessPolicyEnum.ALLOWED_PRINCIPALS},
+        auto_commit=False,
+    )
+    assert session.committed is True
+
+
+@pytest.mark.asyncio
+async def test_a_principals_only_change_still_publishes_an_update_event(monkeypatch):
+    server = SimpleNamespace(
+        id=7,
+        owner_principal_id=1,
+        access_policy=AccessPolicyEnum.ALLOWED_PRINCIPALS,
+        update=AsyncMock(),
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.mcp_servers._visible_server", AsyncMock(return_value=server)
+    )
+    monkeypatch.setattr("gpustack.routes.mcp_servers._validate_principals", AsyncMock())
+    monkeypatch.setattr(
+        "gpustack.routes.mcp_servers._replace_server_principals", AsyncMock()
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.mcp_servers._list_server_principals",
+        AsyncMock(return_value=[]),
+    )
+    session = _FakeSession()
+
+    await update_mcp_server_access(
+        session=session,
+        ctx=_ctx(),
+        id=7,
+        access_request=McpAuthorizationUpdate(
+            principals=[
+                McpPrincipalRef(principal_type=PrincipalType.USER, principal_id=5)
+            ]
+        ),
+        request=None,
+    )
+
+    server.update.assert_awaited_once_with(session, source={}, auto_commit=False)
+    assert session.committed is True

@@ -6,10 +6,12 @@ from typing import Any, Dict, List, Optional, Set
 from fastapi import APIRouter, Depends, Request
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
+from sqlalchemy.exc import IntegrityError, StatementError
 
 from gpustack.api.exceptions import (
     AlreadyExistsException,
     BadRequestException,
+    HTTPException,
     InternalServerErrorException,
 )
 from gpustack.api.management_audit import ManagementAudit
@@ -238,11 +240,26 @@ async def create_mcp_server(
             await session.refresh(server)
             owner_names = await _owner_names(session, {server.owner_principal_id})
             return _to_public(server, owner_names)
+        except IntegrityError:
+            # Two creates with the same (owner, slug) can both miss the lookup
+            # above; the database's constraint is the last word.
+            await session.rollback()
+            raise AlreadyExistsException(
+                message=f"MCP server with slug '{input.slug}' already exists."
+            ) from None
+        except HTTPException:
+            await session.rollback()
+            raise
         except Exception as e:
+            # Bound parameters carry the unmasked auth block, so the database
+            # error is kept out of the response and out of the log.
+            if isinstance(e, StatementError):
+                e.hide_parameters = True
+            logger.exception("Failed to create MCP server '%s'", input.name)
             await session.rollback()
             raise InternalServerErrorException(
-                f"Failed to create MCP server '{input.name}': {e}"
-            )
+                message=f"Failed to create MCP server '{input.name}'"
+            ) from None
 
 
 async def _visible_server(
@@ -301,8 +318,13 @@ async def update_mcp_server(
             owner_names = await _owner_names(session, {server.owner_principal_id})
             return _to_public(server, owner_names)
         except Exception as e:
+            if isinstance(e, StatementError):
+                e.hide_parameters = True
+            logger.exception("Failed to update MCP server %s", id)
             await session.rollback()
-            raise InternalServerErrorException(f"Failed to update MCP server {id}: {e}")
+            raise InternalServerErrorException(
+                message=f"Failed to update MCP server {id}"
+            ) from None
 
 
 @router.delete("/{id}", dependencies=_write_gate)
@@ -430,11 +452,17 @@ async def update_mcp_server_access(
         if access_request.principals is not None:
             await _validate_principals(session, access_request.principals)
         try:
+            source: Dict[str, Any] = {}
             if (
                 access_request.access_policy is not None
                 and access_request.access_policy != server.access_policy
             ):
-                server.access_policy = access_request.access_policy
+                source["access_policy"] = access_request.access_policy
+            # Through ActiveRecord so the commit publishes an update event:
+            # assigning the column directly and committing would only reach
+            # the auth reconciler on its periodic pass, which is the wrong
+            # direction for a tightening such as PUBLIC -> ALLOWED_PRINCIPALS.
+            await server.update(session, source=source, auto_commit=False)
             if access_request.principals is not None:
                 await _replace_server_principals(
                     session, id, [p.principal_id for p in access_request.principals]
@@ -442,8 +470,13 @@ async def update_mcp_server_access(
             await session.commit()
             audit.record("committed", resource=server)
         except Exception as e:
+            if isinstance(e, StatementError):
+                e.hide_parameters = True
+            logger.exception("Failed to set access on MCP server %s", id)
             await session.rollback()
-            raise InternalServerErrorException(f"Failed to set MCP server access: {e}")
+            raise InternalServerErrorException(
+                message="Failed to set MCP server access"
+            ) from None
         return McpAuthorizationList(
             access_policy=server.access_policy,
             principals=await _list_server_principals(session, id),
