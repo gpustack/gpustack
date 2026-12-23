@@ -6,19 +6,20 @@ Kept free of the FastAPI/auth stack, so ``probe`` (official fetch) and ``routes`
 (HTTP) build on top of it.
 """
 
-import asyncio
 import hashlib
-import ipaddress
 import logging
-import socket
 from typing import Awaitable, Callable, Iterable, List, Optional, Type
-from urllib.parse import urlparse
 
 import httpx
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import __version__
 from gpustack.schemas.source import SourceContent, SourceMixin, SourceTypeEnum
+from gpustack.utils.url_security import (
+    URLSecurityError,
+    make_ssrf_request_hook,
+    validate_http_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,39 +62,44 @@ MAX_SOURCE_BYTES = 16 * 1024 * 1024
 MAX_REDIRECTS = 5
 
 
+_SOURCE_SSRF_HOOK = make_ssrf_request_hook(
+    allowed_schemes=("http", "https"),
+    allow_credentials=False,
+    block_metadata=True,
+    block_private=False,
+    block_loopback=False,
+    block_unspecified=True,
+    block_multicast=True,
+    fail_closed_on_dns_error=False,
+)
+
+
 def _validate_source_url(url: str) -> None:
     """Reject non-http(s) transports (file://, ssh://, ext::) and embedded
     credentials — ``ValueError`` → HTTP 400."""
-    parts = urlparse(url)
-    if parts.scheme not in ("http", "https"):
-        raise ValueError("url must be an http(s) URL")
-    if parts.username or parts.password:
-        raise ValueError("url must not embed credentials")
-    if not parts.hostname:
-        raise ValueError("url must include a host")
+    validate_http_url(
+        url,
+        allowed_schemes=("http", "https"),
+        allow_credentials=False,
+        max_length=None,
+    )
 
 
 async def reject_a_forbidden_address(request: httpx.Request) -> None:
-    """Refuse a request whose host resolves to link-local (``ValueError``). An
-    httpx hook, so it runs on every redirect hop — a public host can't 302 into
-    the cluster.
+    """Refuse a request whose host resolves to link-local, cloud metadata,
+    unspecified, or multicast addresses (including IPv4-mapped/6to4/Teredo IPv6).
 
-    - link-local: refused (cloud metadata, and the credentials it hands out)
+    An httpx hook, so it runs on every redirect hop — a public host can't 302
+    into cloud metadata or an unauthorized scheme.
+
+    - link-local / cloud metadata / unspecified: refused
     - private / loopback: allowed (internal artifact servers are documented)
     - unresolvable here: left alone (a proxy resolves it, not this process)
     """
-    host = request.url.host
     try:
-        addresses = await asyncio.get_running_loop().getaddrinfo(host, None)
-    except socket.gaierror:
-        return
-    for address in addresses:
-        # Strip an IPv6 scope ("fe80::1%en0"), which ip_address won't parse.
-        resolved = ipaddress.ip_address(address[4][0].split("%")[0])
-        if resolved.is_link_local:
-            raise ValueError(
-                f"{host} resolves to {resolved}, which a source must not fetch from"
-            )
+        await _SOURCE_SSRF_HOOK(request)
+    except URLSecurityError as exc:
+        raise ValueError(f"{exc}; a source must not fetch from it") from None
 
 
 async def fetch_source_text(url: Optional[str]) -> str:
