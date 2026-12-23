@@ -2401,19 +2401,30 @@ exec "$@"
             configured=configured,
             inherited=getattr(self, "_inherited_launch_env", None),
         )
-        injected = (
-            mask_env_values(added, credential_env_values(configured or {})) or None
-        )
-        if injected == snapshot.injected_env:
+        # Inherited credentials can also occur in added or configured values.
+        secrets = credential_env_values(snapshot.env or {}, configured or {}, env)
+        reported_env = mask_env_values(snapshot.env or {}, secrets)
+        parameters = redact_parameters(snapshot.backend_parameters or [], secrets)
+        updates = {
+            "injected_env": mask_env_values(added, secrets) or None,
+            "report_env": (
+                reported_env if reported_env != (snapshot.env or {}) else None
+            ),
+            "report_backend_parameters": (
+                parameters
+                if parameters != (snapshot.backend_parameters or [])
+                else None
+            ),
+        }
+        if all(getattr(snapshot, key) == value for key, value in updates.items()):
             return
         try:
+            reported = snapshot.model_copy(update=updates)
             self._update_model_instance(
                 self._model_instance.id,
-                model_config_snapshot=snapshot.model_copy(
-                    update={"injected_env": injected}
-                ),
+                model_config_snapshot=reported,
             )
-            snapshot.injected_env = injected
+            self._model_config_snapshot = reported
         except Exception as exc:
             # Exception text can contain configuration values; log only its type.
             logger.warning(

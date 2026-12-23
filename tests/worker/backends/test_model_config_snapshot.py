@@ -695,3 +695,50 @@ def test_benchmark_member_snapshot_carries_the_launch_environment(
     assert report.config_source == expected_source
     assert report.env == {"TEST": "123"}
     assert report.injected_env == expected_env
+
+
+def test_inherited_credential_is_masked_in_added_env(monkeypatch):
+    server = _env_server(
+        monkeypatch,
+        user_env={},
+        host_env={"SERVICE_API_KEY": "opaque-secret"},
+        pd_env={},
+    )
+    env = server._get_configured_env()
+    env["SERVICE_CONFIG"] = '{"value":"opaque-secret"}'
+    server._record_workload_env(_plan(env))
+
+    (snapshot,) = _recorded_snapshots(server)
+    assert "SERVICE_API_KEY" not in snapshot.injected_env
+    assert snapshot.injected_env["SERVICE_CONFIG"] == "••••••"
+    assert "opaque-secret" not in snapshot.model_dump_json()
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+def test_launch_credentials_mask_configured_report_fields(monkeypatch, inherited):
+    credentials = {"SERVICE_TOKEN": "opaque-value"}
+    user_env = {"ALIAS": "opaque-value", "MODE": "fast"}
+    parameters = ["--upstream-header=X-Internal:opaque-value", "--port=8000"]
+    server = _env_server(
+        monkeypatch,
+        user_env=user_env,
+        host_env=credentials if inherited else {},
+        pd_env={},
+    )
+    server._model_config_snapshot.backend_parameters = parameters.copy()
+    env = server._get_configured_env()
+    env.pop("NVIDIA_DISABLE_REQUIRE", None)
+    env.update(credentials)
+    server._record_workload_env(_plan(env))
+
+    (snapshot,) = _recorded_snapshots(server)
+    assert snapshot.env == user_env
+    assert snapshot.backend_parameters == parameters
+    assert env["SERVICE_TOKEN"] == "opaque-value"
+    stored = _stored_instance(
+        ModelConfigSnapshot.model_validate_json(snapshot.model_dump_json())
+    )
+    report = create_model_instance_snapshot(stored, _model(env=user_env))
+    assert "opaque-value" not in report.model_dump_json()
+    assert report.model_dump()["env"] == {"ALIAS": "••••••", "MODE": "fast"}
+    assert "--port=8000" in report.model_dump()["backend_parameters"]
