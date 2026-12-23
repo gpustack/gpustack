@@ -91,6 +91,7 @@ from gpustack.security import (
     new_secret_key_digest,
     API_KEY_PREFIX,
 )
+from gpustack.server.cluster_load import populate_cluster_summary_counts
 from gpustack.server.services import ClusterService, WorkerService
 from gpustack.server.worker_tunnel import publish_worker_tunnel_release
 from gpustack.cloud_providers.common import key_bytes_to_openssh_pem
@@ -924,6 +925,7 @@ async def _persist_worker_registration(
         await ApiKey.create(session=session, source=to_create_apikey, auto_commit=False)
     if cluster.state != ClusterStateEnum.READY:
         cluster.state = ClusterStateEnum.READY
+        await populate_cluster_summary_counts(session, cluster)
         await cluster.update(session=session, auto_commit=False)
     await session.commit()
     return worker
