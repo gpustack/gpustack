@@ -314,6 +314,30 @@ def _vllm_speculative(params: List[str]) -> Tuple[List[str], Dict[str, Any]]:
     return rest, spec
 
 
+def _valid_draft_model(draft: Any) -> bool:
+    return draft is None or (
+        isinstance(draft, str)
+        and bool(draft)
+        and "$" not in draft
+        and "/path/to" not in draft
+    )
+
+
+def vllm_draft_model_override(params: List[str]) -> Tuple[bool, Optional[str]]:
+    """Read the model key even when vLLM must infer the method.
+
+    An explicit null clears the deployment's draft. An absent key inherits it.
+    """
+    try:
+        _, spec = _vllm_speculative(params)
+    except ValueError:
+        return False, None
+    draft = spec.get("draft_model")
+    if not _valid_draft_model(draft):
+        return False, None
+    return "draft_model" in spec, draft
+
+
 def _sglang_speculative(params: List[str]) -> Tuple[List[str], Dict[str, Any]]:
     rest: List[str] = []
     spec: Dict[str, Any] = {}
@@ -358,10 +382,7 @@ def split_speculative(
     # Neither names what to run: the config would write nothing of its own.
     if "algorithm" not in spec and "draft_model" not in spec:
         return params, None
-    draft = spec.get("draft_model")
-    if draft is not None and (
-        not isinstance(draft, str) or not draft or "$" in draft or "/path/to" in draft
-    ):
+    if not _valid_draft_model(spec.get("draft_model")):
         return params, None
     for field in _SPECULATIVE_COUNTS:
         if field in spec:

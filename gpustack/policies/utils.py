@@ -41,7 +41,7 @@ from gpustack.utils.lora_model_source import (
 from gpustack.utils.math import largest_power_of_2_leq
 from gpustack.utils.model_instance_workers import sglang_speculative_algorithm
 from gpustack.utils.model_source import get_draft_model_source
-from gpustack.utils.recipes import split_speculative
+from gpustack.utils.recipes import vllm_draft_model_override
 from gpustack.utils.vllm_topology import manual_dp_enabled, normalize_vllm_parameters
 
 logger = logging.getLogger(__name__)
@@ -488,15 +488,16 @@ def _normalize_weight_size(value: Any) -> int:
     return value
 
 
-def _draft_model_override(model: Model, family: str) -> Optional[str]:
+def _draft_model_override(model: Model, family: str) -> Tuple[bool, Optional[str]]:
     """Read a draft supplied by engine flags, with or without a deployment config."""
     if not model.backend_parameters:
-        return None
+        return False, None
     if family == BackendEnum.SGLANG:
-        return find_last_parameter(
+        draft = find_last_parameter(
             model.backend_parameters,
             ["speculative-draft-model", "speculative-draft-model-path"],
         )
+        return bool(draft), draft
 
     argv = normalize_vllm_parameters(model.backend_parameters)
     config = model.speculative_config
@@ -507,8 +508,7 @@ def _draft_model_override(model: Model, family: str) -> Optional[str]:
         dotted = [p for p in flags if p.startswith("--speculative-config.")]
         objects = [p for p in flags if p.startswith("--speculative-config=")]
         argv = dotted or objects[-1:]
-    _, spec = split_speculative(family, argv)
-    return spec.get("draft_model") if spec else None
+    return vllm_draft_model_override(argv)
 
 
 async def _estimate_draft_weights_bytes(
@@ -537,8 +537,8 @@ async def _estimate_draft_weights_bytes(
             if config and not config.algorithm:
                 configured = None
 
-        override = _draft_model_override(model, family)
-        draft_model = override or configured
+        overridden, override = _draft_model_override(model, family)
+        draft_model = override if overridden else configured
         if not draft_model:
             return 0
 
@@ -547,7 +547,7 @@ async def _estimate_draft_weights_bytes(
             nullcontext(session) if session is not None else async_session()
         ) as db:
             source = await get_draft_model_source(
-                db, model, draft_model_override=override
+                db, model, draft_model_override=override, backend_family=family
             )
 
         if source is None:
