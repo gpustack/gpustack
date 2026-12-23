@@ -332,7 +332,11 @@ async def test_readiness_recovery_does_not_erase_backup_activity(targets):
     assert detail.window.backup_success == 1
 
 
-@pytest.mark.parametrize("stamp", ["wrong", "2026-01-01", NOW.isoformat()])
+@pytest.mark.parametrize(
+    "stamp",
+    ["wrong", "2026-01-01", NOW.isoformat()],
+    ids=["malformed", "missing-timezone", "at-window-end"],
+)
 def test_unusable_assignment_timestamp_suppresses_attribution(targets, stamp):
     targets[0].assignment_at = stamp
     assert usage._evidence(targets, NOW).status == "insufficient"
