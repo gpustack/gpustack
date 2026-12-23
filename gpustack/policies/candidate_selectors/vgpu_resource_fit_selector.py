@@ -1,7 +1,7 @@
 import logging
 import math
 import re
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.resource_view import ResourceView
@@ -15,6 +15,12 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
 from gpustack.policies.utils import (
     estimate_model_vram,
     get_model_ram_claim,
+    get_ram_claim_from_model_env,
+    get_vram_claim_from_model_env,
+)
+from gpustack.scheduler.calculator import (
+    GPUOffloadEnum,
+    calculate_gguf_model_resource_claim,
 )
 from gpustack.utils.unit import byte_to_gib
 from gpustack.schemas.gpu_instance_types import (
@@ -27,6 +33,7 @@ from gpustack.schemas.models import (
     GPUTypeSelector,
     Model,
     ModelInstanceSubordinateWorker,
+    is_gguf_model,
 )
 from gpustack.gpu_instances.cluster_apis import ClusterOps
 from gpustack.schemas.clusters import Cluster, ClusterProvider
@@ -265,10 +272,10 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
             ]
             return []
 
-        self._vram_claim = await estimate_model_vram(
-            self._model, self._config.huggingface_token, workers
-        )
-        self._ram_claim = get_model_ram_claim(self._model)
+        claims = await self._estimate_resource_claims(workers, matching_workers)
+        if claims is None:
+            return []
+        self._vram_claim, self._ram_claim = claims
         matching_workers = self._filter_reserved_ram(matching_workers)
 
         if self._vram_claim <= self._member_vram_capacity():
@@ -302,6 +309,75 @@ class VGPUResourceFitSelector(ScheduleCandidatesSelector):
             subordinates = (ordered[:i] + ordered[i + 1 :])[: slices_needed - 1]
             candidates.append(self._create_candidate(worker, detail, subordinates))
         return candidates
+
+    async def _estimate_resource_claims(
+        self, workers: List[Worker], matching_workers: List[Worker]
+    ) -> Optional[Tuple[int, int]]:
+        if is_gguf_model(self._model):
+            return await self._estimate_gguf_resource_claims(matching_workers)
+        vram_claim = await estimate_model_vram(
+            self._model, self._config.huggingface_token, workers
+        )
+        ram_claim = get_model_ram_claim(self._model)
+        return vram_claim, ram_claim
+
+    async def _estimate_gguf_resource_claims(
+        self, workers: List[Worker]
+    ) -> Optional[Tuple[int, int]]:
+        """Estimate VRAM and host RAM for a GGUF model via gguf-parser.
+
+        Explicit GPUSTACK_MODEL_VRAM_CLAIM / GPUSTACK_MODEL_RAM_CLAIM overrides
+        take precedence. When both are declared, gguf-parser is skipped.
+        """
+        env_vram_claim = get_vram_claim_from_model_env(self._model)
+        env_ram_claim = get_ram_claim_from_model_env(self._model)
+        if env_vram_claim is not None and env_ram_claim is not None:
+            return env_vram_claim, env_ram_claim
+
+        try:
+            claim = await calculate_gguf_model_resource_claim(
+                self._model,
+                offload=GPUOffloadEnum.Full,
+                workers=workers,
+                cache_dir=self._config.cache_dir,
+                backend_family=getattr(self, "_backend_family", None),
+            )
+        except Exception as e:
+            logger.warning(
+                "Failed to estimate GGUF resource claim for model %s: %s",
+                self._model.name or self._model.readable_source,
+                e,
+            )
+            if env_vram_claim is not None:
+                return env_vram_claim, get_model_ram_claim(self._model)
+            self._messages = [
+                f"Failed to estimate resource requirements for GGUF model: {e}"
+            ]
+            return None
+
+        items = claim.resource_claim_estimate.items
+        full_offload_item = items[-1] if items else None
+        estimated_vram = (
+            (full_offload_item.vrams[0].nonuma or full_offload_item.vrams[0].uma)
+            if full_offload_item and full_offload_item.vrams
+            else 0
+        )
+        estimated_ram = (
+            full_offload_item.ram.nonuma
+            if full_offload_item and full_offload_item.ram
+            else 0
+        )
+
+        if env_vram_claim is None and estimated_vram <= 0:
+            self._messages = [
+                "Unable to determine VRAM requirements for the GGUF model. "
+                "Ensure the model file is accessible or set GPUSTACK_MODEL_VRAM_CLAIM."
+            ]
+            return None
+
+        vram_claim = env_vram_claim if env_vram_claim is not None else estimated_vram
+        ram_claim = env_ram_claim if env_ram_claim is not None else estimated_ram
+        return vram_claim, ram_claim
 
     async def _get_instance_type_detail(
         self, selector: GPUTypeSelector
