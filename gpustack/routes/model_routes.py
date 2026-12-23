@@ -1659,28 +1659,26 @@ async def update_model_route_targets(
             input_dict["route_name"] = new_route_name
         update_source = {}
         if existing_dict != input_dict:
-            # Local-model targets go UNAVAILABLE so the controller
-            # re-validates against current model readiness on the
-            # resulting UPDATED event; provider (maas) targets have no
-            # readiness to wait on — ``_sync_state`` forces them to
-            # ACTIVE unconditionally — so set ACTIVE directly to avoid a
-            # transient UNAVAILABLE routing gap and a redundant reconcile
-            # write. Mirrors ``create_model_route_targets``. Keyed on the
-            # merged ``input_dict`` (whose type ids are pinned from the input
-            # item above) so a type-changing edit is classified by its
-            # resulting type, matching ``_sync_state``'s
-            # model_id-takes-precedence semantics.
-            new_state = (
-                TargetStateEnum.UNAVAILABLE
-                if input_dict.get("model_id") is not None
-                else TargetStateEnum.ACTIVE
-            )
-            update_source.update(
-                {
-                    **input_dict,
-                    "state": new_state,
-                }
-            )
+            # A config-only edit (weight, fallback codes, groups, max
+            # running requests) keeps the target's state: the model or
+            # provider it points at is unchanged, so there is nothing to
+            # revalidate. Flipping it UNAVAILABLE would drain the route's
+            # destinations and tear down its gateway artifacts for one
+            # reconcile pass. Only a changed model/provider reference needs
+            # the controller to re-derive the state: a local-model target
+            # goes UNAVAILABLE for revalidation, while a provider target has
+            # no readiness to wait on and goes ACTIVE directly.
+            model_id = input_dict.get("model_id")
+            provider_id = input_dict.get("provider_id")
+            model_changed = model_id != existing_dict.get("model_id")
+            provider_changed = provider_id != existing_dict.get("provider_id")
+            update_source.update(input_dict)
+            if model_changed or provider_changed:
+                update_source["state"] = (
+                    TargetStateEnum.UNAVAILABLE
+                    if model_id is not None
+                    else TargetStateEnum.ACTIVE
+                )
         if len(update_source) > 0:
             await existing_target.update(
                 session=session, source=update_source, auto_commit=auto_commit
@@ -2049,10 +2047,11 @@ async def update_model_route_target(
                 existing_target_map={id: existing},
                 auto_commit=False,
             )
-            # Any field change rewrites the target's state (UNAVAILABLE for a
-            # model target pending re-validation, ACTIVE for a provider one),
-            # so the route's derived counters must follow in this same commit —
-            # the after-commit event publishes the row as committed.
+            # A target whose model/provider reference changed has its state
+            # rewritten here (UNAVAILABLE for a model target pending
+            # re-validation, ACTIVE for a provider one), so the route's
+            # derived counters must follow in this same commit — the
+            # after-commit event publishes the row as committed.
             await _recount_route_targets(session, parent_route)
             await ModelRouteService(session=session).update(
                 parent_route, auto_commit=False
