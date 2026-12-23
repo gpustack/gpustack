@@ -2016,12 +2016,66 @@ class InferenceServer(ABC):
             files.update(pd_injection.files)
         return files
 
+    def _should_enable_shm_huge_advise(self, env: dict[str, str]) -> bool:
+        """Whether to remount the workload's private /dev/shm with huge=advise.
+
+        Ascend shared host-memory registration (e.g. Engram or PLE tables via
+        aclrtHostRegisterV2) issues madvise(MADV_HUGEPAGE) on /dev/shm mappings.
+        Container runtimes mount private /dev/shm without huge=advise, falling
+        back to 4 KiB pages with high page-table overhead or rc=207001 failures.
+        Skips host IPC workloads so host /dev/shm is never modified, and skips
+        explicit non-root UIDs that cannot remount filesystems.
+        """
+        if not getattr(self, "_worker", None) or not getattr(
+            self, "_model_instance", None
+        ):
+            return False
+        if not is_ascend(self._get_selected_gpu_devices()):
+            return False
+        if getattr(self, "_model", None) is not None and self._host_ipc_enabled():
+            return False
+        uid_str = (env or {}).get("GPUSTACK_MODEL_RUNTIME_UID")
+        if uid_str:
+            try:
+                if int(uid_str) != 0:
+                    return False
+            except ValueError:
+                pass
+        return True
+
+    def _get_shm_huge_advise_command_script(self, env: dict[str, str]) -> Optional[str]:
+        """Build a standalone serving command script that only remounts private
+        /dev/shm with huge=advise, or return None when not applicable."""
+        if env and to_bool(
+            env.get("GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED", "0")
+        ):
+            return None
+        if not self._should_enable_shm_huge_advise(env):
+            return None
+        return (
+            """#!/bin/sh
+
+#
+# Prepare
+#
+
+"""
+            + build_shm_huge_advise_script()
+            + """#
+# Execute
+#
+
+exec "$@"
+"""
+        )
+
     def _get_serving_command_script(self, env: dict[str, str]) -> Optional[str]:
         """
         Get the serving command script for the model instance.
 
         Return None if `GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED` is set, or
-        no prep step (installing PyPi packages, disabling cuda-compat) is needed.
+        no prep step (enabling shmem THP, installing PyPi packages, disabling
+        cuda-compat, or writing cache connector files) is needed.
 
         Args:
             env:
@@ -2039,11 +2093,13 @@ class InferenceServer(ABC):
             return None
 
         disable_cuda_compat = self._should_disable_cuda_compat()
+        enable_shm_huge_advise = self._should_enable_shm_huge_advise(env)
         cache_files = self._cache_injection_files()
 
         # Skip if no prep step is needed.
         if (
             not disable_cuda_compat
+            and not enable_shm_huge_advise
             and not cache_files
             and not (env and "PYPI_PACKAGES_INSTALL" in env)
         ):
@@ -2074,6 +2130,10 @@ fi
 
 """
 
+        shm_huge_advise_step = (
+            build_shm_huge_advise_script() if enable_shm_huge_advise else ""
+        )
+
         return (
             """#!/bin/sh
 
@@ -2084,6 +2144,7 @@ fi
 """
             + cache_files_step
             + cuda_compat_step
+            + shm_huge_advise_step
             + build_pypi_packages_install_script()
             + """
 #
@@ -2834,6 +2895,20 @@ def _parse_image_cuda_version(image: Optional[str]) -> Optional[str]:
     return f"{match.group(1)}.{match.group(2)}"
 
 
+def build_shm_huge_advise_script() -> str:
+    """Build a best-effort shell snippet to enable shmem THP (huge=advise)
+    on a workload's private /dev/shm tmpfs mount."""
+    return """if [ -d /dev/shm ] && command -v mount >/dev/null 2>&1; then
+    if mount -o remount,huge=advise /dev/shm 2>/dev/null; then
+        echo "Enabled transparent huge pages (huge=advise) on /dev/shm"
+    else
+        echo "Warning: failed to remount /dev/shm with huge=advise"
+    fi
+fi
+
+"""
+
+
 def is_ascend_310p(devices: GPUDevicesStatus) -> bool:
     """
     Check if the model instance is running on VLLM Ascend 310P.
@@ -2875,7 +2950,7 @@ def is_ascend(devices: GPUDevicesStatus) -> bool:
     """
 
     return bool(devices) and all(
-        gpu.vendor == ManufacturerEnum.ASCEND.value for gpu in devices
+        getattr(gpu, "vendor", None) == ManufacturerEnum.ASCEND.value for gpu in devices
     )
 
 
