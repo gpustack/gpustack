@@ -812,11 +812,7 @@ async def _cache_get(key: str) -> Optional[McpDiscoveryResult]:
     async with _cache_guard:
         entry = _cache.get(key)
         if entry is not None:
-            stored_at, result = entry
-            if (
-                time.monotonic() - stored_at
-                >= envs.MCP_TOOLS_DISCOVER_CACHE_TTL_SECONDS
-            ):
+            if time.monotonic() - entry[0] >= envs.MCP_TOOLS_DISCOVER_CACHE_TTL_SECONDS:
                 _cache.pop(key, None)
                 entry = None
     if entry is None:
@@ -825,7 +821,7 @@ async def _cache_get(key: str) -> Optional[McpDiscoveryResult]:
 
 
 def _cache_set(key: str, result: McpDiscoveryResult) -> None:
-    """Store one entry, dropping expired and least-recently-used ones first.
+    """Store one entry, dropping expired and oldest-written ones first.
 
     Size and age are bounded together: an entry past its TTL is retired on the
     next write even if nobody reads its key again, and the entry count is held
