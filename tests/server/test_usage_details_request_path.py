@@ -27,7 +27,7 @@ from gpustack.server.metrics_collector import (
     ModelUsageMetrics,
     accumulate_gateway_metrics,
     gateway_details_buffer,
-    gateway_metrics_buffer,
+    gateway_details_by_id,
     flush_gateway_metrics,
 )
 
@@ -58,14 +58,13 @@ async def test_accumulate_derives_the_operation_from_the_path(path, expected):
     # A report from a proxy that states the path but not the operation. The
     # buffers keep copies, so the classification is read off what they hold;
     # the caller's instance stays as it was reported.
-    gateway_metrics_buffer.clear()
     gateway_details_buffer.clear()
+    gateway_details_by_id.clear()
     metric = _metric(request_path=path)
 
     await accumulate_gateway_metrics([metric])
 
     assert [m.operation for m in gateway_details_buffer] == [expected]
-    assert [m.operation for m in gateway_metrics_buffer.values()] == [expected]
     assert metric.operation is None
 
 
@@ -130,8 +129,8 @@ async def session(monkeypatch):
 async def test_request_path_lands_on_the_audit_row(session, path, expected_operation):
     # Through the path a report really takes: it is classified when it is
     # buffered, and what the buffers hold is what the flush writes.
-    gateway_metrics_buffer.clear()
     gateway_details_buffer.clear()
+    gateway_details_by_id.clear()
     await accumulate_gateway_metrics([_metric(request_path=path)])
     await flush_gateway_metrics()
 
@@ -145,8 +144,8 @@ async def test_request_path_lands_on_the_audit_row(session, path, expected_opera
 
 @pytest.mark.asyncio
 async def test_an_oversized_path_is_stored_as_absent(session):
-    gateway_metrics_buffer.clear()
     gateway_details_buffer.clear()
+    gateway_details_by_id.clear()
     await accumulate_gateway_metrics([_metric(request_path="/" + "a" * 300)])
     await flush_gateway_metrics()
 
@@ -169,8 +168,8 @@ async def test_an_oversized_path_is_stored_as_absent(session):
 async def test_a_method_is_stored_upper_cased_and_one_too_long_is_dropped(
     session, method, expected
 ):
-    gateway_metrics_buffer.clear()
     gateway_details_buffer.clear()
+    gateway_details_by_id.clear()
     await accumulate_gateway_metrics([_metric(request_method=method)])
     await flush_gateway_metrics()
 

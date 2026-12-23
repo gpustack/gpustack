@@ -75,6 +75,9 @@ async def test_frozen_config_is_the_assigned_members_revision(launch_config):
     assert result.revision == 3
     assert result.plan.roles["prefill"].backend_version == "0.33"
     assert result.spec == launch_config.revision.spec
+    role = result.plan.roles["prefill"].model_dump(mode="json")
+    assert "backend_family" not in role
+    assert "backend_frameworks" not in role
 
 
 @pytest.mark.asyncio
@@ -135,6 +138,34 @@ async def test_unknown_plan_schema_cannot_start(launch_config):
         await routes.get_pd_execution_config(
             launch_config.session, launch_config.ctx, launch_config.instance.id
         )
+
+
+@pytest.mark.asyncio
+async def test_bound_family_requires_support_only_on_the_engine_worker(launch_config):
+    worker = launch_config.ctx.user.worker
+    worker.status = SimpleNamespace(pd_execution_features=[])
+    roles = launch_config.revision.plan["roles"]
+    roles["prefill"].update(backend="vendor", backend_family="vLLM")
+    roles["router"] = {"command_source": "recipe"}
+
+    async def call():
+        return await routes.get_pd_execution_config(
+            launch_config.session, launch_config.ctx, launch_config.instance.id
+        )
+
+    with pytest.raises(ConflictException):
+        await call()
+    launch_config.instance.role = "router"
+    assert "router" in (await call()).plan.roles
+    launch_config.instance.role = "prefill"
+    worker.status.pd_execution_features = ["frozen_backend_family"]
+    assert (await call()).plan.roles["prefill"].backend_family == "vLLM"
+    roles["prefill"]["backend_frameworks"] = ["cuda"]
+    worker.status.gpu_devices = [SimpleNamespace(type="rocm")]
+    with pytest.raises(ConflictException):
+        await call()
+    worker.status.gpu_devices = [SimpleNamespace(type="cuda")]
+    assert (await call()).plan.roles["prefill"].backend_frameworks == ["cuda"]
 
 
 @pytest.mark.asyncio

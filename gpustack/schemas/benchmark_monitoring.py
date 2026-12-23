@@ -90,6 +90,7 @@ class BenchmarkRunSnapshot(BaseModel):
     cluster_id: int
     owner_principal_id: Optional[int] = None
     backend: str
+    backend_family: Optional[str] = None
     roles: List[RoleSpec] = Field(default_factory=list)
     disaggregation: Optional[DisaggregationSpec] = None
     instances: List[BenchmarkRunMember] = Field(default_factory=list)

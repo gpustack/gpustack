@@ -25,6 +25,7 @@ from starlette.concurrency import run_in_threadpool
 
 import gpustack
 from gpustack.utils.envs import redact_url_credentials
+from gpustack.utils.path_security import PathSecurityError, resolve_safe_path
 
 ALLOWED_SOURCE_SUBTREES = (
     "policies",
@@ -72,12 +73,20 @@ def _allowed(relative: str) -> bool:
 
 def _safe_path(root: Path, relative: str, *, source: bool = True) -> Path:
     parts = PurePosixPath(relative).parts
-    if not parts or ".." in parts or PurePosixPath(relative).is_absolute():
+    if not parts:
         raise ValueError("Invalid package path.")
+    try:
+        path = resolve_safe_path(
+            relative,
+            base_dir=root,
+            reject_absolute_relative=True,
+            reject_dotdot_segments=True,
+        )
+    except PathSecurityError as exc:
+        raise ValueError("Invalid package path.") from exc
     if source and (not relative.endswith(".py") or not _allowed(relative)):
         raise ValueError("Source path is not allowed.")
-    path = (root / relative).resolve()
-    resolved = path.relative_to(root).as_posix()
+    resolved = path.relative_to(root.resolve()).as_posix()
     if source and (not resolved.endswith(".py") or not _allowed(resolved)):
         raise ValueError("Source path is not allowed.")
     return path

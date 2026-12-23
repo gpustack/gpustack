@@ -819,6 +819,38 @@ async def test_missing_worker_weight_sizes_follow_the_estimator_fallback(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("raw_size", [None, -1024, True])
+async def test_estimate_model_vram_guards_invalid_weight_size(raw_size):
+    local_model = model().model_copy(
+        update={"source": SourceEnum.LOCAL_PATH, "local_path": "/missing/model.gguf"}
+    )
+    with patch(
+        "gpustack.policies.utils.get_local_model_weight_size",
+        new=AsyncMock(return_value=raw_size),
+    ):
+        assert await estimate_model_vram(local_model) == 2 * GIB
+
+
+@pytest.mark.asyncio
+async def test_estimate_diffusion_model_vram_guards_none_weight_size():
+    from gpustack.policies.utils import estimate_diffusion_model_vram
+    from gpustack.schemas.models import CategoryEnum
+
+    local_model = model().model_copy(
+        update={
+            "source": SourceEnum.LOCAL_PATH,
+            "local_path": "/missing/diffusion",
+            "categories": [CategoryEnum.IMAGE],
+        }
+    )
+    with patch(
+        "gpustack.policies.utils._estimate_local_diffusion_weight_size",
+        new=AsyncMock(return_value=None),
+    ):
+        assert await estimate_diffusion_model_vram(local_model) == 0
+
+
+@pytest.mark.asyncio
 async def test_declared_vram_has_priority():
     with patch("gpustack.policies.utils.get_model_weight_size") as read:
         assert (

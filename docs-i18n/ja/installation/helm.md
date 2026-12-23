@@ -155,7 +155,7 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
   --set 'worker.gpuVendors={nvidia}'
 ```
 
-`worker.gpuVendors` の対応値：`nvidia`、`mthreads`、`amd`、`ascend`、`hygon`、`metax`、`iluvatar`、`cambricon`、`thead`、`intel`。
+`worker.gpuVendors` の対応値：`nvidia`、`mthreads`、`amd`、`ascend`、`hygon`、`metax`、`iluvatar`、`cambricon`、`denglin`、`thead`、`intel`。それ以外の名前（スペルミスなど）を指定するとレンダリングが失敗し、対応値が表示されます。
 
 !!! note
 
@@ -402,8 +402,8 @@ global:
 2. Operator 自身のコントローラーを停止します。ただし、次の手順の削除を確定する Kueue コントローラーを稼働させるため、リリース自体はインストールしたままにします。`gpustack-operator-worker` と `gpustack-operator-device-manager-*` の DaemonSet が動作している限り、`LocalQueue`、`ClusterQueue`、`gpustack-node-devices` AdmissionCheck を削除してもすぐに再作成され、件数がゼロになりません。
 
     ```bash
-    kubectl -n gpustack-system scale deploy/gpustack-operator-worker --replicas=0
-    kubectl -n gpustack-system get ds -l app.kubernetes.io/name=gpustack-operator-device-manager -o name | xargs -I {} \
+    kubectl -n gpustack-system scale deploy -l app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=operator --replicas=0
+    kubectl -n gpustack-system get ds -l app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=device-manager -o name | xargs -I {} \
       kubectl -n gpustack-system patch {} -p '{"spec":{"template":{"spec":{"nodeSelector":{"gpustack.ai/uninstall-pause":"true"}}}}}'
     ```
 

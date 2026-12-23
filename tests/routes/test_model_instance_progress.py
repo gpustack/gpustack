@@ -1319,6 +1319,61 @@ async def test_legacy_worker_reports_respect_maintenance_serving_path(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("group_recovery", [False, True])
+@pytest.mark.parametrize(
+    "mode, proxy_address, unreachable, expected",
+    [
+        ("worker", None, True, "unreachable"),
+        ("worker", "http://proxy", False, "running"),
+        ("tunnel", None, False, "unreachable"),
+        ("tunnel", "http://proxy", True, "unreachable"),
+        ("tunnel", "http://proxy", False, "running"),
+        ("direct", None, True, "running"),
+    ],
+)
+async def test_legacy_worker_readiness_requires_reachable_serving_path(
+    report_api, group_recovery, mode, proxy_address, unreachable, expected
+):
+    api = report_api
+    if group_recovery:
+        _legacy_report_instance(api)
+        api.instance.distributed_servers.group_recovery = True
+    else:
+        api.instance.distributed_servers = None
+    api.instance.state = ModelInstanceStateEnum.UNREACHABLE
+    api.instance.state_message = "Worker is unreachable from the server"
+    worker = SimpleNamespace(
+        id=1,
+        cluster_id=1,
+        system_principal_id=api.ctx.user.id,
+        deleted_at=None,
+        state="ready",
+        proxy_mode=mode,
+        proxy_address=proxy_address,
+        unreachable=unreachable,
+        maintenance=None,
+    )
+    api.session.get.side_effect = None
+    api.session.get.return_value = worker
+    payload = dict(state="running", state_message="", port=23456)
+    path = "/model-instances/7"
+    if group_recovery:
+        path += "/workload-report"
+        payload.update(restart_count=0, preparation={"port": payload.pop("port")})
+    else:
+        payload = api.instance.model_dump(mode="json") | payload
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put(path, json=payload)
+    assert response.status_code == 200, response.text
+    assert api.instance.state == expected
+    assert api.instance.port == 23456
+    if expected == "unreachable":
+        assert api.instance.state_message == "Worker is unreachable from the server"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stale_round", [False, True])
 async def test_legacy_follower_snapshot_cannot_resume_primary(report_api, stale_round):
     api = report_api

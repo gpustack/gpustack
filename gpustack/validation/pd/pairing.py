@@ -20,6 +20,7 @@ from gpustack.schemas.models import (
     find_role,
     get_backend,
     get_backend_family,
+    get_engine_version,
     role_backend_field,
 )
 from gpustack.schemas.pd_modes import iter_placeholders
@@ -285,15 +286,16 @@ def epd_image_input_supported(config: Optional[Any]) -> Optional[bool]:
     return None
 
 
-def _validate_epd_pair(field, roles, prefill, validation: EngineValidation) -> None:
-    encoder = next((role for role in roles if role.name == RoleNameEnum.ENCODER), None)
+def _validate_epd_pair(
+    model: ModelSpecBase, prefill: RoleSpec, validation: EngineValidation
+) -> None:
+    encoder = find_role(model, RoleNameEnum.ENCODER)
     if encoder is None:
         return
-    parent_version = field("backend_version")
-    encoder_version = role_backend_field(encoder, "backend_version", parent_version)
-    prefill_version = role_backend_field(prefill, "backend_version", parent_version)
+    encoder_version = get_engine_version(model, encoder)
+    prefill_version = get_engine_version(model, prefill)
     if encoder_version and prefill_version and encoder_version != prefill_version:
-        mode = field("disaggregation").mode.value
+        mode = model.disaggregation.mode.value
         if mode.startswith("sglang-"):
             engine, connector = "SGLang", "encoder transfer"
         elif mode.startswith("vllm-"):
@@ -360,7 +362,7 @@ def validate_role_pairing(  # noqa: C901
         and disaggregation.mode.value.startswith(("vllm-", "sglang-"))
     ):
         validation = pair_validation(effective, "encoder", "prefill")
-        _validate_epd_pair(field, roles, prefill, validation)
+        _validate_epd_pair(effective, prefill, validation)
         if warnings is not None:
             warnings.extend(validation.warnings)
 

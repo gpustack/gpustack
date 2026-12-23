@@ -69,9 +69,10 @@ def maintenance_inference_path_unavailable(
 
 def inference_proxy_unavailable(worker: Worker) -> bool:
     """Check the proxy or tunnel on the worker's configured serving path."""
-    if worker.proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
+    proxy_mode = getattr(worker, "proxy_mode", None)
+    if proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
         return worker.proxy_address is None or worker.unreachable
-    return worker.proxy_mode == ModelInstanceProxyModeEnum.WORKER and (
+    return proxy_mode == ModelInstanceProxyModeEnum.WORKER and (
         worker.unreachable
         or (
             worker.state == WorkerStateEnum.MAINTENANCE

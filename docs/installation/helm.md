@@ -151,7 +151,7 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
   --set 'worker.gpuVendors={nvidia}'
 ```
 
-Supported `worker.gpuVendors` values: `nvidia`, `mthreads`, `amd`, `ascend`, `hygon`, `metax`, `iluvatar`, `cambricon`, `thead`, `intel`.
+Supported `worker.gpuVendors` values: `nvidia`, `mthreads`, `amd`, `ascend`, `hygon`, `metax`, `iluvatar`, `cambricon`, `denglin`, `thead`, `intel`. Any other name (for example a typo) makes the render fail and lists the supported values.
 
 !!! note
 
@@ -396,8 +396,8 @@ The release deploys more than the server: the `gpustack-operator` sub-chart brin
 2. Stop the operator's own controllers, but leave the release installed so the Kueue controllers keep running — they are what finalize the deletions in the next step. As long as `gpustack-operator-worker` and the `gpustack-operator-device-manager-*` DaemonSets run, they recreate the `LocalQueue`s, `ClusterQueue`s and the `gpustack-node-devices` AdmissionCheck as soon as you delete them, so the counts never reach zero:
 
     ```bash
-    kubectl -n gpustack-system scale deploy/gpustack-operator-worker --replicas=0
-    kubectl -n gpustack-system get ds -l app.kubernetes.io/name=gpustack-operator-device-manager -o name | xargs -I {} \
+    kubectl -n gpustack-system scale deploy -l app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=operator --replicas=0
+    kubectl -n gpustack-system get ds -l app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=device-manager -o name | xargs -I {} \
       kubectl -n gpustack-system patch {} -p '{"spec":{"template":{"spec":{"nodeSelector":{"gpustack.ai/uninstall-pause":"true"}}}}}'
     ```
 

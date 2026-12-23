@@ -37,6 +37,4 @@ def test_model_public_normalizes_null_categories_in_paginated_response():
 
 def test_model_create_still_rejects_null_categories():
     with pytest.raises(ValidationError, match="categories"):
-        ModelCreate.model_validate(
-            {"name": "model", "source": "huggingface", "categories": None}
-        )
+        ModelCreate.model_validate(_model_payload(backend="vLLM", categories=None))

@@ -128,6 +128,20 @@ class BackendEnum(str, Enum):
 _RESERVED_BACKEND_NAMES = frozenset(backend.value.lower() for backend in BackendEnum)
 
 
+def canonical_builtin_backend_name(name: Optional[str]) -> Optional[str]:
+    """Resolve built-in names case-insensitively and preserve other backend names."""
+    if not isinstance(name, str):
+        return name
+    return next(
+        (
+            backend.value
+            for backend in BackendEnum
+            if backend.value.lower() == name.strip().lower()
+        ),
+        name,
+    )
+
+
 class BackendSourceEnum(str, Enum):
     CUSTOM = "custom"
     BUILT_IN = "built_in"
@@ -1187,6 +1201,54 @@ class DegradationReasonEnum(str, Enum):
         return self.value
 
 
+def canonicalize_role_backends(
+    roles: Optional[List[RoleSpec]],
+) -> Optional[List[RoleSpec]]:
+    if roles is None:
+        return None
+    canonical_roles = []
+    changed = False
+    for role in roles:
+        backend = canonical_builtin_backend_name(role.backend)
+        if backend != role.backend:
+            role = role.model_copy(update={"backend": backend})
+            changed = True
+        canonical_roles.append(role)
+    return canonical_roles if changed else roles
+
+
+def canonicalize_model_backend_names(model: "ModelSpecBase") -> "ModelSpecBase":
+    """Return a view with canonical built-in backend and role names."""
+    update = {}
+    backend = canonical_builtin_backend_name(getattr(model, "backend", None))
+    if backend != getattr(model, "backend", None):
+        update["backend"] = backend
+    roles = getattr(model, "roles", None)
+    canonical_roles = canonicalize_role_backends(roles)
+    if canonical_roles != roles:
+        update["roles"] = canonical_roles
+    return model.model_copy(update=update) if update else model
+
+
+def canonicalize_changed_role_backends(
+    roles: Optional[List[RoleSpec]],
+    stored_roles: Optional[List[RoleSpec]],
+) -> Optional[List[RoleSpec]]:
+    """Canonicalize new or changed roles while preserving unchanged stored values."""
+    if roles is None:
+        return None
+    stored_by_name = {role.name: role for role in stored_roles or []}
+    canonical_roles = []
+    for role in roles:
+        stored_role = stored_by_name.get(role.name)
+        if stored_role is None or role.backend != stored_role.backend:
+            backend = canonical_builtin_backend_name(role.backend)
+            if backend != role.backend:
+                role = role.model_copy(update={"backend": backend})
+        canonical_roles.append(role)
+    return canonical_roles
+
+
 class ModelSpecBase(SQLModel, ModelSource):
 
     name: str = Field(index=True)
@@ -1530,8 +1592,20 @@ class ModelWriteBase(ModelBase):
     pd_plan_commit: Optional[PDPlanCommit] = Field(default=None, exclude=True)
 
 
-class ModelCreate(ModelWriteBase):
+class ModelCreateDraft(ModelWriteBase):
+    """A deployment form can request a placement preview before selecting an engine."""
+
     enable_model_route: Optional[bool] = Field(default=None)
+
+    @field_validator("backend", mode="before")
+    @classmethod
+    def _canonicalize_backend(cls, v):
+        return canonical_builtin_backend_name(v)
+
+    @field_validator("roles")
+    @classmethod
+    def _canonicalize_role_backends(cls, v):
+        return canonicalize_role_backends(v)
 
     @field_validator("scaling_schedule")
     @classmethod
@@ -1569,6 +1643,10 @@ class ModelCreate(ModelWriteBase):
             if category not in known:
                 raise ValueError(f"Invalid category: {category}")
         return v
+
+
+class ModelCreate(ModelCreateDraft):
+    backend: str = PydanticField(pattern=r"\S")
 
 
 class ModelUpdate(ModelWriteBase):
@@ -1626,6 +1704,9 @@ class ModelPublic(
     _frozen_pd_mode: Optional[PDMode] = PrivateAttr(default=None)
     _frozen_pd_router: Optional["PDResolvedRole"] = PrivateAttr(default=None)
     _frozen_pd_role_platforms: Dict[str, str] = PrivateAttr(default_factory=dict)
+    _frozen_pd_engine_roles: Dict[str, "PDResolvedRole"] = PrivateAttr(
+        default_factory=dict
+    )
     _configured_kv_conductor: Optional[bool] = PrivateAttr(default=None)
     _frozen_pd_entrypoints: Dict[str, Optional[List[str]]] = PrivateAttr(
         default_factory=dict
@@ -1707,6 +1788,9 @@ class RoleEffectiveModel(ModelBase):
     _frozen_pd_mode: Optional[PDMode] = PrivateAttr(default=None)
     _frozen_pd_router: Optional["PDResolvedRole"] = PrivateAttr(default=None)
     _frozen_pd_role_platforms: Dict[str, str] = PrivateAttr(default_factory=dict)
+    _frozen_pd_engine_roles: Dict[str, "PDResolvedRole"] = PrivateAttr(
+        default_factory=dict
+    )
     _frozen_pd_entrypoints: Dict[str, Optional[List[str]]] = PrivateAttr(
         default_factory=dict
     )
@@ -1748,6 +1832,7 @@ FROZEN_PD_ATTRS = (
     "_frozen_pd_mode",
     "_frozen_pd_router",
     "_frozen_pd_role_platforms",
+    "_frozen_pd_engine_roles",
     "_frozen_pd_entrypoints",
     "_frozen_pd_runner_roles",
     "_configured_kv_conductor",
@@ -2057,6 +2142,15 @@ class ModelConfigSnapshot(BaseModel):
     env: Optional[Dict[str, str]] = None
     image_name: Optional[str] = None
     launch_image: Optional[str] = None
+    # Report overrides protect references to launch-only credentials without
+    # changing the inputs used for scheduling and runtime configuration.
+    report_backend_parameters: Optional[List[str]] = None
+    report_env: Optional[Dict[str, str]] = None
+    # Read from the Worker arguments before they are redacted for reporting.
+    injected_trust_remote_code: Optional[bool] = None
+    injected_env: Optional[Dict[str, str]] = None
+    """Variables the Worker set for this launch beyond `env` and the inherited
+    host environment, with credential values masked."""
     run_command: Optional[str] = None
     extended_kv_cache: Optional[ExtendedKVCacheConfig] = None
     speculative_config: Optional[SpeculativeConfig] = None
@@ -2912,6 +3006,7 @@ class ModelInstanceLogSource(BaseModel):
 class ModelInstanceLogRestartEntry(BaseModel):
     """One main serve log session on disk, with optional UX label time."""
 
+    restart_count: Optional[int] = Field(default=None, ge=0)
     sources: List[ModelInstanceLogSource] = Field(default_factory=list)
     previous: bool = False
     started_at: Optional[datetime] = Field(
@@ -2936,6 +3031,9 @@ class ModelInstanceLogWorkerOption(BaseModel):
 
     worker_id: int
     name: str = ""
+    current_restart_count: Optional[int] = Field(
+        default=None, ge=0, description="Set by Workers supporting absolute log rounds."
+    )
     restarts: List[ModelInstanceLogRestartEntry] = Field(default_factory=list)
     error: Optional[str] = Field(
         default=None,
@@ -2946,6 +3044,7 @@ class ModelInstanceLogWorkerOption(BaseModel):
 class ServeLogOptionsResponse(BaseModel):
     """Worker GET /serveLogOptions JSON; also validates that payload when the server proxies."""
 
+    current_restart_count: Optional[int] = Field(default=None, ge=0)
     restarts: List[ModelInstanceLogRestartEntry] = Field(default_factory=list)
 
     @model_validator(mode="before")
@@ -3190,10 +3289,12 @@ def get_backend(model: ModelSpecBase, role: Optional[RoleSpec] = None) -> str:
     if model.backend:
         return model.backend
 
-    if is_gguf_model(model):
-        return BackendEnum.CUSTOM
+    return default_backend(model)
 
-    return BackendEnum.VLLM
+
+def default_backend(model: ModelSource) -> BackendEnum:
+    """Resolve an unselected engine from the deployment's model source."""
+    return BackendEnum.CUSTOM if is_gguf_model(model) else BackendEnum.VLLM
 
 
 def get_engine_version(
@@ -3215,6 +3316,29 @@ def get_engine_version(
     )
 
 
+def frozen_backend_family(
+    model: ModelSpecBase, role: Optional[RoleSpec] = None
+) -> Optional[str]:
+    """Read the independent engine selected by this execution revision."""
+    engines = getattr(model, "_frozen_pd_engine_roles", None)
+    if not engines:
+        return None
+    if role is not None:
+        engine = engines.get(role.name)
+        return engine.backend_family if engine else None
+    # A role projection has its own backend at the top level. Names are
+    # unique within the deployment owner's merged backend definitions.
+    backend = get_backend(model)
+    return next(
+        (
+            engine.backend_family
+            for engine in engines.values()
+            if engine.backend == backend
+        ),
+        None,
+    )
+
+
 def get_backend_family(
     model: ModelSpecBase,
     backend_families: Optional[Mapping[str, str]],
@@ -3227,6 +3351,8 @@ def get_backend_family(
         and role.name in (RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value)
     ):
         return backend
+    if frozen := frozen_backend_family(model, role):
+        return frozen
     if backend_families is None:
         raise ValueError(
             f"backend_families is required for non-built-in backend '{backend}'"

@@ -17,6 +17,7 @@ GPUStack Server が音声の文字起こしや画像編集などの multipart �
 次の API エンドポイントに対応しています。
 
 - [x] [モデル一覧](https://platform.openai.com/docs/api-reference/models/list)
+- [x] [モデルの取得](https://platform.openai.com/docs/api-reference/models/retrieve)
 - [x] [補完の作成](https://platform.openai.com/docs/api-reference/completions/create)
 - [x] [チャット補完の作成](https://platform.openai.com/docs/api-reference/chat/create)
 - [x] [レスポンスの作成](https://platform.openai.com/docs/api-reference/responses/create)

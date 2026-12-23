@@ -52,6 +52,14 @@ GPUStack は、設定用のさまざまな環境変数をサポートします�
 | --- | --- | --- | --- |
 | `GPUSTACK_DEBUG_ENABLE_TRACEMALLOC` | 起動時に Python のメモリ割り当て追跡を有効にします。`--debug` とは独立しています。追跡には CPU とメモリの追加負荷がかかります。変更後は GPUStack の再起動が必要です。 | `false` | Server と Worker |
 
+### サーバーのガベージコレクション { #server-garbage-collection }
+
+| 変数 | 説明 | 既定値 | 適用対象 |
+| --- | --- | --- | --- |
+| `GPUSTACK_SERVER_GC_THRESHOLD2` | サーバーは `gc.set_threshold()` で Python の第 2 世代のガベージコレクションのしきい値を設定します。正の整数を指定してください。値が無効な場合、サーバーは警告を記録し、現在のしきい値を維持します。 | 未設定（Python の現在のしきい値） | サーバー |
+
+しきい値を高くすると（例 `500`）、フル GC の頻度が下がる一方で、メモリ使用量が増えることがあります。変数の設定または削除後にサーバーを再起動し、[サーバーのメトリクス](user-guide/observability.md#server-metrics)でフル GC の停止時間とメモリ使用量を確認してください。
+
 ### 組み込み Prometheus { #built-in-prometheus }
 
 | 変数 | 説明 | デフォルト | 適用先 |
@@ -164,7 +172,7 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | `GPUSTACK_USAGE_DETAILS_RETENTION_MONTHS`          | `model_usage_details`（リクエスト単位の監査テーブル）の保持期間。`COALESCE(completed_at, created_at)` を基準として、この期間より古い行をリーダー専用のアーカイバーが `model_usage_details_archive` に移動します。 | `13`         | サーバー |
 | `GPUSTACK_USAGE_DETAILS_ARCHIVE_CRON`              | 使用量明細の定期アーカイブの Cron 式（UTC）。このスケジュールに関係なく、サーバー起動時にも 1 回実行します。 | `0 3 * * *`  | サーバー |
 | `GPUSTACK_USAGE_DETAILS_ARCHIVE_BATCH_SIZE`        | アーカイブ移動のバッチあたりの行数。小さくすると複製遅延に敏感な環境でトランザクションを短く保ち、大きくすると往復のオーバーヘッドを減らします。 | `1000`       | サーバー |
-| `GPUSTACK_USAGE_DETAILS_BUFFER_MAX_SIZE`           | フラッシュ間にメモリーに保持するリクエスト明細バッファーの上限。DB 停止やスキーマ差異によってフラッシュが失敗し続けても、メモリー増加を制限します。超過時は最も古い項目を破棄し、`WARNING` ログを記録します。 | `100000`     | サーバー |
+| `GPUSTACK_USAGE_DETAILS_BUFFER_MAX_SIZE`           | フラッシュ間にメモリーに保持するリクエスト明細バッファーの上限。DB 停止やスキーマ差異によってフラッシュが失敗し続けても、メモリー増加を制限します。超過時は最も古いレポートを破棄し（監査行とその使用量への寄与を一緒に破棄）、スロットルされた `WARNING` ログを記録します。 | `100000`     | サーバー |
 | `GPUSTACK_RESOURCE_USAGE_TICK_SECONDS`             | インスタンス使用量コレクターの定期処理間隔（秒）。前回以降にライフサイクルイベントがなかった長時間実行中の GPU/CPU インスタンスについて、累積稼働時間をフラッシュします。 | `300`        | サーバー |
 | `GPUSTACK_STORAGE_USAGE_TICK_SECONDS`              | 永続ボリューム（ストレージ）の使用量コレクターの定期処理間隔（秒）。 | `300`        | サーバー |
 | `GPUSTACK_METERED_USAGE_SEAL_GRACE_SECONDS`        | 時間バケット終了から確定までの猶予（秒）。`now >= bucket_end + grace` で確定し、遅延イベントや時刻のずれを吸収します。定期処理間隔より大きくしてください。確定済みバケットは変更不可です。 | `900`        | サーバー |

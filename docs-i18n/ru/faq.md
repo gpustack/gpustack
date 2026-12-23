@@ -28,7 +28,7 @@ GPUStack поддерживает гетерогенные кластеры, в�
 
     Сопутствующая документация:
 
-    **vLLM**:[Распределенный вывод и обслуживание](https://docs.vllm.ai/en/latest/serving/distributed_serving.html)
+    **vLLM**:[Распределенный вывод и обслуживание](https://docs.vllm.ai/en/latest/serving/parallelism_scaling/)
 
     **SGLang**:[Многоузловое развертывание](https://docs.sglang.io/references/multi_node_deployment/multi_node_index.html)
 

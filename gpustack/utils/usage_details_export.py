@@ -7,14 +7,16 @@ expands to ``<dim>_id`` / ``<dim>_name`` (the ``id`` being the only stable
 join key once an entity is renamed or deleted), and every number is written
 raw so a reconciliation script can sum it.
 
-The row builder takes the same :class:`UsageDetailsItem` the list endpoint
-returns, so an exported number is produced by exactly the code that produced
-the one on screen.
+The module exposes both ``details_export_row`` (from a :class:`UsageDetailsItem`)
+and ``details_export_row_from_record`` (directly from a projected query row
+using the same field rules), so streaming exports match the audit list without
+per-row Pydantic instantiation.
 """
 
 import json
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.usage import (
     USAGE_METRIC_IMAGE_COUNT,
     USAGE_METRIC_IMAGE_PIXELS,
@@ -70,9 +72,35 @@ DETAILS_EXPORT_COLUMNS = (
 )
 
 
+_DETAILS_EXPORT_COLUMN_KEYS = tuple(key for key, _ in DETAILS_EXPORT_COLUMNS)
+_OPERATION_BY_LABEL: Dict[str, OperationEnum] = {
+    **OperationEnum.__members__,
+    **{member.value: member for member in OperationEnum},
+}
+
+
+def operation_from_label(label: Any) -> Optional[OperationEnum]:
+    """Resolve a projected operation column value to an ``OperationEnum`` member.
+
+    A row read through a SQL cast carries the member's name as text; one read
+    directly carries the enum value or member itself. An unknown label stays
+    ``None`` rather than failing the request or export.
+    """
+    if label is None or isinstance(label, OperationEnum):
+        return label
+    return _OPERATION_BY_LABEL.get(str(label))
+
+
+def duration_ms(started_at: Any, completed_at: Any) -> Optional[int]:
+    """Elapsed request time in milliseconds, or ``None`` if either bound is absent."""
+    if started_at is None or completed_at is None:
+        return None
+    return int((completed_at - started_at).total_seconds() * 1000)
+
+
 def details_export_column_keys() -> List[str]:
     """The machine keys behind the header row, in file order."""
-    return [key for key, _ in DETAILS_EXPORT_COLUMNS]
+    return list(_DETAILS_EXPORT_COLUMN_KEYS)
 
 
 def build_details_export_columns() -> List[str]:
@@ -138,4 +166,54 @@ def details_export_row(item: UsageDetailsItem) -> Sequence[Any]:
         "cluster_name": item.cluster_name,
         "archived": item.archived,
     }
-    return [values[key] for key in details_export_column_keys()]
+    return [values[key] for key in _DETAILS_EXPORT_COLUMN_KEYS]
+
+
+def details_export_row_from_record(
+    row: Any, org_info_by_id: Dict[int, tuple]
+) -> Tuple[Any, ...]:
+    """Flatten one projected usage-detail row directly into export column order.
+
+    Produces the same values as ``details_export_row(_build_item(...))``
+    without per-row Pydantic model instantiation or live entity-deletion
+    lookups that the export schema does not include.
+    """
+    prompt_tokens = int(row.prompt_token_count or 0)
+    completion_tokens = int(row.completion_token_count or 0)
+    operation = operation_from_label(row.operation)
+    route_id = row.model_route_id
+    consumer_id = row.consumer_principal_id
+    live_org = org_info_by_id.get(consumer_id) if consumer_id is not None else None
+    user_id = row.user_id
+    api_key_id = row.api_key_id
+    return (
+        row.request_time,
+        row.request_id,
+        row.upstream_response_id,
+        row.status_code,
+        bool(row.completed),
+        operation.value if operation is not None else None,
+        row.request_method,
+        row.request_path,
+        _tags_cell(row.tags),
+        duration_ms(row.started_at, row.completed_at),
+        row.ttft_ms,
+        row.model_name,
+        route_id,
+        row.model_route_name if route_id is not None else None,
+        consumer_id,
+        live_org[0] if live_org else None,
+        user_id,
+        row.user_name if user_id is not None else None,
+        api_key_id,
+        row.api_key_name if api_key_id is not None else None,
+        prompt_tokens,
+        int(row.prompt_cached_token_count or 0),
+        completion_tokens,
+        prompt_tokens + completion_tokens,
+        int(row.image_count or 0),
+        int(row.image_pixel_count or 0),
+        row.provider_name,
+        row.cluster_name,
+        bool(row.archived),
+    )

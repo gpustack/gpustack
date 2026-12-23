@@ -1,8 +1,12 @@
-from typing import Optional
+from typing import Any, Dict, Optional
 
-from gpustack.api.exceptions import raise_if_response_error
+from gpustack.api.exceptions import (
+    ServiceUnavailableException,
+    raise_if_response_error,
+)
 from gpustack.schemas.model_revisions import PDExecutionConfig
 from gpustack.schemas.models import (
+    ModelInstancesPublic,
     ModelInstancePublic,
     ModelInstanceMemberReport,
     ModelInstanceStopReport,
@@ -15,6 +19,25 @@ from .generated_model_instance_client import (
 
 class ModelInstanceClient(GeneratedModelInstanceClient):
     """Worker reporting operations over the generated CRUD client."""
+
+    def list_cached(
+        self, params: Optional[Dict[str, Any]] = None
+    ) -> ModelInstancesPublic:
+        """Read the current watch snapshot without falling back to HTTP.
+
+        A disconnected or disabled cache cannot establish current membership.
+        Callers that permit control-plane HTTP should use list() instead.
+        """
+        if not self._enable_cache:
+            raise ServiceUnavailableException(
+                message="ModelInstance cache is not synchronized"
+            )
+        cached = self._list_from_cache(params)
+        if cached is None:
+            raise ServiceUnavailableException(
+                message="ModelInstance cache is not synchronized"
+            )
+        return cached
 
     def get(
         self, id: int, use_cache: bool = True, *, check_configuration: bool = False

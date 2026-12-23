@@ -1,7 +1,6 @@
 import json
 import logging
 import os
-import shlex
 import sys
 from typing import Dict, List, Optional
 from urllib.parse import urlencode, urlparse
@@ -31,9 +30,9 @@ from gpustack.schemas.benchmark import (
 )
 from gpustack.utils.command import (
     build_pypi_packages_install_script,
-    find_bool_parameter,
-    safe_split,
+    run_command_trust_remote_code,
     sanitize_args,
+    trust_remote_code_enabled,
 )
 from gpustack.utils.config import apply_registry_override_to_image
 from gpustack.utils.envs import (
@@ -72,45 +71,32 @@ _LEGACY_BENCHMARK_RUNNER_TAGS = {
 # path only has to make sense in the container -- nothing is written on the host.
 PROGRESS_CA_BUNDLE_PATH = "/etc/gpustack/progress-ca-bundle.crt"
 
-_TRUST_REMOTE_CODE_PARAMS = ["trust-remote-code", "trust_remote_code"]
-
-
-def _run_command_trust_remote_code(run_command: Optional[str]) -> bool:
-    """Return whether a model's run_command enables trust-remote-code."""
-    if not run_command or not run_command.strip():
-        return False
-    try:
-        tokens = safe_split(run_command)
-    except ValueError:
-        try:
-            tokens = shlex.split(run_command)
-        except ValueError:
-            tokens = run_command.split()
-    return find_bool_parameter(tokens, _TRUST_REMOTE_CODE_PARAMS, tokenized=True)
-
 
 def _snapshot_trust_remote_code(
     *snapshots: Optional[ModelInstanceSnapshot],
 ) -> bool:
     """Return whether any inspected snapshot enables trust_remote_code.
 
-    Inspects `backend_parameters`, `injected_backend_parameters`, and
-    `run_command` across the supplied snapshots (e.g. both the local
-    weight-holding member under PD and the endpoint snapshot), supporting both
-    `--trust-remote-code` and `--trust_remote_code`.
+    Use the captured launch decision for both the local tokenizer and endpoint
+    members. Older snapshots can still supply explicit trust flags.
     """
     seen_ids = set()
     for snap in snapshots:
         if snap is None or id(snap) in seen_ids:
             continue
         seen_ids.add(id(snap))
+        trust_remote_code = getattr(snap, "trust_remote_code", None)
+        if trust_remote_code is not None:
+            if trust_remote_code:
+                return True
+            continue
         for params in (
             getattr(snap, "backend_parameters", None),
             getattr(snap, "injected_backend_parameters", None),
         ):
-            if params and find_bool_parameter(params, _TRUST_REMOTE_CODE_PARAMS):
+            if trust_remote_code_enabled(params):
                 return True
-        if _run_command_trust_remote_code(getattr(snap, "run_command", None)):
+        if run_command_trust_remote_code(getattr(snap, "run_command", None)):
             return True
     return False
 
@@ -727,8 +713,8 @@ class BenchmarkRunner:
 
         trust_remote_code = getattr(self, "_trust_remote_code", None)
         if trust_remote_code is None:
-            trust_remote_code = find_bool_parameter(
-                self._model_backend_parameters, _TRUST_REMOTE_CODE_PARAMS
+            trust_remote_code = trust_remote_code_enabled(
+                self._model_backend_parameters
             )
         if trust_remote_code:
             command_args.extend(

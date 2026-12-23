@@ -46,7 +46,7 @@ from gpustack.schemas.assistant import (
     AssistantSource,
 )
 from gpustack.schemas.cache_services import CacheServiceStateEnum
-from gpustack.schemas.inference_backend import canonical_builtin_backend_name
+from gpustack.schemas.inference_backend import is_built_in_backend
 from gpustack.schemas.model_provider import BaseProviderConfig, OpenAIConfig
 from gpustack.schemas.models import (
     BackendEnum,
@@ -54,6 +54,7 @@ from gpustack.schemas.models import (
     ModelStateEnum,
     ModelUpdate,
     PDModeEnum,
+    canonical_builtin_backend_name,
 )
 from gpustack.schemas.pd_modes import PDRouter, PDRouterProtocolEnum
 from gpustack.schemas.principals import OrgRole, PrincipalType
@@ -1747,19 +1748,25 @@ class AssistantTools:
 
     async def _inspect_pd_context(self, api, cluster_id, backends):
         resolutions = {}
+        by_engine = {}
         for backend in backends:
             name = canonical_builtin_backend_name(backend["backend_name"])
-            if name not in (BackendEnum.VLLM, BackendEnum.SGLANG, BackendEnum.CUSTOM):
+            engine = backend.get("backend_family") or name
+            if engine not in (BackendEnum.VLLM, BackendEnum.SGLANG, BackendEnum.CUSTOM):
                 continue
-            resolved = await self._resolve_pd(api, cluster_id, name)
-            resolutions[name] = {
-                **_project(resolved, "mode vendor candidate_vendors unresolved_reason"),
-                "compatible_modes": [
-                    option["name"]
-                    for option in resolved["options"]
-                    if option["eligible"]
-                ],
-            }
+            if engine not in by_engine:
+                resolved = await self._resolve_pd(api, cluster_id, engine)
+                by_engine[engine] = {
+                    **_project(
+                        resolved, "mode vendor candidate_vendors unresolved_reason"
+                    ),
+                    "compatible_modes": [
+                        option["name"]
+                        for option in resolved["options"]
+                        if option["eligible"]
+                    ],
+                }
+            resolutions[name] = by_engine[engine]
         topology = await self._cluster_topology(api, cluster_id)
         return {
             "resolutions": resolutions,
@@ -1793,9 +1800,8 @@ class AssistantTools:
         return data
 
     async def _pd_modes(self, api, args):
-        resolution = await self._read(
-            api, "/pd-modes/resolve", params=args.model_dump(exclude_none=True)
-        )
+        engine = canonical_builtin_backend_name(args.backend)
+        resolution = await self._resolve_pd(api, args.cluster_id, engine, args.vendor)
         catalog = await self._read(api, "/pd-modes", params={"perPage": -1})
         resolved_mode = resolution.get("mode")
         related = {
@@ -1815,7 +1821,7 @@ class AssistantTools:
                 and row["name"] not in related
                 and row["name"] != resolved_mode
                 and row["name"] != PDModeEnum.CUSTOM
-                and (not args.backend or args.backend.casefold() not in backends)
+                and (not engine or engine.casefold() not in backends)
             ):
                 continue
             mode = _project(row, "name backends")
@@ -1852,6 +1858,20 @@ class AssistantTools:
             api, "/pd-modes/resolve", params=args.model_dump(exclude_none=True)
         )
 
+    async def _backend_families(self, api, cluster_id, names):
+        """Read independent declarations from the caller's visible catalog."""
+        independent = {name for name in names if name and not is_built_in_backend(name)}
+        if not independent:
+            return {}
+        catalog = await self._inference_backends(
+            api, _BackendLookup(cluster_id=cluster_id)
+        )
+        return {
+            row["backend_name"]: row["backend_family"]
+            for row in catalog["items"]
+            if row["backend_name"] in independent and row.get("backend_family")
+        }
+
     async def _inference_backends(self, api, args, *, recent=None):
         data = await self._read(
             api,
@@ -1866,7 +1886,8 @@ class AssistantTools:
             ):
                 continue
             backend = _project(
-                row, "backend_name is_built_in backend_source default_version enabled"
+                row,
+                "backend_name backend_family is_built_in backend_source default_version enabled",
             )
             versions = [
                 v["version"]

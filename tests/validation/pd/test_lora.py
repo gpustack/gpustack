@@ -119,6 +119,7 @@ def test_adapters_on_a_model_with_no_disaggregation_are_untouched():
             name="m",
             source=SourceEnum.HUGGING_FACE,
             huggingface_repo_id="org/repo",
+            backend="vLLM",
             lora_list=_adapters("m:tldr"),
         )
     )

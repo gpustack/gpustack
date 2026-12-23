@@ -72,15 +72,25 @@ def vllm_executor_backend(
     backend: Optional[str],
     backend_version: Optional[str],
     image_name: Optional[str],
+    *,
+    tokenized: bool = False,
 ) -> ExecutorBackend:
     """Use the same launcher for resolved command parameters and stored models."""
-    explicit = vllm_executor_parameter(parameters)
+    explicit = vllm_executor_parameter(parameters, tokenized=tokenized)
     if explicit is not None:
         return "mp" if explicit == "mp" else "ray"
     if backend and backend != BackendEnum.VLLM:
         # Independent backend definitions select their own runtime image.
         return "mp"
     return resolve_executor_backend(None, backend_version, image_name)
+
+
+def ray_dp_requires_rpc_port(parameters: List[str]) -> bool:
+    """Whether normalized vLLM arguments need a separate RPC port on multi-node Ray."""
+    dp = find_last_int_parameter(
+        parameters, ["data-parallel-size", "dp"], tokenized=True
+    )
+    return dp is not None and dp > 1
 
 
 def manual_dp_enabled(env: Optional[Dict[str, str]]) -> bool:

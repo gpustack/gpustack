@@ -45,6 +45,8 @@ from gpustack.schemas.model_evaluations import ModelEvaluationResult
 from gpustack.schemas.model_sets import ModelSet, ModelSetPublic, ModelSpec
 from gpustack.schemas.models import ModelSource, SourceEnum
 from gpustack.schemas.recipes import (
+    CPU_ROLES,
+    ENCODER_ROLE,
     ROUTER_ROLE,
     Recipe,
     RecipeBackendFit,
@@ -59,6 +61,7 @@ from gpustack.schemas.recipes import (
     RecipeOrigin,
     RecipePublic,
     RecipeRenderResponse,
+    RecipeRole,
     RecipeSummary,
     RecipeVariant,
     RecipeVariantFit,
@@ -76,16 +79,20 @@ from gpustack.server.catalog import (
 )
 from gpustack.server.recipe_titles import title_variants
 from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStateEnum
+from gpustack.utils.inference_backend import version_config_supports_framework
 from gpustack.utils.model_catalog import filter_specs_by_gpu
 from gpustack.utils.recipes import (
     MAINTAINED_RECIPE_SOURCE,
     MODELSLIM,
     MODELSLIM_DESCRIPTION,
+    checkpoint_aliases,
     declares_quantization,
+    encoder_parameters,
     external_repo_parameters,
     external_repos,
     model_fingerprint,
     names_repo,
+    quantization_bases,
     quantization_key,
     split_speculative,
 )
@@ -183,48 +190,81 @@ class RecipeIndex:
         modelscope = bool(catalog) and only_modelscope([m for m, _, _ in catalog])
         if modelscope:
             upstream = [r for r in map(on_modelscope, upstream) if r is not None]
-        by_repo: Dict[str, List[Recipe]] = {}
-        for recipe in upstream:
-            for repo in recipe_repos(recipe):
-                by_repo.setdefault(repo, []).append(recipe)
-        by_name = {model_key(recipe.name): recipe for recipe in upstream}
-
-        joined: Set[str] = set()
-        for model_set, source_type, source_name in catalog:
-            # A skipped card must not claim any upstream checkpoints.
-            rid = recipe_id(model_set.name)
-            if index._id_taken(rid, model_set.name):
-                continue
-            recipe = catalog_recipe(model_set, source_type, source_name)
-            all_specs = len(recipe.variants) == len(model_set.specs)
-            # A set of ModelScope ids among Hugging Face ones deploys the
-            # upstream recipes from ModelScope too.
-            from_modelscope = not modelscope and only_modelscope([model_set])
-            for candidate in _set_upstream(model_set, by_repo, by_name):
-                if candidate.name in joined:
-                    continue
-                joined.add(candidate.name)
-                if from_modelscope:
-                    candidate = on_modelscope(candidate)
-                if candidate is not None:
-                    join_upstream(recipe, candidate)
-            index._add_catalog_recipe(rid, recipe, all_specs)
-
-        for recipe in sorted(
-            (r for r in upstream if r.name not in joined),
-            key=lambda r: (r.model_created_at or r.first_synced_at or date.min, r.name),
-            reverse=True,
-        ):
-            index._add_standalone_recipe(recipe)
+        index._join_catalog(upstream, catalog, modelscope)
         for recipe in index.recipes.values():
             recipe._catalog_on_modelscope = modelscope
         return index
 
-    def _add_standalone_recipe(self, recipe: Recipe) -> None:
+    def _join_catalog(
+        self,
+        upstream: List[Recipe],
+        catalog: List[Tuple[ModelSet, SourceTypeEnum, str]],
+        modelscope: bool,
+    ) -> None:
+        # A card can declare several checkpoints. Reserve exact matches before
+        # assigning quantizations, independently of the catalog display order.
+        owners: Dict[str, str] = {}
+        cards = {}
+        for model_set, source_type, source_name in catalog:
+            rid = recipe_id(model_set.name)
+            if self._id_taken(rid, model_set.name):
+                continue
+            if rid in cards:
+                logger.warning(
+                    "Skipping recipe %s because %s already uses ID %s",
+                    model_set.name,
+                    cards[rid][0].name,
+                    rid,
+                )
+                continue
+            cards[rid] = (model_set, source_type, source_name)
+            for repo in _set_repos(model_set):
+                owners.setdefault(model_key(repo), rid)
+
+        assigned: Dict[str, List[Recipe]] = {}
+        remaining: Dict[str, Tuple[Recipe, bool]] = {}
+        for recipe in upstream:
+            reserved = recipe_id(recipe.name) in cards
+            for rid, part, publish in _partition_recipe(recipe, owners, reserved):
+                if rid:
+                    assigned.setdefault(rid, []).append(part)
+                    continue
+                # A split-off checkpoint may also have a document of its own.
+                key = model_key(part.name)
+                if key in remaining:
+                    other, has_card = remaining[key]
+                    if has_card:
+                        part, other = other, part
+                    part = part.model_copy(deep=True)
+                    join_upstream(part, other)
+                    publish = publish or has_card
+                remaining[key] = part, publish
+
+        for rid, (model_set, source_type, source_name) in cards.items():
+            recipe = catalog_recipe(model_set, source_type, source_name)
+            all_specs = len(recipe.variants) == len(model_set.specs)
+            for candidate in assigned.get(rid, []):
+                if not modelscope and only_modelscope([model_set]):
+                    candidate = on_modelscope(candidate)
+                if candidate is not None:
+                    join_upstream(recipe, candidate)
+            self._add_catalog_recipe(rid, recipe, all_specs)
+
+        for recipe, publish in sorted(
+            remaining.values(),
+            key=lambda item: (
+                item[0].model_created_at or item[0].first_synced_at or date.min,
+                item[0].name,
+            ),
+            reverse=True,
+        ):
+            self._add_standalone_recipe(recipe, publish)
+
+    def _add_standalone_recipe(self, recipe: Recipe, publish: bool) -> None:
         # A maintained profile without a hub page relies on its catalog card.
         # A custom launch still needs an index entry for checkpoint identification.
         sources = {v.origin.source for v in recipe.variants}
-        if not recipe.home and MAINTAINED_RECIPE_SOURCE in sources:
+        if publish and not recipe.home and MAINTAINED_RECIPE_SOURCE in sources:
             sources.remove(MAINTAINED_RECIPE_SOURCE)
             if not sources:
                 return
@@ -232,7 +272,7 @@ class RecipeIndex:
         if self._id_taken(rid, recipe.name):
             return
         self._add_recipe(rid, recipe)
-        if sources - {CUSTOM_RECIPE_SOURCE}:
+        if publish and sources - {CUSTOM_RECIPE_SOURCE}:
             self.upstream_only.append(rid)
 
     def _add_catalog_recipe(self, rid: str, recipe: Recipe, all_specs: bool) -> None:
@@ -274,19 +314,109 @@ class RecipeIndex:
             ids.append(rid)
 
 
-def _set_upstream(
-    model_set: ModelSet,
-    by_repo: Dict[str, List[Recipe]],
-    by_name: Dict[str, Recipe],
-) -> List[Recipe]:
-    """The upstream recipes a catalog model set joins: those naming one of its
-    checkpoints, then one an admin made for the model, named as the set is,
-    whose checkpoints may be none of the set's."""
-    repos = sorted({model_key(repo) for repo in _set_repos(model_set)})
-    named = by_name.get(model_key(model_set.name))
-    return [c for repo in repos for c in by_repo.get(repo, [])] + (
-        [named] if named else []
-    )
+def _checkpoint_roots(bases: Dict[str, str]) -> Dict[str, str]:
+    """Follow quantizations of intermediate formats without joining cyclic chains."""
+    roots: Dict[str, Optional[str]] = {}
+    for repo in bases:
+        path = set()
+        current = repo
+        while current in bases and current not in roots and bases[current] != current:
+            if current in path:
+                # No member of a cycle can establish the original weights.
+                roots[current] = None
+                break
+            path.add(current)
+            current = bases[current]
+        root = roots.get(current, current)
+        for item in path:
+            roots[item] = root
+    return {repo: roots.get(repo) or repo for repo in bases}
+
+
+def _checkpoint_destinations(
+    recipe: Recipe, owners: Dict[str, str], aliases: Dict[str, str]
+) -> Dict[str, Tuple[Optional[str], str]]:
+    """Map each repository to its catalog card or standalone base checkpoint.
+
+    A single document can span releases, tasks and parameter sizes. Neither a
+    shared fingerprint nor its title establishes that two weights are the same.
+    """
+
+    def key(repo: str) -> str:
+        return model_key(aliases.get(model_key(repo), repo))
+
+    targets = {model_key(hf): owners[ms] for ms, hf in aliases.items() if ms in owners}
+
+    def owner(repo: str) -> Optional[str]:
+        return owners.get(repo) or targets.get(repo)
+
+    repos = {m.repo_id for m in recipe.models} | {v.repo_id for v in recipe.variants}
+    inferred = quantization_bases(repos, recipe.modelscope_ids)
+    bases = {key(repo): key(inferred.get(repo, repo)) for repo in repos}
+    for model in recipe.models:
+        if model.base_repo_id:
+            bases[key(model.repo_id)] = key(model.base_repo_id)
+
+    bases = _checkpoint_roots(bases)
+
+    # A catalog may name only a quantized edition. Its siblings can join
+    # only when there is a single destination for the same base weights.
+    groups: Dict[str, Set[str]] = {}
+    for repo, root in bases.items():
+        if card := owner(repo):
+            groups.setdefault(root, set()).add(card)
+
+    destinations = {}
+    for repo in repos | {recipe.name}:
+        checkpoint = key(repo)
+        root = bases.get(checkpoint, checkpoint)
+        candidates = groups.get(root, set())
+        rid = owners.get(model_key(repo)) or owner(checkpoint) or owner(root)
+        if not rid and len(candidates) == 1:
+            rid = next(iter(candidates))
+        destinations[repo] = (rid, "" if rid else root)
+    return destinations
+
+
+def _partition_recipe(
+    recipe: Recipe, owners: Dict[str, str], reserved: bool
+) -> Iterable[Tuple[Optional[str], Recipe, bool]]:
+    """Yield each card's portion and keep other releases in the recipe list.
+
+    Only a document outside the catalog can supply an additional card, and
+    only for its primary checkpoint, whose metadata describes that card.
+    """
+    aliases = checkpoint_aliases(recipe.modelscope_ids)
+    destinations = _checkpoint_destinations(recipe, owners, aliases)
+    joined = any(rid for rid, _ in destinations.values())
+    if (
+        not joined
+        and not reserved
+        and all(v.origin.source == CUSTOM_RECIPE_SOURCE for v in recipe.variants)
+    ):
+        # A custom collection can be named independently of its checkpoints.
+        yield None, recipe, False
+        return
+
+    parts: Dict[Tuple[Optional[str], str], List[RecipeVariant]] = {}
+    for variant in recipe.variants:
+        parts.setdefault(destinations[variant.repo_id], []).append(variant)
+
+    for group, variants in parts.items():
+        rid, root = group
+        primary = group == destinations[recipe.name]
+        models = [m for m in recipe.models if destinations[m.repo_id] == group]
+        update = {"variants": variants, "models": models}
+        if not rid and (not primary or reserved):
+            # Keep the same identity as an independent document on either hub.
+            # Only the deployable variants use the mirror's repository name.
+            names = [aliases.get(model_key(v.repo_id), v.repo_id) for v in variants]
+            repo = next((name for name in names if model_key(name) == root), names[0])
+            update.update(name=repo, title=repo.split("/")[-1])
+            if recipe.home:
+                # Only the primary checkpoint owns the document's hub page.
+                update["home"] = None
+        yield rid, recipe.model_copy(update=update), primary and not joined
 
 
 def recipe_repos(recipe: Recipe) -> Set[str]:
@@ -528,9 +658,11 @@ def join_upstream(recipe: Recipe, upstream: Recipe) -> None:
         if variant.name in taken and variant.origin.source == CUSTOM_RECIPE_SOURCE:
             recipe.variants = [v for v in recipe.variants if v.name != variant.name]
         elif variant.name in taken:
-            variant = variant.model_copy(
-                update={"name": f"{recipe_id(upstream.name)}:{variant.name}"}
-            )
+            base = f"{recipe_id(upstream.name)}:{variant.name}"
+            name, n = base, 2
+            while name in taken:
+                name, n = f"{base}-{n}", n + 1
+            variant = variant.model_copy(update={"name": name})
         taken.add(variant.name)
         joined.append(variant)
     recipe.variants[:0] = joined
@@ -547,9 +679,9 @@ def join_upstream(recipe: Recipe, upstream: Recipe) -> None:
         if own is None:
             # A copy: another upstream recipe joining may fill it in.
             recipe.models.append(model.model_copy())
-        elif not own.fingerprint and model.fingerprint:
-            # A catalog spec names its checkpoint but never read it.
-            own.fingerprint = model.fingerprint
+        else:
+            own.base_repo_id = own.base_repo_id or model.base_repo_id
+            own.fingerprint = own.fingerprint or model.fingerprint
             own.quantization_key = own.quantization_key or model.quantization_key
     recipe.modelscope_ids = {**upstream.modelscope_ids, **recipe.modelscope_ids}
     if recipe.first_synced_at is None:
@@ -782,11 +914,52 @@ def summarize(recipe: Recipe) -> RecipeSummary:
 
 # Where a configuration comes from that is the admin's own, as its
 # ``origin.source``: the UI, or a custom catalog.
-_OWN_SOURCES = {"custom", CUSTOM_CATALOG_SOURCE}
+_OWN_SOURCES = {CUSTOM_RECIPE_SOURCE, CUSTOM_CATALOG_SOURCE}
 _VERIFIED = {
     RecipeVerificationEnum.UPSTREAM_VERIFIED,
     RecipeVerificationEnum.GPUSTACK_VERIFIED,
 }
+
+
+def _listing_origin(origin: RecipeOrigin) -> str:
+    """Group credited and anonymous community submissions under one source."""
+    if origin.source == MAINTAINED_RECIPE_SOURCE and (
+        origin.community or origin.contributor
+    ):
+        return "community"
+    return origin.source
+
+
+_SOURCE_GROUPS = {
+    MAINTAINED_RECIPE_SOURCE: "gpustack",
+    CATALOG_SOURCE: "gpustack",
+    "vllm-recipes": "vllm",
+    "vllm-omni": "vllm",
+    "sgl-cookbook": "sglang",
+    CUSTOM_CATALOG_SOURCE: CUSTOM_RECIPE_SOURCE,
+}
+
+
+def _listing_source(origin: RecipeOrigin) -> str:
+    key = _listing_origin(origin)
+    return _SOURCE_GROUPS.get(key, key)
+
+
+def _matches_source(source: Optional[str], origin: RecipeOrigin, generic: bool) -> bool:
+    if not source:
+        return True
+    if source == "generic":
+        return generic
+    if source == "platform":
+        return not generic and origin.source not in _OWN_SOURCES
+    return source == _listing_source(origin)
+
+
+def _listing_order(row: RecipeVariantRow) -> Tuple[bool, str]:
+    # Custom names are independent of model scope. Keep all catalogs in index order.
+    if row.variant.origin.source == CUSTOM_RECIPE_SOURCE:
+        return False, row.variant.name.casefold()
+    return True, ""
 
 
 def variant_rows(
@@ -796,32 +969,29 @@ def variant_rows(
     backend: Optional[str] = None,
     vendor: Optional[str] = None,
     verified: bool = False,
+    origin: Optional[str] = None,
 ) -> List[RecipeVariantRow]:
-    """Every configuration, flat: those for any model first, then each model's
-    in catalog order.
+    """List custom configurations by name, followed by configurations in catalog order.
 
     Args:
         search: Text in the model's name or the configuration's.
-        source: ``platform`` (the catalog's and upstream's), ``custom`` (an
-            admin's own) or ``generic`` (for any model).
+        source: Displayed provider group, or ``platform`` or ``generic`` for
+            the broader platform and any-model filters.
         backend: The backend it runs on.
         vendor: The vendor of the cards it is written for.
         verified: Only those GPUStack or upstream has run as written.
+        origin: Exact source in the listing, including ``community``.
     """
     needle = (search or "").strip().lower()
-    recipes = sorted(index.recipes.items(), key=lambda item: not item[1].generic)
     rows = []
-    for rid, recipe in recipes:
+    for rid, recipe in index.recipes.items():
         model_matches = needle in recipe.name.lower() or needle in (
             recipe.title.lower()
         )
         for variant in recipe.variants:
-            own = variant.origin.source in _OWN_SOURCES
-            if source == "generic" and not recipe.generic:
+            if origin and _listing_origin(variant.origin) != origin:
                 continue
-            if source == "custom" and not own:
-                continue
-            if source == "platform" and (own or recipe.generic):
+            if not _matches_source(source, variant.origin, recipe.generic):
                 continue
             if backend and variant.backend != backend:
                 continue
@@ -846,6 +1016,7 @@ def variant_rows(
                     variant=variant,
                 )
             )
+    rows.sort(key=_listing_order)
     return rows
 
 
@@ -861,13 +1032,11 @@ def _version_key(specifier: Optional[str]) -> Tuple:
         return (0,)
 
 
-# Field -> what a row is ordered by. A configuration for any model is listed
-# as "any model", ahead of every model's name.
 _ROW_ORDER = {
     "title": lambda row: row.variant.title.lower(),
-    "model": lambda row: "" if row.generic else row.recipe_title.lower(),
+    "model": lambda row: row.recipe_title.lower(),
     "backend_version": lambda row: _version_key(row.variant.backend_version),
-    "source": lambda row: row.variant.origin.source,
+    "source": lambda row: _listing_source(row.variant.origin),
 }
 
 
@@ -1149,6 +1318,8 @@ def declared_vendors(variant: RecipeVariant) -> List[str]:
     """The vendors a variant is limited to; empty when it names none."""
     if variant.hardware:
         return [variant.hardware.vendor.lower()]
+    if variant.disaggregation and variant.disaggregation.vendor:
+        return [variant.disaggregation.vendor.lower()]
     if variant.gpu_filters and variant.gpu_filters.vendor:
         return [v.lower() for v in variant.gpu_filters.vendor]
     return []
@@ -1187,22 +1358,29 @@ def spanned_workers(variant: RecipeVariant) -> int:
     return 1
 
 
+def _shared_layout(variant: RecipeVariant) -> bool:
+    """A group layout that does not assign each role its own workers."""
+    hardware = variant.hardware
+    if not hardware or not variant.disaggregation:
+        return False
+    members = variant.disaggregation.members
+    return hardware.worker_count != sum(
+        r.worker_count * r.replicas for r in members
+    ) or hardware.gpu_count != max((r.gpu_count for r in members), default=0)
+
+
 def _worker_requirements(variant: RecipeVariant) -> List[Tuple[int, int]]:
     """Minimum cards per worker and the number of workers needing at least that many."""
     hardware = variant.hardware
-    if not variant.disaggregation:
+    if not variant.disaggregation or _shared_layout(variant):
         return [(hardware.gpu_count, hardware.worker_count)] if hardware else []
+    return _role_requirements(variant.disaggregation.members)
 
+
+def _role_requirements(members: List[RecipeRole]) -> List[Tuple[int, int]]:
     counts = Counter()
-    for role in variant.disaggregation.members:
+    for role in members:
         counts[role.gpu_count] += role.worker_count * role.replicas
-    # An explicit group layout can put both roles on the same worker.
-    # Use per-role counts only when the hardware summarizes distinct workers.
-    if hardware and (
-        hardware.worker_count != sum(counts.values())
-        or hardware.gpu_count != max(counts, default=0)
-    ):
-        return [(hardware.gpu_count, hardware.worker_count)]
 
     # A worker needed for eight GPUs also counts towards the two-GPU
     # threshold. Cumulative demand prevents counting that worker twice.
@@ -1216,31 +1394,33 @@ def _worker_requirements(variant: RecipeVariant) -> List[Tuple[int, int]]:
 
 def preference(
     variant: RecipeVariant, fit: RecipeFitEnum, card_repos: Set[str]
-) -> Tuple[int, bool, bool, bool]:
-    """How a variant ranks among those offered, best first: by how well it
-    fits the cluster, then one made in the UI or a custom catalog ahead of
-    the ones the platform ships, then one
-    serving from a single worker ahead of one spanning several or split into
-    prefill and decode, then one deploying a checkpoint of ``card_repos``
-    (lower-cased) ahead of the recipe's other checkpoints."""
+) -> Tuple[bool, bool, int, bool, bool]:
+    """Prefer deployable configurations of the selected weights, then hardware
+    fit, custom configurations and single-worker launches within each group.
+    """
     return (
+        fit == RecipeFitEnum.INCOMPATIBLE,
+        bool(card_repos) and model_key(variant.repo_id) not in card_repos,
         _FIT_RANK[fit],
         variant.origin.source not in _OWN_SOURCES,
         spanned_workers(variant) > 1 or variant.disaggregation is not None,
-        bool(card_repos) and variant.repo_id.lower() not in card_repos,
     )
 
 
-def _card_repos(recipe: Recipe) -> Set[str]:
-    """The checkpoints a recipe's catalog card is for, lower-cased: those its
-    own catalog specs deploy, or, for a card only upstream recipes make, the
-    model the recipe is named by."""
-    catalog = {CATALOG_SOURCE, CUSTOM_CATALOG_SOURCE}
-    repos = {v.repo_id.lower() for v in recipe.variants if v.origin.source in catalog}
-    if repos or recipe.generic:
-        return repos
-    named = [recipe.name, recipe.modelscope_ids.get(recipe.name)]
-    return {r.lower() for r in named if r}
+def _preferred_repos(recipe: Recipe, source: Optional[ModelSource]) -> Set[str]:
+    """Prefer the form's checkpoint or, absent one, the card's own specs."""
+    if source:
+        repos = {model_key(source.model_source_key)}
+    else:
+        catalog = {CATALOG_SOURCE, CUSTOM_CATALOG_SOURCE}
+        repos = {
+            model_key(v.repo_id) for v in recipe.variants if v.origin.source in catalog
+        }
+        if not repos and not recipe.generic:
+            repos.add(model_key(recipe.name))
+    return repos | {
+        alias for pair in _aliases(recipe) if repos & pair for alias in pair
+    }
 
 
 def _quick_fit(variant: RecipeVariant, static: "_StaticFit") -> RecipeVariantFit:
@@ -1285,12 +1465,7 @@ class BackendCatalog:
                 ):
                     configs.update(row.version_configs.root or {})
         for version, config in configs.items():
-            frameworks = config.built_in_frameworks or []
-            if (
-                gpu_type in frameworks
-                or config.custom_framework in (gpu_type, "cpu")
-                or "cpu" in frameworks
-            ):
+            if version_config_supports_framework(config, gpu_type):
                 versions.add(version)
         return versions
 
@@ -1403,11 +1578,41 @@ def _worker_memory(variant: RecipeVariant, workers: List[Worker]) -> List[List[i
 
 
 def largest_worker_vram_gb(variant: RecipeVariant, workers: List[Worker]) -> int:
-    """The GPU memory, in GB, of the cluster's best-equipped workers on the
-    cards of a variant's vendors, as many as one replica spans: what it can
-    take at most."""
-    memory = _worker_memory(variant, workers)
-    requirements = _worker_requirements(variant)
+    """Upper bound on memory available for full checkpoints, in GiB."""
+    return _checkpoint_capacity(variant, _worker_memory(variant, workers))[0]
+
+
+def _checkpoint_capacity(
+    variant: RecipeVariant, memory: List[List[int]]
+) -> Tuple[int, int]:
+    """Memory and worker count for the roles loading the full checkpoint."""
+    pd = variant.disaggregation
+    if not pd or pd.topology != "epd":
+        return _available_vram_gb(
+            memory, _worker_requirements(variant)
+        ), spanned_workers(variant)
+
+    members = [role for role in pd.members if role.name != ENCODER_ROLE]
+    requirements = _role_requirements(members)
+    spans = requirements[-1][1]
+    hardware = variant.hardware
+    if hardware and _shared_layout(variant):
+        # A shared layout does not say which workers host P/D. Bound capacity
+        # by both the group layout and the number of cards P/D can actually use.
+        spans = min(spans, hardware.worker_count)
+        requirements = [(hardware.gpu_count, spans)]
+        cards = sum(r.gpu_count * r.worker_count * r.replicas for r in members)
+        sizes = sorted(
+            (size for row in memory for size in row[: hardware.gpu_count]), reverse=True
+        )
+        limit = sum(sizes[:cards]) // (1024**3)
+        return min(limit, _available_vram_gb(memory, requirements)), spans
+    return _available_vram_gb(memory, requirements), spans
+
+
+def _available_vram_gb(
+    memory: List[List[int]], requirements: List[Tuple[int, int]]
+) -> int:
     if not requirements:
         return max(map(sum, memory), default=0) // (1024**3)
     # For roles taking two and eight cards, count the first two cards on
@@ -1472,7 +1677,6 @@ def static_fit(
             messages=[f"The cluster has no {' or '.join(vendors)} accelerators."],
             missing_vendors=vendors,
         )
-    spans = spanned_workers(variant)
     memory = _worker_memory(variant, workers)
     for per_worker, required_workers in _worker_requirements(variant):
         equipped = sum(len(row) >= per_worker for row in memory)
@@ -1488,15 +1692,19 @@ def static_fit(
                 available_workers=equipped,
                 gpus_per_worker=per_worker,
             )
-    # Each prefill and decode replica loads the model once, even when that
-    # replica spans several workers. The router loads no weights.
+    # Only P/D replicas need the full checkpoint. Encoder cards count toward
+    # placement above, but the checkpoint estimate cannot size the vision tower.
     members = (
-        sum(role.replicas for role in variant.disaggregation.members)
+        sum(
+            role.replicas
+            for role in variant.disaggregation.members
+            if role.name != ENCODER_ROLE
+        )
         if variant.disaggregation
         else 1
     )
     required = (variant.vram_gb or 0) * members
-    available = largest_worker_vram_gb(variant, workers) if required else 0
+    available, spans = _checkpoint_capacity(variant, memory) if required else (0, 0)
     if required and required > available:
         largest = (
             "the largest worker has"
@@ -1807,9 +2015,7 @@ async def evaluate_recipe(
     backend_rank = {b.backend: i for i, b in enumerate(response.backends)}
     # From its card, each variant deploys its own checkpoint: the card's first.
     # A form's model goes first among those written for its checkpoint.
-    card_repos = (
-        {source.model_source_key.rstrip("/").lower()} if source else _card_repos(recipe)
-    )
+    card_repos = _preferred_repos(recipe, source)
     order = {v.name: i for i, v in enumerate(judged)}
     response.variants.sort(
         key=lambda fit: (
@@ -1869,7 +2075,7 @@ def _with_features(
 
 def launched_parameters(recipe: Recipe, variant: RecipeVariant) -> List[str]:
     """Every parameter a variant launches with as written: its own, its
-    default features', and each of its prefill and decode roles'."""
+    default features', and each of its engine roles'."""
     params, _, _ = _with_features(recipe, variant, {})
     if variant.disaggregation:
         for role in variant.disaggregation.members:
@@ -1905,6 +2111,14 @@ def _speculative(
     return rest, spec
 
 
+def _role_settings(role: RecipeRole) -> Dict[str, Any]:
+    return role.model_dump(
+        mode="json",
+        exclude={"gpu_count", "worker_count", "env", "backend_parameters"},
+        exclude_none=True,
+    )
+
+
 def _disaggregated_roles(
     recipe: Recipe,
     variant: RecipeVariant,
@@ -1922,8 +2136,11 @@ def _disaggregated_roles(
     if not variant.disaggregation:
         return []
     roles: List[Dict[str, Any]] = []
-    for role in variant.disaggregation.members:
-        role_params = params + role.backend_parameters
+    pd = variant.disaggregation
+    for role in pd.members:
+        encoder = role.name == ENCODER_ROLE
+        shared = encoder_parameters(params) if encoder else params
+        role_params = shared + role.backend_parameters
         role_env = {**env, **role.env}
         role_params, speculative = _speculative(
             recipe, variant.backend, role_params, source
@@ -1932,25 +2149,30 @@ def _disaggregated_roles(
             role_params, role_env = launch_on_modelscope(
                 recipe, variant.backend, role_params, role_env
             )
-        rendered: Dict[str, Any] = {
-            "name": role.name,
-            "replicas": role.replicas,
-            "backend_parameters": role_params,
-            "env": role_env,
-        }
-        if speculative:
+        rendered = _role_settings(role)
+        rendered.update(backend_parameters=role_params, env=role_env)
+        if encoder:
+            # Explicitly opt out of model-level settings that an encoder cannot run.
+            rendered.update(
+                speculative_config={"enabled": False},
+                extended_kv_cache={"enabled": False},
+            )
+        elif speculative:
             rendered["speculative_config"] = speculative
         roles.append(rendered)
-    router: Dict[str, Any] = {"name": ROUTER_ROLE, "replicas": 1}
-    extra = variant.disaggregation.router
-    if extra:
-        router["replicas"] = extra.replicas
-    if extra and (extra.backend_parameters or extra.env):
-        # Its own, which take no model's: a router loads none.
-        router.update(
-            backend_parameters=list(extra.backend_parameters), env=dict(extra.env)
-        )
-    roles.append(router)
+
+    # CPU services run independently of the model's launch settings.
+    services = {r.name: r for r in pd.roles if r.name in CPU_ROLES}
+    services.setdefault(ROUTER_ROLE, RecipeRole(name=ROUTER_ROLE))
+    for name in CPU_ROLES:
+        if service := services.get(name):
+            rendered = _role_settings(service)
+            if service.backend_parameters or service.env:
+                rendered.update(
+                    backend_parameters=list(service.backend_parameters),
+                    env=dict(service.env),
+                )
+            roles.append(rendered)
     return roles
 
 
@@ -2000,7 +2222,9 @@ def render_variant(
     if variant.hardware:
         distributed = variant.hardware.worker_count > 1
     if variant.disaggregation:
-        fields["disaggregation"] = {"mode": variant.disaggregation.mode}
+        fields["disaggregation"] = variant.disaggregation.model_dump(
+            mode="json", exclude={"roles"}, exclude_defaults=True
+        )
         fields["roles"] = roles
         # A member spanning workers is what is distributed; the group's
         # members sit on workers of their own whether or not one does.

@@ -323,6 +323,18 @@ class Subscriber:
             putters.clear()
 
 
+async def _enrich_coordinator_object(session: Any, topic: str, obj: Any) -> None:
+    """Populate lightweight summary counts on coordinator-rehydrated rows."""
+    if topic == "cluster":
+        from gpustack.server.cluster_load import populate_cluster_summary_counts
+
+        await populate_cluster_summary_counts(session, obj)
+    elif topic == "workerpool":
+        from gpustack.server.cluster_load import populate_worker_pool_counts
+
+        await populate_worker_pool_counts(session, obj)
+
+
 class EventBus:
     def __init__(self):
         """
@@ -599,6 +611,8 @@ class EventBus:
                         f"Skipping event for topic {topic}: object {event.id} not found in database."
                     )
                     return
+
+                await _enrich_coordinator_object(session, topic, obj)
 
                 # Detect changes for non-DELETE events
                 changed_fields = detector.detect_changes(old_obj, obj)

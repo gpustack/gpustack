@@ -12,6 +12,7 @@ from gpustack.api.exceptions import BadRequestException, register_handlers
 from gpustack.routes import models
 from gpustack.routes import models as models_routes
 from gpustack.routes.models import _validate_categories_update
+from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.models import (
     BackendEnum,
     LoraListEntry,
@@ -43,6 +44,20 @@ def no_seeded_run_commands(monkeypatch):
 async def test_invalid_auto_route_name_returns_422_before_persistence(
     monkeypatch, name
 ):
+    message = await _invalid_create_message(monkeypatch, name=name, backend="vLLM")
+    assert "name must start with a letter," in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields", [{}, {"backend": None}, {"backend": ""}, {"backend": " \t\n"}]
+)
+async def test_create_requires_a_backend_before_persistence(monkeypatch, fields):
+    message = await _invalid_create_message(monkeypatch, name="qwen", **fields)
+    assert "backend" in message
+
+
+async def _invalid_create_message(monkeypatch, **fields):
     session = MagicMock(commit=AsyncMock(), rollback=AsyncMock())
     ctx = SimpleNamespace(current_principal_id=1)
     persist = AsyncMock(side_effect=AssertionError("must not persist invalid input"))
@@ -63,7 +78,7 @@ async def test_invalid_auto_route_name_returns_422_before_persistence(
         response = await client.post(
             "/v2/models",
             json={
-                "name": name,
+                **fields,
                 "source": "local_path",
                 "local_path": "/models/qwen",
                 "enable_model_route": True,
@@ -71,9 +86,9 @@ async def test_invalid_auto_route_name_returns_422_before_persistence(
         )
 
     assert response.status_code == 422
-    assert "name must start with a letter," in response.json()["message"]
     persist.assert_not_awaited()
     session.commit.assert_not_awaited()
+    return response.json()["message"]
 
 
 def _update(categories) -> ModelUpdate:
@@ -384,7 +399,7 @@ def test_create_schema_still_rejects_unknown_category():
     from gpustack.schemas.models import ModelCreate
 
     with pytest.raises(ValidationError, match="Invalid category"):
-        ModelCreate.model_validate(_payload(["Decision"]))
+        ModelCreate(backend="vLLM", **_payload(["Decision"]))
 
 
 @pytest.mark.asyncio
@@ -738,14 +753,14 @@ async def test_gpu_layers_accepts_counts_and_the_llama_cpp_modes(
     monkeypatch, parameters
 ):
     monkeypatch.setattr(models, 'validate_pd_config', AsyncMock())
-    model = ModelCreate(
+    model = ModelSpec(
         name='gguf',
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id='org/gguf',
         huggingface_filename='*Q4_K_M*.gguf',
         backend_parameters=parameters,
     )
-    await models.validate_model_in(MagicMock(), model)
+    await models.validate_model_in(MagicMock(), model, for_evaluation=True)
 
 
 @pytest.mark.asyncio
@@ -754,7 +769,7 @@ async def test_gpu_layers_accepts_counts_and_the_llama_cpp_modes(
 )
 async def test_gpu_layers_rejects_other_values(monkeypatch, parameters):
     monkeypatch.setattr(models, 'validate_pd_config', AsyncMock())
-    model = ModelCreate(
+    model = ModelSpec(
         name='gguf',
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id='org/gguf',
@@ -762,7 +777,7 @@ async def test_gpu_layers_rejects_other_values(monkeypatch, parameters):
         backend_parameters=parameters,
     )
     with pytest.raises(BadRequestException) as error:
-        await models.validate_model_in(MagicMock(), model)
+        await models.validate_model_in(MagicMock(), model, for_evaluation=True)
     assert 'Invalid backend parameter --gpu-layers' in error.value.message
 
 
@@ -797,8 +812,8 @@ def test_create_schema_rejects_a_six_field_cron():
     # Quartz-style "0 0 8 * * *" (08:00 daily) would open the window at 00:00
     # on the 8th of each month.
     with pytest.raises(ValidationError, match="five fields"):
-        ModelCreate.model_validate(_schedule_payload("0 0 8 * * *"))
-    ModelCreate.model_validate(_schedule_payload("0 8 * * *"))
+        ModelCreate(backend="vLLM", **_schedule_payload("0 0 8 * * *"))
+    ModelCreate(backend="vLLM", **_schedule_payload("0 8 * * *"))
 
 
 def test_update_rejects_a_new_six_field_cron():

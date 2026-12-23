@@ -89,6 +89,43 @@ def test_omni_stage_devices_determine_count_and_strategy(config, card, count):
         )
 
 
+@pytest.mark.parametrize("flag", ["--deploy-config", "--deploy_config"])
+def test_bundled_omni_devices_must_be_on_one_worker(profile, flag):
+    entry = {
+        "backend": "vLLM",
+        "hardware": ["ascend_910c"],
+        "gpu_count": 1,
+        "worker_count": 4,
+        "backend_parameters": ["--omni", f"{flag}=glm_image.yaml"],
+    }
+    with pytest.raises(ValueError, match="single worker"):
+        _build_profiles(profile, [entry])
+
+
+def test_omni_without_bundled_devices_uses_parallelism(profile):
+    entry = {
+        "backend": "vLLM",
+        "hardware": ["h100"],
+        "gpu_count": 2,
+        "worker_count": 2,
+        "backend_parameters": ["--omni", "--tp=4"],
+    }
+    (variant,) = _build_profiles(profile, [entry]).variants
+    assert variant.strategy == "multi_node_tp"
+
+
+def test_omni_worker_limit_applies_to_effective_role_parameters(profile):
+    entry = _disaggregated(mode="vllm-ascend-mooncake")
+    entry.update(hardware=["ascend_910c"], backend_parameters=["--omni"])
+    for role in entry["disaggregation"]["roles"]:
+        role.update(
+            worker_count=4,
+            backend_parameters=["--deploy-config=glm_image.yaml", "--tp=4"],
+        )
+    with pytest.raises(ValueError, match="single worker"):
+        _build_profiles(profile, [entry])
+
+
 def check_omni_runner(variant, version):
     from gpustack_runner import list_runners
     from gpustack_runtime.detector import ManufacturerEnum, manufacturer_to_backend
@@ -279,6 +316,60 @@ def profile(tmp_path, monkeypatch):
     return path
 
 
+@pytest.mark.parametrize(
+    "credit,expected_url",
+    [
+        ({}, None),
+        ({"issue": 1234}, "https://github.com/gpustack/gpustack/issues/1234"),
+        (
+            {"issue": 1234, "contribution_url": "https://example.org/run#metrics"},
+            "https://example.org/run#metrics",
+        ),
+        ({"contribution_url": "https://example.org/pr/1"}, "https://example.org/pr/1"),
+    ],
+)
+def test_community_credit_is_scoped_to_the_contributed_profile(
+    tmp_path, profile, credit, expected_url
+):
+    entry = yaml.safe_load(profile.read_text())[0]
+    profiles = [
+        dict(entry, hardware=["bw"], contributor="Example-Dev", **credit),
+        dict(entry, hardware=["k100_ai"]),
+    ]
+    Draft202012Validator(importer.profile_schema()).validate(profiles)
+    profile.write_text(yaml.safe_dump(profiles))
+    recipe = {
+        "name": "Org/Model",
+        "title": "Model",
+        "models": [{"repo_id": "Org/Model"}],
+        "variants": [],
+    }
+    document = {"recipes": [recipe]}
+    importer.add_maintained(document, tmp_path)
+    community, default = RecipeDocument.model_validate(document).recipes[0].variants
+    assert community.origin.source == default.origin.source == importer.SOURCE_GPUSTACK
+    assert community.origin.community
+    assert not default.origin.community
+    assert community.origin.contributor == "Example-Dev"
+    assert community.origin.url == expected_url
+    assert default.origin.contributor is None
+    assert default.origin.url is None
+    assert {"contributor", "issue", "contribution_url"}.isdisjoint(
+        recipe["variants"][0]
+    )
+
+
+def test_uncredited_community_profile_publishes_no_identifying_link(profile):
+    entry = yaml.safe_load(profile.read_text())[0]
+    entry["issue"] = 1234
+    Draft202012Validator(importer.profile_schema()).validate([entry])
+    origin = importer.MaintainedProfile.model_validate(entry).origin()
+    assert origin.model_dump(exclude_defaults=True) == {
+        "source": importer.SOURCE_GPUSTACK,
+        "community": True,
+    }
+
+
 def test_unconstrained_launch_still_requires_a_runner(tmp_path, profile, monkeypatch):
     entries = yaml.safe_load(profile.read_text())
     del entries[0]["backend_version"]
@@ -334,6 +425,367 @@ def test_upstream_takes_precedence_and_deleting_a_file_withdraws_its_profiles(
     assert document["recipes"] == [original]
 
 
+def _build_profiles(profile, entries, upstream=()):
+    profile.write_text(yaml.safe_dump(entries))
+    document = {
+        "recipes": [
+            {
+                "name": "Org/Model",
+                "title": "Model",
+                "models": [{"repo_id": "Org/Model"}],
+                "home": "https://huggingface.co/Org/Model",
+                "variants": list(upstream),
+            }
+        ]
+    }
+    importer.add_maintained(document, profile.parents[1])
+    return RecipeDocument.model_validate(document).recipes[0]
+
+
+def _disaggregated(topology="pd", mode="vllm-nixl"):
+    roles = [{"name": "prefill"}, {"name": "decode"}]
+    if topology == "epd":
+        roles.insert(0, {"name": "encoder"})
+    return {
+        "backend": "vLLM",
+        "hardware": ["h100"],
+        "disaggregation": {"mode": mode, "topology": topology, "roles": roles},
+    }
+
+
+def test_guide_examples_build_and_render_as_deployment_roles(profile):
+    from gpustack.validation.pd.roles import validate_roles
+
+    guide = (importer.MAINTAINED_DIR / "CONTRIBUTING.md").read_text()
+    guide = guide.split("## Multi-worker and disaggregated launches", 1)[1].split(
+        "\n## ", 1
+    )[0]
+    entries = [
+        entry
+        for block in guide.split("```yaml\n")[1:]
+        for entry in yaml.safe_load(block.split("```", 1)[0])
+    ]
+    Draft202012Validator(importer.profile_schema()).validate(entries)
+    recipe = _build_profiles(profile, entries)
+    multi, pd, epd = recipe.variants
+    assert [v.hardware.gpu_count for v in recipe.variants] == [4, 4, 4]
+    assert [v.hardware.worker_count for v in recipe.variants] == [2, 3, 4]
+    assert multi.strategy == "multi_node_tp_pp"
+    assert pd.strategy_short == "P/D"
+    assert epd.strategy_short == "E/P/D"
+    assert service.render_variant(
+        recipe, multi, {}
+    ).distributed_inference_across_workers
+    for v, distributed in [(pd, True), (epd, False)]:
+        spec = service.evaluation_spec(recipe, v, None, None, 11, 1)
+        validate_roles(spec)
+        assert spec.distributed_inference_across_workers is distributed
+        assert [r.name for r in spec.roles] == [
+            r.name for r in v.disaggregation.members
+        ] + ["router"]
+    assert spec.roles[0].replicas == 2
+    assert spec.roles[-1].resources.memory == 2**31
+
+
+def test_upstream_only_suppresses_the_matching_layout_and_transport(profile):
+    single = {"backend": "vLLM", "hardware": ["h100"], "gpu_count": 1}
+    multi = {
+        **single,
+        "worker_count": 2,
+        "backend_parameters": ["--tensor-parallel-size=2"],
+    }
+    entries = [
+        single,
+        multi,
+        _disaggregated(),
+        _disaggregated("epd"),
+        _disaggregated(mode="vllm-mooncake"),
+    ]
+    recipe = _build_profiles(profile, entries)
+    names = [v.name for v in recipe.variants]
+    assert names[0] == "gpustack:vllm:Org/Model:h100"
+    assert len(set(names)) == len(entries)
+    index = service.RecipeIndex.build([recipe])
+    published = index.recipes[service.recipe_id(recipe.name)]
+    assert len({v.title for v in published.variants}) == len(entries)
+    assert all("gpustack:" not in v.title for v in published.variants)
+    upstream = {
+        "name": "upstream",
+        "repo_id": "Org/Model",
+        "backend": "vLLM",
+        "hardware": importer.hardware_entry(importer.load_hardware(), "h100", 8, 2),
+        "origin": {"source": importer.SOURCE_VLLM},
+    }
+    pd = deepcopy(entries[2]["disaggregation"])
+    del pd["topology"]
+    served = _build_profiles(
+        profile, entries, [upstream, {**upstream, "name": "pd", "disaggregation": pd}]
+    )
+    assert [v.name for v in served.variants] == [
+        "upstream",
+        "pd",
+        names[0],
+        names[3],
+        names[4],
+    ]
+    with pytest.raises(ValueError, match="duplicate"):
+        _build_profiles(profile, [entries[2], {**entries[2], "worker_count": 1}])
+
+
+def test_motor_conductor_and_router_do_not_add_workers(profile):
+    entry = _disaggregated(mode="vllm-ascend-mooncake")
+    entry["hardware"] = ["ascend_910c"]
+    pd = entry["disaggregation"]
+    pd.update(features=["kv_event_routing"], readiness="all")
+    pd["roles"].extend(
+        [
+            {"name": "router", "backend": "MindIE-Motor"},
+            {"name": "kv-conductor", "resources": {"cpu": 2}},
+        ]
+    )
+    recipe = _build_profiles(profile, [entry])
+    (variant,) = recipe.variants
+    assert variant.hardware.worker_count == 2
+    rendered = service.render_variant(recipe, variant, {})
+    assert rendered.fields["disaggregation"]["readiness"] == "all"
+    assert rendered.fields["roles"][-1]["resources"]["cpu"] == 2
+
+
+def test_single_worker_pd_counts_replicas_and_excludes_services(profile):
+    entry = _disaggregated()
+    entry.update(
+        worker_count=1,
+        issue=1234,
+        contributor="octocat",
+        backend_parameters=["--tensor-parallel-size=2"],
+        env={"ENGINE": "on"},
+    )
+    entry["disaggregation"]["roles"] = [
+        {
+            "name": "prefill",
+            "gpu_count": 2,
+            "replicas": 2,
+            "env": {"ENGINE": "prefill"},
+        },
+        {"name": "decode", "gpu_count": 2},
+        {"name": "router", "backend_parameters": ["--policy=round_robin"]},
+    ]
+    recipe = _build_profiles(profile, [entry])
+    (variant,) = recipe.variants
+    assert (variant.hardware.worker_count, variant.hardware.gpu_count) == (1, 6)
+    assert variant.origin.contributor == "octocat"
+    assert variant.origin.url.endswith("/issues/1234")
+    prefill, decode, router = service.render_variant(recipe, variant, {}).fields[
+        "roles"
+    ]
+    assert prefill["env"] == {"ENGINE": "prefill"}
+    assert decode["backend_parameters"] == ["--tensor-parallel-size=2"]
+    assert router["backend_parameters"] == ["--policy=round_robin"]
+    assert not router["env"]
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ({"gpu_count": 2}, "parallelism"),
+        ({"worker_count": 2}, "parallelism"),
+        ({"worker_count": True}, "valid integer"),
+        ({"backend_parameters": ["--tensor-parallel-size=0"]}, "positive integer"),
+        ({"backend_version": "999.0"}, "no runner"),
+        ({"backend_parameters": ["--node-rank=0"]}, "deployment flags"),
+        ({"backend_parameters": ["--kv-transfer-config={}"]}, "connection settings"),
+        (
+            {"backend_parameters": ["--speculative-config.model=org/draft"]},
+            "checkpoint",
+        ),
+        ({"env": {"VLLM_NIXL_SIDE_CHANNEL_PORT": "7000"}}, "connection settings"),
+        ({"env": {"HF_TOKEN": "example"}}, "credentials"),
+        ({"worker_selector": {"zone": "local"}}, "Extra inputs"),
+        (
+            {"extended_kv_cache": {"enabled": True, "cache_service_id": 1}},
+            "Extra inputs",
+        ),
+    ],
+)
+def test_invalid_managed_role_fails_the_build(profile, change, reason):
+    entry = _disaggregated()
+    entry["disaggregation"]["roles"][0].update(change)
+    with pytest.raises(ValueError, match=reason):
+        _build_profiles(profile, [entry])
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "--ec-transfer-config={}",
+        "--ec_transfer_config.ec_role=ec_producer",
+        "--encoder-bootstrap-port=5011",
+        "--encoder-transfer-backend=zmq_to_scheduler",
+        "--encoder-only",
+        "--language-only",
+        "--prometheus-host=127.0.0.1",
+        "--prometheus-port=9090",
+        "--prefill=http://worker:8000",
+        "--decode=http://worker:8001",
+        "--encoder=http://worker:8002",
+        "--epd-config={}",
+        "--worker-urls=http://worker:8000",
+    ],
+)
+def test_managed_group_owns_connection_flags(flag):
+    entry = _disaggregated("epd")
+    with pytest.raises(ValueError, match="connection settings"):
+        importer.MaintainedProfile(**entry, backend_parameters=[flag])
+
+
+@pytest.mark.parametrize("name", ["HCCL_IF_IP", "ASCEND_RT_VISIBLE_DEVICES"])
+def test_ascend_connection_env_is_cluster_specific(profile, name):
+    entry = _disaggregated(mode="vllm-ascend-mooncake")
+    entry["hardware"] = ["ascend_910c"]
+    entry["disaggregation"]["roles"][0]["env"] = {name: "0"}
+    with pytest.raises(ValueError, match="connection settings"):
+        _build_profiles(profile, [entry])
+
+
+def test_managed_group_keeps_engine_and_router_tuning(profile):
+    entry = _disaggregated(mode="vllm-ascend-mooncake")
+    entry.update(hardware=["ascend_910c"], env={"HCCL_BUFFSIZE": "512"})
+    entry["disaggregation"]["roles"].append(
+        {"name": "router", "backend_parameters": ["--prefill-policy=cache_aware"]}
+    )
+    (variant,) = _build_profiles(profile, [entry]).variants
+    assert variant.env == {"HCCL_BUFFSIZE": "512"}
+    assert variant.disaggregation.router.backend_parameters == [
+        "--prefill-policy=cache_aware"
+    ]
+
+
+@pytest.mark.parametrize(
+    "override,reason",
+    [
+        ({"worker_count": 3}, "worker_count"),
+        ({"gpu_count": 2}, "gpu_count"),
+        ({"hardware": ["ascend_910b"]}, "vendor"),
+        ({"backend": "SGLang"}, "backend"),
+        ({"disaggregation": {"topology": "epd"}}, "encoder"),
+        ({"disaggregation": {"mode": "custom"}}, "managed PD mode"),
+        ({"disaggregation": {"features": ["unknown"]}}, "feature"),
+    ],
+)
+def test_invalid_group_fails_the_build(profile, override, reason):
+    entry = _disaggregated()
+    if "disaggregation" in override:
+        entry["disaggregation"].update(override["disaggregation"])
+    else:
+        entry.update(override)
+    with pytest.raises(ValueError, match=reason):
+        _build_profiles(profile, [entry])
+
+
+@pytest.mark.parametrize(
+    "backend,flags,expected",
+    [
+        ("vLLM", ["--tensor_parallel_size=4", "--tp=2", "--pp=2"], 4),
+        ("SGLang", ["--tp=4", "--dp=2", "--enable-dp-attention"], 4),
+        ("SGLang", ["--tp=4", "--dp=2", "--attn-dp-size=2"], 8),
+    ],
+)
+def test_effective_parallel_degrees_use_the_last_alias(backend, flags, expected):
+    assert importer.required_gpus(backend, flags) == expected
+
+
+@pytest.mark.parametrize(
+    "backend,params,strategy",
+    [
+        (
+            "SGLang",
+            ["--tp_size=4", "--dp_size=2", "--enable_dp_attention"],
+            "single_node_tp_dpa",
+        ),
+        (
+            "vLLM",
+            ["--tensor_parallel_size=4", "--enable_expert_parallel"],
+            "single_node_tp_ep",
+        ),
+    ],
+)
+def test_parallel_aliases_match_published_launch(profile, backend, params, strategy):
+    assert importer.required_gpus(backend, params) == 4
+    assert importer.maintained_strategy(backend, params)["strategy"] == strategy
+    tuning = '--custom_option={"key_name":"some_value"}'
+    entry = {
+        "backend": backend,
+        "hardware": ["h100"],
+        "gpu_count": 4,
+        "backend_parameters": [*params, tuning],
+    }
+    (variant,) = _build_profiles(profile, [entry]).variants
+    assert variant.strategy == strategy
+    assert variant.backend_parameters == [p.replace("_", "-") for p in params] + [
+        tuning
+    ]
+
+
+@pytest.mark.parametrize(
+    "backend,flag",
+    [("SGLang", "--enable_dp_attention=false"), ("vLLM", "--enable-expert-parallel=0")],
+)
+def test_parallel_switches_cannot_take_values(backend, flag):
+    with pytest.raises(ValueError, match="without a value"):
+        importer.MaintainedProfile(
+            backend=backend, hardware=["h100"], gpu_count=1, backend_parameters=[flag]
+        )
+
+
+def test_role_parallel_aliases_use_the_same_spelling_as_shared_flags(profile):
+    from gpustack.utils.model_instance_workers import sglang_parallelism
+
+    entry = _disaggregated(mode="sglang-mooncake")
+    entry.update(backend="SGLang", backend_parameters=["--tp_size=4"])
+    for role in entry["disaggregation"]["roles"]:
+        role.update(
+            gpu_count=4, backend_parameters=["--dp_size=2", "--enable_dp_attention"]
+        )
+    (variant,) = _build_profiles(profile, [entry]).variants
+    assert variant.backend_parameters == ["--tp-size=4"]
+    for role in variant.disaggregation.members:
+        assert role.backend_parameters == ["--dp-size=2", "--enable-dp-attention"]
+        args = variant.backend_parameters + role.backend_parameters
+        assert sglang_parallelism(args) == (2, 1, True)
+
+
+def test_shadowed_profile_still_requires_a_valid_role_set(profile):
+    entry = _disaggregated()
+    upstream = _build_profiles(profile, [entry]).variants[0].model_dump()
+    entry["disaggregation"]["roles"][1]["name"] = "prefill"
+    with pytest.raises(ValueError, match="one decode"):
+        _build_profiles(profile, [entry], [upstream])
+
+
+def test_aggregate_counts_and_nested_profile_schema(profile):
+    validator = Draft202012Validator(importer.profile_schema())
+    single = {"backend": "vLLM", "hardware": ["h100"]}
+    assert not validator.is_valid([single])
+    with pytest.raises(ValueError, match="gpu_count"):
+        _build_profiles(profile, [single])
+    with pytest.raises(ValueError, match="gpu_count"):
+        _build_profiles(
+            profile,
+            [
+                {
+                    **single,
+                    "gpu_count": 2,
+                    "worker_count": 2,
+                    "backend_parameters": ["--tensor-parallel-size=2"],
+                }
+            ],
+        )
+    pd = _disaggregated()
+    assert validator.is_valid([pd])
+    pd["disaggregation"]["roles"][0]["worker_selector"] = {}
+    assert not validator.is_valid([pd])
+
+
 def test_a_bare_profile_cannot_introduce_a_checkpoint(tmp_path, profile):
     with pytest.raises(ValueError, match="unknown checkpoint"):
         importer.add_maintained({"recipes": []}, tmp_path)
@@ -344,6 +796,12 @@ def test_a_bare_profile_cannot_introduce_a_checkpoint(tmp_path, profile):
     [
         {"gpu_count": 4},
         {"backend": "Other"},
+        {"contributor": "@someone"},
+        {"contributor": "org/repo"},
+        {"contribution_url": "https://example.org/pr/1"},
+        {"contributor": "example", "issue": 0},
+        {"contributor": "example", "contribution_url": "file:///report"},
+        {"contributor": "example", "contribution_url": "https://user@example.org"},
         {"backend_version": "latest"},
         {"backend_version": " "},
         {"backend_parameters": ["--port=8000"]},

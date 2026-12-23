@@ -9,9 +9,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from gpustack.schemas.gpu_filters import GPUFilters
 from gpustack.schemas.motor_artifacts import MotorRecipeImage
 
-_PLACEHOLDER_OCCURRENCE = re.compile(r"\{\{.*?\}\}")
-"""Any {{...}} run, valid or not — the validator's discovery pass."""
-
 _PLACEHOLDER = re.compile(
     r"^\{\{[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\}\}$"
 )
@@ -22,6 +19,21 @@ VLLM_NIXL_SIDE_CHANNEL_HOST became `ZMQError: No such device`). Rejecting the
 spaced form at load time is cheaper than debugging it on a worker."""
 
 
+def _iter_str_placeholders(text: str) -> Iterator[str]:
+    """Yield every non-overlapping single-line ``{{...}}`` span in O(n) time."""
+    for line in text.split("\n"):
+        pos = 0
+        while True:
+            start = line.find("{{", pos)
+            if start == -1:
+                break
+            end = line.find("}}", start + 2)
+            if end == -1:
+                break
+            yield line[start : end + 2]
+            pos = end + 2
+
+
 def iter_placeholders(value: Any) -> Iterator[str]:
     """Yield every {{...}} occurrence in a declaration subtree.
 
@@ -29,8 +41,7 @@ def iter_placeholders(value: Any) -> Iterator[str]:
     dicts), so the walk is structural rather than per-field.
     """
     if isinstance(value, str):
-        for match in _PLACEHOLDER_OCCURRENCE.finditer(value):
-            yield match.group(0)
+        yield from _iter_str_placeholders(value)
     elif isinstance(value, BaseModel):
         yield from iter_placeholders(value.model_dump())
     elif isinstance(value, dict):

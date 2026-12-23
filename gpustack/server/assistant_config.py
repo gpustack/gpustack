@@ -21,7 +21,6 @@ from sqlmodel import select
 
 from gpustack.routes import models as model_routes
 from gpustack.schemas.assistant import AssistantModelAction
-from gpustack.schemas.inference_backend import canonical_builtin_backend_name
 from gpustack.schemas.model_evaluations import PlacementPreview
 from gpustack.schemas.model_revisions import ModelRevision
 from gpustack.schemas.models import (
@@ -36,6 +35,7 @@ from gpustack.schemas.models import (
     RoleSpec,
     SourceEnum,
     SpeculativeAlgorithmEnum,
+    canonical_builtin_backend_name,
     role_effective_env,
 )
 from gpustack.server.assistant_stream import _project, _tool_error

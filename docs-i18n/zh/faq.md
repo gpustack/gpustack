@@ -28,7 +28,7 @@ GPUStack 支持由 NVIDIA、AMD、昇腾 NPU、海光 DCU、摩尔线程、天�
 
     相关文档：
 
-    **vLLM**：[分布式推理与服务](https://docs.vllm.ai/en/latest/serving/distributed_serving.html)
+    **vLLM**：[分布式推理与服务](https://docs.vllm.ai/en/latest/serving/parallelism_scaling/)
 
     **SGLang**：[多节点部署](https://docs.sglang.io/references/multi_node_deployment/multi_node_index.html)
 

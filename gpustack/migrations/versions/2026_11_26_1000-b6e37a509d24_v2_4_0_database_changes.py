@@ -133,7 +133,13 @@ from sqlalchemy.dialects import mysql, postgresql
 import sqlmodel
 
 import gpustack
-from gpustack.migrations.utils import column_exists, index_exists, table_exists
+from gpustack.migrations.utils import (
+    column_exists,
+    index_exists,
+    is_opengauss,
+    table_exists,
+)
+from gpustack.schemas.stmt import worker_after_drop_view_stmt_postgres
 import gpustack.utils.sql_enum as sql_enum
 
 revision: str = 'b6e37a509d24'
@@ -392,6 +398,8 @@ def upgrade() -> None:
     if table_exists('benchmarks') and not column_exists('benchmarks', 'env'):
         op.add_column('benchmarks', sa.Column('env', sa.JSON(), nullable=True))
     if table_exists('workers') and not column_exists('workers', 'gpu_device_configs'):
+        if is_opengauss(op.get_bind()):
+            op.execute(sa.text(worker_after_drop_view_stmt_postgres))
         op.add_column(
             'workers', sa.Column('gpu_device_configs', sa.JSON(), nullable=True)
         )
@@ -731,6 +739,8 @@ def downgrade() -> None:
     _downgrade_image_usage_columns()
 
     if table_exists('workers') and column_exists('workers', 'gpu_device_configs'):
+        if is_opengauss(op.get_bind()):
+            op.execute(sa.text(worker_after_drop_view_stmt_postgres))
         op.drop_column('workers', 'gpu_device_configs')
     # The plain number columns stay, where they are: they are what a build
     # of this release reads, and the grants were just written back as one.

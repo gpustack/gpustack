@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from gpustack.schemas.inference_backend import InferenceBackend
 from gpustack.schemas.model_evaluations import ModelEvaluationResult
 from gpustack.schemas.model_sets import ModelSet, ModelSetPublic, ModelSpec
 from gpustack.schemas.models import ModelSource, SourceEnum
@@ -235,23 +236,23 @@ async def test_a_local_copy_is_matched_by_fingerprint_and_its_quantization(
 async def test_a_checkpoint_is_offered_its_recipes_configurations_stored_alike(
     monkeypatch,
 ):
-    tuned = Recipe(
+    bf16 = Recipe(
         **{
             **RECIPE.model_dump(),
             "models": [
                 *RECIPE.model_dump()["models"],
-                {"repo_id": "org/New-8B-Tuned", "quantization_key": "none"},
+                {"repo_id": "org/New-8B-BF16", "quantization_key": "none"},
             ],
             "variants": [
                 *RECIPE.model_dump()["variants"],
-                variant("mine", repo="org/New-8B-Tuned", origin={"source": "custom"}),
+                variant("mine", repo="org/New-8B-BF16", origin={"source": "custom"}),
             ],
         }
     )
-    index = service.RecipeIndex.build([tuned])
+    index = service.RecipeIndex.build([bf16])
     monkeypatch.setattr(service, "load_recipe_index", AsyncMock(return_value=index))
     source = ModelSource(
-        source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/New-8B-Tuned"
+        source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/New-8B-BF16"
     )
 
     (match,) = (await service.identify(None, source, [])).matches
@@ -492,7 +493,7 @@ async def test_role_based_catalog_cards_keep_their_spec_deployment(monkeypatch, 
 
 
 @pytest.mark.parametrize("name", ["New-8B", "new-8b"])
-def test_a_custom_recipe_named_as_a_catalog_model_joins_its_card(name):
+def test_a_custom_recipe_cannot_join_different_weights_by_title(name):
     mine = Recipe(
         name=name,
         title="New-8B",
@@ -506,9 +507,215 @@ def test_a_custom_recipe_named_as_a_catalog_model_joins_its_card(name):
         [mine], [(model_set(), SourceTypeEnum.BUILTIN, "")]
     )
 
-    (rid,) = index.recipes
-    assert "mine" in [v.name for v in index.recipes[rid].variants]
-    assert rid in index.by_repo["org/new-8b-tuned"]
+    (rid,) = index.by_repo["org/new-8b-tuned"]
+    assert [v.name for v in index.recipes[rid].variants] == ["mine"]
+    assert rid != index.model_sets["New-8B"]
+    assert index.upstream_only == []
+
+
+@pytest.mark.parametrize("modelscope", [False, True])
+@pytest.mark.asyncio
+async def test_a_card_only_deploys_its_release_and_its_quantizations(
+    monkeypatch, modelscope
+):
+    old, new = "org/Flash-1017", "org/Flash-1214"
+    quant, other = "alt/Flash-1017-W4A8", "alt/Compressed"
+    repos = [old, new, quant, other]
+    mirrors = {repo: repo.replace("org/", "mirror/") for repo in repos}
+    bundled = Recipe(
+        name=old,
+        title="Flash-1017",
+        models=[
+            RecipeModel(
+                repo_id=repo,
+                fingerprint=FINGERPRINT,
+                base_repo_id=new if repo == other else None,
+            )
+            for repo in repos
+        ],
+        modelscope_ids=mirrors,
+        variants=[variant(repo, repo=repo) for repo in repos],
+    )
+    spec = (
+        dict(source="model_scope", model_scope_model_id=mirrors[new])
+        if modelscope
+        else dict(source="huggingface", huggingface_repo_id=new)
+    )
+    card = model_set("Flash-1214", specs=[spec])
+    index = service.RecipeIndex.build([bundled], [(card, SourceTypeEnum.BUILTIN, "")])
+    current = index.recipes["flash-1214"]
+    target = mirrors[new] if modelscope else new
+    assert {m.repo_id for m in current.models} == {target, other}
+    assert [v.repo_id for v in current.variants] == [target, other, target]
+    assert index.upstream_only == []
+    (rid,) = index.by_repo[old.lower()]
+    assert index.by_repo[mirrors[old].lower()] == [rid]
+    assert {
+        row.variant.name for row in service.variant_rows(index) if row.recipe_id == rid
+    } == {old, quant}
+    previous = index.recipes[rid]
+    assert service.render_variant(
+        previous, previous.variants[0], {}
+    ).model_source.model_source_key == (mirrors[old] if modelscope else old)
+
+    # A local fine-tune can reuse either release without switching weights.
+    monkeypatch.setattr(service, "load_recipe_index", AsyncMock(return_value=index))
+    monkeypatch.setattr(service, "read_model_file", AsyncMock(return_value=CONFIG))
+    model = ModelSource(source="local_path", local_path="/models/mine")
+    matches = (await service.identify(None, model, [])).matches
+    assert {match.recipe.id for match in matches} == {"flash-1214", rid}
+    for match in matches:
+        recipe = index.recipes[match.recipe.id]
+        candidate = service.find_variant(recipe, match.variants[0])
+        assert (
+            service.render_variant(recipe, candidate, {}, model=model).model_source
+            == model
+        )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_each_card_claims_its_exact_checkpoint_before_sibling_quantizations(reverse):
+    base = model_set()
+    fp8 = model_set(
+        "New-8B-FP8",
+        specs=[dict(source="huggingface", huggingface_repo_id="org/New-8B-FP8")],
+    )
+    voice = model_set(
+        "Voice",
+        specs=[dict(source="huggingface", huggingface_repo_id="org/New-8B-Voice")],
+    )
+    cards = [base, fp8, voice]
+    recipe = RECIPE.model_copy(deep=True)
+    recipe.variants.append(RecipeVariant(**variant("voice", repo="org/New-8B-Voice")))
+    if reverse:
+        cards.reverse()
+    index = service.RecipeIndex.build(
+        [recipe], [(card, SourceTypeEnum.BUILTIN, "") for card in cards]
+    )
+    assert set(index.recipes) == {"new-8b", "new-8b-fp8", "voice"}
+    for card in cards:
+        repo = card.specs[0].model_source_key
+        rid = index.model_sets[card.name]
+        assert index.by_repo[repo.lower()] == [rid]
+        assert len(index.recipes[rid].variants) > 1
+        assert {v.repo_id for v in index.recipes[rid].variants} == {repo}
+
+
+def test_a_card_only_naming_fp8_can_offer_other_formats_of_the_same_weights():
+    spec = dict(source="huggingface", huggingface_repo_id="org/New-8B-FP8")
+    card = model_set(specs=[spec])
+    index = service.RecipeIndex.build([RECIPE], [(card, SourceTypeEnum.BUILTIN, "")])
+    (recipe,) = index.recipes.values()
+    assert len(recipe.variants) == len(RECIPE.variants) + 1
+
+
+def test_deployable_card_weights_precede_a_better_hardware_match():
+    exact = RecipeVariant(**variant("exact"))
+    quant = RecipeVariant(
+        **variant("quant", repo="org/New-8B-FP8", origin={"source": "custom"})
+    )
+    repos = {"org/new-8b"}
+    assert (
+        service.preference(exact, RecipeFitEnum.COMPATIBLE, repos)
+        < service.preference(quant, RecipeFitEnum.MATCHED, repos)
+        < service.preference(exact, RecipeFitEnum.INCOMPATIBLE, repos)
+    )
+
+
+def test_a_separate_document_for_a_split_checkpoint_keeps_both_profiles():
+    extra = "org/Other-1B"
+    bundle = RECIPE.model_copy(deep=True)
+    bundle.variants.append(RecipeVariant(**variant("extra", repo=extra)))
+    index = service.RecipeIndex.build(
+        [bundle, OTHER], [(model_set(), SourceTypeEnum.BUILTIN, "")]
+    )
+    (rid,) = index.by_repo[extra.lower()]
+    assert index.upstream_only == [rid]
+    assert {v.name for v in index.recipes[rid].variants} == {
+        "extra",
+        *(v.name for v in OTHER.variants),
+    }
+    assert len(OTHER.variants) == 1
+
+
+@pytest.mark.parametrize("standalone", [False, True])
+def test_split_modelscope_quantization_uses_the_original_checkpoint_name(standalone):
+    repo = "org/Other-1B"
+    quant = repo + "-FP8"
+    mirrors = {"org/New-8B": "ms/New", repo: "ms/Other", quant: "ms/Quant"}
+    bundle = Recipe(
+        name="org/New-8B",
+        title="New-8B",
+        modelscope_ids=mirrors,
+        variants=[
+            variant("main"),
+            variant("fp8", repo=quant),
+            variant("base", repo=repo),
+        ],
+    )
+    recipes = [bundle]
+    if standalone:
+        recipes.append(OTHER.model_copy(update={"modelscope_ids": mirrors}))
+    card = model_set(specs=[dict(source="model_scope", model_scope_model_id="ms/New")])
+    index = service.RecipeIndex.build(recipes, [(card, SourceTypeEnum.BUILTIN, "")])
+    (rid,) = index.by_repo["ms/other"]
+    assert rid == service.recipe_id(repo)
+    assert index.by_repo["ms/quant"] == [rid]
+    assert index.recipes[rid].title == "Other-1B"
+    assert [v.repo_id for v in index.recipes[rid].variants] == (
+        ["ms/Quant", "ms/Other"] + (["ms/Other"] if standalone else [])
+    )
+
+
+def test_quantized_intermediate_resolves_to_the_card_but_cycles_stay_separate():
+    base, bf16, quant = "org/New-8B", "org/New-8B-BF16", "alt/Compressed"
+    recipe = Recipe(
+        name=base,
+        title="New",
+        models=[
+            RecipeModel(repo_id=base),
+            RecipeModel(repo_id=bf16),
+            RecipeModel(repo_id=quant, base_repo_id=bf16),
+        ],
+        variants=[
+            variant("base"),
+            variant("bf16", repo=bf16),
+            variant("quant", repo=quant),
+        ],
+    )
+    catalog = [(model_set(), SourceTypeEnum.BUILTIN, "")]
+    index = service.RecipeIndex.build([recipe], catalog)
+    assert index.by_repo[quant.lower()] == ["new-8b"]
+    recipe.models[0].base_repo_id = bf16
+    index = service.RecipeIndex.build([recipe], catalog)
+    assert index.by_repo[base.lower()] == ["new-8b"]
+    assert index.by_repo[bf16.lower()] == [service.recipe_id(bf16)]
+    assert index.by_repo[quant.lower()] == [service.recipe_id(quant)]
+
+
+def test_split_documents_with_repeated_variant_names_render_distinct_settings():
+    shared = "org/Shared"
+    recipes = [
+        Recipe(
+            name=f"org/{n}",
+            title=str(n),
+            variants=[
+                variant("primary", repo=f"org/{n}"),
+                variant("default", repo=shared, backend_parameters=[f"--tp={n}"]),
+            ],
+        )
+        for n in range(1, 4)
+    ]
+    index = service.RecipeIndex.build(recipes)
+    (rid,) = index.by_repo[shared.lower()]
+    recipe = index.recipes[rid]
+    assert len({v.name for v in recipe.variants}) == 3
+    for v in recipe.variants:
+        selected = service.find_variant(recipe, v.name)
+        assert (
+            service.render_variant(recipe, selected, {}).backend_parameters
+            == v.backend_parameters
+        )
 
 
 def test_duplicate_catalog_id_cannot_consume_another_recipe(caplog):
@@ -1023,6 +1230,29 @@ def test_the_highest_available_version_the_variant_admits_is_chosen(
 ):
     available = {"0.29.0", "0.31.0", "0.33.0", "not-a-version"}
     assert service.resolve_version(specifier, available) == expected
+
+
+def test_recipe_versions_match_declared_frameworks():
+    backend = InferenceBackend.model_validate(
+        {
+            "backend_name": "vendor-custom",
+            "version_configs": {
+                "v1-custom": {"custom_framework": " CUDA "},
+                "v2-custom": {"built_in_frameworks": ["RoCm", "CuDa"]},
+                "v3-custom": {"built_in_frameworks": [" CPU "]},
+                "v4-custom": {"custom_framework": "rocm"},
+                "v5-custom": {},
+            },
+        }
+    )
+    backends = service.BackendCatalog([backend], runners(("cuda", "vllm", "0.31.0")))
+
+    assert backends.versions(backend.backend_name, [gpu()]) == {
+        "v1-custom",
+        "v2-custom",
+        "v3-custom",
+    }
+    assert backends.versions(backend.backend_name, []) == {"v3-custom"}
 
 
 def test_versions_are_read_for_the_cards_the_variant_runs_on():
@@ -1620,6 +1850,57 @@ def test_pd_vram_counts_each_replica_and_its_own_cards():
     assert result.fit == RecipeFitEnum.INCOMPATIBLE
     assert result.required_vram_gb == 1800
     assert result.available_vram_gb == 1200
+
+
+def test_epd_does_not_budget_a_full_language_model_for_the_encoder():
+    epd = disaggregated_variant(hardware=None, vram_gb=10000)
+    epd.disaggregation.topology = "epd"
+    epd.disaggregation.roles.append(RecipeRole(name="encoder", replicas=2))
+    workers = [linux_nvidia_26_H200_141gx8() for _ in range(4)]
+    result = service.static_fit(epd, workers, CUDA_VERSIONS)
+    assert result.required_vram_gb == 20000
+
+
+@pytest.mark.parametrize("declare_hardware", [True, False])
+def test_epd_encoder_cards_cannot_satisfy_checkpoint_memory(declare_hardware):
+    epd = disaggregated_variant(vram_gb=100)
+    epd.disaggregation.topology = "epd"
+    epd.disaggregation.roles.append(RecipeRole(name="encoder", replicas=2))
+    for role in epd.disaggregation.members:
+        role.gpu_count = 4
+    if declare_hardware:
+        epd.hardware.worker_count = epd.hardware.gpu_count = 4
+    else:
+        epd.hardware = None
+    workers = [linux_nvidia_26_H200_141gx8() for _ in range(4)]
+    for worker in workers:
+        worker.status.gpu_devices = worker.status.gpu_devices[:4]
+        for gpu in worker.status.gpu_devices:
+            gpu.memory.total = 16 * 1024**3
+    assert service.static_fit(epd, workers[:3], CUDA_VERSIONS).required_workers == 4
+    result = service.static_fit(epd, workers, CUDA_VERSIONS)
+    assert result.fit == RecipeFitEnum.INCOMPATIBLE
+    assert result.required_vram_gb == 200
+    assert result.available_vram_gb == 128
+    assert "largest 2 workers" in result.messages[0]
+
+
+@pytest.mark.parametrize("workers,encoders", [(1, 1), (2, 5)])
+def test_epd_shared_workers_reserve_encoder_cards_for_the_vision_tower(
+    workers, encoders
+):
+    epd = disaggregated_variant(vram_gb=500)
+    epd.disaggregation.topology = "epd"
+    epd.disaggregation.roles.append(RecipeRole(name="encoder", gpu_count=2))
+    for role in epd.disaggregation.members[:2]:
+        role.gpu_count = 3
+    epd.hardware.worker_count = workers
+    epd.disaggregation.members[-1].replicas = encoders
+    worker = linux_nvidia_26_H200_141gx8()
+    for gpu in worker.status.gpu_devices:
+        gpu.memory.total = 100 * 1024**3
+    result = service.static_fit(epd, [worker] * workers, CUDA_VERSIONS)
+    assert result.available_vram_gb == 600
 
 
 def catalog_spec_variant(**spec):
@@ -2254,7 +2535,7 @@ def test_a_configuration_for_any_model_deploys_the_forms_model():
 @pytest.mark.parametrize(
     "filters, expected",
     [
-        ({}, ["team:h200:throughput", "vllm:default:h200:single_node_tp"]),
+        ({}, ["team:h200:throughput", *[v.name for v in RECIPE.variants]]),
         ({"source": "generic"}, ["team:h200:throughput"]),
         ({"source": "custom"}, ["team:h200:throughput"]),
         ({"source": "platform"}, [v.name for v in RECIPE.variants]),
@@ -2269,10 +2550,59 @@ def test_every_configuration_is_listed_flat_and_filtered(filters, expected):
 
     rows = service.variant_rows(index, **filters)
 
-    # Those for any model come first.
-    assert [r.variant.name for r in rows][: len(expected)] == expected
-    if filters:
-        assert len(rows) == len(expected)
+    assert [r.variant.name for r in rows] == expected
+
+
+def test_custom_configurations_mix_model_scopes_ahead_of_catalogs():
+    recipe = RECIPE.model_copy(deep=True)
+    for name in ["Zeta", "Alpha"]:
+        recipe.variants.append(
+            RecipeVariant(**variant(name, origin={"source": "custom"}))
+        )
+    index = service.RecipeIndex.build([recipe, GENERIC])
+
+    assert [r.variant.name for r in service.variant_rows(index)] == [
+        "Alpha",
+        "team:h200:throughput",
+        "Zeta",
+        *[v.name for v in RECIPE.variants],
+    ]
+
+
+@pytest.mark.parametrize(
+    "filters, expected",
+    [
+        ({"source": "gpustack"}, ["maintained", "builtin"]),
+        ({"source": "vllm"}, ["vllm", "omni"]),
+        ({"source": "sglang"}, ["sglang"]),
+        ({"source": "community"}, ["anonymous", "credited"]),
+        ({"source": "vllm", "origin": "vllm-omni"}, ["omni"]),
+        ({"origin": "gpustack-recipes"}, ["maintained"]),
+        ({"origin": "community"}, ["anonymous", "credited"]),
+        ({"origin": "custom"}, ["specific", "team:h200:throughput"]),
+        ({"origin": "custom-catalog"}, ["catalog"]),
+        ({"origin": "custom", "source": "generic"}, ["team:h200:throughput"]),
+        ({"source": "custom"}, ["specific", "team:h200:throughput", "catalog"]),
+    ],
+)
+def test_source_groups_and_exact_origins_filter_the_listing(filters, expected):
+    recipe = RECIPE.model_copy(deep=True)
+    recipe.variants = [
+        RecipeVariant(**variant(name, origin=origin))
+        for name, origin in [
+            ("maintained", {"source": "gpustack-recipes"}),
+            ("builtin", {"source": "gpustack-catalog"}),
+            ("vllm", {"source": "vllm-recipes"}),
+            ("omni", {"source": "vllm-omni"}),
+            ("sglang", {"source": "sgl-cookbook"}),
+            ("anonymous", {"source": "gpustack-recipes", "community": True}),
+            ("credited", {"source": "gpustack-recipes", "contributor": "tester"}),
+            ("catalog", {"source": "custom-catalog"}),
+            ("specific", {"source": "custom"}),
+        ]
+    ]
+    index = service.RecipeIndex.build([recipe, GENERIC])
+    assert [r.variant.name for r in service.variant_rows(index, **filters)] == expected
 
 
 def row(title, model="New-8B", version=None, source="vllm-recipes", generic=False):
@@ -2292,6 +2622,32 @@ def row(title, model="New-8B", version=None, source="vllm-recipes", generic=Fals
     )
 
 
+def test_source_sort_keeps_each_display_group_together_in_listing_order():
+    community = row("community", source="gpustack-recipes")
+    community.variant.origin.community = True
+    rows = [
+        row("omni", source="vllm-omni"),
+        row("maintained", source="gpustack-recipes"),
+        row("catalog", source="custom-catalog"),
+        row("vllm", source="vllm-recipes"),
+        row("builtin", source="gpustack-catalog"),
+        row("custom", source="custom"),
+        community,
+        row("sglang", source="sgl-cookbook"),
+    ]
+    ordered = service.sort_variant_rows(rows, [("source", "asc")])
+    assert [r.variant.name for r in ordered] == [
+        "community",
+        "catalog",
+        "custom",
+        "maintained",
+        "builtin",
+        "sglang",
+        "omni",
+        "vllm",
+    ]
+
+
 SORTABLE_ROWS = [
     row("b", version=">=0.10.0", source="sgl-cookbook"),
     row("A", model="Zeta", version="==0.9.2"),
@@ -2306,8 +2662,7 @@ SORTABLE_ROWS = [
         (None, ["b", "A", "c", "d"]),
         ("title", ["A", "b", "c", "d"]),
         ("-title", ["d", "c", "b", "A"]),
-        # One for any model ahead of every model's name.
-        ("model", ["c", "d", "b", "A"]),
+        ("model", ["d", "c", "b", "A"]),
         # By version, any version first; alike, as listed.
         ("backend_version", ["c", "A", "b", "d"]),
         ("-backend_version", ["d", "b", "A", "c"]),
@@ -2515,3 +2870,47 @@ def test_detail_and_render_use_the_same_cluster_owner(monkeypatch, org):
         client.post(path + "/evaluate", json={"source": "model_scope"}).status_code
         == 422
     )
+
+
+@pytest.mark.parametrize(
+    "backend,params",
+    [
+        (
+            "vLLM",
+            [
+                "--speculative-config",
+                '{"method":"mtp"}',
+                "--speculative-config.num_speculative_tokens=3",
+            ],
+        ),
+        ("vLLM", ["  --speculative_config", '{"method":"mtp"}']),
+        ("SGLang", ["--speculative-algorithm=EAGLE", "  --speculative-num-steps", "3"]),
+    ],
+)
+def test_encoder_omits_speculative_settings_shared_by_prefill_and_decode(
+    backend, params
+):
+    variant = disaggregated_variant(
+        backend=backend,
+        default_features=[],
+        backend_parameters=["--tp", "2", *params, "--seed=1"],
+        hardware=None,
+    )
+    pd = variant.disaggregation
+    pd.mode = "vllm-nixl" if backend == "vLLM" else "sglang-nixl"
+    pd.topology = "epd"
+    pd.roles.insert(0, RecipeRole(name="encoder", gpu_count=2))
+    assert service._worker_requirements(variant) == [(8, 2), (2, 3)]
+    rendered = service.render_variant(RECIPE, variant, {})
+    encoder, prefill, decode, router = rendered.fields["roles"]
+    assert encoder["backend_parameters"] == ["--tp", "2", "--seed=1"]
+    assert (
+        encoder["speculative_config"]
+        == encoder["extended_kv_cache"]
+        == {"enabled": False}
+    )
+    assert (
+        prefill["speculative_config"]["enabled"]
+        and decode["speculative_config"]["enabled"]
+    )
+    assert router == {"name": "router", "replicas": 1}

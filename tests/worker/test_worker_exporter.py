@@ -6,9 +6,12 @@ from prometheus_client import CollectorRegistry, generate_latest
 from prometheus_client.core import GaugeMetricFamily
 import pytest
 
+from gpustack.api.exceptions import ServiceUnavailableException
+from gpustack.policies.base import Allocated
 from gpustack.utils.task import run_periodically
 from gpustack.worker import exporter as exporter_module
 from gpustack.worker.exporter import MetricExporter
+from tests.utils.model import new_model_instance
 
 
 def _exporter(cache=None):
@@ -86,6 +89,113 @@ def test_worker_metric_families_use_the_gpustack_prefix():
     gpu_info = families["gpustack:worker_node_gpu"]
     assert [s.name for s in gpu_info.samples] == ["gpustack:worker_node_gpu_info"]
     assert gpu_info.samples[0].labels["gpu_name"] == "NVIDIA A100"
+
+
+def _status_with_gpu():
+    gpu = SimpleNamespace(
+        index=0,
+        name="NVIDIA A100",
+        core=None,
+        temperature=None,
+        power=None,
+        power_used=None,
+        memory=SimpleNamespace(total=1000, used=400),
+    )
+    return SimpleNamespace(
+        os=None,
+        kernel=None,
+        uptime=None,
+        cpu=SimpleNamespace(total=8, utilization_rate=20),
+        memory=SimpleNamespace(total=10000, used=2000),
+        gpu_devices=[gpu],
+        filesystem=None,
+    )
+
+
+def test_allocated_gpu_memory_is_exported_when_lookup_completes():
+    instance = new_model_instance(
+        1,
+        "instance",
+        1,
+        worker_id=1,
+        gpu_indexes=[0],
+        computed_resource_claim=Allocated(ram=0, vram={0: 512}),
+    )
+    http_list = MagicMock(side_effect=AssertionError("HTTP fallback"))
+    clientset = SimpleNamespace(
+        model_instances=SimpleNamespace(
+            list_cached=lambda: SimpleNamespace(items=[instance]),
+            list=http_list,
+        )
+    )
+    exporter = MetricExporter(
+        cfg=SimpleNamespace(worker_metrics_port=10151, disable_openapi_docs=False),
+        collector=SimpleNamespace(
+            timed_collect=lambda clientset=None: SimpleNamespace(
+                status=_status_with_gpu()
+            )
+        ),
+        worker_name_getter=lambda: "w",
+        worker_ip_getter=lambda: "10.0.0.1",
+        worker_id_getter=lambda: 1,
+        clientset_getter=lambda: clientset,
+    )
+
+    families = {m.name: m for m in exporter.collect_worker_metrics()}
+
+    allocated = families["gpustack:worker_node_gram_allocated_bytes"]
+    assert [s.value for s in allocated.samples] == [512]
+    http_list.assert_not_called()
+
+
+def test_unsynchronized_cache_omits_allocated_without_http_fallback():
+    instance = new_model_instance(
+        1,
+        "instance",
+        1,
+        worker_id=1,
+        gpu_indexes=[0],
+        computed_resource_claim=Allocated(ram=0, vram={0: 512}),
+    )
+    synced = [False]
+    http_list = MagicMock(side_effect=AssertionError("HTTP fallback"))
+
+    def list_cached():
+        if not synced[0]:
+            raise ServiceUnavailableException(
+                message="ModelInstance cache is not synchronized"
+            )
+        return SimpleNamespace(items=[instance])
+
+    clientset = SimpleNamespace(
+        model_instances=SimpleNamespace(list_cached=list_cached, list=http_list)
+    )
+    exporter = MetricExporter(
+        cfg=SimpleNamespace(worker_metrics_port=10151, disable_openapi_docs=False),
+        collector=SimpleNamespace(
+            timed_collect=lambda clientset=None: SimpleNamespace(
+                status=_status_with_gpu()
+            )
+        ),
+        worker_name_getter=lambda: "w",
+        worker_ip_getter=lambda: "10.0.0.1",
+        worker_id_getter=lambda: 1,
+        clientset_getter=lambda: clientset,
+    )
+
+    unavailable = {m.name: m for m in exporter.collect_worker_metrics()}
+
+    assert unavailable["gpustack:worker_node_cpu_cores"].samples[0].value == 8
+    assert unavailable["gpustack:worker_node_gram_used_bytes"].samples[0].value == 400
+    assert not unavailable["gpustack:worker_node_gram_allocated_bytes"].samples
+
+    synced[0] = True
+    recovered = {m.name: m for m in exporter.collect_worker_metrics()}
+
+    assert [
+        s.value for s in recovered["gpustack:worker_node_gram_allocated_bytes"].samples
+    ] == [512]
+    http_list.assert_not_called()
 
 
 @pytest.fixture

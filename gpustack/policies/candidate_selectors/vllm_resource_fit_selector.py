@@ -57,12 +57,16 @@ from gpustack.schemas.workers import GPUDevicesStatus, Worker
 from gpustack.config import Config
 from gpustack.utils.command import (
     find_bool_parameter,
+    find_last_parameter,
     find_parameter,
+)
+from gpustack.utils.context_length import (
+    vllm_placement_arguments,
+    vllm_placement_parallelism,
 )
 from gpustack.utils.unit import byte_to_gib
 from gpustack.validation.pd.roles import validate_managed_pd_topology
 from gpustack.utils.vllm_topology import (
-    parse_user_parallelism,
     validate_multinode_topology,
     vllm_lb_mode,
     managed_lb_parallelism,
@@ -165,7 +169,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
     def get_world_size_from_backend_parameters(
         model: Model,
     ) -> Tuple[Optional[int], Optional[List[str]]]:
-        parallelism = parse_user_parallelism(model.backend_parameters, last_wins=True)
+        parallelism = vllm_placement_parallelism(model)
         tp = parallelism.tp
         pp = parallelism.pp
         dp = parallelism.dp
@@ -211,11 +215,18 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             self._gpu_memory_utilization = 0
 
         self._gpu_memory_utilization_parameter_name = "gpu-memory-utilization"
-        gmu = find_parameter(
-            model.backend_parameters, [self._gpu_memory_utilization_parameter_name]
+        gmu = find_last_parameter(
+            vllm_placement_arguments(model),
+            [self._gpu_memory_utilization_parameter_name],
+            tokenized=True,
         )
         if gmu:
-            self._gpu_memory_utilization = float(gmu)
+            try:
+                self._gpu_memory_utilization = float(gmu)
+            except ValueError:
+                raise ValueError(
+                    "Invalid vLLM --gpu-memory-utilization value."
+                ) from None
 
     def _disable_gpu_memory_utilization(self) -> bool:
         """
@@ -530,7 +541,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         PCP replicas retain independent TP-sharded tables; when PCP spans nodes,
         count only the replicas that can reside on each worker.
         """
-        user = parse_user_parallelism(self._model.backend_parameters, last_wins=True)
+        user = vllm_placement_parallelism(self._model)
         pcp = user.pcp or 1
         if pcp == 1:
             return [1] * len(gpu_per_node)
@@ -575,7 +586,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         try:
             validate_multinode_topology(
                 gpu_per_node,
-                parse_user_parallelism(self._model.backend_parameters, last_wins=True),
+                vllm_placement_parallelism(self._model),
             )
         except ValueError as e:
             logger.debug("Skipping automatic GPU allocation %s: %s", gpu_per_node, e)
@@ -1199,7 +1210,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             )
 
     def _validate_arguments(self):
-        tp = parse_user_parallelism(self._model.backend_parameters, last_wins=True).tp
+        tp = vllm_placement_parallelism(self._model).tp
         msg = self._check_tp_size_divisibility(tp)
         if msg and not self._validation.warn(msg):
             raise EngineCompatibilityError(
@@ -1218,7 +1229,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         deployment metadata is known; here we only catch contradictions
         detectable from backend_parameters alone.
         """
-        user = parse_user_parallelism(self._model.backend_parameters, last_wins=True)
+        user = vllm_placement_parallelism(self._model)
         dp, dpl = user.dp, user.dpl
 
         # Positivity of dp/dpl is already enforced at construction time by
@@ -1322,7 +1333,7 @@ def _create_candidate(
             else:
                 validate_multinode_topology(
                     gpu_per_node,
-                    parse_user_parallelism(model.backend_parameters, last_wins=True),
+                    vllm_placement_parallelism(model),
                 )
     except ValueError as e:
         log_selector_info(

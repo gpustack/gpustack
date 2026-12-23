@@ -122,6 +122,7 @@ from gpustack.schemas.models import (
     ModelInstanceWorkloadStateEnum,
     validate_workload_manifest,
     ModelInstanceStateEnum,
+    frozen_backend_family,
     get_backend,
     DistributedServerCoordinateModeEnum,
     ModelInstanceSubordinateWorker,
@@ -155,7 +156,7 @@ from gpustack.utils.model_ports import model_port_requests, port_accelerator_cou
 from gpustack.worker.pd_injection import band_specs_for
 from gpustack.server.bus import Event, EventType
 from gpustack.worker.inference_backend_manager import InferenceBackendManager
-from gpustack.utils.inference_backend import backend_family_from_definition
+from gpustack.utils.inference_backend import backend_family_for_launch
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +179,8 @@ _MANAGED_DIAGNOSTIC_SIGNATURES = (
     "no memory left for kv cache",
     "bus error",
     "no space left on device",
+    "ascend host memory shm exhausted",
+    "ascend host memory registration failed",
 )
 
 # Member states in which this worker has not launched its follower yet.
@@ -4962,9 +4965,7 @@ class ServeManager(ContainerLogPersister):
                 return
             model, inference_backend = self._get_launch_model(mi)
             backend = get_backend(model)
-            launcher = backend_family_from_definition(
-                backend, inference_backend, role=mi.role
-            )
+            launcher = backend_family_for_launch(model, inference_backend, role=mi.role)
 
             if managed:
                 if not self._managed_launcher_available(
@@ -6246,13 +6247,20 @@ class ServeManager(ContainerLogPersister):
         independent = not is_built_in_backend(backend)
         if not include_built_in and not independent:
             return None
-        return self._inference_backend_manager.get_backend_by_name(
+        definition = self._inference_backend_manager.get_backend_by_name(
             backend, model.owner_principal_id
         )
+        if (
+            definition is None
+            and (family := frozen_backend_family(model))
+            and model.image_name
+        ):
+            return InferenceBackend(backend_name=backend, backend_family=family)
+        return definition
 
     def _get_engine_family(self, mi: ModelInstance, model: Model) -> str:
-        return backend_family_from_definition(
-            get_backend(model), self._get_engine_backend(mi, model), role=mi.role
+        return backend_family_for_launch(
+            model, self._get_engine_backend(mi, model), role=mi.role
         )
 
     def _is_provisioning(self, mi: ModelInstance) -> bool:

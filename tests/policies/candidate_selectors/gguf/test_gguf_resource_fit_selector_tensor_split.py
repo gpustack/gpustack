@@ -441,8 +441,22 @@ async def test_tensor_split_estimated_once_for_partial_offloading(config):
     assert candidates[0].computed_resource_claim.offload_layers == 40
 
 
+@pytest.mark.parametrize(
+    "backend_parameters",
+    [
+        ["--tensor-split=1,3,2"],
+        ["--tensor-split 1/3/2"],
+        ["-ts", "1/3,2"],
+        ["--tensor-split", "1//3,2/"],
+        ["--tensor-split 3,2,1 -ts 1,3,2"],
+        ["-ts=3,2,1", "--tensor-split=1/3/2"],
+        ["--tensor-split=3/2/1", "--tensor_split=1,3,2"],
+    ],
+)
 @pytest.mark.asyncio
-async def test_tensor_split_estimator_receives_user_order_weights(config):
+async def test_tensor_split_estimator_receives_user_order_weights(
+    config, backend_parameters
+):
     """
     The estimator receives the user's weights in the user's order, scaled by
     their largest value, so its per-GPU claims line up with the positional
@@ -462,7 +476,8 @@ async def test_tensor_split_estimator_receives_user_order_weights(config):
         [worker],
         mis,
         claim,
-        **_model_backend_parameters("1,3,2"),
+        backend_parameters=backend_parameters,
+        cpu_offloading=False,
     )
 
     assert received_splits == [[1 / 3, 1.0, 2 / 3]]
@@ -565,8 +580,17 @@ def test_multi_worker_candidates_skipped_when_tensor_split_is_set():
     assert any("--tensor-split" in message for message in messages)
 
 
+@pytest.mark.parametrize(
+    "backend_parameters",
+    [
+        ["--tensor-split=1,oops,2"],
+        ["--tensor-split=1,3", "-ts 1/oops/2"],
+    ],
+)
 @pytest.mark.asyncio
-async def test_tensor_split_malformed_weights_schedule_normally(config):
+async def test_tensor_split_malformed_weights_schedule_normally(
+    config, backend_parameters
+):
     """
     A malformed --tensor-split value is ignored and the model schedules
     normally, including the single GPU path the parameter would skip.
@@ -581,7 +605,8 @@ async def test_tensor_split_malformed_weights_schedule_normally(config):
         [worker],
         mis,
         claim,
-        **_model_backend_parameters("1,oops,2"),
+        backend_parameters=backend_parameters,
+        cpu_offloading=False,
     )
 
     expected_candidates = [

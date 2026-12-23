@@ -51,6 +51,7 @@ from gpustack.schemas.runner_source import (
 )
 from gpustack.schemas.models import (
     member_worker_ids,
+    frozen_backend_family,
     get_backend,
     role_container_resources,
     role_takes_no_accelerator,
@@ -74,7 +75,9 @@ from gpustack.server.bus import Event
 from gpustack.utils.command import (
     build_pypi_packages_install_script,
     flatten_to_argv,
+    format_backend_parameters,
     is_parameter_key,
+    trust_remote_code_enabled,
 )
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
@@ -87,7 +90,12 @@ from gpustack.utils.model_instance_workers import (
     model_instance_legacy_stop,
 )
 from gpustack.utils.config import apply_registry_override_to_image
-from gpustack.utils.envs import filter_env_vars
+from gpustack.utils.envs import filter_env_vars, launch_added_env
+from gpustack.utils.redaction import (
+    credential_env_values,
+    mask_env_values,
+    redact_parameters,
+)
 from gpustack.utils.template import deployment_variables, render, render_values
 from gpustack.utils.hub import get_pretrained_config
 from gpustack.utils.context_length import distributed_ray_or_sglang_parallelism
@@ -102,7 +110,7 @@ from gpustack.utils.unit import BYTES_TO_GIB, BYTES_TO_MIB, byte_to_gib
 from gpustack.utils import platform
 from gpustack.observability.trace_proxy import configure_engine_trace_proxy_env
 from gpustack.utils.version import pick_runtime_version
-from gpustack.utils.inference_backend import backend_family_from_definition
+from gpustack.utils.inference_backend import backend_family_for_launch
 from gpustack.utils.runtime import transform_workload_plan
 from gpustack.validation.pd.effective import NIXL_DEVICE_ENV, suppressed_environment
 from gpustack.worker.log_export import pod_log_labels
@@ -359,6 +367,7 @@ class InferenceServer(ABC):
 
             if self._model_instance.worker_id == worker_id:
                 try:
+                    self._model_config_snapshot.injected_trust_remote_code = False
                     self._model_config_snapshot.launch_identity = (
                         ModelInstanceLaunchIdentity(
                             instance_id=self._model_instance.id,
@@ -509,9 +518,8 @@ class InferenceServer(ABC):
         # `{data_dir}` substitution, which they would miss the other way
         # round.
         model = role_effective_model(model, self._model_instance.role)
-        backend = get_backend(model)
-        self._backend_family = backend_family_from_definition(
-            backend, definition, role=self._model_instance.role
+        self._backend_family = backend_family_for_launch(
+            model, definition, role=self._model_instance.role
         )
         if needs_recovery_launch_check(
             self._model_instance, self._model_spec, backend_family=self._backend_family
@@ -1225,13 +1233,19 @@ class InferenceServer(ABC):
 
     def _uses_backend_family(self) -> bool:
         """Check whether this engine is using an independent backend definition."""
+        name = getattr(self._model, "backend", None)
+        if frozen_backend_family(self._model):
+            return True
         definition = getattr(self, "inference_backend", None)
         return bool(
             getattr(definition, "backend_family", None)
-            and definition.backend_name == getattr(self._model, "backend", None)
+            and definition.backend_name == name
         )
 
     def _family_backend_env(self) -> Dict[str, str]:
+        # A bound plan has already applied version defaults and role suppressions.
+        if getattr(getattr(self, "_model_spec", None), "_frozen_pd_mode", None):
+            return {}
         if not self._uses_backend_family():
             return {}
         definition = self.inference_backend
@@ -1251,6 +1265,9 @@ class InferenceServer(ABC):
         env = {}
         if not runtime_envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT:
             env = filter_env_vars(os.environ)
+        # What the launch was given, kept so the variables it adds itself can
+        # be told apart and reported (`_record_injected_env`).
+        self._inherited_launch_env = dict(env)
 
         pd_injection = self._pd_injection()
         model_env = self._model_env_for_launch(pd_injection)
@@ -1268,6 +1285,8 @@ class InferenceServer(ABC):
                 )
             env.update(pd_injection.env)
 
+        variables = None
+        rendered = {}
         if model_env:
             # Render the *values*. This is the point of gpustack.utils.template
             # existing at all: `replace_command_param` is gated on a version
@@ -1278,7 +1297,11 @@ class InferenceServer(ABC):
             variables = self._template_variables()
             if pd_injection:
                 variables.update(pd_injection.variables)
-            env.update(render_values(model_env, variables))
+            rendered = render_values(model_env, variables)
+            env.update(rendered)
+        self._configured_launch_env = self._configured_env_as_rendered(
+            rendered, variables, pd_injection
+        )
 
         # Skip the container toolkit's NVIDIA_REQUIRE_CUDA check so a newer-minor
         # image starts on an older host driver. setdefault keeps user overrides.
@@ -1286,6 +1309,45 @@ class InferenceServer(ABC):
             env.setdefault("NVIDIA_DISABLE_REQUIRE", "1")
 
         return env
+
+    def _configured_env_as_rendered(
+        self,
+        rendered: Dict[str, str],
+        variables: Optional[Dict[str, object]],
+        pd_injection: Optional[PDInjection],
+    ) -> Dict[str, str]:
+        """
+        The user's own variables with their values as rendered for this launch.
+
+        The launch renders `model_env`, which leaves out the variables a
+        built-in connector resolves itself (`_model_env_for_launch`); those are
+        rendered here on their own, so the record still knows the user set them.
+        Only the launch record reads the result, so a value that fails to render
+        is kept as written rather than failing the launch.
+
+        Args:
+            rendered: The launch's rendered `model_env`.
+            variables: The template variables it was rendered with, if any.
+            pd_injection: This member's PD injection, for its variables.
+
+        Returns:
+            The user's variables and their rendered values.
+        """
+        configured = self._model.env or {}
+        result = {key: rendered[key] for key in configured if key in rendered}
+        unrendered = {
+            key: value for key, value in configured.items() if key not in rendered
+        }
+        if unrendered:
+            try:
+                if variables is None:
+                    variables = self._template_variables()
+                    if pd_injection:
+                        variables.update(pd_injection.variables)
+                result.update(render_values(unrendered, variables) or {})
+            except Exception:
+                result.update(unrendered)
+        return result
 
     def _set_cache_env(self, env: Dict[str, str], variable: str, subdirectory: str):
         """
@@ -2010,12 +2072,68 @@ class InferenceServer(ABC):
             files.update(pd_injection.files)
         return files
 
+    def _should_enable_shm_huge_advise(self, env: dict[str, str]) -> bool:
+        """Whether to remount the workload's private /dev/shm with huge=advise.
+
+        Ascend shared host-memory registration (e.g. Engram or PLE tables via
+        aclrtHostRegisterV2) issues madvise(MADV_HUGEPAGE) on /dev/shm mappings.
+        Container runtimes mount private /dev/shm without huge=advise, falling
+        back to 4 KiB pages with high page-table overhead or rc=207001 failures.
+        Skips host IPC workloads so host /dev/shm is never modified, and skips
+        explicit non-root UIDs that cannot remount filesystems.
+        """
+        if (
+            not getattr(self, "_worker", None)
+            or not getattr(self, "_model_instance", None)
+            or not getattr(self, "_model", None)
+        ):
+            return False
+        if not is_ascend(self._get_selected_gpu_devices()):
+            return False
+        if self._host_ipc_enabled():
+            return False
+        uid_str = (env or {}).get("GPUSTACK_MODEL_RUNTIME_UID")
+        if uid_str:
+            try:
+                if int(uid_str) != 0:
+                    return False
+            except ValueError:
+                return False
+        return True
+
+    def _get_shm_huge_advise_command_script(self, env: dict[str, str]) -> Optional[str]:
+        """Build a standalone serving command script that only remounts private
+        /dev/shm with huge=advise, or return None when not applicable."""
+        if env and to_bool(
+            env.get("GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED", "0")
+        ):
+            return None
+        if not self._should_enable_shm_huge_advise(env):
+            return None
+        return (
+            """#!/bin/sh
+
+#
+# Prepare
+#
+
+"""
+            + build_shm_huge_advise_script()
+            + """#
+# Execute
+#
+
+exec "$@"
+"""
+        )
+
     def _get_serving_command_script(self, env: dict[str, str]) -> Optional[str]:
         """
         Get the serving command script for the model instance.
 
         Return None if `GPUSTACK_MODEL_SERVING_COMMAND_SCRIPT_DISABLED` is set, or
-        no prep step (installing PyPi packages, disabling cuda-compat) is needed.
+        no prep step (enabling shmem THP, installing PyPi packages, disabling
+        cuda-compat, or writing cache connector files) is needed.
 
         Args:
             env:
@@ -2033,11 +2151,13 @@ class InferenceServer(ABC):
             return None
 
         disable_cuda_compat = self._should_disable_cuda_compat()
+        enable_shm_huge_advise = self._should_enable_shm_huge_advise(env)
         cache_files = self._cache_injection_files()
 
         # Skip if no prep step is needed.
         if (
             not disable_cuda_compat
+            and not enable_shm_huge_advise
             and not cache_files
             and not (env and "PYPI_PACKAGES_INSTALL" in env)
         ):
@@ -2068,6 +2188,10 @@ fi
 
 """
 
+        shm_huge_advise_step = (
+            build_shm_huge_advise_script() if enable_shm_huge_advise else ""
+        )
+
         return (
             """#!/bin/sh
 
@@ -2078,6 +2202,7 @@ fi
 """
             + cache_files_step
             + cuda_compat_step
+            + shm_huge_advise_step
             + build_pypi_packages_install_script()
             + """
 #
@@ -2267,6 +2392,125 @@ exec "$@"
                 return index
 
         return len(arguments)
+
+    def _record_injected_parameters(
+        self, injected_parameters: Optional[List[str]], env: Dict[str, str]
+    ) -> None:
+        """
+        Persist the backend parameters GPUStack added to this launch's command.
+
+        Best-effort: serving does not depend on it.
+
+        Args:
+            injected_parameters: Backend parameters GPUStack added to the command.
+            env: Rendered launch environment including backend and version defaults.
+        """
+        try:
+            updates = {}
+            snapshot = getattr(self, "_model_config_snapshot", None)
+            if snapshot is not None and snapshot.launch_identity is not None:
+                snapshot = snapshot.model_copy(
+                    update={
+                        "injected_trust_remote_code": trust_remote_code_enabled(
+                            injected_parameters, tokenized=True
+                        )
+                    }
+                )
+                updates["model_config_snapshot"] = snapshot
+            secrets = credential_env_values(
+                getattr(self, "_configured_launch_env", None) or {}, env
+            )
+            reported = redact_parameters(
+                injected_parameters or [], secrets, tokenized=True
+            )
+            updates["injected_backend_parameters"] = (
+                format_backend_parameters(reported) or None
+            )
+            self._update_model_instance(
+                self._model_instance.id,
+                **updates,
+            )
+            if "model_config_snapshot" in updates:
+                self._model_config_snapshot = snapshot
+        except Exception as e:
+            # Exception text can contain configuration values; log only its type.
+            logger.warning(
+                "Failed to persist injected backend parameters for %s: %s",
+                self._model_instance.name,
+                type(e).__name__,
+            )
+
+    def _record_workload_env(
+        self, workload: WorkloadPlan, env: Optional[Dict[str, str]] = None
+    ) -> None:
+        """
+        Record the environment of the workload about to be created.
+
+        Called with the finished plan, so every setting applied while building
+        it is included. The main container's environment is the member's;
+        per-task overlays of a supervised multi-rank workload differ by rank
+        and are not part of it.
+
+        Args:
+            workload: The plan handed to the runtime.
+            env: The main container's environment when the runtime receives it
+                separately from the plan.
+        """
+        if env is None:
+            env = {item.name: item.value for item in workload.containers[0].envs or []}
+        self._record_injected_env(env)
+
+    def _record_injected_env(self, env: Dict[str, str]) -> None:
+        """
+        Record the variables this launch set itself on its configuration snapshot.
+
+        The user's own `env` is already on the snapshot; this adds the rest of
+        what the process starts with, so the two together describe the launch.
+        The inherited host environment is left out: it is the Worker's, not a
+        setting of the deployment. Credential values are masked before the
+        record leaves the Worker.
+
+        Only the main Worker of a launch holds a bound snapshot, and the record
+        rides it so that it is discarded with a stale launch.
+        """
+        snapshot = getattr(self, "_model_config_snapshot", None)
+        if snapshot is None or snapshot.launch_identity is None:
+            return
+        configured = getattr(self, "_configured_launch_env", None)
+        added = launch_added_env(
+            env,
+            configured=configured,
+            inherited=getattr(self, "_inherited_launch_env", None),
+        )
+        # Inherited credentials can also occur in added or configured values.
+        secrets = credential_env_values(snapshot.env or {}, configured or {}, env)
+        reported_env = mask_env_values(snapshot.env or {}, secrets)
+        parameters = redact_parameters(snapshot.backend_parameters or [], secrets)
+        updates = {
+            "injected_env": mask_env_values(added, secrets) or None,
+            "report_env": (
+                reported_env if reported_env != (snapshot.env or {}) else None
+            ),
+            "report_backend_parameters": (
+                parameters
+                if parameters != (snapshot.backend_parameters or [])
+                else None
+            ),
+        }
+        if all(getattr(snapshot, key) == value for key, value in updates.items()):
+            return
+        try:
+            reported = snapshot.model_copy(update=updates)
+            self._update_model_instance(
+                self._model_instance.id,
+                model_config_snapshot=reported,
+            )
+            self._model_config_snapshot = reported
+        except Exception as exc:
+            # Exception text can contain configuration values; log only its type.
+            logger.warning(
+                "Could not record the injected environment: %s", type(exc).__name__
+            )
 
     def _get_injected_backend_parameters(
         self,
@@ -2828,6 +3072,20 @@ def _parse_image_cuda_version(image: Optional[str]) -> Optional[str]:
     return f"{match.group(1)}.{match.group(2)}"
 
 
+def build_shm_huge_advise_script() -> str:
+    """Build a best-effort shell snippet to enable shmem THP (huge=advise)
+    on a workload's private /dev/shm tmpfs mount."""
+    return """if [ -d /dev/shm ] && command -v mount >/dev/null 2>&1; then
+    if err=$(mount -o remount,huge=advise /dev/shm 2>&1); then
+        echo "Enabled transparent huge pages (huge=advise) on /dev/shm"
+    else
+        echo "Warning: failed to remount /dev/shm with huge=advise: ${err}"
+    fi
+fi
+
+"""
+
+
 def is_ascend_310p(devices: GPUDevicesStatus) -> bool:
     """
     Check if the model instance is running on VLLM Ascend 310P.
@@ -2869,7 +3127,7 @@ def is_ascend(devices: GPUDevicesStatus) -> bool:
     """
 
     return bool(devices) and all(
-        gpu.vendor == ManufacturerEnum.ASCEND.value for gpu in devices
+        getattr(gpu, "vendor", None) == ManufacturerEnum.ASCEND.value for gpu in devices
     )
 
 

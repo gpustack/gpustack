@@ -41,6 +41,7 @@ def setup(monkeypatch):
         name="current-name",
         source="huggingface",
         huggingface_repo_id="org/current",
+        backend="vLLM",
         owner_principal_id=5,
         cluster_id=7,
         revision_history_limit=2,
@@ -191,7 +192,7 @@ async def test_rollback_uses_stored_spec_preserving_live_identity(setup, monkeyp
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("missing", ["generic_proxy", "env", "replicas"])
+@pytest.mark.parametrize("missing", ["generic_proxy", "env", "replicas", "backend"])
 async def test_missing_snapshot_field_preserves_live_value_in_preview_and_rollback(
     setup, monkeypatch, missing
 ):
@@ -212,6 +213,24 @@ async def test_missing_snapshot_field_preserves_live_value_in_preview_and_rollba
     )
     assert getattr(save.await_args.args[3], missing) == getattr(setup.model, missing)
     assert setup.target.spec == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [None, ""])
+@pytest.mark.parametrize("filename,expected", [(None, "vLLM"), ("old.gguf", "Custom")])
+async def test_rollback_restores_legacy_backend_from_target_source(
+    setup, monkeypatch, backend, filename, expected
+):
+    setup.model.backend = "SGLang"
+    setup.target.spec.update(backend=backend, huggingface_filename=filename)
+    body = ModelRollbackRequest(target_revision=1)
+    preview = await routes.preview_model_rollback(setup.session, setup.ctx, 1, body)
+    assert preview.desired["backend"] == expected
+    save = AsyncMock(return_value=setup.model)
+    monkeypatch.setattr(model_routes, "save_model_update", save)
+    await routes.rollback_model(setup.session, setup.ctx, 1, body)
+    assert save.await_args.args[3].backend == expected
+    assert setup.target.spec["backend"] == backend
 
 
 @pytest.mark.asyncio
@@ -360,6 +379,30 @@ def test_history_is_mounted_only_in_user_management_routes():
         not in {item.endpoint for item in routes.router.routes}
         for route in model_routes.router.routes
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["backend", "roles"])
+async def test_rollback_restarts_when_legacy_spelling_changes_the_engine(
+    setup, save_boundary, monkeypatch, field
+):
+    setup.model.request_priority_mode = RequestPriorityModeEnum.AUTO
+    setup.model.backend = "vLLM"
+    if field == "roles":
+        setup.model.roles = [RoleSpec(name="decode", backend="vLLM")]
+    setup.target.spec = deployment_spec(setup.model)
+    if field == "roles":
+        setup.target.spec["roles"][0]["backend"] = "vllm"
+    else:
+        setup.target.spec["backend"] = "vllm"
+    restart = AsyncMock()
+    monkeypatch.setattr(model_routes, "_restart_after_save", restart)
+
+    await routes.rollback_model(
+        setup.session, setup.ctx, 1, ModelRollbackRequest(target_revision=1)
+    )
+
+    restart.assert_awaited_once()
 
 
 @pytest.mark.asyncio

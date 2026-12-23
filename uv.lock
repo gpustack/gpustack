@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11, <3.13"
 resolution-markers = [
     "python_full_version >= '3.12' and sys_platform == 'emscripten'",
@@ -758,11 +758,11 @@ wheels = [
 
 [[package]]
 name = "docutils"
-version = "0.23"
+version = "0.23.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/39/a4/5180d9afc57e8fca05601dd652bdff19604c218814037fe90ffc7625a50a/docutils-0.23.tar.gz", hash = "sha256:746f5060322511280a1e50eb76846ed6bf2342984b2ac04dc42caa1a8d78799e", size = 2303823, upload-time = "2026-05-27T17:41:06.934Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/aa/ff/f2b6db8d41a56842f480de6ee43f5112f5b40981d99327d3733731b1c376/docutils-0.23.1.tar.gz", hash = "sha256:8a83ac8810e41228b6f20e96a183abd2460a1757f78e2603e3d4b31fe7d29622", size = 2304939, upload-time = "2026-12-01T15:56:28.485Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/32/91/30151a39f7570f448ed84529390628a651d7f27c87d73c9b887f8189695e/docutils-0.23-py3-none-any.whl", hash = "sha256:25d013af9bf23bc1c7b2b093dff4208166c53a94786c9e447808335ef1185fea", size = 634701, upload-time = "2026-05-27T17:40:58.442Z" },
+    { url = "https://files.pythonhosted.org/packages/be/fd/feddc9e9b09e73ae49bca0e684b3ac24527e8d14b19acdebb5d9ca25599d/docutils-0.23.1-py3-none-any.whl", hash = "sha256:08633ce67a7bf227823a363043f0b0e7b6d731e473276349f3a44f5cba39b0e4", size = 634982, upload-time = "2026-12-01T15:56:22.876Z" },
 ]
 
 [[package]]
@@ -1151,9 +1151,9 @@ requires-dist = [
     { name = "fastapi-cdn-host", specifier = ">=0.8.0" },
     { name = "filelock", specifier = ">=4.2.1" },
     { name = "google-genai", specifier = ">=2.34.0,<3" },
-    { name = "gpustack-higress-plugins", specifier = "==0.6.0" },
-    { name = "gpustack-runner", specifier = "==0.1.34.post5" },
-    { name = "gpustack-runtime", specifier = "==0.2.13" },
+    { name = "gpustack-higress-plugins", specifier = "==0.6.1" },
+    { name = "gpustack-runner", specifier = "==0.1.34.post7" },
+    { name = "gpustack-runtime", specifier = "==0.2.13.post2" },
     { name = "hf-xet", specifier = ">=1.6.0,<2.0.0" },
     { name = "httptools", specifier = ">=0.6.4" },
     { name = "httpx", extras = ["socks"], specifier = ">=0.27.0" },
@@ -1250,7 +1250,7 @@ docs = [
 
 [[package]]
 name = "gpustack-higress-plugins"
-version = "0.6.0"
+version = "0.6.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "fastapi" },
@@ -1258,12 +1258,12 @@ dependencies = [
     { name = "uvicorn" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/25/28/497c6d38d5b9b05ac3b8bf720f487d91bb31af3646e63190ff3248c8e5e0/gpustack_higress_plugins-0.6.0-py3-none-any.whl", hash = "sha256:e07a165eb2007f47b6d0047b987e56d6dd062ec7203d4efabdc0cba7f2ea5d0d", size = 29978013, upload-time = "2026-12-17T06:52:38.193Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/1c/9a195c285b2d0a760440d63914c67ee68db1c81bdb78cf90ba3ae8bddca1/gpustack_higress_plugins-0.6.1-py3-none-any.whl", hash = "sha256:be5a1ef5c982b49641ad29fde63b36e84e69735f86bdddefad86d83fd1c85c9e", size = 29995097, upload-time = "2026-12-22T13:44:21.974Z" },
 ]
 
 [[package]]
 name = "gpustack-runner"
-version = "0.1.34.post5"
+version = "0.1.34.post7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "argcomplete" },
@@ -1271,14 +1271,14 @@ dependencies = [
     { name = "packaging" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/4c/a1/8fd41380ea4af134c9c94617cf45b86f7473fd743cca5cae20419dc39ced/gpustack_runner-0.1.34.post5.tar.gz", hash = "sha256:654268a10f59828e1e87c7258b1d3ae665c418ed46aa086fba5e3439386118c1", size = 13733875, upload-time = "2026-12-18T12:35:05.209Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b0/13/66d1c6fd89e225fa86271fc60a82948e5e35e5a014385d71181b62e6decc/gpustack_runner-0.1.34.post7.tar.gz", hash = "sha256:717588d992e74a17cf07a7c1201c625fffd32a64009c439bec66d0d9e5c9cd05", size = 13740986, upload-time = "2026-12-21T10:21:07.838Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e1/72/84db82082cac3621de411a3c25df18af0c987265ca59e31df7fb683b4c4e/gpustack_runner-0.1.34.post5-py3-none-any.whl", hash = "sha256:58babe9cf578c6232bbffdee959f3a8a12ed32df19e076df225cbfd269f29228", size = 40526, upload-time = "2026-12-18T12:35:03.378Z" },
+    { url = "https://files.pythonhosted.org/packages/42/cc/e4080ea8010acef1dbeb8844791d0e3869dfc61492c85eca778cebe8a19f/gpustack_runner-0.1.34.post7-py3-none-any.whl", hash = "sha256:62a9920d8cd4d7adb492b28d31b0dc8ffe454de42e75495b1ac5e7e3f6c0f8cb", size = 40690, upload-time = "2026-12-21T10:21:06.51Z" },
 ]
 
 [[package]]
 name = "gpustack-runtime"
-version = "0.2.13"
+version = "0.2.13.post2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "argcomplete" },
@@ -1293,9 +1293,9 @@ dependencies = [
     { name = "pyzes" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a8/8f/9b24bd1ab7ea492904050d84c22d5b97dd893e93f231f83e34e157b490cb/gpustack_runtime-0.2.13.tar.gz", hash = "sha256:7401a0395ff51b3f519a7ad543b4f7cb838de3d98cf1c4d03714b7b6318b01a6", size = 1772575, upload-time = "2026-12-18T06:46:44.559Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ed/3b/912136ae09ca7b01a4d260ef4f9e965cb9134ab1d1196b1e79dc71265ff2/gpustack_runtime-0.2.13.post2.tar.gz", hash = "sha256:d1ecad397cf1fba398afb526d0279969267da6fc04be9bc2a56d11f4325483bc", size = 1778816, upload-time = "2026-12-22T03:27:23.282Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/10/7f/a21391027b86a20b0fefc67b17bcdeb7c6d262cf9766ca1ce8b2df8d3b21/gpustack_runtime-0.2.13-py3-none-any.whl", hash = "sha256:ba70c7e2cb4be2712d020a3b6988dc4642644e1a79f1d39a24b2336586915274", size = 1553827, upload-time = "2026-12-18T06:46:42.834Z" },
+    { url = "https://files.pythonhosted.org/packages/93/66/06125130b3aa981ec6a3097eb06ffb9bee6a458d5919ef15a61c0e329800/gpustack_runtime-0.2.13.post2-py3-none-any.whl", hash = "sha256:b946abaff2f1d4abf6a21ed0c6cd7313cb659b4934d39e48130e39a71a9ee2cd", size = 1556685, upload-time = "2026-12-22T03:27:21.716Z" },
 ]
 
 [[package]]
@@ -1417,8 +1417,8 @@ name = "httpcore2"
 version = "2.13.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "h11", marker = "python_full_version < '3.12' or sys_platform != 'emscripten'" },
-    { name = "truststore", marker = "python_full_version < '3.12' or sys_platform != 'emscripten'" },
+    { name = "h11" },
+    { name = "truststore" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/cb/f3/1db7aa2bc2524062192bb0e0323969492d1883152a232fe36eea65f4e35c/httpcore2-2.13.1.tar.gz", hash = "sha256:e0aa977abe17e69a3b820a24542a6fa88702676d83880b8d194dcd18408e5103", size = 68071, upload-time = "2026-09-23T07:47:22.372Z" }
 wheels = [
@@ -1578,7 +1578,7 @@ name = "importlib-metadata"
 version = "9.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "zipp", marker = "python_full_version < '3.12' or sys_platform != 'emscripten'" },
+    { name = "zipp" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/a9/01/15bb152d77b21318514a96f43af312635eb2500c96b55398d020c93d86ea/importlib_metadata-9.0.0.tar.gz", hash = "sha256:a4f57ab599e6a2e3016d7595cfd72eb4661a5106e787a95bcc90c7105b831efc", size = 56405, upload-time = "2026-03-20T06:42:56.999Z" }
 wheels = [
@@ -3584,8 +3584,8 @@ name = "secretstorage"
 version = "3.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "cryptography", marker = "python_full_version < '3.12' or sys_platform != 'emscripten'" },
-    { name = "jeepney", marker = "python_full_version < '3.12' or sys_platform != 'emscripten'" },
+    { name = "cryptography" },
+    { name = "jeepney" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/1c/03/e834bcd866f2f8a49a85eaff47340affa3bfa391ee9912a952a1faa68c7b/secretstorage-3.5.0.tar.gz", hash = "sha256:f04b8e4689cbce351744d5537bf6b1329c6fc68f91fa666f60a380edddcd11be", size = 19884, upload-time = "2025-11-23T19:02:53.191Z" }
 wheels = [
@@ -4135,7 +4135,7 @@ name = "wmi"
 version = "1.5.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "pywin32", marker = "python_full_version < '3.12' or sys_platform != 'emscripten'" },
+    { name = "pywin32" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/d4/66/6364deb0a03415f96c66803d8c4379f808f2401da3bdb183348487b10510/WMI-1.5.1.tar.gz", hash = "sha256:b6a6be5711b1b6c8d55bda7a8befd75c48c12b770b9d227d31c1737dbf0d40a6", size = 26254, upload-time = "2020-04-28T08:22:58.096Z" }
 wheels = [

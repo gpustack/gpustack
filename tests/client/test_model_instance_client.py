@@ -54,6 +54,25 @@ def test_cached_lookup_never_falls_back_to_http(instance, enabled, watching, pre
     transport.get_httpx_client.assert_not_called()
 
 
+@pytest.mark.parametrize('enabled', [False, True])
+@pytest.mark.parametrize('watching', [False, True])
+@pytest.mark.parametrize('present', [False, True])
+def test_cached_list_never_falls_back_to_http(instance, enabled, watching, present):
+    transport = MagicMock()
+    client = ModelInstanceClient(transport, enable_cache=enabled)
+    client._watch_started = watching
+    client._cache = {instance.id: instance} if present else {}
+
+    if enabled and watching:
+        result = client.list_cached()
+        assert result.items == ([instance] if present else [])
+        assert result.pagination.total == (1 if present else 0)
+    else:
+        with pytest.raises(ServiceUnavailableException):
+            client.list_cached()
+    transport.get_httpx_client.assert_not_called()
+
+
 @pytest.mark.parametrize(
     'operation,payload,path,method',
     [

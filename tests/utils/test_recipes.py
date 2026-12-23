@@ -5,6 +5,7 @@ from gpustack.utils.recipes import (
     declares_quantization,
     external_repos,
     model_fingerprint,
+    quantization_bases,
     quantization_key,
     split_speculative,
 )
@@ -360,3 +361,26 @@ def test_sglang_ngram_window_bounds_are_structured():
         "ngram_min_match_length": 2,
         "ngram_max_match_length": 7,
     }
+
+
+def test_quantization_names_preserve_release_task_and_local_paths():
+    repos = [
+        "org/A",
+        "org/A-1214",
+        "alt/A-1214-W4A8",
+        "alt/A-FP8-1017",
+        "org/A-Voice",
+        "alt/A-Voice-FP8",
+        "/models/A-FP8",
+    ]
+    assert quantization_bases(repos, {}) == {
+        "alt/A-1214-W4A8": "org/A-1214",
+        "alt/A-Voice-FP8": "org/A-Voice",
+    }
+
+
+def test_only_a_declared_mirror_disambiguates_a_base_repository():
+    repos = ["org/A", "mirror/A", "alt/A-NVFP4"]
+    assert quantization_bases(repos, {}) == {}
+    mirrors = {"org/A": "mirror/A", "mirror/A": "mirror/A"}
+    assert quantization_bases(repos, mirrors) == {"alt/A-NVFP4": "org/A"}

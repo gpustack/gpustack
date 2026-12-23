@@ -246,7 +246,7 @@ Bir tarifin her yapılandırması şu alanlara sahiptir:
 | hardware | hardware | İsteğe bağlı. Yazıldığı kart ve bir kopyanın kaç tane aldığı. Atlanırsa her donanım için sunulur. |
 | backend_parameters | list of str | Arka ucun parametreleri, `--flag=value` biçiminde. |
 | env | map of str to str | İsteğe bağlı. Ortam değişkenleri. |
-| disaggregation | disaggregation | İsteğe bağlı. Prefill ve decode ayrı üyelerce sunulur: dağıtımda kullanılan GPUStack PD `mode` değeri (örneğin `vllm-nixl`) ve `roles`: prefill, decode ve isteğe bağlı olarak GPUStack'in bu mod için çalıştırdığı yönlendirici ile varyantın ona ekledikleri. Dağıtımın kendi yönlendiricisi (arka uç, imaj veya komut) tarifin parçası değildir; böyle bir dağıtım tarif olarak kaydedilirken bu belirtilir. Yukarıdaki parametreler ve ortam değişkenleri iki rolde de kullanılır; `hardware` iki rolü birlikte kapsar. |
+| disaggregation | disaggregation | `mode`, `roles` ve `topology` belirtin. Varsayılan `pd` olup ayrı çok modlu kodlayıcı için `epd` kullanılır. Desteklenen birleşimler için `GET /v2/pd-recipes` kullanın. |
 | features | list of str | İsteğe bağlı. Açabileceği, tarifin (bu arka uca ait) özelliklerinin adları. |
 | default_features | list of str | İsteğe bağlı. Varsayılan olarak açık olanlar. |
 | default_modes | map of str to str | İsteğe bağlı. Modları olan bir özellik için bu yapılandırmada başladığı mod; özelliğin `default_mode` değerinden önce gelir. |
@@ -270,10 +270,36 @@ Bir yapılandırmanın disaggregation alanındaki her rol şu alanlara sahiptir:
 
 | Alan | Tür | Açıklama |
 | --- | --- | --- |
-| name | string | `prefill`, `decode` veya `router`. PD modunun router'ını GPUStack kendisi ekler; `router` rolü ona eklenenleri verir: yalnızca kendi `backend_parameters` ve `env` değerleri, modelinkiler olmadan; `gpu_count` ve `worker_count` kullanmaz. |
+| name | string | Birer `prefill` ve `decode` gerekir. Yalnızca E/P/D için bir `encoder` gerekir. `router` isteğe bağlıdır. Ascend P/D üzerinde MindIE-Motor KV Olay Yönlendirmesi için `kv-conductor` ayarlanabilir. |
+| replicas | int | Motor başına replika sayısı, varsayılan `1`. Router ve KV Conductor birer replika çalıştırır ve hızlandırıcı kullanmaz. |
 | gpu_count | int | Rolün üyesinin yayıldığı her worker üzerinde kaç kart aldığı. |
 | worker_count | int | İsteğe bağlı. Üyenin kaç worker'a yayıldığı. Varsayılanı `1`. |
-| backend_parameters, env | list / map | İsteğe bağlı. Rolün, yapılandırmanın kendi parametreleri ve ortam değişkenlerine ek olarak kullandıkları. |
+| backend_parameters, env | list / map | Motor rolleri ortak ayarlara kendi ayarlarını ekler. Spekülatif kod çözme yalnızca Prefill ve Decode için geçerlidir. CPU hizmetleri bağımsız ayarlar kullanır. |
+| backend, backend_version | string | Yönetilen yönlendirici veya rol sürümü. Motorlar yapılandırmanın arka ucunu kullanır. |
+| resources | map | CPU hizmeti için çekirdek sayısı ve bayt cinsinden bellek. |
+| extended_kv_cache | map | Desteklenen motorlar için yerel önbellek. Paylaşılan hizmet kimliği, çalışan ve GPU bağları, bağlamalar ve özel komutlar hedef dağıtımda ayarlanır. |
+| default_suppressions | map | Atlanacak varsayılan parametre ve ortam değişkeni adları. |
+
+Yönlendirici ve topoloji destekliyorsa `features: [kv_event_routing]` kullanın. Ayrıca `vendor`, `readiness` (`any_per_role` veya `all`) ve `kv_load_failure_policy` (`fail` veya destekleniyorsa `recompute`) ayarlanabilir. Sürümler ve dağıtım hedef kümede doğrulanır. Görüntü destekleyen bir model örneği.
+
+```yaml
+disaggregation:
+  mode: vllm-nixl
+  topology: epd
+  roles:
+    - name: encoder
+      replicas: 2
+      backend_parameters: ["--tensor-parallel-size=1"]
+    - name: prefill
+      gpu_count: 4
+      backend_parameters: ["--tensor-parallel-size=4"]
+    - name: decode
+      gpu_count: 4
+      backend_parameters: ["--tensor-parallel-size=4"]
+    - name: router
+      backend: vLLM Router
+      resources: {cpu: 2, memory: 2147483648}
+```
 
 Bir tarifin her özelliği şu alanlara sahiptir:
 

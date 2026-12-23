@@ -30,6 +30,7 @@ from gpustack.api.responses import StreamingResponseWithStatusCode
 from gpustack.api.tenant import (
     TenantContext,
     assert_cluster_visible,
+    assert_org_owned_writable,
     assert_resource_visible,
     tenant_list_conditions,
 )
@@ -111,6 +112,7 @@ from gpustack.utils.grafana import (
     build_model_dashboard_url,
     resolve_grafana_base_url,
 )
+from gpustack.utils.redaction import credential_env_values, mask_env_values
 from gpustack.utils.snapshot import (
     create_model_instance_snapshot,
     create_worker_snapshot,
@@ -141,6 +143,7 @@ from gpustack.monitoring.benchmark_access import (
     require_benchmark_monitoring_user,
 )
 from gpustack.server.benchmark_run_identity import assert_benchmark_run
+from gpustack.server.controllers import serving_model
 from gpustack.schemas.model_metrics import MetricRole, MetricSection, MetricView
 from gpustack.monitoring.benchmarks import (
     capture_benchmark_run,
@@ -700,6 +703,7 @@ async def retry_benchmark_monitoring_archive(
     run_id: Optional[str] = None,
 ):
     benchmark = await _monitoring_benchmark(session, ctx, id)
+    assert_org_owned_writable(ctx, benchmark, resource_label="benchmark")
     submitted = (body or {}).get('run_id', run_id)
     if run_id is not None and submitted != run_id:
         raise BadRequestException(message='Conflicting Benchmark execution IDs')
@@ -1660,6 +1664,7 @@ async def update_benchmark(
 ):
     benchmark = await Benchmark.one_by_id(session, id)
     assert_resource_visible(ctx, benchmark, not_found_message="Benchmark not found")
+    assert_org_owned_writable(ctx, benchmark, resource_label="benchmark")
     try:
         await benchmark.update(session, benchmark_in)
     except Exception as e:
@@ -1681,6 +1686,7 @@ async def update_benchmark_state(
 ):
     benchmark = await Benchmark.one_by_id(session, id, for_update=True)
     assert_resource_visible(ctx, benchmark, not_found_message="Benchmark not found")
+    assert_org_owned_writable(ctx, benchmark, resource_label="benchmark")
     submitted = state_update.run_id if state_update.run_id is not None else run_id
     if run_id is not None and state_update.run_id not in (None, run_id):
         raise BadRequestException(message='Conflicting Benchmark execution IDs')
@@ -1860,7 +1866,7 @@ async def get_benchmark_snapshot(
     if model.id is not None and model.cluster_id is not None:
         snapshot = await capture_benchmark_run(
             snapshot,
-            model,
+            await serving_model(session, model, members) or model,
             members,
             session,
             workers=workers,
@@ -1881,6 +1887,7 @@ async def update_benchmark_metrics(
 ):
     benchmark = await Benchmark.one_by_id(session, id, for_update=True)
     assert_resource_visible(ctx, benchmark, not_found_message="Benchmark not found")
+    assert_org_owned_writable(ctx, benchmark, resource_label="benchmark")
     assert_benchmark_run(benchmark, run_id)
     try:
         await benchmark.update(session, metrics)
@@ -1915,6 +1922,7 @@ async def update_benchmark_results(
     """
     benchmark = await Benchmark.one_by_id(session, id, for_update=True)
     assert_resource_visible(ctx, benchmark, not_found_message="Benchmark not found")
+    assert_org_owned_writable(ctx, benchmark, resource_label="benchmark")
     assert_benchmark_run(benchmark, run_id)
     if len(results) > MAX_BENCHMARK_RESULT_POINTS:
         raise BadRequestException(
@@ -2002,6 +2010,7 @@ def _result_to_public(row: BenchmarkResult, include_raw: bool) -> BenchmarkResul
 async def delete_benchmark(session: SessionDep, ctx: TenantContextDep, id: int):
     benchmark = await Benchmark.one_by_id(session, id, for_update=True)
     assert_resource_visible(ctx, benchmark, not_found_message="Benchmark not found")
+    assert_org_owned_writable(ctx, benchmark, resource_label="benchmark")
 
     try:
         await delete_archive(session, benchmark)
@@ -2125,7 +2134,7 @@ async def export_benchmark_configs(
         if fields["target_mode"] is None:
             fields["target_mode"] = BenchmarkTargetModeEnum.INSTANCE
         if benchmark.env is not None:
-            fields["env"] = sanitize_env(benchmark.env) or None
+            fields["env"] = _export_benchmark_env(benchmark.env)
         source = BenchmarkTargetReference(
             model_name=benchmark.model_name,
             model_instance_name=benchmark.model_instance_name,
@@ -2133,6 +2142,10 @@ async def export_benchmark_configs(
         )
         configs.append(BenchmarkConfig(**fields, source=source))
     return configs
+
+
+def _export_benchmark_env(env: Dict[str, str]) -> Optional[Dict[str, str]]:
+    return mask_env_values(sanitize_env(env), credential_env_values(env)) or None
 
 
 @router.post("/export")
@@ -2196,7 +2209,7 @@ async def export_benchmarks(
         if isinstance(eb.get('snapshot'), dict):
             eb['snapshot'].pop('monitoring', None)
         if isinstance(eb.get('env'), dict):
-            eb['env'] = sanitize_env(eb['env']) or None
+            eb['env'] = _export_benchmark_env(eb['env'])
         if b.dataset_name == DATASET_IMAGE_TEXT:
             eb["stage_results"] = image_stages[b.id]
         exported_benchmarks.append(order_benchmark_export_fields(eb))

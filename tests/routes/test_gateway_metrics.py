@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -110,11 +111,11 @@ def test_report_gateway_metrics_rejects_out_of_range_timestamp_in_batch(
     config, monkeypatch, field
 ):
     """An out-of-range timestamp anywhere in a batch must fail with HTTP 422
-    before mutating either usage buffer."""
+    before mutating the usage buffer."""
     from gpustack.server import metrics_collector as mc
 
-    monkeypatch.setattr(mc, "gateway_metrics_buffer", {})
     monkeypatch.setattr(mc, "gateway_details_buffer", [])
+    monkeypatch.setattr(mc, "gateway_details_by_id", {})
 
     app = FastAPI()
     app.state.server_config = config
@@ -134,41 +135,50 @@ def test_report_gateway_metrics_rejects_out_of_range_timestamp_in_batch(
     )
 
     assert response.status_code == 422
-    assert mc.gateway_metrics_buffer == {}
     assert mc.gateway_details_buffer == []
+    assert mc.gateway_details_by_id == {}
 
 
 @pytest.mark.asyncio
 async def test_accumulate_gateway_metrics_is_atomic_on_normalization_error(monkeypatch):
-    """If normalization fails mid-batch, neither shared buffer may contain
+    """If normalization fails mid-batch, the shared buffer may not contain
     partial mutations from earlier items."""
     from gpustack.server import metrics_collector as mc
 
-    monkeypatch.setattr(mc, "gateway_metrics_buffer", {})
     monkeypatch.setattr(mc, "gateway_details_buffer", [])
+    monkeypatch.setattr(mc, "gateway_details_by_id", {})
 
     first = mc.ModelUsageMetrics(model="qwen3-4b", input_token=10, output_token=5)
     second = mc.ModelUsageMetrics(model="qwen3-4b", input_token=20, output_token=8)
-    # Bypass Pydantic construction to simulate a post-construction failure
-    # during batch normalization.
-    second.completed_at = 10**20
     third = mc.ModelUsageMetrics(model="qwen3-4b", input_token=30, output_token=9)
+    # Fail normalization on the second item, after the first has already been
+    # prepared: the shared buffers may not keep that partial work.
+    real_sanitize = mc._sanitize_image_units
+    sanitized = SimpleNamespace(count=0)
 
-    with pytest.raises((OverflowError, OSError, ValueError)):
+    def failing_sanitize(metric):
+        sanitized.count += 1
+        if sanitized.count == 2:
+            raise ValueError("normalization failed")
+        real_sanitize(metric)
+
+    monkeypatch.setattr(mc, "_sanitize_image_units", failing_sanitize)
+
+    with pytest.raises(ValueError, match="normalization failed"):
         await mc.accumulate_gateway_metrics([first, second, third])
 
-    assert mc.gateway_metrics_buffer == {}
     assert mc.gateway_details_buffer == []
+    assert mc.gateway_details_by_id == {}
 
 
 @pytest.mark.asyncio
-async def test_accumulate_gateway_metrics_clones_rollup_only_on_new_key(monkeypatch):
-    """Batch accumulation must keep caller, detail, and rollup entries isolated
-    while cloning a rollup copy only when a rollup key is first inserted."""
+async def test_accumulate_gateway_metrics_clones_each_report(monkeypatch):
+    """Batch accumulation must keep the caller's instances untouched while the
+    buffer holds one independent copy per report."""
     from gpustack.server import metrics_collector as mc
 
-    monkeypatch.setattr(mc, "gateway_metrics_buffer", {})
     monkeypatch.setattr(mc, "gateway_details_buffer", [])
+    monkeypatch.setattr(mc, "gateway_details_by_id", {})
 
     copy_count = 0
     real_model_copy = mc.ModelUsageMetrics.model_copy
@@ -194,11 +204,10 @@ async def test_accumulate_gateway_metrics_clones_rollup_only_on_new_key(monkeypa
     ]
     await mc.accumulate_gateway_metrics(items)
 
-    # 5 detail copies + 1 rollup copy for the single shared aggregation key.
-    assert copy_count == 6
+    # One detail copy per report; rollup copies happen at flush time.
+    assert copy_count == 5
     assert len(mc.gateway_details_buffer) == 5
-    assert len(mc.gateway_metrics_buffer) == 1
-    (rollup,) = mc.gateway_metrics_buffer.values()
+    (rollup,) = mc._rollups_from_details(list(mc.gateway_details_buffer))
     assert rollup.request_count == 5
     assert rollup.input_token == 50
     assert rollup.output_token == 25

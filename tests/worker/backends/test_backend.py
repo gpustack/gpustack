@@ -1171,6 +1171,42 @@ def test_vllm_workload_creation_uses_the_selected_lifecycle(
     ]
 
 
+def test_managed_vllm_records_the_environment_its_workload_runs_with():
+    """The record is taken from the finished plan, after the managed layout
+    has rewritten the DP coordinator variables."""
+    from unittest.mock import MagicMock
+
+    backend, _ = _external_backend()
+    backend._model.env = {}
+    backend._get_configured_mounts = lambda: []
+    backend._get_configured_ports = lambda: []
+    backend._get_configured_files = lambda: []
+    backend._get_container_env_config = lambda env: types.SimpleNamespace(
+        user=0, group=0, shm_size_gib=1
+    )
+    backend._host_ipc_enabled = lambda: False
+    backend._transform_workload_plan = lambda plan: plan
+    backend._workload_plan_callback = MagicMock()
+    backend._record_injected_env = MagicMock()
+
+    backend._create_workload(
+        backend._model_instance.get_deployment_metadata(7),
+        ["vllm", "serve"],
+        '#!/bin/sh\nexec "$@"',
+        ["/models/moe"],
+        {"VLLM_PORT": "41000", "VLLM_DP_MASTER_PORT": "41001"},
+        "image",
+    )
+
+    (recorded,) = backend._record_injected_env.call_args.args
+    _, plans = backend._workload_plan_callback.call_args.args
+    final = {item.name: item.value for item in plans[0].containers[0].envs}
+    assert recorded == final
+    assert "VLLM_PORT" not in recorded
+    assert recorded["VLLM_DP_MASTER_IP"] == "10.0.0.7"
+    assert recorded["VLLM_DP_MASTER_PORT"] != "41001"
+
+
 @pytest.mark.parametrize("grace", [1, 10, 30, 120])
 def test_external_supervisor_shutdown_finishes_before_container_deadline(grace):
     backend, plan = _external_backend()
@@ -6377,9 +6413,15 @@ def test_accelerator_free_plan_conversion_skips_model_instance_type(monkeypatch)
 
 
 @pytest.mark.parametrize(
-    'repository', ['vllm/vllm-router', 'docker.io/vllm/vllm-router']
+    'repository,expected_repository',
+    [
+        ('vllm/vllm-router', 'mirror.example.org/vllm/vllm-router'),
+        ('docker.io/vllm/vllm-router', 'docker.io/vllm/vllm-router'),
+    ],
 )
-def test_bound_image_uses_registry_override_without_replacing_its_digest(repository):
+def test_bound_image_uses_registry_override_without_replacing_its_digest(
+    repository, expected_repository
+):
     server = _StubServer.__new__(_StubServer)
     server._model_instance = types.SimpleNamespace(pd_revision_id=1)
     server._config = types.SimpleNamespace(
@@ -6389,12 +6431,7 @@ def test_bound_image_uses_registry_override_without_replacing_its_digest(reposit
     digest = 'sha256:' + 'a' * 64
     server._resolve_image = lambda _backend: (f'{repository}@{digest}', None)
 
-    resolved_repository = (
-        repository
-        if repository.startswith('docker.io/')
-        else f'mirror.example.org/{repository}'
-    )
-    assert server._get_configured_image() == f'{resolved_repository}@{digest}'
+    assert server._get_configured_image() == f'{expected_repository}@{digest}'
 
 
 def test_smg_recovery_plan_is_pure_cpu_and_preserves_resolved_image():

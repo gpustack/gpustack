@@ -1,17 +1,117 @@
 """Live cluster-level resource load aggregation over READY workers."""
 
+import json
+import logging
 import math
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from sqlalchemy import func, literal_column
 from sqlalchemy.orm import load_only
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.policies.resource_view import compute_workers_allocated
-from gpustack.schemas.clusters import Cluster, ClusterLoadSummary
-from gpustack.schemas.models import ModelInstance
+from gpustack.schemas.clusters import Cluster, ClusterLoadSummary, WorkerPool
+from gpustack.schemas.models import Model, ModelInstance
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.utils.hardware_metrics import is_gpu_partition
+
+logger = logging.getLogger(__name__)
+
+
+def raw_gpu_device_count(raw_status: Any) -> int:
+    """Count gpu_devices entries from a raw JSON status column without
+    hydrating ``WorkerStatus``."""
+    if raw_status is None:
+        return 0
+    if isinstance(raw_status, (str, bytes, bytearray)):
+        try:
+            raw_status = json.loads(raw_status)
+        except (TypeError, ValueError) as e:
+            logger.warning("Failed to parse raw worker status JSON: %s", e)
+            return 0
+    if isinstance(raw_status, dict):
+        devices = raw_status.get("gpu_devices")
+        return len(devices) if isinstance(devices, list) else 0
+    devices = getattr(raw_status, "gpu_devices", None)
+    return len(devices) if devices else 0
+
+
+async def load_worker_pool_counts(
+    session: AsyncSession, worker_pool_id: int
+) -> Tuple[int, int]:
+    """Compute (workers, ready_workers) for a worker pool without hydrating Worker rows."""
+    res = await session.exec(
+        select(Worker.state)
+        .where(Worker.worker_pool_id == worker_pool_id)
+        .execution_options(autoflush=False)
+    )
+    states = res.all() if res is not None else []
+    if not isinstance(states, list):
+        return 0, 0
+    total = len(states)
+    ready = sum(
+        1 for st in states if getattr(st, "value", st) == WorkerStateEnum.READY.value
+    )
+    return total, ready
+
+
+async def load_cluster_summary_counts(
+    session: AsyncSession, cluster_id: int
+) -> Tuple[int, int, int, int]:
+    """Compute (workers, ready_workers, gpus, models) for a cluster using
+    lightweight column projections instead of eager-loading full Worker/Model ORM rows.
+    """
+    worker_res = await session.exec(
+        select(Worker.state, literal_column("workers.status"))
+        .where(Worker.cluster_id == cluster_id)
+        .execution_options(autoflush=False)
+    )
+    rows = worker_res.all() if worker_res is not None else []
+    if not isinstance(rows, list):
+        rows = []
+    total_workers = len(rows)
+    ready_workers = 0
+    total_gpus = 0
+    for st, raw_status in rows:
+        if getattr(st, "value", st) == WorkerStateEnum.READY.value:
+            ready_workers += 1
+        total_gpus += raw_gpu_device_count(raw_status)
+
+    model_res = await session.exec(
+        select(func.count(Model.id))
+        .where(Model.cluster_id == cluster_id)
+        .execution_options(autoflush=False)
+    )
+    raw_models = model_res.one() if model_res is not None else 0
+    total_models = raw_models if isinstance(raw_models, int) else 0
+    return total_workers, ready_workers, total_gpus, total_models
+
+
+async def populate_worker_pool_counts(
+    session: AsyncSession, worker_pool: WorkerPool
+) -> None:
+    """Attach lightweight worker counts to a WorkerPool without eager-loading workers."""
+    if worker_pool.id is None:
+        return
+    workers, ready_workers = await load_worker_pool_counts(session, worker_pool.id)
+    worker_pool._workers = workers
+    worker_pool._ready_workers = ready_workers
+
+
+async def populate_cluster_summary_counts(
+    session: AsyncSession, cluster: Cluster
+) -> None:
+    """Attach lightweight summary counts to a Cluster without eager-loading workers or models."""
+    if cluster.id is None:
+        return
+    workers, ready_workers, gpus, models = await load_cluster_summary_counts(
+        session, cluster.id
+    )
+    cluster._workers = workers
+    cluster._ready_workers = ready_workers
+    cluster._gpus = gpus
+    cluster._models = models
 
 
 def _finite_number(value: object) -> Optional[float]:

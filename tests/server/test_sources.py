@@ -157,6 +157,9 @@ async def test_a_source_never_fetches_from_a_forbidden_address(mock_http):
         "artifacts.internal": "10.1.2.3",
         "myself.example.com": "127.0.0.1",
         "metadata.example.com": "169.254.169.254",
+        "mapped-imds.example.com": "::ffff:169.254.169.254",
+        "aws-imds-v6.example.com": "fd00:ec2::254",
+        "alibaba-imds.example.com": "100.100.100.200",
     }
 
     def serve(request):
@@ -166,9 +169,15 @@ async def test_a_source_never_fetches_from_a_forbidden_address(mock_http):
         mock_http(serve, addresses)
         assert await fetch_source_text(f"https://{host}/c.yaml")
 
-    mock_http(serve, addresses)
-    with pytest.raises(ValueError, match="must not fetch from"):
-        await fetch_source_text("https://metadata.example.com/c.yaml")
+    for blocked_host in (
+        "metadata.example.com",
+        "mapped-imds.example.com",
+        "aws-imds-v6.example.com",
+        "alibaba-imds.example.com",
+    ):
+        mock_http(serve, addresses)
+        with pytest.raises(ValueError, match="must not fetch from"):
+            await fetch_source_text(f"https://{blocked_host}/c.yaml")
 
     def redirect_into_the_metadata_service(request):
         if request.url.host == "public.example.com":

@@ -24,7 +24,7 @@
 # - INCLUDE_INTEL_LIBS: Whether to bundle Intel Level Zero libraries on linux/amd64 (set to false to omit ~65 MB).
 ARG PYTHON_VERSION=3.11
 ARG GPUSTACK_BASE_IMAGE=base
-ARG GPUSTACK_OPERATOR_VERSION=v0.13.0
+ARG GPUSTACK_OPERATOR_VERSION=v0.13.4
 ARG GPUSTACK_RUNTIME_ROCM_VERSION=7.0.2
 ARG INCLUDE_INTEL_LIBS=true
 ARG GPUSTACK_RUNTIME_DOCKER_MIRRORED_NAME_FILTER_LABELS
@@ -745,6 +745,21 @@ ENV CAMBRICON_VISIBLE_DEVICES="all" \
     NEUWARE_HOME="/usr/local/neuware" \
     LD_LIBRARY_PATH="/usr/local/neuware/lib64:${LD_LIBRARY_PATH}" \
     GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES="/usr/local/neuware;${GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT_IGNORE_VOLUMES}"
+
+## Active all Denglin devices detection,
+## works with (default) Denglin container runtime (dlrt) and privileged mode.
+## DLRT injects libdlml.so and the device nodes only when a device-selection
+## variable is present, so the image declares all devices for detection.
+## See https://github.com/gpustack/gpustack/issues/7066.
+## Runs:
+## - With container runtime installed:
+##   + If installed Denglin container runtime (dlrt) as default runtime, try with:
+##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --privileged ...
+##   + If there are multiple container runtimes installed, try with:
+##     docker run --rm -it -v /var/run/docker.sock:/var/run/docker.sock --privileged --runtime dlrt ...
+## - Without container runtime installed:
+##   Denglin detection is unavailable: DLML reaches the container only through dlrt.
+ENV DENGLIN_DEVICES="all"
 
 ## Active all Hygon devices detection,
 ## works with (default) Hygon container runtime and privileged mode.

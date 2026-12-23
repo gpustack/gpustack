@@ -151,7 +151,7 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
   --set 'worker.gpuVendors={nvidia}'
 ```
 
-支持的 `worker.gpuVendors` 值：`nvidia`、`mthreads`、`amd`、`ascend`、`hygon`、`metax`、`iluvatar`、`cambricon`、`thead`、`intel`。
+支持的 `worker.gpuVendors` 值：`nvidia`、`mthreads`、`amd`、`ascend`、`hygon`、`metax`、`iluvatar`、`cambricon`、`denglin`、`thead`、`intel`。填写其他名称（例如拼写错误）会导致渲染失败，并列出受支持的值。
 
 !!! note
 
@@ -398,8 +398,8 @@ Release 部署的不仅是 Server：`gpustack-operator` 子 Chart 还会部署 K
 2. 停止 Operator 自身的控制器，但保留 Release，让 Kueue 控制器继续运行，以完成下一步的删除。只要 `gpustack-operator-worker` 和 `gpustack-operator-device-manager-*` DaemonSet 仍在运行，它们就会在您删除 `LocalQueue`、`ClusterQueue` 和 `gpustack-node-devices` AdmissionCheck 后立即重新创建这些资源，使资源数量始终无法归零：
 
     ```bash
-    kubectl -n gpustack-system scale deploy/gpustack-operator-worker --replicas=0
-    kubectl -n gpustack-system get ds -l app.kubernetes.io/name=gpustack-operator-device-manager -o name | xargs -I {} \
+    kubectl -n gpustack-system scale deploy -l app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=operator --replicas=0
+    kubectl -n gpustack-system get ds -l app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=device-manager -o name | xargs -I {} \
       kubectl -n gpustack-system patch {} -p '{"spec":{"template":{"spec":{"nodeSelector":{"gpustack.ai/uninstall-pause":"true"}}}}}'
     ```
 

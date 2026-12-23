@@ -372,6 +372,26 @@ class TestEgressResolutionHandling:
             is None
         )
 
+    def test_ipv4_mapped_ipv6_matches_both_explicit_v6_and_v4_allowlists(
+        self, monkeypatch
+    ):
+        _resolve(monkeypatch, "::ffff:192.0.2.1")
+
+        assert (
+            network_module.egress_disallowed_address(
+                "mapped.host", ["::ffff:192.0.2.1/128"]
+            )
+            is None
+        )
+        assert (
+            network_module.egress_disallowed_address("mapped.host", ["192.0.2.0/24"])
+            is None
+        )
+        assert (
+            network_module.egress_disallowed_address("mapped.host", ["10.0.0.0/8"])
+            == "::ffff:192.0.2.1"
+        )
+
     def test_a_resolver_error_fails_closed(self, monkeypatch):
         # getaddrinfo raises more than gaierror: an IDN hostname raises
         # UnicodeError before any query, and resolver failures raise OSError.

@@ -172,7 +172,7 @@ def _verify_token(
             audience=audience,
             options={
                 "verify_aud": audience is not None,
-                "verify_iss": False,
+                "verify_iss": False,  # nosec: validated in _validate_issuer
                 "require": required_claims or [],
             },
         )

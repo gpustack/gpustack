@@ -411,12 +411,11 @@ def _vllm_platform_args(
     known_max_len: Optional[int],
 ) -> List[str]:
     args: List[str] = []
-    if is_omni_model(deployment) and not find_bool_parameter(
-        check_tokens, ["omni"], tokenized=True
-    ):
+    omni = is_omni_model(deployment, BackendEnum.VLLM)
+    if omni and not find_bool_parameter(check_tokens, ["omni"], tokenized=True):
         args.append("--omni")
     if (
-        not is_omni_model(deployment)
+        not omni
         and not is_audio_model(deployment)
         and "--max-model-len" not in check_flags
         and known_max_len is not None
@@ -501,6 +500,11 @@ def _build_engine_preview(
     variables: Dict[str, Any],
     model_config: Any,
 ) -> List[str]:
+    if resolved.backend_family:
+        # Keep the image selector and backend name on the original plan.
+        resolved = resolved.model_copy(
+            update={'backend': resolved.backend_family, 'backend_version': None}
+        )
     backend = resolved.backend
     suppressed = suppressed_parameters(find_role(deployment, role_name))
 

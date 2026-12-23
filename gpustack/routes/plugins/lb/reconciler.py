@@ -15,10 +15,12 @@ targets and their instances, never from instance state — health and
 concurrency live in the gateway plugin. That is what keeps a state
 flap from rewriting the shared CR for every route.
 
-The Istio route name an EnvoyFilter matches is exactly the ingress
-name (``ai-route-route-<id>.internal``) — the fallback filter matches
-it the same way, and Istio route-name matching has no prefix
-semantics, so an exact string is the whole story.
+The Istio route name an EnvoyFilter matches is the namespace-qualified
+ingress name when the ingress lives outside the gateway's namespace
+(``qa42/ai-route-route-<id>.internal``), and the bare ingress name
+(``ai-route-route-<id>.internal``) when it does not -- Higress qualifies
+matchRule ingress names the same way. Istio route-name matching has no
+prefix semantics, so the exact string is the whole story.
 """
 
 import json
@@ -38,7 +40,11 @@ from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
     get_4xx_5xx_fallback_value,
 )
 from gpustack.gateway.labels_annotations import managed_labels
-from gpustack.gateway.utils import DestinationTupleList, scale_weight
+from gpustack.gateway.utils import (
+    DestinationTupleList,
+    lb_envoy_filter_prefix,
+    scale_weight,
+)
 from gpustack.routes.plugins.artifacts import RouteArtifactCollector
 from gpustack.routes.plugins.lb.config import (
     LB_CONTEXT_CR_NAME as CONTEXT_CR_NAME,
@@ -62,7 +68,7 @@ TARGET_CLUSTERS_HEADER = "x-higress-target-cluster"
 
 
 def envoy_filter_name(ingress_name: str) -> str:
-    return f"gpustack-lb-{ingress_name}"
+    return f"{lb_envoy_filter_prefix}{ingress_name}"
 
 
 def candidate_cluster_name(registry: Any) -> str:
@@ -344,6 +350,7 @@ def lb_route_envoy_filter(
     name: str,
     namespace: str,
     route_name: str,
+    ingress_name: Optional[str] = None,
     max_internal_redirects: Optional[int] = None,
     reselect: bool = True,
     reentry_status_codes: Optional[List[str]] = None,
@@ -378,6 +385,12 @@ def lb_route_envoy_filter(
     probe reads it back on the next event to know what pool this
     filter's redirect went live over.
 
+    ``route_name`` is the Istio route name the patches match -- the
+    namespace-qualified ingress name when the route lives outside the
+    gateway namespace. ``ingress_name`` is the bare name and stays the
+    re-entry marker value: the legacy fallback ingress matcher compares
+    the bare value.
+
     One CR instead of two: both patches address the same route by exact
     name, and the gateway cannot match a set of routes any other way, so a
     per-route filter is the floor -- merging is what is left to save."""
@@ -410,7 +423,7 @@ def lb_route_envoy_filter(
                     # to tell an internal-redirect re-entry from a first
                     # hop.
                     "value": get_4xx_5xx_fallback_value(
-                        route_name,
+                        ingress_name or route_name,
                         extra_req_headers=None,
                         include_response_headers=False,
                         max_internal_redirects=max_internal_redirects,
@@ -439,6 +452,7 @@ async def _ensure_envoy_filter(
     ingress_name: str,
     istio_networking_api: NetworkingIstioIoV1Alpha3Api,
     present: bool,
+    route_name: Optional[str] = None,
     max_internal_redirects: Optional[int] = None,
     reselect: bool = True,
     reentry_status_codes: Optional[List[str]] = None,
@@ -459,7 +473,8 @@ async def _ensure_envoy_filter(
     body = lb_route_envoy_filter(
         name=name,
         namespace=namespace,
-        route_name=ingress_name,
+        route_name=route_name or ingress_name,
+        ingress_name=ingress_name,
         max_internal_redirects=max_internal_redirects,
         reselect=reselect,
         reentry_status_codes=reentry_status_codes,
@@ -717,8 +732,10 @@ async def sync_model_route_lb(
 ) -> None:
     """Reconcile one route's LB gateway artifacts. ``ingress_name`` is
     the bare mcp-handler style name (``ai-route-route-<id>.internal``);
-    its prefixed form addresses the matchRule, the bare form is the
-    Istio route name the EnvoyFilter matches.
+    its namespace-qualified form addresses both the matchRule and the
+    EnvoyFilter's route match, while the bare form names the filter CR
+    and rides the re-entry marker (the legacy fallback matcher compares
+    the bare value).
 
     The matchRule is declared on the collector (one flush per CR across
     the mapper sync and every plugin) and the EnvoyFilter — a
@@ -930,6 +947,7 @@ async def sync_model_route_lb(
     filter_kwargs = dict(
         namespace=cfg.gateway_namespace,
         ingress_name=ingress_name,
+        route_name=full_ingress_name,
         istio_networking_api=istio_networking_api,
         present=rule_config is not None,
         reselect=reselect,

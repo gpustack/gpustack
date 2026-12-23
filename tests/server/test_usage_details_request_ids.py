@@ -410,3 +410,25 @@ async def test_rollup_write_lock_is_taken_only_when_rollups_are_written(
     await store_usage_metrics([_metric(request_id="req-rollup")], [])
     mysql_acquire.assert_awaited_with(True)
     session_acquire.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_report_that_is_not_stored_is_logged_at_info(session, caplog):
+    """A report that fails validation leaves no row behind, and the line keyed
+    on its request id is the only trace of it -- so it cannot wait for DEBUG,
+    which is off in a running deployment."""
+    with caplog.at_level(logging.INFO, logger="gpustack.server.metrics_collector"):
+        await store_usage_metrics([], [_metric(model_id=999, request_id="lost-1")])
+
+    assert await _details(session) == []
+    assert "dropped detail metric: request_id=lost-1" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_clean_flush_logs_nothing_at_info(session, caplog):
+    """A flush runs on a fixed interval for the life of the process, so the
+    tally of a flush that stored everything is DEBUG."""
+    with caplog.at_level(logging.INFO, logger="gpustack.server.metrics_collector"):
+        await store_usage_metrics([], [_metric()])
+
+    assert "usage ingest" not in caplog.text

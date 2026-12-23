@@ -4,8 +4,53 @@
   "$defs": {
     "MaintainedProfile": {
       "additionalProperties": false,
-      "description": "One single-worker launch shared by one or more GPU models.",
+      "description": "A reviewed launch shared by one or more accelerator models.",
       "properties": {
+        "contributor": {
+          "anyOf": [
+            {
+              "description": "GitHub login of the community contributor, without the @ prefix.",
+              "maxLength": 39,
+              "pattern": "^[a-zA-Z0-9]+(-[a-zA-Z0-9]+)*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Contributor"
+        },
+        "issue": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Submission issue number in gpustack/gpustack. Without contributor, show Community only.",
+          "title": "Issue"
+        },
+        "contribution_url": {
+          "anyOf": [
+            {
+              "format": "uri",
+              "maxLength": 2083,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Public link to the contribution, overriding the issue.",
+          "title": "Contribution Url"
+        },
         "backend": {
           "enum": [
             "vLLM",
@@ -92,10 +137,43 @@
           "uniqueItems": true
         },
         "gpu_count": {
-          "description": "Number of GPUs on a single worker.",
-          "minimum": 1,
-          "title": "Gpu Count",
-          "type": "integer"
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "GPUs per worker. Inferred for P/D and E/P/D.",
+          "title": "Gpu Count"
+        },
+        "worker_count": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Workers per deployment. Defaults to one or the sum of engine workers.",
+          "title": "Worker Count"
+        },
+        "disaggregation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecipeDisaggregation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "backend_parameters": {
           "description": "One --flag or --flag=value per item.",
@@ -116,11 +194,331 @@
       },
       "required": [
         "backend",
-        "hardware",
-        "gpu_count"
+        "hardware"
       ],
       "title": "MaintainedProfile",
+      "type": "object",
+      "anyOf": [
+        {
+          "required": [
+            "gpu_count"
+          ],
+          "properties": {
+            "gpu_count": {
+              "type": "integer"
+            }
+          }
+        },
+        {
+          "required": [
+            "disaggregation"
+          ],
+          "properties": {
+            "disaggregation": {
+              "type": "object"
+            }
+          }
+        }
+      ]
+    },
+    "RecipeDisaggregation": {
+      "description": "Portable deployment intent. The target cluster resolves the launch plan.",
+      "properties": {
+        "mode": {
+          "title": "Mode",
+          "type": "string",
+          "enum": [
+            "sglang-mooncake",
+            "sglang-nixl",
+            "vllm-ascend-mooncake",
+            "vllm-mooncake",
+            "vllm-nixl"
+          ]
+        },
+        "topology": {
+          "default": "pd",
+          "enum": [
+            "pd",
+            "epd"
+          ],
+          "title": "Topology",
+          "type": "string"
+        },
+        "features": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Features",
+          "type": "array"
+        },
+        "vendor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Vendor"
+        },
+        "readiness": {
+          "default": "any_per_role",
+          "enum": [
+            "any_per_role",
+            "all"
+          ],
+          "title": "Readiness",
+          "type": "string"
+        },
+        "kv_load_failure_policy": {
+          "default": "fail",
+          "enum": [
+            "fail",
+            "recompute"
+          ],
+          "title": "Kv Load Failure Policy",
+          "type": "string"
+        },
+        "roles": {
+          "items": {
+            "$ref": "#/$defs/RecipeRole"
+          },
+          "title": "Roles",
+          "type": "array",
+          "minItems": 2
+        }
+      },
+      "required": [
+        "mode",
+        "roles"
+      ],
+      "title": "RecipeDisaggregation",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "RecipeLocalCache": {
+      "additionalProperties": false,
+      "description": "Per-engine cache sizing. A shared service ID belongs to one cluster.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "mode": {
+          "const": "local",
+          "default": "local",
+          "title": "Mode",
+          "type": "string"
+        },
+        "ram_ratio": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ram Ratio"
+        },
+        "ram_size": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ram Size"
+        },
+        "chunk_size": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Chunk Size"
+        }
+      },
+      "title": "RecipeLocalCache",
       "type": "object"
+    },
+    "RecipeRole": {
+      "description": "Portable settings for one engine or a managed CPU service.",
+      "properties": {
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Env",
+          "type": "object"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string",
+          "enum": [
+            "encoder",
+            "prefill",
+            "decode",
+            "router",
+            "kv-conductor"
+          ]
+        },
+        "gpu_count": {
+          "default": 1,
+          "minimum": 1,
+          "title": "Gpu Count",
+          "type": "integer"
+        },
+        "worker_count": {
+          "default": 1,
+          "minimum": 1,
+          "title": "Worker Count",
+          "type": "integer"
+        },
+        "replicas": {
+          "default": 1,
+          "minimum": 1,
+          "title": "Replicas",
+          "type": "integer"
+        },
+        "backend": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Backend"
+        },
+        "backend_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Backend Version"
+        },
+        "backend_parameters": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Backend Parameters",
+          "type": "array"
+        },
+        "default_suppressions": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoleDefaultSuppressions"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "resources": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoleResources"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "extended_kv_cache": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecipeLocalCache"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "RecipeRole",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "RoleDefaultSuppressions": {
+      "properties": {
+        "backend_parameters": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Backend Parameters",
+          "type": "array"
+        },
+        "env": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Env",
+          "type": "array"
+        }
+      },
+      "title": "RoleDefaultSuppressions",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "RoleResources": {
+      "description": "What a role's container asks for besides accelerators.\n\nOnly meaningful for a role that holds no weights, such as the router or\nKV Conductor. It is not a Model-level field with the usual inherit-when-None\nrule: prefill and decode get these numbers from sizing, and a hand-typed\nvalue there would only fight the estimate.",
+      "properties": {
+        "cpu": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cpu"
+        },
+        "memory": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Memory"
+        }
+      },
+      "title": "RoleResources",
+      "type": "object",
+      "additionalProperties": false
     },
     "StandaloneModel": {
       "additionalProperties": false,
@@ -189,6 +587,19 @@
           ],
           "default": null,
           "title": "Parameters"
+        },
+        "base_repo_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-zA-Z0-9_][\\w.-]*/[a-zA-Z0-9_][\\w.-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Base Repo Id"
         },
         "modelscope_id": {
           "anyOf": [

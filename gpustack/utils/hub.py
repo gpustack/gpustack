@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import logging
 import gzip
@@ -366,6 +367,31 @@ def match_model_scope_file_paths(
     return matching_paths
 
 
+_MAX_REPO_JSON_BYTES = 32 * 1024 * 1024  # 32 MiB
+
+
+def _read_stream_bounded(stream: Any, max_bytes: int) -> bytes:
+    """Read binary stream up to max_bytes, raising ValueError if larger."""
+    chunks: List[bytes] = []
+    remaining = max_bytes + 1
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    data = b"".join(chunks)
+    if len(data) > max_bytes:
+        raise ValueError(f"Content exceeds maximum allowed size of {max_bytes} bytes")
+    return data
+
+
+def _decompress_gzip_bounded(data: bytes, max_bytes: int) -> bytes:
+    """Decompress gzip payload while enforcing a maximum uncompressed byte size."""
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
+        return _read_stream_bounded(gz, max_bytes)
+
+
 def read_repo_file_content(  # noqa: C901
     model: Model,
     file_path: str,
@@ -394,14 +420,18 @@ def read_repo_file_content(  # noqa: C901
             hffs = HfFileSystem(token=token)
             repo_path = f"{model.huggingface_repo_id}/{file_path}"
             with hffs.open(repo_path, "rb") as f:
-                content = f.read()
+                content = _read_stream_bounded(f, _MAX_REPO_JSON_BYTES)
                 if (
                     content
                     and content.startswith(b"\x1f\x8b")
                     and not file_path.endswith(".gz")
                 ):
                     try:
-                        content = gzip.decompress(content)
+                        content = _decompress_gzip_bounded(
+                            content, _MAX_REPO_JSON_BYTES
+                        )
+                    except ValueError:
+                        raise
                     except Exception as e:
                         logger.warning(
                             f"Failed to decompress gzip content for {file_path}: {e}"
@@ -506,6 +536,56 @@ def sum_weight_file_sizes(files: Iterable[Tuple[str, int]]) -> int:
         for name, size in sizes.items()
         if not (has_safetensors and name.endswith(".bin"))
     )
+
+
+_SHARD_SUFFIX_PATTERN = re.compile(r"-\d+-of-\d+")
+
+
+def _diffusers_weight_variant(name: str) -> Optional[str]:
+    """
+    Get the diffusers variant of a weight file name, e.g. "fp16" for
+    diffusion_pytorch_model.fp16.safetensors, model.fp16-00001-of-00002.safetensors
+    and model-00001-of-00002.fp16.safetensors, or None for the default weights.
+    """
+    stem = _SHARD_SUFFIX_PATTERN.sub("", os.path.splitext(name)[0])
+    parts = stem.split(".", 1)
+    return parts[1] if len(parts) == 2 else None
+
+
+def sum_diffusion_component_weight_sizes(files: Iterable[Tuple[str, int]]) -> int:
+    """
+    Sum the sizes of the weight files that a diffusers pipeline loads for one
+    component, such as unet or text_encoder.
+
+    A component directory often ships the same weights several times, and diffusers
+    loads only one copy:
+    - variants such as *.fp16.safetensors or *.non_ema.bin are loaded only when the
+      variant is requested, so the default weights count when there are any, and the
+      largest variant otherwise.
+    - openvino_*.bin and the files in nested directories such as onnx/ or
+      openvino/ are exports for other runtimes, and training_args.bin is not weights.
+    - safetensors win over bin, see sum_weight_file_sizes.
+    Example: https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0
+
+    Args:
+        files: The (file path relative to the component directory, size) pairs.
+    Returns:
+        int: The size of the component weights
+    """
+    variants: Dict[Optional[str], List[Tuple[str, int]]] = {}
+    for name, size in files:
+        if (
+            "/" in name
+            or name.startswith("openvino_")
+            or name == "training_args.bin"
+            or not name.endswith((".safetensors", ".bin", ".pt", ".pth"))
+        ):
+            continue
+        variants.setdefault(_diffusers_weight_variant(name), []).append((name, size))
+
+    if None in variants:
+        return sum_weight_file_sizes(variants[None])
+    return max((sum_weight_file_sizes(group) for group in variants.values()), default=0)
 
 
 def _compile_tensor_matcher(
@@ -824,15 +904,14 @@ def get_model_weight_size(model: Model, token: Optional[str] = None) -> int:
 def get_diffusion_model_weight_size(model: Model, token: Optional[str] = None) -> int:
     """
     Get the size of the diffusion model weights.
-    This is the sum of all weight files with extensions .safetensors, .bin, .pt, or .pth located in the root directory
-    and also specified in the model_index.
+    This is the sum of the weights the pipeline loads for each component specified in the model_index,
+    see sum_diffusion_component_weight_sizes for which files count.
     Args:
         model: Model to get the weight size for
         token: Optional Hugging Face API token
     Returns:
         int: The size of the model weights
     """
-    weight_file_extensions = (".safetensors", ".bin", ".pt", ".pth")
     if model.source == SourceEnum.HUGGING_FACE:
         repo_id = model.huggingface_repo_id
     elif model.source == SourceEnum.MODEL_SCOPE:
@@ -851,19 +930,20 @@ def get_diffusion_model_weight_size(model: Model, token: Optional[str] = None) -
     if isinstance(pipeline_data, list) and len(pipeline_data) > 0:
         pipeline_data = pipeline_data[0]
 
-    sum_size = 0
+    component_files: Dict[str, List[Tuple[str, int]]] = {}
     repo_file_infos = list_repo(repo_id, model.source, token=token, root_dir_only=False)
     for file_info in repo_file_infos:
         name_split = file_info.get("name", "").split("/", 1)
-        if (
-            len(name_split) <= 1
-            or pipeline_data.get(name_split[0], None) is None
-            or not name_split[1].endswith(weight_file_extensions)
-        ):
+        if len(name_split) <= 1 or pipeline_data.get(name_split[0], None) is None:
             continue
-        sum_size += file_info.get("size", 0)
+        component_files.setdefault(name_split[0], []).append(
+            (name_split[1], file_info.get("size", 0))
+        )
 
-    return sum_size
+    return sum(
+        sum_diffusion_component_weight_sizes(files)
+        for files in component_files.values()
+    )
 
 
 def get_pretrained_config(model: Model, **kwargs):

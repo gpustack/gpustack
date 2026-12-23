@@ -161,6 +161,9 @@ def project_pd_execution_model(
         role.env_mode = "replace"
 
     projected._frozen_pd_mode = mode
+    projected._frozen_pd_engine_roles = {
+        name: role for name, role in plan.roles.items() if role.backend_family
+    }
     projected._frozen_pd_entrypoints = {
         name: role.entrypoint for name, role in plan.roles.items()
     }

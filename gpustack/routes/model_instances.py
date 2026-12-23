@@ -6,6 +6,7 @@ from typing import AsyncIterator, Dict, List, Optional, Sequence, Tuple
 import aiohttp
 from fastapi import APIRouter, Request, Response, HTTPException
 from pydantic import ValidationError
+from starlette.datastructures import Headers
 from fastapi.responses import (
     StreamingResponse,
     RedirectResponse,
@@ -24,23 +25,33 @@ from gpustack.server.pd.runtime import (
 from gpustack.server.model_revisions import model_revision_by_id
 from gpustack.server.worker_request import (
     build_log_stream_timeout,
+    classify_log_connection_error,
     format_log_stream_exception,
+    raise_for_log_tunnel_disconnect,
     request_to_worker,
     stream_to_worker,
 )
 from gpustack.utils.name import is_router_recovery_workload_name
 from gpustack.utils.motor_kv_conductor import KV_CONDUCTOR_ROLE
-from gpustack.worker.logs import LogOptionsDep
+from gpustack.worker.logs import (
+    LOG_RESTART_HEADER,
+    LogOptionsDep,
+    LogRestartCount,
+    log_round_unavailable,
+    select_log_restart,
+)
 from gpustack.api.exceptions import (
     HTTPException as APIHTTPException,
     BadRequestException,
     ConflictException,
+    ErrorResponse,
     ForbiddenException,
     InternalServerErrorException,
     InvalidException,
     NotFoundException,
     PreconditionFailedException,
 )
+from gpustack.scheduler.pd_artifact_platform import worker_for_bound_engine
 from gpustack.schemas.workers import PD_CONFIGURED_KV_CONDUCTOR, Worker
 from gpustack.schemas.model_revisions import PDExecutionConfig
 from gpustack.schemas.clusters import Cluster
@@ -74,6 +85,7 @@ from gpustack.schemas.models import (
     RoleNameEnum,
     RouterCPURejection,
     ServeLogOptionsResponse,
+    frozen_backend_family,
     get_backend,
     role_effective_model,
     require_backend_family,
@@ -102,7 +114,6 @@ from gpustack.utils.model_instance_workers import (
     get_model_instance_worker_match,
     get_model_instance_workloads,
     inference_proxy_unavailable,
-    maintenance_inference_path_unavailable,
     managed_worker_observed_ready,
     workload_topology,
     model_instance_legacy_stop,
@@ -311,6 +322,11 @@ async def get_pd_execution_config(
     if instance.role not in config.plan.roles:
         raise ConflictException(
             message="The bound PD plan does not define the member's role"
+        )
+    engine = config.plan.roles[instance.role]
+    if engine.backend_family and worker_for_bound_engine(worker, engine) is None:
+        raise ConflictException(
+            message="The assigned Worker does not support the planned engine family or image framework"
         )
     features = getattr(getattr(worker, 'status', None), 'pd_execution_features', None)
     roles = config.spec.get('roles') or []
@@ -582,7 +598,7 @@ async def get_model_instance_dashboard(
     return RedirectResponse(url=dashboard_url, status_code=302)
 
 
-async def fetch_model_instance(session, ctx, id):
+async def fetch_model_instance(session, ctx, id, *, require_worker: bool = True):
     model_instance = await ModelInstance.one_by_id_with_model_files(session, id)
     # Check visibility before the worker-assignment check so a missing
     # instance and a cross-tenant instance return the same "not found"
@@ -592,7 +608,7 @@ async def fetch_model_instance(session, ctx, id):
         model_instance,
         not_found_message="Model instance not found",
     )
-    if not model_instance.worker_id:
+    if require_worker and not model_instance.worker_id:
         raise NotFoundException(message="Model instance not assigned to a worker")
     return model_instance
 
@@ -613,11 +629,18 @@ async def get_serving_logs(  # noqa: C901
     worker_id: Optional[int] = None,
     container_name: Optional[str] = None,
     source: Optional[str] = None,
+    restart_count: LogRestartCount = None,
 ):
     # Inline session released after the initial lookups so a long-lived
     # follow-log stream doesn't hold a database connection for its duration.
     async with async_session() as session:
-        model_instance = await fetch_model_instance(session, ctx, id)
+        model_instance = await fetch_model_instance(
+            session, ctx, id, require_worker=False
+        )
+        current = model_instance.restart_count or 0
+        target = select_log_restart(
+            current, restart_count, log_options.previous, source
+        )
 
         if source is not None:
             if worker_id is None or container_name or log_options.previous:
@@ -627,15 +650,25 @@ async def get_serving_logs(  # noqa: C901
                         " with container or previous"
                     )
                 )
+        if not model_instance.worker_id:
+            if source is not None:
+                raise NotFoundException(message="Log source is unavailable")
+            raise log_round_unavailable(
+                target != current, "Model instance not assigned to a worker"
+            )
         valid_worker_ids = set(member_worker_ids(model_instance))
         # Determine target worker ID
-        target_worker_id = worker_id or model_instance.worker_id
+        target_worker_id = model_instance.worker_id if worker_id is None else worker_id
         if target_worker_id not in valid_worker_ids:
             raise NotFoundException(
                 message=f"Worker {target_worker_id} not found for model instance {id}"
             )
 
         worker = await fetch_worker(session, target_worker_id)
+        if worker.cluster_id != model_instance.cluster_id:
+            raise NotFoundException(
+                message="Log Worker does not belong to this cluster"
+            )
         if container_name and container_name != 'default':
             is_main = target_worker_id == model_instance.worker_id
             ray_subordinate = not is_main and await _is_vllm_ray_subordinate(
@@ -656,35 +689,78 @@ async def get_serving_logs(  # noqa: C901
             limit=log_options.limit,
             source=source,
         )
+        if restart_count is not None:
+            params["restart_count"] = restart_count
 
     if source is not None:
-        await _resolve_visible_log_source(request, model_instance, worker, source)
+        _, descriptor = await _resolve_visible_log_source(
+            request, model_instance, worker, source, for_view=True
+        )
+        target = descriptor.restart_count
+
+    # Historical and terminal streams are finite. Keep range parameters intact
+    # so the Worker can reject offset combined with follow or a positive tail.
+    if target != current or model_instance.state in (
+        ModelInstanceStateEnum.ERROR,
+        ModelInstanceStateEnum.UNREACHABLE,
+    ):
+        if log_options.offset is None:
+            params["follow"] = False
+    elif not log_options.offset:
+        params["check_log_readiness"] = True
 
     timeout = build_log_stream_timeout(
-        follow=log_options.follow,
+        follow=params["follow"],
         timeout_seconds=(
             request.app.state.server_config.log_stream_timeout_seconds
-            if log_options.follow
+            if params["follow"]
             else None
         ),
     )
 
     # Both modes stream. Reading the whole body first would hold an entire
     # serving log in the server process, and these run to gigabytes.
-    return StreamingResponseWithStatusCode(
-        stream_to_worker(
-            worker=worker,
-            method="GET",
-            path=f"serveLogs/{model_instance.id}",
-            proxy_client=request.app.state.http_client,
-            no_proxy_client=request.app.state.http_client_no_proxy,
-            params=params,
-            timeout=timeout,
-            on_exception=format_log_stream_exception,
-            raw=True,
-        ),
-        media_type="application/octet-stream",
+    stream = stream_to_worker(
+        worker=worker,
+        method="GET",
+        path=f"serveLogs/{model_instance.id}",
+        proxy_client=request.app.state.http_client,
+        no_proxy_client=request.app.state.http_client_no_proxy,
+        params=params,
+        timeout=timeout,
+        on_exception=format_log_stream_exception,
+        raw=True,
+        classify_log_connection_errors=True,
     )
+    if restart_count is not None:
+        stream = _verified_log_round(stream, restart_count)
+    return StreamingResponseWithStatusCode(
+        stream, media_type="application/octet-stream"
+    )
+
+
+async def _verified_log_round(stream, restart_count: int):
+    """Old Workers can ignore unknown query parameters. Verify before sending bytes."""
+    async with aclosing(stream):
+        first = await anext(stream, None)
+        if first is None:
+            return
+        _, headers, status = first
+        if status < 400 and Headers(headers).get(LOG_RESTART_HEADER) != str(
+            restart_count
+        ):
+            error = ErrorResponse(
+                code=502,
+                reason="BadGateway",
+                message="Worker did not confirm the requested log round",
+            )
+            yield error.model_dump_json(exclude_none=True), {
+                "content-type": "application/json"
+            }, 502
+            return
+        yield first
+        async for chunk in stream:
+            yield chunk
 
 
 @router.get(
@@ -1327,6 +1403,8 @@ async def fetch_serve_log_options_from_worker(
     worker: Worker,
     model_instance_id: int,
     current_restart_count: Optional[int] = None,
+    *,
+    for_view: bool = False,
 ) -> ServeLogOptionsResponse:
     timeout = aiohttp.ClientTimeout(total=envs.PROXY_TIMEOUT, sock_connect=5)
     try:
@@ -1342,7 +1420,10 @@ async def fetch_serve_log_options_from_worker(
             proxy_client=request.app.state.http_client,
             no_proxy_client=request.app.state.http_client_no_proxy,
             timeout=timeout,
+            raise_on_error=not for_view,
         )
+        if for_view:
+            raise_for_log_tunnel_disconnect(worker, resp)
     except Exception as e:
         raise ValueError(str(e)) from e
 
@@ -1407,6 +1488,7 @@ async def get_model_instance_log_options(
             return ModelInstanceLogWorkerOption(
                 worker_id=wid,
                 name=display_name,
+                current_restart_count=payload.current_restart_count,
                 restarts=payload.restarts,
                 error=None,
             )
@@ -1908,13 +1990,11 @@ async def _validate_workload_layout(session, instance, workloads) -> None:
         )
     model = role_effective_model(model, instance.role)
     backend = get_backend(model)
-    family = (
-        backend
-        if instance.role == 'router'
-        else await resolve_backend_family_name(
+    family = backend
+    if instance.role != 'router':
+        family = frozen_backend_family(model) or await resolve_backend_family_name(
             session, backend, model.owner_principal_id, cached=False
         )
-    )
     if (
         family == BackendEnum.VLLM
         and vllm_lb_mode(model.backend_parameters) == "hybrid"
@@ -2792,7 +2872,7 @@ def _legacy_readiness_override(instance, worker, reported_state) -> dict:
     # the primary can confirm that the inference endpoint is serving.
     if worker.id != instance.worker_id or instance.draining_since is not None:
         return {"state": instance.state, "state_message": instance.state_message}
-    if maintenance_inference_path_unavailable(worker):
+    if inference_proxy_unavailable(worker):
         if instance.state == ModelInstanceStateEnum.ERROR:
             return {"state": instance.state, "state_message": instance.state_message}
         return {
@@ -3334,7 +3414,9 @@ async def delete_model_instance(
         response.status_code = 202
 
 
-async def _resolve_visible_log_source(request, instance, worker, selector):
+async def _resolve_visible_log_source(
+    request, instance, worker, selector, *, for_view=False
+):
     """Authorize a source identically for viewing and selected-source download."""
     worker_id = worker.id
     if (
@@ -3348,18 +3430,39 @@ async def _resolve_visible_log_source(request, instance, worker, selector):
             worker,
             instance.id,
             current_restart_count=instance.restart_count or 0,
+            for_view=for_view,
         )
     except Exception as exc:
+        # Options discovery wraps transport failures in ValueError. The viewer
+        # needs the same retry signal here as it gets when opening the stream.
+        if for_view:
+            cause = exc.__cause__ if isinstance(exc, ValueError) else None
+            error = classify_log_connection_error(cause or exc)
+            if error is not None:
+                raise APIHTTPException(
+                    error.code, error.reason, error.message, error.details
+                ) from exc
         raise HTTPException(
             status_code=502, detail="Log sources are unavailable on this Worker"
         ) from exc
     for entry in payload.restarts:
         for source in entry.sources:
-            if (
-                source.id == selector
-                and source.available
-                and _log_source_visible(instance, worker_id, source)
+            if source.id == selector and _log_source_visible(
+                instance, worker_id, source
             ):
+                if not source.available:
+                    if not for_view:
+                        raise NotFoundException(message="Log source is unavailable")
+                    # Download progress can precede creation of the startup file.
+                    if (
+                        source.kind == "preparation"
+                        and not source.previous
+                        and _downloading_model_file_id(instance) is not None
+                    ):
+                        return worker, source
+                    raise log_round_unavailable(
+                        source.previous, "Log source is unavailable"
+                    )
                 return worker, source
     raise NotFoundException(message="Log source is unavailable")
 

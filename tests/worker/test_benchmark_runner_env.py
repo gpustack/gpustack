@@ -16,6 +16,7 @@ from gpustack.schemas.benchmark import (
     BenchmarkTargetModeEnum,
     ModelInstanceSnapshot,
 )
+from gpustack.utils.command import TRUST_REMOTE_CODE_PARAMS, find_bool_parameter
 from gpustack.worker.benchmark import runner as runner_module
 from gpustack.worker.benchmark.runner import BenchmarkRunner
 
@@ -28,6 +29,7 @@ def _snapshot(
     backend_parameters=None,
     injected_backend_parameters=None,
     run_command=None,
+    trust_remote_code=None,
 ) -> ModelInstanceSnapshot:
     return ModelInstanceSnapshot(
         id=abs(hash(name)) % 1000,
@@ -40,6 +42,7 @@ def _snapshot(
         backend_parameters=backend_parameters,
         injected_backend_parameters=injected_backend_parameters,
         run_command=run_command,
+        trust_remote_code=trust_remote_code,
     )
 
 
@@ -434,6 +437,7 @@ class TestTrustRemoteCodeDetection:
     )
     def test_detects_in_run_command(self, config, monkeypatch, run_command):
         snap = _snapshot("mi", worker_id=10, run_command=run_command)
+        snap = type(snap).model_validate_json(snap.model_dump_json())
         runner = self._init_runner(
             config, monkeypatch, [snap], target_name="mi", worker_id=10
         )
@@ -446,7 +450,12 @@ class TestTrustRemoteCodeDetection:
             {"backend_parameters": ["--max-model-len=4096"]},
             {"backend_parameters": ["--trust-remote-code=false"]},
             {"backend_parameters": ["--trust_remote_code=0"]},
+            {"backend_parameters": ["--trust-remote-code", "--trust-remote-code=no"]},
+            {"backend_parameters": ["--trust-remote-code", "--no-trust-remote-code"]},
+            {"backend_parameters": ["--trust-remote-code=••••••"]},
+            {"injected_backend_parameters": ["--trust_remote_code", "[redacted]"]},
             {"run_command": "vllm serve {{model_path}} --trust-remote-code=false"},
+            {"run_command": "vllm serve {{model_path}} --trust-remote-code=••••••"},
         ],
     )
     def test_omits_processor_args_when_disabled_or_absent(
@@ -458,3 +467,73 @@ class TestTrustRemoteCodeDetection:
         )
         args = runner._build_command_args()
         assert "--processor-args" not in args
+
+    @pytest.mark.parametrize("trusted", [False, True])
+    def test_uses_captured_decision_across_snapshot_serialization(
+        self, config, monkeypatch, trusted
+    ):
+        snapshot = _snapshot(
+            "mi",
+            backend_parameters=["--trust-remote-code=••••••"],
+            injected_backend_parameters=["--trust-remote-code=••••••"],
+            trust_remote_code=trusted,
+        )
+        snapshot = ModelInstanceSnapshot.model_validate_json(snapshot.model_dump_json())
+        legacy_trust = find_bool_parameter(
+            snapshot.injected_backend_parameters, TRUST_REMOTE_CODE_PARAMS
+        )
+        assert legacy_trust is trusted
+        runner = self._init_runner(
+            config, monkeypatch, [snapshot], target_name="mi", worker_id=10
+        )
+
+        assert ("--processor-args" in runner._build_command_args()) is trusted
+
+    def test_legacy_serialization_denies_trust_after_masking_an_env_alias(self):
+        snapshot = _snapshot(
+            "mi",
+            backend_parameters=[
+                "--dtype float16 --trust-remote-code",
+                "opaque-test-canary",
+                "--port=8000",
+            ],
+        )
+        snapshot.env = {"API_TOKEN": "opaque-test-canary"}
+
+        serialized = snapshot.model_dump()
+
+        assert serialized["backend_parameters"] == [
+            "--dtype float16 --trust-remote-code=false",
+            "--port=8000",
+        ]
+        assert serialized["env"] == {"API_TOKEN": "••••••"}
+        assert not find_bool_parameter(
+            serialized["backend_parameters"], TRUST_REMOTE_CODE_PARAMS
+        )
+
+    @pytest.mark.parametrize("operand", ["Qwen/Qwen3-8B", "{{model_path}}", "--"])
+    def test_denied_trust_preserves_following_model_reference_or_separator(
+        self, operand
+    ):
+        snapshot = _snapshot(
+            "mi",
+            backend_parameters=["--trust-remote-code", operand, "--port=8000"],
+            trust_remote_code=False,
+        )
+
+        assert snapshot.model_dump()["backend_parameters"] == [
+            "--trust-remote-code=false",
+            operand,
+            "--port=8000",
+        ]
+
+    @pytest.mark.parametrize(
+        ("parameter", "trusted"),
+        [("--trust-remote-code=••••••", False), ("--trust-remote-code=true", True)],
+    )
+    def test_command_fallback_requires_explicit_opt_in(self, parameter, trusted):
+        runner = _make_runner()
+        runner._trust_remote_code = None
+        runner._model_backend_parameters = [parameter]
+
+        assert ("--processor-args" in runner._build_command_args()) is trusted

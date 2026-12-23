@@ -1,0 +1,361 @@
+"""Unified URL and SSRF validation primitives.
+
+Centralizes URL structural validation, IPv4/IPv6 address normalization
+(including IPv4-mapped, 6to4, and Teredo IPv6 unwrapping), cloud metadata and
+internal-network filtering, and per-hop ``httpx`` redirect hooks so outbound
+HTTP callers do not hand-roll inconsistent checks.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import socket
+from typing import TYPE_CHECKING, Awaitable, Callable, Iterable, Optional, Tuple, Union
+from urllib.parse import ParseResult, urlparse
+
+if TYPE_CHECKING:
+    import httpx
+
+
+IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
+
+# Cloud instance-metadata and link-local address ranges that must never be
+# targeted by user-influenced outbound requests.
+_CLOUD_METADATA_NETWORKS: Tuple[
+    Union[ipaddress.IPv4Network, ipaddress.IPv6Network], ...
+] = (
+    # IPv4 link-local (AWS, GCP, Azure, DigitalOcean IMDS: 169.254.169.254).
+    ipaddress.ip_network("169.254.0.0/16"),
+    # IPv6 link-local.
+    ipaddress.ip_network("fe80::/10"),
+    # AWS EC2 IMDSv2 IPv6 endpoint.
+    ipaddress.ip_network("fd00:ec2::254/128"),
+    # Alibaba Cloud ECS metadata endpoint.
+    ipaddress.ip_network("100.100.100.200/32"),
+    # Oracle Cloud metadata endpoint.
+    ipaddress.ip_network("192.0.0.192/32"),
+)
+
+# RFC 6598 Shared Address Space (CGNAT), commonly used in cloud VPCs and
+# overlay networks alongside RFC 1918 private space.
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
+# RFC 6052 Well-Known NAT64 prefix carrying an embedded IPv4 address in the
+# low 32 bits. Local-use 64:ff9b:1::/48 (RFC 8215) supports variable prefix
+# lengths whose low 32 bits are not guaranteed to be an IPv4 address.
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+
+
+class URLSecurityError(ValueError):
+    """Raised when a URL or its resolved destination fails security validation."""
+
+
+class CredentialsInURLError(URLSecurityError):
+    """Raised when a URL embeds userinfo credentials where disallowed."""
+
+
+def validate_http_url(
+    url: str,
+    *,
+    allowed_schemes: Tuple[str, ...] = ("http", "https"),
+    allow_credentials: bool = False,
+    allow_query: bool = True,
+    allow_fragment: bool = True,
+    allow_port_zero: bool = False,
+    max_length: Optional[int] = 2048,
+) -> ParseResult:
+    """Validate URL syntax, transport scheme, length, and embedded credentials.
+
+    Args:
+        url: Candidate URL string.
+        allowed_schemes: Lowercase scheme names permitted for this caller.
+        allow_credentials: Whether userinfo (``user:pass@``) is permitted.
+        allow_query: Whether a query string (``?``) is permitted.
+        allow_fragment: Whether a fragment (``#``) is permitted.
+        allow_port_zero: Whether explicit ``:0`` port is permitted.
+        max_length: Optional maximum character length.
+
+    Returns:
+        The parsed ``urllib.parse.ParseResult``.
+
+    Raises:
+        CredentialsInURLError: If embedded credentials are present and disallowed.
+        URLSecurityError: If any other validation check fails.
+    """
+    if not isinstance(url, str) or not url:
+        raise URLSecurityError("URL must be a non-empty string")
+    if max_length is not None and len(url) > max_length:
+        raise URLSecurityError(f"URL must be at most {max_length} characters")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise URLSecurityError("URL must not contain whitespace or control characters")
+
+    try:
+        parsed = urlparse(url)
+        port = parsed.port
+    except ValueError:
+        # Return a static error message so urlparse exceptions on malformed or
+        # NFKC-invalid authorities cannot echo embedded credentials.
+        raise URLSecurityError("Invalid URL") from None
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in allowed_schemes:
+        schemes_label = "/".join(allowed_schemes)
+        raise URLSecurityError(f"URL must use an allowed scheme ({schemes_label})")
+    if not parsed.hostname:
+        raise URLSecurityError("URL must include a host")
+    if not allow_port_zero and port == 0:
+        raise URLSecurityError("URL port must not be 0")
+    if not allow_credentials and (
+        parsed.username is not None or parsed.password is not None
+    ):
+        raise CredentialsInURLError("URL must not embed credentials")
+    if not allow_query and (parsed.query or "?" in url):
+        raise URLSecurityError("URL must not include a query string")
+    if not allow_fragment and (parsed.fragment or "#" in url):
+        raise URLSecurityError("URL must not include a fragment")
+
+    return parsed
+
+
+def normalize_ip_address(raw: str) -> IPAddress:
+    """Parse an IP literal, stripping IPv6 zone IDs and unwrapping IPv4-mapped IPv6.
+
+    Args:
+        raw: IP address string (optionally containing an IPv6 ``%zone`` suffix).
+
+    Returns:
+        An ``IPv4Address`` or ``IPv6Address`` with ``::ffff:a.b.c.d`` unwrapped
+        to its ``IPv4Address`` counterpart.
+    """
+    cleaned = raw.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if "%" in cleaned:
+        cleaned = cleaned.split("%", 1)[0]
+    ip = ipaddress.ip_address(cleaned)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def extract_effective_ips(raw: str) -> Tuple[IPAddress, ...]:
+    """Return every effective IP represented by ``raw``, including embedded IPv4s.
+
+    Unwraps IPv4-mapped IPv6 (``::ffff:169.254.169.254``), 6to4
+    (``2002:a9fe:a9fe::1``), Teredo, and RFC 6052 well-known NAT64
+    (``64:ff9b::/96``) addresses so embedded IPv4 targets cannot bypass IPv4
+    metadata, loopback, or private-range checks.
+    """
+    cleaned = raw.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if "%" in cleaned:
+        cleaned = cleaned.split("%", 1)[0]
+    ip = ipaddress.ip_address(cleaned)
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return (ip.ipv4_mapped,)
+        embedded: list[IPAddress] = [ip]
+        if ip.sixtofour is not None:
+            embedded.append(ip.sixtofour)
+        if ip.teredo is not None:
+            embedded.extend(ip.teredo)
+        if ip in _NAT64_WELL_KNOWN_PREFIX:
+            embedded.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+        return tuple(embedded)
+    return (ip,)
+
+
+def is_metadata_ip(ip: IPAddress) -> bool:
+    """Return True if ``ip`` falls in a link-local or cloud metadata range."""
+    if ip.is_link_local:
+        return True
+    return any(
+        ip.version == net.version and ip in net for net in _CLOUD_METADATA_NETWORKS
+    )
+
+
+def is_private_or_internal_ip(ip: IPAddress) -> bool:
+    """Return True if ``ip`` is private (RFC 1918 / ULA) or CGNAT (100.64.0.0/10).
+
+    Excludes loopback, link-local, unspecified, and multicast ranges so callers
+    can toggle ``block_loopback``, ``block_metadata``, ``block_unspecified``,
+    and ``block_multicast`` independently of ``block_private``.
+    """
+    if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        return False
+    if ip.is_private:
+        return True
+    return ip.version == 4 and ip in _CGNAT_NETWORK
+
+
+def disallowed_ip_reason(
+    raw: str,
+    *,
+    block_metadata: bool = True,
+    block_private: bool = False,
+    block_loopback: bool = False,
+    block_unspecified: bool = True,
+    block_multicast: bool = True,
+    block_reserved: bool = False,
+) -> Optional[str]:
+    """Return a human-readable rejection reason if ``raw`` violates policy, else None."""
+    try:
+        effective_ips = extract_effective_ips(raw)
+    except ValueError:
+        return "invalid IP address"
+
+    for ip in effective_ips:
+        if block_metadata and is_metadata_ip(ip):
+            return "link-local or cloud metadata address"
+        if block_unspecified and ip.is_unspecified:
+            return "unspecified address"
+        if block_loopback and ip.is_loopback:
+            return "loopback address"
+        if block_private and is_private_or_internal_ip(ip):
+            return "private or internal address"
+        if block_multicast and ip.is_multicast:
+            return "multicast address"
+        if block_reserved and ip.is_reserved:
+            return "reserved address"
+    return None
+
+
+def validate_resolved_addresses(
+    host: str,
+    addresses: Iterable[str],
+    *,
+    block_metadata: bool = True,
+    block_private: bool = False,
+    block_loopback: bool = False,
+    block_unspecified: bool = True,
+    block_multicast: bool = True,
+    block_reserved: bool = False,
+) -> None:
+    """Raise ``URLSecurityError`` if any resolved address for ``host`` is disallowed."""
+    for address in addresses:
+        reason = disallowed_ip_reason(
+            address,
+            block_metadata=block_metadata,
+            block_private=block_private,
+            block_loopback=block_loopback,
+            block_unspecified=block_unspecified,
+            block_multicast=block_multicast,
+            block_reserved=block_reserved,
+        )
+        if reason is not None:
+            raise URLSecurityError(
+                f"{host} resolves to {address}, which is blocked ({reason})"
+            )
+
+
+async def async_check_host_addresses(
+    host: str,
+    *,
+    block_metadata: bool = True,
+    block_private: bool = False,
+    block_loopback: bool = False,
+    block_unspecified: bool = True,
+    block_multicast: bool = True,
+    block_reserved: bool = False,
+    fail_closed_on_dns_error: bool = True,
+) -> None:
+    """Resolve ``host`` asynchronously and verify every address against SSRF policy."""
+    if not host:
+        raise URLSecurityError("URL must include a host")
+    lookup_host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+
+    # Validate literal IP hosts directly before DNS resolution so IPv6 literals
+    # or scoped addresses cannot bypass policy when local getaddrinfo fails and
+    # fail_closed_on_dns_error=False.
+    try:
+        extract_effective_ips(lookup_host)
+    except ValueError:
+        is_literal_ip = False
+    else:
+        is_literal_ip = True
+
+    if is_literal_ip:
+        validate_resolved_addresses(
+            lookup_host,
+            (lookup_host,),
+            block_metadata=block_metadata,
+            block_private=block_private,
+            block_loopback=block_loopback,
+            block_unspecified=block_unspecified,
+            block_multicast=block_multicast,
+            block_reserved=block_reserved,
+        )
+        return
+
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(lookup_host, None)
+    except (socket.gaierror, OSError, UnicodeError):
+        if fail_closed_on_dns_error:
+            raise URLSecurityError(
+                f"Host {lookup_host!r} could not be resolved for SSRF verification"
+            ) from None
+        return
+
+    validate_resolved_addresses(
+        lookup_host,
+        (info[4][0] for info in infos),
+        block_metadata=block_metadata,
+        block_private=block_private,
+        block_loopback=block_loopback,
+        block_unspecified=block_unspecified,
+        block_multicast=block_multicast,
+        block_reserved=block_reserved,
+    )
+
+
+def make_ssrf_request_hook(
+    *,
+    allowed_schemes: Tuple[str, ...] = ("http", "https"),
+    allow_credentials: bool = False,
+    block_metadata: bool = True,
+    block_private: bool = False,
+    block_loopback: bool = False,
+    block_unspecified: bool = True,
+    block_multicast: bool = True,
+    block_reserved: bool = False,
+    fail_closed_on_dns_error: bool = True,
+) -> Callable[[httpx.Request], Awaitable[None]]:
+    """Build an ``httpx`` async request hook that enforces SSRF checks per redirect hop.
+
+    Attach via ``httpx.AsyncClient(event_hooks={"request": [hook]})`` so every
+    initial request and 3xx redirect target is re-validated for transport scheme,
+    embedded credentials, and resolved destination IP addresses.
+
+    Note:
+        Pre-request DNS resolution in an ``httpx`` hook does not pin the
+        validated IP into the underlying transport connection, so a residual
+        DNS-rebinding TOCTOU window remains between validation and connection
+        establishment. Callers requiring strict DNS-rebinding immunity must pair
+        this policy with a connection-pinning transport or egress proxy.
+    """
+
+    async def _hook(request: httpx.Request) -> None:
+        scheme = (request.url.scheme or "").lower()
+        if scheme not in allowed_schemes:
+            schemes_label = "/".join(allowed_schemes)
+            raise URLSecurityError(
+                f"Redirect or request scheme {scheme!r} is not allowed ({schemes_label})"
+            )
+        if not allow_credentials and (request.url.username or request.url.password):
+            raise URLSecurityError("Request URL must not embed credentials")
+        raw_host = request.url.raw_host.decode("ascii") if request.url.raw_host else ""
+        host = raw_host or request.url.host
+        await async_check_host_addresses(
+            host,
+            block_metadata=block_metadata,
+            block_private=block_private,
+            block_loopback=block_loopback,
+            block_unspecified=block_unspecified,
+            block_multicast=block_multicast,
+            block_reserved=block_reserved,
+            fail_closed_on_dns_error=fail_closed_on_dns_error,
+        )
+
+    return _hook

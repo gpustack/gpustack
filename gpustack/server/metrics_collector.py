@@ -55,21 +55,16 @@ _DETAIL_NULLABLE_COLUMNS = tuple(
 # these ratios itself — they kick in server-side only when an incomplete
 # report leaves token fields blank. Tunable via env (see ``gpustack.envs``).
 
-# Buffer to accumulate pushed gateway metrics: {key: ModelUsageMetrics}.
-# Key format (see ``_make_buffer_key``):
-#   "{model_id}.{provider_id}.{model}.{user_id}.{access_key}.{organization_id}."
-#   "{model_route_id}.{cluster_id}.{operation}.{date}"
-# ``operation`` and ``date`` are part of the key so per-operation rollups
-# stay separate and a stream that crosses midnight lands in the period
-# it ends in (anchored on completed_at). ``date`` is computed in the
-# configured rollup timezone (see ``_ROLLUP_TZ``), not UTC, so midnight here
-# means local-calendar midnight.
-gateway_metrics_buffer: Dict[str, "ModelUsageMetrics"] = {}
-# Raw per-report metrics retained for ``model_usage_details`` audit rows.
-# Unlike ``gateway_metrics_buffer``, entries are not aggregated.
+# Raw per-report metrics retained for ``model_usage_details`` audit rows and
+# aggregated into ``model_usages`` rollups when the buffer is flushed. The
+# buffer is the only source of truth: both writes are derived from the same
+# drained batch, so a report cannot be counted by one and missed by the other.
 gateway_details_buffer: List["ModelUsageMetrics"] = []
-# Single lock guarding both rollup and details buffers; ingest writes
-# them together, so they must be drained together too.
+_has_superseded_details = False
+# Keep a draining report reserved even if a fallback arrives and is then
+# evicted before the write resolves. Both indexes refer to the rows themselves.
+gateway_details_by_id: Dict[str, "ModelUsageMetrics"] = {}
+_writing_by_id: Dict[str, "ModelUsageMetrics"] = {}
 gateway_buffers_lock = asyncio.Lock()
 
 # Throttle state for the "missing model_route_id" warning. A regressed
@@ -79,6 +74,41 @@ gateway_buffers_lock = asyncio.Lock()
 _MISSING_ROUTE_ID_WARN_INTERVAL_SECONDS = 60.0
 _missing_route_id_last_warned_at: float = 0.0
 _missing_route_id_suppressed: int = 0
+
+
+class _LogThrottle:
+    """Collapse a repeating event to one log line per interval.
+
+    ``hit`` adds ``events`` to the suppressed count and returns the total when
+    a line is due, or ``None`` inside the interval. The total includes the
+    events that triggered the line, so a caller that drops many reports in one
+    batch reports all of them rather than one.
+    """
+
+    def __init__(self, interval_seconds: float) -> None:
+        self.interval = interval_seconds
+        self._last = -float("inf")
+        self._suppressed = 0
+
+    def hit(self, events: int = 1) -> Optional[int]:
+        self._suppressed += events
+        now = time.monotonic()
+        if now - self._last < self.interval:
+            return None
+        self._last = now
+        count = self._suppressed
+        self._suppressed = 0
+        return count
+
+    def reset(self) -> None:
+        """Forget the interval and the suppressed count, for tests."""
+        self._last = -float("inf")
+        self._suppressed = 0
+
+
+_BATCH_DUPLICATE_REPORT_THROTTLE = _LogThrottle(60.0)
+_BUFFER_DUPLICATE_REPORT_THROTTLE = _LogThrottle(60.0)
+_DETAILS_OVERFLOW_THROTTLE = _LogThrottle(60.0)
 
 
 # Maximum UnixMilli representable across all IANA timezone offsets (UTC-12 to
@@ -186,7 +216,40 @@ class ModelUsageMetrics(BaseModel):
 _MAX_REPORTED_ID_CHARS = 255
 
 
-def _bounded_reported_id(value: Optional[str], field: str) -> Optional[str]:
+_OVERSIZED_REPORTED_ID_WARN_INTERVAL_SECONDS = 60.0
+# Per-field throttle state: the same over-long id is examined once per buffer
+# pass and once when the row is built, so an unthrottled warning would repeat
+# several times for one report.
+_oversized_reported_id_warned_at: Dict[str, float] = {}
+_oversized_reported_id_suppressed: Dict[str, int] = {}
+
+
+def _warn_oversized_reported_id(field: str, length: int) -> None:
+    """Warn about an over-long reported id at most once per field per interval."""
+    now = time.monotonic()
+    if now - _oversized_reported_id_warned_at.get(field, -float("inf")) < (
+        _OVERSIZED_REPORTED_ID_WARN_INTERVAL_SECONDS
+    ):
+        _oversized_reported_id_suppressed[field] = (
+            _oversized_reported_id_suppressed.get(field, 0) + 1
+        )
+        return
+    total = _oversized_reported_id_suppressed.pop(field, 0) + 1
+    _oversized_reported_id_warned_at[field] = now
+    logger.warning(
+        "Gateway usage report carried a %s of %d characters, over the %d the "
+        "column holds; storing it as absent (%d in the last ~%ds).",
+        field,
+        length,
+        _MAX_REPORTED_ID_CHARS,
+        total,
+        int(_OVERSIZED_REPORTED_ID_WARN_INTERVAL_SECONDS),
+    )
+
+
+def _bounded_reported_id(
+    value: Optional[str], field: str, *, warn: bool = True
+) -> Optional[str]:
     """A reported id, or ``None`` if it could not be stored.
 
     ``upstream_response_id`` is copied verbatim out of a third-party response
@@ -197,16 +260,15 @@ def _bounded_reported_id(value: Optional[str], field: str) -> Optional[str]:
     documented absent case, and they exist to be looked up by. A truncated id
     is indistinguishable from a real one to whoever is doing the looking, so it
     would answer a question wrongly where absence answers it honestly.
+
+    ``warn`` is off on the read-only passes that only need the stored value:
+    the same report is examined while buffering and while flushing, and the
+    warning belongs to the write.
     """
     if value is None or len(value) <= _MAX_REPORTED_ID_CHARS:
         return value
-    logger.warning(
-        "Gateway usage report carried a %s of %d characters, over the %d the "
-        "column holds; storing it as absent.",
-        field,
-        len(value),
-        _MAX_REPORTED_ID_CHARS,
-    )
+    if warn:
+        _warn_oversized_reported_id(field, len(value))
     return None
 
 
@@ -476,6 +538,80 @@ def operation_from_path(
     return None
 
 
+def _dedup_request_id(metric: ModelUsageMetrics) -> Optional[str]:
+    """The key a report is deduplicated on, or ``None`` when it has none.
+
+    The reported ``request_id`` as it will be stored, so a report and the row
+    it becomes agree on what identifies it. An empty string is not a key: it
+    names no request, and every report carrying one would collapse into a
+    single buffered report.
+    """
+    return _bounded_reported_id(metric.request_id, "request_id", warn=False) or None
+
+
+def _has_final_usage(metric: ModelUsageMetrics) -> bool:
+    # A failed connection can look like a completed 200 with no usage.
+    # Conversely, an incomplete stream can carry estimated input tokens.
+    return (
+        metric.completed
+        and _resolve_status_code(metric) == USAGE_STATUS_OK
+        and (
+            metric.input_token > 0
+            or metric.output_token > 0
+            or metric.total_token > 0
+            or metric.image_count > 0
+            or metric.image_pixel_count > 0
+        )
+    )
+
+
+def _prefer_fallback(current: ModelUsageMetrics, candidate: ModelUsageMetrics) -> bool:
+    return (
+        current.model_route_id == candidate.model_route_id
+        and current.user_id == candidate.user_id
+        and current.organization_id == candidate.organization_id
+        and current.access_key == candidate.access_key
+        and not _has_final_usage(current)
+        and _has_final_usage(candidate)
+    )
+
+
+def _still_pending(detail: ModelUsageMetrics) -> bool:
+    request_id = _dedup_request_id(detail)
+    return request_id is None or gateway_details_by_id.get(request_id) is detail
+
+
+def _compact_details_buffer_locked() -> None:
+    global _has_superseded_details
+    if _has_superseded_details:
+        gateway_details_buffer[:] = [
+            r for r in gateway_details_buffer if _still_pending(r)
+        ]
+        _has_superseded_details = False
+
+
+def _buffer_reports_locked(
+    prepared: List[Tuple[ModelUsageMetrics, Optional[str]]],
+) -> int:
+    global _has_superseded_details
+    duplicates = 0
+    for detail, request_id in prepared:
+        if request_id is not None:
+            buffered = gateway_details_by_id.get(request_id)
+            current = buffered or _writing_by_id.get(request_id)
+            if current is not None and not _prefer_fallback(current, detail):
+                duplicates += 1
+                continue
+            # Only a buffered predecessor leaves a stale row in the list.
+            if buffered is not None:
+                _has_superseded_details = True
+            gateway_details_by_id[request_id] = detail
+        # Append in arrival order. Superseded rows are filtered at drain or
+        # eviction, avoiding a scan of the entire buffer on each fallback.
+        gateway_details_buffer.append(detail)
+    return duplicates
+
+
 async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
     # Validate and normalize the complete batch before mutating shared buffers
     # so a failure on any item cannot leave partial updates behind and cause
@@ -489,21 +625,40 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
     # gateway doesn't flood logs.
     missing_route_id_count = 0
     missing_route_id_sample: Optional[ModelUsageMetrics] = None
-    prepared: List[Tuple[ModelUsageMetrics, str]] = []
-    for incoming in metrics:
+    batch_duplicate_count = 0
+
+    # Deduplication, first layer: a report repeated inside the batch it
+    # arrived in.
+    batch_positions: Dict[str, int] = {}
+    request_ids: List[Optional[str]] = []
+    for position, incoming in enumerate(metrics):
+        request_id = _dedup_request_id(incoming)
+        request_ids.append(request_id)
+        if request_id is None:
+            continue
+        current = batch_positions.get(request_id)
+        if current is not None:
+            batch_duplicate_count += 1
+            if not _prefer_fallback(metrics[current], incoming):
+                continue
+        batch_positions[request_id] = position
+
+    prepared: List[Tuple[ModelUsageMetrics, Optional[str]]] = []
+    for position, incoming in enumerate(metrics):
+        request_id = request_ids[position]
+        if request_id is not None and batch_positions[request_id] != position:
+            continue
         if incoming.model_route_id is None:
             missing_route_id_count += 1
             if missing_route_id_sample is None:
                 missing_route_id_sample = incoming
         # Take ownership once per incoming item before any in-place work:
         # ``_estimate_partial_usage`` and tag bounding mutate fields directly,
-        # and the caller's instance must remain untouched. The rollup buffer
-        # clones lazily on first key insertion so large re-buffering batches
-        # (e.g. DB flush retry) do not hold two copies of every detail row.
+        # and the caller's instance must remain untouched.
         detail = incoming.model_copy()
         _sanitize_image_units(detail)
         # Tags are caller-controlled text, so they are bounded here, before
-        # either buffer holds the row: the details buffer's cap counts
+        # the buffer holds the row: the details buffer's cap counts
         # rows, not what one row carries, and a failed flush re-queues
         # exactly what is in it — an oversized value would otherwise sit
         # in memory for as long as the database is unreachable.
@@ -512,61 +667,129 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
             detail.operation = operation_from_path(
                 detail.request_path, detail.request_method
             )
-        # Backfill estimated tokens before either buffer sees the metric:
-        # the rollup buffer aggregates by += and would otherwise lose the
+        # Backfill estimated tokens before the buffer sees the metric: the
+        # flush aggregates what is buffered and would otherwise lose the
         # per-row byte/chunk context needed for estimation later on.
         _estimate_partial_usage(detail)
-        key = _make_buffer_key(detail)
-        prepared.append((detail, key))
+        prepared.append((detail, request_id))
 
     async with gateway_buffers_lock:
-        for detail, key in prepared:
-            gateway_details_buffer.append(detail)
-            existing = gateway_metrics_buffer.get(key)
-            if existing is None:
-                # Independent rollup copy keeps ``+=`` mutations isolated from
-                # the detail audit row and strips per-request tags.
-                rollup = detail.model_copy()
-                rollup.attributes = None
-                gateway_metrics_buffer[key] = rollup
-            else:
-                existing.input_token += detail.input_token
-                existing.output_token += detail.output_token
-                existing.total_token += detail.total_token
-                existing.input_cached_token += detail.input_cached_token
-                existing.request_count += detail.request_count
-                existing.image_count = _saturating_add(
-                    existing.image_count, detail.image_count
-                )
-                existing.image_pixel_count = _saturating_add(
-                    existing.image_pixel_count, detail.image_pixel_count
-                )
+        buffer_duplicate_count = _buffer_reports_locked(prepared)
         _trim_details_buffer_locked()
         _maybe_warn_missing_route_id(missing_route_id_count, missing_route_id_sample)
+        _maybe_warn_duplicate_reports(batch_duplicate_count, buffer_duplicate_count)
 
 
-def _trim_details_buffer_locked() -> None:
+def _merge_rollup(rollup: ModelUsageMetrics, incoming: ModelUsageMetrics) -> None:
+    """Add a report or another rollup from the same bucket in place."""
+    rollup.input_token += incoming.input_token
+    rollup.output_token += incoming.output_token
+    rollup.total_token += incoming.total_token
+    rollup.input_cached_token += incoming.input_cached_token
+    rollup.request_count += incoming.request_count
+    rollup.image_count = _saturating_add(rollup.image_count, incoming.image_count)
+    rollup.image_pixel_count = _saturating_add(
+        rollup.image_pixel_count, incoming.image_pixel_count
+    )
+
+
+def _rollups_from_details(
+    details: List[ModelUsageMetrics],
+) -> List[ModelUsageMetrics]:
+    """Aggregate a drained batch of audit rows into its rollups.
+
+    The details are the only source of truth: the rollup is derived here, at
+    flush time, so a report can never be counted by one write and missed by
+    the other. Each bucket is seeded with an independent copy of its first
+    detail and merged in place; per-request tags are stripped because a
+    rollup covers many requests.
+    """
+    rollups: Dict[str, ModelUsageMetrics] = {}
+    for detail in details:
+        key = _make_buffer_key(detail)
+        rollup = rollups.get(key)
+        if rollup is None:
+            rollup = detail.model_copy()
+            rollup.attributes = None
+            rollups[key] = rollup
+        else:
+            _merge_rollup(rollup, detail)
+    return list(rollups.values())
+
+
+def _trim_details_buffer_locked() -> int:
     """Cap ``gateway_details_buffer`` to bound memory under persistent flush
     failure.
 
-    The flush failure path re-accumulates pending details so transient errors
+    The flush failure path restores pending details so transient errors
     don't lose the audit trail, but persistent failures (DB down, schema
     drift, constraint violation) would let the buffer grow unbounded as new
-    ingest piles on. Drop oldest entries past the cap and log once per
-    overflow event so operators notice. Caller must hold
+    ingest piles on. Eviction is a drop, not a spill: the audit row and its
+    usage contribution go together, and its request id leaves the dedup
+    window so a later retry can be accepted again. A retry that raced its own
+    eviction in the same batch was dropped while the id was still registered,
+    so that report is lost outright rather than counted twice -- the
+    deliberate side of trading durability for a bounded buffer.
+
+    Drop oldest entries past the cap and log once per interval so operators
+    notice. Returns the number of rows dropped. Caller must hold
     ``gateway_buffers_lock``.
     """
     cap = envs.USAGE_DETAILS_BUFFER_MAX_SIZE
+    if len(gateway_details_buffer) <= cap:
+        return 0
+    _compact_details_buffer_locked()
     overflow = len(gateway_details_buffer) - cap
     if overflow <= 0:
-        return
+        return 0
+    dropped = gateway_details_buffer[:overflow]
     del gateway_details_buffer[:overflow]
-    logger.warning(
-        "gateway_details_buffer exceeded cap (%d); dropped %d oldest detail "
-        "rows. Likely cause: persistent flush failure to model_usage_details.",
-        cap,
-        overflow,
-    )
+    for row in dropped:
+        request_id = _dedup_request_id(row)
+        if request_id is not None:
+            del gateway_details_by_id[request_id]
+    if (count := _DETAILS_OVERFLOW_THROTTLE.hit()) is not None:
+        logger.warning(
+            "gateway_details_buffer exceeded cap (%d) %d time(s) in the last "
+            "~%ds; the latest overflow dropped %d oldest detail rows. Likely "
+            "cause: persistent flush failure to model_usage_details.",
+            cap,
+            count,
+            int(_DETAILS_OVERFLOW_THROTTLE.interval),
+            overflow,
+        )
+    return overflow
+
+
+def _maybe_warn_duplicate_reports(
+    batch_duplicates: int, buffer_duplicates: int
+) -> None:
+    """Emit at most one warning per duplicate source per interval.
+
+    A repeat inside one batch and a repeat of something already buffered are
+    different signals — the first is a plugin sending the same report twice,
+    the second a retry racing the flush — so each gets its own count and line.
+    Suppressed counts accumulate and are reported with the next line. Caller
+    must hold ``gateway_buffers_lock``.
+    """
+    if batch_duplicates > 0 and (
+        count := _BATCH_DUPLICATE_REPORT_THROTTLE.hit(batch_duplicates)
+    ):
+        logger.warning(
+            "Dropped %d gateway usage report(s) in the last ~%ds that "
+            "repeated a request_id already seen in the same batch.",
+            count,
+            int(_BATCH_DUPLICATE_REPORT_THROTTLE.interval),
+        )
+    if buffer_duplicates > 0 and (
+        count := _BUFFER_DUPLICATE_REPORT_THROTTLE.hit(buffer_duplicates)
+    ):
+        logger.warning(
+            "Dropped %d gateway usage report(s) in the last ~%ds whose "
+            "request_id was already buffered or being written.",
+            count,
+            int(_BUFFER_DUPLICATE_REPORT_THROTTLE.interval),
+        )
 
 
 def _maybe_warn_missing_route_id(
@@ -611,33 +834,64 @@ def _maybe_warn_missing_route_id(
 
 async def flush_gateway_metrics():
     async with gateway_buffers_lock:
-        if not gateway_metrics_buffer and not gateway_details_buffer:
-            return
-        pending_rollups = list(gateway_metrics_buffer.values())
-        pending_details = list(gateway_details_buffer)
-        gateway_metrics_buffer.clear()
+        _compact_details_buffer_locked()
+        pending_details = gateway_details_buffer.copy()
         gateway_details_buffer.clear()
+        _writing_by_id.update(gateway_details_by_id)
+        gateway_details_by_id.clear()
+
+    if not pending_details:
+        return
 
     try:
+        # The rollup is derived from the drained audit rows, so the two writes
+        # describe the same reports even when the buffer was trimmed in
+        # between. Computed inside the try: a bad timestamp must re-buffer the
+        # batch, not lose it after the buffer was cleared.
+        pending_rollups = _rollups_from_details(pending_details)
+        logger.debug(
+            "usage ingest flush draining %d rollup + %d detail reports",
+            len(pending_rollups),
+            len(pending_details),
+        )
         await store_usage_metrics(pending_rollups, pending_details)
     except BaseException as e:
-        # The buffers were drained above, so whatever happens next has to put
+        # The buffer was drained above, so whatever happens next has to put
         # the batch back or it is lost -- including a cancellation at shutdown,
         # which does not go through ``except Exception``.
         if isinstance(e, Exception):
             logger.error(f"Error flushing gateway metrics to DB: {e}")
         else:
             logger.warning(
-                "Gateway metrics flush was interrupted; re-buffering %d rollup "
-                "and %d detail reports.",
-                len(pending_rollups),
+                "Gateway metrics flush was interrupted; re-buffering %d detail "
+                "reports.",
                 len(pending_details),
             )
-        # Re-buffering raw details restores both buffers via the same
-        # aggregation logic as the original ingest path.
-        await accumulate_gateway_metrics(pending_details)
+        async with gateway_buffers_lock:
+            # Prepend the drained rows, except where the buffer already has
+            # final usage for the same request.
+            restored = []
+            for row in pending_details:
+                request_id = _dedup_request_id(row)
+                if request_id is not None:
+                    if _writing_by_id.get(request_id) is not row:
+                        continue
+                    del _writing_by_id[request_id]
+                    if request_id in gateway_details_by_id:
+                        continue
+                    gateway_details_by_id[request_id] = row
+                restored.append(row)
+            gateway_details_buffer[:0] = restored
+            _trim_details_buffer_locked()
         if not isinstance(e, Exception):
             raise
+        return
+
+    async with gateway_buffers_lock:
+        for row in pending_details:
+            request_id = _dedup_request_id(row)
+            if request_id is not None and _writing_by_id.get(request_id) is row:
+                del _writing_by_id[request_id]
 
 
 async def flush_gateway_metrics_to_db():
@@ -910,7 +1164,8 @@ def _validate_usage_metric(
             return False
         if metric.model not in {m.name for m in provider.models}:
             logger.debug(
-                f"Model name {metric.model} not found for provider ID {metric.provider_id} in database."
+                f"Model name {metric.model} not found for provider ID "
+                f"{metric.provider_id} in database."
             )
             return False
     if metric.user_id is not None and metric.user_id not in user_ids:
@@ -1215,6 +1470,7 @@ async def store_usage_metrics(
                     session, api_keys, all_metrics, users
                 )
 
+                rollup_dropped = 0
                 for metric in metrics:
                     if not _validate_usage_metric(
                         metric,
@@ -1224,6 +1480,19 @@ async def store_usage_metrics(
                         route_name_by_id,
                         route_base_model_id_by_id,
                     ):
+                        rollup_dropped += 1
+                        logger.info(
+                            "usage ingest dropped rollup metric: request_id=%s "
+                            "upstream_response_id=%s model=%s model_id=%s "
+                            "provider_id=%s user_id=%s model_route_id=%s",
+                            metric.request_id,
+                            metric.upstream_response_id,
+                            metric.model,
+                            metric.model_id,
+                            metric.provider_id,
+                            metric.user_id,
+                            metric.model_route_id,
+                        )
                         continue
                     snapshot = _build_metric_snapshot(
                         metric,
@@ -1274,6 +1543,7 @@ async def store_usage_metrics(
                     )
 
                 detail_rows: List[dict] = []
+                detail_dropped = 0
                 for metric in detail_metrics:
                     if not _validate_usage_metric(
                         metric,
@@ -1283,6 +1553,19 @@ async def store_usage_metrics(
                         route_name_by_id,
                         route_base_model_id_by_id,
                     ):
+                        detail_dropped += 1
+                        logger.info(
+                            "usage ingest dropped detail metric: request_id=%s "
+                            "upstream_response_id=%s model=%s model_id=%s "
+                            "provider_id=%s user_id=%s model_route_id=%s",
+                            metric.request_id,
+                            metric.upstream_response_id,
+                            metric.model,
+                            metric.model_id,
+                            metric.provider_id,
+                            metric.user_id,
+                            metric.model_route_id,
+                        )
                         continue
                     snapshot = _build_metric_snapshot(
                         metric,
@@ -1374,6 +1657,24 @@ async def store_usage_metrics(
                     )
 
                 await session.commit()
+                # A flush runs on a fixed interval for the life of the process,
+                # so an all-clean tally is DEBUG. What an operator wants at
+                # INFO is a report that was not written, and that is what the
+                # per-row drop lines above already say -- this line only adds
+                # the counts of what did land alongside them.
+                log_tally = (
+                    logger.info if rollup_dropped or detail_dropped else logger.debug
+                )
+                log_tally(
+                    "usage ingest flush stored: rollup %d/%d written (%d dropped), "
+                    "detail %d/%d written (%d dropped)",
+                    len(metrics) - rollup_dropped,
+                    len(metrics),
+                    rollup_dropped,
+                    len(detail_rows),
+                    len(detail_metrics),
+                    detail_dropped,
+                )
             except Exception as e:
                 logger.exception(f"Error storing gateway metrics: {e}")
                 await session.rollback()

@@ -3,7 +3,13 @@ from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from gpustack.schemas.models import ModelSpecBase, PDCommitContext, RoleResources
+from gpustack.schemas.models import (
+    ModelSpecBase,
+    PDCommitContext,
+    RoleResources,
+    canonical_builtin_backend_name,
+    canonicalize_role_backends,
+)
 from gpustack.schemas.pd_modes import PDMode, PDPortSpec, PDRecipeFeature
 
 PD_EXECUTION_SCHEMA_VERSION = 1
@@ -132,6 +138,16 @@ class PDModeResolution(BaseModel):
 class PDDeploymentSpec(ModelSpecBase):
     cluster_id: Optional[int] = Field(default=None, ge=1)
 
+    @field_validator("backend", mode="before")
+    @classmethod
+    def _canonicalize_backend(cls, v):
+        return canonical_builtin_backend_name(v)
+
+    @field_validator("roles")
+    @classmethod
+    def _canonicalize_role_backends(cls, v):
+        return canonicalize_role_backends(v)
+
     @model_validator(mode="after")
     def set_defaults(self):
         # Only normalize this field when the caller included it in the patch.
@@ -182,6 +198,13 @@ class PDImageArtifact(BaseModel):
 
 class PDResolvedRole(BaseModel):
     backend: Optional[str] = None
+    # Omit unused fields so existing plans compare equal on a no-op save.
+    backend_family: Optional[Literal["vLLM", "SGLang"]] = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    backend_frameworks: List[str] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
     backend_version: Optional[str] = None
     image_name: Optional[str] = None
     run_command: Optional[str] = None

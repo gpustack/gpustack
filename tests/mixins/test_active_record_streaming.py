@@ -395,3 +395,232 @@ async def test_tenant_streaming_disables_indexing_for_transfer_then_delete_tombs
 
 async def _async_empty():
     return []
+
+
+@pytest.mark.asyncio
+async def test_streaming_strips_non_public_and_retyped_changed_fields(monkeypatch):
+    """SSE changed_fields omits non-public columns and retyped secret fields."""
+    from gpustack.schemas.clusters import CloudCredential, ClusterProvider
+    from gpustack.schemas.model_provider import (
+        ModelProvider,
+        ModelProviderTypeEnum,
+        OpenAIConfig,
+    )
+
+    cred = CloudCredential(
+        id=1,
+        name="prod-aws",
+        provider=ClusterProvider.DigitalOcean,
+        key="AKIA_PUBLIC",
+        secret="raw-cloud-secret-value",
+        owner_principal_id=10,
+        created_at=RETIRED_AT,
+        updated_at=RETIRED_AT,
+    )
+
+    async def fake_cred_subscribe(*args, **kwargs):
+        yield Event(
+            type=EventType.UPDATED,
+            data=cred,
+            changed_fields={
+                "name": ("old-aws", "prod-aws"),
+                "secret": ("old-secret", "raw-cloud-secret-value"),
+            },
+            id=cred.id,
+        )
+
+    monkeypatch.setattr(CloudCredential, "subscribe", fake_cred_subscribe)
+    cred_frames = [json.loads(frame) async for frame in CloudCredential.streaming()]
+    assert len(cred_frames) == 1
+    assert cred_frames[0]["changed_fields"] == {"name": ["old-aws", "prod-aws"]}
+    assert "raw-cloud-secret-value" not in json.dumps(cred_frames[0])
+
+    provider = ModelProvider(
+        id=2,
+        name="openai-prod",
+        config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI),
+        api_tokens=["sk-raw-provider-secret-123456"],
+        owner_principal_id=10,
+        created_at=RETIRED_AT,
+        updated_at=RETIRED_AT,
+    )
+
+    async def fake_provider_subscribe(*args, **kwargs):
+        yield Event(
+            type=EventType.UPDATED,
+            data=provider,
+            changed_fields={
+                "name": ("old-openai", "openai-prod"),
+                "api_tokens": (
+                    ["sk-old-secret"],
+                    ["sk-raw-provider-secret-123456"],
+                ),
+            },
+            id=provider.id,
+        )
+
+    monkeypatch.setattr(ModelProvider, "subscribe", fake_provider_subscribe)
+    provider_frames = [json.loads(frame) async for frame in ModelProvider.streaming()]
+    assert len(provider_frames) == 1
+    assert provider_frames[0]["changed_fields"] == {
+        "name": ["old-openai", "openai-prod"]
+    }
+    assert "sk-raw-provider-secret-123456" not in json.dumps(provider_frames[0])
+
+
+@pytest.mark.asyncio
+async def test_streaming_strips_relationship_orms_excluded_fields_and_isolates_dict(
+    monkeypatch,
+):
+    """SSE changed_fields strips ORM relationships, Field(exclude=True) fields,
+    ID-only payloads, and avoids sharing a mutable dict with event_transform."""
+    from gpustack.schemas.clusters import Cluster, ClusterProvider
+    from gpustack.schemas.model_routes import ModelRouteTarget
+    from gpustack.schemas.workers import Worker
+
+    worker = Worker(
+        id=11,
+        name="worker-1",
+        hostname="worker-1.local",
+        ip="10.0.0.2",
+        ifname="eth0",
+        port=10150,
+        cluster_id=3,
+        token="raw-worker-secret-token",
+        machine_id="internal-machine-id",
+        worker_uuid="internal-worker-uuid",
+        created_at=RETIRED_AT,
+        updated_at=RETIRED_AT,
+    )
+    cluster = Cluster(
+        id=3,
+        name="prod-cluster",
+        provider=ClusterProvider.Docker,
+        registration_token="raw-cluster-reg-token",
+        owner_principal_id=10,
+        created_at=RETIRED_AT,
+        updated_at=RETIRED_AT,
+    )
+
+    # 1. Relationship key carrying raw ORM instances must be stripped while
+    # public scalar keys stay intact.
+    cluster_event = Event(
+        type=EventType.UPDATED,
+        data=cluster,
+        changed_fields={
+            "name": ("old-cluster", "prod-cluster"),
+            "registration_token": ("old-reg", "raw-cluster-reg-token"),
+            "cluster_workers": ([], [worker]),
+        },
+        id=cluster.id,
+    )
+    formatted, _, _ = await Cluster._stream_one_event(
+        cluster_event, None, None, None, None, None, None
+    )
+    cluster_payload = json.loads(formatted)
+    assert cluster_payload["changed_fields"] == {
+        "name": ["old-cluster", "prod-cluster"]
+    }
+    assert "raw-worker-secret-token" not in formatted
+    assert "raw-cluster-reg-token" not in formatted
+
+    # 2. Field(exclude=True) columns on WorkerPublic must be stripped.
+    worker_event = Event(
+        type=EventType.UPDATED,
+        data=worker,
+        changed_fields={
+            "name": ("worker-0", "worker-1"),
+            "machine_id": ("old-mid", "internal-machine-id"),
+            "worker_uuid": ("old-uuid", "internal-worker-uuid"),
+        },
+        id=worker.id,
+    )
+    worker_formatted, _, _ = await Worker._stream_one_event(
+        worker_event, None, None, None, None, None, None
+    )
+    worker_payload = json.loads(worker_formatted)
+    assert worker_payload["changed_fields"] == {"name": ["worker-0", "worker-1"]}
+    assert "internal-machine-id" not in worker_formatted
+    assert "internal-worker-uuid" not in worker_formatted
+
+    # 3. Relationship key holding a plain-dict projected summary is preserved.
+    sanitized_target = ModelRouteTarget._sanitize_public_changed_fields(
+        {
+            "model": ({}, {"id": 5, "ready_replicas": 2}),
+            "provider": (None, worker),
+        },
+        ModelRouteTarget(id=1, name="t1", route_id=2),
+    )
+    assert sanitized_target == {"model": ({}, {"id": 5, "ready_replicas": 2})}
+
+    # 4. ID-only dict payload strips changed_fields completely.
+    assert (
+        Cluster._sanitize_public_changed_fields(
+            {"registration_token": ("a", "b")}, {"id": 3}
+        )
+        == {}
+    )
+
+    # 5. Mutating public_event.changed_fields inside event_transform does not
+    # leak back into the shared source Event.changed_fields.
+    original_changed = {"name": ("a", "b")}
+    shared_event = Event(
+        type=EventType.UPDATED,
+        data=_row(),
+        changed_fields=original_changed,
+        id=7,
+    )
+
+    async def mutate_changed_fields(ev: Event):
+        ev.changed_fields["injected"] = ("x", "y")
+
+    await GPUInstanceType._stream_one_event(
+        shared_event, None, None, None, None, mutate_changed_fields, None
+    )
+    assert shared_event.changed_fields == {"name": ("a", "b")}
+
+
+def test_copy_event_data_preserves_private_summary_counts():
+    from datetime import datetime, timezone
+    from gpustack.mixins.active_record import _copy_event_data
+    from gpustack.schemas.clusters import (
+        Cluster,
+        ClusterPublic,
+        WorkerPool,
+        WorkerPoolPublic,
+    )
+
+    now = datetime.now(timezone.utc)
+    cluster = Cluster(
+        id=1, name="c1", owner_principal_id=1, created_at=now, updated_at=now
+    )
+    cluster._workers = 5
+    cluster._ready_workers = 4
+    cluster._gpus = 32
+    cluster._models = 2
+
+    copied_cluster = _copy_event_data(cluster)
+    public_cluster = ClusterPublic.model_validate(copied_cluster)
+    assert public_cluster.workers == 5
+    assert public_cluster.ready_workers == 4
+    assert public_cluster.gpus == 32
+    assert public_cluster.models == 2
+
+    pool = WorkerPool(
+        id=2,
+        name="p1",
+        cluster_id=1,
+        owner_principal_id=1,
+        instance_type="gpu-1",
+        os_image="ubuntu-22.04",
+        image_name="gpustack/gpustack:dev",
+        created_at=now,
+        updated_at=now,
+    )
+    pool._workers = 3
+    pool._ready_workers = 2
+
+    copied_pool = _copy_event_data(pool)
+    public_pool = WorkerPoolPublic.model_validate(copied_pool)
+    assert public_pool.workers == 3
+    assert public_pool.ready_workers == 2

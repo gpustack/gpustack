@@ -1000,6 +1000,54 @@ class TestBackendSourceConfig:
         _install_fake_url_fetch(monkeypatch)
 
     @pytest.mark.asyncio
+    async def test_padded_engine_name_cannot_replace_community_source(self, session):
+        valid = _backends("vendor-vllm", "v1")
+        await _configure_community(session, valid)
+        original = await _configured_content(session)
+
+        with pytest.raises(BadRequestException) as rejected:
+            await _configure_community(session, _backends(" vLlM ", "nightly"))
+        assert "built-in engine" in rejected.value.message
+        assert await _configured_content(session) == original
+
+        _REMOTE["doc"] = _backends("SGLang ", "nightly")
+        with pytest.raises(BadRequestException) as rejected:
+            await reload_source_config(session, _COMMUNITY_BACKEND_SPEC, None)
+        assert "built-in engine" in rejected.value.message
+        assert await _configured_content(session) == original
+
+    @pytest.mark.asyncio
+    async def test_blank_backend_name_cannot_replace_community_source(self, session):
+        await _configure_community(session, _backends("vendor", "v1"))
+        original = await _configured_content(session)
+        blank = _backends("   ", "v2")
+        with pytest.raises(BadRequestException) as rejected:
+            await _configure_community(session, blank)
+        assert "missing backend_name" in rejected.value.message
+        assert await _configured_content(session) == original
+
+        _REMOTE["doc"] = blank
+        with pytest.raises(BadRequestException) as rejected:
+            await reload_source_config(session, _COMMUNITY_BACKEND_SPEC, None)
+        assert "missing backend_name" in rejected.value.message
+        assert await _configured_content(session) == original
+
+    @pytest.mark.asyncio
+    async def test_community_url_skips_padded_routers_on_write_and_reload(
+        self, session
+    ):
+        valid = yaml.safe_load(_backends("Vendor-vllm", "v1"))
+        router = yaml.safe_load(_backends(" sgl-router ", "nightly"))
+        await _configure_community(session, yaml.safe_dump(router + valid))
+        assert yaml.safe_load(await _configured_content(session)) == valid
+
+        updated = yaml.safe_load(_backends("Vendor-vllm", "v2"))
+        router = yaml.safe_load(_backends(" vLLM Router ", "nightly"))
+        _REMOTE["doc"] = yaml.safe_dump(updated + router)
+        await reload_source_config(session, _COMMUNITY_BACKEND_SPEC, None)
+        assert yaml.safe_load(await _configured_content(session)) == updated
+
+    @pytest.mark.asyncio
     async def test_family_refresh_preserves_deployed_backend_identity(self, session):
         document = yaml.safe_load(_backends("my-community", "v1"))
         document[0]["backend_family"] = "vLLM"

@@ -5,15 +5,6 @@ on:
     branches:
       - main
       - "v*-dev"
-    paths-ignore:
-      - ".github/ISSUE_TEMPLATE/**"
-      - "mkdocs.yml"
-      - "docs/**"
-      - "**.md"
-      - "**.mdx"
-      - "**.png"
-      - "**.jpg"
-      - "**.gif"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -26,7 +17,62 @@ env:
   PYTHON_VERSION: "3.12"
 
 jobs:
+  changes:
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        name: Checkout merge commit
+        with:
+          fetch-depth: 2
+
+      - name: Detect non-doc changes
+        id: filter
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import subprocess
+          import sys
+
+          def is_ignored(path: str) -> bool:
+              if path == "mkdocs.yml":
+                  return True
+              if path.startswith((".github/ISSUE_TEMPLATE/", "docs/")):
+                  return True
+              lower = path.lower()
+              return lower.endswith((".md", ".mdx", ".png", ".jpg", ".gif"))
+
+          # Fail closed if the checkout is not a PR merge commit with two parents.
+          verify = subprocess.run(
+              ["git", "rev-parse", "--verify", "--quiet", "HEAD^2"],
+              stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL,
+          )
+          if verify.returncode != 0:
+              print("HEAD^2 missing; failing closed to code=true", file=sys.stderr)
+              print("code=true")
+          else:
+              out = subprocess.check_output(
+                  ["git", "diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD"]
+              )
+              files = [f for f in out.decode("utf-8", errors="surrogateescape").split("\0") if f]
+              non_ignored = [f for f in files if not is_ignored(f)]
+              has_code = not files or bool(non_ignored)
+              sample = ", ".join(non_ignored[:5])
+              print(
+                  f"code={'true' if has_code else 'false'} "
+                  f"(total={len(files)}, non_ignored={len(non_ignored)}"
+                  f"{f', sample=[{sample}]' if sample else ''})",
+                  file=sys.stderr,
+              )
+              print(f"code={'true' if has_code else 'false'}")
+          PY
+
   lint:
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
@@ -76,6 +122,8 @@ jobs:
           make guardrails
 
   test:
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     timeout-minutes: 15
     runs-on: ubuntu-latest
     strategy:
@@ -112,6 +160,8 @@ jobs:
           make test
 
   build:
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
     timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
@@ -135,3 +185,63 @@ jobs:
       - name: Build package
         run: |
           make build
+
+  dependency-review:
+    needs: changes
+    if: needs.changes.outputs.code != 'false'
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        name: Checkout code
+
+      - name: Dependency Review
+        uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+
+  pr-checks:
+    if: always()
+    needs:
+      - changes
+      - lint
+      - test
+      - build
+      - dependency-review
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify required checks
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
+          LINT_RESULT: ${{ needs.lint.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          DEP_REVIEW_RESULT: ${{ needs.dependency-review.result }}
+        run: |
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "changes job did not succeed (result=$CHANGES_RESULT)"
+            exit 1
+          fi
+          if [ "$CODE_CHANGED" = "false" ]; then
+            echo "Docs-only pull request; code checks skipped."
+            exit 0
+          fi
+          if [ "$CODE_CHANGED" != "true" ]; then
+            echo "Unexpected changes.outputs.code value: '$CODE_CHANGED'"
+            exit 1
+          fi
+          for pair in \
+            "lint:$LINT_RESULT" \
+            "test:$TEST_RESULT" \
+            "build:$BUILD_RESULT" \
+            "dependency-review:$DEP_REVIEW_RESULT"; do
+            name="${pair%%:*}"
+            result="${pair#*:}"
+            if [ "$result" != "success" ]; then
+              echo "Required job $name did not succeed (result=$result)"
+              exit 1
+            fi
+          done
+          echo "All required PR checks passed."

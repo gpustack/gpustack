@@ -11,17 +11,23 @@ from gpustack.schemas.model_usage import USAGE_QUANTITY_MAX, ModelUsage, Operati
 from gpustack.schemas.models import Model
 from gpustack.schemas.principals import PrincipalType, platform_principal_id
 from gpustack.server.metrics_collector import (
+    _BATCH_DUPLICATE_REPORT_THROTTLE,
+    _BUFFER_DUPLICATE_REPORT_THROTTLE,
+    _DETAILS_OVERFLOW_THROTTLE,
     ModelUsageMetrics,
     _build_metric_snapshot,
     _estimate_partial_usage,
     _make_buffer_key,
+    _oversized_reported_id_suppressed,
+    _oversized_reported_id_warned_at,
     _resolve_metric_datetime,
     _resolve_usage_tokens,
     _validate_usage_metric,
     accumulate_gateway_metrics,
     create_or_update_model_usage,
+    flush_gateway_metrics,
     gateway_details_buffer,
-    gateway_metrics_buffer,
+    gateway_details_by_id,
     store_usage_metrics,
 )
 
@@ -144,11 +150,31 @@ def test_consumer_api_key_path_ignores_org_header():
 
 @pytest.fixture(autouse=True)
 def clear_buffer():
-    gateway_metrics_buffer.clear()
     gateway_details_buffer.clear()
+    gateway_details_by_id.clear()
+    _DETAILS_OVERFLOW_THROTTLE.reset()
+    _BATCH_DUPLICATE_REPORT_THROTTLE.reset()
+    _BUFFER_DUPLICATE_REPORT_THROTTLE.reset()
+    _oversized_reported_id_warned_at.clear()
+    _oversized_reported_id_suppressed.clear()
     yield
-    gateway_metrics_buffer.clear()
     gateway_details_buffer.clear()
+    gateway_details_by_id.clear()
+
+
+def _capture_flush(monkeypatch):
+    """Capture the rollups and details a flush hands to ``store_usage_metrics``."""
+    captured = {}
+
+    async def capture(rollups, details):
+        captured["rollups"] = list(rollups)
+        captured["details"] = list(details)
+
+    monkeypatch.setattr(
+        "gpustack.server.metrics_collector.store_usage_metrics", capture
+    )
+    asyncio.run(flush_gateway_metrics())
+    return captured
 
 
 @pytest.fixture(autouse=True)
@@ -241,15 +267,14 @@ def test_accumulate_new_entry():
         request_count=1,
     )
     asyncio.run(accumulate_gateway_metrics([m]))
-    assert len(gateway_metrics_buffer) == 1
-    entry = list(gateway_metrics_buffer.values())[0]
+    (entry,) = gateway_details_buffer
     assert entry.input_token == 100
     assert entry.output_token == 200
     assert entry.input_cached_token == 60
     assert entry.request_count == 1
 
 
-def test_accumulate_same_key_sums_values():
+def test_accumulate_same_key_sums_values(monkeypatch):
     m1 = ModelUsageMetrics(
         model="qwen3-0.6b",
         model_id=1,
@@ -270,12 +295,13 @@ def test_accumulate_same_key_sums_values():
     )
     asyncio.run(accumulate_gateway_metrics([m1]))
     asyncio.run(accumulate_gateway_metrics([m2]))
-    assert len(gateway_metrics_buffer) == 1
-    entry = list(gateway_metrics_buffer.values())[0]
+    captured = _capture_flush(monkeypatch)
+    (entry,) = captured["rollups"]
     assert entry.input_token == 150
     assert entry.output_token == 280
     assert entry.input_cached_token == 75
     assert entry.request_count == 2
+    assert len(captured["details"]) == 2
 
 
 def test_model_usage_metrics_image_units_default_to_zero():
@@ -286,7 +312,7 @@ def test_model_usage_metrics_image_units_default_to_zero():
     assert m.image_pixel_count == 0
 
 
-def test_accumulate_sums_image_units_and_keeps_details_per_request():
+def test_accumulate_sums_image_units_and_keeps_details_per_request(monkeypatch):
     def image_metric(count, pixels):
         return ModelUsageMetrics(
             model="sd-turbo",
@@ -301,15 +327,15 @@ def test_accumulate_sums_image_units_and_keeps_details_per_request():
     asyncio.run(accumulate_gateway_metrics([image_metric(2, 2 * 512 * 512)]))
     asyncio.run(accumulate_gateway_metrics([image_metric(1, 1024 * 1024)]))
 
-    assert len(gateway_metrics_buffer) == 1
-    entry = list(gateway_metrics_buffer.values())[0]
+    captured = _capture_flush(monkeypatch)
+    (entry,) = captured["rollups"]
     assert entry.image_count == 3
     assert entry.image_pixel_count == 2 * 512 * 512 + 1024 * 1024
     assert entry.request_count == 2
-    assert [d.image_count for d in gateway_details_buffer] == [2, 1]
+    assert [d.image_count for d in captured["details"]] == [2, 1]
 
 
-def test_negative_image_report_cannot_cancel_valid_usage():
+def test_negative_image_report_cannot_cancel_valid_usage(monkeypatch):
     def image_metric(count, pixels):
         return ModelUsageMetrics(
             model="sd-turbo",
@@ -323,17 +349,18 @@ def test_negative_image_report_cannot_cancel_valid_usage():
     asyncio.run(accumulate_gateway_metrics([image_metric(2, 2 * 512 * 512)]))
     asyncio.run(accumulate_gateway_metrics([image_metric(-3, -(10**9))]))
 
-    (entry,) = gateway_metrics_buffer.values()
+    captured = _capture_flush(monkeypatch)
+    (entry,) = captured["rollups"]
     assert entry.image_count == 2
     assert entry.image_pixel_count == 2 * 512 * 512
     # Rollup and audit rows carry the same bounded values.
-    assert [(d.image_count, d.image_pixel_count) for d in gateway_details_buffer] == [
+    assert [(d.image_count, d.image_pixel_count) for d in captured["details"]] == [
         (2, 2 * 512 * 512),
         (0, 0),
     ]
 
 
-def test_image_units_saturate_at_the_bigint_limit():
+def test_image_units_saturate_at_the_bigint_limit(monkeypatch):
     near_max = USAGE_QUANTITY_MAX - 1
 
     def image_metric(count):
@@ -348,11 +375,12 @@ def test_image_units_saturate_at_the_bigint_limit():
 
     asyncio.run(accumulate_gateway_metrics([image_metric(10**30)]))
     assert gateway_details_buffer[0].image_count == USAGE_QUANTITY_MAX
-    gateway_metrics_buffer.clear()
+    gateway_details_buffer.clear()
 
     asyncio.run(accumulate_gateway_metrics([image_metric(near_max)]))
     asyncio.run(accumulate_gateway_metrics([image_metric(near_max)]))
-    (entry,) = gateway_metrics_buffer.values()
+    captured = _capture_flush(monkeypatch)
+    (entry,) = captured["rollups"]
     assert entry.image_count == USAGE_QUANTITY_MAX
     assert entry.image_pixel_count == USAGE_QUANTITY_MAX
 
@@ -651,6 +679,125 @@ async def test_lock_connection_is_retired_when_cancellation_hits_after_get_lock(
     fake.connection.close.assert_awaited_once()
 
 
+@pytest.mark.parametrize(
+    "cap,pending,arrivals_by_flush,expected_details",
+    [
+        (1, "A", ["B"], "B"),
+        (1, "AB", [""], "B"),
+        (1, "AB", ["C"], "C"),
+        pytest.param(1, "AB", ["C", "D"], "D", id="two-consecutive-failures"),
+        (4, "AB", ["CD"], "ABCD"),
+        (0, "AB", ["C"], ""),
+    ],
+)
+@pytest.mark.asyncio
+async def test_failed_flush_retries_all_usage_and_newest_details(
+    monkeypatch, cap, pending, arrivals_by_flush, expected_details
+):
+    from gpustack.server import metrics_collector as mc
+
+    def reports(ids):
+        return [
+            ModelUsageMetrics(
+                model="m",
+                model_route_id=1,
+                request_id=key,
+                completed=True,
+                completed_at=1757548800000,
+                input_token=10,
+            )
+            for key in ids
+        ]
+
+    async def fail_during_ingest(rollups, details):
+        await accumulate_gateway_metrics(reports(arrivals))
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", cap)
+    await accumulate_gateway_metrics(reports(pending))
+    monkeypatch.setattr(mc, "store_usage_metrics", fail_during_ingest)
+    received = pending
+    for arrivals in arrivals_by_flush:
+        await mc.flush_gateway_metrics()
+        received += arrivals
+        retained = received[-cap:] if cap else ""
+        assert [row.request_id for row in gateway_details_buffer] == list(retained)
+        if retained:
+            # The rollup is recomputed from the retained audit rows on every
+            # retry, so an eviction during a failed flush costs usage too.
+            (restored,) = mc._rollups_from_details(list(gateway_details_buffer))
+            assert (restored.request_count, restored.input_token) == (
+                len(retained),
+                10 * len(retained),
+            )
+
+    retry = AsyncMock()
+    monkeypatch.setattr(mc, "store_usage_metrics", retry)
+    await mc.flush_gateway_metrics()
+    if expected_details:
+        retry.assert_awaited_once()
+        (rollup,), details = retry.await_args.args
+        assert [row.request_id for row in details] == list(expected_details)
+        count = len(expected_details)
+        assert (rollup.request_count, rollup.input_token) == (count, 10 * count)
+    else:
+        # Everything was evicted, so there is no usage left to retry.
+        retry.assert_not_awaited()
+    assert not gateway_details_buffer and not gateway_details_by_id
+
+
+@pytest.mark.asyncio
+async def test_cancelled_flush_rebuffers_the_drained_batch_before_newer_reports(
+    monkeypatch,
+):
+    from gpustack.server import metrics_collector as mc
+
+    report = ModelUsageMetrics(
+        model="m",
+        model_route_id=1,
+        organization_id="shared",
+        request_id="report",
+        completed=True,
+        completed_at=1757548800000,
+        input_token=10,
+        output_token=5,
+        total_token=15,
+        input_cached_token=2,
+        image_count=USAGE_QUANTITY_MAX - 1,
+        image_pixel_count=USAGE_QUANTITY_MAX - 1,
+    )
+    other = report.model_copy(
+        update={"organization_id": "pending", "request_id": "other"}
+    )
+    newer = report.model_copy(update={"organization_id": "new", "request_id": "newer"})
+
+    async def cancelled_store(rollups, details):
+        await accumulate_gateway_metrics([newer])
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(mc, "store_usage_metrics", cancelled_store)
+    await accumulate_gateway_metrics([report, other])
+    with pytest.raises(asyncio.CancelledError):
+        await mc.flush_gateway_metrics()
+
+    # The drained batch goes back at the head, ahead of reports accepted while
+    # the write was in flight, and its ids are re-registered for the retry.
+    assert [row.request_id for row in gateway_details_buffer] == [
+        "report",
+        "other",
+        "newer",
+    ]
+    assert gateway_details_by_id.keys() == {"report", "other", "newer"}
+
+    # A retry of a re-buffered report is still a duplicate.
+    await accumulate_gateway_metrics([report])
+    assert [row.request_id for row in gateway_details_buffer] == [
+        "report",
+        "other",
+        "newer",
+    ]
+
+
 @pytest.mark.asyncio
 async def test_interrupted_flush_puts_the_drained_batch_back(monkeypatch, caplog):
     """The flush drains the buffers before writing. A cancellation at shutdown
@@ -665,7 +812,7 @@ async def test_interrupted_flush_puts_the_drained_batch_back(monkeypatch, caplog
     metric = ModelUsageMetrics(model="qwen3-0.6b", model_id=1, user_id=2, input_token=1)
     async with mc.gateway_buffers_lock:
         mc.gateway_details_buffer.clear()
-        mc.gateway_metrics_buffer.clear()
+        mc.gateway_details_by_id.clear()
     try:
         await mc.accumulate_gateway_metrics([metric])
         with caplog.at_level("WARNING", logger="gpustack.server.metrics_collector"):
@@ -673,27 +820,29 @@ async def test_interrupted_flush_puts_the_drained_batch_back(monkeypatch, caplog
                 await mc.flush_gateway_metrics()
         async with mc.gateway_buffers_lock:
             assert len(mc.gateway_details_buffer) == 1
-            assert len(mc.gateway_metrics_buffer) == 1
+            assert len(mc.gateway_details_by_id) == 0
     finally:
         async with mc.gateway_buffers_lock:
             mc.gateway_details_buffer.clear()
-            mc.gateway_metrics_buffer.clear()
+            mc.gateway_details_by_id.clear()
     assert "re-buffering" in caplog.text
 
 
-def test_accumulate_different_keys():
+def test_accumulate_different_keys(monkeypatch):
     m1 = ModelUsageMetrics(model="qwen3-0.6b", model_id=1, user_id=2, input_token=100)
     m2 = ModelUsageMetrics(model="qwen3-0.6b", model_id=1, user_id=3, input_token=50)
     asyncio.run(accumulate_gateway_metrics([m1, m2]))
-    assert len(gateway_metrics_buffer) == 2
+    captured = _capture_flush(monkeypatch)
+    assert len(captured["rollups"]) == 2
 
 
-def test_accumulate_total_token_summed():
+def test_accumulate_total_token_summed(monkeypatch):
     m1 = ModelUsageMetrics(model="m", model_id=1, total_token=300)
     m2 = ModelUsageMetrics(model="m", model_id=1, total_token=100)
     asyncio.run(accumulate_gateway_metrics([m1]))
     asyncio.run(accumulate_gateway_metrics([m2]))
-    entry = list(gateway_metrics_buffer.values())[0]
+    captured = _capture_flush(monkeypatch)
+    (entry,) = captured["rollups"]
     assert entry.total_token == 400
 
 
@@ -830,7 +979,7 @@ def test_make_buffer_key_splits_across_midnight():
     assert key2.endswith(".2023-11-15")
 
 
-def test_accumulate_splits_rollup_across_midnight():
+def test_accumulate_splits_rollup_across_midnight(monkeypatch):
     nov_14_ms = 1700000000000
     nov_15_ms = nov_14_ms + 24 * 3600 * 1000
     asyncio.run(
@@ -853,7 +1002,8 @@ def test_accumulate_splits_rollup_across_midnight():
             ]
         )
     )
-    assert len(gateway_metrics_buffer) == 2
+    captured = _capture_flush(monkeypatch)
+    assert len(captured["rollups"]) == 2
 
 
 # ---------------------------------------------------------------------------

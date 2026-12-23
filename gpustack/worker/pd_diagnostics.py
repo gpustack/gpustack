@@ -243,6 +243,26 @@ _SIGNATURES: Tuple[Tuple[str, str, str], ...] = (
         "if host IPC is enabled, resize host /dev/shm or set "
         "GPUSTACK_HOST_IPC=false).",
     ),
+    (
+        "ascend host memory shm exhausted",
+        r"aclrtHostRegisterV2 failed:\s*rc=107017\b",
+        "Ascend host-memory registration failed, commonly because /dev/shm "
+        "ran out of space (aclrtHostRegisterV2 rc=107017). Raise "
+        "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB (within available node RAM; "
+        "if host IPC is enabled, resize host /dev/shm or set "
+        "GPUSTACK_HOST_IPC=false).",
+    ),
+    (
+        "ascend host memory registration failed",
+        r"aclrtHostRegisterV2 failed:\s*rc=207001\b",
+        "Ascend host-memory registration failed with a driver memory "
+        "allocation error (aclrtHostRegisterV2 rc=207001). Check that "
+        "/dev/shm supports transparent huge pages (huge=advise) — or use "
+        "GPUSTACK_HOST_IPC=true with a huge=advise host /dev/shm — verify "
+        "Ascend HDK/driver compatibility and free NPU HBM headroom (such as "
+        "HCCL_BUFFSIZE), or increase tensor parallelism to reduce the "
+        "per-rank offloaded table size.",
+    ),
 )
 
 _COMPILED = tuple(

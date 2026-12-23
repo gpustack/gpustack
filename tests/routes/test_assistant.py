@@ -1311,6 +1311,7 @@ def test_deployment_action_preserves_unset_payload_fields():
         "name": "deployment",
         "source": "local_path",
         "local_path": "/model",
+        "backend": "vLLM",
         "cluster_id": 1,
         "enable_model_route": None,
     }
@@ -2526,6 +2527,7 @@ def test_remove_last_inherited_variable_projects_an_empty_role_environment():
         source="local_path",
         local_path="/model",
         cluster_id=1,
+        backend="vLLM",
         env={"REMOVE": "base"},
         roles=[RoleSpec(name="decode", env_mode="merge"), RoleSpec(name="prefill")],
     )
@@ -2962,13 +2964,19 @@ def _mock_repair_model(monkeypatch, backend="vLLM"):
 
 @pytest.mark.parametrize(
     "backend,flag",
-    [("vLLM", "--gpu-memory-utilization"), ("SGLang", "--mem-fraction-static")],
+    [
+        ("vLLM", "--gpu-memory-utilization"),
+        ("SGLang", "--mem-fraction-static"),
+        ("other-custom", "--mem-fraction-static"),
+    ],
 )
 def test_model_update_placement_failure_reports_gpu_headroom(
     assistant_api, monkeypatch, backend, flag
 ):
     _, state = assistant_api
     _mock_repair_model(monkeypatch, backend)
+    if backend.endswith("-custom"):
+        _vendor_catalog(monkeypatch)
     state.gpu_total_gib = 20
     state.gpu_used_gib = 8
     state.gpu_allocated_gib = 8
@@ -3029,6 +3037,7 @@ async def test_deployment_headroom_uses_the_available_gpu_label_pool():
         source="local_path",
         local_path="/model",
         cluster_id=1,
+        backend="vLLM",
         gpu_selector={"label_selector": {"pool": "fast"}, "gpus_per_replica": 2},
     )
     await planner._deployment_gpu_headroom(spec, None)
@@ -4948,6 +4957,123 @@ def test_benchmark_proposal_suggests_unused_name_for_explicit_conflict(
     assert not reply["actions"]
 
 
+def _vendor_catalog(monkeypatch):
+    rows = [
+        InferenceBackend(
+            backend_name=name,
+            backend_family=family,
+            default_version="nightly",
+            version_configs=VersionConfigDict.model_validate(
+                {"nightly": {"image_name": "vendor/engine:latest"}}
+            ),
+        )
+        for name, family in [
+            ("fast-custom", "vLLM"),
+            ("other-custom", "SGLang"),
+            ("plain-custom", None),
+        ]
+    ]
+    monkeypatch.setattr(
+        inference_backend.Worker, "all_by_fields", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        inference_backend.RunnerOverrideEntry, "all", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        inference_backend, "_fetch_visible_backend_rows", AsyncMock(return_value=rows)
+    )
+
+    async def lookup(session, fields):
+        return next(
+            (
+                row
+                for row in rows
+                if all(getattr(row, k) == v for k, v in fields.items())
+            ),
+            None,
+        )
+
+    monkeypatch.setattr(InferenceBackend, "one_by_fields", lookup)
+    monkeypatch.setattr(pd_modes, "cluster_vendors", AsyncMock(return_value={"nvidia"}))
+
+
+def test_vendor_vram_limits_follow_role_parallelism():
+    payload = ModelCreate(
+        name="test",
+        source="local_path",
+        local_path="/model",
+        backend="fast-custom",
+        backend_parameters=["--tp=2"],
+    )
+    gpus = [
+        deployment_planning._GPUHeadroom(f"node:cuda:{i}", 100, free)
+        for i, free in enumerate((95, 70, 45))
+    ]
+    families = {"fast-custom": "vLLM", "other-custom": "SGLang"}
+    limit, _ = deployment_planning._vram_limit(payload, [], gpus, families=families)
+    assert limit.free_bytes == 70
+    payload.roles = [
+        RoleSpec(name="prefill"),
+        RoleSpec(
+            name="decode", backend="other-custom", backend_parameters=["--tp-size=1"]
+        ),
+    ]
+    limit, _ = deployment_planning._vram_limit(
+        payload, payload.roles, gpus, families=families
+    )
+    assert limit.free_bytes == 45
+    assert (
+        deployment_planning._memory_fraction_flag(payload, payload.roles, families)
+        is None
+    )
+
+
+def test_assistant_identifies_vendor_engines_without_changing_the_deployment(
+    assistant_api, monkeypatch
+):
+    _, state = assistant_api
+    state.managed_clusters = {1}
+    _vendor_catalog(monkeypatch)
+    _, (context,) = _chat_tools(
+        assistant_api, _tool("inspect_cluster_context", cluster_id=1, include_pd=True)
+    )
+    _, (resolved, plain) = _chat_tools(
+        assistant_api,
+        _tool("resolve_pd_modes", cluster_id=1, backend="other-custom"),
+        _tool("resolve_pd_modes", cluster_id=1, backend="plain-custom"),
+    )
+    response, (plan, proposal) = _chat_tools(
+        assistant_api,
+        _tool(
+            "plan_deployment",
+            model_query="org/demo",
+            mode="pd",
+            backend="fast-custom",
+            backend_version="nightly",
+        ),
+        _tool("propose_deployment", plan_id="plan_1"),
+    )
+    assert context["backends"][0]["backend_family"] == "vLLM"
+    resolutions = context["pd"]["resolutions"]
+    assert "vllm-nixl" in resolutions["fast-custom"]["compatible_modes"]
+    assert "sglang-nixl" in resolutions["other-custom"]["compatible_modes"]
+    assert "plain-custom" not in resolutions
+    assert resolved["mode"].startswith("sglang-")
+    assert {mode["name"] for mode in resolved["modes"]} == {
+        "sglang-nixl",
+        "sglang-mooncake",
+        "custom",
+    }
+    assert plain.get("mode") is None
+    assert plan["status"] == "ready", plan
+    assert proposal["requires_confirmation"]
+    payload = response["actions"][0]["payload"]
+    assert payload["backend"] == "fast-custom"
+    assert payload["backend_version"] == "nightly"
+    assert payload["disaggregation"]["mode"].startswith("vllm-")
+    assert "backend_family" not in payload
+
+
 def test_cluster_context_aggregates_resources_and_model_evidence(
     assistant_api, monkeypatch
 ):
@@ -5148,6 +5274,8 @@ def test_plan_managed_pd_resolves_recipe_and_gather(
         ("pd", 1, "vLLM", "--gpu-memory-utilization", "0.25"),
         ("pd", 2, "vLLM", "--gpu-memory-utilization", "0.55"),
         ("standalone", 1, "SGLang", "--mem-fraction-static", "0.55"),
+        ("standalone", 1, "other-custom", "--mem-fraction-static", "0.55"),
+        ("pd", 2, "fast-custom", "--gpu-memory-utilization", "0.55"),
     ],
 )
 def test_plan_adapts_to_free_vram(
@@ -5155,6 +5283,8 @@ def test_plan_adapts_to_free_vram(
 ):
     _, state = assistant_api
     state.managed_clusters = {1}
+    if backend.endswith("-custom"):
+        _vendor_catalog(monkeypatch)
     state.gpu_count = gpu_count
     state.gpu_total_gib = 95.6
     state.gpu_allocated_gib = 38.2
@@ -5239,6 +5369,42 @@ def test_plan_adapts_to_free_vram(
                 assert role.gpu_selector is None
         if gpu_count == 1:
             assert "share GPU fixture:cuda:0" in " ".join(plan["preflight_warnings"])
+
+
+def test_plan_retries_vram_with_independent_catalog_role(assistant_api, monkeypatch):
+    _, state = assistant_api
+    _vendor_catalog(monkeypatch)
+    state.managed_clusters = {1}
+    state.gpu_count = 2
+    state.gpu_total_gib = 100
+    state.gpu_allocated_gib = 40
+    state.gpu_used_gib = 20
+    state.catalog_entries = [{"id": 12, "name": "demo"}]
+    state.catalog_specs = [
+        {
+            "source": "huggingface",
+            "huggingface_repo_id": "org/demo",
+            "backend": "vLLM",
+            "roles": [
+                {"name": "prefill"},
+                {"name": "decode", "backend": "fast-custom"},
+                {"name": "router"},
+            ],
+        }
+    ]
+    state.evaluate.side_effect = [
+        [{"compatible": False, "scheduling_messages": ["Resource overcommit"]}],
+        [{"compatible": True}],
+    ]
+    _, (planned,) = _chat_tools(
+        assistant_api, _tool("plan_deployment", model_query="org/demo", mode="pd")
+    )
+    assert planned["status"] == "ready", planned
+    assert state.evaluate.await_count == 2
+    retry = state.evaluate.await_args.kwargs["model_specs"][0]
+    assert retry.roles[1].backend == "fast-custom"
+    for role in retry.roles[:2]:
+        assert role.backend_parameters == ["--gpu-memory-utilization=0.55"]
 
 
 def test_plan_rechecks_partial_replica_placement_using_evaluated_width(assistant_api):
