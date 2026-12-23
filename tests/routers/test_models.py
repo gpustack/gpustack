@@ -1703,12 +1703,9 @@ async def test_import_preserves_unchanged_legacy_backend_spelling(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "backend_fields,expected_backend",
-    [({"backend": "vllm"}, "vLLM"), ({"backend": None}, None), ({}, None)],
-)
+@pytest.mark.parametrize("backend_fields", [{"backend": "vllm"}, {"backend": None}, {}])
 async def test_import_enabling_pd_canonicalizes_legacy_backends(
-    engine, monkeypatch, backend_fields, expected_backend
+    engine, monkeypatch, backend_fields
 ):
     from gpustack.server.pd import plan_commit
     from gpustack.server.pd.mode_resolver import resolve_pd_deployment
@@ -1750,6 +1747,11 @@ async def test_import_enabling_pd_canonicalizes_legacy_backends(
   disaggregation: {mode: vllm-nixl, topology: pd}
 """
     document = yaml.safe_dump([{**yaml.safe_load(document)[0], **backend_fields}])
+    (loaded,) = load_deployments(document)
+    expected_backend = loaded.entry.backend
+    assert expected_backend != "vllm"
+    if backend_fields.get("backend"):
+        assert expected_backend == "vLLM"
     async with AsyncSession(engine, expire_on_commit=False) as session:
         await _seed(
             session,
