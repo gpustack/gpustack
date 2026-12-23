@@ -123,6 +123,7 @@ _SPILL_TMP_RE = re.compile(r"^spill-(\d+)\.jsonl\.tmp$")
 _SPILL_OFFSET_SUFFIX = ".offset"
 _SPILL_OFFSET_RE = re.compile(r"^spill-(\d+)\.jsonl\.offset$")
 _SPILL_OFFSET_TMP_RE = re.compile(r"^spill-(\d+)\.jsonl\.offset\.tmp$")
+_SPILL_OFFSET_TMP_SUFFIX = ".tmp"
 
 
 @dataclass
@@ -198,7 +199,13 @@ _spill_writing_batch: Optional[List["ModelUsageMetrics"]] = None
 # ``_spill_disk_lock`` instead of recomputed from the list on every spill, so
 # a large ring does not make each new file pay for every existing one.
 _spill_total_bytes: int = 0
+# Serializes the running-task check with queue and task replacement so two
+# concurrent overflows cannot each create a writer.
+_spill_writer_lock: Optional[Tuple[asyncio.AbstractEventLoop, asyncio.Lock]] = None
 _SPILL_WRITER_STOP_SECONDS = 1.0
+# Files replayed per flush tick, so a backlog of one-row files cannot hold one
+# tick open indefinitely while still draining many of them.
+_REPLAY_MAX_FILES_PER_TICK = 100
 
 
 # Maximum UnixMilli representable across all IANA timezone offsets (UTC-12 to
@@ -891,20 +898,24 @@ async def start_usage_details_spill_writer() -> None:
     registered forever.
     """
     global _spill_pending, _spill_writer_task, _spill_pending_rows
-    global _spill_writing_batch
+    global _spill_writing_batch, _spill_writer_lock
     if _usage_details_spill_dir is None:
         return
-    if (
-        _spill_writer_task is not None
-        and not _spill_writer_task.done()
-        and _spill_writer_task.get_loop() is asyncio.get_running_loop()
-    ):
-        return
-    await asyncio.shield(_abandon_spill_pending())
-    _spill_pending = asyncio.Queue()
-    _spill_pending_rows = 0
-    _spill_writing_batch = None
-    _spill_writer_task = asyncio.create_task(_spill_writer_loop(_spill_pending))
+    loop = asyncio.get_running_loop()
+    if _spill_writer_lock is None or _spill_writer_lock[0] is not loop:
+        _spill_writer_lock = (loop, asyncio.Lock())
+    async with _spill_writer_lock[1]:
+        if (
+            _spill_writer_task is not None
+            and not _spill_writer_task.done()
+            and _spill_writer_task.get_loop() is loop
+        ):
+            return
+        await asyncio.shield(_abandon_spill_pending())
+        _spill_pending = asyncio.Queue()
+        _spill_pending_rows = 0
+        _spill_writing_batch = None
+        _spill_writer_task = asyncio.create_task(_spill_writer_loop(_spill_pending))
 
 
 async def stop_usage_details_spill_writer(
@@ -918,33 +929,38 @@ async def stop_usage_details_spill_writer(
     gets there, and an id left registered would block that request for the
     life of the process.
     """
-    global _spill_writer_task
-    task = _spill_writer_task
-    queue = _spill_pending
-    if task is None or task.done():
-        await asyncio.shield(_abandon_spill_pending())
-        return
-    if queue is not None:
-        queue.put_nowait(None)
-    try:
+    global _spill_writer_task, _spill_writer_lock
+    loop = asyncio.get_running_loop()
+    if _spill_writer_lock is None or _spill_writer_lock[0] is not loop:
+        _spill_writer_lock = (loop, asyncio.Lock())
+    async with _spill_writer_lock[1]:
+        task = _spill_writer_task
+        queue = _spill_pending
+        if task is None or task.done():
+            await asyncio.shield(_abandon_spill_pending())
+            return
         if queue is not None:
-            await asyncio.wait_for(queue.join(), timeout=timeout)
+            queue.put_nowait(None)
+        try:
+            if queue is not None:
+                await asyncio.wait_for(queue.join(), timeout=timeout)
+                await asyncio.gather(task, return_exceptions=True)
+            else:
+                await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except asyncio.TimeoutError:
+            task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        else:
-            await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
-    except asyncio.TimeoutError:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        await asyncio.shield(_abandon_spill_pending())
-        logger.error(
-            "Usage-details spill writer did not finish within %.1fs; " "abandoning it.",
-            timeout,
-        )
-    except asyncio.CancelledError:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        await asyncio.shield(_abandon_spill_pending())
-        raise
+            await asyncio.shield(_abandon_spill_pending())
+            logger.error(
+                "Usage-details spill writer did not finish within %.1fs; "
+                "abandoning it.",
+                timeout,
+            )
+        except asyncio.CancelledError:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await asyncio.shield(_abandon_spill_pending())
+            raise
 
 
 async def _spill_writer_loop(queue: "asyncio.Queue") -> None:
@@ -1129,7 +1145,7 @@ def _scan_spill_dir(spill_dir: Path) -> Tuple[List[_SpillFile], int]:
 def _load_spill_data_files(
     data_files: List[Path], offsets: Dict[int, int]
 ) -> Tuple[List[_SpillFile], int]:
-    """Build the replay list from data files and their persisted offsets."""
+    """Build the replay list, keeping consumed files that could not be deleted."""
     spill_files: List[_SpillFile] = []
     max_seq = 0
     for entry in data_files:
@@ -1144,8 +1160,19 @@ def _load_spill_data_files(
             if offset >= size:
                 # The data file goes first; its sidecar stays until that
                 # succeeds so a later file with the same sequence cannot
-                # inherit a stale offset.
-                _remove_spill_paths(entry, _spill_offset_path(entry))
+                # inherit a stale offset. If the unlink fails, keep the file
+                # tracked so its bytes still count against the ring and the
+                # cleanup is retried on later replay ticks.
+                if _remove_spill_paths(entry, _spill_offset_path(entry)):
+                    continue
+                spill_files.append(
+                    _SpillFile(
+                        seq=seq,
+                        path=entry,
+                        size=size,
+                        offset=offset,
+                    )
+                )
                 continue
             spill_files.append(
                 _SpillFile(
@@ -1241,11 +1268,36 @@ def _make_spill_room(needed_bytes: int) -> bool:
     max_bytes = envs.USAGE_DETAILS_SPILL_MAX_BYTES
     if needed_bytes > max_bytes:
         return False
+    pinned_bytes = sum(
+        spill_file.size for spill_file in _spill_files if spill_file.in_use
+    )
+    if pinned_bytes + needed_bytes > max_bytes:
+        # No eviction can make room for this payload, so do not delete a
+        # retained file for nothing.
+        return False
     total = _spill_total_bytes
+    if total + needed_bytes > max_bytes:
+        # Fully consumed files carry no audit rows, so delete them before any
+        # retained file. One whose unlink fails stays tracked and is skipped
+        # by the selector below.
+        index = 0
+        while index < len(_spill_files):
+            spill_file = _spill_files[index]
+            if not spill_file.in_use and spill_file.offset >= spill_file.size:
+                if _remove_spill_file(spill_file):
+                    total -= spill_file.size
+                    _spill_total_bytes = total
+                    del _spill_files[index]
+                    continue
+            index += 1
     dropped = 0
     while total + needed_bytes > max_bytes:
         index = next(
-            (i for i, f in enumerate(_spill_files) if not f.in_use),
+            (
+                i
+                for i, f in enumerate(_spill_files)
+                if not f.in_use and f.offset < f.size
+            ),
             None,
         )
         if index is None:
@@ -1332,7 +1384,7 @@ def _fsync_dir(path: Path) -> None:
 
 
 def _read_spill_batch(
-    path: Path, offset: int
+    path: Path, offset: int, limit: Optional[int] = None
 ) -> Tuple[List[ModelUsageMetrics], int, int]:
     """Read up to one replay batch starting at ``offset``.
 
@@ -1344,7 +1396,7 @@ def _read_spill_batch(
     batch: List[ModelUsageMetrics] = []
     bad_lines = 0
     next_offset = offset
-    batch_size = envs.USAGE_DETAILS_REPLAY_BATCH_SIZE
+    batch_size = limit if limit is not None else envs.USAGE_DETAILS_REPLAY_BATCH_SIZE
     with open(path, "rb") as handle:
         handle.seek(offset)
         while len(batch) < batch_size:
@@ -1368,7 +1420,7 @@ def _persist_spill_offset(spill_file: _SpillFile, offset: int) -> bool:
     offset with the old data or the new offset with no data.
     """
     offset_path = _spill_offset_path(spill_file.path)
-    tmp = offset_path.with_name(offset_path.name + _SPILL_TMP_SUFFIX)
+    tmp = offset_path.with_name(offset_path.name + _SPILL_OFFSET_TMP_SUFFIX)
     try:
         with open(tmp, "wb") as handle:
             handle.write(str(offset).encode("ascii"))
@@ -1429,16 +1481,27 @@ def _claim_spill_file() -> Optional[_SpillFile]:
 
     Runs in a worker thread. Every ``_spill_files`` read and write goes
     through ``_spill_disk_lock``; the event loop never touches the list, so a
-    worker eviction cannot interleave with a replay picking its file.
+    worker eviction cannot interleave with a replay picking its file. A fully
+    consumed file whose delete failed stays tracked and is retried here
+    without blocking the files behind it.
     """
+    global _spill_total_bytes
     with _spill_disk_lock:
-        if not _spill_files:
-            return None
-        spill_file = _spill_files[0]
-        if spill_file.in_use:
-            return None
-        spill_file.in_use = True
-        return spill_file
+        index = 0
+        while index < len(_spill_files):
+            spill_file = _spill_files[index]
+            if spill_file.offset >= spill_file.size:
+                if _remove_spill_file(spill_file):
+                    _spill_total_bytes = max(0, _spill_total_bytes - spill_file.size)
+                    del _spill_files[index]
+                    continue
+                index += 1
+                continue
+            if spill_file.in_use:
+                return None
+            spill_file.in_use = True
+            return spill_file
+        return None
 
 
 def _release_spill_file(spill_file: _SpillFile) -> None:
@@ -1449,6 +1512,7 @@ def _release_spill_file(spill_file: _SpillFile) -> None:
 
 async def _read_next_replay_batch(
     spill_file: _SpillFile,
+    limit: Optional[int] = None,
 ) -> Optional[Tuple[List[ModelUsageMetrics], int, int]]:
     """Read one batch off the event loop, or ``None`` when it cannot proceed.
 
@@ -1459,7 +1523,7 @@ async def _read_next_replay_batch(
     """
     try:
         batch, bad_lines, next_offset = await asyncio.to_thread(
-            _read_spill_batch, spill_file.path, spill_file.offset
+            _read_spill_batch, spill_file.path, spill_file.offset, limit
         )
     except OSError:
         logger.error(
@@ -1481,57 +1545,65 @@ async def _read_next_replay_batch(
 
 
 async def replay_usage_details_spill() -> int:
-    """Write one batch of spilled detail rows, oldest file first.
+    """Write spilled detail rows, oldest file first, within a tick budget.
 
     Called after a successful flush: the database just accepted a write, so
     the batch has a chance, and a failure leaves the file for the next tick.
-    Only ``model_usage_details`` is written; the rollup already counted the
-    report when it was first accepted.
+    Several files are consumed until ``GPUSTACK_USAGE_DETAILS_REPLAY_BATCH_SIZE``
+    rows or ``_REPLAY_MAX_FILES_PER_TICK`` files are done, so a backlog of
+    one-row files does not take one tick per file. Only
+    ``model_usage_details`` is written; the rollup already counted the report
+    when it was first accepted.
 
     Returns:
         The number of rows written.
     """
     if _usage_details_spill_dir is None:
         return 0
-    spill_file = await asyncio.to_thread(_claim_spill_file)
-    if spill_file is None:
-        return 0
-    try:
-        read = await _read_next_replay_batch(spill_file)
-        if read is None:
-            return 0
-        batch, bad_lines, next_offset = read
+    budget = envs.USAGE_DETAILS_REPLAY_BATCH_SIZE
+    written = 0
+    for _ in range(_REPLAY_MAX_FILES_PER_TICK):
+        if written >= budget:
+            break
+        spill_file = await asyncio.to_thread(_claim_spill_file)
+        if spill_file is None:
+            break
         try:
-            if batch:
-                await store_usage_metrics([], batch)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            if (count := _SPILL_REPLAY_FAILURE_THROTTLE.hit()) is not None:
-                logger.error(
-                    "Could not replay usage-details spill file %s (%s: %s); "
-                    "retrying after the next flush (%d failures in the last "
-                    "~%ds).",
+            read = await _read_next_replay_batch(spill_file, budget - written)
+            if read is None:
+                break
+            batch, bad_lines, next_offset = read
+            try:
+                if batch:
+                    await store_usage_metrics([], batch)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                if (count := _SPILL_REPLAY_FAILURE_THROTTLE.hit()) is not None:
+                    logger.error(
+                        "Could not replay usage-details spill file %s (%s: %s); "
+                        "retrying after the next flush (%d failures in the last "
+                        "~%ds).",
+                        spill_file.path,
+                        type(e).__name__,
+                        e,
+                        count,
+                        int(_SPILL_REPLAY_FAILURE_THROTTLE.interval),
+                    )
+                return written
+            if bad_lines:
+                logger.warning(
+                    "Skipped %d malformed line(s) in usage-details spill file %s.",
+                    bad_lines,
                     spill_file.path,
-                    type(e).__name__,
-                    e,
-                    count,
-                    int(_SPILL_REPLAY_FAILURE_THROTTLE.interval),
                 )
-            return 0
-        if bad_lines:
-            logger.warning(
-                "Skipped %d malformed line(s) in usage-details spill file %s.",
-                bad_lines,
-                spill_file.path,
-            )
-        await asyncio.to_thread(_advance_spill_file, spill_file, next_offset)
-    finally:
-        await asyncio.to_thread(_release_spill_file, spill_file)
-    logger.debug(
-        "Replayed %d usage-detail row(s) from %s.", len(batch), spill_file.path
-    )
-    return len(batch)
+            await asyncio.to_thread(_advance_spill_file, spill_file, next_offset)
+            written += len(batch)
+        finally:
+            await asyncio.to_thread(_release_spill_file, spill_file)
+    if written:
+        logger.debug("Replayed %d usage-detail row(s) from the spill backlog.", written)
+    return written
 
 
 def _maybe_warn_missing_route_id(

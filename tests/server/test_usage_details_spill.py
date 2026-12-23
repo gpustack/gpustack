@@ -329,19 +329,13 @@ async def test_a_retry_after_spill_is_accepted_and_replay_restores_the_audit_row
     await flush_gateway_metrics()
 
     rows = await _details(db)
-    # The retry's audit row and the replayed original; the second file waits
-    # for the next flush.
-    assert len(rows) == 2
-    assert {row.request_id for row in rows} == {REQUEST_ID}
+    # The retry's audit row and both replayed originals.
+    assert len(rows) == 3
+    assert {row.request_id for row in rows} == {REQUEST_ID, OTHER_REQUEST_ID}
     (rollup,) = await _rollups(db)
     assert rollup.request_count == 3
     assert rollup.prompt_token_count == 119
     assert rollup.completion_token_count == 15
-
-    await flush_gateway_metrics()
-
-    rows = await _details(db)
-    assert {row.request_id for row in rows} == {REQUEST_ID, OTHER_REQUEST_ID}
     assert list(spill_dir.iterdir()) == []
     assert gateway_details_request_ids == set()
 
@@ -594,10 +588,10 @@ async def test_replay_disk_work_runs_off_the_event_loop(spill_dir, db, monkeypat
     real_read = mc._read_spill_batch
     real_advance = mc._advance_spill_file
 
-    def read_spy(path, offset):
+    def read_spy(path, offset, limit=None):
         seen["read_thread"] = threading.get_ident()
         seen["read_lock"] = mc.gateway_buffers_lock.locked()
-        return real_read(path, offset)
+        return real_read(path, offset, limit)
 
     def advance_spy(spill_file, next_offset):
         seen["advance_thread"] = threading.get_ident()
@@ -962,7 +956,10 @@ async def test_a_failed_final_unlink_does_not_replay_after_restart(
     mc._spill_total_bytes = 0
     assert mc.configure_usage_details_spill(str(spill_dir.parents[1]), "test") is True
 
-    assert mc._spill_files == []
+    # The undeletable file stays tracked and counted so the cap still holds.
+    assert [spill_file.seq for spill_file in mc._spill_files] == [1]
+    assert mc._spill_files[0].offset == path.stat().st_size
+    assert mc._spill_total_bytes == path.stat().st_size
     assert await mc.replay_usage_details_spill() == 0
     assert [row.request_id for row in await _details(db)] == [REQUEST_ID]
     # The data file and its sidecar stay together until the unlink works.
@@ -1023,3 +1020,165 @@ async def test_a_failed_ring_deletion_keeps_the_byte_total(spill_dir, monkeypatc
 
     assert mc._spill_total_bytes == before
     assert mc._spill_files[0].path == first
+
+
+def test_an_undeletable_offset_tmp_reserves_its_sequence(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_SPILL_DIR", "")
+    spill_dir = tmp_path / "usage-details-spill" / "server"
+    spill_dir.mkdir(parents=True)
+    tmp = spill_dir / "spill-1.jsonl.offset.tmp"
+    tmp.write_text("10")
+    real_unlink = Path.unlink
+
+    def stubborn_unlink(self, *args, **kwargs):
+        if self.name == "spill-1.jsonl.offset.tmp":
+            raise OSError(1, "permission denied")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", stubborn_unlink)
+
+    with caplog.at_level("WARNING"):
+        assert mc.configure_usage_details_spill(str(tmp_path), "server") is True
+
+    assert tmp.exists()
+    assert mc._spill_next_seq == 2
+    assert "incomplete usage-details spill file" not in caplog.text
+
+
+def test_persist_spill_offset_uses_the_tmp_name_the_scan_expects(tmp_path, monkeypatch):
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_SPILL_DIR", "")
+    path = tmp_path / "spill-1.jsonl"
+    path.write_bytes(b"x")
+    mc._usage_details_spill_dir = tmp_path
+    spill_file = mc._SpillFile(seq=1, path=path, size=1)
+
+    assert mc._persist_spill_offset(spill_file, 1) is True
+
+    assert (tmp_path / "spill-1.jsonl.offset").read_text() == "1"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_starts_create_one_writer(spill_dir, monkeypatch):
+    calls = []
+    real_loop = mc._spill_writer_loop
+
+    async def counting_loop(queue):
+        calls.append(queue)
+        await real_loop(queue)
+
+    monkeypatch.setattr(mc, "_spill_writer_loop", counting_loop)
+
+    await asyncio.gather(
+        mc.start_usage_details_spill_writer(),
+        mc.start_usage_details_spill_writer(),
+    )
+
+    assert len(calls) == 1
+    await mc.stop_usage_details_spill_writer()
+
+
+@pytest.mark.asyncio
+async def test_an_undeletable_consumed_file_stays_accounted_and_does_not_block(
+    spill_dir, db, monkeypatch
+):
+    first = _write_spill_file(spill_dir, 1, [_metric(REQUEST_ID)])
+    second = _write_spill_file(spill_dir, 2, [_metric(OTHER_REQUEST_ID)])
+    mc._spill_offset_path(first).write_text(str(first.stat().st_size))
+    real_unlink = Path.unlink
+
+    def stubborn_unlink(self, *args, **kwargs):
+        if self.name == "spill-1.jsonl":
+            raise OSError(1, "permission denied")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", stubborn_unlink)
+
+    assert mc.configure_usage_details_spill(str(spill_dir.parents[1]), "test") is True
+    assert [spill_file.seq for spill_file in mc._spill_files] == [1, 2]
+    assert mc._spill_total_bytes == first.stat().st_size + second.stat().st_size
+
+    assert await mc.replay_usage_details_spill() == 1
+
+    assert [row.request_id for row in await _details(db)] == [OTHER_REQUEST_ID]
+    assert first.exists()
+    assert not second.exists()
+    assert mc._spill_total_bytes == first.stat().st_size
+
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    assert await mc.replay_usage_details_spill() == 0
+
+    assert not first.exists()
+    assert mc._spill_files == []
+    assert mc._spill_total_bytes == 0
+
+
+def test_a_spill_that_cannot_fit_is_rejected_before_evicting(spill_dir, monkeypatch):
+    pinned_path = _write_spill_file(spill_dir, 1, [_metric("a" * 36)])
+    unpinned_path = _write_spill_file(spill_dir, 2, [_metric("b" * 36)])
+    pinned = mc._SpillFile(seq=1, path=pinned_path, size=90, in_use=True)
+    unpinned = mc._SpillFile(seq=2, path=unpinned_path, size=10)
+    _track_spill_files(pinned, unpinned)
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_SPILL_MAX_BYTES", 100)
+
+    assert mc._make_spill_room(20) is False
+
+    assert unpinned_path.exists()
+    assert mc._spill_total_bytes == 100
+
+
+@pytest.mark.asyncio
+async def test_replay_drains_several_small_files_in_one_tick(
+    spill_dir, db, monkeypatch
+):
+    paths = [_write_spill_file(spill_dir, i, [_metric(f"r{i}")]) for i in range(1, 4)]
+    _track_spill_files(
+        *[
+            mc._SpillFile(seq=i, path=path, size=path.stat().st_size)
+            for i, path in enumerate(paths, 1)
+        ]
+    )
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_REPLAY_BATCH_SIZE", 3)
+
+    assert await mc.replay_usage_details_spill() == 3
+
+    assert all(not path.exists() for path in paths)
+    assert len(await _details(db)) == 3
+
+
+@pytest.mark.asyncio
+async def test_replay_caps_files_per_tick(spill_dir, db, monkeypatch):
+    paths = [_write_spill_file(spill_dir, i, [_metric(f"r{i}")]) for i in range(1, 4)]
+    _track_spill_files(
+        *[
+            mc._SpillFile(seq=i, path=path, size=path.stat().st_size)
+            for i, path in enumerate(paths, 1)
+        ]
+    )
+    monkeypatch.setattr(mc, "_REPLAY_MAX_FILES_PER_TICK", 2)
+
+    assert await mc.replay_usage_details_spill() == 2
+
+    assert not paths[0].exists()
+    assert not paths[1].exists()
+    assert paths[2].exists()
+
+
+def test_consumed_files_are_deleted_before_retained_files(spill_dir, monkeypatch):
+    retained = _write_spill_file(spill_dir, 1, [_metric("a" * 36)])
+    consumed = _write_spill_file(spill_dir, 2, [_metric("b" * 36)])
+    consumed_size = consumed.stat().st_size
+    retained_size = retained.stat().st_size
+    _track_spill_files(
+        mc._SpillFile(seq=1, path=retained, size=retained_size),
+        mc._SpillFile(seq=2, path=consumed, size=consumed_size, offset=consumed_size),
+    )
+    monkeypatch.setattr(
+        mc.envs, "USAGE_DETAILS_SPILL_MAX_BYTES", consumed_size + retained_size
+    )
+
+    assert mc._make_spill_room(retained_size) is True
+
+    assert retained.exists()
+    assert not consumed.exists()
+    assert mc._spill_total_bytes == retained_size
