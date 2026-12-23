@@ -290,6 +290,12 @@ def _make_device_server(vendor, host_ipc=False, cls=_DummyServer):
             {"GPUSTACK_MODEL_RUNTIME_UID": "1000"},
             False,
         ),
+        (
+            ManufacturerEnum.ASCEND.value,
+            False,
+            {"GPUSTACK_MODEL_RUNTIME_UID": "invalid"},
+            False,
+        ),
         (ManufacturerEnum.ASCEND.value, True, {}, False),
         (ManufacturerEnum.NVIDIA.value, False, {}, False),
         (
@@ -305,10 +311,26 @@ def test_serving_command_script_ascend_shm_huge_advise(vendor, host_ipc, env, ex
     script = server._get_serving_command_script(env)
     if expected:
         assert script is not None
-        assert "mount -o remount,huge=advise /dev/shm" in script
+        assert "err=$(mount -o remount,huge=advise /dev/shm 2>&1)" in script
+        assert "failed to remount /dev/shm with huge=advise: ${err}" in script
         assert script.rstrip().endswith('exec "$@"')
     else:
         assert script is None
+
+
+def test_serving_command_script_ascend_shm_huge_advise_fails_closed_without_model():
+    server = _make_device_server(vendor=ManufacturerEnum.ASCEND.value, host_ipc=False)
+    server._model = None
+    assert server._get_serving_command_script({}) is None
+
+
+def test_serving_command_script_ascend_shm_huge_advise_respects_global_host_ipc(
+    monkeypatch,
+):
+    monkeypatch.setattr("gpustack.envs.HOST_IPC", "true")
+    server = _make_device_server(vendor=ManufacturerEnum.ASCEND.value, host_ipc=False)
+    server._model.env = {}
+    assert server._get_serving_command_script({}) is None
 
 
 @pytest.mark.parametrize(
@@ -317,6 +339,7 @@ def test_serving_command_script_ascend_shm_huge_advise(vendor, host_ipc, env, ex
         (False, {}, True),
         (True, {}, False),
         (False, {"GPUSTACK_MODEL_RUNTIME_UID": "1000"}, False),
+        (False, {"GPUSTACK_MODEL_RUNTIME_UID": "invalid"}, False),
     ],
 )
 def test_ascend_mindie_command_script_shm_huge_advise(host_ipc, env, expected_remount):
@@ -339,6 +362,13 @@ def test_ascend_mindie_command_script_shm_huge_advise(host_ipc, env, expected_re
         (ManufacturerEnum.ASCEND.value, False, None, {}, False),
         (ManufacturerEnum.ASCEND.value, True, ["vllm", "serve"], {}, False),
         (ManufacturerEnum.NVIDIA.value, False, ["vllm", "serve"], {}, False),
+        (
+            ManufacturerEnum.ASCEND.value,
+            False,
+            ["vllm", "serve"],
+            {"GPUSTACK_MODEL_RUNTIME_UID": "1000"},
+            False,
+        ),
         (
             ManufacturerEnum.ASCEND.value,
             False,

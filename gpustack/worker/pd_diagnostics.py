@@ -246,8 +246,8 @@ _SIGNATURES: Tuple[Tuple[str, str, str], ...] = (
     (
         "ascend host memory shm exhausted",
         r"aclrtHostRegisterV2 failed:\s*rc=107017\b",
-        "Ascend host-memory registration failed because /dev/shm ran out of "
-        "space (aclrtHostRegisterV2 rc=107017). Raise "
+        "Ascend host-memory registration failed, commonly because /dev/shm "
+        "ran out of space (aclrtHostRegisterV2 rc=107017). Raise "
         "GPUSTACK_MODEL_RUNTIME_SHM_SIZE_GIB (within available node RAM; "
         "if host IPC is enabled, resize host /dev/shm or set "
         "GPUSTACK_HOST_IPC=false).",

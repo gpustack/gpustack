@@ -2026,13 +2026,15 @@ class InferenceServer(ABC):
         Skips host IPC workloads so host /dev/shm is never modified, and skips
         explicit non-root UIDs that cannot remount filesystems.
         """
-        if not getattr(self, "_worker", None) or not getattr(
-            self, "_model_instance", None
+        if (
+            not getattr(self, "_worker", None)
+            or not getattr(self, "_model_instance", None)
+            or not getattr(self, "_model", None)
         ):
             return False
         if not is_ascend(self._get_selected_gpu_devices()):
             return False
-        if getattr(self, "_model", None) is not None and self._host_ipc_enabled():
+        if self._host_ipc_enabled():
             return False
         uid_str = (env or {}).get("GPUSTACK_MODEL_RUNTIME_UID")
         if uid_str:
@@ -2040,7 +2042,7 @@ class InferenceServer(ABC):
                 if int(uid_str) != 0:
                     return False
             except ValueError:
-                pass
+                return False
         return True
 
     def _get_shm_huge_advise_command_script(self, env: dict[str, str]) -> Optional[str]:
@@ -2899,10 +2901,10 @@ def build_shm_huge_advise_script() -> str:
     """Build a best-effort shell snippet to enable shmem THP (huge=advise)
     on a workload's private /dev/shm tmpfs mount."""
     return """if [ -d /dev/shm ] && command -v mount >/dev/null 2>&1; then
-    if mount -o remount,huge=advise /dev/shm 2>/dev/null; then
+    if err=$(mount -o remount,huge=advise /dev/shm 2>&1); then
         echo "Enabled transparent huge pages (huge=advise) on /dev/shm"
     else
-        echo "Warning: failed to remount /dev/shm with huge=advise"
+        echo "Warning: failed to remount /dev/shm with huge=advise: ${err}"
     fi
 fi
 
