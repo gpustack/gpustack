@@ -2,13 +2,14 @@ import random
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Any, ClassVar, Dict, List, Literal, Optional
+from typing import Any, ClassVar, Dict, List, Literal, Optional, Tuple
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field as PydanticField,
     FiniteFloat,
     TypeAdapter,
+    field_serializer,
     field_validator,
     model_validator,
 )
@@ -30,6 +31,16 @@ from gpustack.schemas.models import (
 
 from gpustack.schemas.workers import GPUDeviceInfo, OperatingSystemInfo
 from gpustack.schemas.benchmark_monitoring import BenchmarkRunSnapshot
+from gpustack.utils.command import (
+    run_command_trust_remote_code,
+    trust_remote_code_enabled,
+)
+from gpustack.utils.redaction import (
+    credential_env_values,
+    deny_legacy_trust_remote_code,
+    mask_env_values,
+    redact_parameters,
+)
 
 DATASET_RANDOM = "Random"
 DATASET_SHAREGPT = "ShareGPT"
@@ -344,9 +355,14 @@ class ModelInstanceSnapshot(ModelInstanceRuntimeInfo):
     api_detected_backend_version: Optional[str] = None
     backend_parameters: Optional[List[str]] = Field(sa_type=JSON, default=None)
     injected_backend_parameters: Optional[List[str]] = Field(sa_type=JSON, default=None)
+    # Tokenizer trust determined from launch inputs before report redaction.
+    trust_remote_code: Optional[bool] = None
     image_name: Optional[str] = None
     run_command: Optional[str] = Field(sa_type=Text, default=None)
     env: Optional[Dict[str, str]] = Field(sa_type=JSON, default=None)
+    # What GPUStack added on top of `env` when it launched the member (PD
+    # connector wiring, backend defaults); `env` plus this is what it ran with.
+    injected_env: Optional[Dict[str, str]] = Field(sa_type=JSON, default=None)
 
     # Extended KV Cache configuration. Maps to vLLM's CPU offload connector in local
     # mode (or a cache service in shared mode), and to SGLang's native HiCache
@@ -366,6 +382,38 @@ class ModelInstanceSnapshot(ModelInstanceRuntimeInfo):
 
     # subordinate workers info
     subordinate_workers: Optional[List[ModelInstanceRuntimeInfo]] = None
+
+    # Redact when saving or serving reports, including snapshots read from storage.
+    @field_serializer("backend_parameters", "injected_backend_parameters")
+    def _serialize_parameters(self, value: Optional[List[str]]) -> Optional[List[str]]:
+        if value is None:
+            return None
+        reported = redact_parameters(value, self._credential_values())
+        trusted = self.trust_remote_code
+        if trusted is None:
+            trusted = trust_remote_code_enabled(value)
+        return reported if trusted else deny_legacy_trust_remote_code(reported)
+
+    @field_serializer("env", "injected_env")
+    def _serialize_env(
+        self, value: Optional[Dict[str, str]]
+    ) -> Optional[Dict[str, str]]:
+        if value is None:
+            return None
+        return mask_env_values(value, self._credential_values())
+
+    @field_serializer("run_command")
+    def _serialize_run_command(self, value: Optional[str]) -> Optional[str]:
+        # Shell source can contain credentials in arbitrary positions.
+        if not value:
+            return value
+        if self.trust_remote_code is not False and run_command_trust_remote_code(value):
+            # Keep the trust marker readable by older benchmark workers.
+            return "[redacted] --trust-remote-code"
+        return "[redacted]"
+
+    def _credential_values(self) -> Tuple[str, ...]:
+        return credential_env_values(self.env or {}, self.injected_env or {})
 
 
 class WorkerSnapshot(BaseModel):

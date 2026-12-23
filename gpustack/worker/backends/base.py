@@ -75,7 +75,9 @@ from gpustack.server.bus import Event
 from gpustack.utils.command import (
     build_pypi_packages_install_script,
     flatten_to_argv,
+    format_backend_parameters,
     is_parameter_key,
+    trust_remote_code_enabled,
 )
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
@@ -88,7 +90,12 @@ from gpustack.utils.model_instance_workers import (
     model_instance_legacy_stop,
 )
 from gpustack.utils.config import apply_registry_override_to_image
-from gpustack.utils.envs import filter_env_vars
+from gpustack.utils.envs import filter_env_vars, launch_added_env
+from gpustack.utils.redaction import (
+    credential_env_values,
+    mask_env_values,
+    redact_parameters,
+)
 from gpustack.utils.template import deployment_variables, render, render_values
 from gpustack.utils.hub import get_pretrained_config
 from gpustack.utils.context_length import distributed_ray_or_sglang_parallelism
@@ -360,6 +367,7 @@ class InferenceServer(ABC):
 
             if self._model_instance.worker_id == worker_id:
                 try:
+                    self._model_config_snapshot.injected_trust_remote_code = False
                     self._model_config_snapshot.launch_identity = (
                         ModelInstanceLaunchIdentity(
                             instance_id=self._model_instance.id,
@@ -1257,6 +1265,9 @@ class InferenceServer(ABC):
         env = {}
         if not runtime_envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT:
             env = filter_env_vars(os.environ)
+        # What the launch was given, kept so the variables it adds itself can
+        # be told apart and reported (`_record_injected_env`).
+        self._inherited_launch_env = dict(env)
 
         pd_injection = self._pd_injection()
         model_env = self._model_env_for_launch(pd_injection)
@@ -1274,6 +1285,8 @@ class InferenceServer(ABC):
                 )
             env.update(pd_injection.env)
 
+        variables = None
+        rendered = {}
         if model_env:
             # Render the *values*. This is the point of gpustack.utils.template
             # existing at all: `replace_command_param` is gated on a version
@@ -1284,7 +1297,11 @@ class InferenceServer(ABC):
             variables = self._template_variables()
             if pd_injection:
                 variables.update(pd_injection.variables)
-            env.update(render_values(model_env, variables))
+            rendered = render_values(model_env, variables)
+            env.update(rendered)
+        self._configured_launch_env = self._configured_env_as_rendered(
+            rendered, variables, pd_injection
+        )
 
         # Skip the container toolkit's NVIDIA_REQUIRE_CUDA check so a newer-minor
         # image starts on an older host driver. setdefault keeps user overrides.
@@ -1292,6 +1309,45 @@ class InferenceServer(ABC):
             env.setdefault("NVIDIA_DISABLE_REQUIRE", "1")
 
         return env
+
+    def _configured_env_as_rendered(
+        self,
+        rendered: Dict[str, str],
+        variables: Optional[Dict[str, object]],
+        pd_injection: Optional[PDInjection],
+    ) -> Dict[str, str]:
+        """
+        The user's own variables with their values as rendered for this launch.
+
+        The launch renders `model_env`, which leaves out the variables a
+        built-in connector resolves itself (`_model_env_for_launch`); those are
+        rendered here on their own, so the record still knows the user set them.
+        Only the launch record reads the result, so a value that fails to render
+        is kept as written rather than failing the launch.
+
+        Args:
+            rendered: The launch's rendered `model_env`.
+            variables: The template variables it was rendered with, if any.
+            pd_injection: This member's PD injection, for its variables.
+
+        Returns:
+            The user's variables and their rendered values.
+        """
+        configured = self._model.env or {}
+        result = {key: rendered[key] for key in configured if key in rendered}
+        unrendered = {
+            key: value for key, value in configured.items() if key not in rendered
+        }
+        if unrendered:
+            try:
+                if variables is None:
+                    variables = self._template_variables()
+                    if pd_injection:
+                        variables.update(pd_injection.variables)
+                result.update(render_values(unrendered, variables) or {})
+            except Exception:
+                result.update(unrendered)
+        return result
 
     def _set_cache_env(self, env: Dict[str, str], variable: str, subdirectory: str):
         """
@@ -2336,6 +2392,125 @@ exec "$@"
                 return index
 
         return len(arguments)
+
+    def _record_injected_parameters(
+        self, injected_parameters: Optional[List[str]], env: Dict[str, str]
+    ) -> None:
+        """
+        Persist the backend parameters GPUStack added to this launch's command.
+
+        Best-effort: serving does not depend on it.
+
+        Args:
+            injected_parameters: Backend parameters GPUStack added to the command.
+            env: Rendered launch environment including backend and version defaults.
+        """
+        try:
+            updates = {}
+            snapshot = getattr(self, "_model_config_snapshot", None)
+            if snapshot is not None and snapshot.launch_identity is not None:
+                snapshot = snapshot.model_copy(
+                    update={
+                        "injected_trust_remote_code": trust_remote_code_enabled(
+                            injected_parameters, tokenized=True
+                        )
+                    }
+                )
+                updates["model_config_snapshot"] = snapshot
+            secrets = credential_env_values(
+                getattr(self, "_configured_launch_env", None) or {}, env
+            )
+            reported = redact_parameters(
+                injected_parameters or [], secrets, tokenized=True
+            )
+            updates["injected_backend_parameters"] = (
+                format_backend_parameters(reported) or None
+            )
+            self._update_model_instance(
+                self._model_instance.id,
+                **updates,
+            )
+            if "model_config_snapshot" in updates:
+                self._model_config_snapshot = snapshot
+        except Exception as e:
+            # Exception text can contain configuration values; log only its type.
+            logger.warning(
+                "Failed to persist injected backend parameters for %s: %s",
+                self._model_instance.name,
+                type(e).__name__,
+            )
+
+    def _record_workload_env(
+        self, workload: WorkloadPlan, env: Optional[Dict[str, str]] = None
+    ) -> None:
+        """
+        Record the environment of the workload about to be created.
+
+        Called with the finished plan, so every setting applied while building
+        it is included. The main container's environment is the member's;
+        per-task overlays of a supervised multi-rank workload differ by rank
+        and are not part of it.
+
+        Args:
+            workload: The plan handed to the runtime.
+            env: The main container's environment when the runtime receives it
+                separately from the plan.
+        """
+        if env is None:
+            env = {item.name: item.value for item in workload.containers[0].envs or []}
+        self._record_injected_env(env)
+
+    def _record_injected_env(self, env: Dict[str, str]) -> None:
+        """
+        Record the variables this launch set itself on its configuration snapshot.
+
+        The user's own `env` is already on the snapshot; this adds the rest of
+        what the process starts with, so the two together describe the launch.
+        The inherited host environment is left out: it is the Worker's, not a
+        setting of the deployment. Credential values are masked before the
+        record leaves the Worker.
+
+        Only the main Worker of a launch holds a bound snapshot, and the record
+        rides it so that it is discarded with a stale launch.
+        """
+        snapshot = getattr(self, "_model_config_snapshot", None)
+        if snapshot is None or snapshot.launch_identity is None:
+            return
+        configured = getattr(self, "_configured_launch_env", None)
+        added = launch_added_env(
+            env,
+            configured=configured,
+            inherited=getattr(self, "_inherited_launch_env", None),
+        )
+        # Inherited credentials can also occur in added or configured values.
+        secrets = credential_env_values(snapshot.env or {}, configured or {}, env)
+        reported_env = mask_env_values(snapshot.env or {}, secrets)
+        parameters = redact_parameters(snapshot.backend_parameters or [], secrets)
+        updates = {
+            "injected_env": mask_env_values(added, secrets) or None,
+            "report_env": (
+                reported_env if reported_env != (snapshot.env or {}) else None
+            ),
+            "report_backend_parameters": (
+                parameters
+                if parameters != (snapshot.backend_parameters or [])
+                else None
+            ),
+        }
+        if all(getattr(snapshot, key) == value for key, value in updates.items()):
+            return
+        try:
+            reported = snapshot.model_copy(update=updates)
+            self._update_model_instance(
+                self._model_instance.id,
+                model_config_snapshot=reported,
+            )
+            self._model_config_snapshot = reported
+        except Exception as exc:
+            # Exception text can contain configuration values; log only its type.
+            logger.warning(
+                "Could not record the injected environment: %s", type(exc).__name__
+            )
 
     def _get_injected_backend_parameters(
         self,

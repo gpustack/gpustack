@@ -26,6 +26,8 @@ from gpustack.utils.command import (
     sglang_low_priority_values_first,
     safe_split,
     sanitize_args,
+    run_command_trust_remote_code,
+    trust_remote_code_enabled,
 )
 
 
@@ -1004,3 +1006,30 @@ def test_an_sglang_priority_flag_is_read_from_the_parameters_then_the_command(
     argv = run_command.split() if run_command else None
 
     assert read([spelled(p) for p in parameters or []], argv) is expected
+
+
+@pytest.mark.parametrize(
+    "arguments,expected",
+    [
+        ("--trust-remote-code /weights/custom-model", True),
+        ("--trust_remote_code './weights/custom model'", True),
+        ("--trust-remote-code Qwen/Qwen3-8B", True),
+        ("--trust-remote-code {{model_path}}", True),
+        ("--trust-remote-code {{model_name}}", True),
+        ("--trust-remote-code -- Qwen/Qwen3-8B", True),
+        ("--trust-remote-code=/weights/custom-model", False),
+        ("--trust-remote-code=Qwen/Qwen3-8B", False),
+        ("--trust-remote-code false /weights/custom-model", False),
+        ("--trust-remote-code /weights/model --no-trust-remote-code", False),
+        ("--trust_remote_code Qwen/Qwen3-8B --no_trust_remote_code", False),
+        ("--trust-remote-code ••••••", False),
+        ("--trust-remote-code [redacted]", False),
+        ("--trust-remote-code /weights/••••••", False),
+        ("--trust-remote-code Qwen/••••••", False),
+        ("--trust-remote-code {{opaque_setting}}", False),
+        ("--trust-remote-code unknown", False),
+    ],
+)
+def test_trust_switch_before_positional_model(arguments, expected):
+    assert run_command_trust_remote_code(f"python serve.py {arguments}") is expected
+    assert trust_remote_code_enabled([arguments]) is expected
