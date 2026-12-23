@@ -737,6 +737,60 @@ def test_declaring_both_resources_skips_config_estimation():
         detect.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_missing_worker_weight_sizes_follow_the_estimator_fallback(tmp_path):
+    from gpustack.policies.utils import get_local_model_weight_size
+    from gpustack.schemas.models import SourceEnum
+    from tests.fixtures.workers.fixtures import linux_nvidia_3_4090_24gx1
+
+    missing = str(tmp_path / "worker-only-model")
+    workers = [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()]
+    local_model = model().model_copy(
+        update={"source": SourceEnum.LOCAL_PATH, "local_path": missing}
+    )
+    with patch("gpustack.policies.utils.WorkerFilesystemClient") as filesystem:
+        client = filesystem.return_value.__aenter__.return_value
+        client.get_model_weight_size = AsyncMock(return_value=None)
+
+        with pytest.raises(FileNotFoundError, match="weight size"):
+            await get_local_model_weight_size(missing, workers)
+        assert await estimate_model_vram(local_model, workers=workers) == 2 * GIB
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_size", [None, -1024, True])
+async def test_estimate_model_vram_guards_invalid_weight_size(raw_size):
+    from gpustack.schemas.models import SourceEnum
+
+    local_model = model().model_copy(
+        update={"source": SourceEnum.LOCAL_PATH, "local_path": "/missing/model.gguf"}
+    )
+    with patch(
+        "gpustack.policies.utils.get_local_model_weight_size",
+        new=AsyncMock(return_value=raw_size),
+    ):
+        assert await estimate_model_vram(local_model) == 2 * GIB
+
+
+@pytest.mark.asyncio
+async def test_estimate_diffusion_model_vram_guards_none_weight_size():
+    from gpustack.policies.utils import estimate_diffusion_model_vram
+    from gpustack.schemas.models import CategoryEnum, SourceEnum
+
+    local_model = model().model_copy(
+        update={
+            "source": SourceEnum.LOCAL_PATH,
+            "local_path": "/missing/diffusion",
+            "categories": [CategoryEnum.IMAGE],
+        }
+    )
+    with patch(
+        "gpustack.policies.utils.get_local_model_weight_size",
+        new=AsyncMock(return_value=None),
+    ):
+        assert await estimate_diffusion_model_vram(local_model) == 0
+
+
 @pytest.mark.parametrize(
     "declared,expected", [(None, 12), ("3", 3), ("0", 0), ("-1", 12), ("invalid", 12)]
 )
