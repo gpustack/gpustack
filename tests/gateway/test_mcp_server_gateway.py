@@ -210,6 +210,9 @@ def test_the_transformer_cr_is_off_by_default_and_at_the_forwarding_stage():
         _cfg(), [("default/mcp-server-7", mcp_server_credential_req_rules(None))]
     )
     assert spec.defaultConfigDisable is True
+    # This filter replaces the caller's credential with the upstream one. A
+    # failure that let the request continue would forward the caller's key.
+    assert spec.failStrategy == "FAIL_CLOSE"
     assert spec.phase == "UNSPECIFIED_PHASE"
     # Higress applies same-phase plugins by descending priority, and this
     # phase runs after AUTHN/AUTHZ; 110 is one step ahead of ai-proxy (100).

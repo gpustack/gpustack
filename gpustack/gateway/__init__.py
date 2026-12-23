@@ -733,11 +733,14 @@ def mcp_header_transformer_plugin(
     ai-proxy already swaps the caller credential for the provider credential,
     so this does the same job for MCP routes. Priority 110 keeps it one step
     ahead of ai-proxy (100), making the order deterministic and putting the
-    upstream credential in place before the forwarding plugin runs.
+    upstream credential in place before the forwarding plugin runs. The
+    plugin fails closed: this filter strips the caller's GPUStack credential
+    before adding the upstream one, so a filter failure that let the request
+    through would forward the caller's bearer key to the external MCP server.
     """
     return WasmPluginSpec(
         defaultConfigDisable=True,
-        failStrategy="FAIL_OPEN",
+        failStrategy="FAIL_CLOSE",
         matchRules=[
             WasmPluginMatchRule(
                 ingress=[ingress_name],
