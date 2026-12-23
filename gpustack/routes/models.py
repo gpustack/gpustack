@@ -214,7 +214,7 @@ from gpustack.server.lora_model_routes import (
 from gpustack.validation.pd import validate_pd_config
 from gpustack.validation.pd.placement import roles_that_must_span
 from gpustack.validation.pd.roles import validate_pd_cache_provider
-from gpustack.utils.command import find_parameter
+from gpustack.utils.command import find_last_parameter, find_parameter
 from gpustack.utils.export_limits import attachment_headers, sanitize_filename
 from gpustack.utils.convert import safe_int
 from gpustack.utils.gpu import parse_gpu_id
@@ -1212,15 +1212,26 @@ async def validate_model_in(
 
 def _validate_platform_backend_parameters(model_in: ModelSpecBase) -> None:
     if model_in.backend_parameters:
-        param_gpu_layers = find_parameter(
-            model_in.backend_parameters, ["ngl", "gpu-layers", "n-gpu-layers"]
+        param_gpu_layers = find_last_parameter(
+            model_in.backend_parameters,
+            [
+                "ngl",
+                "gpu-layers",
+                "gpu_layers",
+                "n-gpu-layers",
+                "n_gpu_layers",
+                "n-gpu_layers",
+                "n_gpu-layers",
+            ],
         )
 
         if param_gpu_layers:
             int_param_gpu_layers = safe_int(param_gpu_layers, None)
             # llama.cpp reads -1 as "auto" and -2 as "all".
             if param_gpu_layers not in ("-1", "-2") and (
-                not param_gpu_layers.isdigit() or int_param_gpu_layers > 999
+                not param_gpu_layers.isdigit()
+                or int_param_gpu_layers is None
+                or int_param_gpu_layers > 999
             ):
                 raise BadRequestException(
                     message="Invalid backend parameter --gpu-layers. Please provide -1 (auto), -2 (all), or an integer in the range 0-999 (inclusive)."
