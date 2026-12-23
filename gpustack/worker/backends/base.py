@@ -2329,7 +2329,7 @@ exec "$@"
         return len(arguments)
 
     def _record_injected_parameters(
-        self, injected_parameters: Optional[List[str]]
+        self, injected_parameters: Optional[List[str]], env: Dict[str, str]
     ) -> None:
         """
         Persist the backend parameters GPUStack added to this launch's command.
@@ -2338,10 +2338,11 @@ exec "$@"
 
         Args:
             injected_parameters: Backend parameters GPUStack added to the command.
+            env: Rendered launch environment including backend and version defaults.
         """
         try:
             secrets = credential_env_values(
-                getattr(self, "_configured_launch_env", None) or {}
+                getattr(self, "_configured_launch_env", None) or {}, env
             )
             reported = redact_parameters(
                 injected_parameters or [], secrets, tokenized=True

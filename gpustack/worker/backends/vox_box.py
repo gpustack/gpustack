@@ -44,7 +44,7 @@ class VoxBoxServer(InferenceServer):
             entrypoint=command,
         )
 
-        self._record_injected_parameters(injected)
+        self._record_injected_parameters(injected, env)
 
         self._create_workload(
             deployment_metadata=deployment_metadata,

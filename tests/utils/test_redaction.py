@@ -362,6 +362,17 @@ def test_known_url_encoded_values_are_masked_in_arguments_and_environment():
     assert mask_env_values({"URL": url}, secrets) == {"URL": _MASK}
 
 
+def test_encoded_url_userinfo_is_masked_in_arguments_and_environment():
+    public = "https%3A%2F%2Fpublic.example"
+    upstream = "https%3A%2F%2Falice%3Aopaque-example%40upstream.example"
+    url = f"https://host/?fallback={public}&upstream={upstream}&mode=fast"
+
+    assert flatten_to_argv(redact_parameters([f"--url={url}"])) == [
+        f"--url=https://host/?fallback={public}&upstream={_MASK}&mode=fast"
+    ]
+    assert mask_env_values({"URL": url}) == {"URL": _MASK}
+
+
 def test_decoded_json_strings_and_duplicates_are_screened_in_both_sources():
     nested = r'{"refresh\u0054oken":"structured-canary","maxTokens":100}'
     value = json.dumps({"nested": nested, "cacheKey": "index"})

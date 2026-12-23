@@ -114,7 +114,7 @@ class CustomServer(InferenceServer):
 
         command_args, injected = self._build_command_args(entrypoint=command)
 
-        self._record_injected_parameters(injected)
+        self._record_injected_parameters(injected, env)
 
         self._create_workload(
             deployment_metadata=deployment_metadata,

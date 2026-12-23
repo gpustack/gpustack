@@ -108,6 +108,7 @@ def _is_credential_query_field(field: re.Match[str], secrets: Tuple[str, ...]) -
         name.lower() in _SIGNED_QUERY_NAMES
         or _is_credential_name(name)
         or _contains_embedded_credential(value)
+        or redact_url_credentials(value) != value
         or _mask_known_values(value, secrets) != value
     )
 

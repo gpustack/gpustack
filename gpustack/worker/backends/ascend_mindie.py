@@ -1742,7 +1742,7 @@ class AscendMindIEServer(InferenceServer):
             ]
         )
 
-        self._record_injected_parameters(injected_backend_parameters)
+        self._record_injected_parameters(injected_backend_parameters, env)
 
         self._create_workload(
             deployment_metadata=deployment_metadata,

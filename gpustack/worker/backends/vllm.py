@@ -312,7 +312,7 @@ class VLLMServer(InferenceServer):
         self._set_epd_nixl_conv_state_layout(env, command_args)
         command_script = self._get_serving_command_script(env)
 
-        self._record_injected_parameters(injected)
+        self._record_injected_parameters(injected, env)
 
         self._create_workload(
             deployment_metadata=deployment_metadata,

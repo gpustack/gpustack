@@ -561,6 +561,22 @@ def test_environment_handed_to_the_runtime_separately_is_the_one_recorded(
     assert snapshot.injected_env == {"HOME": "/tmp", "TMPDIR": "/tmp"}
 
 
+def test_worker_masks_backend_default_copied_into_json_argument(monkeypatch):
+    server = _env_server(monkeypatch, user_env={}, host_env={}, pd_env={})
+    del server._model_env_for_launch
+    server._family_backend_env = lambda: {"HF_TOKEN": "backend-canary"}
+    server._pd_injection = lambda: None
+    env = server._get_configured_env()
+    arguments = ["--hf-overrides", '{"label":"%s"}' % env["HF_TOKEN"]]
+
+    server._record_injected_parameters(arguments, env)
+
+    recorded = server._update_model_instance.call_args.kwargs
+    assert "backend-canary" not in str(recorded["injected_backend_parameters"])
+    assert "••••••" in str(recorded["injected_backend_parameters"])
+    assert env["HF_TOKEN"] == "backend-canary"
+
+
 def test_worker_masks_credentials_before_reporting_launch_configuration(monkeypatch):
     server = _env_server(
         monkeypatch,
@@ -568,7 +584,7 @@ def test_worker_masks_credentials_before_reporting_launch_configuration(monkeypa
         host_env={},
         pd_env={},
     )
-    server._get_configured_env()
+    env = server._get_configured_env()
     arguments = [
         "--api-key",
         "credential-canary --flag-shaped-fragment",
@@ -578,7 +594,7 @@ def test_worker_masks_credentials_before_reporting_launch_configuration(monkeypa
         "configured-canary",
     ]
 
-    server._record_injected_parameters(arguments)
+    server._record_injected_parameters(arguments, env)
 
     recorded = server._update_model_instance.call_args.kwargs
     assert recorded["injected_backend_parameters"] == [
@@ -620,7 +636,7 @@ def test_failed_launch_record_does_not_block_or_leak(monkeypatch, caplog, record
 
     with caplog.at_level(logging.WARNING, logger=base.__name__):
         if record == "parameters":
-            server._record_injected_parameters(["--port", "8000"])
+            server._record_injected_parameters(["--port", "8000"], env)
         else:
             server._record_workload_env(_plan(env))
 
