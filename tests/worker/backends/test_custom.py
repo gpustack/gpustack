@@ -40,6 +40,7 @@ def create_custom_workload(monkeypatch):
         deployment_env=None,
         return_container=False,
         frozen_image_source=None,
+        command_script=None,
     ):
         backend = CustomServer.__new__(CustomServer)
         backend._model_spec = SimpleNamespace(
@@ -100,6 +101,7 @@ def create_custom_workload(monkeypatch):
         backend._create_workload(
             deployment_metadata=SimpleNamespace(name="test-router"),
             command=command,
+            command_script=command_script,
             command_args=(
                 arguments
                 if arguments is not None
@@ -826,7 +828,7 @@ def _custom_env_server(
     role=None,
 ):
     backend = CustomServer.__new__(CustomServer)
-    backend._model = SimpleNamespace(env=model_env, disaggregation=None)
+    backend._model = SimpleNamespace(env=model_env, disaggregation=None, roles=[])
     backend._model_spec = None
     backend._model_path = None
     backend._model_instance = SimpleNamespace(
@@ -842,7 +844,7 @@ def _custom_env_server(
         ifname=worker_ifname,
         status=SimpleNamespace(gpu_devices=gpu_devices),
     )
-    backend._should_disable_cuda_compat = lambda: False
+    backend._cuda_compat_policy = lambda: None
     backend._pd_injection_resolved = False
     backend._pd_injection_cache = None
     return backend
@@ -1100,3 +1102,61 @@ def test_custom_start_passes_distributed_flag_to_configured_env(distributed):
     assert recorded == [distributed]
     assert len(created) == 1
     assert created[0]["env"] == {"TEST_ENV": str(distributed)}
+
+
+@pytest.mark.parametrize(
+    "command,role_name,expected_script",
+    [
+        # Custom backends with their own entrypoint get the prep wrapper.
+        (["vllm", "serve"], None, "#!/bin/sh\nexec \"$@\"\n"),
+        # A role without an accelerator (router) must not be wrapped.
+        (["vllm", "serve"], "router", None),
+        # Images relying on their own ENTRYPOINT keep it untouched.
+        (None, None, None),
+    ],
+)
+def test_custom_start_wraps_only_explicit_entrypoints_with_prep_script(
+    command, role_name, expected_script
+):
+    created = []
+    served_scripts = []
+
+    server = CustomServer.__new__(CustomServer)
+    server._model = SimpleNamespace(
+        backend_version=None,
+        roles=[RoleSpec(name="router")],
+    )
+    server._model_spec = server._model
+    server._model_instance = SimpleNamespace(id=1, name="custom-test", role=role_name)
+    server.inference_backend = None
+    server._get_deployment_metadata = lambda: SimpleNamespace(distributed=False)
+    server._get_configured_env = lambda **_: {"TEST_ENV": "1"}
+    server._get_configured_entrypoint = lambda default=None: command
+    server._get_serving_command_script = lambda env: (
+        served_scripts.append(env) or "#!/bin/sh\nexec \"$@\"\n"
+    )
+    server._build_command_args = lambda entrypoint=None: (["serve"], [])
+    server._update_model_instance = lambda *args, **kwargs: None
+    server._create_workload = lambda **kwargs: created.append(kwargs)
+
+    server._start()
+
+    assert len(created) == 1
+    assert created[0]["command_script"] == expected_script
+    assert bool(served_scripts) is (expected_script is not None)
+
+
+def test_custom_workload_wraps_explicit_entrypoint_with_command_script(
+    create_custom_workload,
+):
+    execution = create_custom_workload(
+        role=None,
+        disaggregated=False,
+        command=["vllm", "serve"],
+        arguments=["--model", "a model"],
+        command_script="#!/bin/sh\nexec \"$@\"\n",
+    )
+
+    assert execution.command_script == "#!/bin/sh\nexec \"$@\"\n"
+    assert execution.command is None
+    assert execution.args == ["vllm", "serve", "--model", "a model"]
