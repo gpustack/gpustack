@@ -290,6 +290,16 @@ class RequestTimeMiddleware:
             await response(scope, receive, send)
 
 
+def _response_id(response_dict: Any) -> Optional[str]:
+    """The model's own id for the response, or ``None`` when the body has none."""
+    if not isinstance(response_dict, dict):
+        return None
+    response_id = response_dict.get("id")
+    if not isinstance(response_id, str) or not response_id:
+        return None
+    return response_id
+
+
 async def _record_non_streaming_usage(
     request: Request,
     response_body: bytes,
@@ -302,9 +312,11 @@ async def _record_non_streaming_usage(
     try:
         usage = None
         generated_image_count = None
+        response_id = None
         if content_type.lower().startswith("application/json"):
             response_dict = json.loads(response_body)
             _capture_pd_coordinator_id(request, response_dict)
+            response_id = _response_id(response_dict)
             response_instance = response_class(**response_dict)
             if hasattr(response_instance, "usage"):
                 usage = response_instance.usage
@@ -317,6 +329,7 @@ async def _record_non_streaming_usage(
             usage,
             operation,
             generated_image_count=generated_image_count,
+            upstream_response_id=response_id,
         )
     except Exception as e:
         # Parser and validation errors can include the model response.
@@ -550,6 +563,7 @@ async def record_model_usage(
     operation: OperationEnum,
     generated_image_count: Optional[int] = None,
     completed: bool = True,
+    upstream_response_id: Optional[str] = None,
 ):
     """Report one direct-path inference request to the usage collector.
 
@@ -563,6 +577,9 @@ async def record_model_usage(
             back to the ``n`` the request asked for.
         completed: False for an image stream that failed or ended early
             without a usage event; its partial image counts still apply.
+        upstream_response_id: The model's own id for the response, taken
+            verbatim from the response body. ``None`` when the response
+            carries none.
     """
     total_tokens = getattr(usage, 'total_tokens', 0) or 0
     prompt_tokens = getattr(usage, 'prompt_tokens', total_tokens) or total_tokens
@@ -631,6 +648,7 @@ async def record_model_usage(
         completed_at=int(now.timestamp() * 1000),
         ttft_ms=ttft_ms,
         request_id=getattr(request.state, "inference_request_id", None),
+        upstream_response_id=upstream_response_id,
         # The middleware knows the path outright; the operation above is its
         # classification, and the path is what gets stored as the fact. Read
         # like the state attributes beside it: a caller may hand over a
@@ -824,7 +842,12 @@ async def process_chunk(
                     # keep it for the stream-end record instead of billing now.
                     request.state.image_stream_usage = response_chunk.usage
                 else:
-                    await record_model_usage(request, response_chunk.usage, operation)
+                    await record_model_usage(
+                        request,
+                        response_chunk.usage,
+                        operation,
+                        upstream_response_id=_response_id(response_dict),
+                    )
 
                 # Fill rate metrics. These are extended info not included in OAI APIs.
                 # llama-box provides them out-of-the-box. Align with other backends here.
