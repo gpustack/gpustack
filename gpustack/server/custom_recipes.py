@@ -133,21 +133,8 @@ def _check_features(recipe: CustomRecipeIn, variant: RecipeVariant) -> None:
             raise ValueError(f"{variant.name}: unknown mode for {name}.")
 
 
-async def prepare_custom_recipe(
-    recipe_in: CustomRecipeIn, workers: Optional[List[Worker]] = None
-) -> Recipe:
-    """A recipe as submitted, as it is stored: every configuration from the
-    UI, shown as custom, and its checkpoints identifiable.
-
-    The recipe named ``*`` holds configurations for any model: they name no
-    checkpoint, and no feature, as features are a model's.
-
-    Raises:
-        ValueError: it names no model or title, or no configuration; two
-            configurations share a name, one of a model's names no
-            checkpoint, one disaggregates in a way GPUStack does not deploy,
-            or a checkpoint's local path cannot be read.
-    """
+def validate_custom_recipe(recipe_in: CustomRecipeIn) -> None:
+    """Check the configuration structure without resolving any checkpoint paths."""
     if not recipe_in.name.strip():
         raise ValueError("A custom recipe names no model.")
     if not recipe_in.title.strip():
@@ -167,6 +154,25 @@ async def prepare_custom_recipe(
         _check_disaggregation(variant)
         if not generic and not variant.repo_id.strip():
             raise ValueError(f"{variant.name}: names no model to deploy.")
+
+
+async def prepare_custom_recipe(
+    recipe_in: CustomRecipeIn, workers: Optional[List[Worker]] = None
+) -> Recipe:
+    """A recipe as submitted, as it is stored: every configuration from the
+    UI, shown as custom, and its checkpoints identifiable.
+
+    The recipe named ``*`` holds configurations for any model: they name no
+    checkpoint, and no feature, as features are a model's.
+
+    Raises:
+        ValueError: it names no model or title, or no configuration; two
+            configurations share a name, one of a model's names no
+            checkpoint, one disaggregates in a way GPUStack does not deploy,
+            or a checkpoint's local path cannot be read.
+    """
+    validate_custom_recipe(recipe_in)
+    generic = recipe_in.name == GENERIC_RECIPE_NAME
     data = recipe_in.model_dump()
     data["generic"] = generic
     if generic:
