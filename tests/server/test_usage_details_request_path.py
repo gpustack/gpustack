@@ -27,7 +27,7 @@ from gpustack.server.metrics_collector import (
     ModelUsageMetrics,
     accumulate_gateway_metrics,
     gateway_details_buffer,
-    gateway_details_request_ids,
+    gateway_details_by_id,
     flush_gateway_metrics,
 )
 
@@ -59,7 +59,7 @@ async def test_accumulate_derives_the_operation_from_the_path(path, expected):
     # buffers keep copies, so the classification is read off what they hold;
     # the caller's instance stays as it was reported.
     gateway_details_buffer.clear()
-    gateway_details_request_ids.clear()
+    gateway_details_by_id.clear()
     metric = _metric(request_path=path)
 
     await accumulate_gateway_metrics([metric])
@@ -130,7 +130,7 @@ async def test_request_path_lands_on_the_audit_row(session, path, expected_opera
     # Through the path a report really takes: it is classified when it is
     # buffered, and what the buffers hold is what the flush writes.
     gateway_details_buffer.clear()
-    gateway_details_request_ids.clear()
+    gateway_details_by_id.clear()
     await accumulate_gateway_metrics([_metric(request_path=path)])
     await flush_gateway_metrics()
 
@@ -145,7 +145,7 @@ async def test_request_path_lands_on_the_audit_row(session, path, expected_opera
 @pytest.mark.asyncio
 async def test_an_oversized_path_is_stored_as_absent(session):
     gateway_details_buffer.clear()
-    gateway_details_request_ids.clear()
+    gateway_details_by_id.clear()
     await accumulate_gateway_metrics([_metric(request_path="/" + "a" * 300)])
     await flush_gateway_metrics()
 
@@ -169,7 +169,7 @@ async def test_a_method_is_stored_upper_cased_and_one_too_long_is_dropped(
     session, method, expected
 ):
     gateway_details_buffer.clear()
-    gateway_details_request_ids.clear()
+    gateway_details_by_id.clear()
     await accumulate_gateway_metrics([_metric(request_method=method)])
     await flush_gateway_metrics()
 
