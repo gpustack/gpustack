@@ -237,6 +237,22 @@ async def test_negative_index_result_requires_every_worker_to_confirm_absence(
 
 
 @pytest.mark.asyncio
+async def test_null_index_and_missing_peer_do_not_confirm_absence():
+    workers = [SimpleNamespace(name="invalid"), SimpleNamespace(name="missing")]
+
+    async def request(*, worker, **kwargs):
+        if worker.name == "invalid":
+            return Mock(status=200), b'null'
+        return Mock(status=404), b'{}'
+
+    with patch("gpustack.client.worker_filesystem_client.request_to_worker", request):
+        with pytest.raises(ValueError, match="JSON null"):
+            await read_local_path_file_from_workers(
+                make_local_path_model(), "model_index.json", workers, missing_ok=True
+            )
+
+
+@pytest.mark.asyncio
 async def test_empty_metadata_is_a_successful_read():
     workers = [SimpleNamespace(name="worker")]
     with patch(
