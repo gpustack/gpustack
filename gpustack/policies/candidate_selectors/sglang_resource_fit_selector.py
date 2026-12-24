@@ -60,8 +60,10 @@ from gpustack.utils.command import (
 from gpustack.utils.context_length import placement_parallelism
 from gpustack.utils.unit import byte_to_gib, byte_to_mib
 from gpustack.utils.model_instance_workers import (
+    SGLANG_MULTI_NODE_DP_ERROR,
     sglang_parallelism,
     sglang_speculative_algorithm,
+    uses_native_sglang_router,
     validate_sglang_dpa_version,
     validate_sglang_diffusion_version,
 )
@@ -261,11 +263,16 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         if message := self._rank_layout_issue(self._tp_size, self._pp_size, nnodes):
             raise ValueError(message)
 
-        if self._dp_size and int(self._dp_size) > 1 and nnodes != 1:
-            if not _enable_dp_attention:
-                self._validation.check(
-                    "multi-node data parallel is not supported unless dp attention!"
-                )
+        # Native Runner compatibility is checked by validate_sglang_dpa_version.
+        if (
+            self._dp_size > 1
+            and nnodes != 1
+            and not _enable_dp_attention
+            and not uses_native_sglang_router(model)
+        ):
+            self._validation.check(
+                "multi-node data parallel is not supported unless dp attention!"
+            )
 
         message = self._check_tp_size_divisibility(self._tp_size)
         if message and not self._validation.warn(message):
@@ -293,6 +300,16 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 for worker in candidate.subordinate_workers
             ]
             layout = placement_parallelism(self._model, self._backend_family, counts)
+            # Without an explicit --nnodes the actual topology is known only here.
+            if (
+                declared is None
+                and layout.dp > 1
+                and uses_native_sglang_router(self._model)
+            ):
+                if self._validation.mode != "warn":
+                    self._add_message(SGLANG_MULTI_NODE_DP_ERROR)
+                    return False
+                candidate.validation_warnings.append(SGLANG_MULTI_NODE_DP_ERROR)
             if message := self._rank_layout_issue(layout.tp, layout.pp, actual):
                 self._add_message(message)
                 return False

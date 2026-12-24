@@ -123,6 +123,16 @@ SGLang Diffusion also supports image and video generation. Verified image models
 
 ### Supported Features
 
+#### Data-parallel routing
+
+For non-PD language models, GPUStack starts a CPU Router on the primary worker when the Engine has multiple DP ranks. All ranks share one Engine API.
+
+- With a SGLang 1.0+ Runner, use `--dp-size=2` on one worker or `--tp-size=2 --attn-dp-size=2` across two workers with one GPU each. Use only one of the two DP options. Replace the legacy `--dp-size=N --enable-dp-attention` with `--attn-dp-size=N`.
+- The native `sgl-router` defaults to `least_in_flight`. Set `--policy=round_robin` or `--dp-rank-policy=round_robin` to alternate ranks. The Router serves `/metrics` on its API port.
+- For `cache_aware`, `random`, `power_of_two`, or `manual`, select SGLang `0.5.23` with `sglang-router` `0.3.2`. Its default is `cache_aware`. GPUStack rejects unsupported explicit policies.
+
+Upgrade the server and participating workers before deploying a native Router.
+
 #### Distributed Inference Across Workers (Experimental)
 
 You can enable distributed SGLang inference across multiple workers in GPUStack.

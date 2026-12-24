@@ -1,5 +1,6 @@
 import logging
 import os
+from dataclasses import replace
 from typing import Dict, List, Optional, Tuple
 
 from gpustack_runtime.detector import ManufacturerEnum
@@ -34,6 +35,7 @@ from gpustack.schemas.models import (
     ModelInstanceWorkloadStateEnum,
     ROUTER_DEFAULT_CPU,
     ROUTER_DEFAULT_MEMORY,
+    SGLANG_NATIVE_ROUTER_VERSION,
     is_image_or_video_model,
     ModelInstanceDeploymentMetadata,
 )
@@ -49,6 +51,7 @@ from gpustack.utils.command import (
 from gpustack.utils.envs import sanitize_env
 from gpustack.utils.runtime import set_container_rdma
 from gpustack.utils.sglang_port_layout import (
+    SGLANG_SMG_METRICS_BAND,
     SGLangPortBindings,
     SGLangPortLayout,
     cp_uses_attention_tcp,
@@ -67,9 +70,11 @@ from gpustack.validation.scheduler import EngineValidation
 from gpustack.utils.model_instance_workers import (
     sglang_algorithm_name,
     get_model_instance_workloads,
+    is_native_sglang_version,
     sglang_policy_parameters,
     sglang_smg_mode,
     sglang_parallelism,
+    uses_native_sglang_router,
     validate_sglang_dpa_version,
     validate_sglang_diffusion_version,
 )
@@ -77,19 +82,24 @@ from gpustack.utils.model_instance_workers import (
 
 def normalize_sglang_smg_router_version(
     router_version: Optional[str],
+    *,
+    package: Optional[str] = None,
 ) -> Optional[str]:
-    """Normalize a declared sglang-router version and reject unsupported ones."""
-    if router_version is None:
-        return None
+    """Check package metadata or a resolved Engine component's Router version."""
+    if package is None:
+        if router_version in (None, SGLANG_NATIVE_ROUTER_VERSION):
+            return router_version
+        package = "sglang-router"
+    expected = SGLANG_NATIVE_ROUTER_VERSION if package == "sgl-router" else "0.3.2"
     public: Optional[str] = None
     if isinstance(router_version, str):
         try:
             public = Version(router_version).public
         except InvalidVersion:
             public = None
-    if public != "0.3.2":
+    if public != expected:
         raise ValueError(
-            f"SGLang SMG requires sglang-router 0.3.2, but the selected image "
+            f"SGLang SMG requires {package} {expected}, but the selected image "
             f"declares {router_version!r}"
         )
     return public
@@ -97,16 +107,27 @@ def normalize_sglang_smg_router_version(
 
 def resolve_sglang_smg_router_version(
     dependencies: Optional[Dict[str, str]],
+    *,
+    native_if_unprobed: bool = False,
 ) -> Optional[str]:
-    """Resolve the supported SMG version from probed metadata, or None when unprobed."""
+    """Prefer measured dependencies and use the Runner version only when unprobed."""
     if dependencies is None:
-        return None
+        return SGLANG_NATIVE_ROUTER_VERSION if native_if_unprobed else None
+    if is_native_sglang_version(dependencies.get("sglang")):
+        # The native binary is bundled by the SGLang image and may not have
+        # Python package metadata. Honor a measured version when available.
+        return normalize_sglang_smg_router_version(
+            dependencies.get("sgl-router", SGLANG_NATIVE_ROUTER_VERSION),
+            package="sgl-router",
+        )
     if "sglang-router" not in dependencies or dependencies["sglang-router"] is None:
         raise ValueError(
             "SGLang SMG requires sglang-router 0.3.2, but the selected image "
             "metadata does not include sglang-router"
         )
-    return normalize_sglang_smg_router_version(dependencies["sglang-router"])
+    return normalize_sglang_smg_router_version(
+        dependencies["sglang-router"], package="sglang-router"
+    )
 
 
 def split_sglang_smg_parameters(
@@ -116,8 +137,10 @@ def split_sglang_smg_parameters(
     tokenized: bool = False,
 ) -> Tuple[List[str], str]:
     """Split policy flags for the supported SMG command and reject known mismatches."""
-    normalize_sglang_smg_router_version(router_version)
-    engine, policy, _ = sglang_policy_parameters(parameters, tokenized=tokenized)
+    version = normalize_sglang_smg_router_version(router_version)
+    engine, policy, _ = sglang_policy_parameters(
+        parameters, tokenized=tokenized, native=version == SGLANG_NATIVE_ROUTER_VERSION
+    )
     return engine, policy
 
 
@@ -128,8 +151,45 @@ def build_sglang_smg_workload(
     component: ModelInstanceComponent,
     worker_ip: str,
     engine_url: str,
+    *,
+    router_version: Optional[str] = None,
+    model_name: Optional[str] = None,
 ) -> WorkloadPlan:
     """Build a CPU SMG plan without preparing Engine files, devices or commands."""
+    args = [
+        "--host",
+        worker_ip,
+        "--port",
+        str(component.api_port),
+        "--worker-urls",
+        engine_url,
+        "--dp-aware",
+    ]
+    ports = [ContainerPort(internal=component.api_port)]
+    if router_version == SGLANG_NATIVE_ROUTER_VERSION:
+        if not model_name or component.metrics_port is not None:
+            raise ValueError(
+                "Native sgl-router requires a model name and shared metrics"
+            )
+        command = ["sgl-router"]
+        args.extend(
+            [f"--model-id={model_name}", "--no-tokenizer", "--dp-rank-policy", policy]
+        )
+    else:
+        if component.metrics_port is None:
+            raise ValueError("sglang-router requires a separate metrics port")
+        command = ["python3", "-m", "sglang_router.launch_router"]
+        args.extend(
+            [
+                "--policy",
+                policy,
+                "--prometheus-host",
+                worker_ip,
+                "--prometheus-port",
+                str(component.metrics_port),
+            ]
+        )
+        ports.append(ContainerPort(internal=component.metrics_port))
     resources = ContainerResources()
     resources["cpu"], resources["memory"] = (
         ROUTER_DEFAULT_CPU,
@@ -145,34 +205,14 @@ def build_sglang_smg_workload(
                 image=image,
                 profile=ContainerProfileEnum.RUN,
                 restart_policy=ContainerRestartPolicyEnum.NEVER,
-                execution=ContainerExecution(
-                    command=["python3", "-m", "sglang_router.launch_router"],
-                    args=[
-                        "--host",
-                        worker_ip,
-                        "--port",
-                        str(component.api_port),
-                        "--worker-urls",
-                        engine_url,
-                        "--dp-aware",
-                        "--policy",
-                        policy,
-                        "--prometheus-host",
-                        worker_ip,
-                        "--prometheus-port",
-                        str(component.metrics_port),
-                    ],
-                ),
+                execution=ContainerExecution(command=command, args=args),
                 envs=[
                     ContainerEnv(name="TORCH_DEVICE_BACKEND_AUTOLOAD", value="0"),
                     ContainerEnv(name="ASCEND_VISIBLE_DEVICES", value="void"),
                     ContainerEnv(name="NVIDIA_VISIBLE_DEVICES", value="void"),
                 ],
                 resources=resources,
-                ports=[
-                    ContainerPort(internal=component.api_port),
-                    ContainerPort(internal=component.metrics_port),
-                ],
+                ports=ports,
             )
         ],
     )
@@ -287,10 +327,12 @@ class SGLangServer(InferenceServer):
             )
         if not managed and self._model.disaggregation is None:
             _, _, policy_requested = sglang_policy_parameters(
-                self._model.backend_parameters
+                self._model.backend_parameters, native=None
             )
             if policy_requested:
-                raise ValueError("--policy requires a managed paired SMG component")
+                raise ValueError(
+                    "--policy and --dp-rank-policy require a managed paired SMG component"
+                )
 
         deployment_metadata = self._get_deployment_metadata()
 
@@ -307,20 +349,29 @@ class SGLangServer(InferenceServer):
 
         validation = EngineValidation.for_launch(self._model_instance)
         validate_sglang_dpa_version(
-            self._model, backend_family=self._backend_family, validation=validation
+            self._model,
+            backend_family=self._backend_family,
+            validation=validation,
+            distributed=deployment_metadata.distributed,
         )
         for message in validation.warnings:
             logger.warning("Instance %s: %s", self._model_instance.name, message)
 
         if managed:
             self._smg_router_version = resolve_sglang_smg_router_version(
-                self._resolved_image_dependencies
+                self._resolved_image_dependencies,
+                native_if_unprobed=uses_native_sglang_router(self._model),
             )
-            if self._smg_router_version is None:
+            if self._resolved_image_dependencies is None:
                 logger.warning(
                     "No dependency metadata for SGLang image %s; attempting "
-                    "managed SMG startup assuming sglang-router 0.3.2 compatibility",
+                    "managed SMG startup assuming %s compatibility",
                     image,
+                    (
+                        f"sgl-router {SGLANG_NATIVE_ROUTER_VERSION}"
+                        if self._smg_router_version == SGLANG_NATIVE_ROUTER_VERSION
+                        else "sglang-router 0.3.2"
+                    ),
                 )
             split_sglang_smg_parameters(
                 self._model.backend_parameters, self._smg_router_version
@@ -467,6 +518,9 @@ class SGLangServer(InferenceServer):
         primary = mi.worker_id == worker.id
         dp_size, _, _ = sglang_parallelism(self._model.backend_parameters)
         bands = mi.named_ports or {}
+        native = router_version == SGLANG_NATIVE_ROUTER_VERSION
+        # Auto placement can reserve ports before the Runner has been selected.
+        layout = replace(layout, native_router=native)
         required = tuple(name for name, _, _ in layout.port_requests())
         if any(name not in bands for name in required):
             raise ValueError("SGLang component ports have not been reserved")
@@ -501,7 +555,7 @@ class SGLangServer(InferenceServer):
             component = ModelInstanceComponent(
                 kind="sglang_smg",
                 api_port=bands["_sglang_smg_api"].base,
-                metrics_port=bands["_sglang_smg_metrics"].base,
+                metrics_port=None if native else bands[SGLANG_SMG_METRICS_BAND].base,
             )
             name = f"{mi.name}-r{mi.restart_count or 0}-smg-a0"
             smg = self._smg_workload_plan(name, image, policy, component)
@@ -525,6 +579,8 @@ class SGLangServer(InferenceServer):
             component,
             self._worker.ip,
             f"http://{self._model_instance.worker_ip}:{self._model_instance.port}",
+            router_version=self._smg_router_version,
+            model_name=self._model_instance.model_name,
         )
 
     def _get_configured_env(self, is_distributed: bool) -> Dict[str, str]:
@@ -715,8 +771,14 @@ class SGLangServer(InferenceServer):
             arguments,
             ("--host", self._worker.ip),
             ("--port", str(port)),
-            ("--served-model-name", self._model_instance.model_name),
         )
+        if not any(arg.partition("=")[0] == "--served-model-name" for arg in arguments):
+            name = self._model_instance.model_name
+            # A deployment without an automatic route can have a flag-like name.
+            if name.startswith("-"):
+                arguments.append(f"--served-model-name={name}")
+            else:
+                arguments.extend(["--served-model-name", name])
 
         self._port_layout(arguments).validate_runtime_port_demand(
             self._model_instance, arguments

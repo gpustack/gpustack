@@ -131,6 +131,32 @@ def runtime_metrics_values(cache: Optional[dict], kind: str) -> Iterator:
 _WORKER_IDENTITY_CACHE_TTL_SECONDS = 30.0
 
 
+# sgl-router counts every HTTP route at ingress, including probes and scrapes.
+_SGL_ROUTER_INFERENCE_ENDPOINTS = {
+    ("POST", "/v1/chat/completions"): "chat",
+    ("POST", "/v1/completions"): "completions",
+    ("POST", "/v1/messages"): "messages",
+    ("POST", "/v1/embeddings"): "embeddings",
+    ("POST", "/v1/classify"): "classify",
+    ("POST", "/v1/rerank"): "rerank",
+    ("PUT", "/v1/rerank"): "rerank",
+    ("POST", "/generate"): "generate",
+    ("PUT", "/generate"): "generate",
+}
+
+
+def _smg_unified_labels(family: str, labels: dict) -> Optional[dict]:
+    """Preserve raw Router labels and add the dashboard's endpoint or worker."""
+    if family == "sgl_router_requests":
+        endpoint = _SGL_ROUTER_INFERENCE_ENDPOINTS.get(
+            (labels.get("method"), labels.get("route"))
+        )
+        return {**labels, "endpoint": endpoint} if endpoint else None
+    if family == "sgl_router_worker_inflight_requests" and "worker_url" in labels:
+        return {**labels, "worker": labels["worker_url"]}
+    return labels
+
+
 class RuntimeMetricsAggregator:
     def __init__(
         self,
@@ -730,6 +756,10 @@ class RuntimeMetricsAggregator:
                 continue
             if not (can_unify and unified_name and cfg):
                 continue
+            if source_kind == "sglang_smg":
+                labels = _smg_unified_labels(source_family_name, labels)
+                if labels is None:
+                    continue
             if unified_name not in unified_metrics:
                 unified_metrics[unified_name] = create_prom_metric_family(
                     name=unified_name,

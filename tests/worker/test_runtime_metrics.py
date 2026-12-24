@@ -1495,11 +1495,72 @@ def test_default_metrics_include_exact_smg_domain_and_scrape_status():
     } == {'success', 'error'}
 
 
+def test_native_sgl_router_scrapes_api_and_unifies_only_inference_intake():
+    from tests.utils.model import make_model
+
+    engine = _component_task('sglang_engine')
+    engine['component'].update(image='runner', router_version='0.1.0')
+    router = _component_task('sglang_smg', attempt=2)
+    router['component']['metrics_port'] = None
+    instance = _managed_instance(
+        [engine, router], backend='SGLang', backend_version='1.0.0'
+    )
+    aggregator, _ = _source_aggregator(
+        instance, worker_id=1, model=make_model(backend='SGLang')
+    )
+    payload = _families(
+        '# TYPE sgl_router_requests_total counter\n'
+        'sgl_router_requests_total{route="/v1/chat/completions",method="POST"} 7\n'
+        'sgl_router_requests_total{route="/generate",method="PUT"} 3\n'
+        'sgl_router_requests_total{route="/readyz",method="GET"} 30\n'
+        'sgl_router_requests_total{route="/metrics",method="GET"} 11\n'
+        'sgl_router_requests_total{route="/flush_cache",method="POST"} 2\n'
+        'sgl_router_requests_total{route="/v1/chat/completions",method="GET"} 1\n'
+        '# TYPE sgl_router_worker_requests_total counter\n'
+        'sgl_router_worker_requests_total{worker_url="http://10.0.0.1:40000",'
+        'model_id="native",mode="plain",outcome="success"} 6\n'
+        '# TYPE sgl_router_worker_inflight_requests gauge\n'
+        'sgl_router_worker_inflight_requests{worker_url="http://10.0.0.1:40000"} 4\n',
+        PROMETHEUS_CONTENT_TYPE,
+    )
+    fetch = Mock(return_value={'10.0.0.1:41000': payload})
+    aggregator._metrics_client.fetch_metrics_from_endpoints = fetch
+    aggregator.aggregate()
+
+    assert set(fetch.call_args.args[0]) == {'10.0.0.1:40000', '10.0.0.1:41000'}
+    raw, unified = aggregator._cache['raw'], aggregator._cache['unified']
+    assert len(raw['sgl_router_requests'].samples) == 6
+    dispatch = raw['sgl_router_worker_requests'].samples[0]
+    assert dispatch.labels['native_model_id'] == 'native'
+    assert dispatch.labels['model_id'] == '26'
+    assert set(unified) == {
+        'gpustack:runtime_metrics_scrape_status',
+        'gpustack:smg_router_requests',
+        'gpustack:smg_worker_requests_active',
+    }
+    requests = unified['gpustack:smg_router_requests'].samples
+    assert [(s.labels['endpoint'], s.value) for s in requests] == [
+        ('chat', 7),
+        ('generate', 3),
+    ]
+    active = unified['gpustack:smg_worker_requests_active'].samples[0]
+    assert active.value == 4
+    assert active.labels['worker'] == 'http://10.0.0.1:40000'
+    assert active.labels['component_attempt'] == '2'
+    assert active.labels['exposition_scope'] == 'router'
+    assert 'endpoint_dp_rank' not in active.labels
+    assert 'worker' not in raw['sgl_router_worker_inflight_requests'].samples[0].labels
+
+
 def test_legacy_pd_mapping_and_engine_metrics_keep_their_domain():
     payload = _families(
         '# TYPE smg_router_requests_total counter\nsmg_router_requests_total 3\n'
         '# TYPE smg_worker_selection_total counter\nsmg_worker_selection_total 4\n'
         '# TYPE smg_worker_requests_active gauge\nsmg_worker_requests_active 0\n'
+        '# TYPE sgl_router_requests_total counter\n'
+        'sgl_router_requests_total{route="/v1/chat/completions",method="POST"} 8\n'
+        '# TYPE sgl_router_worker_inflight_requests gauge\n'
+        'sgl_router_worker_inflight_requests{worker_url="http://10.0.0.1:40000"} 2\n'
         '# TYPE sglang:num_queue_reqs gauge\nsglang:num_queue_reqs 2\n',
         None,
     )

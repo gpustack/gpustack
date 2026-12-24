@@ -667,6 +667,137 @@ def test_sglang_valid_policy_preserves_saved_argv(parameters):
     assert model.backend_parameters == parameters
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'version,policy',
+    [
+        (None, '--dp-rank-policy=round_robin'),
+        ('', '--dp-rank-policy least_in_flight'),
+        (None, '--policy=least_in_flight'),
+        (None, '--policy=cache_aware'),
+    ],
+)
+async def test_sglang_auto_defers_policy_compatibility(monkeypatch, version, policy):
+    monkeypatch.setattr(models, 'validate_pd_config', AsyncMock())
+    model = ModelCreate(
+        name='sg',
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='org/sg',
+        backend='SGLang',
+        backend_version=version,
+        backend_parameters=['--dp=2', policy],
+    )
+    await models.validate_model_in(MagicMock(), model)
+    assert model.backend_parameters == ['--dp=2', policy]
+
+
+@pytest.mark.parametrize(
+    'version,image,policy',
+    [
+        (None, None, '--dp-rank-policy=random'),
+        (None, None, '--policy=invalid'),
+        ('0.5.23', None, '--dp-rank-policy=round_robin'),
+        ('0.5.23', None, '--policy=least_in_flight'),
+        ('1.0.0-custom', None, '--dp-rank-policy=round_robin'),
+        (None, 'custom/sglang', '--policy=least_in_flight'),
+        ('1.0.0', 'custom/sglang', '--dp-rank-policy=round_robin'),
+    ],
+)
+def test_sglang_policy_respects_explicit_image_and_version(version, image, policy):
+    model = ModelCreate(
+        name='sg',
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='org/sg',
+        backend='SGLang',
+        backend_version=version,
+        image_name=image,
+        backend_parameters=['--dp=2', policy],
+    )
+    with pytest.raises(BadRequestException):
+        models._validate_sglang_smg_policy(model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'options,message',
+    [
+        (['--policy=manual', '--dp-rank-policy=round_robin'], 'manual'),
+        (['--served-model-name=other'], '--served-model-name'),
+    ],
+)
+async def test_sglang_auto_rejects_incompatible_options(monkeypatch, options, message):
+    monkeypatch.setattr(models, 'validate_pd_config', AsyncMock())
+    model = ModelCreate(
+        name='sg',
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='org/sg',
+        backend='SGLang',
+        backend_parameters=['--dp=2', *options],
+    )
+    with pytest.raises(BadRequestException) as exc:
+        await models.validate_model_in(MagicMock(), model)
+    assert message in exc.value.message
+
+
+@pytest.mark.parametrize(
+    "parallelism,options,expected",
+    [
+        (["--dp-size=2"], [], "least_in_flight"),
+        (["--tp=2", "--attn-dp-size=2"], ["--policy round_robin"], "round_robin"),
+        (["--dp=2"], ["--dp-rank-policy=round_robin"], "round_robin"),
+        (["--dp=2"], ["--dp-rank-policy", "least_in_flight"], "least_in_flight"),
+    ],
+)
+def test_sglang_native_rank_policy(parallelism, options, expected):
+    from gpustack.utils.model_instance_workers import sglang_policy_parameters
+
+    parameters = parallelism + options
+    model = ModelCreate(
+        name="sg",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/sg",
+        backend="SGLang",
+        backend_version="1.0.0",
+        backend_parameters=list(parameters),
+    )
+    models._validate_sglang_smg_policy(model)
+    engine, policy, _ = sglang_policy_parameters(parameters, native=True)
+    assert engine == parallelism
+    assert policy == expected
+    assert model.backend_parameters == parameters
+
+
+@pytest.mark.parametrize(
+    "parameters,message",
+    [
+        (["--dp=2", "--policy=cache_aware"], "cache_aware"),
+        (["--dp=2", "--policy=manual"], "manual"),
+        (["--dp=2", "--policy=random"], "random"),
+        (["--dp=2", "--policy=power_of_two"], "power_of_two"),
+        (["--dp=2", "--dp-rank-policy=least_tokens"], "least_tokens"),
+        (["--dp-rank-policy=round_robin"], "multi-rank"),
+        (["--dp=2", "--enable-dp-attention"], "--attn-dp-size"),
+        (["--dp=2", "--attn-dp-size=2"], "--attn-dp-size"),
+        (["--dp=2", "--nnodes=2"], "--attn-dp-size"),
+    ],
+)
+def test_sglang_native_rejects_incompatible_configuration(parameters, message):
+    model = ModelCreate(
+        name="sg",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/sg",
+        backend="SGLang",
+        backend_version="1.0.0",
+        backend_parameters=parameters,
+    )
+    with pytest.raises(BadRequestException) as exc:
+        models._validate_sglang_smg_policy(model)
+    assert message in exc.value.message
+    if message == 'multi-rank':
+        assert '--dp-rank-policy' in exc.value.message
+    models._validate_sglang_smg_policy(model, stopping_only=True)
+
+
 def test_sglang_pd_policy_is_outside_ordinary_component_validation():
     from types import SimpleNamespace
     from gpustack.utils.model_instance_workers import validate_sglang_smg_policy
