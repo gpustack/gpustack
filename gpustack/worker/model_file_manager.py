@@ -6,6 +6,7 @@ import hashlib
 import logging
 from pathlib import Path
 import platform
+import re
 import time
 import threading
 from typing import Dict, Optional, Tuple
@@ -175,7 +176,8 @@ class ModelFileManager:
         Finds cached files of models being downloaded.
         1.For models from Hugging Face, their .incomplete filenames are encoded. The process requires:
         [filename_pattern → model_name → etag → incomplete_pattern → .incomplete_filename] to ultimately confirm the file.
-        2.For models from ModelScope, the incomplete files are stored in a temporary folder.
+        2.For models from ModelScope, the incomplete files are stored in a temporary folder,
+        or beside the target file since ModelScope 1.38,
         we just need to find them by the filename pattern.
         """
         paths_to_delete = set()
@@ -231,14 +233,34 @@ class ModelFileManager:
                         str(local_dir / f"{TEMPORARY_FOLDER_NAME}/{filename_pattern}"),
                     ):
                         paths_to_delete.add(delete_file)
+                    paths_to_delete.update(
+                        await asyncio.to_thread(
+                            self._find_modelscope_partial_files, path_obj
+                        )
+                    )
 
         except Exception as e:
             logger.error(
                 f"Error deleting incomplete Download files for "
-                f"file '{filename}': {e}"
+                f"file '{model_file.readable_source}': {e}"
             )
 
         return paths_to_delete
+
+    @staticmethod
+    def _find_modelscope_partial_files(path: Path) -> set:
+        """
+        ModelScope 1.38+ keeps partial data beside the target. The names are
+        compared literally, because the matches are deleted.
+        """
+        partial_name = re.compile(
+            re.escape(path.name) + r"(\.incomplete|\.parallel_tmp|_[0-9]+_[0-9]+)"
+        )
+        return {
+            str(item)
+            for item in path.parent.glob("*")
+            if partial_name.fullmatch(item.name) and item.is_file()
+        }
 
     async def _delete_incomplete_model_files(self, model_file: ModelFile):
         paths_to_delete = await self._get_incomplete_model_files(model_file)

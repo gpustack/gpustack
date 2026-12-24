@@ -383,3 +383,48 @@ async def test_delete_tokenizer_record_only_removes_its_cache(tmp_path):
     assert not path.is_symlink()
     assert replacement.is_dir()
     assert unrelated.read_bytes() == b'model'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'partial_name',
+    [
+        'model-q4.gguf.incomplete',
+        'model-q4.gguf.parallel_tmp',
+        'model-q4.gguf_0_167772159',
+    ],
+)
+async def test_delete_modelscope_file_removes_partial_download(
+    tmp_path, config, partial_name
+):
+    model_dir = tmp_path / 'm[1]'
+    partial = model_dir / partial_name
+    model_dir.mkdir()
+    partial.write_bytes(b'partial')
+    others = [
+        model_dir / 'model-q8.gguf',
+        model_dir / 'model-q8.gguf.incomplete',
+        model_dir / 'model-q4.gguf_v2_0_99',
+        model_dir / 'model-q4.gguf_1_2' / 'config.json',
+        tmp_path / 'm1' / 'model-q4.gguf.incomplete',
+    ]
+    for other in others:
+        other.parent.mkdir(exist_ok=True)
+        other.write_bytes(b'other')
+    manager = model_file_manager.ModelFileManager(1, MagicMock(), config)
+
+    await manager._handle_deletion(
+        ModelFile(
+            id=1,
+            worker_id=1,
+            source=SourceEnum.MODEL_SCOPE,
+            model_scope_model_id='test/model',
+            model_scope_file_path='*q4*.gguf',
+            state=ModelFileStateEnum.DOWNLOADING,
+            cleanup_on_delete=True,
+            resolved_paths=[str(model_dir / 'model-q4.gguf')],
+        )
+    )
+
+    assert not partial.exists()
+    assert all(other.exists() for other in others)
