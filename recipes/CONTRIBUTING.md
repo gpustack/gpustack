@@ -30,7 +30,7 @@ compares each configuration with published recipes, open community drafts
 that still have a staging file, and earlier configurations in the same issue.
 
 - For exact matches, the bot links to the existing configuration. Remove
-  duplicates from a mixed submission and edit the issue to retry. New test
+  duplicates from a mixed submission. New test
   results on an existing recipe are still useful to maintainers.
 - For other submissions, an AI reviewer compares structured launch details
   such as hardware, topology and parallelism. It receives changed setting names
@@ -42,7 +42,8 @@ that still have a staging file, and earlier configurations in the same issue.
 - The bot posts a short explanation on the issue. Reported results help
   maintainers assess a change and remain unverified until reproduced.
 - The bot may open a draft PR, ask for more details or defer to a maintainer.
-  Edit the original issue to retry. The bot updates its comment in place.
+  Before a PR opens, edit the original issue to retry. The bot updates its
+  comment in place. Once a PR exists, ask a maintainer to rerun the review.
 
 Each issue gets at most one draft. Later edits do not overwrite the review
 branch. If the draft is closed without merging, open a new recipe issue for
@@ -57,6 +58,10 @@ the duplicate and AI checks only for the issue body at the time of labeling.
 Remove and reapply the label to approve a revision. Approval never skips
 consent or export validation and does not merge the PR.
 
+A manual publish run or an issue edit can replace a queued approval run.
+If that happens, review the latest issue body, then remove and reapply
+`recipe-approved` to approve it. Dry runs use a separate queue.
+
 The workflow uses the same `CI_GPUSTACK_CODEREVIEW_LLM_URL` and
 `CI_GPUSTACK_CODEREVIEW_LLM_MODEL` variables and
 `CI_GPUSTACK_CODEREVIEW_LLM_AUTH_TOKEN` secret as code review. It also honors
@@ -66,6 +71,37 @@ is unavailable, its answer is invalid or the bot cannot list pending PRs,
 the bot requests human review. An unreadable staging file skips only that
 PR. Check the workflow warnings for any drafts that need manual comparison.
 The bot creates the `recipe-approved` label the first time it holds a submission.
+
+### Rerun a review by issue number
+
+In [Review a community recipe](https://github.com/gpustack/gpustack/actions/workflows/recipe-submission.yml),
+choose **Run workflow**, select `main` and enter the issue number. Check
+**Dry run** to preview the result in the run summary. From the CLI, replace
+`1234` with the issue number and run
+
+```sh
+gh workflow run recipe-submission.yml -R gpustack/gpustack --ref main \
+  -f issue_number=1234 -f dry_run=true
+```
+
+The reviewer reads the latest issue body, including the consent checkbox.
+Put updates there instead of in comments. A manual run always checks for
+duplicates and requests AI review when needed, even if the issue already
+has the `recipe-approved` label.
+
+- **Dry run** skips comments, label changes, branch pushes and PR creation.
+  It still sends eligible submissions to the AI reviewer. To test without
+  triggering automatic review, create a plain issue with the recipe form
+  headings and consent text, leaving off the `recipe` label.
+- **Publish** by adding `recipe` to the open issue, or run the workflow
+  with Dry run unchecked on an already labeled open issue. A qualifying
+  submission gets a draft only if the issue has never had a PR.
+- **Existing PR** reviews exclude the issue's own draft from comparison.
+  The bot updates the issue comment. A maintainer applies accepted changes
+  to the open PR manually. Closed PRs stay closed. Merged PRs and closed
+  issues can only be previewed.
+
+### Prepare a draft for review
 
 The draft stores the export under `document` in
 `recipes/staging/issue-<number>.json`. Staged files do not enter the catalog.

@@ -413,7 +413,7 @@ def test_only_a_writer_applying_the_label_can_approve(
             *collaborators/maintainer/permission*)
               [[ "$PERMISSION" != missing ]] || return 1
               echo "$PERMISSION" ;;
-            *pulls*) echo new ;;
+            *pulls*) echo '[]' ;;
             *) return 1 ;;
           esac
         }
@@ -426,10 +426,14 @@ def test_only_a_writer_applying_the_label_can_approve(
             "GITHUB_REPOSITORY_OWNER": "owner",
             "GITHUB_OUTPUT": str(output),
             "GITHUB_EVENT_PATH": str(event),
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_EVENT_NAME": "issues",
+            "DRY_RUN": "false",
             "PERMISSION": permission,
         },
         check=True,
     )
+    assert "can_stage=true" in output.read_text()
     assert ("approved=true" in output.read_text()) is approved
 
 
@@ -471,7 +475,10 @@ def test_approval_requires_the_same_issue_body_and_live_label(tmp_path, edit):
 
 
 @pytest.mark.skipif(not shutil.which("jq"), reason="GitHub Actions uses jq")
-def test_pending_drafts_use_only_same_repository_staging_blobs(tmp_path):
+@pytest.mark.parametrize("number,files", [("9", ["4.json"]), ("1", [])])
+def test_pending_drafts_exclude_forks_and_the_issue_under_review(
+    tmp_path, number, files
+):
     step = next(
         s for s in _workflow()["steps"] if s.get("name", "").startswith("Collect open")
     )
@@ -501,22 +508,25 @@ def test_pending_drafts_use_only_same_repository_staging_blobs(tmp_path):
         """
             + step["run"],
         ],
-        env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(tmp_path)},
+        env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(tmp_path), "ISSUE": number},
         check=True,
     )
-    assert [p.name for p in (tmp_path / "pending").iterdir()] == ["4.json"]
-    assert (tmp_path / "pending/4.json").read_text() == "{}"
+    assert [p.name for p in (tmp_path / "pending").iterdir()] == files
+    if files:
+        assert (tmp_path / "pending/4.json").read_text() == "{}"
 
 
 @pytest.mark.skipif(not shutil.which("jq"), reason="GitHub Actions uses jq")
-@pytest.mark.parametrize("state", ["held", "approved", "draft", "stale", "unavailable"])
+@pytest.mark.parametrize(
+    "state", ["held", "approved", "draft", "stale", "unavailable", "lookup", "invalid"]
+)
 def test_bot_updates_the_review_and_links_the_draft(tmp_path, state):
     job = _workflow()
     step = job["steps"][-1]
     live = dict(
         title="[Recipe] Test", state="open", body=issue(), labels=[{"name": "recipe"}]
     )
-    event = tmp_path / "event"
+    event = tmp_path / "issue-event.json"
     event.write_text(json.dumps({"issue": live}))
     if state == "stale":
         live["body"] += "revision"
@@ -547,13 +557,21 @@ def test_bot_updates_the_review_and_links_the_draft(tmp_path, state):
             "RUNNER_TEMP": str(tmp_path),
             "GITHUB_EVENT_PATH": str(event),
             "LIVE": json.dumps(live),
-            "REVIEW_STATE": "new",
-            "FEEDBACK": "",
+            "GITHUB_EVENT_NAME": "issues",
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_REPOSITORY": "org/main",
+            "GITHUB_RUN_ID": "123",
+            "CHECK_OUTCOME": "failure" if state == "lookup" else "success",
+            "REVIEW_STATE": "" if state == "lookup" else "new",
+            "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+            "DRY_RUN": "false",
+            "CAN_STAGE": "" if state == "lookup" else "true",
+            "FEEDBACK": "Invalid export." if state == "invalid" else "",
             "CONFLICT": "",
             "COLLECT": "failure" if state == "unavailable" else "success",
             "DRAFT": (
                 ""
-                if state == "unavailable"
+                if state in ("unavailable", "lookup", "invalid")
                 else ("false" if state in ("held", "stale") else "true")
             ),
             "APPROVED": "true" if state == "approved" else "",
@@ -569,9 +587,160 @@ def test_bot_updates_the_review_and_links_the_draft(tmp_path, state):
     comment = (tmp_path / "comment").read_text()
     assert "PATCH" in comment
     assert "Thanks for contributing a recipe!\n\n" in comment
+    if state == "lookup":
+        assert "could not process" in comment and "/actions/runs/123" in comment
+        return
+    if state == "invalid":
+        assert "Invalid export." in comment and "edit the original issue" in comment
+        return
+    if state == "held":
+        assert "Edit the original issue to retry" in comment
     if state == "unavailable":
         assert "could not check pending submissions" in comment
         assert url not in comment
         return
     assert ("Review result" in comment) == (state != "approved")
     assert (url in comment) == (state != "held")
+
+
+@pytest.mark.skipif(not shutil.which("jq"), reason="GitHub Actions uses jq")
+@pytest.mark.parametrize(
+    "state,preview,changes,expected",
+    [
+        ("new", False, {}, "stage"),
+        ("new", True, {"labels": []}, "summary"),
+        ("new", False, {"labels": []}, "reject"),
+        ("new", True, {"pull_request": {}}, "reject"),
+        ("new", True, {"title": "Unrelated", "body": "Bug report"}, "reject"),
+        ("new", False, {"state": "closed"}, "reject"),
+        ("open", True, {}, "summary"),
+        ("open", False, {}, "accepted"),
+        ("open", False, {}, "held"),
+        ("open", False, {}, "invalid"),
+        ("open", False, {}, "unavailable"),
+        ("closed", False, {}, "accepted"),
+        ("closed", False, {}, "held"),
+        ("closed", False, {}, "invalid"),
+        ("closed", False, {}, "unavailable"),
+        ("merged", False, {}, "reject"),
+        ("merged", True, {"state": "closed"}, "summary"),
+    ],
+)
+def test_manual_review_uses_latest_body_and_respects_existing_pr(
+    tmp_path, state, preview, changes, expected
+):
+    job = _workflow()
+    check = next(s for s in job["steps"] if s.get("id") == "check")
+    live = {
+        "number": 7,
+        "title": "[Recipe] Example",
+        "body": issue(),
+        "state": "open",
+        "labels": [{"name": "recipe"}, {"name": "recipe-approved"}],
+        "user": {"login": "contributor"},
+        **changes,
+    }
+    url = "https://github.com/org/main/pull/42"
+    pulls = (
+        []
+        if state == "new"
+        else [
+            {
+                "html_url": url,
+                "state": state,
+                "merged_at": "today" if state == "merged" else None,
+            }
+        ]
+    )
+    env = {
+        **job["env"],
+        "PATH": os.environ["PATH"],
+        "ISSUE": "7",
+        "DRY_RUN": str(preview).lower(),
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_REPOSITORY_OWNER": "org",
+        "GITHUB_REPOSITORY": "org/main",
+        "GITHUB_SERVER_URL": "https://github.com",
+        "GITHUB_OUTPUT": str(tmp_path / "out"),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+        "RUNNER_TEMP": str(tmp_path),
+        "LIVE": json.dumps(live),
+        "PULLS": json.dumps(pulls),
+    }
+    github = """
+    gh() {
+      case "$*" in
+        *issues/7) echo "$LIVE" ;;
+        *pulls*) echo "$PULLS" ;;
+        *issues/7/comments*) echo 123 ;;
+        *issues/comments/123*) echo "$*" > comment ;;
+        *) echo "$*" >> unexpected ; return 1 ;;
+      esac
+    }
+    """
+    result = subprocess.run(
+        ["bash", "-c", github + check["run"]], env=env, cwd=tmp_path
+    )
+    assert (result.returncode != 0) == (expected == "reject")
+    if expected == "reject":
+        env["CHECK_OUTCOME"] = "failure"
+        subprocess.run(
+            [
+                "bash",
+                "-c",
+                'gh() { touch unexpected; return 1; }\n' + job["steps"][-1]["run"],
+            ],
+            env=env,
+            cwd=tmp_path,
+            check=True,
+        )
+        assert not (tmp_path / "unexpected").exists()
+        assert "Could not start" in (tmp_path / "summary").read_text()
+        return
+    event = json.loads((tmp_path / "recipe-event.json").read_text())
+    assert event["issue"] == live
+    outputs = dict(
+        line.split("=", 1) for line in (tmp_path / "out").read_text().splitlines()
+    )
+    assert outputs["state"] == state and outputs["review"] == "true"
+    assert "approved" not in outputs
+    assert ("can_stage" in outputs) == (expected == "stage")
+    if expected == "stage":
+        return
+
+    outcome = expected if not preview else "accepted"
+    (tmp_path / "recipe-review.md").write_text("New review")
+    env.update(
+        CHECK_OUTCOME="success",
+        REVIEW_STATE=state,
+        EXISTING_PR=outputs.get("url", ""),
+        CAN_STAGE=outputs.get("can_stage", ""),
+        DRAFT={"accepted": "true", "held": "false"}.get(outcome, ""),
+        FEEDBACK="Invalid export." if outcome == "invalid" else "",
+        CONFLICT="",
+        COLLECT="failure" if outcome == "unavailable" else "success",
+        APPROVED="",
+        PR_URL="",
+    )
+    subprocess.run(
+        ["bash", "-c", github + job["steps"][-1]["run"]],
+        env=env,
+        cwd=tmp_path,
+        check=True,
+    )
+    assert not (tmp_path / "unexpected").exists()
+    assert (tmp_path / "comment").exists() == (not preview)
+    assert (tmp_path / "summary").exists() == preview
+    report = (tmp_path / ("summary" if preview else "comment")).read_text()
+    message = {
+        "invalid": "Invalid export.",
+        "unavailable": "could not check pending submissions",
+    }.get(outcome, "New review")
+    assert message in report
+    assert "edit the original issue" not in report.lower()
+    assert "approve a draft" not in report.lower()
+    if state != "new":
+        assert outputs["url"] in report
+    if not preview:
+        assert ("manually" if state == "open" else "closed without merging") in report

@@ -294,8 +294,8 @@ _MESSAGES = {
     "tuning": "Potential tuning improvement",
     "workload": "What workload or limitation does this change address? Please add details under **Additional Notes**.",
     "measurements": "Please add a comparison with the existing configuration under **Validation Results**, including the workload and hardware.",
-    "manual": "A maintainer needs to assess this submission before opening a draft.",
-    "unavailable": "Automated review is unavailable. A maintainer can retry the workflow or approve a draft.",
+    "manual": "A maintainer needs to assess this submission.",
+    "unavailable": "Automated review is unavailable.",
 }
 
 
@@ -392,7 +392,7 @@ def _recommend(comparisons: List[Comparison], evidence: dict) -> Tuple[str, str]
 
 
 def review(comparisons: List[Comparison], evidence: dict) -> Tuple[bool, str]:
-    """Combine a checked public reason with structured differences and next steps."""
+    """Describe the review decision and differences independently of the PR state."""
     duplicates = sum(c.duplicate for c in comparisons)
     if duplicates:
         draft = False
@@ -425,10 +425,6 @@ def review(comparisons: List[Comparison], evidence: dict) -> Tuple[bool, str]:
         lines.append(f"- Configuration {number}. {text}")
     if len(comparisons) > 50:
         lines.append("Only the first 50 configurations are shown.")
-    if not draft:
-        lines.append(
-            "\nNo draft was opened. Edit the original issue to retry or ask a maintainer to review it."
-        )
     return draft, "\n".join(lines)
 
 
