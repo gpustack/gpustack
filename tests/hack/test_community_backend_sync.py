@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -31,27 +32,98 @@ def _run_step(job, step_id, cwd, **env):
     )
 
 
-@pytest.mark.parametrize("spec", ["backend_name: two", "broken: [", "", None])
-def test_partial_catalog_is_rejected_until_backend_directory_is_removed(tmp_path, spec):
-    (tmp_path / "dist").mkdir()
-    (tmp_path / "dist/community-inference-backends.yaml").write_text(
-        "- backend_name: one\n"
+@pytest.fixture
+def community(tmp_path):
+    (tmp_path / "hack").mkdir()
+    shutil.copy(
+        WORKFLOW.parents[2] / "hack/bundle_community_backends.py", tmp_path / "hack"
     )
-    (tmp_path / "one").mkdir()
-    (tmp_path / "one/spec.yaml").write_text("backend_name: one")
-    other = tmp_path / "two"
-    other.mkdir()
-    if spec is not None:
-        (other / "spec.yaml").write_text(spec)
+    root = tmp_path / "community"
+    backend = root / "one"
+    backend.mkdir(parents=True)
+    (backend / "spec.yaml").write_text(
+        "backend_name: one\nversion_configs: {v1: {image_name: example:v1}}\n"
+    )
+    (backend / "logo.png").write_bytes(b"logo")
+    return root
 
-    result = _run_step("bundle", "verify", tmp_path)
+
+def test_only_community_data_is_bundled(tmp_path, community):
+    (community / "scripts").mkdir()
+    (community / "scripts/bundle.py").write_text("raise SystemExit(1)")
+    (community / "yaml.py").write_text("raise SystemExit(1)")
+    (community / "dist").mkdir()
+    (community / "dist/community-inference-backends.yaml").write_text("stale")
+    result = _run_step("bundle", "bundle", tmp_path)
+    assert result.returncode == 0, result.stderr
+    output = tmp_path / "dist/community-inference-backends.yaml"
+    assert yaml.safe_load(output.read_text()) == [
+        {
+            "backend_name": "one",
+            "version_configs": {"v1": {"image_name": "example:v1"}},
+            "icon": "data:image/png;base64,bG9nbw==",
+        }
+    ]
+
+
+@pytest.mark.parametrize("link", ["two", "one/spec.yaml", "one/logo.png"])
+def test_bundle_rejects_symlinks(tmp_path, community, link):
+    path = community / link
+    if link == "two":
+        path.symlink_to(community / "one", target_is_directory=True)
+    else:
+        path.rename(tmp_path / "outside")
+        path.symlink_to(tmp_path / "outside")
+    result = _run_step("bundle", "bundle", tmp_path)
     assert result.returncode != 0
-    if spec is None:
-        assert result.stderr.strip() == "Missing backend spec: two/spec.yaml"
+    assert link in result.stderr
+    assert not (tmp_path / "dist").exists()
 
-    (other / "spec.yaml").unlink(missing_ok=True)
-    other.rmdir()
-    result = _run_step("bundle", "verify", tmp_path)
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "missing spec",
+        "invalid yaml",
+        "duplicate",
+        "missing image",
+        "unknown version",
+        "missing logo",
+        "oversized logo",
+    ],
+)
+def test_partial_catalog_is_rejected_until_backend_directory_is_removed(
+    tmp_path, community, invalid
+):
+    other = community / "two"
+    shutil.copytree(community / "one", other)
+    source = other / "spec.yaml"
+    logo = other / "logo.png"
+    spec = yaml.safe_load(source.read_text())
+    if invalid != "duplicate":
+        spec["backend_name"] = "two"
+    if invalid == "missing image":
+        spec["version_configs"]["v1"] = {}
+    if invalid == "unknown version":
+        spec["default_version"] = "v2"
+    source.write_text(yaml.safe_dump(spec))
+    if invalid == "missing spec":
+        source.unlink()
+    if invalid == "invalid yaml":
+        source.write_text("broken: [")
+    if invalid == "missing logo":
+        logo.unlink()
+    if invalid == "oversized logo":
+        logo.write_bytes(b"x" * 49135)
+
+    result = _run_step("bundle", "bundle", tmp_path)
+    assert result.returncode != 0
+    assert not (tmp_path / "dist").exists()
+    if invalid == "missing spec":
+        assert "community/two/spec.yaml" in result.stderr
+
+    shutil.rmtree(other)
+    result = _run_step("bundle", "bundle", tmp_path)
     assert result.returncode == 0, result.stderr
 
 
