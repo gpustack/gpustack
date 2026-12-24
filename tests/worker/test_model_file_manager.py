@@ -23,7 +23,7 @@ async def test_model_file_watch_opts_in_to_tokenizer_only_rows(monkeypatch):
 
     watch.assert_awaited_once_with(
         callback=manager._handle_model_file_event,
-        params={"include_tokenizer_only": True},
+        params={"worker_id": 1, "include_tokenizer_only": True},
     )
 
 

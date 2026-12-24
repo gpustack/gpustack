@@ -84,7 +84,9 @@ class WorkloadCleaner:
             return set()
 
         names = set()
-        benchmarks_page = self._clientset.benchmarks.list(params={"page": -1})
+        benchmarks_page = self._clientset.benchmarks.list(
+            params={"worker_id": self._worker_id, "page": -1}
+        )
         for benchmark in benchmarks_page.items or []:
             if benchmark.state in _TERMINAL_BENCHMARK_STATES:
                 continue
