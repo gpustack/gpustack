@@ -236,6 +236,7 @@ class TestSyncModelRouteLb:
         async def fake_filter(
             namespace, ingress_name, istio_networking_api, present, route_name=None
         ):
+            write_order.append("filter")
             filter_names.append((ingress_name, route_name))
             envoy_filter_present.append(present)
 
@@ -244,11 +245,19 @@ class TestSyncModelRouteLb:
         monkeypatch.setattr(rec, "_ensure_envoy_filter", fake_filter)
 
         collector = RouteArtifactCollector()
+        # Shared with the fakes so an aborting pass leaves the partial
+        # order visible to the test, not the prior one.
+        self.write_order = []
+        self.flush_crs = []
+        write_order = self.write_order
+        flush_crs = self.flush_crs
 
-        # The restricted flush inside sync_model_route_lb now runs for a
-        # local collector too (the create-direction ordering); these
-        # tests assert the declarations, so the k8s write is stubbed.
+        # The restricted flush inside sync_model_route_lb runs for a
+        # local collector too (the ordering guarantee); these tests
+        # assert the declarations, so the k8s write is stubbed.
         async def fake_flush(self, cfg, extensions_api, only_cr=None):
+            write_order.append("flush")
+            flush_crs.append(only_cr)
             return None
 
         monkeypatch.setattr(RouteArtifactCollector, "flush", fake_flush)
@@ -263,6 +272,7 @@ class TestSyncModelRouteLb:
                 event_is_delete=delete,
             )
         )
+        self.write_order = list(write_order)
         self.filter_names = list(filter_names)
         return collector, envoy_filter_present
 
@@ -279,6 +289,10 @@ class TestSyncModelRouteLb:
         assert updates[0].rules[0].config["candidates"] == [{"cluster": "c"}]
         assert updates[0].create_base is None  # missing CR is not recreated
         assert filters == [True]
+        # The rule lands before the filter switches the route to
+        # cluster_header, restricted to the LB CR.
+        assert self.write_order == ["flush", "filter"]
+        assert self.flush_crs == [CONTEXT_CR_NAME]
 
     @pytest.mark.parametrize(
         "namespace,gateway_namespace,route_name",
@@ -338,6 +352,26 @@ class TestSyncModelRouteLb:
             monkeypatch, rendered=True, meta={"lb": {"enabled": False}}
         )
         assert self._updates(collector)[0].rules == []
+
+    def test_strip_flushes_the_rule_before_the_filter_delete(self, monkeypatch):
+        # The rewrite coverage comes down while the cluster_header patch
+        # is still in force: a route still serving while the teardown
+        # propagates answers the candidate-less window with the plugin's
+        # no-header 503 (retryable), never with the finisher's rewrite
+        # paired against Envoy's independent weighted roll (a wrong-model
+        # 404). Every strip shape takes the same order, restricted to the
+        # LB CR so other plugins' pending declarations stay untouched.
+        cases = [
+            dict(rendered=False),
+            dict(rendered=True, delete=True),
+            dict(rendered=True, meta={"lb": {"enabled": False}}),
+        ]
+        for kwargs in cases:
+            collector, filters = self._run(monkeypatch, **kwargs)
+            assert self._updates(collector)[0].rules == [], kwargs
+            assert filters == [False], kwargs
+            assert self.write_order == ["flush", "filter"], kwargs
+            assert self.flush_crs == [CONTEXT_CR_NAME], kwargs
 
     def test_declaration_preserves_mapper_rules(self, monkeypatch):
         # The mapper sync writes dual-attached fallback modelMapping
