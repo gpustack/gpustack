@@ -42,6 +42,25 @@ def issue(recipe=EXAMPLE, credit="Yes", fenced=True):
     ).replace("\n", "\r\n")
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_appended_translation_cannot_supply_consent_or_override_original(newline):
+    divider = (
+        "\n<!--This is a translation content dividing line, the content below is generated "
+        "by machine, please do not modify the content below-->\n---\n"
+    ).replace("\n", newline)
+    original = issue(credit="No")
+    translated = issue(credit="Yes").replace("Qwen3-8B", "Other")
+    assert submission.parse_submission(original + divider + translated) == (
+        submission.parse_submission(original)
+    )
+    with pytest.raises(submission.SubmissionError, match="consent"):
+        submission.parse_submission(
+            original.replace("[x]", "[ ]") + divider + translated
+        )
+    with pytest.raises(submission.SubmissionError, match="heading only once"):
+        submission.parse_submission(original + "\n---\n" + translated)
+
+
 def test_recipe_issue_defaults():
     assert FORM["type"] == "Enhancement"
     assert FORM["labels"] == ["recipe"]

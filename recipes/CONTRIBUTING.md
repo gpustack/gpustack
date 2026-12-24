@@ -23,7 +23,8 @@ with [uv](https://docs.astral.sh/uv/) and Make installed.
    and its author remain public.
 
 The template sets the **Enhancement** issue type and the `recipe` label.
-The bot checks consent and validates your export. For vLLM and SGLang it
+The bot reads the original submission and ignores any appended automatic
+translation. It checks consent and validates your export. For vLLM and SGLang it
 checks explicit parallelism against the declared GPUs per worker times the
 worker count. For P/D and E/P/D this applies to each engine replica. It then
 compares each configuration with published recipes, open community drafts
@@ -33,12 +34,16 @@ that still have a staging file, and earlier configurations in the same issue.
   duplicates from a mixed submission. New test
   results on an existing recipe are still useful to maintainers.
 - For other submissions, an AI reviewer compares structured launch details
-  such as hardware, topology and parallelism. It receives changed setting names
-  and up to 1,000 characters each from **Validation Results** and **Additional
-  Notes**. The bot skips placeholders, fenced blocks and lines with recognizable
-  credentials, addresses or local paths. Review the text yourself before posting.
-  Include key numbers in plain text. The bot does not send attachments or the
-  exported environment values. Excerpts stay out of the staged file.
+  such as hardware, topology and parallelism. New hardware or layout coverage
+  can qualify for a draft without benchmarks. For tuning, explain the workload
+  and include measurements to support performance claims. The reviewer compares
+  explicit settings without assuming engine defaults. It receives changed
+  setting names and up to 1,000 characters each from **Validation Results**
+  and **Additional Notes**. The bot skips placeholders, fenced blocks and
+  lines with recognizable credentials, addresses or local paths. Review the
+  text yourself before posting. Include key numbers in plain text. The bot
+  does not send attachments or exported environment values. Excerpts stay
+  out of the staged file.
 - The bot posts a short explanation on the issue. Reported results help
   maintainers assess a change and remain unverified until reproduced.
 - The bot may open a draft PR, ask for more details or defer to a maintainer.
@@ -68,8 +73,10 @@ The workflow uses the same `CI_GPUSTACK_CODEREVIEW_LLM_URL` and
 `CI_GPUSTACK_CODEREVIEW_LLM_THINKING` and
 `CI_GPUSTACK_CODEREVIEW_LLM_REASONING_EFFORT` when configured. If the service
 is unavailable, its answer is invalid or the bot cannot list pending PRs,
-the bot requests human review. An unreadable staging file skips only that
-PR. Check the workflow warnings for any drafts that need manual comparison.
+the bot requests human review. If only the explanation format is invalid,
+the bot keeps the decision and uses standard wording. An unreadable staging
+file skips only that PR. Check the workflow warnings for any drafts that need
+manual comparison.
 The bot creates the `recipe-approved` label the first time it holds a submission.
 
 ### Rerun a review by issue number

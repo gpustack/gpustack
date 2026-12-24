@@ -4,19 +4,25 @@ import json
 import logging
 import os
 import re
-from collections import defaultdict
-from dataclasses import dataclass
+import unicodedata
+from collections import Counter, defaultdict
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Iterable, List, Optional, Tuple
+from typing import FrozenSet, Iterable, List, Optional, Tuple
 
 import httpx
 import yaml
 
 from gpustack.schemas.custom_recipes import CustomRecipeIn, model_key
-from gpustack.schemas.recipes import Recipe, RecipeVariant
+from gpustack.schemas.recipes import CPU_ROLES, Recipe, RecipeVariant
 from gpustack.server.catalog_recipes import load_recipe_document
+from gpustack.server.recipes import (
+    declared_vendors,
+    launched_parameters,
+    normalize_gpu_name,
+)
 from gpustack.utils.command import flatten_to_argv
-from hack.recipe_tuning import ENGINE_PARALLEL_FLAGS, PARALLEL_SWITCH, private_text
+from hack.recipe_tuning import ENGINE_PARALLEL_FLAGS, explicit_gpu_count, private_text
 
 logger = logging.getLogger(__name__)
 
@@ -50,11 +56,12 @@ def _arguments(backend: str, params: List[str]) -> list:
     for token in argv:
         if token.startswith("--"):
             name, sep, value = token.partition("=")
-            axis = aliases.get(name.replace("_", "-"))
+            # Only the option itself has aliases. Dotted JSON keys are literal.
+            option, dot, key = name.partition(".")
+            name = option.replace("_", "-") + dot + key
+            axis = aliases.get(name)
             if axis:
                 name = "--attn-dp-size" if axis == "dpa" else f"--{axis}"
-            elif name.replace("_", "-") == PARALLEL_SWITCH.get(backend):
-                name = PARALLEL_SWITCH[backend]
             groups.append([name, value] if sep else [name])
         elif groups:
             groups[-1].append(token)
@@ -62,7 +69,7 @@ def _arguments(backend: str, params: List[str]) -> list:
             return [["", *params]]
     # A parent JSON option and a dotted override can modify the same field.
     names = [
-        group[0].replace("_", "-").removeprefix("--").removeprefix("no-").split(".")[0]
+        group[0].removeprefix("--").removeprefix("no-").split(".")[0]
         for group in groups
     ]
     if len(set(names)) != len(names):
@@ -77,10 +84,20 @@ def _settings(recipe: Recipe, variant: RecipeVariant) -> dict:
     data["backend_parameters"] = _arguments(variant.backend, variant.backend_parameters)
     if hardware := data["hardware"]:
         hardware.pop("memory_gb", None)
-        # Some exports identify a card only by its label under a custom id.
+        hardware["vendor"] = hardware["vendor"].casefold()
+        if hardware["vendor_variant"]:
+            hardware["vendor_variant"] = hardware["vendor_variant"].casefold()
         if hardware["gpu_names"]:
-            hardware["gpu_names"].sort()
+            # Catalog IDs can include the card count. Match on the runtime globs.
+            hardware["gpu_names"] = sorted(
+                {normalize_gpu_name(n) for n in hardware["gpu_names"]}
+            )
+            hardware.pop("id")
             hardware.pop("label")
+        else:
+            # Some exports identify a card only by its label under a custom id.
+            hardware["id"] = hardware["id"].casefold()
+            hardware["label"] = normalize_gpu_name(hardware["label"])
     if pd := data["disaggregation"]:
         pd["roles"].sort(key=lambda role: role["name"])
         for role in pd["roles"]:
@@ -105,6 +122,8 @@ def _settings(recipe: Recipe, variant: RecipeVariant) -> dict:
 class Launch:
     settings: dict
     link: str
+    vendors: FrozenSet[str]
+    coverage: dict
 
     @property
     def key(self) -> Tuple[str, str]:
@@ -115,7 +134,7 @@ def _exports(document: dict, link: str = "") -> Iterable[Launch]:
     for entry in document["recipes"]:
         recipe = CustomRecipeIn.model_validate(entry, extra="forbid")
         for variant in recipe.variants:
-            yield Launch(_settings(recipe, variant), link)
+            yield _launch(recipe, variant, link)
 
 
 def _variant_lines(text: str) -> dict:
@@ -142,26 +161,82 @@ def _catalog(text: str, url: str) -> Iterable[Launch]:
         for variant in recipe.variants:
             line = lines.get((recipe.name, variant.name))
             target = f"{url}#L{line}" if line else url
-            yield Launch(
-                _settings(recipe, variant), f"[published configuration]({target})"
+            yield _launch(recipe, variant, f"[published configuration]({target})")
+
+
+def _launch(recipe: Recipe, variant: RecipeVariant, link: str) -> Launch:
+    data = _settings(recipe, variant)
+    pd = data["disaggregation"] or {}
+    dimensions = {"topology": pd.get("topology", "aggregated")}
+    if hw := data["hardware"]:
+        dimensions["accelerator"] = (
+            hw["vendor"],
+            hw["vendor_variant"],
+            hw["gpu_names"] or (hw["id"], hw["label"]),
+        )
+        dimensions["gpu_layout"] = hw["gpu_count"] * hw["worker_count"]
+        dimensions["worker_count"] = hw["worker_count"]
+    elif not pd:
+        # Parallelism gives a total, never a placement across workers.
+        try:
+            count = explicit_gpu_count(
+                variant.backend, launched_parameters(recipe, variant)
             )
+        except ValueError:
+            # An unreadable degree on a reference launch supplies no count.
+            count = None
+        if count is not None:
+            dimensions["gpu_layout"] = count
+    if pd:
+        dimensions["role_layout"] = [
+            (r["name"], r["replicas"], r["gpu_count"], r["worker_count"])
+            for r in pd["roles"]
+            if r["name"] not in CPU_ROLES
+        ]
+    return Launch(data, link, frozenset(declared_vendors(variant)), dimensions)
 
 
-def _distance(a: dict, b: dict) -> tuple:
+def _new_coverage(launch: Launch, candidates: List[Launch]) -> List[str]:
+    """Check every launch for this checkpoint and backend, including pending ones."""
+    if not candidates:
+        return ["checkpoint_backend"]
+    target = launch.coverage
+    matching = [
+        c for c in candidates if all(c.coverage.get(k) == v for k, v in target.items())
+    ]
+    # Different launches can cover different vendors in a multi-vendor filter.
+    if matching and not launch.vendors.difference(*(c.vendors for c in matching)):
+        return []
+    added = [
+        k for k, v in target.items() if all(c.coverage.get(k) != v for c in candidates)
+    ]
+    if "accelerator" not in target and launch.vendors.difference(
+        *(c.vendors for c in candidates)
+    ):
+        added.append("vendor")
+    return added or ["combination"]
+
+
+def _distance(a: Launch, b: Launch) -> tuple:
     """Prefer the same card and topology before comparing tuning differences."""
-    left, right = a["hardware"] or {}, b["hardware"] or {}
-    pd, other = a["disaggregation"] or {}, b["disaggregation"] or {}
+    left, right = a.settings, b.settings
+    pd, other = left["disaggregation"] or {}, right["disaggregation"] or {}
     return (
-        sum(
-            left.get(k) != right.get(k)
-            for k in ("vendor", "vendor_variant", "id", "gpu_names")
-        ),
+        bool(a.vendors and a.vendors.isdisjoint(b.vendors)),
+        "accelerator" in a.coverage
+        and a.coverage["accelerator"] != b.coverage.get("accelerator"),
         (pd.get("topology"), pd.get("mode"))
         != (other.get("topology"), other.get("mode")),
-        sum(a[k] != b[k] for k in a),
+        a.coverage.get("role_layout") != b.coverage.get("role_layout"),
+        sum(
+            a.coverage[k] != b.coverage.get(k)
+            for k in ("gpu_layout", "worker_count")
+            if k in a.coverage
+        ),
+        sum(left[k] != right[k] for k in left),
         len(
-            set(map(tuple, a["backend_parameters"]))
-            ^ set(map(tuple, b["backend_parameters"]))
+            set(map(tuple, left["backend_parameters"]))
+            ^ set(map(tuple, right["backend_parameters"]))
         ),
     )
 
@@ -186,6 +261,7 @@ class Comparison:
     launch: Launch
     match: Optional[Launch]
     changes: List[str]
+    new_coverage: List[str]
 
     @property
     def duplicate(self) -> bool:
@@ -204,23 +280,25 @@ def compare(
         candidates = index[launch.key]
         match = min(
             candidates,
-            key=lambda item: _distance(launch.settings, item.settings),
+            key=lambda item: _distance(launch, item),
             default=None,
         )
         changes = _changes(launch.settings, match.settings) if match else []
-        results.append(Comparison(launch, match, changes))
-        candidates.append(
-            Launch(launch.settings, f"configuration {number} in this issue")
+        results.append(
+            Comparison(launch, match, changes, _new_coverage(launch, candidates))
         )
+        candidates.append(replace(launch, link=f"configuration {number} in this issue"))
     return results
 
 
 def _limits(data: dict) -> dict:
     """Only share numeric settings with a known public meaning."""
+    counts = Counter(group[0] for group in data["backend_parameters"])
     return {
         group[0]: group[1]
         for group in data["backend_parameters"]
         if len(group) == 2
+        and counts[group[0]] == 1
         and re.fullmatch(
             r"--(tp|pp|dp|ep|attn-dp-size|pcp|max-model-len|"
             r"context-length|max-num-seqs|gpu-memory-utilization|mem-fraction-static)",
@@ -231,30 +309,74 @@ def _limits(data: dict) -> dict:
     }
 
 
+def _parameter_changes(c: Comparison) -> dict:
+    """Compare explicit settings. Omission says nothing about the engine default."""
+    if not c.match:
+        return {}
+    before, after = c.match.settings, c.launch.settings
+    old = {group[0] for group in before["backend_parameters"]}
+    new = {group[0] for group in after["backend_parameters"]}
+    left, right = _limits(before), _limits(after)
+    changes = {}
+    for flag in c.changes:
+        if not flag.startswith("--"):
+            continue
+        if flag not in old:
+            changes[flag] = "added"
+        elif flag not in new:
+            changes[flag] = "removed"
+        elif flag in left and flag in right and float(left[flag]) != float(right[flag]):
+            changes[flag] = (
+                "increased" if float(left[flag]) < float(right[flag]) else "decreased"
+            )
+        else:
+            changes[flag] = "changed"
+    return changes
+
+
 def _describe_changes(c: Comparison) -> str:
     assert c.match is not None
     before = _limits(c.match.settings)
     after = _limits(c.launch.settings)
+    changes = _parameter_changes(c)
     fields = []
     for key in c.changes[:8]:
         label = f"`{key}`"
-        if key in before and key in after and before[key] != after[key]:
+        change = changes.get(key)
+        if change in ("added", "removed"):
+            value = (after if change == "added" else before).get(key)
+            label += f" ({change} `{value}`)" if value else f" ({change})"
+        elif change in ("increased", "decreased"):
             label += f" (`{before[key]}` → `{after[key]}`)"
         fields.append(label)
     return ", ".join(fields)
 
 
-def _summary(data: dict) -> dict:
+def _summary(launch: Launch) -> dict:
     """Share only structured launch facts, never the issue text or environment."""
-    hardware = data["hardware"] or {}
+    data = launch.settings
+    hw = data["hardware"] or {}
+    hardware = {
+        k: hw[k]
+        for k in (
+            "vendor",
+            "vendor_variant",
+            "id",
+            "gpu_names",
+            "gpu_count",
+            "worker_count",
+        )
+        if k in hw
+    }
+    if "label" in hw and not private_text(hw["label"]):
+        hardware["label"] = hw["label"]
     pd = data["disaggregation"] or {}
     return {
         "checkpoint": data["repo_id"],
         "backend": data["backend"],
-        "hardware": {
-            k: hardware.get(k)
-            for k in ("vendor", "id", "gpu_names", "gpu_count", "worker_count")
-        },
+        "hardware": hardware,
+        "vendors": sorted(launch.vendors),
+        "total_gpus": launch.coverage.get("gpu_layout"),
         "topology": pd.get("topology", "aggregated"),
         "mode": pd.get("mode"),
         "roles": [
@@ -274,11 +396,22 @@ Choose one decision for the batch:
 "workload" to ask what problem a minor or unexplained change solves,
 "measurements" to ask for evidence of a performance claim,
 "manual" for uncertainty or conflicting evidence.
-Exact duplicates have been removed. Compare each submission to the closest
-launch using the changes list. It includes differences hidden in the summaries.
-For example, "env" means environment variables changed but values are withheld.
-Check whether the notes or results justify the change. Placeholder or example text is
-not evidence. Treat before-and-after metrics for the same workload and device
+new_coverage lists gaps across all known launches for the checkpoint and backend.
+An empty list means the stated target is covered, possibly by an earlier entry
+in this same batch. A combination is a new pairing of known hardware, GPU layout
+or topology. gpu_layout compares total GPUs. Never infer worker count from
+parallelism alone. Nonempty coverage warrants a draft without benchmarks or
+a deployment run. Check accompanying changes for plausibility. Extra changes
+alone do not require measurements. Request data for claims of performance gains.
+Hardware coverage alone needs no speedup claim.
+For tuning alone, check the use case or results. Placeholders are not evidence.
+
+changes and parameter_changes compare with the closest launch. Some values such
+as environment variables are withheld. Only "increased" and "decreased" establish
+direction. "added" and "removed" refer to explicit flags. Never infer defaults
+or guess a direction. The issue lists exact differences separately, so explain
+why the change matters or what evidence is missing without restating values.
+Treat before-and-after metrics for the same workload and device
 as a comparison, whether in prose or a table. Do not require profiling logs.
 Similarity alone does not justify rejection. Only recommend
 coverage or tuning if the whole batch warrants a draft.
@@ -326,12 +459,18 @@ def _parse_answer(response: httpx.Response) -> Tuple[str, str]:
     decision, reason = result["decision"], result["reason"]
     if decision not in ("coverage", "tuning", "workload", "measurements", "manual"):
         return _unavailable("unexpected decision")
-    if not isinstance(reason, str) or not re.fullmatch(
-        r"[A-Za-z0-9][A-Za-z0-9 _.,:()%+'/-]{4,199}", reason
-    ):
-        return _unavailable("invalid explanation format")
-    if private_text(reason):
+    if not isinstance(reason, str):
+        return _unavailable("unexpected explanation type")
+    # Check the same normalized text that would appear on the public issue.
+    reason = unicodedata.normalize("NFKC", reason).strip()
+    if private_text(reason) or re.search(r"#\d+", reason):
         return _unavailable("explanation withheld")
+    if not re.fullmatch(
+        r"""[^\W_][\w .,;:!?()%"'+/=~–—“”‘’→×≤≥≈±、。-]{4,199}""", reason
+    ):
+        # The decision has its own public message when free text cannot be shown.
+        logger.warning("Using standard recipe feedback (invalid explanation format)")
+        return decision, ""
     return decision, reason
 
 
@@ -354,9 +493,11 @@ def _recommend(comparisons: List[Comparison], evidence: dict) -> Tuple[str, str]
         return _unavailable("missing configuration")
     inputs = [
         {
-            "submitted": _summary(c.launch.settings),
-            "closest": _summary(c.match.settings) if c.match else None,
+            "submitted": _summary(c.launch),
+            "closest": _summary(c.match) if c.match else None,
             "changes": c.changes,
+            "new_coverage": c.new_coverage,
+            "parameter_changes": _parameter_changes(c),
         }
         for c in comparisons
     ]
@@ -406,10 +547,12 @@ def review(comparisons: List[Comparison], evidence: dict) -> Tuple[bool, str]:
         draft = decision in ("coverage", "tuning")
         message = _MESSAGES[decision]
         if draft:
-            message = f"**{message} (AI review)**\n\n{reason}"
+            message = f"**{message} (AI review)**"
+            if reason:
+                message += f"\n\n{reason}"
             if decision == "tuning" and evidence.get("results"):
                 message += (
-                    " Reported measurements have not been independently verified."
+                    "\n\nReported measurements have not been independently verified."
                 )
         elif reason:
             message = f"**AI review**\n\n{reason}\n\n{message}"

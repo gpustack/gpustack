@@ -16,6 +16,11 @@ from gpustack.utils.recipes import encoder_parameters
 from gpustack.utils.redaction import redact_text
 from hack.recipe_tuning import explicit_gpu_count, private_text, setting_errors
 
+# Only the original submission can supply YAML, evidence, credit and consent.
+_TRANSLATION_DIVIDER = (
+    "\n<!--This is a translation content dividing line, the content below is generated "
+    "by machine, please do not modify the content below-->\n---\n"
+)
 _CONSENT = "I have reviewed the submission and agree to share it publicly for inclusion in GPUStack."
 _EXPORT = "Paste the complete file from **Recipes → Export YAML**, including `schema_version: 1` and a nonempty `recipes` list."
 _PRIVACY = "Remove credentials, internal addresses, private model references and local paths before sharing."
@@ -251,7 +256,8 @@ def parse_submission(body: str) -> dict:
     """Separate the export from optional evidence for the AI reviewer."""
     if not body or len(body) > 65536:
         raise SubmissionError("Submit a smaller selection of recipes.")
-    parts = re.split(r"^### (.+?)[ \t]*$", body.replace("\r\n", "\n"), flags=re.M)
+    original = body.replace("\r\n", "\n").partition(_TRANSLATION_DIVIDER)[0]
+    parts = re.split(r"^### (.+?)[ \t]*$", original, flags=re.M)
     sections = {key: value.strip() for key, value in zip(parts[1::2], parts[2::2])}
     if len(sections) != len(parts) // 2:
         raise SubmissionError("Keep each issue form heading only once.")
