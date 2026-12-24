@@ -1188,7 +1188,7 @@ async def test_auto_schedule_single_work_single_gpu(config):
 
         expect_msg = [
             """- The model requires approximately 75.23 GiB of VRAM.
-- With --mem-fraction-static=0.848, all GPUs combined need to provide at least 88.71 GiB of total VRAM and each GPU needs at least 84.8% of its total VRAM allocatable.
+- With --mem-fraction-static=0.848, all GPUs combined need to provide at least 88.71 GiB of allocatable VRAM and each GPU needs at least 84.8% of its total VRAM allocatable.
 - The current available GPU only has 24.23 GiB allocatable VRAM (100.00%)."""
         ]
         assert resource_fit_selector._messages == expect_msg
@@ -1211,7 +1211,7 @@ async def test_auto_schedule_single_work_single_gpu(config):
             [
                 '- The model requires approximately 26.99 GiB of VRAM.\n'
                 '- With --mem-fraction-static=0.772, all GPUs combined need to provide at '
-                'least 34.96 GiB of total VRAM and each GPU needs at least 77.2% of its total VRAM allocatable.\n'
+                'least 34.96 GiB of allocatable VRAM and each GPU needs at least 77.2% of its total VRAM allocatable.\n'
                 '- Total number of attention heads (25) must be divisible by tensor parallel size (4).'
             ],
         ),
@@ -1228,7 +1228,7 @@ async def test_auto_schedule_single_work_single_gpu(config):
             ),
             [
                 """- The model requires approximately 75.23 GiB of VRAM.
-- With --mem-fraction-static=0.772, all GPUs combined need to provide at least 97.45 GiB of total VRAM and each GPU needs at least 77.2% of its total VRAM allocatable.
+- With --mem-fraction-static=0.772, all GPUs combined need to provide at least 97.45 GiB of allocatable VRAM and each GPU needs at least 77.2% of its total VRAM allocatable.
 - The largest available worker has 63.97 GiB allocatable VRAM, 4/4 of GPUs meet the VRAM utilization ratio, providing 49.38 GiB of allocatable VRAM."""
             ],
         ),
@@ -1246,7 +1246,7 @@ async def test_auto_schedule_single_work_single_gpu(config):
             [
                 '- The model requires approximately 26.99 GiB of VRAM.\n'
                 '- With --mem-fraction-static=0.772, all GPUs combined need to provide at '
-                'least 34.96 GiB of total VRAM and each GPU needs at least 77.2% of its total VRAM allocatable.\n'
+                'least 34.96 GiB of allocatable VRAM and each GPU needs at least 77.2% of its total VRAM allocatable.\n'
                 '- Vocabulary size (10001) must be divisible by tensor parallel size (4).'
             ],
         ),
@@ -1428,7 +1428,7 @@ async def test_auto_schedule_multi_work_multi_gpu(config):
 
         expect_msg = [
             """- The model requires approximately 75.23 GiB of VRAM.
-- With --mem-fraction-static=0.772, all GPUs combined need to provide at least 97.45 GiB of total VRAM and each GPU needs at least 77.2% of its total VRAM allocatable.
+- With --mem-fraction-static=0.772, all GPUs combined need to provide at least 97.45 GiB of allocatable VRAM and each GPU needs at least 77.2% of its total VRAM allocatable.
 - The optimal combination ['host4080', 'host4080-1'] provides 49.38 GiB of allocatable VRAM.
 - Cannot find a suitable worker combination to run the model in distributed mode. If you are confident that the resources are sufficient, you may manually schedule the model by selecting the workers and GPUs."""
         ]
@@ -1839,7 +1839,7 @@ async def test_auto_schedule_extended_kv_cache_ram_ratio(config):
             ),
             [
                 """- The model requires approximately 75.23 GiB of VRAM.
-- With --mem-fraction-static=0.765, all GPUs combined need to provide at least 98.34 GiB of total VRAM and each GPU needs at least 76.5% of its total VRAM allocatable.
+- With --mem-fraction-static=0.765, all GPUs combined need to provide at least 98.34 GiB of allocatable VRAM and each GPU needs at least 76.5% of its total VRAM allocatable.
 - Manual GPU selection resulted in resource overcommit.
 - Selected GPUs have 31.98 GiB allocatable VRAM, 2/2 of GPUs meet the VRAM utilization ratio, providing 24.47 GiB of allocatable VRAM."""
             ],
@@ -1860,7 +1860,7 @@ async def test_auto_schedule_extended_kv_cache_ram_ratio(config):
             ),
             [
                 """- The model requires approximately 75.23 GiB of VRAM.
-- With --mem-fraction-static=0.749, all GPUs combined need to provide at least 100.44 GiB of total VRAM and each GPU needs at least 74.9% of its total VRAM allocatable.
+- With --mem-fraction-static=0.749, all GPUs combined need to provide at least 100.44 GiB of allocatable VRAM and each GPU needs at least 74.9% of its total VRAM allocatable.
 - Manual GPU selection resulted in resource overcommit.
 - Using worker host-4-4080 GPU indexes [0, 1] out of 4 selected devices.
 - Used GPUs provide 31.98 GiB allocatable VRAM, 2/2 of GPUs meet the VRAM utilization ratio, providing 23.96 GiB of allocatable VRAM."""
@@ -1987,7 +1987,7 @@ async def test_lora_vram_claim_in_output_schedule_msg(config):
     mf = max(resource_fit_selector._mem_fraction_static_by_gpu_type.values())
     expect_msg = [
         f"""- The model requires approximately {byte_to_gib(expected_vram)} GiB of VRAM.
-- With --mem-fraction-static={mf}, all GPUs combined need to provide at least {byte_to_gib(int(expected_vram / mf))} GiB of total VRAM and each GPU needs at least {round(mf * 100, 1):g}% of its total VRAM allocatable.
+- With --mem-fraction-static={mf}, all GPUs combined need to provide at least {byte_to_gib(int(expected_vram / mf))} GiB of allocatable VRAM and each GPU needs at least {round(mf * 100, 1):g}% of its total VRAM allocatable.
 - The largest available worker has 63.97 GiB allocatable VRAM, 4/4 of GPUs meet the VRAM utilization ratio, providing 49.38 GiB of allocatable VRAM."""
     ]
     assert resource_fit_selector._messages == expect_msg
