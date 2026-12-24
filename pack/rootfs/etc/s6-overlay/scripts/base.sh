@@ -180,6 +180,29 @@ function handleOptionalServiceExit() {
   fi
 }
 
+function handleRestartableServiceExit() {
+  # For services whose launcher exits cleanly when its child dies, treat any
+  # exit while s6 still wants the service up as a restartable failure. The
+  # gateway's pilot-agent exits 0 when Envoy terminates, so a clean exit there
+  # cannot be treated as an intentional stop. Exit 125 only during teardown so
+  # s6 stops the service instead of restarting it.
+  local service_name="$1"
+  local exit_code_service="$2"
+  local exit_code_signal="$3"
+
+  if [[ "$(_serviceWantedUp)" == "false" ]]; then
+    echo "[INFO] Service '${service_name}' stopped during shutdown." >&2
+    exit 125
+  fi
+
+  if [[ "${exit_code_service}" -eq 256 ]]; then
+    echo "[WARN] Service '${service_name}' exited by signal ${exit_code_signal}; restarting with s6." >&2
+  else
+    echo "[WARN] Service '${service_name}' exited with code ${exit_code_service}; restarting with s6." >&2
+  fi
+  exit 0
+}
+
 export GPUSTACK_RUN_DIR="${GPUSTACK_RUN_DIR:-/run/gpustack}"
 createDir "$GPUSTACK_RUN_DIR"
 

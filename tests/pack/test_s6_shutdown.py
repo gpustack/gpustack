@@ -273,3 +273,73 @@ def test_handle_optional_service_exit_during_shutdown(
     assert not halt_called
     assert expected_stderr in result.stderr
     assert "will be restarted" not in result.stderr
+
+
+@_UNIX_ONLY
+@pytest.mark.parametrize(
+    ("wanted_up", "exit_code", "exit_signal", "expected_returncode", "expected_stderr"),
+    [
+        (
+            "true",
+            0,
+            0,
+            0,
+            "[WARN] Service 'gateway' exited with code 0; restarting with s6.",
+        ),
+        (
+            "true",
+            1,
+            0,
+            0,
+            "[WARN] Service 'gateway' exited with code 1; restarting with s6.",
+        ),
+        (
+            "true",
+            256,
+            9,
+            0,
+            "[WARN] Service 'gateway' exited by signal 9; restarting with s6.",
+        ),
+        (
+            "false",
+            0,
+            0,
+            125,
+            "[INFO] Service 'gateway' stopped during shutdown.",
+        ),
+        (
+            "false",
+            256,
+            9,
+            125,
+            "[INFO] Service 'gateway' stopped during shutdown.",
+        ),
+    ],
+)
+def test_handle_restartable_service_exit(
+    tmp_path,
+    wanted_up,
+    exit_code,
+    exit_signal,
+    expected_returncode,
+    expected_stderr,
+):
+    result, recorded_exit_code, halt_called = _run_base_sh_handler(
+        tmp_path,
+        handler="handleRestartableServiceExit",
+        service="gateway",
+        exit_code=exit_code,
+        exit_signal=exit_signal,
+        wanted_up=wanted_up,
+    )
+
+    assert result.returncode == expected_returncode
+    assert recorded_exit_code == "0"
+    assert not halt_called
+    assert expected_stderr in result.stderr
+
+
+def test_gateway_finish_uses_restartable_exit_handler():
+    finish = (S6_RC_DIR / "gateway" / "finish").read_text(encoding="utf-8")
+    assert 'handleRestartableServiceExit "gateway"' in finish
+    assert "handleServiceExit" not in finish
