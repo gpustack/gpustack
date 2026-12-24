@@ -1,9 +1,13 @@
-"""MCP tool-call usage columns in the v2.4.0 bundle.
+"""MCP tool-call usage columns in their own revision.
 
 The columns land on the rollup and on both per-request tables (the archiver's
 bulk ``INSERT ... SELECT`` requires identical layouts), ``call_type`` is NOT
 NULL and defaults to ``model`` so every pre-existing row keeps reading as a
 model call, and the whole step replays without adding anything twice.
+
+The revision follows the v2.4.0 bundle rather than editing it: a database
+already stamped at ``b6e37a509d24`` must receive these columns from
+``alembic upgrade head``.
 """
 
 import importlib.util
@@ -12,6 +16,8 @@ from unittest.mock import MagicMock
 
 import pytest
 import sqlalchemy as sa
+from alembic import command
+from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
@@ -30,13 +36,13 @@ DETAIL_COLUMNS = (
 _path = (
     Path(__file__).resolve().parents[2]
     / "gpustack/migrations/versions"
-    / "2026_11_26_1000-b6e37a509d24_v2_4_0_database_changes.py"
+    / "2026_12_25_1000-abe1410b08e2_add_mcp_usage_columns.py"
 )
 
 
 def _load():
     assert _path.exists(), "The MCP usage columns require a migration"
-    spec = importlib.util.spec_from_file_location("v2_4_0_changes", _path)
+    spec = importlib.util.spec_from_file_location("mcp_usage_columns", _path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -47,15 +53,11 @@ def migration(monkeypatch):
     module = _load()
     op = MagicMock()
     monkeypatch.setattr(module, "op", op)
-    # Only the usage tables exist; the bundle's other steps add nothing to the
-    # call counts asserted below.
+    # Only the usage tables exist, so the step adds nothing else.
     monkeypatch.setattr(
         module, "table_exists", lambda name: name in ("model_usages", *TABLES)
     )
     monkeypatch.setattr(module, "column_exists", lambda *args: False)
-    monkeypatch.setattr(module, "index_exists", lambda *args: False)
-    monkeypatch.setattr(module, "_upgrade_mcp_server_tables", lambda: None)
-    monkeypatch.setattr(module, "_downgrade_mcp_server_tables", lambda: None)
     return module
 
 
@@ -64,6 +66,28 @@ def _added(migration):
     return [
         (call.args[0], call.args[1]) for call in migration.op.add_column.call_args_list
     ]
+
+
+def test_revision_follows_the_v24_bundle():
+    module = _load()
+
+    assert module.revision == "abe1410b08e2"
+    assert module.down_revision == "b6e37a509d24"
+
+
+def test_upgrade_and_downgrade_are_wired(migration, monkeypatch):
+    migration.upgrade()
+
+    assert migration.op.add_column.call_count == len(ROLLUP_COLUMNS) + 2 * len(
+        DETAIL_COLUMNS
+    )
+
+    monkeypatch.setattr(migration, "column_exists", lambda *args: True)
+    migration.downgrade()
+
+    assert migration.op.drop_column.call_count == len(ROLLUP_COLUMNS) + 2 * len(
+        DETAIL_COLUMNS
+    )
 
 
 def test_upgrade_adds_the_rollup_columns_once(migration):
@@ -179,3 +203,42 @@ def test_old_rows_read_as_model_calls_on_a_real_database():
 
     # Replaying must find the columns and do nothing rather than fail.
     run_upgrade()
+
+
+def test_a_database_stamped_at_the_v24_bundle_gets_the_columns(tmp_path):
+    """The regression this revision exists for: a development database already
+    stamped at ``b6e37a509d24`` must receive the columns from
+    ``alembic upgrade head``, not from a rerun of the bundle."""
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'dev.db'}")
+    metadata = sa.MetaData()
+    sa.Table("model_usages", metadata, sa.Column("id", sa.Integer, primary_key=True))
+    sa.Table(
+        "model_usage_details", metadata, sa.Column("id", sa.Integer, primary_key=True)
+    )
+    sa.Table(
+        "model_usage_details_archive",
+        metadata,
+        sa.Column("id", sa.Integer, primary_key=True),
+    )
+    metadata.create_all(engine)
+
+    config = Config()
+    config.set_main_option(
+        "script_location",
+        str(Path(__file__).resolve().parents[2] / "gpustack/migrations"),
+    )
+    config.set_main_option("sqlalchemy.url", str(engine.url))
+    config.set_main_option("path_separator", "os")
+    command.stamp(config, "b6e37a509d24")
+    command.upgrade(config, "head")
+
+    with engine.connect() as conn:
+        version = conn.execute(
+            sa.text("SELECT version_num FROM alembic_version")
+        ).scalar_one()
+        detail_columns = {
+            column["name"]
+            for column in sa.inspect(conn).get_columns("model_usage_details")
+        }
+    assert version == "abe1410b08e2"
+    assert set(DETAIL_COLUMNS) <= detail_columns
