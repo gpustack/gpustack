@@ -1,13 +1,18 @@
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 from functools import partial
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.exceptions import (
     HTTPException as APIHTTPException,
     AlreadyExistsException,
     BadRequestException,
+    ConflictException,
     InternalServerErrorException,
     InvalidException,
     NotFoundException,
@@ -27,6 +32,7 @@ from gpustack.schemas.clusters import (
     CloudCredentialsPublic,
     CloudCredentialUpdate,
     CloudCredential,
+    Cluster,
     ClusterProvider,
 )
 from gpustack.cloud_providers.common import factory
@@ -35,6 +41,69 @@ from gpustack.schemas.principals import platform_principal_id
 
 router = APIRouter()
 
+_LINKED_CLUSTER_PREVIEW_LIMIT = 5
+
+
+async def _query_referencing_clusters(
+    session: AsyncSession,
+    credential_id: int,
+) -> List[Tuple[int, str, Optional[int]]]:
+    """Fetch active clusters referencing ``credential_id``."""
+    stmt = (
+        select(
+            Cluster.id,
+            Cluster.name,
+            Cluster.owner_principal_id,
+        )
+        .where(
+            Cluster.credential_id == credential_id,
+            Cluster.deleted_at.is_(None),
+        )
+        .order_by(Cluster.name.asc(), Cluster.id.asc())
+    )
+    rows = (await session.exec(stmt)).all()
+    return [
+        (cluster_id, cluster_name, owner_principal_id)
+        for cluster_id, cluster_name, owner_principal_id in rows
+        if cluster_id is not None
+    ]
+
+
+def _credential_in_use_conflict(
+    credential: CloudCredential,
+    rows: List[Tuple[int, str, Optional[int]]],
+) -> ConflictException:
+    visible = [
+        (cluster_id, cluster_name)
+        for cluster_id, cluster_name, owner_principal_id in rows
+        if owner_principal_id == credential.owner_principal_id
+    ]
+    if not visible:
+        return ConflictException(
+            message=(
+                f"Cannot delete cloud credential '{credential.name}' because it is "
+                "currently in use by one or more clusters."
+            )
+        )
+    names = [cluster_name for _, cluster_name in visible]
+    shown = ", ".join(f"'{n}'" for n in names[:_LINKED_CLUSTER_PREVIEW_LIMIT])
+    extra = len(names) - _LINKED_CLUSTER_PREVIEW_LIMIT
+    if extra > 0:
+        shown = f"{shown} (and {extra} more)"
+    noun = "cluster" if len(names) == 1 else "clusters"
+    return ConflictException(
+        message=(
+            f"Cannot delete cloud credential '{credential.name}' because it is "
+            f"currently used by {noun}: {shown}."
+        ),
+        details={
+            "clusters": [
+                {"id": cluster_id, "name": cluster_name}
+                for cluster_id, cluster_name in visible
+            ]
+        },
+    )
+
 
 @router.get("", response_model=CloudCredentialsPublic)
 async def list(
@@ -42,14 +111,17 @@ async def list(
     params: CloudCredentialListParams = Depends(),
     name: str = None,
     search: str = None,
+    provider: Optional[ClusterProvider] = None,
 ):
     fuzzy_fields = {}
     if search:
         fuzzy_fields = {"name": search}
 
-    fields = {"deleted_at": None}
+    fields: Dict[str, Any] = {"deleted_at": None}
     if name:
-        fields = {"name": name}
+        fields["name"] = name
+    if provider is not None:
+        fields["provider"] = provider
 
     if params.watch:
         return StreamingResponse(
@@ -143,8 +215,19 @@ async def update(
                 message=f"Cloud credential {field} cannot be changed"
             )
 
+    # Preserve the stored secret when an edit leaves it blank or null.
+    update_source: Any = input
+    if "secret" in input.model_fields_set and (
+        input.secret is None or not input.secret.strip()
+    ):
+        update_source = {
+            key: getattr(input, key, None)
+            for key in input.model_fields_set
+            if key != "secret"
+        }
+
     try:
-        await CloudCredential.update(existing, session=session, source=input)
+        await CloudCredential.update(existing, session=session, source=update_source)
     except APIHTTPException:
         raise
     except Exception as e:
@@ -162,8 +245,15 @@ async def delete(session: SessionDep, ctx: TenantContextDep, id: int):
         raise NotFoundException(message=f"cloud credential {id} not found")
     assert_org_owned_writable(ctx, existing, resource_label="cloud credential")
 
+    referencing = await _query_referencing_clusters(session, existing.id)
+    if referencing:
+        raise _credential_in_use_conflict(existing, referencing)
+
     try:
         await existing.delete(session=session)
+    except IntegrityError:
+        referencing = await _query_referencing_clusters(session, existing.id)
+        raise _credential_in_use_conflict(existing, referencing)
     except Exception as e:
         raise InternalServerErrorException(
             message=f"Failed to delete cloud credential: {e}"
