@@ -595,17 +595,14 @@ _TOOLS = {
         _ResourceMetricsQuery,
     ),
     "inspect_request_trace": (
-        "Inspect one request trace by trace_id, request_id, or Request Tracing URL "
-        "to break down gateway, proxy, router, queue, prefill, and decode latency. "
-        "For a lookup result, pass its trace_id and entry_span_id, and set scope "
-        "to its observation_source.",
+        "Inspect latency and outcome by trace_id, request_id or trace_url. "
+        "For a list row, pass trace_id, entry_span_id and scope=observation_source.",
         _RequestTraceInspect,
     ),
     "lookup_request_traces": (
-        "Look up a model's request traces by exact request_id/trace_id or inspect "
-        "one recent page (max 10) filtered by instance_id or http_status (platform "
-        "and router only). Defaults to platform, trying router then engine on ID "
-        "misses without a scope or status filter. Inspect details for final outcome.",
+        "List up to 10 traces by instance_id or http_status (platform/router only). "
+        "Exact request or trace IDs try platform, router, then engine unless "
+        "scope or http_status is set.",
         _RequestTraceLookup,
     ),
     "get_model_metrics": (
