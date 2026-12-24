@@ -73,9 +73,10 @@ from gpustack.server.cache import (
     delete_cache_by_key,
     invalidate_cache_by_key_sync,
     locked_cached,
+    set_cache_by_key_sync,
 )
 from gpustack.mixins.active_record import register_post_commit_hook
-from gpustack.server.bus import Event
+from gpustack.server.bus import Event, EventType
 from gpustack.server.db import async_session
 from gpustack.server.cache_services import (
     report_cache_warnings,
@@ -121,30 +122,40 @@ class RouteTargetResolution(NamedTuple):
 
 class UserService:
 
-    def __init__(self, session: AsyncSession):
+    def __init__(self, session: Optional[AsyncSession] = None):
+        """Initialize with a session; ``session=None`` is only supported for
+        lazy-session cached reads via ``get_by_id``."""
         self.session = session
 
     @locked_cached()
     async def get_by_id(self, user_id: int) -> Optional[User]:
-        result = await User.one_by_id(
-            self.session,
-            user_id,
-            options=[selectinload(User.worker), selectinload(User.cluster)],
-        )
-        if result is None:
-            return None
-        if result.worker is not None:
-            # detach worker to avoid lazy loading
-            self.session.expunge(result.worker)
-        if result.cluster is not None:
-            # detach cluster too — the cached User outlives this session
-            # and tenant-context resolution reads cluster.id /
-            # cluster.owner_principal_id on later requests; an instance
-            # still tied to the closed session risks DetachedInstanceError
-            # if anything expires it.
-            self.session.expunge(result.cluster)
-        self.session.expunge(result)
-        return result
+        options = [selectinload(User.worker), selectinload(User.cluster)]
+        if self.session is not None:
+            result = await User.one_by_id(self.session, user_id, options=options)
+            if result is None:
+                return None
+            if result.worker is not None:
+                # detach worker to avoid lazy loading
+                self.session.expunge(result.worker)
+            if result.cluster is not None:
+                # detach cluster too — the cached User outlives this session
+                # and tenant-context resolution reads cluster.id /
+                # cluster.owner_principal_id on later requests; an instance
+                # still tied to the closed session risks DetachedInstanceError
+                # if anything expires it.
+                self.session.expunge(result.cluster)
+            self.session.expunge(result)
+            return result
+        async with async_session() as session:
+            result = await User.one_by_id(session, user_id, options=options)
+            if result is None:
+                return None
+            if result.worker is not None:
+                session.expunge(result.worker)
+            if result.cluster is not None:
+                session.expunge(result.cluster)
+            session.expunge(result)
+            return result
 
     @locked_cached()
     async def get_by_username(self, username: str) -> Optional[User]:
@@ -516,7 +527,9 @@ async def sync_user_group_memberships(
 
 
 class APIKeyService:
-    def __init__(self, session: AsyncSession):
+    def __init__(self, session: Optional[AsyncSession] = None):
+        """Initialize with a session; ``session=None`` is only supported for
+        lazy-session cached reads via ``get_by_access_key``."""
         self.session = session
 
     @locked_cached()
@@ -539,13 +552,19 @@ class APIKeyService:
         the first ``soft=True`` caller must not silently keep the credential
         alive on the one path that still answers when the gateway cannot.
         """
-        result = await ApiKey.one_by_fields(
-            self.session, {"access_key": access_key, "deleted_at": None}
-        )
-        if result is None:
-            return None
-        self.session.expunge(result)
-        return result
+        fields = {"access_key": access_key, "deleted_at": None}
+        if self.session is not None:
+            result = await ApiKey.one_by_fields(self.session, fields)
+            if result is None:
+                return None
+            self.session.expunge(result)
+            return result
+        async with async_session() as session:
+            result = await ApiKey.one_by_fields(session, fields)
+            if result is None:
+                return None
+            session.expunge(result)
+            return result
 
     async def get_by_user_id(self, user_id: int) -> List[ApiKey]:
         results = await ApiKey.all_by_field(self.session, "user_id", user_id)
@@ -660,10 +679,10 @@ class WorkerService:
         result = await self.session.exec(statement)
         return list(result.all())
 
-    # Short TTL bounds cross-instance staleness for high-frequency status and
-    # heartbeat writes that skip coordinator broadcast, while single-node hit
-    # rates remain unchanged because status flushes invalidate every 5s.
-    @locked_cached(ttl=15)
+    # 35s TTL exceeds the 30s status sync interval so write-through commits keep
+    # steady-state worker identity reads hot while bounding cross-instance HA
+    # staleness for high-frequency status flushes that skip coordinator broadcast.
+    @locked_cached(ttl=35)
     async def get_by_id(self, worker_id: int) -> Optional[Worker]:
         if self.session is not None:
             result = await Worker.one_by_id(self.session, worker_id)
@@ -768,9 +787,10 @@ class WorkerService:
         updated = await Worker.batch_update(self.session, workers)
 
         for w, old_key in zip(workers, old_keys):
-            await delete_cache_by_key(
-                self.get_by_id, w.id, sync_coordinator=sync_coordinator
-            )
+            if sync_coordinator:
+                await delete_cache_by_key(
+                    self.get_by_id, w.id, sync_coordinator=sync_coordinator
+                )
             await delete_cache_by_key(self.get_by_name, w.name, sync_coordinator=False)
 
             for cluster_id, name in {old_key, (w.cluster_id, w.name)}:
@@ -843,11 +863,25 @@ class WorkerService:
         return result
 
 
+_WORKER_COLUMN_KEYS = frozenset(col.key for col in Worker.__mapper__.column_attrs)
+
+
 def _invalidate_worker_cache_on_commit(event: Event) -> None:
-    if event.id is not None:
-        invalidate_cache_by_key_sync(
-            WorkerService.get_by_id, event.id, sync_coordinator=False
+    if event.id is None:
+        return
+    if (
+        event.type == EventType.UPDATED
+        and isinstance(event.data, Worker)
+        and event.data.deleted_at is None
+        and _WORKER_COLUMN_KEYS.issubset(event.data.__dict__)
+        and set_cache_by_key_sync(
+            WorkerService.get_by_id, event.id, value=event.data, ttl=35
         )
+    ):
+        return
+    invalidate_cache_by_key_sync(
+        WorkerService.get_by_id, event.id, sync_coordinator=False
+    )
 
 
 register_post_commit_hook("worker", _invalidate_worker_cache_on_commit)

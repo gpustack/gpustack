@@ -309,19 +309,39 @@ async def authenticate_request(
     try:
         server_config: Config = request.app.state.server_config
         if basic_credentials and is_system_user(basic_credentials.username):
+            try:
+                user = await authenticate_system_principal(
+                    server_config, basic_credentials
+                )
+            except HTTPException as e:
+                error = e
+            if session is None and not _has_authenticated_hooks(request):
+                return await _settle_authentication(request, None, user, api_key, error)
             # Same short-scoped session as the other branches: the
             # ``on_authenticated`` hooks run inside it and may query their
             # own tables without opening a second connection.
             async with _optional_session(session) as auth_session:
-                try:
-                    user = await authenticate_system_principal(
-                        server_config, basic_credentials
-                    )
-                except HTTPException as e:
-                    error = e
                 return await _settle_authentication(
                     request, auth_session, user, api_key, error
                 )
+        elif (
+            (bearer_token or x_api_key)
+            and not basic_credentials
+            and not cookie_token
+            and session is None
+            and not _has_authenticated_hooks(request)
+        ):
+            # API-key authentication hits in-memory caches on steady-state
+            # worker traffic; defer opening a DB session until a cache miss.
+            user, api_key, error = await _resolve_request_identity(
+                request,
+                None,
+                None,
+                None,
+                bearer_token,
+                x_api_key,
+            )
+            return await _settle_authentication(request, None, user, api_key, error)
         elif basic_credentials or cookie_token or bearer_token or x_api_key:
             # Scoped to just the auth lookup (not Depends(get_session)) so the
             # connection/transaction isn't held open for the lifetime of the
@@ -350,7 +370,7 @@ async def authenticate_request(
 
 async def _resolve_request_identity(
     request: Request,
-    session: AsyncSession,
+    session: Optional[AsyncSession],
     basic_credentials: Optional[HTTPBasicCredentials],
     cookie_token: Optional[str],
     bearer_token: Optional[HTTPAuthorizationCredentials],
@@ -387,7 +407,7 @@ async def _resolve_request_identity(
 
 async def _settle_authentication(
     request: Request,
-    session: AsyncSession,
+    session: Optional[AsyncSession],
     user: Optional[User],
     api_key: Optional[ApiKey],
     error: Optional[HTTPException],
@@ -412,7 +432,12 @@ async def _settle_authentication(
         # Credentials that resolved to nothing: the hooks observe the
         # same 401 the client is about to get.
         error = credentials_exception()
-    await _run_authenticated_hooks(request, session, error)
+    if _has_authenticated_hooks(request):
+        if session is None:
+            async with async_session() as hook_session:
+                await _run_authenticated_hooks(request, hook_session, error)
+        else:
+            await _run_authenticated_hooks(request, session, error)
     if error is not None:
         raise error
     return user
@@ -439,6 +464,19 @@ def is_policy_rejection(exc: BaseException) -> bool:
 def _get_plugin_contexts(request: Request) -> Optional[Dict[str, PluginContext]]:
     state = getattr(getattr(request, "app", None), "state", None)
     return getattr(state, "plugin_contexts", None)
+
+
+def _has_authenticated_hooks(request: Request) -> bool:
+    contexts = _get_plugin_contexts(request)
+    if not contexts:
+        return False
+    for ctx in contexts.values():
+        if ctx.plugin_cls is None or plugin_needs_instantiation(ctx.plugin_cls):
+            continue
+        hook = ctx.plugin_cls.on_authenticated
+        if getattr(hook, "__func__", None) is not _DEFAULT_ON_AUTHENTICATED:
+            return True
+    return False
 
 
 async def authorize_login(request: Request, session: AsyncSession, user: User) -> None:
@@ -807,7 +845,7 @@ async def _verify_secret_against_key(api_key: ApiKey, plaintexts: List[str]) -> 
 
 
 async def _get_api_token_candidates(
-    session: AsyncSession, access_key: str
+    session: Optional[AsyncSession], access_key: str
 ) -> List[ApiKey]:
     """An exact key owns its credential; legacy markers are independent candidates."""
     service = APIKeyService(session)
@@ -827,7 +865,7 @@ async def _get_api_token_candidates(
 
 
 async def get_user_from_api_token(
-    session: AsyncSession, token: str
+    session: Optional[AsyncSession], token: str
 ) -> Tuple[Optional[Principal], Optional[ApiKey]]:
     try:
         access_key, secret_key = get_key_pair(token)
@@ -841,7 +879,8 @@ async def get_user_from_api_token(
         # verify: the verify is deliberately expensive and CPU-bound, and
         # holding a connection idle across it starves the pool under load.
         # rollback() is safe -- this lookup is read-only.
-        await session.rollback()
+        if session is not None:
+            await session.rollback()
 
         for api_key in candidates:
             if api_key.expires_at is not None and api_key.expires_at <= datetime.now(

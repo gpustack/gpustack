@@ -573,3 +573,46 @@ async def test_cluster_post_commit_hook_invalidates_cached_cluster(monkeypatch):
         coordinator.publish.assert_awaited()
     finally:
         await global_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_worker_post_commit_hook_refreshes_or_evicts_cached_worker():
+    from datetime import datetime, timezone
+    from gpustack.schemas.workers import Worker, WorkerStateEnum, WorkerStatus
+    from gpustack.server.bus import Event, EventType
+    from gpustack.server.services import (
+        WorkerService,
+        _invalidate_worker_cache_on_commit,
+    )
+
+    await global_cache.clear()
+    try:
+        key = cache_module.build_cache_key(WorkerService.get_by_id, 42)
+        worker = Worker(
+            id=42,
+            name="w-42",
+            hostname="w-42",
+            ip="10.0.0.42",
+            ifname="eth0",
+            port=10150,
+            worker_uuid="uuid-42",
+            cluster_id=1,
+            state=WorkerStateEnum.READY,
+            status=WorkerStatus(),
+        )
+        # Full non-deleted UPDATED snapshot refreshes the in-memory cache.
+        _invalidate_worker_cache_on_commit(
+            Event(type=EventType.UPDATED, data=worker, id=42)
+        )
+        assert await global_cache.get(key) is worker
+
+        # Soft-delete or DELETE evicts the cached worker.
+        deleted_worker = worker.model_copy(
+            update={"deleted_at": datetime.now(timezone.utc)}
+        )
+        _invalidate_worker_cache_on_commit(
+            Event(type=EventType.UPDATED, data=deleted_worker, id=42)
+        )
+        assert await global_cache.get(key) is None
+    finally:
+        await global_cache.clear()

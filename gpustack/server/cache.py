@@ -75,8 +75,9 @@ def _handle_cache_invalidate(event: "Event") -> None:
 async def _local_delete_cache(key: str) -> None:
     """Delete cache locally without broadcasting (for remote events)."""
     logger.trace("Deleting cache entry (from remote)")
-    await cache.delete(key)
-    _cache_locks.pop(key, None)
+    if not _fast_delete_memory_cache_key(key):
+        await cache.delete(key)
+        _cache_locks.pop(key, None)
 
 
 async def _broadcast_invalidation(key: str) -> None:
@@ -161,8 +162,9 @@ async def delete_cache_by_key(
             raise ValueError("Either func or key must be provided")
         key = build_cache_key(func, *args, **kwargs)
     logger.trace("Deleting cache entry")
-    await cache.delete(key)
-    _cache_locks.pop(key, None)
+    if not _fast_delete_memory_cache_key(key):
+        await cache.delete(key)
+        _cache_locks.pop(key, None)
 
     # Broadcast to other instances via coordinator
     if sync_coordinator:
@@ -182,6 +184,55 @@ def _is_fast_memory_cache(target_cache: BaseCache) -> bool:
     )
 
 
+def _fast_delete_memory_cache_key(key: str) -> bool:
+    """Synchronously evict ``key`` from the default in-memory cache."""
+    if not _is_fast_memory_cache(cache):
+        return False
+    cache._cache.pop(key, None)
+    handler = cache._handlers.pop(key, None)
+    if handler is not None:
+        handler.cancel()
+    _cache_locks.pop(key, None)
+    return True
+
+
+def _expire_memory_cache_key(key: str) -> None:
+    """Timer callback matching ``SimpleMemoryCache`` TTL expiration."""
+    cache._cache.pop(key, None)
+    cache._handlers.pop(key, None)
+
+
+def set_cache_by_key_sync(
+    func=None, *args, value: Any, ttl: Optional[int] = None, **kwargs
+) -> bool:
+    """Synchronously update the default in-memory cache from ``after_commit``.
+
+    Returns True when the default ``SimpleMemoryCache`` was updated in place;
+    returns False for custom cache backends or when no event loop is running so
+    the caller can fall back to invalidation.
+    """
+    if not _is_fast_memory_cache(cache):
+        return False
+    key = kwargs.pop("_key", None)
+    if key is None:
+        if func is None:
+            raise ValueError("Either func or key must be provided")
+        key = build_cache_key(func, *args, **kwargs)
+    if ttl is None:
+        ttl = envs.SERVER_CACHE_TTL_SECONDS
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    handler = cache._handlers.pop(key, None)
+    if handler is not None:
+        handler.cancel()
+    cache._cache[key] = value
+    if ttl:
+        cache._handlers[key] = loop.call_later(ttl, _expire_memory_cache_key, key)
+    return True
+
+
 def invalidate_cache_by_key_sync(
     func=None, *args, sync_coordinator: bool = True, **kwargs
 ) -> None:
@@ -196,12 +247,7 @@ def invalidate_cache_by_key_sync(
         if func is None:
             raise ValueError("Either func or key must be provided")
         key = build_cache_key(func, *args, **kwargs)
-    if _is_fast_memory_cache(cache):
-        cache._cache.pop(key, None)
-        handler = cache._handlers.pop(key, None)
-        if handler is not None:
-            handler.cancel()
-        _cache_locks.pop(key, None)
+    if _fast_delete_memory_cache_key(key):
         if sync_coordinator and _coordinator is not None:
             _spawn_cache_task(_broadcast_invalidation(key))
         return

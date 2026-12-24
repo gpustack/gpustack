@@ -313,7 +313,7 @@ def get_key_pair(key: str) -> Tuple[str, str]:
 def parse_hyphen_uuid(value: str) -> Optional[str]:
     """A canonical hyphenated UUID, or None. The access-key position of a
     legacy worker token holds one."""
-    if not re.match(
+    if len(value) != 36 or not re.match(
         r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", value, re.I
     ):
         return None

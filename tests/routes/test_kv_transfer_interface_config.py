@@ -206,17 +206,22 @@ async def test_worker_get_reads_cluster_default_for_its_own_identity(monkeypatch
         scoped_cluster_owner_id=10,
     )
 
-    public = await workers.get_worker(user, ctx, worker.id)
+    import json
 
-    assert public.kv_transfer_ifname == "ens5f0"
-    assert public.cluster_kv_transfer_ifname == "mlx5_2:1"
+    resp = await workers.get_worker(user, ctx, worker.id)
+    public = json.loads(resp.body)
+
+    assert public["kv_transfer_ifname"] == "ens5f0"
+    assert public["cluster_kv_transfer_ifname"] == "mlx5_2:1"
     lookup_cluster.assert_awaited_once_with(worker.cluster_id)
 
     cluster.worker_config = _cluster_config("ib0")
-    public = await workers.get_worker(user, ctx, worker.id)
-    assert public.cluster_kv_transfer_ifname == "ib0"
+    resp = await workers.get_worker(user, ctx, worker.id)
+    public = json.loads(resp.body)
+    assert public["cluster_kv_transfer_ifname"] == "ib0"
 
     user.worker = _worker(id=2)
-    public = await workers.get_worker(user, ctx, worker.id)
-    assert public.cluster_kv_transfer_ifname is None
+    resp = await workers.get_worker(user, ctx, worker.id)
+    public = json.loads(resp.body)
+    assert public.get("cluster_kv_transfer_ifname") is None
     assert lookup_cluster.await_count == 2
