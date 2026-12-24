@@ -120,7 +120,7 @@ def _iter_param_pairs(parameters, *, tokenized=False):
 
 
 def find_parameter(
-    parameters: List[str], param_names: List[str], *, tokenized: bool = False
+    parameters: List[str], param_names: Sequence[str], *, tokenized: bool = False
 ) -> Optional[str]:
     """
     Return the value of the first parameter whose key (without leading dashes)
@@ -164,7 +164,7 @@ def find_last_parameter(
 
 
 def find_int_parameter(
-    parameters: List[str], param_names: List[str], *, tokenized: bool = False
+    parameters: List[str], param_names: Sequence[str], *, tokenized: bool = False
 ) -> Optional[int]:
     """
     Find specified integer parameter by name from the parameters.
@@ -180,7 +180,7 @@ def find_int_parameter(
 
 
 def find_last_int_parameter(
-    parameters: List[str], param_names: List[str], *, tokenized: bool = False
+    parameters: List[str], param_names: Sequence[str], *, tokenized: bool = False
 ) -> Optional[int]:
     """
     :func:`find_last_parameter` for an integer-valued key. ``None`` when the
@@ -199,7 +199,7 @@ def find_last_int_parameter(
 
 def find_bool_parameter(
     parameters: List[str],
-    param_names: List[str],
+    param_names: Sequence[str],
     *,
     last_wins: bool = False,
     tokenized: bool = False,
