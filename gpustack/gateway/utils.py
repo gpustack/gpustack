@@ -1463,19 +1463,39 @@ def provider_proxy_plugin_spec(
         # model GPUStack declares for this provider maps to itself, and any
         # other name is refused at the gateway instead of being forwarded for
         # the provider to reject with a 404 that names a model the caller never
-        # asked for. Assigned after the config dump so a provider config
-        # carrying these keys cannot override the gating. Raises when the
-        # provider declares a model named like the sentinel.
+        # asked for.
         #
         # A passthrough entry (``protocol: original``) is left alone: the
-        # plugin skips the whole body transform there, so neither the mapping
-        # nor the deny could ever fire, and an entry claiming a gate it does
-        # not run would misdescribe what the gateway does.
+        # plugin skips the whole body transform there, so neither a mapping nor
+        # a deny could ever fire, and whatever the provider config carries for
+        # those two keys stays as the operator wrote it. On every other entry
+        # the server owns them, so a config that carries its own mapping or
+        # sentinel cannot survive into the CR -- not even when the provider
+        # declares no model at all.
+        #
+        # One provider's refusal stays that provider's: the entries of every
+        # provider are rendered in this one pass, so a declared model that
+        # resolves to this provider's sentinel costs this provider its gate
+        # (back to forwarding undeclared names upstream) and leaves the rest
+        # of the catalogue reconciled.
         if default_config_data.get("protocol") != "original":
-            default_config_data["modelMapping"] = ai_proxy_provider_model_mapping(
-                [model.name for model in provider.models or []]
-            )
-            default_config_data["modelDenySentinel"] = ai_proxy_model_deny_sentinel
+            default_config_data.pop("modelMapping", None)
+            default_config_data.pop("modelDenySentinel", None)
+            sentinel = ai_proxy_model_deny_sentinel(provider.id)
+            try:
+                default_config_data["modelMapping"] = ai_proxy_provider_model_mapping(
+                    [model.name for model in provider.models or []],
+                    sentinel,
+                )
+                default_config_data["modelDenySentinel"] = sentinel
+            except ValueError as e:
+                logger.error(
+                    "Model provider %s: no ai-proxy model gating rendered, so "
+                    "a model this provider does not declare is forwarded "
+                    "upstream instead of being refused at the gateway: %s",
+                    provider.id,
+                    e,
+                )
         accessible_llm_model = next(
             (model.name for model in provider.models or [] if model.category == "llm"),
             None,
@@ -2834,20 +2854,52 @@ _ai_proxy_protocol_anthropic = "anthropic"
 
 # The wildcard key of an ai-proxy ``modelMapping``, and the two shapes the
 # plugin reads a key as besides an exact name: a ``k*`` prefix and a ``~``
-# regex. A generated mapping must never carry the latter two, because a
-# replacement under either can manufacture a value the entry never declared --
-# the deny sentinel most of all.
+# regex. A prefix rule is never generated -- it maps a whole family of names
+# to one value, which could manufacture a name the entry never declared, the
+# deny sentinel most of all. A regex rule is generated only in the anchored
+# ``~^<escaped name>$`` form that matches one name and replaces it with
+# itself, which is how a name the plugin could not read as an exact key is
+# still expressed exactly.
 ai_proxy_model_mapping_wildcard = "*"
 _ai_proxy_model_mapping_prefix_suffix = "*"
 _ai_proxy_model_mapping_regex_prefix = "~"
 
-# The name an external provider entry maps every undeclared model to, and the
-# value the plugin answers a local 404 for. Deliberately implausible as a real
-# model id, and the plugin compares the *mapped* name against it, so a client
-# can never reach it by asking for it. The writer refuses to render it at all
-# when the provider declares a model by that name (see
-# ``ai_proxy_provider_model_mapping``).
-ai_proxy_model_deny_sentinel = "__gpustack_model_not_found__"
+# The stem of the name an external provider entry maps every undeclared model
+# to, and the value the plugin answers a local 404 for. Deliberately
+# implausible as a real model id, and the plugin compares the *mapped* name
+# against it, so a client can never reach it by asking for it. Per provider
+# (see :func:`ai_proxy_model_deny_sentinel`) so that one provider's model list
+# can never collide with another provider's gate.
+ai_proxy_model_deny_sentinel_stem = "__gpustack_model_not_found"
+
+
+def ai_proxy_model_deny_sentinel(provider_id: int) -> str:
+    """The deny sentinel of one provider's entry.
+
+    Scoped by provider id: a single shared sentinel would make one provider
+    that declares a model by that name unusable for every other provider too,
+    because the entries are rendered in one pass. The id keeps the value
+    implausible as a real model id and keeps any collision confined to the
+    provider that declared it.
+    """
+    return f"{ai_proxy_model_deny_sentinel_stem}_{provider_id}__"
+
+
+def _ai_proxy_name_entry(name: str) -> Tuple[str, str]:
+    """The ``modelMapping`` entry that maps one served name to itself.
+
+    A name the plugin reads as a prefix (``k*``) or regex (``~``) rule cannot
+    be a plain key, so it is written as an anchored regex key that matches
+    that name and nothing else. ``$`` is doubled in the replacement because
+    the plugin expands it as a template (``re.ReplaceAllString``): an
+    unescaped one would drop or rewrite part of the name, and a crafted name
+    could then resolve to the deny sentinel.
+    """
+    if name.endswith(_ai_proxy_model_mapping_prefix_suffix) or name.startswith(
+        _ai_proxy_model_mapping_regex_prefix
+    ):
+        return f"~^{re.escape(name)}$", name.replace("$", "$$")
+    return name, name
 
 
 def _ai_proxy_identity_model_mapping(
@@ -2855,30 +2907,89 @@ def _ai_proxy_identity_model_mapping(
 ) -> Dict[str, str]:
     """Identity entries -- ``name -> name`` -- for the names an upstream serves.
 
-    Only names the plugin reads as an exact key survive: a name ending in
-    ``*`` or starting with ``~`` would also act as a prefix or regex rule for
-    every other name, and the wildcard slot belongs to the backstop the
-    callers add. Such a name is dropped with a warning; it then takes the
-    backstop like any other undeclared name.
+    Every name the plugin could read as a prefix or regex rule is expressed
+    exactly instead (see :func:`_ai_proxy_name_entry`), so a name an
+    administrator declared is never handed to the backstop. Two names are
+    skipped with a warning because no key can express them: an empty name is
+    not a requestable model id, and ``*`` is the wildcard slot itself, which
+    the plugin's exact lookup answers with the backstop before any rule is
+    consulted.
     """
     mapping: Dict[str, str] = {}
     for name in names:
         if not name:
-            continue
-        if (
-            name == ai_proxy_model_mapping_wildcard
-            or name.endswith(_ai_proxy_model_mapping_prefix_suffix)
-            or name.startswith(_ai_proxy_model_mapping_regex_prefix)
-        ):
             logger.warning(
-                "Model name %r cannot be an exact ai-proxy modelMapping key "
-                "(the plugin reads it as a wildcard, prefix or regex rule); "
-                "it falls back to the entry's wildcard mapping.",
+                "Skipping an empty model name while rendering the ai-proxy "
+                "modelMapping: it is not a requestable model id."
+            )
+            continue
+        if name == ai_proxy_model_mapping_wildcard:
+            logger.warning(
+                "Model name %r cannot be gated: it is the ai-proxy "
+                "modelMapping wildcard, which the entry's backstop answers, "
+                "so the entry skips it.",
                 name,
             )
             continue
-        mapping[name] = name
+        key, value = _ai_proxy_name_entry(name)
+        mapping[key] = value
     return mapping
+
+
+def _ai_proxy_regex_replacement_is_literal(value: str) -> bool:
+    """Whether the plugin would expand ``value`` as a replacement template.
+
+    The plugin calls ``re.ReplaceAllString(model, value)``, which expands
+    ``$name`` / ``${name}`` / ``$1`` and treats ``$$`` as a literal dollar.
+    """
+    index = 0
+    while index < len(value):
+        if value[index] == "$":
+            if index + 1 < len(value) and value[index + 1] == "$":
+                index += 2
+                continue
+            return False
+        index += 1
+    return True
+
+
+def _ai_proxy_resolved_names(mapping: Dict[str, str]) -> Dict[str, str]:
+    """The name each rendered entry resolves a request to, keyed by its key.
+
+    The exact branch returns the value as written; the regex branch expands it
+    as a replacement template, so ``$$`` collapses back to ``$``. Raises for
+    an entry shape the generators must never produce: a prefix rule, an
+    unanchored regex, or a regex whose replacement is not literal. Any of them
+    could resolve a request to a name the entry never declared -- the deny
+    sentinel above all.
+    """
+    resolved: Dict[str, str] = {}
+    for key, value in mapping.items():
+        if key == ai_proxy_model_mapping_wildcard:
+            continue
+        if key.endswith(_ai_proxy_model_mapping_prefix_suffix):
+            raise ValueError(
+                f"ai-proxy modelMapping key {key!r} is a prefix rule, which "
+                "can map a family of names onto a value the entry never "
+                "declared."
+            )
+        if key.startswith(_ai_proxy_model_mapping_regex_prefix):
+            if not (key.startswith("~^") and key.endswith("$")):
+                raise ValueError(
+                    f"ai-proxy modelMapping key {key!r} is not an anchored "
+                    "regex, so it can match names other than the one it "
+                    "declares."
+                )
+            if not _ai_proxy_regex_replacement_is_literal(value):
+                raise ValueError(
+                    f"ai-proxy modelMapping value {value!r} is expanded as a "
+                    "replacement template, so it can resolve to a name the "
+                    "entry never declared."
+                )
+            resolved[key] = value.replace("$$", "$")
+            continue
+        resolved[key] = value
+    return resolved
 
 
 def ai_proxy_deployment_model_mapping(
@@ -2901,13 +3012,14 @@ def ai_proxy_deployment_model_mapping(
     against its own UNSPECIFIED/100).
     """
     mapping = _ai_proxy_identity_model_mapping(served_names)
+    _ai_proxy_resolved_names(mapping)
     mapping[ai_proxy_model_mapping_wildcard] = base_model_name
     return mapping
 
 
 def ai_proxy_provider_model_mapping(
     declared_names: Iterable[str],
-    sentinel: str = ai_proxy_model_deny_sentinel,
+    sentinel: str,
 ) -> Dict[str, str]:
     """The ``modelMapping`` of an external provider's entry.
 
@@ -2915,24 +3027,26 @@ def ai_proxy_provider_model_mapping(
     name maps to ``sentinel``, which the plugin answers with a local 404
     naming the model the client asked for. Exact entries beat the wildcard in
     ai-proxy's lookup, so a declared model is never denied -- which is also
-    why a provider that declares a model literally named like the sentinel is
-    refused here rather than rendered: its exact entry would map the name to
-    itself and the deny check would then fire on it.
+    why a provider that declares a model literally named like its own
+    sentinel is refused here rather than rendered: its entry would map the
+    name to itself and the deny check would then fire on it.
+
+    Raises when a declared name resolves to this provider's sentinel, and for
+    an entry shape the generators must never produce (see
+    :func:`_ai_proxy_resolved_names`). The caller decides what one provider's
+    refusal costs, because the entries of every provider are rendered in one
+    pass.
     """
     declared = list(declared_names)
-    if sentinel in declared:
-        raise ValueError(
-            f"Model provider declares a model named {sentinel!r}, which is the "
-            "ai-proxy model deny sentinel; rename the model or the sentinel."
-        )
     mapping = _ai_proxy_identity_model_mapping(declared)
-    # Identity values are the declared names, and the sentinel was just shown
-    # not to be one; checked against the rendered entries anyway so a future
-    # entry shape that is not an identity cannot slip a colliding value in.
-    if sentinel in mapping or sentinel in mapping.values():
+    resolved = _ai_proxy_resolved_names(mapping)
+    # Every rendered entry resolves to the name it declares, and the sentinel
+    # must not be one of them: a declared model that resolved to the sentinel
+    # would be denied by the very entry that maps it to itself.
+    if sentinel in resolved.values() or sentinel in mapping:
         raise ValueError(
-            f"The ai-proxy model deny sentinel {sentinel!r} collides with a "
-            "rendered modelMapping entry."
+            f"A model resolves to {sentinel!r}, which is this provider's "
+            "ai-proxy model deny sentinel; rename the model."
         )
     mapping[ai_proxy_model_mapping_wildcard] = sentinel
     return mapping
@@ -3175,8 +3289,24 @@ def ai_proxy_model_provider_config(
     makes the name a function of the deployment the request was actually
     delivered to. Both omitted leaves the mapping off, which is what an entry
     that predates the mapping -- or one written before the deployment's names
-    were read -- carries.
+    were read -- carries. A mapping that cannot be rendered costs this
+    deployment its mapping and nothing else: the entry keeps the credential
+    and priority it exists for, and the failure is logged.
     """
+    model_mapping = None
+    if base_model_name:
+        try:
+            model_mapping = ai_proxy_deployment_model_mapping(
+                base_model_name, served_names or []
+            )
+        except ValueError as e:
+            logger.error(
+                "Deployment %s: no ai-proxy modelMapping rendered, so a name "
+                "the gateway rewrote for another deployment reaches this one "
+                "unchanged: %s",
+                id,
+                e,
+            )
     dumped = ai_proxy_types.AIProxyDefaultConfig(
         type=ModelProviderTypeEnum.OPENAI,
         id=id,
@@ -3188,11 +3318,7 @@ def ai_proxy_model_provider_config(
         ),
         engine=engine,
         requestPriorityTarget=request_priority_target,
-        modelMapping=(
-            ai_proxy_deployment_model_mapping(base_model_name, served_names or [])
-            if base_model_name
-            else None
-        ),
+        modelMapping=model_mapping,
         failover=ai_proxy_types.FailoverConfig(enabled=False),
         retryOnFailure=ai_proxy_types.EnableState(enabled=False),
         # ``exclude_unset`` keeps the nested configs down to the flags set here,

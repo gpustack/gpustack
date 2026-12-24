@@ -11,6 +11,7 @@ from gpustack.gateway.client.extensions_higress_io_v1_api import (
 )
 from gpustack.gateway.utils import (
     ModelAIProxyGroup,
+    _ai_proxy_resolved_names,
     ai_proxy_deployment_model_mapping,
     ai_proxy_diff_spec,
     ai_proxy_model_deny_sentinel,
@@ -1724,58 +1725,109 @@ def test_the_group_renders_its_served_names():
 
 
 def test_the_provider_mapping_denies_everything_undeclared():
-    mapping = ai_proxy_provider_model_mapping(["gpt-4o", "gpt-4o-mini"])
+    sentinel = ai_proxy_model_deny_sentinel(7)
+    mapping = ai_proxy_provider_model_mapping(["gpt-4o", "gpt-4o-mini"], sentinel)
 
     assert mapping == {
         "gpt-4o": "gpt-4o",
         "gpt-4o-mini": "gpt-4o-mini",
-        "*": ai_proxy_model_deny_sentinel,
+        "*": sentinel,
     }
-    # The default has to be implausible as a model id: a client that guessed
-    # it would otherwise be denied by name rather than by the mapping.
-    assert ai_proxy_model_deny_sentinel == "__gpustack_model_not_found__"
+
+
+def test_the_sentinel_is_per_provider():
+    # One shared value would let a single provider that declares a model by
+    # that name cost every other provider its entry, because the entries are
+    # rendered in one pass.
+    assert ai_proxy_model_deny_sentinel(7) != ai_proxy_model_deny_sentinel(8)
+    # Implausible as a real model id either way: a client that guessed it
+    # would be denied by name rather than by the mapping.
+    assert ai_proxy_model_deny_sentinel(7) == "__gpustack_model_not_found_7__"
 
 
 def test_a_provider_without_declared_models_denies_everything():
     # No route can target such a provider (a provider target's name must be
     # declared), so refusing every name is the closed answer, not a gap.
-    assert ai_proxy_provider_model_mapping([]) == {"*": ai_proxy_model_deny_sentinel}
+    sentinel = ai_proxy_model_deny_sentinel(7)
+    assert ai_proxy_provider_model_mapping([], sentinel) == {"*": sentinel}
 
 
 @pytest.mark.parametrize(
-    "sentinel, declared",
+    "declared",
     [
-        (ai_proxy_model_deny_sentinel, [ai_proxy_model_deny_sentinel]),
-        (ai_proxy_model_deny_sentinel, ["gpt-4o", ai_proxy_model_deny_sentinel]),
-        ("gpt-4o", ["gpt-4o"]),
+        [ai_proxy_model_deny_sentinel(7)],
+        ["gpt-4o", ai_proxy_model_deny_sentinel(7)],
     ],
 )
-def test_a_declared_model_named_like_the_sentinel_is_refused(sentinel, declared):
+def test_a_declared_model_that_resolves_to_the_sentinel_is_refused(declared):
     # Exact entries beat the wildcard, so such a model would map to itself and
     # the plugin would then deny it: a false 404 for a model the provider
     # declares. Refused at write time instead.
     with pytest.raises(ValueError):
-        ai_proxy_provider_model_mapping(declared, sentinel=sentinel)
+        ai_proxy_provider_model_mapping(declared, ai_proxy_model_deny_sentinel(7))
+
+
+def test_another_providers_sentinel_is_an_ordinary_name():
+    # The collision check is scoped to the provider's own sentinel, so the
+    # value that gates provider 8 is a plain declared name for provider 7.
+    mapping = ai_proxy_provider_model_mapping(
+        [ai_proxy_model_deny_sentinel(8)], ai_proxy_model_deny_sentinel(7)
+    )
+
+    assert mapping[ai_proxy_model_deny_sentinel(8)] == ai_proxy_model_deny_sentinel(8)
+
+
+@pytest.mark.parametrize("name", ["qwen*", "~qwen", "~qwen.*", "a$b*", "x*${y}"])
+def test_a_name_the_plugin_could_not_read_as_a_key_is_still_expressed(name):
+    # Dropping such a name would hand a model the administrator declared to
+    # the backstop -- a local 404 for a model that exists. The anchored regex
+    # form matches that name and nothing else, and maps it to itself.
+    for mapping, backstop in (
+        (ai_proxy_deployment_model_mapping("qwen3", ["qwen3", name]), "qwen3"),
+        (
+            ai_proxy_provider_model_mapping(
+                ["gpt-4o", name], ai_proxy_model_deny_sentinel(7)
+            ),
+            ai_proxy_model_deny_sentinel(7),
+        ),
+    ):
+        assert mapping["*"] == backstop
+        resolved = _ai_proxy_resolved_names(mapping)
+        # Every rendered entry resolves a request for the name it declares to
+        # that same name -- no key is a prefix rule, and every regex key is
+        # anchored with a literal replacement.
+        assert name in resolved.values()
+        assert all(not key.endswith("*") for key in resolved)
+
+
+def test_a_name_that_is_the_wildcard_itself_is_skipped():
+    # ``*`` is the backstop slot: the plugin's exact lookup answers it before
+    # any rule is consulted, so no key can express it. Skipped with a warning
+    # rather than failing the entry -- the rest of the mapping still gates.
+    for mapping in (
+        ai_proxy_deployment_model_mapping("qwen3", ["qwen3", "*"]),
+        ai_proxy_provider_model_mapping(
+            ["gpt-4o", "*"], ai_proxy_model_deny_sentinel(7)
+        ),
+    ):
+        assert "*" not in _ai_proxy_resolved_names(mapping)
+        assert "gpt-4o" in mapping.values() or "qwen3" in mapping.values()
 
 
 @pytest.mark.parametrize(
-    "names",
+    "mapping",
     [
-        ["qwen3", "qwen*"],
-        ["qwen3", "~qwen.*"],
-        ["qwen3", "*"],
-        ["qwen3", ""],
+        # A prefix rule maps a whole family of names onto one value.
+        {"qwen*": "qwen*", "*": "sentinel"},
+        # An unanchored regex matches names other than the one it declares.
+        {"~qwen": "qwen", "*": "sentinel"},
+        # A replacement the plugin expands as a template can resolve to a
+        # name the entry never declared.
+        {"~^qwen$": "qwen$1", "*": "sentinel"},
     ],
 )
-def test_no_prefix_or_regex_entry_is_ever_rendered(names):
-    # The plugin reads a key ending in ``*`` as a prefix rule and one starting
-    # with ``~`` as a regex, and a replacement under either can manufacture a
-    # name the entry never declared -- the deny sentinel above all.
-    for mapping in (
-        ai_proxy_deployment_model_mapping("qwen3", names),
-        ai_proxy_provider_model_mapping(names),
-    ):
-        keys = set(mapping) - {"*"}
-        assert all(not k.endswith("*") and not k.startswith("~") for k in keys)
-        # A dropped name still takes the backstop rather than vanishing.
-        assert mapping["*"] in ("qwen3", ai_proxy_model_deny_sentinel)
+def test_an_entry_shape_that_could_manufacture_a_name_is_refused(mapping):
+    # The generators never produce these; the check is what keeps a later
+    # change from shipping one that resolves a request to the deny sentinel.
+    with pytest.raises(ValueError):
+        _ai_proxy_resolved_names(mapping)
