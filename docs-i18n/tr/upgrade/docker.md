@@ -35,7 +35,7 @@ V0.7'den önceki kurulumlar için lütfen [geçiş kılavuzuna](../migration.md)
 ```bash
 docker pull gpustack/gpustack:latest  # or: docker pull gpustack/gpustack:vx.y.z
 
-docker stop --time 30 gpustack
+docker stop --time 60 gpustack
 docker rm gpustack
 
 docker run -d --name gpustack \
@@ -72,4 +72,4 @@ sudo docker compose -f docker-compose.server.yaml up -d
 
 !!! note
 
-    Docker Compose dağıtımlarında, gömülü servislerin düzgün şekilde kapanabilmesi için GPUStack sunucu servisinde `stop_grace_period: 30s` ayarını yapılandırın. Gömülü PostgreSQL kontrol noktalarının daha ağır olduğu daha büyük dağıtımlarda daha uzun bir bekleme süresi (`stop_grace_period` ve `docker stop --time` için) gerekebilir.
+    Docker Compose dağıtımlarında, gömülü servislerin düzgün şekilde kapanabilmesi için GPUStack sunucu servisinde `stop_grace_period: 60s` ayarını yapılandırın. Gömülü PostgreSQL kontrol noktalarının daha ağır olduğu daha büyük dağıtımlarda daha uzun bir bekleme süresi (`stop_grace_period` ve `docker stop --time` için) gerekebilir.

@@ -23,8 +23,10 @@ BASE_SH = REPO_ROOT / "pack" / "rootfs" / "etc" / "s6-overlay" / "scripts" / "ba
 DEFAULT_TIMEOUT_FINISH_MS = 5000
 MAX_TIMEOUT_KILL_MS = 20000
 PILOT_MAX_TIMEOUT_KILL_MS = 3000
-POSTGRES_MIN_TIMEOUT_KILL_MS = 60000
-POSTGRES_MAX_TIMEOUT_KILL_MS = 120000
+POSTGRES_MIN_TIMEOUT_KILL_MS = 45000
+POSTGRES_MAX_TIMEOUT_KILL_MS = 50000
+S6_KILL_GRACETIME_MS = 3000
+DOCUMENTED_DOCKER_STOP_GRACE_MS = 60000
 
 
 def _longrun_service_dirs() -> list[Path]:
@@ -99,10 +101,15 @@ def test_every_s6_longrun_defines_bounded_timeout_kill():
             )
 
     usage_ingest_kill = _read_positive_int(S6_RC_DIR / "usage-ingest" / "timeout-kill")
+    postgres_kill = _read_positive_int(S6_RC_DIR / "postgres" / "timeout-kill")
     assert isinstance(_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS, int)
     assert (
         _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS + _SHUTDOWN_BUDGET_SECONDS
     ) * 1000 < usage_ingest_kill
+    assert (
+        usage_ingest_kill + postgres_kill + S6_KILL_GRACETIME_MS
+        < DOCUMENTED_DOCKER_STOP_GRACE_MS
+    )
 
 
 def _run_base_sh_handler(
