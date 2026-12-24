@@ -11,7 +11,7 @@ GPUStack, harici MCP (Model Context Protocol) sunucularını kaydedebilir ve ağ
 1. `Models` - `MCP Servers` sayfasına gidin.
 2. `Add MCP Server` seçeneğine tıklayın.
 3. `Name` ve `Slug` alanlarını doldurun. Slug, `/mcp/default/` altındaki herkese açık URL segmenti haline gelir ve oluşturulduktan sonra değiştirilemez.
-4. Yukarı akış `Endpoint` adresini girin (yalnızca `http` veya `https`). `Transport` Streamable HTTP'tir: v1 yalnızca Streamable HTTP'i destekler, SSE desteklenmez. SSE aktarımıyla sunucu oluşturma, güncelleme veya test etme reddedilir.
+4. Yukarı akış `Endpoint` adresini girin (yalnızca `http` veya `https`). `Transport` Streamable HTTP'tir; v1'in desteklediği tek aktarımdır ve HTTP+SSE sunucusu kaydedilemez.
 5. Yukarı akış MCP yolu herkese açık yoldan farklı olduğunda isteğe bağlı `Upstream Path` ayarlayın.
 6. İsteğe bağlı olarak `Upstream Authentication` yapılandırın (bearer, basic veya özel başlıklar). Ağ geçidi bu kimlik bilgilerini her isteğe ekler.
 7. Kaydetmeden önce uç noktada `initialize` ve `tools/list` çalıştırmak için `Test Connection` seçeneğine tıklayın.
@@ -45,7 +45,7 @@ Yönetim (oluşturma, düzenleme, silme, erişim kontrolü) `Gateway` altındaki
 
 Ayrıntı sayfası, Claude, Codex ve Cursor için yapıştırmaya hazır yapılandırma sağlar. Her varyant bir yer tutucu API anahtarı kullanır; onu kendi GPUStack API anahtarınızla değiştirin. Yukarı akış kimlik bilgisi hiçbir zaman dahil edilmez, çünkü onu ağ geçidi ekler.
 
-v1 yalnızca Streamable HTTP'i desteklediği ve SSE desteklenmediği için her varyant Streamable HTTP'tir.
+Her varyant Streamable HTTP'tir; bu, v1'in desteklediği tek aktarımdır.
 
 ## Güvenlik Notları { #security-notes }
 

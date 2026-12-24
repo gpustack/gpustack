@@ -10,7 +10,6 @@ from gpustack.server import mcp_client
 from gpustack.server.mcp_client import (
     McpClientError,
     _refuse_address,
-    _SseReader,
     _tools_from_result,
     McpUpstreamAuth,
     validate_mcp_endpoint_url,
@@ -110,7 +109,7 @@ def test_tools_are_parsed_and_capped_by_the_caller():
     assert tools[1].input_schema == {"type": "object"}
 
 
-def test_an_sse_body_yields_the_last_message():
+def test_an_event_stream_body_yields_the_message_with_the_id():
     body = (
         b"event: message\n"
         b'data: {"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n'
@@ -121,12 +120,12 @@ def test_an_sse_body_yields_the_last_message():
     )
     # Position is not identity: the reply for id 1 is still the one for id 1
     # even when a later message sits after it.
-    assert mcp_client._sse_message_by_id(body, 1)["id"] == 1
-    assert mcp_client._sse_message_by_id(body, 2)["id"] == 2
+    assert mcp_client._event_stream_message_by_id(body, 1)["id"] == 1
+    assert mcp_client._event_stream_message_by_id(body, 2)["id"] == 2
 
 
-def test_a_garbage_sse_body_is_not_a_message():
-    assert mcp_client._sse_message_by_id(b"data: not-json\n\n", 1) is None
+def test_a_garbage_event_stream_body_is_not_a_message():
+    assert mcp_client._event_stream_message_by_id(b"data: not-json\n\n", 1) is None
 
 
 def test_an_rpc_error_is_surfaced():
@@ -180,41 +179,6 @@ def _fake_session(responses, max_bytes=1024):
     )
 
 
-class _FakeSseContent:
-    def __init__(self, lines):
-        self._lines = lines
-
-    def __aiter__(self):
-        return self._iterate()
-
-    async def _iterate(self):
-        for line in self._lines:
-            yield line
-
-
-class _FakeSseResponse:
-    def __init__(self, lines):
-        self.content = _FakeSseContent(lines)
-        self.closed = False
-
-    def close(self):
-        self.closed = True
-
-
-@pytest.mark.asyncio
-async def test_an_sse_stream_is_bounded_while_it_is_buffered():
-    """The byte cap is checked as lines arrive, not after the stream ends: the
-    limit exists to bound what this process buffers."""
-    response = _FakeSseResponse([b"data: " + b"x" * 20 + b"\n\n"] * 10)
-    reader = _SseReader(response, max_bytes=50)
-
-    with pytest.raises(McpClientError, match="exceeded 50 bytes"):
-        await reader.endpoint(1)
-
-    reader.close()
-    assert response.closed is True
-
-
 @pytest.mark.asyncio
 async def test_the_initialized_notification_is_bounded_and_does_not_redirect():
     notification_response = _FakeResponse(body=b"ignored")
@@ -253,7 +217,7 @@ async def test_the_initialized_notification_is_bounded_and_does_not_redirect():
 
 
 @pytest.mark.asyncio
-async def test_streamable_sse_replies_are_matched_by_id_across_pages():
+async def test_streamable_event_stream_replies_are_matched_by_id_across_pages():
     first_page = (
         b'data: {"jsonrpc":"2.0","id":3,"result":{"tools":[]}}\n\n'
         b'data: {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"first"}],'
@@ -306,7 +270,7 @@ async def test_the_whole_discovery_pass_is_bounded_by_one_deadline(monkeypatch):
 
     with pytest.raises(McpClientError, match="timed out"):
         await mcp_client._discover(
-            "https://mcp.example.com/mcp", "streamable_http", None, McpUpstreamAuth()
+            "https://mcp.example.com/mcp", None, McpUpstreamAuth()
         )
 
     assert asyncio.get_running_loop().time() - started < 0.5

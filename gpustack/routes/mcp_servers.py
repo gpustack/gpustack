@@ -664,20 +664,16 @@ def _client_configs(base_url: str, server: McpServer, path: str) -> Dict[str, st
     """Ready-to-paste configs for Claude, Codex and Cursor.
 
     The key is a placeholder in all three: the server never hands back a
-    credential, and the gateway adds the upstream one itself. Claude's config
-    distinguishes SSE from Streamable HTTP because the client does; Codex and
-    Cursor speak Streamable HTTP only, so an SSE server is not offered to
-    them.
+    credential, and the gateway adds the upstream one itself. Every variant is
+    Streamable HTTP, the only transport a registered server can have.
     """
     url = f"{base_url}{path}"
     name = server.slug
-    transport = server.transport.value
     key = "YOUR_GPUSTACK_API_KEY"
-    claude_type = "sse" if transport == "sse" else "http"
     claude = {
         "mcpServers": {
             name: {
-                "type": claude_type,
+                "type": "http",
                 "url": url,
                 "headers": {"Authorization": f"Bearer {key}"},
             }
@@ -696,11 +692,6 @@ def _client_configs(base_url: str, server: McpServer, path: str) -> Dict[str, st
             }
         }
     }
-    if transport == "sse":
-        # Codex and Cursor speak Streamable HTTP; an SSE-only server has no
-        # config to offer them, and an empty block says so explicitly.
-        codex = f"# {name} is an SSE MCP server; Codex supports Streamable HTTP only.\n"
-        cursor = {"mcpServers": {}}
     return {
         "claude": json.dumps(claude, indent=2),
         "codex": codex,

@@ -1,11 +1,11 @@
 """Control-plane client for external MCP servers.
 
 Only two things are needed from an upstream MCP server: ``initialize`` and
-``tools/list``, to show a user what a server offers. Both run over SSE or
-Streamable HTTP, the two transports v1 registers. Nothing here speaks to the
-gateway: the gateway forwards the caller's MCP traffic itself, and this
-module is the control plane talking to the upstream directly, with the
-credentials the platform stores.
+``tools/list``, to show a user what a server offers. Both run over Streamable
+HTTP, the transport v1 registers. Nothing here speaks to the gateway: the
+gateway forwards the caller's MCP traffic itself, and this module is the
+control plane talking to the upstream directly, with the credentials the
+platform stores.
 
 Every address comes from an operator, so the module treats it as untrusted
 input. :func:`validate_mcp_endpoint_url` refuses anything that is not
@@ -27,7 +27,7 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 from aiohttp.abc import AbstractResolver, ResolveResult
@@ -281,112 +281,11 @@ def _extract_result(message: Any, auth: Optional[McpUpstreamAuth] = None) -> Any
     return message.get("result")
 
 
-class _SseReader:
-    """Reads one SSE stream: the endpoint announcement and JSON-RPC replies."""
-
-    def __init__(self, response: aiohttp.ClientResponse, max_bytes: int):
-        self._response = response
-        self._max_bytes = max_bytes
-        self._endpoint: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-        self._pending: Dict[int, asyncio.Future] = {}
-        self._task = asyncio.create_task(self._read())
-
-    async def _read(self) -> None:
-        event: Optional[str] = None
-        data_lines: List[str] = []
-        received = 0
-        try:
-            async for raw in self._response.content:
-                received += len(raw)
-                if received > self._max_bytes:
-                    self._fail(
-                        McpClientError(
-                            f"upstream SSE stream exceeded {self._max_bytes} bytes"
-                        )
-                    )
-                    return
-                line = raw.decode("utf-8", "replace").rstrip("\r\n")
-                if not line:
-                    if data_lines:
-                        self._dispatch(event, "\n".join(data_lines))
-                    event, data_lines = None, []
-                    continue
-                if line.startswith(":"):
-                    continue
-                if line.startswith("event:"):
-                    event = line[len("event:") :].strip()
-                elif line.startswith("data:"):
-                    data_lines.append(line[len("data:") :].strip())
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            self._fail(McpClientError(f"upstream SSE stream failed: {e}"))
-        finally:
-            self._fail(McpClientError("upstream SSE stream closed"))
-
-    def _fail(self, error: Exception) -> None:
-        if not self._endpoint.done():
-            self._endpoint.set_exception(error)
-        for future in self._pending.values():
-            if not future.done():
-                future.set_exception(error)
-
-    def _dispatch(self, event: Optional[str], data: str) -> None:
-        if event == "endpoint":
-            if not self._endpoint.done():
-                self._endpoint.set_result(data)
-            return
-        try:
-            message = json.loads(data)
-        except ValueError:
-            return
-        if not isinstance(message, dict):
-            return
-        message_id = message.get("id")
-        if isinstance(message_id, int):
-            future = self._pending.get(message_id)
-            if future is not None and not future.done():
-                future.set_result(message)
-
-    async def endpoint(self, timeout: float) -> str:
-        try:
-            return await asyncio.wait_for(self._endpoint, timeout)
-        except asyncio.TimeoutError:
-            raise McpClientError(
-                "upstream did not announce its message endpoint"
-            ) from None
-
-    def expect(self, message_id: int) -> asyncio.Future:
-        future: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._pending[message_id] = future
-        return future
-
-    async def wait(self, future: asyncio.Future, timeout: float) -> Any:
-        try:
-            return await asyncio.wait_for(future, timeout)
-        except asyncio.TimeoutError:
-            raise McpClientError(
-                "timed out waiting for the upstream response"
-            ) from None
-        finally:
-            for message_id, pending in list(self._pending.items()):
-                if pending is future:
-                    self._pending.pop(message_id, None)
-
-    def close(self) -> None:
-        self._task.cancel()
-        self._response.close()
-
-
 def _apply_upstream_path(url: str, upstream_path: Optional[str]) -> str:
     if not upstream_path:
         return url
     parsed = urlsplit(url)
     return urlunsplit((parsed.scheme, parsed.netloc, upstream_path, parsed.query, ""))
-
-
-def _sse_url(endpoint_url: str, upstream_path: Optional[str]) -> str:
-    return _apply_upstream_path(endpoint_url, upstream_path or "/sse")
 
 
 def _streamable_url(endpoint_url: str, upstream_path: Optional[str]) -> str:
@@ -442,15 +341,15 @@ async def _post_json(
         if not body:
             return None, session_id
         if "text/event-stream" in content_type:
-            return _sse_message_by_id(body, payload["id"]), session_id
+            return _event_stream_message_by_id(body, payload["id"]), session_id
         try:
             return json.loads(body), session_id
         except ValueError as e:
             raise McpClientError(f"malformed upstream response: {e}") from e
 
 
-def _sse_messages(body: bytes) -> List[Any]:
-    """Every JSON-RPC message in an SSE body, in arrival order."""
+def _event_stream_messages(body: bytes) -> List[Any]:
+    """Every JSON-RPC message in an event-stream body, in arrival order."""
     messages: List[Any] = []
     data_lines: List[str] = []
     for raw in body.splitlines():
@@ -473,16 +372,17 @@ def _sse_messages(body: bytes) -> List[Any]:
     return [message for message in messages if isinstance(message, dict)]
 
 
-def _sse_message_by_id(body: bytes, message_id: int) -> Any:
+def _event_stream_message_by_id(body: bytes, message_id: int) -> Any:
     """The JSON-RPC message carrying ``message_id``, or None.
 
-    A Streamable HTTP server may answer a POST with a single SSE event. The
-    response is complete by the time it is read, but it can still carry more
-    than one message: a notification or log event may sit beside the reply, and
-    tools/list pages share the stream with initialize. Matching by id binds
-    each reply to the request it answers instead of to its position.
+    A Streamable HTTP server may answer a POST with a single event-stream
+    body. The response is complete by the time it is read, but it can still
+    carry more than one message: a notification or log event may sit beside
+    the reply, and tools/list pages share the stream with initialize. Matching
+    by id binds each reply to the request it answers instead of to its
+    position.
     """
-    for message in _sse_messages(body):
+    for message in _event_stream_messages(body):
         if message.get("id") == message_id:
             return message
     return None
@@ -611,90 +511,13 @@ async def _discover_streamable(
             if not body:
                 return None
             if "text/event-stream" in content_type:
-                return _sse_message_by_id(body, payload["id"])
+                return _event_stream_message_by_id(body, payload["id"])
             try:
                 return json.loads(body)
             except ValueError as e:
                 raise McpClientError(f"malformed upstream response: {e}") from e
 
     return await _list_tools(call, 2, max_tools, auth)
-
-
-async def _discover_sse(
-    session: "_Session",
-    sse_url: str,
-    auth: McpUpstreamAuth,
-    max_tools: int,
-) -> List[DiscoveredTool]:
-    headers = session._headers(auth)
-    headers["Accept"] = "text/event-stream"
-    timeout = session._timeout.total or envs.MCP_TOOLS_DISCOVER_TIMEOUT_SECONDS
-    async with session._session.get(
-        sse_url, headers=headers, allow_redirects=False
-    ) as response:
-        if response.status >= 400:
-            raise McpClientError(f"upstream answered {response.status}")
-        reader = _SseReader(response, session._max_bytes)
-        try:
-            post_url = urljoin(sse_url, await reader.endpoint(timeout))
-            validate_mcp_endpoint_url(post_url)
-            # A relative endpoint resolves against the SSE URL, so this is a
-            # same-origin redirect in all but name; an absolute one naming
-            # another host is not followed.
-            if urlsplit(post_url).netloc != urlsplit(sse_url).netloc:
-                raise McpClientError("upstream SSE endpoint is on a different host")
-
-            async def post(payload: Dict[str, Any]) -> None:
-                post_headers = session._headers(auth)
-                post_headers["Content-Type"] = "application/json"
-                post_headers["Accept"] = "application/json, text/event-stream"
-                async with session._session.post(
-                    post_url, json=payload, headers=post_headers, allow_redirects=False
-                ) as post_response:
-                    body = await _read_limited(post_response, session._max_bytes)
-                    if post_response.status >= 400:
-                        raise McpClientError(
-                            f"upstream answered {post_response.status}"
-                        )
-                    # A response may arrive inline rather than on the stream.
-                    if body:
-                        content_type = post_response.headers.get("Content-Type", "")
-                        inline = (
-                            _sse_message_by_id(body, payload["id"])
-                            if "text/event-stream" in content_type
-                            else _parse_json(body)
-                        )
-                        if (
-                            isinstance(inline, dict)
-                            and inline.get("id") == payload["id"]
-                        ):
-                            future = reader._pending.get(payload["id"])
-                            if future is not None and not future.done():
-                                future.set_result(inline)
-
-            async def call(payload: Dict[str, Any]) -> Any:
-                future = reader.expect(payload["id"])
-                await post(payload)
-                return await reader.wait(future, timeout)
-
-            message = await call(_initialize_payload(1))
-            result = _extract_result(message, auth)
-            negotiated = (
-                result.get("protocolVersion") if isinstance(result, dict) else None
-            )
-            if isinstance(negotiated, str) and negotiated:
-                session.protocol_version = negotiated
-            await post(_notification("notifications/initialized"))
-            return await _list_tools(call, 2, max_tools, auth)
-        finally:
-            reader.close()
-
-
-def _parse_json(body: bytes) -> Any:
-    try:
-        return json.loads(body)
-    except ValueError:
-        return None
 
 
 async def discover_tools(
@@ -722,7 +545,7 @@ async def discover_tools(
             cached = await _cache_get(key)
             if cached is not None:
                 return cached
-        result = await _discover(endpoint_url, transport, upstream_path, auth)
+        result = await _discover(endpoint_url, upstream_path, auth)
         if use_cache:
             _cache_set(key, result)
         return result
@@ -730,7 +553,6 @@ async def discover_tools(
 
 async def _discover(
     endpoint_url: str,
-    transport: str,
     upstream_path: Optional[str],
     auth: McpUpstreamAuth,
 ) -> McpDiscoveryResult:
@@ -744,17 +566,12 @@ async def _discover(
         # every tools/list page to a multiple of it.
         async with asyncio.timeout(timeout):
             async with _Session(endpoint_url, timeout, max_bytes) as session:
-                if transport == "sse":
-                    tools = await _discover_sse(
-                        session, _sse_url(endpoint_url, upstream_path), auth, max_tools
-                    )
-                else:
-                    tools = await _discover_streamable(
-                        session,
-                        _streamable_url(endpoint_url, upstream_path),
-                        auth,
-                        max_tools,
-                    )
+                tools = await _discover_streamable(
+                    session,
+                    _streamable_url(endpoint_url, upstream_path),
+                    auth,
+                    max_tools,
+                )
     except McpClientError:
         raise
     except asyncio.TimeoutError:

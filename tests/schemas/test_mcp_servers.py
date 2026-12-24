@@ -192,39 +192,24 @@ def test_public_view_keeps_the_slug():
     ],
     ids=["create", "update", "probe"],
 )
-@pytest.mark.parametrize("transport", ["sse", McpTransportEnum.SSE])
-def test_a_request_may_not_ask_for_sse(model, kwargs, transport):
-    """v1 registers Streamable HTTP servers only, so every request model that
-    carries a transport refuses SSE with a message that says what is left."""
+def test_a_request_may_not_ask_for_sse(model, kwargs):
+    """Streamable HTTP is the only transport, so the enum itself refuses
+    anything else: no request model has to check for it."""
     with pytest.raises(ValidationError) as raised:
         model(
             endpoint_url="https://mcp.example.com/mcp",
-            transport=transport,
+            transport="sse",
             **kwargs,
         )
 
-    assert "v1 only supports streamable_http" in str(raised.value)
+    assert "streamable_http" in str(raised.value)
 
 
-def test_a_stored_sse_row_still_loads():
-    """The enum keeps ``sse`` so a row that already names it stays readable;
-    only the request models refuse it."""
-    from gpustack.routes.mcp_servers import _to_public
-    from gpustack.schemas.mcp_servers import McpServer, McpServerStateEnum
-
-    now = datetime.now(timezone.utc)
-    server = McpServer(
-        id=7,
-        slug="docs",
+def test_the_transport_defaults_to_streamable_http():
+    server = McpServerCreate(
         name="docs",
+        slug="docs",
         endpoint_url="https://mcp.example.com/mcp",
-        transport=McpTransportEnum.SSE,
-        owner_principal_id=1,
-        state=McpServerStateEnum.READY,
-        created_at=now,
-        updated_at=now,
     )
 
-    public = _to_public(server, {1: "default"})
-
-    assert public.transport == McpTransportEnum.SSE
+    assert server.transport == McpTransportEnum.STREAMABLE_HTTP

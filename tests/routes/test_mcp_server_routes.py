@@ -6,6 +6,7 @@ carries the bound parameters, and the auth block is one of them. Every failure
  is a conflict the caller can act on and is reported as 409.
 """
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -314,9 +315,32 @@ def _validation_client():
     ids=["create", "update", "probe"],
 )
 def test_an_sse_request_is_refused_before_it_reaches_the_handler(method, path, body):
-    """v1 registers Streamable HTTP servers only. The refusal is a 422 that
-    names what is supported, not a generic enum error."""
+    """Streamable HTTP is the only transport, so a request naming another one
+    never reaches a handler: the enum turns it into a 422."""
     response = _validation_client().request(method, path, json=body)
 
     assert response.status_code == 422
-    assert "v1 only supports streamable_http" in response.json()["message"]
+    message = response.json()["message"]
+    assert "transport" in message
+    assert "streamable_http" in message
+
+
+def test_the_client_config_is_streamable_http_in_every_variant():
+    server = McpServer(
+        id=7,
+        slug="docs",
+        name="docs",
+        endpoint_url="https://mcp.example.com/mcp",
+        owner_principal_id=1,
+    )
+
+    configs = mcp_servers._client_configs(
+        "https://gpustack.example.com", server, "/mcp/default/docs"
+    )
+
+    url = "https://gpustack.example.com/mcp/default/docs"
+    claude = json.loads(configs["claude"])["mcpServers"]["docs"]
+    assert claude["type"] == "http"
+    assert claude["url"] == url
+    assert f'url = "{url}"' in configs["codex"]
+    assert json.loads(configs["cursor"])["mcpServers"]["docs"]["url"] == url
