@@ -438,6 +438,19 @@ class McpProbeResult(BaseModel):
     tools: List[McpToolInfo] = PydanticField(default_factory=list)
 
 
+class McpToolCallRequest(BaseModel):
+    name: str = PydanticField(min_length=1, max_length=255)
+    arguments: Optional[Dict[str, Any]] = None
+
+
+class McpToolCallResult(BaseModel):
+    # The JSON-RPC ``result`` object, passed through: its shape is the
+    # tool's (content blocks, structuredContent, ...), not ours to rewrap.
+    result: Dict[str, Any]
+    is_error: bool
+    duration_ms: int
+
+
 class McpClientConfig(BaseModel):
     """Ready-to-paste client configurations.
 

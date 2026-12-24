@@ -474,6 +474,18 @@ async def _discover_streamable(
     auth: McpUpstreamAuth,
     max_tools: int,
 ) -> List[DiscoveredTool]:
+    async with _streamable_rpc(session, url, auth) as call:
+        return await _list_tools(call, 2, max_tools, auth)
+
+
+@asynccontextmanager
+async def _streamable_rpc(session: "_Session", url: str, auth: McpUpstreamAuth):
+    """An initialized Streamable HTTP session yielding a ``call(payload)``.
+
+    Each use is a fresh ``initialize``: nothing is kept open between
+    requests, so one caller's tool call never rides a session another caller
+    opened.
+    """
     message, session_id = await _post_json(session, url, _initialize_payload(1), auth)
     result = _extract_result(message, auth)
     negotiated = result.get("protocolVersion") if isinstance(result, dict) else None
@@ -517,7 +529,7 @@ async def _discover_streamable(
             except ValueError as e:
                 raise McpClientError(f"malformed upstream response: {e}") from e
 
-    return await _list_tools(call, 2, max_tools, auth)
+    yield call
 
 
 async def discover_tools(
@@ -581,6 +593,51 @@ async def _discover(
     except aiohttp.ClientError as e:
         raise McpClientError(f"could not connect to the MCP server: {e}") from e
     return McpDiscoveryResult(tools=tools)
+
+
+# One tool call may legitimately take longer than a tools/list, so it gets
+# its own deadline rather than the discovery one.
+TOOL_CALL_TIMEOUT_SECONDS = 30
+
+
+async def call_tool(
+    endpoint_url: str,
+    transport: str,
+    upstream_path: Optional[str],
+    auth: McpUpstreamAuth,
+    tool_name: str,
+    arguments: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Run ``initialize`` + ``tools/call`` against an upstream MCP server.
+
+    Returns the JSON-RPC ``result`` object as-is; ``isError`` inside it is
+    the tool's own failure report and is left for the caller to interpret.
+    Never cached: a call has side effects upstream and must run every time.
+    """
+    params: Dict[str, Any] = {"name": tool_name}
+    if arguments is not None:
+        params["arguments"] = arguments
+    timeout = TOOL_CALL_TIMEOUT_SECONDS
+    max_bytes = envs.MCP_TOOLS_DISCOVER_MAX_RESPONSE_BYTES
+    try:
+        async with asyncio.timeout(timeout):
+            async with _Session(endpoint_url, timeout, max_bytes) as session:
+                async with _streamable_rpc(
+                    session, _streamable_url(endpoint_url, upstream_path), auth
+                ) as call:
+                    message = await call(_request(2, "tools/call", params))
+    except McpClientError:
+        raise
+    except asyncio.TimeoutError:
+        raise McpClientError(
+            f"timed out after {timeout}s calling the MCP tool"
+        ) from None
+    except aiohttp.ClientError as e:
+        raise McpClientError(f"could not connect to the MCP server: {e}") from e
+    result = _extract_result(message, auth)
+    if not isinstance(result, dict):
+        raise McpClientError("malformed tools/call response")
+    return result
 
 
 _cache: Dict[str, Tuple[float, McpDiscoveryResult]] = {}

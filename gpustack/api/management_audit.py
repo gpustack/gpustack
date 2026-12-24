@@ -4,7 +4,7 @@ import json
 import logging
 import re
 from contextlib import suppress
-from typing import Any, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence
 
 from fastapi import Request
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -102,8 +102,14 @@ class ManagementAudit:
         resource: Any = None,
         related_targets: Sequence[Any] = (),
         status_code: Optional[int] = None,
+        extra: Optional[Dict[str, Any]] = None,
     ) -> None:
-        """Write the outcome without affecting the business response."""
+        """Write the outcome without affecting the business response.
+
+        ``extra`` carries a few bounded scalar facts an action is about (a
+        tool name, a target count); callers never put request bodies or
+        credentials in it.
+        """
         if self._recorded:
             return
         self._recorded = True
@@ -126,6 +132,11 @@ class ManagementAudit:
             }
             if status_code is not None:
                 event["status_code"] = status_code
+            for key, value in (extra or {}).items():
+                if type(value) in (int, bool) or (
+                    isinstance(value, str) and len(value) <= 128
+                ):
+                    event[key] = value
             if self._target_revision is not None:
                 event["target_revision"] = self._target_revision
             if related_targets:

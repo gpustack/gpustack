@@ -1,5 +1,6 @@
 import json
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set
 
@@ -24,6 +25,7 @@ from gpustack.api.tenant import (
     require_org_role,
     tenant_list_conditions,
 )
+from gpustack.config.config import get_global_config
 from gpustack.schemas.common import PaginatedList
 from gpustack.schemas.mcp_servers import (
     McpAuthorizationList,
@@ -37,6 +39,8 @@ from gpustack.schemas.mcp_servers import (
     McpServerListParams,
     McpServerPrincipalLink,
     McpServerPublic,
+    McpToolCallRequest,
+    McpToolCallResult,
     McpServerStateEnum,
     McpServerUpdate,
     McpServersPublic,
@@ -60,6 +64,7 @@ from gpustack.server.mcp_client import (
     DiscoveredTool,
     McpClientError,
     McpUpstreamAuth,
+    call_tool,
     discover_tools,
 )
 
@@ -215,13 +220,27 @@ async def get_my_mcp_server(session: SessionDep, ctx: TenantContextDep, id: int)
     response_model=McpProbeResult,
     dependencies=_write_gate,
 )
-async def probe_mcp_server(input: McpProbeRequest):
+async def probe_mcp_server(
+    session: SessionDep,
+    ctx: TenantContextDep,
+    input: McpProbeRequest,
+    request: Request,
+):
     """Try ``initialize`` + ``tools/list`` against an unsaved endpoint.
 
     Uncached on purpose: this is the "test connection" button on a create
     form, and answering it from a 30-second-old cache would report a state
-    the operator just changed away from.
+    the operator just changed away from. Audited because it sends the
+    platform's stored credentials to an operator-supplied address; the event
+    records the actor and outcome, never the credentials or the URL.
     """
+    with ManagementAudit(ctx, "mcp_server.probe", request) as audit:
+        result = await _probe(input)
+        audit.record("success" if result.reachable else "failed", status_code=200)
+        return result
+
+
+async def _probe(input: McpProbeRequest) -> McpProbeResult:
     auth = McpUpstreamAuth(
         type=input.auth.type.value if input.auth else "none",
         token=input.auth.token if input.auth else None,
@@ -629,7 +648,7 @@ async def _record_discovery(
 
 @router.post("/{id}/tools/discover", response_model=McpToolsDiscoverResult)
 async def discover_mcp_server_tools(
-    session: SessionDep, ctx: TenantContextDep, id: int
+    session: SessionDep, ctx: TenantContextDep, id: int, request: Request
 ):
     """Fetch ``tools/list`` live from the upstream server.
 
@@ -637,27 +656,84 @@ async def discover_mcp_server_tools(
     a 30-second in-memory cache keeps a detail page from becoming a probe
     loop. A failed attempt is a 200 with ``state=unreachable`` so the page can
     show it inline with a retry, not an error toast over an empty panel.
+    Audited: it connects to the upstream with the platform's credentials.
     """
     server = await _readable_server(session, ctx, id)
-    try:
-        result = await discover_tools(
-            server.endpoint_url,
-            server.transport.value,
-            server.upstream_path,
-            _upstream_auth(server),
-        )
-    except McpClientError as e:
-        await _record_discovery(server, McpServerStateEnum.UNREACHABLE, str(e))
+    with ManagementAudit(ctx, "mcp_server.discover_tools", request, id) as audit:
+        audit.bind_owner(server)
+        try:
+            result = await discover_tools(
+                server.endpoint_url,
+                server.transport.value,
+                server.upstream_path,
+                _upstream_auth(server),
+            )
+        except McpClientError as e:
+            await _record_discovery(server, McpServerStateEnum.UNREACHABLE, str(e))
+            audit.record("failed", resource=server)
+            return McpToolsDiscoverResult(
+                tools=[],
+                state=McpServerStateEnum.UNREACHABLE,
+                state_message=str(e),
+            )
+        await _record_discovery(server, McpServerStateEnum.READY, None)
+        audit.record("success", resource=server)
         return McpToolsDiscoverResult(
-            tools=[],
-            state=McpServerStateEnum.UNREACHABLE,
-            state_message=str(e),
+            tools=[_tool_info(tool) for tool in result.tools],
+            state=McpServerStateEnum.READY,
         )
-    await _record_discovery(server, McpServerStateEnum.READY, None)
-    return McpToolsDiscoverResult(
-        tools=[_tool_info(tool) for tool in result.tools],
-        state=McpServerStateEnum.READY,
-    )
+
+
+@router.post("/{id}/tools/call", response_model=McpToolCallResult)
+async def call_mcp_server_tool(
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    input: McpToolCallRequest,
+    request: Request,
+):
+    """Invoke one tool on the upstream with the platform's stored credentials.
+
+    Open to anyone who may already call the server through the gateway (the
+    ``/my-mcp-servers`` predicate), since the test panel is the consumer's.
+    Every call is audited with the tool name and outcome; the arguments are
+    never written anywhere, not to the audit event and not to the log.
+    """
+    server = await _readable_server(session, ctx, id)
+    with ManagementAudit(ctx, "mcp_server.call_tool", request, id) as audit:
+        audit.bind_owner(server)
+        started = time.monotonic()
+        try:
+            result = await call_tool(
+                server.endpoint_url,
+                server.transport.value,
+                server.upstream_path,
+                _upstream_auth(server),
+                input.name,
+                input.arguments,
+            )
+        except McpClientError as e:
+            audit.record(
+                "failed",
+                resource=server,
+                extra={"tool_name": input.name, "duration_ms": _elapsed_ms(started)},
+            )
+            raise BadRequestException(message=str(e))
+        is_error = bool(result.get("isError"))
+        audit.record(
+            "failed" if is_error else "success",
+            resource=server,
+            extra={"tool_name": input.name, "duration_ms": _elapsed_ms(started)},
+        )
+        return McpToolCallResult(
+            result=result,
+            is_error=is_error,
+            duration_ms=_elapsed_ms(started),
+        )
+
+
+def _elapsed_ms(started: float) -> int:
+    return int((time.monotonic() - started) * 1000)
 
 
 def _client_configs(base_url: str, server: McpServer, path: str) -> Dict[str, str]:
@@ -706,7 +782,14 @@ async def get_mcp_server_client_config(
     server = await _readable_server(session, ctx, id)
     owner_names = await _owner_names(session, {server.owner_principal_id})
     path = f"/mcp/{owner_names.get(server.owner_principal_id, 'default')}/{server.slug}"
-    base_url = str(request.base_url).rstrip("/")
+    # Prefer the configured external URL: request.base_url reflects where the
+    # API call came from, which behind a reverse proxy or dev port is not the
+    # address clients should use.
+    cfg = get_global_config()
+    external_url = cfg.server_external_url if cfg else None
+    base_url = (
+        external_url.rstrip("/") if external_url else str(request.base_url).rstrip("/")
+    )
     configs = _client_configs(base_url, server, path)
     return McpClientConfig(path=path, **configs)
 

@@ -9,6 +9,8 @@ the EXISTS subquery are exercised rather than mocked.
 
 from __future__ import annotations
 
+import json
+import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -40,6 +42,7 @@ from gpustack.schemas.principals import (
     platform_principal_id,
 )
 from gpustack.server.db import get_session
+from gpustack.server.mcp_client import McpClientError
 
 ORG_A_ID = 101
 ORG_B_ID = 202
@@ -402,6 +405,36 @@ async def test_management_reads_and_consumption_detail(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "external_url,expected_base",
+    [
+        ("https://mcp.example.io/", "https://mcp.example.io"),
+        (None, "http://server"),
+    ],
+    ids=["configured-external-url-wins", "falls-back-to-request"],
+)
+async def test_client_config_base_url_prefers_server_external_url(
+    app, session, monkeypatch, external_url, expected_base
+):
+    server = await _add(session, _server("clientcfg", AccessPolicyEnum.AUTHED))
+    monkeypatch.setattr(
+        mcp_servers,
+        "get_global_config",
+        lambda: SimpleNamespace(server_external_url=external_url),
+    )
+
+    async with _client(app, session, _owner_ctx()) as client:
+        config = await client.get(f"/mcp-servers/{server.id}/client-config")
+
+    assert config.status_code == 200
+    assert config.json()["path"] == "/mcp/org-a/clientcfg"
+    claude = json.loads(config.json()["claude"])
+    assert claude["mcpServers"]["clientcfg"]["url"] == (
+        f"{expected_base}/mcp/org-a/clientcfg"
+    )
+
+
+@pytest.mark.asyncio
 async def test_a_denied_management_read_has_the_unknown_id_shape(app, session):
     hidden = await _add(session, _server("hidden", AccessPolicyEnum.ALLOWED_PRINCIPALS))
 
@@ -439,3 +472,122 @@ async def test_a_disabled_server_is_hidden_from_members_but_not_managers(
         assert (
             await client.get(f"/mcp-servers/{disabled.id}/client-config")
         ).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ctx_factory,status",
+    [
+        (_member_ctx, 404),
+        (_outsider_ctx, 404),
+        (_owner_ctx, 200),
+        (_admin_all_ctx, 200),
+    ],
+    ids=["member-without-grant", "outsider", "owner", "admin"],
+)
+async def test_tool_call_follows_the_consumption_predicate(
+    app, session, monkeypatch, ctx_factory, status
+):
+    server = await _add(session, _server("hidden", AccessPolicyEnum.ALLOWED_PRINCIPALS))
+    call = AsyncMock(return_value={"content": [{"type": "text", "text": "ok"}]})
+    monkeypatch.setattr(mcp_servers, "call_tool", call)
+
+    async with _client(app, session, ctx_factory()) as client:
+        response = await client.post(
+            f"/mcp-servers/{server.id}/tools/call",
+            json={"name": "lookup", "arguments": {"query": "fixture-arg"}},
+        )
+
+    assert response.status_code == status
+    if status == 200:
+        call.assert_awaited_once()
+        assert call.await_args.args[4] == "lookup"
+        assert call.await_args.args[5] == {"query": "fixture-arg"}
+        body = response.json()
+        assert body["result"] == {"content": [{"type": "text", "text": "ok"}]}
+        assert body["is_error"] is False
+    else:
+        call.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_tool_call_audits_the_tool_name_and_outcome_not_the_arguments(
+    app, session, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO, logger="gpustack.api.management_audit")
+    server = await _add(
+        session, _server("granted", AccessPolicyEnum.ALLOWED_PRINCIPALS)
+    )
+    await _grant(session, server.id, MEMBER_ID)
+    call = AsyncMock(return_value={"content": [], "isError": True})
+    monkeypatch.setattr(mcp_servers, "call_tool", call)
+
+    async with _client(app, session, _member_ctx()) as client:
+        ok = await client.post(
+            f"/mcp-servers/{server.id}/tools/call",
+            json={"name": "lookup", "arguments": {"query": "fixture-arg"}},
+        )
+
+    assert ok.status_code == 200
+    assert ok.json()["is_error"] is True
+    event = json.loads(caplog.records[-1].getMessage())
+    assert event["action"] == "mcp_server.call_tool"
+    assert event["tool_name"] == "lookup"
+    assert event["result"] == "failed"
+    assert "fixture-arg" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_connection_failure_is_a_400(app, session, monkeypatch):
+    server = await _add(
+        session, _server("granted", AccessPolicyEnum.ALLOWED_PRINCIPALS)
+    )
+    await _grant(session, server.id, MEMBER_ID)
+    monkeypatch.setattr(
+        mcp_servers,
+        "call_tool",
+        AsyncMock(side_effect=McpClientError("could not connect")),
+    )
+
+    async with _client(app, session, _member_ctx()) as client:
+        response = await client.post(
+            f"/mcp-servers/{server.id}/tools/call", json={"name": "lookup"}
+        )
+
+    assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_probe_and_discover_are_audited(app, session, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="gpustack.api.management_audit")
+    server = await _add(
+        session, _server("granted", AccessPolicyEnum.ALLOWED_PRINCIPALS)
+    )
+    await _grant(session, server.id, MEMBER_ID)
+    monkeypatch.setattr(
+        mcp_servers,
+        "discover_tools",
+        AsyncMock(return_value=SimpleNamespace(tools=[])),
+    )
+    monkeypatch.setattr(mcp_servers, "_record_discovery", AsyncMock())
+
+    async with _client(app, session, _member_ctx()) as client:
+        discover = await client.post(f"/mcp-servers/{server.id}/tools/discover")
+    async with _client(app, session, _owner_ctx()) as client:
+        probe = await client.post(
+            "/mcp-servers/probe",
+            json={"endpoint_url": "https://mcp.example.com/mcp"},
+        )
+
+    assert discover.status_code == probe.status_code == 200
+    actions = [
+        json.loads(record.getMessage())["action"]
+        for record in caplog.records
+        if record.name == "gpustack.api.management_audit"
+    ]
+    assert actions == ["mcp_server.discover_tools", "mcp_server.probe"]
+    for record in caplog.records:
+        if record.name == "gpustack.api.management_audit":
+            event = json.loads(record.getMessage())
+            assert event["result"] == "success"
+    assert "mcp.example.com" not in caplog.text
