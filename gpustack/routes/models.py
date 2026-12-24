@@ -965,9 +965,9 @@ def _validate_sglang_smg_policy(
     from gpustack.validation.pd.common import validation_role_model
 
     try:
-        validate_sglang_smg_policy(model, backend_family=backend_family)
         if stopping_only:
             return
+        validate_sglang_smg_policy(model, backend_family=backend_family)
         for role in model.roles or [None]:
             if role and role_takes_no_accelerator(model, role.name):
                 continue

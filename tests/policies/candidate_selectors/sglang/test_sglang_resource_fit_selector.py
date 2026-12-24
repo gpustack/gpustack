@@ -656,6 +656,47 @@ def manual_sglang_metadata(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options,mode,accepted",
+    [
+        (["--dp-size=2"], "strict", False),
+        (["--tp-size=2", "--dp-size=2"], "strict", False),
+        (["--tp-size=2", "--dp-size=2"], "warn", True),
+        (["--tp-size=2", "--dp-size=2", "--nnodes=2"], "warn", True),
+        (["--tp-size=2", "--attn-dp-size=2"], "strict", True),
+    ],
+)
+async def test_sglang_native_dp_checks_allocated_workers(
+    config, manual_sglang_metadata, options, mode, accepted
+):
+    workers = [linux_nvidia_5_a100_80gx2(), linux_nvidia_6_a100_80gx2()]
+    width = 2 if "--tp-size=2" in options and "--dp-size=2" in options else 1
+    model = new_model(
+        1,
+        "sg",
+        huggingface_repo_id="org/sg",
+        backend=BackendEnum.SGLANG,
+        backend_version="1.0.0",
+        scheduler_validation=mode,
+        backend_parameters=options,
+        gpu_selector=GPUSelector(
+            gpu_ids=[f"{w.name}:cuda:{i}" for w in workers for i in range(width)]
+        ),
+    )
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([]), managed_sglang=True
+    )
+    candidates = await selector.select_candidates(workers)
+    assert bool(candidates) == accepted
+    messages = (
+        candidates[0].validation_warnings if candidates else selector.get_messages()
+    )
+    assert any("--attn-dp-size" in m for m in messages) == ("--dp-size=2" in options)
+    if mode == "warn":
+        assert len(messages) == 1
+
+
+@pytest.mark.asyncio
 async def test_manual_schedule_to_2_worker_4_gpu_select_main_with_most_gpus(
     config,
     manual_sglang_metadata,

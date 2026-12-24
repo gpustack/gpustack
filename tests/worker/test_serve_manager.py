@@ -5695,6 +5695,41 @@ def test_component_health_checks_engine_actual_dp_and_full_smg_discovery(
     }
 
 
+@pytest.mark.parametrize('status', [200, 503, 302])
+@pytest.mark.parametrize('dp_size', [2, 1])
+def test_native_smg_uses_status_only_readyz_and_checks_engine_ranks(
+    component_health, status, dp_size
+):
+    s = component_health
+    engine, smg = s.mi.distributed_servers.workloads
+    engine.component.image = 'sglang:1.0.0'
+    engine.component.router_version = '0.1.0'
+    smg.component.metrics_port = None
+    s.json['/server_info'] = {'dp_size': 1, 'attn_dp_size': dp_size}
+    original = s.get.side_effect
+    ready = MagicMock(status_code=status)
+
+    def get(url, **kwargs):
+        if url.endswith('/readyz'):
+            return ready
+        return original(url, **kwargs)
+
+    s.get.side_effect = get
+    s.sync()
+    s.finish()
+    s.sync()
+    engine, smg = s.mi.distributed_servers.workloads
+    assert engine.component.ready is (dp_size == 2)
+    assert smg.component.ready is (status == 200)
+    assert {call.args[0] for call in s.get.call_args_list} == {
+        'http://10.0.0.2:41000/health',
+        'http://10.0.0.2:41000/server_info',
+        'http://10.0.0.2:41002/readyz',
+    }
+    ready.json.assert_not_called()
+    ready.close.assert_called_once()
+
+
 @pytest.mark.parametrize(
     'fault',
     [
@@ -5861,9 +5896,19 @@ def test_component_multiget_uses_one_absolute_timeout_budget(component_health):
     )
 
 
-@pytest.mark.parametrize('status', [404, 503])
-def test_component_engine_server_info_fallback_only_on_404(component_health, status):
+@pytest.mark.parametrize(
+    'status, native, fallback',
+    [(404, False, True), (503, False, False), (404, True, False)],
+)
+def test_component_engine_server_info_fallback_only_on_legacy_404(
+    component_health, status, native, fallback
+):
     s = component_health
+    if native:
+        engine, smg = s.mi.distributed_servers.workloads
+        engine.component.image = 'sglang:1.0.0'
+        engine.component.router_version = '0.1.0'
+        smg.component.metrics_port = None
     get = s.get.side_effect
 
     def response(url, **kwargs):
@@ -5879,10 +5924,11 @@ def test_component_engine_server_info_fallback_only_on_404(component_health, sta
     s.sync()
     s.finish()
     s.sync()
-    assert s.mi.distributed_servers.workloads[0].component.ready == (status == 404)
-    assert any(
-        call.args[0].endswith('/get_server_info') for call in s.get.call_args_list
-    ) == (status == 404)
+    assert s.mi.distributed_servers.workloads[0].component.ready is fallback
+    assert (
+        any(call.args[0].endswith('/get_server_info') for call in s.get.call_args_list)
+        is fallback
+    )
 
 
 def test_component_log_cursor_is_bound_to_runtime_lineage(tmp_path):
