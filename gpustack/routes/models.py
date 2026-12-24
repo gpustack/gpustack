@@ -214,7 +214,12 @@ from gpustack.server.lora_model_routes import (
 from gpustack.validation.pd import validate_pd_config
 from gpustack.validation.pd.placement import roles_that_must_span
 from gpustack.validation.pd.roles import validate_pd_cache_provider
-from gpustack.utils.command import find_last_parameter, find_parameter
+from gpustack.utils.command import (
+    GGUF_GPU_LAYER_ALIASES,
+    BackendSeed,
+    find_last_parameter,
+    find_parameter,
+)
 from gpustack.utils.export_limits import attachment_headers, sanitize_filename
 from gpustack.utils.convert import safe_int
 from gpustack.utils.gpu import parse_gpu_id
@@ -223,7 +228,6 @@ from gpustack.utils.inference_backend import (
     load_model_backend_families,
     load_model_backend_seeds,
 )
-from gpustack.utils.command import BackendSeed
 from gpustack.routes.model_common import (
     ModelStateFilterEnum,
     build_category_conditions,
@@ -1213,16 +1217,7 @@ async def validate_model_in(
 def _validate_platform_backend_parameters(model_in: ModelSpecBase) -> None:
     if model_in.backend_parameters:
         param_gpu_layers = find_last_parameter(
-            model_in.backend_parameters,
-            [
-                "ngl",
-                "gpu-layers",
-                "gpu_layers",
-                "n-gpu-layers",
-                "n_gpu_layers",
-                "n-gpu_layers",
-                "n_gpu-layers",
-            ],
+            model_in.backend_parameters, GGUF_GPU_LAYER_ALIASES
         )
 
         if param_gpu_layers:
