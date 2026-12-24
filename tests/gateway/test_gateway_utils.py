@@ -38,6 +38,7 @@ from gpustack.schemas.model_provider import (
     ModelProviderTypeEnum,
     OpenAIConfig,
     OllamaConfig,
+    ProviderModel,
 )
 from gpustack.gateway.client.networking_higress_io_v1_api import (
     McpBridgeProxy,
@@ -1691,3 +1692,70 @@ def test_smg_endpoint_rejects_a_missing_component(managed_rank_instance):
     assert len(model_instance_endpoints(instance)) == 1
     instance.distributed_servers.workloads[-1].component = None
     assert model_instance_endpoints(instance) == []
+
+
+# --- provider entry modelMapping ------------------------------------------
+
+
+def _model_provider(*model_names: str, **config_kwargs) -> ModelProvider:
+    return ModelProvider(
+        id=7,
+        name="openai-1",
+        api_tokens=["sk-test"],
+        config=OpenAIConfig(type=ModelProviderTypeEnum.OPENAI, **config_kwargs),
+        models=[ProviderModel(name=name, category="llm") for name in model_names],
+    )
+
+
+def test_the_provider_entry_maps_every_declared_model_to_itself():
+    (config,) = provider_proxy_plugin_spec(_model_provider("gpt-4o", "gpt-4o-mini"))[0]
+
+    assert config["modelMapping"] == {
+        "gpt-4o": "gpt-4o",
+        "gpt-4o-mini": "gpt-4o-mini",
+    }
+    # No wildcard: the plugin this server pins has no deny hook, so an
+    # undeclared name has to keep reaching the provider as it does today.
+    assert "*" not in config["modelMapping"]
+
+
+def test_the_provider_entry_follows_the_declared_models():
+    # The entry is re-rendered on every provider event, so adding or removing
+    # a declared model moves the mapping with it.
+    before = provider_proxy_plugin_spec(_model_provider("gpt-4o"))[0][0]
+    after = provider_proxy_plugin_spec(_model_provider("gpt-4o", "gpt-4.1"))[0][0]
+
+    assert "gpt-4.1" not in before["modelMapping"]
+    assert after["modelMapping"]["gpt-4.1"] == "gpt-4.1"
+
+
+def test_a_provider_config_cannot_override_the_mapping():
+    # ``BaseProviderConfig`` allows extra fields, so a config could carry the
+    # plugin's own key; the server owns it.
+    provider = _model_provider("gpt-4o")
+    provider.config = OpenAIConfig(
+        type=ModelProviderTypeEnum.OPENAI,
+        modelMapping={"*": "gpt-4o"},
+    )
+
+    (config,) = provider_proxy_plugin_spec(provider)[0]
+
+    assert config["modelMapping"] == {"gpt-4o": "gpt-4o"}
+
+
+def test_a_passthrough_provider_entry_carries_no_mapping():
+    # The plugin routes a ``protocol: original`` entry on the provider's own
+    # protocol, so an entry claiming a gate there would misdescribe what the
+    # gateway does.
+    (config,) = provider_proxy_plugin_spec(
+        _model_provider("gpt-4o", protocol="original")
+    )[0]
+
+    assert "modelMapping" not in config
+
+
+def test_a_provider_without_declared_models_carries_no_mapping():
+    # An empty map reads as a gate the plugin never consults.
+    (config,) = provider_proxy_plugin_spec(_model_provider())[0]
+
+    assert "modelMapping" not in config

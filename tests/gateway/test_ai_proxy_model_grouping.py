@@ -11,9 +11,11 @@ from gpustack.gateway.client.extensions_higress_io_v1_api import (
 from gpustack.gateway.utils import (
     ModelAIProxyGroup,
     _ai_proxy_anthropic_capabilities,
+    ai_proxy_deployment_model_mapping,
     ai_proxy_diff_spec,
     ai_proxy_model_provider_config,
     ai_proxy_override,
+    ai_proxy_provider_model_mapping,
     apply_ai_proxy_override,
     cleanup_ai_proxy_config,
     model_ai_proxy_plugin_spec,
@@ -657,3 +659,102 @@ def test_none_config_and_default_config_are_tolerated():
         (None, (ROUTE_B,), ()),
         ("gpustack-model-5", (), ("model-5-1.static",)),
     ]
+
+
+# --- modelMapping ---------------------------------------------------------
+
+
+def test_the_deployment_mapping_is_identity_plus_a_base_backstop():
+    # ai-proxy picks the entry by the cluster the request was delivered to, so
+    # the names the gateway already wrote for the selected candidate have to
+    # survive untouched, and anything else has to become a name this
+    # deployment serves.
+    mapping = ai_proxy_deployment_model_mapping(
+        "qwen3", ["qwen3", "qwen3:adapter-a", "qwen3:adapter-b"]
+    )
+
+    assert mapping == {
+        "qwen3": "qwen3",
+        "qwen3:adapter-a": "qwen3:adapter-a",
+        "qwen3:adapter-b": "qwen3:adapter-b",
+        "*": "qwen3",
+    }
+
+
+def test_the_deployment_entry_carries_the_mapping():
+    entry = ai_proxy_model_provider_config(
+        "gpustack-model-7",
+        base_model_name="qwen3",
+        served_names=["qwen3", "qwen3:adapter-a"],
+    )
+
+    assert entry["modelMapping"] == {
+        "qwen3": "qwen3",
+        "qwen3:adapter-a": "qwen3:adapter-a",
+        "*": "qwen3",
+    }
+    # A self-hosted deployment serves its base name whatever the caller asked
+    # for, so there is nothing to deny and no sentinel is written.
+    assert "modelDenySentinel" not in entry
+
+
+def test_an_entry_without_names_carries_no_mapping():
+    # Omitted rather than an empty map: an entry written before the
+    # deployment's names were read must not claim a mapping it does not have.
+    assert "modelMapping" not in ai_proxy_model_provider_config("gpustack-model-7")
+
+
+def test_the_group_renders_its_served_names():
+    providers, _rules = model_ai_proxy_plugin_spec(
+        groups=[
+            ModelAIProxyGroup(
+                model_id=9,
+                service_names={"model-9-1.static"},
+                base_model_name="qwen3",
+                served_names={"qwen3", "qwen3:adapter-a"},
+            )
+        ]
+    )
+
+    assert providers[0]["modelMapping"] == {
+        "qwen3": "qwen3",
+        "qwen3:adapter-a": "qwen3:adapter-a",
+        "*": "qwen3",
+    }
+
+
+def test_the_provider_mapping_is_identity_only():
+    # The plugin this server pins has no deny hook, so a wildcard pointing at
+    # a sentinel would only forward a name the provider never declared. Every
+    # declared model maps to itself and nothing else is written, which leaves
+    # an undeclared name reaching the provider exactly as it does today.
+    assert ai_proxy_provider_model_mapping(["gpt-4o", "gpt-4o-mini"]) == {
+        "gpt-4o": "gpt-4o",
+        "gpt-4o-mini": "gpt-4o-mini",
+    }
+
+
+def test_a_provider_without_declared_models_maps_nothing():
+    assert ai_proxy_provider_model_mapping([]) == {}
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["qwen3", "qwen*"],
+        ["qwen3", "~qwen.*"],
+        ["qwen3", "*"],
+        ["qwen3", ""],
+    ],
+)
+def test_no_prefix_or_regex_entry_is_ever_rendered(names):
+    # The plugin reads a key ending in ``*`` as a prefix rule and one starting
+    # with ``~`` as a regex, and a replacement under either can manufacture a
+    # name the entry never declared.
+    deployment = ai_proxy_deployment_model_mapping("qwen3", names)
+    assert set(deployment) - {"*"} == {"qwen3"}
+    # A dropped name still takes the backstop rather than vanishing.
+    assert deployment["*"] == "qwen3"
+
+    provider = ai_proxy_provider_model_mapping(names)
+    assert provider == {"qwen3": "qwen3"}
