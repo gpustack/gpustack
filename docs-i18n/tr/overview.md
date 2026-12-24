@@ -127,6 +127,9 @@ GPUStack, yapay zeka çıkarımı için çok çeşitli hızlandırıcıları des
     <div class="logo-tile" data-tooltip="Intel GPU">
         <img src="../assets/logos/intel.png" alt="Intel" class="off-glb">
     </div>
+    <div class="logo-tile" data-tooltip="Denglin GPU">
+        <img src="../assets/logos/denglin.png" alt="Denglin" class="off-glb">
+    </div>
 </div>
 
 Ayrıntılı gereksinimler ve kurulum talimatları için [Yükleme Gereksinimleri](installation/requirements.md) belgelerine bakın.

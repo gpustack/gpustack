@@ -126,6 +126,9 @@ GPUStack supports a wide range of accelerators for AI inference:
     <div class="logo-tile" data-tooltip="Intel GPU">
         <img src="../assets/logos/intel.png" alt="Intel" class="off-glb">
     </div>
+    <div class="logo-tile" data-tooltip="Denglin GPU">
+        <img src="../assets/logos/denglin.png" alt="Denglin" class="off-glb">
+    </div>
 </div>
 
 For detailed requirements and setup instructions, see the [Installation Requirements](installation/requirements.md) documentation.

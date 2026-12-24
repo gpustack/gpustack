@@ -45,6 +45,7 @@ GPUStack 支持多种通用加速器作为推理后端，包括：
 - [x] 寒武纪 MLU（实验性）
 - [x] 平头哥 PPU（实验性）
 - [x] Intel GPU（实验性）
+- [x] 登临 GPU（实验性）
 
 运行 GPUStack 前，请确保已安装所有所需驱动和工具包。
 
@@ -318,6 +319,38 @@ ls /dev/dri/card* /dev/dri/renderD*
 #### 支持的推理后端 { #supported-inference-backends_9 }
 
 - [x] [vLLM](https://github.com/vllm-project/vllm)（需要自定义镜像；暂无内置 runner 镜像）
+- [x] 自定义
+
+### Denglin GPU { #denglin-gpu }
+
+#### 要求 { #requirements_10 }
+
+- 登临宿主机驱动套件，包括 DL-SMI（`dlsmi`）和 DLML（`libdlml.so`）。
+- 登临容器运行时（DLRT），在 Docker 或 containerd 中注册为 OCI 运行时 `dlrt`。
+- **Docker**：使用 `--runtime dlrt` 启动 Worker。GPUStack Worker 镜像声明了 `DENGLIN_DEVICES=all`，使 DLRT 能注入 DLML 和全部设备用于检测。模型容器仅获得其授权的设备。
+- **Kubernetes**：在每个登临节点的 containerd 中注册 `dlrt` 处理器。GPUStack Operator 发布 `dlrt` RuntimeClass，当 `worker.gpuVendors` 包含 `denglin` 时，Worker DaemonSet 会使用该 RuntimeClass。安装和冲突检查请参阅[登临厂商前提条件](https://docs.gpustack.ai/gpustack-operator/main/docs/getting-started/vendor-prerequisites/#denglin)。
+
+宿主机驱动和 DLRT 是厂商提供的前置组件，GPUStack 不会将它们打包到镜像中。
+
+运行以下命令验证宿主机驱动和 Docker 运行时：
+
+```bash
+sudo dlsmi
+
+sudo docker info 2>/dev/null | grep -q "dlrt" \
+    && echo "Denglin Container Runtime OK" \
+    || (echo "Denglin Container Runtime not configured"; exit 1)
+```
+
+对于 Kubernetes，验证 RuntimeClass 是否存在：
+
+```bash
+kubectl get runtimeclass dlrt
+```
+
+#### 支持的推理后端 { #supported-inference-backends_10 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm)（需要登临自定义镜像；暂无内置 runner 镜像）
 - [x] 自定义
 
 ## 网络要求 { #networking-requirements }

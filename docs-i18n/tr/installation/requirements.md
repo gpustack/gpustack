@@ -49,6 +49,7 @@ GPUStack, çıkarım arka uçları olarak çeşitli Genel Amaçlı Hızlandırı
 - [x] Cambricon MLU (Deneysel)
 - [x] T-Head PPU (Deneysel)
 - [x] Intel GPU (Deneysel)
+- [x] Denglin GPU (Deneysel)
 
 GPUStack'i çalıştırmadan önce gerekli tüm sürücülerin ve araç setlerinin kurulu olduğundan emin olun.
 
@@ -322,6 +323,38 @@ ls /dev/dri/card* /dev/dri/renderD*
 #### Desteklenen Çıkarım Arka Uçları { #supported-inference-backends_9 }
 
 - [x] [vLLM](https://github.com/vllm-project/vllm) (özel görüntü gerektirir; henüz yerleşik runner görüntüsü yok)
+- [x] Özel
+
+### Denglin GPU { #denglin-gpu }
+
+#### Gereksinimler { #requirements_10 }
+
+- DL-SMI (`dlsmi`) ve DLML (`libdlml.so`) içeren Denglin ana makine sürücü paketi.
+- Docker veya containerd içinde OCI çalışma zamanı `dlrt` olarak kaydedilmiş Denglin konteyner çalışma zamanı (DLRT).
+- **Docker**: Çalışanı `--runtime dlrt` ile başlatın. GPUStack çalışan görüntüsü `DENGLIN_DEVICES=all` bildirir; böylece DLRT, algılama için DLML ve tüm aygıtları enjekte edebilir. Model kapsayıcıları yalnızca yetkilendirilmiş aygıtları alır.
+- **Kubernetes**: Her Denglin düğümünde containerd içine `dlrt` işleyicisini kaydedin. GPUStack Operator `dlrt` RuntimeClass nesnesini yayınlar ve `worker.gpuVendors` `denglin` içerdiğinde çalışan DaemonSet bunu kullanır. Kurulum ve çakışma kontrolleri için [Denglin satıcı ön koşullarına](https://docs.gpustack.ai/gpustack-operator/main/docs/getting-started/vendor-prerequisites/#denglin) bakın.
+
+Ana makine sürücüsü ve DLRT, satıcı tarafından sağlanan ön koşullardır; GPUStack bunları paketlemez.
+
+Ana makine sürücüsünü ve Docker çalışma zamanını doğrulamak için şu komutları çalıştırın:
+
+```bash
+sudo dlsmi
+
+sudo docker info 2>/dev/null | grep -q "dlrt" \
+    && echo "Denglin Container Runtime OK" \
+    || (echo "Denglin Container Runtime not configured"; exit 1)
+```
+
+Kubernetes için RuntimeClass nesnesinin var olduğunu doğrulayın:
+
+```bash
+kubectl get runtimeclass dlrt
+```
+
+#### Desteklenen Çıkarım Arka Uçları { #supported-inference-backends_10 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm) (özel Denglin görüntüsü gerektirir; henüz yerleşik runner görüntüsü yok)
 - [x] Özel
 
 ## Ağ Gereksinimleri { #networking-requirements }

@@ -77,6 +77,7 @@ GPUStack は AI 推論用の幅広いアクセラレータをサポートして�
 - **Cambricon MLU**
 - **T-Head PPU**
 - **Intel GPU**
+- **Denglin GPU**
 
 詳細な要件とセットアップ手順については、[インストール要件](https://docs.gpustack.ai/latest/installation/requirements/)ドキュメントを参照してください。
 
