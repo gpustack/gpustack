@@ -115,6 +115,13 @@ Bundles the pre-release schema changes for v2.4.0:
 12. Nullable scheduler validation preference on models and the placement
     decision on instances. Role preferences live in the roles JSON.
 
+13. MCP tool-call usage: ``call_type``, ``mcp_server_id`` and ``tool_name`` on
+    ``model_usages``, and the same three plus ``mcp_session_id``,
+    ``input_bytes``, ``output_bytes`` and ``mcp_error`` on the two per-request
+    tables. ``call_type`` is NOT NULL and defaults to ``model`` so every
+    pre-existing row keeps reading as a model call; the rest are nullable and
+    stay NULL on model rows, which is what leaves the model metrics unchanged.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -186,6 +193,55 @@ _REQUEST_PRIORITY_MODE_VALUES = ('OFF', 'AUTO', 'INCREASE', 'DECREASE')
 # The two per-request tables: the hot one and the one the archiver moves
 # rows into. They have to stay column-identical.
 _DETAIL_TABLES = ('model_usage_details', 'model_usage_details_archive')
+
+# ``model`` for an inference request, ``mcp_tool`` for an MCP tools/call. The
+# rollup carries the dimensions a per-server/per-tool breakdown groups by; the
+# two per-request tables carry the whole MCP record.
+_MCP_USAGE_ROLLUP_COLUMNS = (
+    (
+        'call_type',
+        sa.Column(
+            'call_type', sa.String(32), nullable=False, server_default='model'
+        ),
+    ),
+    ('mcp_server_id', sa.Column('mcp_server_id', sa.Integer(), nullable=True)),
+    (
+        'tool_name',
+        sa.Column(
+            'tool_name',
+            sqlmodel.sql.sqltypes.AutoString(length=255),
+            nullable=True,
+        ),
+    ),
+)
+_MCP_USAGE_DETAIL_COLUMNS = (
+    (
+        'call_type',
+        sa.Column(
+            'call_type', sa.String(32), nullable=False, server_default='model'
+        ),
+    ),
+    ('mcp_server_id', sa.Column('mcp_server_id', sa.Integer(), nullable=True)),
+    (
+        'tool_name',
+        sa.Column(
+            'tool_name',
+            sqlmodel.sql.sqltypes.AutoString(length=255),
+            nullable=True,
+        ),
+    ),
+    (
+        'mcp_session_id',
+        sa.Column(
+            'mcp_session_id',
+            sqlmodel.sql.sqltypes.AutoString(length=255),
+            nullable=True,
+        ),
+    ),
+    ('input_bytes', sa.Column('input_bytes', sa.BigInteger(), nullable=True)),
+    ('output_bytes', sa.Column('output_bytes', sa.BigInteger(), nullable=True)),
+    ('mcp_error', sa.Column('mcp_error', sa.Boolean(), nullable=True)),
+)
 
 _STATUS_OK = 200
 _STATUS_ERROR = 500
@@ -511,6 +567,7 @@ def upgrade() -> None:
     _upgrade_usage_details_request_path()
     _upgrade_usage_details_request_method()
     _upgrade_usage_details_tags()
+    _upgrade_mcp_usage_columns()
     _upgrade_usage_details_indexes()
 
     _upgrade_lb_target_groups()
@@ -829,6 +886,7 @@ def downgrade() -> None:
     # apart from one created in that Org after the upgrade.
     _downgrade_lb_target_groups()
     _downgrade_usage_details_indexes()
+    _downgrade_mcp_usage_columns()
     _downgrade_usage_details_tags()
     _downgrade_usage_details_request_method()
     _downgrade_usage_details_request_path()
@@ -990,6 +1048,41 @@ def _downgrade_usage_details_tags() -> None:
         if table_exists(table_name) and column_exists(table_name, 'tags'):
             with op.batch_alter_table(table_name, schema=None) as batch_op:
                 batch_op.drop_column('tags')
+
+
+def _upgrade_mcp_usage_columns() -> None:
+    """MCP tool-call usage in the same rows as model usage.
+
+    ``call_type`` is NOT NULL and defaults to ``model`` so every row written
+    before this step keeps reading as a model call. The MCP dimensions are
+    nullable and stay NULL on model rows, which is what leaves the model
+    metrics and exports unchanged. The two per-request tables take the same
+    columns in the same order: the archiver's bulk ``INSERT ... SELECT``
+    requires identical layouts.
+    """
+    if table_exists('model_usages'):
+        for name, column in _MCP_USAGE_ROLLUP_COLUMNS:
+            if not column_exists('model_usages', name):
+                op.add_column('model_usages', column)
+    for table_name in _DETAIL_TABLES:
+        if not table_exists(table_name):
+            continue
+        for name, column in _MCP_USAGE_DETAIL_COLUMNS:
+            if not column_exists(table_name, name):
+                op.add_column(table_name, column)
+
+
+def _downgrade_mcp_usage_columns() -> None:
+    for table_name in _DETAIL_TABLES:
+        if not table_exists(table_name):
+            continue
+        for name, _ in reversed(_MCP_USAGE_DETAIL_COLUMNS):
+            if column_exists(table_name, name):
+                op.drop_column(table_name, name)
+    if table_exists('model_usages'):
+        for name, _ in reversed(_MCP_USAGE_ROLLUP_COLUMNS):
+            if column_exists('model_usages', name):
+                op.drop_column('model_usages', name)
 
 
 # Name suffix → columns. A read is always bounded by the date range and then

@@ -290,6 +290,7 @@ async def get_model_usage_stats(
             ),
             func.sum(ModelUsage.request_count).label('total_requests'),
         )
+        .where(ModelUsage.call_type == "model")
         .where(ModelUsage.date >= start_date)
         .where(ModelUsage.date <= end_date)
         .group_by(ModelUsage.date)

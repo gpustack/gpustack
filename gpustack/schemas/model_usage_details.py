@@ -2,7 +2,7 @@ from datetime import date, datetime
 from typing import ClassVar, Dict, Optional
 
 from pydantic import ConfigDict
-from sqlalchemy import JSON, BigInteger, Boolean, Column, Integer, false
+from sqlalchemy import JSON, BigInteger, Boolean, Column, Integer, String, false
 from sqlmodel import Field, SQLModel
 
 from gpustack.mixins import BaseModelMixin
@@ -180,6 +180,36 @@ class ModelUsageDetails(SQLModel, BaseModelMixin, table=True):
     tags: Optional[Dict[str, str]] = Field(
         default=None, sa_column=Column(JSON, nullable=True)
     )
+    # ``model`` for an inference request, ``mcp_tool`` for an MCP tools/call.
+    # The MCP rows live in the same table so the same audit API returns both;
+    # every column below stays NULL on a model row.
+    call_type: str = Field(
+        default="model",
+        sa_column=Column(String(32), nullable=False, server_default="model"),
+    )
+    mcp_server_id: Optional[int] = Field(default=None, sa_column=Column(Integer))
+    # The tool as the provider knows it, namespaced ``provider___tool`` when
+    # the call came through the hub.
+    tool_name: Optional[str] = Field(
+        default=None, sa_column=Column(String(255), nullable=True)
+    )
+    mcp_session_id: Optional[str] = Field(
+        default=None, sa_column=Column(String(255), nullable=True)
+    )
+    # Request and response body sizes for an MCP call. NULL on a model row:
+    # the token columns already carry what the model consumed.
+    input_bytes: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger, nullable=True)
+    )
+    output_bytes: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger, nullable=True)
+    )
+    # True when the MCP response carried a JSON-RPC error object. The plugin
+    # also folds that into ``status_code``; this says where the failure came
+    # from.
+    mcp_error: Optional[bool] = Field(
+        default=None, sa_column=Column(Boolean, nullable=True)
+    )
 
     model_config = ConfigDict(protected_namespaces=())
 
@@ -290,6 +320,28 @@ class ModelUsageDetailsArchive(SQLModel, BaseModelMixin, table=True):
     # NULL when the request carried none of the configured headers.
     tags: Optional[Dict[str, str]] = Field(
         default=None, sa_column=Column(JSON, nullable=True)
+    )
+    # Same MCP columns as the hot table; archival is a bulk
+    # ``INSERT ... SELECT``, so the two layouts have to stay identical.
+    call_type: str = Field(
+        default="model",
+        sa_column=Column(String(32), nullable=False, server_default="model"),
+    )
+    mcp_server_id: Optional[int] = Field(default=None, sa_column=Column(Integer))
+    tool_name: Optional[str] = Field(
+        default=None, sa_column=Column(String(255), nullable=True)
+    )
+    mcp_session_id: Optional[str] = Field(
+        default=None, sa_column=Column(String(255), nullable=True)
+    )
+    input_bytes: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger, nullable=True)
+    )
+    output_bytes: Optional[int] = Field(
+        default=None, sa_column=Column(BigInteger, nullable=True)
+    )
+    mcp_error: Optional[bool] = Field(
+        default=None, sa_column=Column(Boolean, nullable=True)
     )
 
     model_config = ConfigDict(protected_namespaces=())

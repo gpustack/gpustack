@@ -3,7 +3,7 @@ from enum import Enum
 from typing import Optional
 
 from pydantic import ConfigDict
-from sqlalchemy import BigInteger, Column, Integer
+from sqlalchemy import BigInteger, Column, Integer, String
 from sqlmodel import Field, SQLModel
 from gpustack.mixins.active_record import ActiveRecordMixin
 
@@ -22,6 +22,7 @@ class OperationEnum(str, Enum):
     IMAGE_GENERATION = "image_generation"
     AUDIO_SPEECH = "audio_speech"
     AUDIO_TRANSCRIPTION = "audio_transcription"
+    MCP_TOOL_CALL = "mcp_tool_call"
 
 
 class ModelUsage(SQLModel, ActiveRecordMixin, table=True):
@@ -98,5 +99,16 @@ class ModelUsage(SQLModel, ActiveRecordMixin, table=True):
         sa_column=Column(BigInteger, nullable=False, default=0, server_default='0'),
     )
     operation: Optional[OperationEnum] = Field(default=None)
+    # ``model`` for an inference request, ``mcp_tool`` for an MCP tools/call.
+    # The MCP rows live in the same table so the same dashboard and export
+    # read both. NULL on a model row for the server and tool dimensions.
+    call_type: str = Field(
+        default="model",
+        sa_column=Column(String(32), nullable=False, server_default="model"),
+    )
+    mcp_server_id: Optional[int] = Field(default=None, sa_column=Column(Integer))
+    tool_name: Optional[str] = Field(
+        default=None, sa_column=Column(String(255), nullable=True)
+    )
 
     model_config = ConfigDict(protected_namespaces=())

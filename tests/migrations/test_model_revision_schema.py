@@ -333,22 +333,49 @@ def test_v24_bundle_adds_only_missing_nullable_columns(monkeypatch, dialect):
         ("principals", "request_priority_class_id"): "INTEGER",
         ("api_keys", "request_priority_class_id"): "INTEGER",
     }
-    usage_columns = {
-        (table, column)
-        for table in (
-            "model_usages",
-            "model_usage_details",
-            "model_usage_details_archive",
-        )
-        for column in ("image_count", "image_pixel_count")
-    } | {
-        ("model_usages", "cluster_id"),
-        *(
+    usage_columns = (
+        {
+            (table, column)
+            for table in (
+                "model_usages",
+                "model_usage_details",
+                "model_usage_details_archive",
+            )
+            for column in ("image_count", "image_pixel_count")
+        }
+        | {
+            ("model_usages", "cluster_id"),
+            *(
+                (table, column)
+                for table in ("model_usage_details", "model_usage_details_archive")
+                for column in (
+                    "consumer_name",
+                    "consumer_principal_kind",
+                    "request_count",
+                )
+            ),
+        }
+        | {
+            # MCP tool-call usage. ``call_type`` is NOT NULL with a default, like
+            # the image counters; the rest are nullable. Covered in
+            # test_mcp_usage_columns_migration.
+            ("model_usages", column)
+            for column in ("call_type", "mcp_server_id", "tool_name")
+        }
+        | {
             (table, column)
             for table in ("model_usage_details", "model_usage_details_archive")
-            for column in ("consumer_name", "consumer_principal_kind", "request_count")
-        ),
-    }
+            for column in (
+                "call_type",
+                "mcp_server_id",
+                "tool_name",
+                "mcp_session_id",
+                "input_bytes",
+                "output_bytes",
+                "mcp_error",
+            )
+        }
+    )
     # Never NULL, so it is not among the nullable columns; see below. Every
     # existing row gets the default the moment the column lands, which is what
     # lets the server read a policy off any user without a special case.
