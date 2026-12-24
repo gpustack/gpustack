@@ -1,10 +1,12 @@
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
 
 import pytest
+import yaml
 
 from gpustack.usage_ingest import (
     _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
@@ -19,11 +21,12 @@ _UNIX_ONLY = pytest.mark.skipif(
 REPO_ROOT = Path(__file__).resolve().parents[2]
 S6_RC_DIR = REPO_ROOT / "pack" / "rootfs" / "etc" / "s6-overlay" / "s6-rc.d"
 BASE_SH = REPO_ROOT / "pack" / "rootfs" / "etc" / "s6-overlay" / "scripts" / "base.sh"
+ISTIO_MESH_CONFIG = REPO_ROOT / "pack" / "rootfs" / "etc" / "istio" / "config" / "mesh"
 
 DEFAULT_TIMEOUT_FINISH_MS = 5000
 MAX_TIMEOUT_KILL_MS = 20000
 PILOT_MAX_TIMEOUT_KILL_MS = 3000
-POSTGRES_MIN_TIMEOUT_KILL_MS = 45000
+POSTGRES_MIN_TIMEOUT_KILL_MS = 40000
 POSTGRES_MAX_TIMEOUT_KILL_MS = 50000
 S6_KILL_GRACETIME_MS = 3000
 DOCUMENTED_DOCKER_STOP_GRACE_MS = 60000
@@ -100,16 +103,117 @@ def test_every_s6_longrun_defines_bounded_timeout_kill():
                 f"timeout-kill + timeout-finish ({timeout_kill + timeout_finish}ms)"
             )
 
+    supercronic_kill = _read_positive_int(S6_RC_DIR / "supercronic" / "timeout-kill")
+    gateway_kill = _read_positive_int(S6_RC_DIR / "gateway" / "timeout-kill")
     usage_ingest_kill = _read_positive_int(S6_RC_DIR / "usage-ingest" / "timeout-kill")
     postgres_kill = _read_positive_int(S6_RC_DIR / "postgres" / "timeout-kill")
     assert isinstance(_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS, int)
     assert (
         _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS + _SHUTDOWN_BUDGET_SECONDS
     ) * 1000 < usage_ingest_kill
+    # Sequential teardown chain: supercronic -> gateway -> usage-ingest -> postgres
+    # plus final S6_KILL_GRACETIME must fit inside the documented 60s stop grace.
     assert (
-        usage_ingest_kill + postgres_kill + S6_KILL_GRACETIME_MS
+        supercronic_kill
+        + gateway_kill
+        + usage_ingest_kill
+        + postgres_kill
+        + S6_KILL_GRACETIME_MS
         < DOCUMENTED_DOCKER_STOP_GRACE_MS
     )
+
+
+def _parse_duration_seconds(raw: str) -> float:
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)(ms|s|m)", raw.strip())
+    assert match is not None, f"Unsupported duration format: {raw!r}"
+    value = float(match.group(1))
+    unit = match.group(2)
+    if unit == "ms":
+        return value / 1000.0
+    if unit == "m":
+        return value * 60.0
+    return value
+
+
+def test_istio_mesh_drain_stops_listeners_before_envoy_termination():
+    """Envoy must stop accepting new connections before pilot-agent terminates
+    it so in-flight requests finish and the token-usage plugin's 500ms tick
+    flushes queued reports while usage-ingest is still running."""
+    mesh = yaml.safe_load(ISTIO_MESH_CONFIG.read_text(encoding="utf-8"))
+    default_config = mesh["defaultConfig"]
+    drain_s = _parse_duration_seconds(default_config["drainDuration"])
+    termination_s = _parse_duration_seconds(default_config["terminationDrainDuration"])
+    gateway_kill_s = _read_positive_int(S6_RC_DIR / "gateway" / "timeout-kill") / 1000.0
+
+    assert 0 < drain_s < termination_s
+    assert termination_s - drain_s >= 1.0
+    assert termination_s < gateway_kill_s
+
+
+@_UNIX_ONLY
+def test_http_readiness_check_succeeds_after_transient_failure(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    counter = tmp_path / "attempts"
+    curl_stub = bin_dir / "curl"
+    curl_stub.write_text(
+        f"#!/bin/sh\n"
+        f"n=$(cat '{counter}' 2>/dev/null || echo 0)\n"
+        f"n=$((n + 1))\n"
+        f"echo \"$n\" > '{counter}'\n"
+        f"[ \"$n\" -ge 2 ]\n",
+        encoding="utf-8",
+    )
+    curl_stub.chmod(curl_stub.stat().st_mode | stat.S_IXUSR)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "GPUSTACK_RUN_DIR": str(tmp_path / "run"),
+    }
+
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{BASE_SH}" && httpReadinessCheck "usage-ingest" "http://127.0.0.1:30081/readyz" 5 0.05',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert int(counter.read_text(encoding="utf-8").strip()) == 2
+
+
+@_UNIX_ONLY
+def test_http_readiness_check_times_out_with_error(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    curl_stub = bin_dir / "curl"
+    curl_stub.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+    curl_stub.chmod(curl_stub.stat().st_mode | stat.S_IXUSR)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "GPUSTACK_RUN_DIR": str(tmp_path / "run"),
+    }
+
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{BASE_SH}" && httpReadinessCheck "usage-ingest" "http://127.0.0.1:30081/readyz" 1 0.05',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert "[ERROR] Timeout after 1s while waiting for usage-ingest" in result.stderr
 
 
 def _run_base_sh_handler(

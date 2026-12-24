@@ -21,6 +21,31 @@ function readinessCheck() {
     done
 }
 
+function httpReadinessCheck() {
+    # $1=name
+    # $2=url
+    # $3=timeout_seconds (optional; 0 = wait forever)
+    # $4=interval_seconds (optional; default 0.2)
+    local name="$1"
+    local url="$2"
+    local timeout="${3:-0}"
+    local interval="${4:-0.2}"
+    local deadline=0
+    if [ "$timeout" -gt 0 ]; then
+        deadline=$((SECONDS + timeout))
+    fi
+    while true; do
+        if curl -sf --max-time 1 "$url" >/dev/null 2>&1; then
+            return 0
+        fi
+        if [ "$timeout" -gt 0 ] && [ "$SECONDS" -ge "$deadline" ]; then
+            echo "[ERROR] Timeout after ${timeout}s while waiting for ${name} (${url}) to be ready." >&2
+            return 1
+        fi
+        sleep "$interval"
+    done
+}
+
 function createDir() {
     mkdir -p "$1"
     chmod 755 "$1"

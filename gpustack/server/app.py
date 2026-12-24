@@ -56,13 +56,6 @@ def _tempo_http_client(directory: Optional[str] = None) -> aiohttp.ClientSession
 def create_app(cfg: Config) -> FastAPI:
     native_inference = cfg.gateway_mode == GatewayModeEnum.disabled
     log_access = log_export_configured(cfg)
-    native_inference_access = native_inference and bool(
-        cfg.effective_trace_otlp_endpoint or log_access
-    )
-    gateway_inference_tracing = not native_inference and bool(
-        cfg.effective_trace_otlp_endpoint
-    )
-    inference_access_enabled = native_inference_access or gateway_inference_tracing
     assistant_mcp = AssistantMCP(cfg)
 
     @asynccontextmanager
@@ -121,6 +114,9 @@ def create_app(cfg: Config) -> FastAPI:
                     await tunnel_release
         finally:
             app.state.inference_tracer = None
+            drain_gateway_metrics = getattr(app.state, "drain_gateway_metrics", None)
+            if drain_gateway_metrics is not None:
+                await drain_gateway_metrics()
             if ingest_client is not None:
                 await ingest_client.close()
             if tempo_client is not None:
@@ -159,23 +155,16 @@ def create_app(cfg: Config) -> FastAPI:
             allow_credentials=cfg.allow_credentials,
             allow_methods=cfg.allow_methods,
             allow_headers=cfg.allow_headers,
-            expose_headers=(
-                [middlewares.GPUSTACK_REQUEST_ID_HEADER]
-                if native_inference_access
-                else []
-            ),
+            expose_headers=[middlewares.GPUSTACK_REQUEST_ID_HEADER],
         )
-    if inference_access_enabled:
-        app.add_middleware(
-            middlewares.InferenceAccessMiddleware,
-            paths={
-                route.path
-                for route in inference_router.routes
-                if "POST" in route.methods
-            },
-            log_access=log_access if native_inference else False,
-            gateway_downstream=not native_inference,
-        )
+    app.add_middleware(
+        middlewares.InferenceAccessMiddleware,
+        paths={
+            route.path for route in inference_router.routes if "POST" in route.methods
+        },
+        log_access=log_access if native_inference else False,
+        gateway_downstream=not native_inference,
+    )
     app.include_router(api_router)
     _load_extension_plugins(app, cfg)
     if not native_inference:

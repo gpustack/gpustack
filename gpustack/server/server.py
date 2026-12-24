@@ -1,4 +1,5 @@
 import asyncio
+from functools import partial
 from multiprocessing import Process
 import os
 import re
@@ -14,7 +15,7 @@ from fastapi import FastAPI
 import logging
 import secrets
 import tenacity
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Optional
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.gpu_instances import sync_builtin_templates_to_db
@@ -105,7 +106,10 @@ from gpustack.server.system_load import SystemLoadCollector
 from gpustack.server.sources.probe import SourceRefresher
 from gpustack.server.update_check import UpdateChecker
 from gpustack.server.worker_status_buffer import flush_worker_status_to_db
-from gpustack.server.metrics_collector import flush_gateway_metrics_to_db
+from gpustack.server.metrics_collector import (
+    drain_gateway_metrics_flusher,
+    flush_gateway_metrics_to_db,
+)
 from gpustack.server.usage_details_archiver import UsageDetailsArchiver
 from gpustack.server.resource_event_logger import ResourceEventLogger
 from gpustack.server.resource_usage_collector import ResourceUsageCollector
@@ -278,6 +282,9 @@ class Server:
         self._leader_election_task = None
         self._leader_ai_proxy_cleanup_task = None
         self._benchmark_monitoring_archiver_task = None
+        self._gateway_metrics_stop: Optional[asyncio.Event] = None
+        self._gateway_metrics_flusher_task: Optional[asyncio.Task] = None
+        self._gateway_metrics_drained = False
 
     @property
     def all_processes(self):
@@ -318,7 +325,7 @@ class Server:
                 "verification is DISABLED for the external-auth IdP handshake."
             )
 
-        add_signal_handlers_in_loop()
+        add_signal_handlers_in_loop(on_shutdown=self._drain_gateway_metrics)
 
         self._run_migrations()
         await self._prepare_data()
@@ -345,6 +352,7 @@ class Server:
         # Create FastAPI app. Plugin ``__init__(app, cfg)`` runs here and
         # may attach a distributed-mode coordinator to the plugin instance.
         app = create_app(self._config)
+        app.state.drain_gateway_metrics = self._drain_gateway_metrics
         self._app = app
 
         # Initialize coordinator from plugin instances (LocalCoordinator if
@@ -600,11 +608,24 @@ class Server:
         # Always start — both the gateway report endpoint and the in-process
         # ModelUsageMiddleware feed the same buffer, so the flusher must run
         # even when the external gateway is disabled.
-        self._create_supervised_task(
-            "flush_gateway_metrics_to_db", flush_gateway_metrics_to_db
+        self._gateway_metrics_stop = asyncio.Event()
+        self._gateway_metrics_drained = False
+        self._gateway_metrics_flusher_task = self._create_supervised_task(
+            "flush_gateway_metrics_to_db",
+            partial(flush_gateway_metrics_to_db, self._gateway_metrics_stop),
         )
 
         logger.debug("Gateway metrics flusher started.")
+
+    async def _drain_gateway_metrics(self) -> None:
+        """Stop the periodic metrics flusher once and drain buffered rows."""
+        if self._gateway_metrics_drained:
+            return
+        self._gateway_metrics_drained = True
+        await drain_gateway_metrics_flusher(
+            self._gateway_metrics_stop,
+            self._gateway_metrics_flusher_task,
+        )
 
     def _start_worker_instance_cleaner(self):
         worker_instance_cleaner = WorkerInstanceCleaner()

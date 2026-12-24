@@ -31,6 +31,7 @@ def prepare_gateway_config(cfg: Config, config_path: Path) -> None:
         log_enabled=log_export_configured(cfg),
         tls_dir=cfg.get_trace_tls_dir(),
     )
+    local_usage_ingest = cfg.usage_ingest_enabled() and not cfg.usage_ingest_address
     with open(config_path, "w") as f:
         f.write(f"DATA_DIR={cfg.data_dir}\n")
         f.write(f"LOG_DIR={cfg.log_dir}\n")
@@ -38,6 +39,10 @@ def prepare_gateway_config(cfg: Config, config_path: Path) -> None:
         f.write(f"GATEWAY_HTTPS_PORT={cfg.tls_port}\n")
         f.write(f"GATEWAY_CONCURRENCY={cfg.gateway_concurrency}\n")
         f.write(f"GPUSTACK_API_PORT={cfg.get_api_port()}\n")
+        f.write(
+            f"GPUSTACK_USAGE_INGEST_ENABLED={'true' if local_usage_ingest else 'false'}\n"
+        )
+        f.write(f"GPUSTACK_USAGE_INGEST_PORT={cfg.usage_ingest_port}\n")
         f.write(f"EMBEDDED_KUBECONFIG_PATH={higress_embedded_kubeconfig}\n")
     with open(higress_embedded_kubeconfig, "w") as f:
         f.write(

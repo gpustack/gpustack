@@ -1138,3 +1138,63 @@ def test_usage_ingest_stops_before_bundled_postgres_only_when_both_run(
     prerun.prepare_s6_overlay(services, [], s6_base)
 
     assert marker.exists() is expected
+
+
+@pytest.mark.parametrize(
+    ("services", "expected"),
+    [
+        (["gateway", "usage-ingest"], True),
+        (["gateway"], False),
+        (["usage-ingest"], False),
+    ],
+)
+def test_gateway_stops_before_usage_ingest_only_when_both_run(
+    tmp_path, services, expected
+):
+    """s6 stops a service before its dependencies, so gateway depending on
+    usage-ingest keeps the ingest service up while Envoy drains. When
+    usage-ingest is disabled, the dependency must be absent so s6 does not
+    start it."""
+    s6_base = tmp_path / "s6-rc.d"
+    marker = s6_base / "gateway" / "dependencies.d" / "usage-ingest"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+
+    prerun.prepare_s6_overlay(services, [], s6_base)
+
+    assert marker.exists() is expected
+
+
+@pytest.mark.parametrize(
+    ("disable_usage_ingest", "usage_ingest_address", "usage_ingest_port", "expected"),
+    [
+        (False, None, 30081, "true"),
+        (False, None, 31081, "true"),
+        (True, None, 30081, "false"),
+        (False, "ingest.internal:30081", 30081, "false"),
+    ],
+)
+def test_prepare_gateway_config_exports_local_usage_ingest_settings(
+    embedded_gateway,
+    tmp_path,
+    disable_usage_ingest,
+    usage_ingest_address,
+    usage_ingest_port,
+    expected,
+):
+    cfg, _, _, prepare = embedded_gateway
+    env_file = tmp_path / "gateway.env"
+    prepare(
+        cfg.model_copy(
+            update={
+                "disable_usage_ingest": disable_usage_ingest,
+                "usage_ingest_address": usage_ingest_address,
+                "usage_ingest_port": usage_ingest_port,
+            }
+        )
+    )
+    values = dict(
+        line.split("=", 1) for line in env_file.read_text().splitlines() if "=" in line
+    )
+    assert values["GPUSTACK_USAGE_INGEST_ENABLED"] == expected
+    assert values["GPUSTACK_USAGE_INGEST_PORT"] == str(usage_ingest_port)

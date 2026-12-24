@@ -894,9 +894,19 @@ async def flush_gateway_metrics():
                 del _writing_by_id[request_id]
 
 
-async def flush_gateway_metrics_to_db():
+GATEWAY_METRICS_SHUTDOWN_BUDGET_SECONDS = 2.5
+
+
+async def flush_gateway_metrics_to_db(stop: Optional[asyncio.Event] = None):
     while True:
-        await asyncio.sleep(FLUSH_INTERVAL_SECONDS)
+        if stop is None:
+            await asyncio.sleep(FLUSH_INTERVAL_SECONDS)
+        else:
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=FLUSH_INTERVAL_SECONDS)
+                return
+            except asyncio.TimeoutError:
+                pass
         try:
             await flush_gateway_metrics()
         except asyncio.CancelledError:
@@ -906,6 +916,61 @@ async def flush_gateway_metrics_to_db():
             # exception propagates through the server's asyncio.gather and
             # crashes the whole process. Log and retry on the next tick.
             logger.exception("Error in gateway metrics flush loop")
+
+
+async def drain_gateway_metrics_flusher(
+    stop: Optional[asyncio.Event],
+    flusher: Optional[asyncio.Task],
+    budget_seconds: float = GATEWAY_METRICS_SHUTDOWN_BUDGET_SECONDS,
+) -> None:
+    """Stop the periodic flusher cleanly and run a bounded final flush.
+
+    Waiting on ``stop`` rather than cancelling lets an in-flight DB write
+    finish instead of aborting mid-commit, and the final flush persists any
+    reports buffered since the last tick within the shared timeout budget.
+    """
+    if stop is not None:
+        stop.set()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(budget_seconds, 0.0)
+    if flusher is not None and not flusher.done():
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(flusher),
+                timeout=max(deadline - loop.time(), 0.0),
+            )
+        except asyncio.TimeoutError:
+            flusher.cancel()
+            await asyncio.gather(flusher, return_exceptions=True)
+            logger.error(
+                "Gateway metrics flush did not finish within the shutdown "
+                "budget; abandoning it."
+            )
+        except Exception:
+            logger.exception("Gateway metrics flush loop failed on shutdown")
+
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        logger.error("No shutdown budget left for the final gateway metrics flush.")
+    else:
+        try:
+            await asyncio.wait_for(flush_gateway_metrics(), timeout=remaining)
+        except asyncio.TimeoutError:
+            logger.error(
+                "Final gateway metrics flush did not finish within the "
+                "shutdown budget; abandoning it."
+            )
+        except Exception:
+            logger.exception("Error flushing gateway metrics on shutdown")
+
+    async with gateway_buffers_lock:
+        unflushed = len(gateway_details_buffer)
+    if unflushed:
+        logger.error(
+            "Exiting with %d detail usage reports that could not be "
+            "written to the database.",
+            unflushed,
+        )
 
 
 # Named lock that serializes rollup writes across processes for the duration

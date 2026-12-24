@@ -5,6 +5,7 @@ import signal
 import os
 import threading
 from multiprocessing.process import BaseProcess
+from typing import Awaitable, Callable, Optional
 
 
 from gpustack.utils import platform
@@ -20,7 +21,9 @@ def add_signal_handlers():
     signal.signal(signal.SIGTERM, handle_termination_signal)
 
 
-def add_signal_handlers_in_loop():
+def add_signal_handlers_in_loop(
+    on_shutdown: Optional[Callable[[], Awaitable[None]]] = None,
+):
     if platform.system() == "windows":
         # Windows does not support asyncio signal handlers.
         add_signal_handlers()
@@ -31,14 +34,29 @@ def add_signal_handlers_in_loop():
     for sig in (signal.SIGINT, signal.SIGTERM):
         logger.debug(f"Adding signal handler for {sig}")
         loop.add_signal_handler(
-            sig, lambda: asyncio.create_task(shutdown_event_loop(sig, loop))
+            sig,
+            lambda s=sig: asyncio.create_task(
+                shutdown_event_loop(s, loop, on_shutdown=on_shutdown)
+            ),
         )
 
 
-async def shutdown_event_loop(sig=None, loop=None):
+async def shutdown_event_loop(
+    sig=None,
+    loop=None,
+    on_shutdown: Optional[Callable[[], Awaitable[None]]] = None,
+):
     logger.debug(f"Received signal: {sig}. Shutting down gracefully...")
 
     threading_stop_event.set()
+
+    if on_shutdown is not None:
+        try:
+            await on_shutdown()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("Error running shutdown hook")
 
     try:
         tasks = [t for t in asyncio.all_tasks(loop) if t is not asyncio.current_task()]

@@ -499,6 +499,7 @@ def prepare_s6_overlay(
         s6_overlay_path, *(set(enabled_services) | set(dependency_services))
     )
     set_usage_ingest_postgres_dependency(s6_base_path, enabled_services)
+    set_gateway_usage_ingest_dependency(s6_base_path, enabled_services)
 
 
 def set_usage_ingest_postgres_dependency(
@@ -514,6 +515,24 @@ def set_usage_ingest_postgres_dependency(
     """
     marker = s6_base_path / "usage-ingest" / "dependencies.d" / "postgres"
     if {"usage-ingest", "postgres"} <= set(enabled_services):
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    else:
+        marker.unlink(missing_ok=True)
+
+
+def set_gateway_usage_ingest_dependency(
+    s6_base_path: Path, enabled_services: List[str]
+):
+    """Make gateway stop before usage-ingest when both run in this container.
+
+    s6 stops a service before its dependencies, so the dependency keeps
+    usage-ingest (and transitively the bundled PostgreSQL) running while Envoy
+    drains and flushes its final usage reports. A dependency on a disabled
+    service would start it, so the marker is added and removed dynamically.
+    """
+    marker = s6_base_path / "gateway" / "dependencies.d" / "usage-ingest"
+    if {"gateway", "usage-ingest"} <= set(enabled_services):
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.touch()
     else:
