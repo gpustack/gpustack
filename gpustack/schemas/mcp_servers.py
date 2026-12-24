@@ -49,8 +49,26 @@ def validate_mcp_server_slug(slug: str, field_name: str = "slug") -> str:
 
 
 class McpTransportEnum(str, Enum):
+    # ``sse`` stays in the enum so a stored row that names it still loads;
+    # the request models refuse to accept it.
     SSE = "sse"
     STREAMABLE_HTTP = "streamable_http"
+
+
+def reject_sse_transport(value: Any) -> Any:
+    """Refuse the SSE transport on a request model.
+
+    v1 speaks Streamable HTTP only: HTTP+SSE was removed from the MCP
+    specification, and serving it through the gateway would also depend on
+    the path rewrite, the message endpoint routing and the session store.
+    """
+    if isinstance(value, McpTransportEnum):
+        value = value.value
+    if value == McpTransportEnum.SSE.value:
+        raise ValueError(
+            "transport 'sse' is not supported: v1 only supports streamable_http"
+        )
+    return value
 
 
 class McpAuthTypeEnum(str, Enum):
@@ -177,7 +195,9 @@ def merge_mcp_server_auth(
     return merged
 
 
-class McpServerUpdate(SQLModel):
+class McpServerFields(SQLModel):
+    """The fields a stored server and an API request have in common."""
+
     name: str = Field(nullable=False, max_length=255)
     display_name: Optional[str] = Field(default=None, nullable=True, max_length=255)
     description: Optional[str] = Field(default=None, nullable=True)
@@ -232,6 +252,21 @@ class McpServerUpdate(SQLModel):
         return value
 
 
+class McpServerUpdate(McpServerFields):
+    """A full replacement of a server's mutable fields.
+
+    v1 registers Streamable HTTP servers only, so the transport is checked
+    here rather than on :class:`McpServerFields`: the stored row and the
+    response models must still load a server whose column names the other
+    transport.
+    """
+
+    @field_validator("transport", mode="before")
+    @classmethod
+    def _validate_transport(cls, value):
+        return reject_sse_transport(value)
+
+
 class McpServerCreate(McpServerUpdate):
     slug: str = Field(nullable=False, max_length=63)
 
@@ -241,7 +276,7 @@ class McpServerCreate(McpServerUpdate):
         return validate_mcp_server_slug(value)
 
 
-class McpServerBase(McpServerUpdate):
+class McpServerBase(McpServerFields):
     owner_principal_id: int = Field(
         default_factory=_platform_principal_id,
         sa_column=Column(
@@ -407,6 +442,11 @@ class McpProbeRequest(BaseModel):
     transport: McpTransportEnum = McpTransportEnum.STREAMABLE_HTTP
     upstream_path: Optional[str] = None
     auth: Optional[McpServerAuth] = None
+
+    @field_validator("transport", mode="before")
+    @classmethod
+    def _validate_transport(cls, value):
+        return reject_sse_transport(value)
 
     @field_validator("endpoint_url", mode="before")
     @classmethod

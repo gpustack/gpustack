@@ -754,44 +754,6 @@ def mcp_header_transformer_plugin(
     )
 
 
-async def ensure_mcp_server_enabled(cfg: Config, api_client: k8s_client.ApiClient):
-    """Merge ``mcpServer.enable: true`` and an SSE path into the ConfigMap.
-
-    Only ``enable`` and ``sse_path_suffix`` are touched; every other setting
-    an operator or the chart wrote stays as it was. The suffix is defaulted
-    to ``/sse`` only when absent or empty -- Higress' mcp-session plugin
-    rejects an empty one and takes the whole listener down with it -- while
-    an operator's value is preserved. Write-on-diff, and never turned back
-    off when the last server goes away: the switch gates a gateway
-    capability, not a per-server resource, and flipping it on a delete would
-    yank MCP handling from a server created a moment later.
-    """
-    namespace = cfg.gateway_namespace
-    core_v1_client = k8s_client.CoreV1Api(api_client=api_client)
-    async with hold_shared_object_lock("ConfigMap", namespace, "higress-config"):
-        config_map = await core_v1_client.read_namespaced_config_map(
-            name="higress-config", namespace=namespace
-        )
-        config = yaml.safe_load(config_map.data.get("higress") or "{}")
-        if not isinstance(config, dict):
-            config = {}
-        mcp_server = config.get("mcpServer")
-        if not isinstance(mcp_server, dict):
-            mcp_server = {}
-        needs_sse_path_suffix = not mcp_server.get("sse_path_suffix")
-        if mcp_server.get("enable") is True and not needs_sse_path_suffix:
-            return
-        mcp_server["enable"] = True
-        if needs_sse_path_suffix:
-            mcp_server["sse_path_suffix"] = "/sse"
-        config["mcpServer"] = mcp_server
-        config_map.data["higress"] = yaml.safe_dump(config)
-        await core_v1_client.replace_namespaced_config_map(
-            name="higress-config", namespace=namespace, body=config_map
-        )
-        logger.info("Enabled MCP server support in the Higress config map.")
-
-
 class TokenEstimationOverride(BaseModel):
     """The router's ``tokenEstimation`` block as an operator may set it.
 

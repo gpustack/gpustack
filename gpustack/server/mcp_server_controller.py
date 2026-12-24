@@ -21,7 +21,6 @@ from kubernetes_asyncio import client as k8s_client
 from gpustack import envs
 from gpustack.config.config import Config
 from gpustack.gateway import (
-    ensure_mcp_server_enabled,
     mcp_header_transformer_name,
     mcp_header_transformer_plugin,
     mcp_server_credential_req_rules,
@@ -204,9 +203,6 @@ class McpServerController:
             owner_name = await self._owner_name(server.owner_principal_id)
             public_path = mcp_server_public_path(owner_name, server.slug)
             registry = mcp_server_registry(server)
-            await ensure_mcp_server_enabled(
-                cfg=self._config, api_client=self._networking_api.api_client
-            )
             await self._ensure_registries_for_servers([server])
             # The credential rule has to exist before the route does: an
             # ingress whose transformer write failed would forward the

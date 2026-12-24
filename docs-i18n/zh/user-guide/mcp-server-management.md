@@ -11,8 +11,8 @@ GPUStack 支持注册外部 MCP（Model Context Protocol）服务，并通过网
 1. 进入 `Models` 中的 `MCP Servers`。
 2. 点击 `Add MCP Server`。
 3. 填写 `Name` 和 `Slug`。Slug 会成为 `/mcp/default/` 下的公开 URL 段，创建后不可修改。
-4. 填写上游 `Endpoint`（仅支持 `http` 或 `https`），并选择 `Transport`：Streamable HTTP 或 SSE。
-5. 当上游 MCP 路径与公开路径不同时，可按需设置 `Upstream Path`。SSE 默认为 `/sse`。
+4. 填写上游 `Endpoint`（仅支持 `http` 或 `https`）。`Transport` 为 Streamable HTTP：v1 仅支持 Streamable HTTP，不支持 SSE。使用 SSE 传输创建、更新或测试服务会被拒绝。
+5. 当上游 MCP 路径与公开路径不同时，可按需设置 `Upstream Path`。
 6. 可按需配置 `Upstream Authentication`（bearer、basic 或自定义 Header）。网关会在每个请求中注入这些凭证。
 7. 点击 `Test Connection`，在保存前对端点执行 `initialize` 和 `tools/list`。
 8. 点击 `Save`。
@@ -45,7 +45,7 @@ GPUStack 支持注册外部 MCP（Model Context Protocol）服务，并通过网
 
 详情页提供 Claude、Codex 和 Cursor 的可直接粘贴配置。所有配置都使用 API key 占位符，请替换为你自己的 GPUStack API key。上游凭证不会出现在配置中，因为它由网关注入。
 
-SSE 服务仅对 Claude 提供；Codex 和 Cursor 使用 Streamable HTTP。
+所有配置均为 Streamable HTTP，因为 v1 仅支持 Streamable HTTP，不支持 SSE。
 
 ## 安全说明 { #security-notes }
 

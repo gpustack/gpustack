@@ -7,8 +7,8 @@ GPUStack は外部 MCP（Model Context Protocol）サーバーを登録し、ゲ
 1. `Models` の `MCP Servers` に移動します。
 2. `Add MCP Server` をクリックします。
 3. `Name` と `Slug` を入力します。Slug は `/mcp/default/` 配下の公開 URL セグメントになり、作成後は変更できません。
-4. 上流の `Endpoint` を入力し（`http` または `https` のみ）、`Transport` として Streamable HTTP または SSE を選択します。
-5. 上流の MCP パスが公開パスと異なる場合は、必要に応じて `Upstream Path` を設定します。SSE の既定値は `/sse` です。
+4. 上流の `Endpoint` を入力します（`http` または `https` のみ）。`Transport` は Streamable HTTP です。v1 は Streamable HTTP のみをサポートし、SSE はサポートしません。SSE トランスポートでのサーバーの作成、更新、テストは拒否されます。
+5. 上流の MCP パスが公開パスと異なる場合は、必要に応じて `Upstream Path` を設定します。
 6. 必要に応じて `Upstream Authentication` を設定します（bearer、basic、またはカスタムヘッダー）。ゲートウェイが毎リクエストにこれらの資格情報を追加します。
 7. 保存前にエンドポイントへ `initialize` と `tools/list` を実行するには、`Test Connection` をクリックします。
 8. `Save` をクリックします。
@@ -41,7 +41,7 @@ GPUStack は外部 MCP（Model Context Protocol）サーバーを登録し、ゲ
 
 詳細ページでは、Claude、Codex、Cursor 向けのコピーしてそのまま使える設定を提供します。いずれもプレースホルダー API キーを使用するため、ご自身の GPUStack API キーに置き換えてください。上流の資格情報はゲートウェイが注入するため、ここには含まれません。
 
-SSE サーバーは Claude のみに提供されます。Codex と Cursor は Streamable HTTP を使用します。
+すべての設定は Streamable HTTP です。v1 は Streamable HTTP のみをサポートし、SSE はサポートしないためです。
 
 ## セキュリティに関する注意 { #security-notes }
 

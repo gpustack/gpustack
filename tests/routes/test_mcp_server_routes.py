@@ -10,14 +10,18 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError
 
 from gpustack.api.exceptions import (
     AlreadyExistsException,
     ForbiddenException,
     InternalServerErrorException,
+    register_handlers,
 )
-from gpustack.api.tenant import TenantContext
+from gpustack.api.tenant import TenantContext, get_tenant_context
+from gpustack.routes import mcp_servers
 from gpustack.routes.mcp_servers import (
     create_mcp_server,
     delete_mcp_server,
@@ -33,6 +37,7 @@ from gpustack.schemas.mcp_servers import (
 )
 from gpustack.schemas.model_routes import AccessPolicyEnum
 from gpustack.schemas.principals import OrgRole, PrincipalType
+from gpustack.server.db import get_session
 
 
 class _FakeSession:
@@ -264,3 +269,54 @@ async def test_a_global_row_is_not_writable_by_an_org_owner(monkeypatch, mutate)
     server.update.assert_not_awaited()
     server.delete.assert_not_awaited()
     assert session.committed is False
+
+
+def _validation_client():
+    """The real router with its auth and session dependencies stubbed out, so
+    a request is answered by request validation alone."""
+    app = FastAPI()
+    register_handlers(app)
+    app.include_router(mcp_servers.router, prefix="/mcp-servers")
+    app.dependency_overrides[mcp_servers._write_gate[0].dependency] = lambda: None
+    app.dependency_overrides[get_tenant_context] = lambda: _ctx()
+    app.dependency_overrides[get_session] = lambda: None
+    return TestClient(app)
+
+
+@pytest.mark.parametrize(
+    "method,path,body",
+    [
+        (
+            "POST",
+            "/mcp-servers",
+            {
+                "name": "docs",
+                "slug": "docs",
+                "endpoint_url": "https://mcp.example.com/mcp",
+                "transport": "sse",
+            },
+        ),
+        (
+            "PUT",
+            "/mcp-servers/7",
+            {
+                "name": "docs",
+                "endpoint_url": "https://mcp.example.com/mcp",
+                "transport": "sse",
+            },
+        ),
+        (
+            "POST",
+            "/mcp-servers/probe",
+            {"endpoint_url": "https://mcp.example.com/mcp", "transport": "sse"},
+        ),
+    ],
+    ids=["create", "update", "probe"],
+)
+def test_an_sse_request_is_refused_before_it_reaches_the_handler(method, path, body):
+    """v1 registers Streamable HTTP servers only. The refusal is a 422 that
+    names what is supported, not a generic enum error."""
+    response = _validation_client().request(method, path, json=body)
+
+    assert response.status_code == 422
+    assert "v1 only supports streamable_http" in response.json()["message"]

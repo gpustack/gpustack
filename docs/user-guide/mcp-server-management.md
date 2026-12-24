@@ -11,10 +11,12 @@ need the upstream address or secret.
 2. Click `Add MCP Server`.
 3. Fill in `Name` and `Slug`. The slug becomes the public URL segment under
    `/mcp/default/` and cannot be changed after creation.
-4. Enter the upstream `Endpoint` (`http` or `https` only) and pick a
-   `Transport`: Streamable HTTP or SSE.
+4. Enter the upstream `Endpoint` (`http` or `https` only). The `Transport` is
+   Streamable HTTP: v1 supports Streamable HTTP only, and SSE is not
+   supported. Creating, updating, or testing a server with the SSE transport
+   is refused.
 5. Optionally set `Upstream Path` when the upstream MCP path differs from the
-   public one. SSE defaults to `/sse`.
+   public one.
 6. Optionally configure `Upstream Authentication` (bearer, basic, or custom
    headers). The gateway adds these credentials on every request.
 7. Click `Test Connection` to run `initialize` and `tools/list` against the
@@ -65,7 +67,8 @@ Cursor. Every variant uses a placeholder API key; replace it with your own
 GPUStack API key. The upstream credential is never included, because the
 gateway injects it.
 
-SSE servers are offered to Claude only; Codex and Cursor speak Streamable HTTP.
+Every variant is Streamable HTTP, because v1 supports Streamable HTTP only
+and SSE is not supported.
 
 ## Security Notes
 

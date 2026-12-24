@@ -1283,30 +1283,22 @@ def generate_mcp_server_ingress(
 ) -> k8s_client.V1Ingress:
     """One Ingress per MCP server, routing its public path to the registry.
 
-    Higress matches an MCP route by path (its ``McpServer`` model has no
-    header routing), and the public path is globally unique per server, so a
+    v1 speaks Streamable HTTP only, so the Ingress carries none of Higress'
+    MCP server annotations: nothing asks the gateway to run its own MCP
+    session handling, and the route is an ordinary prefix route to the
+    upstream registry. The public path is globally unique per server, so a
     single ``PathPrefix`` is both necessary and sufficient. That path is also
     what ``/token-auth`` authorizes: the gateway plugin derives it from the
     request before ext-auth runs, so no server id needs to travel in a header
     -- a route-layer write would only reach the upstream, and would hand an
     internal id to the external MCP server.
     """
-    transport_value = "sse" if server.transport == "sse" else "streamable"
-    if transport_value == "sse":
-        upstream_path = server.upstream_path or "/sse"
-    else:
-        # A Streamable server's own path is whatever its endpoint URL names;
-        # only a root endpoint needs no rewrite.
-        upstream_path = server.upstream_path or (
-            urlsplit(server.endpoint_url).path or None
-        )
-        if upstream_path == "/":
-            upstream_path = None
+    # A Streamable server's own path is whatever its endpoint URL names;
+    # only a root endpoint needs no rewrite.
+    upstream_path = server.upstream_path or (urlsplit(server.endpoint_url).path or None)
+    if upstream_path == "/":
+        upstream_path = None
     annotations = {
-        "higress.io/mcp-server": "enable",
-        "higress.io/mcp-server-match-rule-type": "prefix",
-        "higress.io/mcp-server-match-rule-value": public_path,
-        "higress.io/mcp-server-upstream-type": transport_value,
         "higress.io/destination": registry.get_service_name_with_port(),
         "higress.io/ignore-path-case": "false",
         **(tls_protocol_annotations or {}),

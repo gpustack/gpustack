@@ -5,8 +5,11 @@ from pydantic import ValidationError
 
 from gpustack.schemas.mcp_servers import (
     SECRET_MASK,
+    McpProbeRequest,
     McpServerAuth,
     McpServerCreate,
+    McpServerUpdate,
+    McpTransportEnum,
     mask_mcp_server_auth,
     merge_mcp_server_auth,
     validate_mcp_server_slug,
@@ -169,3 +172,59 @@ def test_public_view_keeps_the_slug():
     # page read it straight off the response.
     assert public.slug == "docs"
     assert public.path == "/mcp/default/docs"
+
+
+@pytest.mark.parametrize(
+    "model,kwargs",
+    [
+        (
+            McpServerCreate,
+            {"name": "docs", "slug": "docs"},
+        ),
+        (
+            McpServerUpdate,
+            {"name": "docs"},
+        ),
+        (
+            McpProbeRequest,
+            {},
+        ),
+    ],
+    ids=["create", "update", "probe"],
+)
+@pytest.mark.parametrize("transport", ["sse", McpTransportEnum.SSE])
+def test_a_request_may_not_ask_for_sse(model, kwargs, transport):
+    """v1 registers Streamable HTTP servers only, so every request model that
+    carries a transport refuses SSE with a message that says what is left."""
+    with pytest.raises(ValidationError) as raised:
+        model(
+            endpoint_url="https://mcp.example.com/mcp",
+            transport=transport,
+            **kwargs,
+        )
+
+    assert "v1 only supports streamable_http" in str(raised.value)
+
+
+def test_a_stored_sse_row_still_loads():
+    """The enum keeps ``sse`` so a row that already names it stays readable;
+    only the request models refuse it."""
+    from gpustack.routes.mcp_servers import _to_public
+    from gpustack.schemas.mcp_servers import McpServer, McpServerStateEnum
+
+    now = datetime.now(timezone.utc)
+    server = McpServer(
+        id=7,
+        slug="docs",
+        name="docs",
+        endpoint_url="https://mcp.example.com/mcp",
+        transport=McpTransportEnum.SSE,
+        owner_principal_id=1,
+        state=McpServerStateEnum.READY,
+        created_at=now,
+        updated_at=now,
+    )
+
+    public = _to_public(server, {1: "default"})
+
+    assert public.transport == McpTransportEnum.SSE

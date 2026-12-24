@@ -55,9 +55,6 @@ async def test_a_live_server_writes_its_transformer_rule_before_its_ingress(
     calls = []
     controller = _controller()
 
-    async def _enabled(*args, **kwargs):
-        calls.append("config")
-
     async def _ingress(**kwargs):
         calls.append("ingress")
 
@@ -68,9 +65,6 @@ async def test_a_live_server_writes_its_transformer_rule_before_its_ingress(
         calls.append("transformer")
 
     monkeypatch.setattr(
-        "gpustack.server.mcp_server_controller.ensure_mcp_server_enabled", _enabled
-    )
-    monkeypatch.setattr(
         "gpustack.server.mcp_server_controller.ensure_mcp_server_ingress", _ingress
     )
     controller._ensure_registries_for_servers = _registries
@@ -79,16 +73,13 @@ async def test_a_live_server_writes_its_transformer_rule_before_its_ingress(
 
     await controller._reconcile_live_server(_server())
 
-    assert calls == ["config", "registries", "transformer", "ingress"]
+    assert calls == ["registries", "transformer", "ingress"]
 
 
 @pytest.mark.asyncio
 async def test_a_transformer_failure_never_exposes_the_ingress(monkeypatch):
     calls = []
     controller = _controller()
-
-    async def _enabled(*args, **kwargs):
-        calls.append("config")
 
     async def _ingress(**kwargs):
         calls.append("ingress")
@@ -102,9 +93,6 @@ async def test_a_transformer_failure_never_exposes_the_ingress(monkeypatch):
     async def _mark_state(server, state, message):
         calls.append(("state", state))
 
-    monkeypatch.setattr(
-        "gpustack.server.mcp_server_controller.ensure_mcp_server_enabled", _enabled
-    )
     monkeypatch.setattr(
         "gpustack.server.mcp_server_controller.ensure_mcp_server_ingress", _ingress
     )

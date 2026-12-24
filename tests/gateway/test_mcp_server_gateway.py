@@ -1,13 +1,10 @@
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
-import yaml
 
-from gpustack import gateway
 from gpustack.config.config import GatewayPluginEntry
 from gpustack.gateway import (
-    ensure_mcp_server_enabled,
     mcp_header_transformer_plugin,
     mcp_server_credential_req_rules,
 )
@@ -102,10 +99,6 @@ def _ingress(server, public_path="/mcp/default/docs"):
 def test_the_ingress_routes_the_public_path_by_prefix():
     ingress = _ingress(_server())
     annotations = ingress.metadata.annotations
-    assert annotations["higress.io/mcp-server"] == "enable"
-    assert annotations["higress.io/mcp-server-match-rule-type"] == "prefix"
-    assert annotations["higress.io/mcp-server-match-rule-value"] == "/mcp/default/docs"
-    assert annotations["higress.io/mcp-server-upstream-type"] == "streamable"
     assert annotations["higress.io/destination"] == "mcp-server-7.dns:443"
     # /token-auth authorizes the path the plugin derives, so the server id
     # does not travel in a header -- and never reaches the external upstream.
@@ -118,17 +111,19 @@ def test_the_ingress_routes_the_public_path_by_prefix():
     assert path.path_type == "Prefix"
 
 
+def test_the_ingress_asks_higress_for_no_mcp_server_handling():
+    """v1 serves Streamable HTTP only, so the route is an ordinary prefix
+    route: none of Higress' MCP server annotations, which would turn on its
+    own session handling and the SSE message endpoint, may appear."""
+    annotations = _ingress(_server()).metadata.annotations
+    assert not [key for key in annotations if key.startswith("higress.io/mcp-server")]
+
+
 def test_an_ip_endpoint_carries_no_upstream_vhost():
     ingress = _ingress(_server(endpoint_url="http://10.1.2.3:8080/mcp"))
     # The registry address is already the upstream host; a vhost would be
     # wrong for an IP-routed service.
     assert "higress.io/upstream-vhost" not in ingress.metadata.annotations
-
-
-def test_an_sse_server_rewrites_to_the_upstream_sse_path():
-    ingress = _ingress(_server(transport="sse"))
-    assert ingress.metadata.annotations["higress.io/mcp-server-upstream-type"] == "sse"
-    assert ingress.metadata.annotations["higress.io/rewrite-target"] == "/sse"
 
 
 def test_a_root_streamable_endpoint_needs_no_rewrite():
@@ -154,8 +149,8 @@ def test_higress_annotations_are_matched_by_domain(key, expected):
 
 
 def test_an_explicit_upstream_path_wins():
-    ingress = _ingress(_server(transport="sse", upstream_path="/custom/sse"))
-    assert ingress.metadata.annotations["higress.io/rewrite-target"] == "/custom/sse"
+    ingress = _ingress(_server(upstream_path="/custom/mcp"))
+    assert ingress.metadata.annotations["higress.io/rewrite-target"] == "/custom/mcp"
 
 
 def test_the_plugin_rule_name_is_namespace_qualified_only_across_namespaces():
@@ -220,86 +215,6 @@ def test_the_transformer_cr_is_off_by_default_and_at_the_forwarding_stage():
     assert "descending" in mcp_header_transformer_plugin.__doc__
     assert spec.matchRules[0].ingress == ["default/mcp-server-7"]
     assert spec.matchRules[0].config["reqRules"][0]["operate"] == "remove"
-
-
-def _mcp_config_map(mcp_server=None, **extra):
-    higress = dict(extra)
-    if mcp_server is not None:
-        higress["mcpServer"] = mcp_server
-    return SimpleNamespace(data={"higress": yaml.safe_dump(higress)})
-
-
-def _fake_core_v1(config_map):
-    return SimpleNamespace(
-        read_namespaced_config_map=AsyncMock(return_value=config_map),
-        replace_namespaced_config_map=AsyncMock(),
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "mcp_server,expected_suffix,should_replace",
-    [
-        (None, "/sse", True),
-        ({"enable": False}, "/sse", True),
-        ({"enable": False, "sse_path_suffix": "/custom/sse"}, "/custom/sse", True),
-        ({"enable": True}, "/sse", True),
-        ({"enable": True, "sse_path_suffix": ""}, "/sse", True),
-        ({"enable": True, "sse_path_suffix": "/custom/sse"}, "/custom/sse", False),
-    ],
-)
-async def test_mcp_server_config_sets_the_sse_suffix_only_when_empty(
-    monkeypatch, mcp_server, expected_suffix, should_replace
-):
-    config_map = _mcp_config_map(mcp_server)
-    fake_core_v1 = _fake_core_v1(config_map)
-    monkeypatch.setattr(
-        gateway.k8s_client, "CoreV1Api", lambda api_client: fake_core_v1
-    )
-
-    await ensure_mcp_server_enabled(_cfg(), api_client=object())
-
-    updated = yaml.safe_load(config_map.data["higress"])
-    assert updated["mcpServer"]["enable"] is True
-    assert updated["mcpServer"]["sse_path_suffix"] == expected_suffix
-    if should_replace:
-        fake_core_v1.replace_namespaced_config_map.assert_awaited_once()
-    else:
-        fake_core_v1.replace_namespaced_config_map.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_mcp_server_config_is_written_only_until_complete(monkeypatch):
-    config_map = _mcp_config_map({"enable": True})
-    fake_core_v1 = _fake_core_v1(config_map)
-    monkeypatch.setattr(
-        gateway.k8s_client, "CoreV1Api", lambda api_client: fake_core_v1
-    )
-
-    await ensure_mcp_server_enabled(_cfg(), api_client=object())
-    await ensure_mcp_server_enabled(_cfg(), api_client=object())
-
-    assert fake_core_v1.replace_namespaced_config_map.await_count == 1
-
-
-@pytest.mark.asyncio
-async def test_mcp_server_config_preserves_unrelated_settings(monkeypatch):
-    config_map = _mcp_config_map(
-        {"enable": True, "sse_path_suffix": "/custom/sse", "keep": "me"},
-        upstream={"idleTimeout": 3},
-    )
-    fake_core_v1 = _fake_core_v1(config_map)
-    monkeypatch.setattr(
-        gateway.k8s_client, "CoreV1Api", lambda api_client: fake_core_v1
-    )
-
-    await ensure_mcp_server_enabled(_cfg(), api_client=object())
-
-    updated = yaml.safe_load(config_map.data["higress"])
-    assert updated["mcpServer"]["sse_path_suffix"] == "/custom/sse"
-    assert updated["mcpServer"]["keep"] == "me"
-    assert updated["upstream"] == {"idleTimeout": 3}
-    fake_core_v1.replace_namespaced_config_map.assert_not_awaited()
 
 
 def test_the_gate_covers_the_mcp_family():
