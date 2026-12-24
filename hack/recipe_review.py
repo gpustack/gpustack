@@ -13,6 +13,7 @@ import httpx
 from gpustack.schemas.custom_recipes import CustomRecipeIn, model_key
 from gpustack.schemas.recipes import Recipe, RecipeVariant
 from gpustack.server.catalog_recipes import load_recipe_document
+from gpustack.utils.command import flatten_to_argv
 from hack.recipe_tuning import ENGINE_PARALLEL_FLAGS, PARALLEL_SWITCH, private_text
 
 _CATALOG = Path("gpustack/assets/model-recipes.yaml")
@@ -37,9 +38,14 @@ def _arguments(backend: str, params: List[str]) -> list:
     """Keep multi-value options together. Repeated flags can be order sensitive."""
     aliases = ENGINE_PARALLEL_FLAGS.get(backend, {})
     groups = []
-    for token in params:
+    try:
+        argv = flatten_to_argv(params)
+    except ValueError:
+        # Preserve invalid quoting literally rather than equating distinct runs.
+        return [["", *params]]
+    for token in argv:
         if token.startswith("--"):
-            name, sep, value = re.match(r"([^=\s]+)([=\s]?)(.*)", token, re.S).groups()
+            name, sep, value = token.partition("=")
             axis = aliases.get(name.replace("_", "-"))
             if axis:
                 name = "--attn-dp-size" if axis == "dpa" else f"--{axis}"
@@ -66,6 +72,7 @@ def _settings(recipe: Recipe, variant: RecipeVariant) -> dict:
     data["repo_id"] = model_key(variant.repo_id)
     data["backend_parameters"] = _arguments(variant.backend, variant.backend_parameters)
     if hardware := data["hardware"]:
+        hardware.pop("memory_gb", None)
         # Some exports identify a card only by its label under a custom id.
         if hardware["gpu_names"]:
             hardware["gpu_names"].sort()
@@ -318,7 +325,7 @@ def _recommend(comparisons: List[Comparison], evidence: dict) -> Tuple[str, str]
             or decision
             not in ("coverage", "tuning", "workload", "measurements", "manual")
             or not isinstance(reason, str)
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 .,()%+'/-]{4,199}", reason)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _.,:()%+'/-]{4,199}", reason)
             or private_text(reason)
         ):
             return "unavailable", ""

@@ -235,7 +235,7 @@ def _excerpt(section: str) -> str:
     lines = []
     fenced = False
     for raw in section.splitlines():
-        line = raw.strip()
+        line = raw.replace("\t", " ").strip()
         if line.startswith(('```', '~~~')):
             fenced = not fenced
             continue

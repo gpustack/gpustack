@@ -150,7 +150,10 @@ def test_only_structured_decisions_control_the_draft(
             "results": "TTFT 65 ms",
         }
         content = json.dumps(
-            {"decision": decision, "reason": "The concurrency limit changed."}
+            {
+                "decision": decision,
+                "reason": "New gpu_count: lower inter-token-latency with torch.compile.",
+            }
         )
         return httpx.Response(
             200,
@@ -167,7 +170,9 @@ def test_only_structured_decisions_control_the_draft(
     draft, text = review.review(
         compare(doc, export()), {"notes": "Batch inference", "results": "TTFT 65 ms"}
     )
-    assert ("The concurrency limit changed." in text) == (decision != "close")
+    assert ("New gpu_count: lower inter-token-latency with torch.compile." in text) == (
+        decision != "close"
+    )
     assert ("independently verified" in text) == (decision == "tuning")
     assert draft is expected
     assert feedback in text and "--max-model-len" in text
@@ -272,3 +277,44 @@ def test_exact_match_links_to_the_published_or_pending_version(
     assert (
         "/pull/42" if pending else "/blob/abc/gpustack/assets/model-recipes.yaml#L"
     ) in text
+
+
+@pytest.mark.parametrize("params", [[" --tp=2"], ["--tp  2"], ["--tp", " 2 "]])
+def test_display_memory_and_flag_spacing_do_not_change_a_launch(params):
+    published = export(backend_parameters=["--tensor-parallel-size=2"])
+    published["recipes"][0]["variants"][0]["hardware"]["memory_gb"] = 80
+    [match] = compare(export(backend_parameters=params), published)
+    assert match.duplicate
+    assert review._limits(match.launch.settings) == {"--tp": "2"}
+
+
+def test_benchmark_excerpts_keep_technical_terms_and_tabular_results():
+    results = """input_len=2048 output_len=512 max_num_seqs=128 gpu_count=4
+Prefill / Decode
+inter-token-latency\t~45ms\t~20%
+multi-token-prediction with torch.compile reduced time per-token.
+Qwen3-235B-A22B-Instruct-2507-FP8
+DeepSeek-R1-Distill-Qwen-32B-FP8
+--speculative-draft-tensor-parallel-size"""
+    assert _excerpt(results) == results.replace("\t", " ")
+
+
+@pytest.mark.parametrize(
+    "private",
+    [
+        "internal_token=private",
+        "service_token private",
+        "torch.compile/private",
+        "client_secret: private",
+        "WORKER_NAME=private",
+        "HF_TOKEN\tprivate",
+        "Bearer private",
+        "token: private",
+        "logs in ~/private",
+        "logs in ../private",
+        "server.internal",
+        "0123456789abcdef0123456789abcdef",
+    ],
+)
+def test_private_lines_in_benchmark_tables_are_omitted(private):
+    assert _excerpt(f"TTFT\t100ms\n{private}\nTPS\t500") == "TTFT 100ms\nTPS 500"

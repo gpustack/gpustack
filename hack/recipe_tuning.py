@@ -146,21 +146,31 @@ _ADDRESS = re.compile(
 # Free text may contain log fragments, screenshots or network and file locations.
 # Drop the whole line instead of exposing the remainder of a sensitive value.
 _PRIVATE_TEXT = re.compile(
-    r"@|://|(?:^|[\s=:(\[\"'])[/~]|\\|\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b|"
+    r"@|://|(?:^|[\s=:(\[\"'])(?:/\S|~[/a-z_]|\.\.?/)|\\|"
+    r"\b(?!torch\.compile(?:[\s(),]|\.(?:\s|$)|$))(?:[a-z0-9-]+\.)+[a-z]{2,}\b|"
     r"\b(?:\d{1,3}\.){3}\d{1,3}\b|(?:[a-f\d]{1,4}:){3}|::|"
     r"\blocalhost\b|\b(?:api[ -]?key|token|auth)\s*[:=]|"
-    r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\s*=|[A-Za-z\d_-]{32,}",
+    r"password|passwd|secret|credential|authorization|cookie|bearer|"
+    r"(?:api|access|private|client|signing)[ _-]?key|(?:access|refresh|auth|hf)[ _-]?token|"
+    r"(?:^|[._-])(?:key|auth|session|passphrase|signature|jwt)(?:$|[._-])|\w+_token\b|"
+    r"(?-i:\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\s*=)",
     re.I,
+)
+_LONG_TOKEN = re.compile(r"[A-Za-z\d_-]{32,}")
+# Long flags and hyphenated checkpoint names with a parameter count are
+# common in performance reports. Keep filtering opaque strings of this length.
+_TECHNICAL_NAME = re.compile(
+    r"--[a-z]+(?:-[a-z]+)+|[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*-\d+[Bb](?:-[A-Za-z0-9]+)*"
 )
 
 
 def private_text(text: str) -> bool:
-    """Filter both review excerpts and model-generated public explanations."""
+    """Filter public prose independently of the more restrictive launch keys."""
     return bool(
         _PRIVATE_TEXT.search(text)
-        or _CREDENTIAL.search(text)
         or _ASSIGNMENT.search(text)
         or redact_text(text) != text
+        or any(not _TECHNICAL_NAME.fullmatch(t) for t in _LONG_TOKEN.findall(text))
     )
 
 
