@@ -2367,6 +2367,319 @@ def test_managed_routing_uses_only_live_watch_cache(rank_instance, watching, pre
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('dp_rank', [0, 1])
+@pytest.mark.parametrize('source', ['cache', 'partial_snapshot', 'workload_update'])
+async def test_busy_replay_resolves_on_periodic_sync(
+    rank_instance, tmp_path, dp_rank, source
+):
+    import threading
+    from datetime import datetime, timezone
+
+    from httpx import Response
+
+    from gpustack.client.model_instance_client import ModelInstanceClient
+    from gpustack.server.bus import Event, EventType
+    from gpustack.worker.serve_manager import ServeManager
+
+    transport = Mock()
+    client = ModelInstanceClient(transport)
+    cfg = SimpleNamespace(log_dir=str(tmp_path), service_port_range='40000-42000')
+    manager = ServeManager(
+        lambda: 1, lambda: SimpleNamespace(model_instances=client), cfg
+    )
+    manager._sync_registered_workloads = Mock()
+    manager._ensure_managed_log_persistence = Mock()
+    rank_instance.created_at = rank_instance.updated_at = datetime.now(timezone.utc)
+    local = rank_instance.model_copy(deep=True)
+    local.distributed_servers.workloads[0].dp_rank_placements[dp_rank].api_port = 40999
+    manager._model_instance_by_instance_id[7] = local
+    rows = {7: rank_instance}
+    client.get = Mock(side_effect=lambda id, use_cache: rows[id])
+    if source == 'partial_snapshot':
+        # An unreplayed local peer forces an uncached confirmation of all rows.
+        rows[8] = rank_instance.model_copy(update={'id': 8}, deep=True)
+        manager._model_instance_by_instance_id[8] = rows[8]
+        transport.get_httpx_client.return_value.get.return_value = Response(
+            200,
+            json={
+                'items': [mi.model_dump(mode='json') for mi in rows.values()],
+                'pagination': dict(page=1, perPage=2, total=2, totalPage=1),
+            },
+        )
+    manager._replay.expect(rows, timeout=5)
+    client._watch_started = True
+    event = Event(type=EventType.CREATED, data=rank_instance.model_dump())
+    await client._update_cache_from_event(event)
+    assert (
+        manager.get_instance_endpoint_by_model_instance_id(
+            7, model_id=1, dp_rank=dp_rank
+        )
+        is None
+    )
+    waiting = asyncio.create_task(manager.wait_for_model_instance_replay(7))
+    lock = threading.RLock()
+    manager._model_lifecycle_locks[7] = lock
+    if source == 'workload_update':
+        loop = asyncio.get_running_loop()
+
+        async def update():
+            # A workload report replaces the watch row under the lifecycle lock.
+            updated = Event(
+                type=EventType.UPDATED,
+                data={**rank_instance.model_dump(), 'state_message': 'healthy'},
+            )
+            await client._update_cache_from_event(updated)
+            assert not await manager._handle_model_instance_event_async(updated)
+
+        def report(*args):
+            asyncio.run_coroutine_threadsafe(update(), loop).result(timeout=2)
+
+        manager._sync_registered_workloads.side_effect = report
+    try:
+        with lock:
+            # A lifecycle operation owns this instance while the watch callback
+            # runs on another thread. Other snapshot rows must remain free to run.
+            assert not await manager._handle_model_instance_event_async(event)
+            assert not waiting.done()
+        await asyncio.to_thread(manager.sync_model_instances_state)
+        if source == 'partial_snapshot':
+            transport.get_httpx_client.return_value.get.assert_called_once_with(
+                '/model-instances', params={'page': -1}
+            )
+        elif source == 'workload_update':
+            assert client.get_cached(7).state_message == 'healthy'
+        await asyncio.wait_for(waiting, timeout=1)
+        if source == 'partial_snapshot':
+            assert manager._replay.pending(8)
+        endpoint = manager.get_instance_endpoint_by_model_instance_id(
+            7, model_id=1, dp_rank=dp_rank
+        )
+        assert endpoint.port == 41000 + dp_rank
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['generation', 'port', 'disconnect', 'reconnect'])
+async def test_sync_cannot_release_a_different_watch_snapshot(
+    rank_instance, tmp_path, change
+):
+    from gpustack.api.exceptions import ServiceUnavailableException
+    from gpustack.worker.serve_manager import ServeManager
+
+    client = Mock()
+    manager = ServeManager(
+        lambda: 1,
+        lambda: SimpleNamespace(model_instances=client),
+        SimpleNamespace(log_dir=str(tmp_path)),
+    )
+    manager._model_instance_by_instance_id[7] = rank_instance
+    manager._replay.expect([7], timeout=5)
+    client.list.return_value = SimpleNamespace(items=[rank_instance])
+    client.get.return_value = rank_instance
+    manager._sync_registered_workloads = Mock()
+    manager._ensure_managed_log_persistence = Mock()
+
+    live = rank_instance.model_copy(deep=True)
+    client.get_cached.return_value = live
+    if change == 'generation':
+        live.restart_count += 1
+    elif change == 'port':
+        live.distributed_servers.workloads[0].dp_rank_placements[0].api_port += 10
+    elif change == 'disconnect':
+        client.get_cached.side_effect = ServiceUnavailableException(message='offline')
+    else:
+        # The reconnect happens after the list starts and before sync completes.
+        def reconnect():
+            manager._replay.expect([7], timeout=5)
+            return SimpleNamespace(items=[rank_instance])
+
+        client.list.side_effect = reconnect
+    manager.sync_model_instances_state()
+    await asyncio.sleep(0)
+    manager._sync_registered_workloads.assert_called_once()
+    assert manager._replay.pending(7)
+    client.list.side_effect = None
+    client.get_cached.side_effect = None
+    client.get_cached.return_value = rank_instance.model_copy(deep=True)
+    manager.sync_model_instances_state()
+    await asyncio.wait_for(manager.wait_for_model_instance_replay(7), timeout=1)
+
+
+def _replay_manager(rank_instance, instances, outcome, replay):
+    import threading
+
+    from gpustack.worker.model_instance_replay import ModelInstanceReplay
+    from gpustack.worker.serve_manager import ServeManager
+
+    manager = ServeManager.__new__(ServeManager)
+    manager._replay = ModelInstanceReplay()
+    manager._managed_stopping = {}
+    manager._worker_id_getter = lambda: 1
+    manager._clientset_getter = lambda: SimpleNamespace(model_instances=instances)
+    manager._model_instance_start_lock = threading.Lock()
+
+    class LocalInstances(dict):
+        def __iter__(self):
+            assert manager._model_instance_start_lock.locked()
+            return super().__iter__()
+
+    manager._model_instance_by_instance_id = LocalInstances({7: rank_instance})
+    handle = manager._handle_model_instance_event_async
+    if outcome == 'dispatch_error':
+        manager._dispatch_model_instance_event = Mock(
+            side_effect=RuntimeError('failed')
+        )
+    if outcome in ('stopping', 'older_stop'):
+        manager._managed_stopping[(7, rank_instance.restart_count)] = False
+        manager._model_lifecycle_locks = {}
+        manager._schedule_managed_stop = Mock()
+    if outcome == 'get_error':
+        manager._model_lifecycle_locks = {}
+        manager._resume_managed_stop = Mock(return_value=False)
+        instances.get = Mock(side_effect=RuntimeError('lookup failed'))
+
+    async def reconcile(event):
+        if event.id == 7 and outcome == 'stopping' and replay.is_set():
+            return await handle(event)
+        if event.id == 7 and instances.get_cached(7).restart_count == 4:
+            if not replay.is_set():
+                return await handle(event)
+            # The watch cache advances before the local launch observation.
+            await asyncio.sleep(0)
+            manager._model_instance_by_instance_id[7] = rank_instance.model_copy(
+                update={'restart_count': 4}
+            )
+        return True
+
+    manager._handle_model_instance_event_async = AsyncMock(side_effect=reconcile)
+    return manager
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'outcome',
+    [
+        'ready',
+        'deleted',
+        'moved',
+        'restarted',
+        'dispatch_error',
+        'get_error',
+        'stopping',
+        'older_stop',
+    ],
+)
+async def test_worker_proxy_waits_for_its_own_instance_after_disconnect(
+    rank_instance, outcome, monkeypatch
+):
+    from datetime import datetime, timezone
+    from unittest.mock import MagicMock
+
+    from gpustack.client.model_instance_client import ModelInstanceClient
+    from gpustack.schemas.models import ModelInstancePublic
+    from gpustack.server.bus import EventType
+    from gpustack.worker import serve_manager
+
+    transport = MagicMock()
+    instances = ModelInstanceClient(transport)
+    replaying, replay = asyncio.Event(), asyncio.Event()
+    manager = _replay_manager(rank_instance, instances, outcome, replay)
+    manager._replay.expect = Mock(wraps=manager._replay.expect)
+    monkeypatch.setattr(serve_manager, '_MODEL_INSTANCE_WATCH_RETRY', 0)
+    now = datetime.now(timezone.utc)
+    item = ModelInstancePublic.model_validate(
+        rank_instance, update={'created_at': now, 'updated_at': now}
+    ).model_dump(mode='json')
+
+    def created(data):
+        return json.dumps({'type': EventType.CREATED.value, 'data': data})
+
+    reconnecting = asyncio.get_running_loop().create_future()
+    reconnect = asyncio.Event()
+
+    async def initial():
+        yield created(item)
+
+    async def snapshot():
+        if outcome in ('dispatch_error', 'get_error', 'older_stop'):
+            yield created({**item, 'restart_count': 4})
+        yield created({**item, 'id': 8})
+        replaying.set()
+        await replay.wait()
+        if outcome == 'deleted':
+            yield json.dumps({'type': EventType.DELETED.value, 'data': {'id': 7}})
+        elif outcome in ('restarted', 'dispatch_error', 'get_error', 'older_stop'):
+            yield created({**item, 'restart_count': 4})
+        else:
+            yield created({**item, 'worker_id': 2 if outcome == 'moved' else 1})
+        await asyncio.Event().wait()
+
+    @asynccontextmanager
+    async def stream(*args, **kwargs):
+        if not manager._handle_model_instance_event_async.await_count:
+            yield SimpleNamespace(status_code=200, aiter_lines=initial)
+        else:
+            reconnecting.set_result(kwargs['timeout'].connect)
+            await reconnect.wait()
+            yield SimpleNamespace(status_code=200, aiter_lines=snapshot)
+
+    transport.get_async_httpx_client.return_value.stream = stream
+    app = FastAPI()
+    app.add_middleware(worker_proxy.WorkerProxyRoutingMiddleware)
+    app.state.serve_manager = manager
+    app.state.get_instance_endpoint_by_model_instance_id = (
+        manager.get_instance_endpoint_by_model_instance_id
+    )
+    forwarded = []
+
+    @app.post('/proxy/v1/rerank')
+    async def target(request: Request):
+        forwarded.append(request.state.x_target_port)
+        return await request.json()
+
+    headers = {'X-GPUStack-Model-Instance': 'model-1-7-dp1.static'}
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url='http://worker'
+    ) as client:
+        watcher = asyncio.create_task(manager.watch_model_instances_event())
+        try:
+            connect_timeout = await asyncio.wait_for(reconnecting, timeout=2)
+            # With the backoff set to zero, allow a full connect plus replay.
+            assert manager._replay.expect.call_args.kwargs['timeout'] > connect_timeout
+            assert not manager._model_instance_start_lock.locked()
+            pending = asyncio.create_task(
+                client.post('/v1/rerank', headers=headers, json={'query': 'test'})
+            )
+            await asyncio.sleep(0)
+            assert not pending.done()
+            reconnect.set()
+            await asyncio.wait_for(replaying.wait(), timeout=2)
+            if outcome == 'dispatch_error':
+                manager._dispatch_model_instance_event.assert_called_once()
+            if outcome == 'get_error':
+                instances.get.assert_called_once_with(id=7, use_cache=False)
+            assert not pending.done()
+            assert not forwarded
+            replay.set()
+            response = await asyncio.wait_for(pending, timeout=2)
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+    if outcome in ('stopping', 'older_stop'):
+        manager._schedule_managed_stop.assert_called_once()
+    if outcome not in ('deleted', 'moved', 'stopping'):
+        assert response.status_code == 200
+        assert response.json() == {'query': 'test'}
+        assert forwarded == ['41001']
+    else:
+        assert response.status_code == 404
+        assert not forwarded
+    transport.get_httpx_client.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_rank_middleware_reports_unsynchronized_watch_as_503():
     from unittest.mock import MagicMock
     from gpustack.api.exceptions import ServiceUnavailableException

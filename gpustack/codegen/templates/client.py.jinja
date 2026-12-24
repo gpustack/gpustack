@@ -28,6 +28,13 @@ class {{ class_name }}Client:
         self._cache_lock = threading.Lock()
         self._watch_started = False
         self._initial_sync_logged = False
+{%- if class_name == 'ModelInstance' %}
+
+    @property
+    def cache_enabled(self) -> bool:
+        """Whether this client maintains a cache, independent of watch connectivity."""
+        return self._enable_cache
+{%- endif %}
 
     def list(
         self, params: Dict[str, Any] = None, use_cache: bool = True
@@ -196,6 +203,10 @@ class {{ class_name }}Client:
         ] = None,
         stop_condition: Optional[Callable[[Event], bool]] = None,
         params: Optional[Dict[str, Any]] = None,
+{%- if class_name == 'ModelInstance' %}
+        *,
+        on_delete_miss: Optional[Callable[[int], None]] = None,
+{%- endif %}
     ):
         if params is None:
             params = {}
@@ -273,6 +284,13 @@ class {{ class_name }}Client:
                                 logger.debug(
                                     f"Skipping callback for ID-only {event.type} event on {{ class_name | to_dash_plural }} {event.id}"
                                 )
+{%- if class_name == 'ModelInstance' %}
+                                if (
+                                    event.type == EventType.DELETED
+                                    and on_delete_miss is not None
+                                ):
+                                    on_delete_miss(event.id)
+{%- endif %}
                             elif callback:
                                 if asyncio.iscoroutinefunction(callback):
                                     await callback(event)

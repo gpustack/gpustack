@@ -22,6 +22,7 @@ async def worker_app(monkeypatch, tmp_path, request):
     worker._address = "127.0.0.1"
     worker._is_embedded = True
     worker._serve_manager = MagicMock()
+    worker._serve_manager.wait_for_model_instance_replay = AsyncMock()
     server = MagicMock()
     server.return_value.serve = AsyncMock()
     monkeypatch.setattr(worker_module.uvicorn, "Server", server)

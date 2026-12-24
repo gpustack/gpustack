@@ -32,7 +32,8 @@ def _instance(request: Request, instance_id: int):
         )
     # Tentative allocations must also be reaped if the coordinator disappears
     # before publishing ports or a watch misses the instance's deletion.
-    manager._model_instance_by_instance_id.setdefault(instance_id, instance)
+    with manager._model_instance_start_lock:
+        manager._model_instance_by_instance_id.setdefault(instance_id, instance)
     return manager, instance
 
 
@@ -175,7 +176,8 @@ def reserve(
     if result.accepted:
         # Reaping can run while the authoritative lookup or lock acquisition
         # is in flight. Keep every accepted claim visible to the next reap.
-        manager._model_instance_by_instance_id.setdefault(instance_id, instance)
+        with manager._model_instance_start_lock:
+            manager._model_instance_by_instance_id.setdefault(instance_id, instance)
     return result
 
 
