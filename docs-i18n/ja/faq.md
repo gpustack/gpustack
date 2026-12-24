@@ -8,7 +8,7 @@ translation_status: translated
 
 ### 異種混在クラスターへの対応 { #hybrid-cluster-support }
 
-GPUStack は NVIDIA、AMD、Ascend NPU、Hygon DCU、Moore Threads、Iluvatar、MetaX、Cambricon、T-head PPU、Intel GPU が混在するクラスターに対応し、AMD64 と ARM64 の両アーキテクチャで動作します。
+GPUStack は NVIDIA、AMD、Ascend NPU、Hygon DCU、Moore Threads、Iluvatar、MetaX、Cambricon、T-head PPU、Intel GPU、Denglin GPU が混在するクラスターに対応し、AMD64 と ARM64 の両アーキテクチャで動作します。
 
 ### 分散推論への対応 { #distributed-inference-support }
 

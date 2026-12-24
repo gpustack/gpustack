@@ -127,6 +127,9 @@ GPUStack 支持多种用于 AI 推理的加速器：
     <div class="logo-tile" data-tooltip="Intel GPU">
         <img src="../assets/logos/intel.png" alt="Intel" class="off-glb">
     </div>
+    <div class="logo-tile" data-tooltip="登临 GPU">
+        <img src="../assets/logos/denglin.png" alt="登临" class="off-glb">
+    </div>
 </div>
 
 有关详细要求和配置说明，请参阅[安装要求](installation/requirements.md)。

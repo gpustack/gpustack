@@ -127,6 +127,9 @@ GPUStack は、AI 推論用のさまざまなアクセラレーターに対応�
     <div class="logo-tile" data-tooltip="Intel GPU">
         <img src="../assets/logos/intel.png" alt="Intel" class="off-glb">
     </div>
+    <div class="logo-tile" data-tooltip="Denglin GPU">
+        <img src="../assets/logos/denglin.png" alt="Denglin" class="off-glb">
+    </div>
 </div>
 
 要件とセットアップ手順の詳細は、[インストール要件](installation/requirements.md)をご覧ください。

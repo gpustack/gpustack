@@ -49,6 +49,7 @@ GPUStack は、推論バックエンド用に次の汎用アクセラレータ�
 - [x] Cambricon MLU（実験的）
 - [x] T-Head PPU（実験的）
 - [x] Intel GPU（実験的）
+- [x] Denglin GPU（実験的）
 
 GPUStack を実行する前に、必要なドライバーとツールキットがすべてインストールされていることを確認してください。
 
@@ -322,6 +323,38 @@ ls /dev/dri/card* /dev/dri/renderD*
 #### 対応推論バックエンド { #supported-inference-backends_9 }
 
 - [x] [vLLM](https://github.com/vllm-project/vllm)（カスタムイメージが必要。組み込みランナーイメージは未提供）
+- [x] カスタム
+
+### Denglin GPU { #denglin-gpu }
+
+#### 要件 { #requirements_10 }
+
+- DL-SMI（`dlsmi`）と DLML（`libdlml.so`）を含む Denglin ホストドライバースイート。
+- Denglin コンテナランタイム（DLRT）。Docker または containerd に OCI ランタイム `dlrt` として登録します。
+- **Docker**：`--runtime dlrt` を指定してワーカーを起動します。GPUStack ワーカーイメージは `DENGLIN_DEVICES=all` を宣言しており、DLRT が検出用に DLML とすべてのデバイスを注入できます。モデルコンテナには認可されたデバイスのみが割り当てられます。
+- **Kubernetes**：各 Denglin ノードの containerd に `dlrt` ハンドラーを登録します。GPUStack Operator は `dlrt` RuntimeClass を公開し、`worker.gpuVendors` に `denglin` が含まれる場合、ワーカー DaemonSet がそれを使用します。セットアップと競合の確認については、[Denglin ベンダー要件](https://docs.gpustack.ai/gpustack-operator/main/docs/getting-started/vendor-prerequisites/#denglin)を参照してください。
+
+ホストドライバーと DLRT はベンダー提供の前提コンポーネントであり、GPUStack には同梱されていません。
+
+次のコマンドでホストドライバーと Docker ランタイムを確認します。
+
+```bash
+sudo dlsmi
+
+sudo docker info 2>/dev/null | grep -q "dlrt" \
+    && echo "Denglin Container Runtime OK" \
+    || (echo "Denglin Container Runtime not configured"; exit 1)
+```
+
+Kubernetes では、RuntimeClass が存在することを確認します。
+
+```bash
+kubectl get runtimeclass dlrt
+```
+
+#### 対応推論バックエンド { #supported-inference-backends_10 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm)（Denglin カスタムイメージが必要。組み込みランナーイメージは未提供）
 - [x] カスタム
 
 ## ネットワークの要件 { #networking-requirements }
