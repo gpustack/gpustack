@@ -202,6 +202,19 @@ DIFFUSION_WEIGHT_FILE_CASES = [
     pytest.param(
         {
             "unet/diffusion_pytorch_model.fp16.safetensors": 50,
+            "unet/optimizer.pt": 200,
+            "unet/rng_state_0.pth": 1,
+            "unet/scaler.pt": 1,
+            "unet/scheduler.pt": 1,
+            "vae/diffusion_pytorch_model.fp16.bin": 5,
+            "vae/optimizer.bin": 10,
+        },
+        55,
+        id="variant-only-beside-training-state",
+    ),
+    pytest.param(
+        {
+            "unet/diffusion_pytorch_model.fp16.safetensors": 50,
             "unet/diffusion_pytorch_model.non_ema.fp16.safetensors": 45,
         },
         50,

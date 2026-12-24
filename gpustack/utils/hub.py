@@ -574,7 +574,9 @@ def sum_diffusion_component_weight_sizes(files: Iterable[Tuple[str, int]]) -> in
       variant is requested, so the default weights count when there are any, and the
       largest variant otherwise.
     - openvino_*.bin and the files in nested directories such as onnx/ or
-      openvino/ are exports for other runtimes, and training_args.bin is not weights.
+      openvino/ are exports for other runtimes.
+    - optimizer.pt and the other training state files are not weights, see
+      sum_weight_file_sizes. They must not pass for the default weights here.
     - safetensors win over bin, see sum_weight_file_sizes.
     Example: https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0
 
@@ -588,7 +590,7 @@ def sum_diffusion_component_weight_sizes(files: Iterable[Tuple[str, int]]) -> in
         if (
             "/" in name
             or name.startswith("openvino_")
-            or name == "training_args.bin"
+            or _TRAINING_STATE_FILE_PATTERN.fullmatch(name)
             or not name.endswith((".safetensors", ".bin", ".pt", ".pth"))
         ):
             continue
