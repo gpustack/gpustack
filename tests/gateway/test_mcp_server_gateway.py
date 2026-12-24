@@ -5,8 +5,7 @@ import pytest
 
 from gpustack.config.config import GatewayPluginEntry
 from gpustack.gateway import (
-    mcp_header_transformer_plugin,
-    mcp_server_credential_req_rules,
+    mcp_provider_plugin,
 )
 from gpustack.gateway.ext_auth import (
     mcp_server_prefix,
@@ -164,57 +163,72 @@ def test_the_plugin_rule_name_is_namespace_qualified_only_across_namespaces():
     )
 
 
-def test_credential_rules_strip_the_caller_key_before_adding_the_upstream_one():
-    rules = mcp_server_credential_req_rules({"type": "bearer", "token": "upstream"})
-    assert rules[0]["operate"] == "remove"
-    assert {rule["key"] for rule in rules[0]["headers"]} == {
-        "authorization",
-        "x-api-key",
-        "cookie",
-    }
-    assert rules[1]["operate"] == "add"
-    assert rules[1]["headers"] == [{"key": "authorization", "value": "Bearer upstream"}]
-
-
-def test_a_server_with_no_credential_still_strips_the_caller_key():
-    rules = mcp_server_credential_req_rules({"type": "none"})
-    assert len(rules) == 1
-    assert rules[0]["operate"] == "remove"
-
-
-def test_basic_auth_is_base64_of_user_and_password():
-    rules = mcp_server_credential_req_rules(
-        {"type": "basic", "username": "u", "password": "p"}
+def test_the_provider_cr_is_off_by_default_and_at_the_forwarding_stage():
+    spec = mcp_provider_plugin(
+        _cfg(),
+        [
+            (
+                "default/mcp-server-7",
+                {"type": "bearer", "token": "upstream"},
+                [
+                    {"name": "weather", "enabled": True, "policy": "authed"},
+                    {
+                        "name": "admin",
+                        "enabled": True,
+                        "policy": "allowed_principals",
+                        "users": [7, 9],
+                    },
+                ],
+            )
+        ],
     )
-    # base64("u:p")
-    assert rules[1]["headers"][0]["value"] == "Basic dTpw"
-
-
-def test_header_auth_adds_every_configured_header():
-    rules = mcp_server_credential_req_rules(
-        {"type": "headers", "headers": {"x-api-key": "k", "x-tenant": "t"}}
-    )
-    assert rules[1]["headers"] == [
-        {"key": "x-api-key", "value": "k"},
-        {"key": "x-tenant", "value": "t"},
+    assert spec.defaultConfigDisable is True
+    # A filter fault must not turn into an unauthenticated passthrough: the
+    # plugin strips the caller's credential before adding the upstream one.
+    assert spec.failStrategy == "FAIL_CLOSE"
+    assert spec.phase == "UNSPECIFIED_PHASE"
+    # After AUTHN/AUTHZ, and ahead of ai-proxy (100) so the upstream
+    # credential is in place before the forwarding plugin runs.
+    assert spec.priority == 115
+    # The gate is the only thing in defaultConfig; per-server auth and tools
+    # live in the match rules.
+    assert spec.defaultConfig == {"route_match_regexes": [r"^default/mcp\-server\-"]}
+    rule = spec.matchRules[0]
+    assert rule.ingress == ["default/mcp-server-7"]
+    assert rule.config["auth"] == {"type": "bearer", "token": "upstream"}
+    assert rule.config["tools"] == [
+        {"name": "weather", "enabled": True, "policy": "authed"},
+        {
+            "name": "admin",
+            "enabled": True,
+            "policy": "allowed_principals",
+            "users": [7, 9],
+        },
     ]
 
 
-def test_the_transformer_cr_is_off_by_default_and_at_the_forwarding_stage():
-    spec = mcp_header_transformer_plugin(
-        _cfg(), [("default/mcp-server-7", mcp_server_credential_req_rules(None))]
-    )
+def test_the_provider_route_gate_covers_the_mcp_family():
+    """The gate has to cover the same routes the id lists name, or the plugin
+    never reaches them at all."""
+    spec = mcp_provider_plugin(_cfg(), [])
+
+    assert spec.defaultConfig["route_match_regexes"] == [r"^default/mcp\-server\-"]
+
+
+def test_a_server_with_no_credential_renders_an_explicit_none_auth():
+    spec = mcp_provider_plugin(_cfg(), [("default/mcp-server-7", {"type": "none"}, [])])
+
+    assert spec.matchRules[0].config == {
+        "auth": {"type": "none"},
+        "tools": [],
+    }
+
+
+def test_an_empty_rule_set_keeps_the_plugin_off_every_route():
+    spec = mcp_provider_plugin(_cfg(), [])
+
     assert spec.defaultConfigDisable is True
-    # This filter replaces the caller's credential with the upstream one. A
-    # failure that let the request continue would forward the caller's key.
-    assert spec.failStrategy == "FAIL_CLOSE"
-    assert spec.phase == "UNSPECIFIED_PHASE"
-    # Higress applies same-phase plugins by descending priority, and this
-    # phase runs after AUTHN/AUTHZ; 110 is one step ahead of ai-proxy (100).
-    assert spec.priority == 110
-    assert "descending" in mcp_header_transformer_plugin.__doc__
-    assert spec.matchRules[0].ingress == ["default/mcp-server-7"]
-    assert spec.matchRules[0].config["reqRules"][0]["operate"] == "remove"
+    assert spec.matchRules == []
 
 
 def test_the_gate_covers_the_mcp_family():

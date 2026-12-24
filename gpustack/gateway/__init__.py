@@ -3,6 +3,7 @@ import asyncio
 import base64
 import os
 import logging
+import re
 import yaml
 import copy
 from functools import partial
@@ -63,6 +64,7 @@ from gpustack.gateway.ext_auth import (
     ext_auth_init_spec_diff,
     ext_auth_resource_name,
     ext_auth_spec,
+    mcp_server_prefix,
 )
 from gpustack.gateway.plugins import plugin_entry, plugin_spec_overrides
 from gpustack.routes.plugins import route_plugins
@@ -678,79 +680,45 @@ def transformer_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
     return resource_name, expected_spec
 
 
-mcp_header_transformer_name = "gpustack-mcp-header-transformer"
+mcp_provider_name = "gpustack-mcp-provider"
 
 
-def mcp_server_credential_req_rules(auth: Any) -> List[Dict[str, Any]]:
-    """The transformer rules that put a server's upstream credential on a request.
-
-    Removals come first, in the same ``reqRules`` list, so the GPUStack key
-    the caller authenticated with never travels to the upstream MCP server --
-    a ``none`` or ``headers`` configuration would otherwise forward it.
-    ``cookie`` is stripped for the same reason; ext-auth already drops it on
-    the routes it owns, but this transformer also covers the window in which
-    it runs and the header is still present.
-    """
-    rules: List[Dict[str, Any]] = [
-        transform_header(
-            "remove",
-            HeaderRule(key="authorization"),
-            HeaderRule(key="x-api-key"),
-            HeaderRule(key="cookie"),
-        )
-    ]
-    if not isinstance(auth, dict):
-        return rules
-    auth_type = auth.get("type")
-    additions: List[HeaderRule] = []
-    if auth_type == "bearer" and auth.get("token"):
-        additions.append(
-            HeaderRule(key="authorization", value=f"Bearer {auth['token']}")
-        )
-    elif auth_type == "basic" and auth.get("username") is not None:
-        raw = f"{auth['username']}:{auth.get('password') or ''}".encode()
-        encoded = base64.b64encode(raw).decode()
-        additions.append(HeaderRule(key="authorization", value=f"Basic {encoded}"))
-    elif auth_type == "headers" and isinstance(auth.get("headers"), dict):
-        for name, value in auth["headers"].items():
-            if isinstance(name, str) and isinstance(value, str):
-                additions.append(HeaderRule(key=name, value=value))
-    if additions:
-        rules.append(transform_header("add", *additions))
-    return rules
-
-
-def mcp_header_transformer_plugin(
-    cfg: Config, rules: List[Tuple[str, List[Dict[str, Any]]]]
+def mcp_provider_plugin(
+    cfg: Config,
+    rules: List[Tuple[str, Dict[str, Any], List[Dict[str, Any]]]],
 ) -> WasmPluginSpec:
-    """The transformer CR that injects upstream credentials on MCP routes.
+    """The CR that lets the mcp-provider plugin execute MCP policy at the edge.
 
-    ``defaultConfigDisable`` keeps the plugin off every route it has no rule
-    for, so the model routes' own transformer and every unrelated tenant are
-    untouched. Higress applies same-phase plugins by descending priority, and
-    ``UNSPECIFIED_PHASE`` runs after AUTHN/AUTHZ by phase -- the stage where
-    ai-proxy already swaps the caller credential for the provider credential,
-    so this does the same job for MCP routes. Priority 110 keeps it one step
-    ahead of ai-proxy (100), making the order deterministic and putting the
-    upstream credential in place before the forwarding plugin runs. The
-    plugin fails closed: this filter strips the caller's GPUStack credential
-    before adding the upstream one, so a filter failure that let the request
-    through would forward the caller's bearer key to the external MCP server.
+    One WasmPlugin per gateway. ``defaultConfigDisable`` keeps the plugin off
+    every route without a match rule, and ``route_match_regexes`` is the safety
+    gate: the plugin acts only where Envoy's ``route_name`` matches, so a
+    missing or malformed rule leaves it inert rather than applying one
+    server's credential to another. The gate covers both the per-server
+    ingresses (``mcp-server-<id>``) and the hub route
+    (``mcp-server-hub-<suffix>``).
+
+    Each ingress rule layers that server's upstream auth and tool table over
+    the gate. ``tools`` is always rendered, even when empty: the plugin denies
+    a tool it cannot find, and absence is how a not-yet-approved tool reaches
+    the gateway.
     """
     return WasmPluginSpec(
         defaultConfigDisable=True,
+        defaultConfig={
+            "route_match_regexes": [f"^{re.escape(mcp_server_prefix(cfg))}"],
+        },
         failStrategy="FAIL_CLOSE",
         matchRules=[
             WasmPluginMatchRule(
                 ingress=[ingress_name],
                 configDisable=False,
-                config={"reqRules": req_rules},
+                config={"auth": auth, "tools": tools},
             )
-            for ingress_name, req_rules in rules
+            for ingress_name, auth, tools in rules
         ],
         phase="UNSPECIFIED_PHASE",
-        priority=110,
-        **plugin_spec_overrides("transformer", cfg=cfg),
+        priority=115,
+        **plugin_spec_overrides(mcp_provider_name, cfg=cfg),
     )
 
 
@@ -1225,6 +1193,7 @@ def _spec_diff_for(
         )
     create_only = plugin_name in [
         gpustack_ai_proxy_name,
+        mcp_provider_name,
     ]
     return partial(spec_replace, expected_spec=plugin_spec, create_only=create_only)
 
@@ -1333,6 +1302,9 @@ def initialize_gateway(cfg: Config, timeout: int = 60, interval: int = 5):
             model_pre_route_plugin(cfg=cfg),
         ]
         if cfg.server_role() != Config.ServerRole.WORKER:
+            plugin_list.append(
+                (mcp_provider_name, mcp_provider_plugin(cfg=cfg, rules=[]))
+            )
             plugin_list.append(transformer_plugin(cfg=cfg))
             plugin_list.append(token_usage_plugin(cfg=cfg))
         route_plugin_diffs = _append_route_plugin_entries(cfg, plugin_list)

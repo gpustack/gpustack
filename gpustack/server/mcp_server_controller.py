@@ -1,29 +1,28 @@
 """Keeps the gateway's MCP resources in step with ``mcp_servers``.
 
 Event-driven like every other gateway controller: a write to a server row
-reconciles that server's Ingress, McpBridge registry and transformer rule,
+reconciles that server's Ingress, McpBridge registry and mcp-provider rule,
 and a periodic pass repairs whatever a lost event or an unreachable gateway
 left behind. Each artifact is compared against its live form before it is
 written, so a healthy fleet reads and writes nothing on the periodic pass.
 
-The McpBridge and the transformer CR are shared objects, so a per-server
+The McpBridge and the mcp-provider CR are shared objects, so a per-server
 pass edits only that server's entry: the registry by exact name (a prefix
 would also match ``mcp-server-7`` against ``mcp-server-70``), and the
-transformer rule by ingress name.
+provider rule by ingress name.
 """
 
 import asyncio
 import logging
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from kubernetes_asyncio import client as k8s_client
 
 from gpustack import envs
 from gpustack.config.config import Config
 from gpustack.gateway import (
-    mcp_header_transformer_name,
-    mcp_header_transformer_plugin,
-    mcp_server_credential_req_rules,
+    mcp_provider_name,
+    mcp_provider_plugin,
 )
 from gpustack.gateway.client.extensions_higress_io_v1_api import (
     ExtensionsHigressIoV1Api,
@@ -55,6 +54,16 @@ from gpustack.server.bus import Event, EventType, resolve_event_id
 from gpustack.server.db import async_session
 
 logger = logging.getLogger(__name__)
+
+
+def _mcp_provider_auth(auth: Any) -> Dict[str, Any]:
+    """The server's upstream credential as the mcp-provider CR renders it.
+
+    ``none`` is explicit: the plugin strips the caller's GPUStack credential in
+    every mode, so a server with no upstream credential must not forward the
+    caller's key.
+    """
+    return auth if isinstance(auth, dict) else {"type": "none"}
 
 
 class McpServerController:
@@ -157,7 +166,7 @@ class McpServerController:
                 await self._ensure_registries()
                 # A disabled server has no ingress, so it gets no credential
                 # rule either -- the same rule the per-server path applies.
-                await self._ensure_transformer_rules(
+                await self._ensure_mcp_provider_rules(
                     [server for server in servers if server.enabled]
                 )
         except Exception as e:
@@ -204,12 +213,12 @@ class McpServerController:
             public_path = mcp_server_public_path(owner_name, server.slug)
             registry = mcp_server_registry(server)
             await self._ensure_registries_for_servers([server])
-            # The credential rule has to exist before the route does: an
-            # ingress whose transformer write failed would forward the
-            # caller's GPUStack key to the external MCP server. A failure
-            # here is recorded as ERROR and retried on the next reconcile,
-            # leaving the ingress untouched.
-            await self._ensure_transformer_rules_for_server(server)
+            # The provider rule has to exist before the route does: an
+            # ingress whose rule write failed would forward the caller's
+            # GPUStack key to the external MCP server. A failure here is
+            # recorded as ERROR and retried on the next reconcile, leaving
+            # the ingress untouched.
+            await self._ensure_mcp_provider_rules_for_server(server)
             await ensure_mcp_server_ingress(
                 ingress_name=mcp_server_ingress_name(server.id),
                 ingress_class_name=self._config.gateway_ingress_class,
@@ -261,7 +270,7 @@ class McpServerController:
             except k8s_client.ApiException as e:
                 if e.status != 404:
                     raise
-            await self._prune_transformer_rule(server_id)
+            await self._prune_mcp_provider_rule(server_id)
         except Exception as e:
             logger.exception(
                 "Failed to clean gateway resources for MCP server %s: %s",
@@ -291,8 +300,8 @@ class McpServerController:
             higress_api=self._higress_api,
         )
 
-    async def _ensure_transformer_rules_for_server(self, server: McpServer) -> None:
-        """Rewrite the whole transformer CR from every live server.
+    async def _ensure_mcp_provider_rules_for_server(self, server: McpServer) -> None:
+        """Rewrite the whole mcp-provider CR from every live server.
 
         The CR is one object, so a per-server diff would have to read the
         live rules and splice one in; recomputing the full rule set from the
@@ -305,26 +314,27 @@ class McpServerController:
                 session, fields={"deleted_at": None}
             )
         servers = [s for s in servers if s.enabled]
-        await self._ensure_transformer_rules(servers)
+        await self._ensure_mcp_provider_rules(servers)
 
-    async def _prune_transformer_rule(self, server_id: int) -> None:
+    async def _prune_mcp_provider_rule(self, server_id: int) -> None:
         async with async_session() as session:
             servers = await McpServer.all_by_fields(
                 session, fields={"deleted_at": None}
             )
         servers = [s for s in servers if s.enabled and s.id != server_id]
-        await self._ensure_transformer_rules(servers)
+        await self._ensure_mcp_provider_rules(servers)
 
-    async def _ensure_transformer_rules(self, servers: List[McpServer]) -> None:
+    async def _ensure_mcp_provider_rules(self, servers: List[McpServer]) -> None:
         rules = []
         for server in sorted(servers, key=lambda s: s.id or 0):
             rules.append(
                 (
                     self._qualified_ingress_name(server.id),
-                    mcp_server_credential_req_rules(server.auth),
+                    _mcp_provider_auth(server.auth),
+                    await self._mcp_provider_tools(server),
                 )
             )
-        expected = mcp_header_transformer_plugin(self._config, rules)
+        expected = mcp_provider_plugin(self._config, rules)
 
         def spec_diff(current_spec: Optional[WasmPluginSpec]) -> WasmPluginSpec:
             # An absent CR is created from the full expected spec; a present
@@ -334,10 +344,21 @@ class McpServerController:
 
         await ensure_wasm_plugin(
             api=self._extensions_api,
-            name=mcp_header_transformer_name,
+            name=mcp_provider_name,
             namespace=self._gateway_namespace,
             spec_diff=spec_diff,
         )
+
+    async def _mcp_provider_tools(self, server: McpServer) -> List[Dict[str, Any]]:
+        """The server's tool table as the mcp-provider CR renders it.
+
+        Tool management (the sync, diff and per-tool enable/policy flow) is
+        not wired to the database yet, so this renders an empty table for now:
+        the plugin denies a tool it cannot find, and the shape is already the
+        one the tool rows will fill. The route-level credential injection is
+        unaffected.
+        """
+        return []
 
     async def _mark_state(
         self,
