@@ -12,6 +12,7 @@ import sqlalchemy as sa
 
 REVISION = '4c8a91e2f30b'
 PARENT_REVISION = 'e7b3c9a14f20'
+CHILD_REVISION = 'd2f7b81c4e60'
 TABLE = 'runner_override_entries'
 COLUMNS = ('backend_version', 'original_backend_version', 'backend_variant')
 
@@ -63,7 +64,8 @@ def _create_runner_override_table(connection):
 
 def test_revision_chain_stays_single_head():
     scripts = ScriptDirectory.from_config(_migration_config())
-    assert scripts.get_heads() == [REVISION]
+    assert len(scripts.get_heads()) == 1
+    assert scripts.get_revision(CHILD_REVISION).down_revision == REVISION
 
     rev = scripts.get_revision(REVISION)
     assert rev.down_revision == PARENT_REVISION
@@ -140,7 +142,7 @@ def test_alembic_upgrade_and_downgrade_relaxes_runner_overrides(tmp_path):
 
     config = _migration_config(str(engine.url))
     command.stamp(config, PARENT_REVISION)
-    command.upgrade(config, 'head')
+    command.upgrade(config, REVISION)
 
     with engine.connect() as connection:
         assert (
