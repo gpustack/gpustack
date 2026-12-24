@@ -379,6 +379,7 @@ class _RequestTraceInspect(_Arguments):
     model_id: Optional[int] = Field(default=None, gt=0)
     trace_id: Optional[str] = Field(default=None, max_length=64)
     entry_span_id: Optional[str] = Field(default=None, max_length=32)
+    scope: Optional[ObservationSource] = None
     request_id: Optional[str] = Field(default=None, max_length=255)
     trace_url: Optional[str] = Field(
         default=None, max_length=512, validation_alias=AliasChoices("trace_url", "url")
@@ -595,7 +596,9 @@ _TOOLS = {
     ),
     "inspect_request_trace": (
         "Inspect one request trace by trace_id, request_id, or Request Tracing URL "
-        "to break down gateway, proxy, router, queue, prefill, and decode latency.",
+        "to break down gateway, proxy, router, queue, prefill, and decode latency. "
+        "For a lookup result, pass its trace_id and entry_span_id, and set scope "
+        "to its observation_source.",
         _RequestTraceInspect,
     ),
     "lookup_request_traces": (

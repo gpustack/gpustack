@@ -10,7 +10,10 @@ set -e
 exec 2>&1
 args=()
 if [ -s /run/gpustack/args ]; then
-    mapfile -t args < /run/gpustack/args
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ -z "$line" ] && continue
+        args+=("$line")
+    done < /run/gpustack/args
 fi
 # The API binds after migrations have completed.
 readinessCheck "GPUStack API server" "${GPUSTACK_API_PORT:-30080}"

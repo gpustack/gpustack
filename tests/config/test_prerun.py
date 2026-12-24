@@ -4,6 +4,8 @@ from pathlib import Path
 import json
 import logging
 import re
+import subprocess
+import sys
 from unittest.mock import Mock
 
 import pytest
@@ -1192,9 +1194,6 @@ def test_trace_ingest_lifecycle_is_independent_of_usage(
 
 
 def test_trace_ingest_cli_starts_without_loading_other_services(tmp_path):
-    import subprocess
-    import sys
-
     # A fresh interpreter avoids modules already cached by the test suite.
     script = """
 import sys
@@ -1213,3 +1212,30 @@ for module in ("gpustack.worker.worker", "gpustack.server.server",
     assert module not in sys.modules, module
 """
     subprocess.run([sys.executable, "-c", script, str(tmp_path)], check=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="s6 services run under bash")
+def test_trace_ingest_skips_blank_lines_in_server_args(tmp_path):
+    overlay = Path(__file__).resolve().parents[2] / "pack/rootfs/etc/s6-overlay"
+    script = (overlay / "s6-rc.d/trace-ingest/run").read_text()
+    script = script.replace("/etc/s6-overlay/scripts/base.sh", "./base.sh")
+    script = script.replace("/run/gpustack/args", "./args")
+    (tmp_path / "base.sh").write_text("readinessCheck() { :; }\n")
+    (tmp_path / "args").write_text("\n--data-dir\n/data/with spaces\n\n--debug")
+    cli = tmp_path / "gpustack"
+    cli.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
+    cli.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", script],
+        cwd=tmp_path,
+        env={"PATH": ".:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [
+        "serve-traces",
+        "--data-dir",
+        "/data/with spaces",
+        "--debug",
+    ]

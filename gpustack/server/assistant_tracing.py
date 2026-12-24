@@ -82,11 +82,6 @@ def _parse_trace_path(value: str) -> dict:
         strict_parsing=True,
         max_num_fields=len(_TRACE_QUERY_FIELDS),
     )
-    if 'scope' in params and (
-        params['scope'][0] not in ('platform', 'router', 'engine')
-        or 'entry_span_id' not in params
-    ):
-        raise ValueError('Invalid request trace scope.')
     if any(
         key not in _TRACE_QUERY_FIELDS or len(values) != 1
         for key, values in params.items()
@@ -106,6 +101,7 @@ def parse_trace_reference(
     trace_id: Optional[str] = None,
     entry_span_id: Optional[str] = None,
     request_id: Optional[str] = None,
+    scope: Optional[ObservationSource] = None,
 ) -> dict:
     """Extract identifiers from explicit fields or a request trace reference.
 
@@ -115,6 +111,7 @@ def parse_trace_reference(
         trace_id: Explicit trace identifier.
         entry_span_id: Explicit entry span identifier.
         request_id: Explicit inference request identifier.
+        scope: Entry source selected in the trace list.
 
     Returns:
         Identifiers suitable for requests through the local platform API reader.
@@ -142,9 +139,8 @@ def parse_trace_reference(
         not isinstance(request_id, str) or not request_id.strip()
     ):
         raise ValueError('Invalid request_id.')
-    return {
+    reference = {
         'model_id': model_id,
-        **_select_fields(parsed, ('scope',)),
         'trace_id': _merge_reference(
             'trace_id',
             _reference_id('trace_id', trace_id, TRACE_ID),
@@ -157,6 +153,14 @@ def parse_trace_reference(
         ),
         'request_id': request_id,
     }
+    scope = _merge_reference('scope', scope, parsed.get('scope'))
+    if scope is not None:
+        if scope not in ('platform', 'router', 'engine'):
+            raise ValueError('Invalid request trace scope.')
+        if reference['trace_id'] and not reference['entry_span_id']:
+            raise ValueError('A scoped trace ID requires entry_span_id.')
+        reference['scope'] = scope
+    return reference
 
 
 def _select_fields(values: dict, fields) -> dict:
@@ -473,6 +477,7 @@ async def _fetch_trace_detail(read_json: ReadJSON, path: str, reference: dict) -
             read_json,
             path,
             {'q': request_id, 'window': '7d', 'page_size': 5},
+            scope=scope,
             request_id=request_id,
             entry_span_id=entry_span_id,
         )
@@ -519,6 +524,7 @@ async def fetch_request_trace(
     entry_span_id: Optional[str] = None,
     request_id: Optional[str] = None,
     trace_url: Optional[str] = None,
+    scope: Optional[ObservationSource] = None,
 ) -> dict:
     """Read a model's trace detail after checking tracing capability.
 
@@ -529,6 +535,7 @@ async def fetch_request_trace(
         entry_span_id: Entry span identifier for a request within the trace.
         request_id: Inference request identifier or selector.
         trace_url: Optional detail URL, path, or bare trace ID.
+        scope: Select the entry's observation_source when inspecting a list row.
 
     Returns:
         Trace summary, bounded lookup candidates, or an availability result.
@@ -539,6 +546,7 @@ async def fetch_request_trace(
         trace_id=trace_id,
         entry_span_id=entry_span_id,
         request_id=request_id,
+        scope=scope,
     )
     model_id = reference['model_id']
     if model_id is None or not (reference['trace_id'] or reference['request_id']):
@@ -621,6 +629,7 @@ async def lookup_request_traces(
         'has_more': bool(page.get('next_cursor')),
         'note': (
             'This is a bounded single-page lookup. Use get_model_metrics for aggregate '
-            'latency trends or inspect_request_trace for a specific trace_id or request_id.'
+            'latency trends. To inspect a row, call inspect_request_trace with its '
+            'trace_id and entry_span_id, and set scope to its observation_source.'
         ),
     }

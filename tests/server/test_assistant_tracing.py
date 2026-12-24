@@ -144,6 +144,13 @@ def test_reject_invalid_or_conflicting_explicit_reference(field, value, message)
         parse_trace_reference(_URL, **{field: value})
 
 
+def test_explicit_trace_scope_requires_an_entry_and_must_match_the_url():
+    with pytest.raises(ValueError, match='entry_span_id'):
+        parse_trace_reference(trace_id=_TRACE, scope='engine')
+    with pytest.raises(ValueError, match='Conflicting scope'):
+        parse_trace_reference(f'{_URL}&scope=router', scope='engine')
+
+
 def test_trace_reference_requires_matching_case_sensitive_request_ids():
     reference = f'{_PATH}/{_TRACE}?request_id=Req%2F7'
     assert parse_trace_reference(reference, request_id='Req/7')['request_id'] == 'Req/7'
@@ -401,11 +408,14 @@ async def test_fetch_trace_resolves_exact_request_id_without_guessing(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('source', ['router', 'engine'])
-async def test_fetch_trace_resolves_native_request_id_via_entry_span(source):
+@pytest.mark.parametrize('explicit', [True, False])
+async def test_fetch_trace_resolves_native_request_id_via_entry_span(source, explicit):
     row = _record(request_id='native-request-7', observation_source=source)
     scopes = ['platform', 'router']
     if source == 'engine':
         scopes.append('engine')
+    if explicit:
+        scopes = [source]
     read_json = AsyncMock(
         side_effect=[
             _CAPABILITIES,
@@ -418,6 +428,7 @@ async def test_fetch_trace_resolves_native_request_id_via_entry_span(source):
         read_json=read_json,
         model_id=4,
         request_id='native-request-7',
+        scope=source if explicit else None,
     )
     assert result['found'] is True
     assert read_json.await_args_list == [
