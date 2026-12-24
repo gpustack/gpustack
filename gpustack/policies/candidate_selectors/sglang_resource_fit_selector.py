@@ -55,7 +55,12 @@ from gpustack.utils.command import (
     find_int_parameter,
 )
 from gpustack.utils.unit import byte_to_gib, byte_to_mib
-from gpustack.utils.model_instance_workers import sglang_parallelism
+from gpustack.utils.model_instance_workers import (
+    SGLANG_MULTI_NODE_DP_ERROR,
+    sglang_parallelism,
+    uses_native_sglang_router,
+    validate_sglang_dpa_version,
+)
 
 
 def reserve_sglang_smg_ram(
@@ -109,6 +114,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self._tp_size = 1
         self._pp_size = 1
         self._dp_size = 1
+        self._single_worker_dp = False
         self._chunked_prefill_size = None
         self._cuda_graph_max_bs = None
 
@@ -224,6 +230,13 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         )
         self._dp_size, _, _enable_dp_attention = sglang_parallelism(
             model.backend_parameters
+        )
+
+        validate_sglang_dpa_version(model)
+        self._single_worker_dp = (
+            self._dp_size > 1
+            and not _enable_dp_attention
+            and uses_native_sglang_router(model)
         )
 
         enable_mixed_chunk_param = find_parameter(
@@ -408,6 +421,11 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             )
 
             candidates = candidate_func(workers)
+            if self._single_worker_dp and candidates:
+                candidates = [c for c in candidates if not c.subordinate_workers]
+                if not candidates:
+                    self._add_message(SGLANG_MULTI_NODE_DP_ERROR)
+                    continue
             if self._managed_sglang and candidates:
                 candidates = reserve_sglang_smg_ram(candidates, self)
                 if not candidates:

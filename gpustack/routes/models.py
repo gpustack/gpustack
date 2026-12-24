@@ -528,13 +528,15 @@ def _is_schedule_pause_only_update(
     return all(getattr(model_in, field) == getattr(stored, field) for field in fields)
 
 
-def _validate_sglang_smg_policy(model_in, stored=None) -> None:
+def _validate_sglang_smg_policy(model_in, stored=None, *, stopping_only=False) -> None:
     from gpustack.utils.model_instance_workers import (
         validate_sglang_smg_policy,
         validate_sglang_dpa_version,
     )
     from gpustack.validation.pd.common import effective_model_spec
 
+    if stopping_only:
+        return
     try:
         effective = effective_model_spec(model_in, stored)
         validate_sglang_dpa_version(effective)
@@ -605,7 +607,19 @@ async def validate_model_in(
         except ValueError as exc:
             raise BadRequestException(message=str(exc)) from exc
 
-    _validate_sglang_smg_policy(model_in, stored)
+    # Existing deployments must still be stoppable with unsupported Router flags.
+    stop_only = (
+        isinstance(model_in, ModelUpdate)
+        and stored is not None
+        and "replicas" in model_in.model_fields_set
+        and model_in.replicas == 0
+        and not (effective.scaling_schedule and effective.scaling_schedule.enabled)
+        and all(
+            getattr(model_in, field) == getattr(stored, field)
+            for field in model_in.model_fields_set - {"replicas"}
+        )
+    )
+    _validate_sglang_smg_policy(model_in, stored, stopping_only=pause_only or stop_only)
 
     # A custom image carries its own version and is not described by the runner
     # catalog, so there is nothing for backend_version to select.
