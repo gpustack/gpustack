@@ -3,6 +3,7 @@ from urllib.parse import urljoin, urlparse
 from functools import partial
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
+from sqlalchemy import case, func
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -47,60 +48,77 @@ _LINKED_CLUSTER_PREVIEW_LIMIT = 5
 async def _query_referencing_clusters(
     session: AsyncSession,
     credential_id: int,
-) -> List[Tuple[int, str, Optional[int]]]:
-    """Fetch active clusters referencing ``credential_id``."""
-    stmt = (
-        select(
-            Cluster.id,
-            Cluster.name,
-            Cluster.owner_principal_id,
-        )
+    owner_principal_id: Optional[int],
+) -> Tuple[bool, List[Tuple[int, str]], int]:
+    """Count active clusters referencing ``credential_id`` and fetch a bounded preview."""
+    owner_match = (
+        Cluster.owner_principal_id == owner_principal_id
+        if owner_principal_id is not None
+        else Cluster.owner_principal_id.is_(None)
+    )
+    count_stmt = select(
+        func.count(Cluster.id),
+        func.coalesce(func.sum(case((owner_match, 1), else_=0)), 0),
+    ).where(
+        Cluster.credential_id == credential_id,
+        Cluster.deleted_at.is_(None),
+    )
+    total_refs_raw, visible_total_raw = (await session.exec(count_stmt)).one()
+    total_refs = int(total_refs_raw or 0)
+    visible_total = int(visible_total_raw or 0)
+    if total_refs == 0:
+        return False, [], 0
+    if visible_total == 0:
+        return True, [], 0
+
+    preview_stmt = (
+        select(Cluster.id, Cluster.name)
         .where(
             Cluster.credential_id == credential_id,
             Cluster.deleted_at.is_(None),
+            owner_match,
         )
         .order_by(Cluster.name.asc(), Cluster.id.asc())
+        .limit(_LINKED_CLUSTER_PREVIEW_LIMIT)
     )
-    rows = (await session.exec(stmt)).all()
-    return [
-        (cluster_id, cluster_name, owner_principal_id)
-        for cluster_id, cluster_name, owner_principal_id in rows
+    rows = (await session.exec(preview_stmt)).all()
+    preview = [
+        (cluster_id, cluster_name)
+        for cluster_id, cluster_name in rows
         if cluster_id is not None
     ]
+    return True, preview, visible_total
 
 
 def _credential_in_use_conflict(
-    credential: CloudCredential,
-    rows: List[Tuple[int, str, Optional[int]]],
+    credential_name: str,
+    visible_preview: List[Tuple[int, str]],
+    visible_total: int,
 ) -> ConflictException:
-    visible = [
-        (cluster_id, cluster_name)
-        for cluster_id, cluster_name, owner_principal_id in rows
-        if owner_principal_id == credential.owner_principal_id
-    ]
-    if not visible:
+    if not visible_preview:
         return ConflictException(
             message=(
-                f"Cannot delete cloud credential '{credential.name}' because it is "
+                f"Cannot delete cloud credential '{credential_name}' because it is "
                 "currently in use by one or more clusters."
             )
         )
-    names = [cluster_name for _, cluster_name in visible]
-    shown = ", ".join(f"'{n}'" for n in names[:_LINKED_CLUSTER_PREVIEW_LIMIT])
-    extra = len(names) - _LINKED_CLUSTER_PREVIEW_LIMIT
+    names = [cluster_name for _, cluster_name in visible_preview]
+    shown = ", ".join(f"'{n}'" for n in names)
+    extra = max(0, visible_total - len(names))
     if extra > 0:
         shown = f"{shown} (and {extra} more)"
-    noun = "cluster" if len(names) == 1 else "clusters"
+    noun = "cluster" if visible_total == 1 else "clusters"
     return ConflictException(
         message=(
-            f"Cannot delete cloud credential '{credential.name}' because it is "
+            f"Cannot delete cloud credential '{credential_name}' because it is "
             f"currently used by {noun}: {shown}."
         ),
         details={
             "clusters": [
                 {"id": cluster_id, "name": cluster_name}
-                for cluster_id, cluster_name in visible
-            ]
+                for cluster_id, cluster_name in visible_preview
+            ],
+            "total": visible_total,
         },
     )
 
@@ -216,18 +234,13 @@ async def update(
             )
 
     # Preserve the stored secret when an edit leaves it blank or null.
-    update_source: Any = input
     if "secret" in input.model_fields_set and (
         input.secret is None or not input.secret.strip()
     ):
-        update_source = {
-            key: getattr(input, key, None)
-            for key in input.model_fields_set
-            if key != "secret"
-        }
+        input.model_fields_set.discard("secret")
 
     try:
-        await CloudCredential.update(existing, session=session, source=update_source)
+        await CloudCredential.update(existing, session=session, source=input)
     except APIHTTPException:
         raise
     except Exception as e:
@@ -245,15 +258,30 @@ async def delete(session: SessionDep, ctx: TenantContextDep, id: int):
         raise NotFoundException(message=f"cloud credential {id} not found")
     assert_org_owned_writable(ctx, existing, resource_label="cloud credential")
 
-    referencing = await _query_referencing_clusters(session, existing.id)
-    if referencing:
-        raise _credential_in_use_conflict(existing, referencing)
+    # Snapshot scalar identifiers before delete() so an IntegrityError rollback
+    # cannot leave ORM attributes expired when re-querying referencing clusters.
+    credential_id = existing.id
+    credential_name = existing.name
+    owner_principal_id = existing.owner_principal_id
+
+    has_refs, visible_preview, visible_total = await _query_referencing_clusters(
+        session, credential_id, owner_principal_id
+    )
+    if has_refs:
+        raise _credential_in_use_conflict(
+            credential_name, visible_preview, visible_total
+        )
 
     try:
         await existing.delete(session=session)
     except IntegrityError:
-        referencing = await _query_referencing_clusters(session, existing.id)
-        raise _credential_in_use_conflict(existing, referencing)
+        await session.rollback()
+        has_refs, visible_preview, visible_total = await _query_referencing_clusters(
+            session, credential_id, owner_principal_id
+        )
+        raise _credential_in_use_conflict(
+            credential_name, visible_preview, visible_total
+        )
     except Exception as e:
         raise InternalServerErrorException(
             message=f"Failed to delete cloud credential: {e}"

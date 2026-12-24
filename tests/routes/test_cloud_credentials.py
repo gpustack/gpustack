@@ -8,12 +8,17 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 
 from gpustack.api.exceptions import register_handlers
 from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.routes import cloud_credentials
-from gpustack.schemas.clusters import CloudCredential, ClusterProvider
+from gpustack.schemas.clusters import (
+    CloudCredential,
+    CloudCredentialUpdate,
+    ClusterProvider,
+)
 from gpustack.schemas.common import PaginatedList, Pagination
 from gpustack.schemas.principals import OrgRole, PrincipalType
 from gpustack.server.db import get_session
@@ -55,12 +60,23 @@ def _credential(
     )
 
 
+def _count_result(total_refs: int, visible_total: int) -> MagicMock:
+    result = MagicMock()
+    result.one.return_value = (total_refs, visible_total)
+    return result
+
+
+def _rows_result(rows: list[tuple[int, str]]) -> MagicMock:
+    result = MagicMock()
+    result.all.return_value = rows
+    return result
+
+
 @pytest.fixture
 def env(monkeypatch):
-    exec_result = MagicMock()
-    exec_result.all.return_value = []
     session = AsyncMock()
-    session.exec = AsyncMock(return_value=exec_result)
+    session.exec = AsyncMock(return_value=_count_result(0, 0))
+    session.rollback = AsyncMock()
 
     @asynccontextmanager
     async def session_context():
@@ -79,7 +95,6 @@ def env(monkeypatch):
             app=app,
             client=client,
             session=session,
-            exec_result=exec_result,
         )
 
 
@@ -129,12 +144,8 @@ def test_update_preserves_stored_secret_when_blank_or_omitted(
 
     async def fake_update(self, session, source):
         captured_sources.append(source)
-        if isinstance(source, dict):
-            for key, val in source.items():
-                setattr(self, key, val)
-        else:
-            for key in source.model_fields_set:
-                setattr(self, key, getattr(source, key))
+        for key in source.model_fields_set:
+            setattr(self, key, getattr(source, key))
 
     monkeypatch.setattr(CloudCredential, "one_by_id", AsyncMock(return_value=cred))
     monkeypatch.setattr(CloudCredential, "update", fake_update)
@@ -150,9 +161,8 @@ def test_update_preserves_stored_secret_when_blank_or_omitted(
     assert cred.name == "do-prod-renamed"
     assert "private-cloud-secret" not in response.text
     assert len(captured_sources) == 1
-    if secret_value != "omitted":
-        assert isinstance(captured_sources[0], dict)
-        assert "secret" not in captured_sources[0]
+    assert isinstance(captured_sources[0], CloudCredentialUpdate)
+    assert "secret" not in captured_sources[0].model_fields_set
 
 
 def test_delete_blocks_when_in_use_and_identifies_referencing_clusters(
@@ -162,10 +172,12 @@ def test_delete_blocks_when_in_use_and_identifies_referencing_clusters(
     delete_spy = AsyncMock()
     monkeypatch.setattr(CloudCredential, "one_by_id", AsyncMock(return_value=cred))
     monkeypatch.setattr(CloudCredential, "delete", delete_spy)
-    env.exec_result.all.return_value = [
-        (1, "cluster-a", 101),
-        (2, "cluster-b", 101),
-    ]
+    env.session.exec = AsyncMock(
+        side_effect=[
+            _count_result(2, 2),
+            _rows_result([(1, "cluster-a"), (2, "cluster-b")]),
+        ]
+    )
 
     response = env.client.delete("/v2/cloud-credentials/20")
 
@@ -177,26 +189,38 @@ def test_delete_blocks_when_in_use_and_identifies_referencing_clusters(
         "clusters": [
             {"id": 1, "name": "cluster-a"},
             {"id": 2, "name": "cluster-b"},
-        ]
+        ],
+        "total": 2,
     }
     delete_spy.assert_not_awaited()
 
 
-def test_delete_truncates_many_referencing_clusters_in_message(monkeypatch, env):
+def test_delete_bounds_preview_query_and_caps_details_payload(monkeypatch, env):
     cred = _credential(cred_id=20, name="do-prod", owner_principal_id=101)
     delete_spy = AsyncMock()
     monkeypatch.setattr(CloudCredential, "one_by_id", AsyncMock(return_value=cred))
     monkeypatch.setattr(CloudCredential, "delete", delete_spy)
-    env.exec_result.all.return_value = [
-        (idx, f"cluster-{idx}", 101) for idx in range(1, 8)
-    ]
+    env.session.exec = AsyncMock(
+        side_effect=[
+            _count_result(7, 7),
+            _rows_result([(idx, f"cluster-{idx}") for idx in range(1, 6)]),
+        ]
+    )
 
     response = env.client.delete("/v2/cloud-credentials/20")
 
     assert response.status_code == 409
     body = response.json()
     assert "(and 2 more)" in body["message"]
-    assert len(body["details"]["clusters"]) == 7
+    assert len(body["details"]["clusters"]) == 5
+    assert body["details"]["total"] == 7
+    preview_stmt = env.session.exec.call_args_list[1].args[0]
+    compiled = str(
+        preview_stmt.compile(
+            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+        )
+    )
+    assert "LIMIT 5" in compiled
     delete_spy.assert_not_awaited()
 
 
@@ -205,17 +229,20 @@ def test_delete_does_not_leak_foreign_cluster_names(monkeypatch, env):
     delete_spy = AsyncMock()
     monkeypatch.setattr(CloudCredential, "one_by_id", AsyncMock(return_value=cred))
     monkeypatch.setattr(CloudCredential, "delete", delete_spy)
-    env.exec_result.all.return_value = [(99, "secret-other-org-cluster", 202)]
+    # One active reference exists, but zero belong to the credential's owner.
+    env.session.exec = AsyncMock(return_value=_count_result(1, 0))
 
     response = env.client.delete("/v2/cloud-credentials/20")
 
     assert response.status_code == 409
-    assert "secret-other-org-cluster" not in response.text
     assert "details" not in response.json()
+    env.session.exec.assert_awaited_once()
     delete_spy.assert_not_awaited()
 
 
-def test_delete_converts_concurrent_integrity_error_to_conflict(monkeypatch, env):
+def test_delete_rolls_back_before_requerying_on_concurrent_integrity_error(
+    monkeypatch, env
+):
     cred = _credential(cred_id=20, name="do-prod", owner_principal_id=101)
     monkeypatch.setattr(CloudCredential, "one_by_id", AsyncMock(return_value=cred))
     monkeypatch.setattr(
@@ -223,18 +250,33 @@ def test_delete_converts_concurrent_integrity_error_to_conflict(monkeypatch, env
         "delete",
         AsyncMock(side_effect=IntegrityError("DELETE", {}, Exception("fk"))),
     )
-    first_result = MagicMock()
-    first_result.all.return_value = []
-    second_result = MagicMock()
-    second_result.all.return_value = [(7, "raced-cluster", 101)]
-    env.session.exec = AsyncMock(side_effect=[first_result, second_result])
+    events: list[str] = []
+    exec_results = iter(
+        [
+            _count_result(0, 0),
+            _count_result(1, 1),
+            _rows_result([(7, "raced-cluster")]),
+        ]
+    )
+
+    async def tracked_exec(*args, **kwargs):
+        events.append("exec")
+        return next(exec_results)
+
+    async def tracked_rollback():
+        events.append("rollback")
+
+    env.session.exec = AsyncMock(side_effect=tracked_exec)
+    env.session.rollback = AsyncMock(side_effect=tracked_rollback)
 
     response = env.client.delete("/v2/cloud-credentials/20")
 
     assert response.status_code == 409, response.text
+    assert events == ["exec", "rollback", "exec", "exec"]
     assert "raced-cluster" in response.json()["message"]
     assert response.json()["details"] == {
-        "clusters": [{"id": 7, "name": "raced-cluster"}]
+        "clusters": [{"id": 7, "name": "raced-cluster"}],
+        "total": 1,
     }
 
 
@@ -243,11 +285,12 @@ def test_delete_succeeds_when_unused(monkeypatch, env):
     delete_spy = AsyncMock()
     monkeypatch.setattr(CloudCredential, "one_by_id", AsyncMock(return_value=cred))
     monkeypatch.setattr(CloudCredential, "delete", delete_spy)
-    env.exec_result.all.return_value = []
+    env.session.exec = AsyncMock(return_value=_count_result(0, 0))
 
     response = env.client.delete("/v2/cloud-credentials/20")
 
     assert response.status_code == 200, response.text
+    env.session.exec.assert_awaited_once()
     delete_spy.assert_awaited_once_with(session=env.session)
 
 
@@ -256,7 +299,6 @@ def test_delete_rejects_unauthorized_caller_before_checking_clusters(monkeypatch
     delete_spy = AsyncMock()
     monkeypatch.setattr(CloudCredential, "one_by_id", AsyncMock(return_value=cred))
     monkeypatch.setattr(CloudCredential, "delete", delete_spy)
-    env.exec_result.all.return_value = [(1, "sensitive-cluster", 101)]
     env.app.dependency_overrides[get_tenant_context] = lambda: _context(
         principal_id=101,
         org_role=OrgRole.MEMBER,
@@ -265,6 +307,5 @@ def test_delete_rejects_unauthorized_caller_before_checking_clusters(monkeypatch
     response = env.client.delete("/v2/cloud-credentials/20")
 
     assert response.status_code == 403
-    assert "sensitive-cluster" not in response.text
     env.session.exec.assert_not_awaited()
     delete_spy.assert_not_awaited()
