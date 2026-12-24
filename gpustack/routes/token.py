@@ -25,6 +25,7 @@ from gpustack.api.auth import (
     gateway_token_auth,
     inference_scope,
     is_policy_rejection,
+    mcp_scope,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_DOWNSTREAM_CONN_HEADER,
     GATEWAY_REQUEST_PRIORITY_HEADER,
@@ -442,6 +443,25 @@ async def server_auth(
 # (``higress.io/ignore-path-case: "false"``).
 _MCP_PATH_PREFIX = "/mcp/"
 
+# The hub endpoint: the aggregate every published tool is reachable through.
+# It is a path of its own, not a server under ``/mcp/{owner_name}/{slug}``.
+_MCP_HUB_PATH = "/mcp"
+
+
+def _is_mcp_hub_path(raw_path: Optional[str]) -> bool:
+    """Whether a request path is the hub endpoint, ``/mcp``.
+
+    The query string and fragment are dropped and one trailing slash is
+    tolerated, the same normalization the server-path parser applies.
+    Anything else under ``/mcp/`` names a server and is left to that branch.
+    """
+    if raw_path is None:
+        return False
+    path = raw_path.split("#", 1)[0].split("?", 1)[0]
+    if path.endswith("/"):
+        path = path[:-1]
+    return path == _MCP_HUB_PATH
+
 
 def _mcp_server_path_key(raw_path: Optional[str]) -> Optional[Tuple[str, str]]:
     """The ``(owner_name, slug)`` a request path names, or ``None``.
@@ -520,6 +540,61 @@ async def _live_mcp_server_by_path(
     return server
 
 
+async def _authorize_mcp_hub(
+    request: Request,
+    session: SessionDep,
+    user: Optional[User],
+    api_key: Optional[ApiKey],
+    consumer: str,
+    request_conn: str,
+    jwt_manager: JWTManager,
+    identity_asserted: bool,
+) -> Response:
+    """The hub branch of ``/token-auth``.
+
+    ``/mcp`` has no server row to look up and no route-level grants. The hub
+    is an authenticated endpoint: which tools a caller may see is decided per
+    tool when ``tools/list`` is answered from the database, and which provider
+    a ``tools/call`` may reach is decided by the provider route. What this
+    branch can decide is the one thing every hub caller needs -- the ``mcp``
+    scope -- plus the model restriction that can never be satisfied without a
+    model.
+    """
+    if user is None:
+        # The hub is not public. An anonymous caller is refused here rather
+        # than admitted by ``get_scopes``' ALL default for a keyless caller.
+        raise credentials_exception()
+    if api_key is not None and getattr(api_key, "allowed_model_names", None):
+        logger.info("Denied the MCP hub to a key restricted to specific models")
+        raise ForbiddenException(message="Not allowed to access the MCP hub")
+    mcp_scope(request, user)
+
+    priority = await _caller_priority(session, user, api_key)
+    cache_token = jwt_manager.create_token(
+        {
+            "consumer": consumer,
+            "model": "mcp-server:hub",
+            "conn": request_conn,
+            **({"key": api_key.id} if api_key is not None else {}),
+            **({"priority": priority} if priority is not None else {}),
+        },
+        expires_delta=timedelta(minutes=5),
+    )
+    headers = {
+        "X-Mse-Consumer": consumer,
+        AUTH_CACHE_HEADER: cache_token,
+        **_priority_headers(priority),
+    }
+    if (
+        not identity_asserted
+        and api_key is not None
+        and api_key.id is not None
+        and gateway_ref_indexable(api_key, user)
+    ):
+        headers[GATEWAY_ASSERTED_KEY_REF_HEADER] = str(api_key.id)
+    return Response(status_code=200, headers=headers)
+
+
 async def _authorize_mcp_server(
     request: Request,
     session: SessionDep,
@@ -532,14 +607,16 @@ async def _authorize_mcp_server(
 ) -> Optional[Response]:
     """The MCP branch of ``/token-auth``, or ``None`` when this is not one.
 
-    The server is the one the request path names. The gateway plugin sets
-    ``x-original-uri`` / ``x-forwarded-uri`` from the request it is authorizing,
-    after the client's own headers are copied, so the path is the route the
-    router matched on and the one thing the server and the gateway necessarily
-    agree on. No header names the server: the MCP ingress used to write one at
-    the route layer, but Envoy applies route-level header mutations in the
-    router filter, after ext-auth runs, so what reached this endpoint was the
-    client's own copy.
+    The hub endpoint ``/mcp`` is authorized on scope alone: it has no server
+    row and no route-level grants. Everything else under ``/mcp/`` names a
+    server, and the server is the one the request path names. The gateway
+    plugin sets ``x-original-uri`` / ``x-forwarded-uri`` from the request it is
+    authorizing, after the client's own headers are copied, so the path is the
+    route the router matched on and the one thing the server and the gateway
+    necessarily agree on. No header names the server: the MCP ingress used to
+    write one at the route layer, but Envoy applies route-level header
+    mutations in the router filter, after ext-auth runs, so what reached this
+    endpoint was the client's own copy.
 
     The policy check mirrors a model route: PUBLIC admits anonymous, AUTHED any
     authenticated caller, ALLOWED_PRINCIPALS the grant rows, with a platform
@@ -550,6 +627,17 @@ async def _authorize_mcp_server(
     raw_path = request.headers.get("x-original-uri") or request.headers.get(
         "x-forwarded-uri"
     )
+    if _is_mcp_hub_path(raw_path):
+        return await _authorize_mcp_hub(
+            request=request,
+            session=session,
+            user=user,
+            api_key=api_key,
+            consumer=consumer,
+            request_conn=request_conn,
+            jwt_manager=jwt_manager,
+            identity_asserted=identity_asserted,
+        )
     try:
         key = _mcp_server_path_key(raw_path)
     except ValueError as rejected:
@@ -591,9 +679,10 @@ async def _authorize_mcp_server(
         )
 
     if user is not None and server.access_policy != AccessPolicyEnum.PUBLIC:
-        # Same requirement as a model route: the data plane needs an
-        # inference-scoped key, so a management-only key cannot call MCP.
-        inference_scope(request, user)
+        # Same requirement as a model route, on the MCP side of the scope
+        # split: the data plane needs an mcp-scoped key, so an inference-only
+        # or management-only key cannot call MCP.
+        mcp_scope(request, user)
 
     priority = await _caller_priority(session, user, api_key)
     # The marker's model claim is never compared on MCP (there is no fallback

@@ -587,6 +587,212 @@ async def test_the_mcp_prefix_is_matched_case_sensitively(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/mcp",
+        "/mcp/",
+        "/mcp?protocolVersion=2025-06-18",
+        "/mcp/?x=1#fragment",
+    ],
+)
+async def test_the_hub_branch_matches_the_exact_mcp_path(monkeypatch, path):
+    """The hub is ``/mcp`` and nothing else: a query string and one trailing
+    slash are ignored, and every other path under ``/mcp/`` is a server path.
+    The hub branch has no server row to look up, so it must not even try."""
+
+    async def _no_server(*args, **kwargs):
+        raise AssertionError("the hub branch must not look up a server")
+
+    monkeypatch.setattr("gpustack.routes.token._live_mcp_server_by_path", _no_server)
+    _install_asserted_lookups(
+        monkeypatch, _api_key(scope=[PermissionScope.MCP]), _principal()
+    )
+    _forbid_credential_auth(monkeypatch)
+
+    response = await server_auth(
+        _request(
+            {
+                GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+                "x-original-uri": path,
+            }
+        ),
+        session=object(),
+    )
+
+    assert response.status_code == 200
+    assert response.headers["X-Mse-Consumer"] == f"{ACCESS_KEY}.gpustack-7"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scope,allowed",
+    [
+        ([PermissionScope.MCP], True),
+        ([PermissionScope.ALL], True),
+        ([PermissionScope.INFERENCE], False),
+        ([PermissionScope.MANAGEMENT], False),
+        ([], False),
+    ],
+)
+async def test_the_hub_branch_admits_the_mcp_scope_only(monkeypatch, scope, allowed):
+    """The hub has no server grants to consult, so the scope is the whole
+    verdict. An inference-only key is refused here even though the same key
+    would pass the model branch."""
+
+    async def _no_server(*args, **kwargs):
+        raise AssertionError("the hub branch must not look up a server")
+
+    monkeypatch.setattr("gpustack.routes.token._live_mcp_server_by_path", _no_server)
+    _install_asserted_lookups(monkeypatch, _api_key(scope=scope), _principal())
+    _forbid_credential_auth(monkeypatch)
+
+    request = _request(
+        {
+            GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+            GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+            "x-original-uri": "/mcp",
+        }
+    )
+    if allowed:
+        response = await server_auth(request, session=object())
+        assert response.status_code == 200
+    else:
+        with pytest.raises(ForbiddenException) as raised:
+            await server_auth(request, session=object())
+        assert raised.value.message == (
+            "API key does not have permission to access MCP features"
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_model_restricted_key_is_denied_on_the_hub(monkeypatch):
+    """The hub has no model either, so a key narrowed to a model list can
+    never satisfy the restriction."""
+
+    async def _no_server(*args, **kwargs):
+        raise AssertionError("the hub branch must not look up a server")
+
+    monkeypatch.setattr("gpustack.routes.token._live_mcp_server_by_path", _no_server)
+    _install_asserted_lookups(
+        monkeypatch, _api_key(allowed_model_names=["other/model"]), _principal()
+    )
+    _forbid_credential_auth(monkeypatch)
+
+    with pytest.raises(ForbiddenException) as raised:
+        await server_auth(
+            _request(
+                {
+                    GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                    GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+                    "x-original-uri": "/mcp",
+                }
+            ),
+            session=object(),
+        )
+
+    assert raised.value.message == "Not allowed to access the MCP hub"
+
+
+@pytest.mark.asyncio
+async def test_an_anonymous_caller_is_denied_on_the_hub(monkeypatch):
+    """``/mcp`` is an authenticated endpoint. A caller the gateway could not
+    identify is refused even when the request carries the gateway token, so
+    the keyless ALL default in ``get_scopes`` never admits it."""
+
+    async def _anonymous(request, **kwargs):
+        raise UnauthorizedException(message="Invalid authentication credentials")
+
+    monkeypatch.setattr("gpustack.routes.token.authenticate_request", _anonymous)
+
+    with pytest.raises(UnauthorizedException):
+        await server_auth(
+            _request(
+                {
+                    GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                    "x-original-uri": "/mcp",
+                }
+            ),
+            session=object(),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scope,allowed",
+    [
+        ([PermissionScope.MCP], True),
+        ([PermissionScope.ALL], True),
+        ([PermissionScope.INFERENCE], False),
+        ([PermissionScope.MANAGEMENT], False),
+    ],
+)
+async def test_a_non_public_server_requires_the_mcp_scope(monkeypatch, scope, allowed):
+    """A non-public MCP server takes the MCP side of the scope split: an
+    inference-only key used to pass here and must not any more."""
+    _install_mcp_path_lookup(
+        monkeypatch,
+        {("default", "docs"): _mcp_server(access_policy=AccessPolicyEnum.AUTHED)},
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.token.mcp_server_allowed_for_user",
+        AsyncMock(return_value=True),
+    )
+    _install_asserted_lookups(monkeypatch, _api_key(scope=scope), _principal())
+    _forbid_credential_auth(monkeypatch)
+
+    request = _request(
+        {
+            GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+            GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
+            "x-original-uri": "/mcp/default/docs",
+        }
+    )
+    if allowed:
+        response = await server_auth(request, session=object())
+        assert response.status_code == 200
+    else:
+        with pytest.raises(ForbiddenException) as raised:
+            await server_auth(request, session=object())
+        assert raised.value.message == (
+            "API key does not have permission to access MCP features"
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_public_server_still_admits_an_anonymous_caller(monkeypatch):
+    """The scope split is for non-public servers only: a public MCP server
+    keeps the anonymous access a public model route has."""
+    _install_mcp_path_lookup(
+        monkeypatch,
+        {("default", "docs"): _mcp_server(access_policy=AccessPolicyEnum.PUBLIC)},
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.token.mcp_server_allowed_for_user",
+        AsyncMock(return_value=True),
+    )
+
+    async def _anonymous(request, **kwargs):
+        raise UnauthorizedException(message="Invalid authentication credentials")
+
+    monkeypatch.setattr("gpustack.routes.token.authenticate_request", _anonymous)
+
+    response = await server_auth(
+        _request(
+            {
+                GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+                "x-original-uri": "/mcp/default/docs",
+            }
+        ),
+        session=object(),
+    )
+
+    assert response.status_code == 200
+    assert response.headers["X-Mse-Consumer"] == "none"
+
+
+@pytest.mark.asyncio
 async def test_form_a_returns_a_key_ref_and_the_same_consumer(
     monkeypatch, route_policy
 ):
