@@ -11,6 +11,7 @@ from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
     get_ingress_fallback_envoyfilter,
 )
 from gpustack.gateway.utils import (
+    cleanup_orphaned_fallback_filters,
     ensure_fallback_filter,
     gpustack_fallback_path_header,
     gpustack_original_path_header,
@@ -218,7 +219,59 @@ def test_get_4xx_5xx_fallback_value_both_classes_sorted_and_deduped():
     assert classes == ["4xx", "5xx"]
 
 
-@pytest.mark.parametrize("bad_codes", [[], ["429"], ["5xx", "invalid"]])
+def test_get_4xx_5xx_fallback_value_single_exact_code():
+    # An exact code re-enters on that code alone, as a plain
+    # single_predicate: the LB drain triggers on the one connectivity
+    # code (NC/UF/UH synthesise under 503) without pulling deterministic
+    # application errors into a class. The local-reply discriminator is
+    # deliberately NOT used here -- it needs Envoy 1.38 and the bundled
+    # gateway ships 1.36, and an unknown typed_config NACKs the whole
+    # route patch; the drain default is scoped by pool composition instead
+    # (see sync_model_route_lb).
+    value = get_4xx_5xx_fallback_value(
+        "ai-route-route-41.internal",
+        fallback_status_codes=["503"],
+    )
+    matcher = value["typed_per_filter_config"]["envoy.filters.http.custom_response"][
+        "value"
+    ]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+    status_pred, _not_lb = matcher["predicate"]["and_matcher"]["predicate"]
+    assert "or_matcher" not in status_pred
+    assert status_pred["single_predicate"]["value_match"] == {"exact": "503"}
+    assert status_pred["single_predicate"]["input"]["typed_config"]["@type"].endswith(
+        "HttpResponseStatusCodeMatchInput"
+    )
+
+
+def test_get_4xx_5xx_fallback_value_class_and_exact_mixed():
+    value = get_4xx_5xx_fallback_value(
+        "ai-route-route-41.internal",
+        fallback_status_codes=["5xx", "404"],
+    )
+    matcher = value["typed_per_filter_config"]["envoy.filters.http.custom_response"][
+        "value"
+    ]["custom_response_matcher"]["matcher_list"]["matchers"][0]
+    status_or, _not_lb = matcher["predicate"]["and_matcher"]["predicate"]
+    # sorted: "404" before "5xx"; each keeps its own input kind
+    by_type = [
+        p["single_predicate"]["input"]["typed_config"]["@type"].rsplit(".", 1)[1]
+        for p in status_or["or_matcher"]["predicate"]
+    ]
+    assert by_type == [
+        "HttpResponseStatusCodeMatchInput",
+        "HttpResponseStatusCodeClassMatchInput",
+    ]
+    exacts = [
+        p["single_predicate"]["value_match"]["exact"]
+        for p in status_or["or_matcher"]["predicate"]
+    ]
+    assert exacts == ["404", "5xx"]
+
+
+@pytest.mark.parametrize(
+    "bad_codes",
+    [[], ["999"], ["600"], ["4x"], ["5xx", "invalid"], ["5033"], ["0xx"]],
+)
 def test_get_4xx_5xx_fallback_value_rejects_empty_or_invalid_codes(bad_codes):
     with pytest.raises(ValueError):
         get_4xx_5xx_fallback_value(
@@ -259,6 +312,37 @@ async def test_ensure_fallback_filter_updates_existing_filter_on_status_code_cha
     assert status_pred["single_predicate"]["value_match"] == {"exact": "5xx"}
 
 
+@pytest.mark.asyncio
+async def test_orphan_cleanup_prunes_lb_filters_of_removed_routes():
+    api = MagicMock()
+    names = [
+        "ai-route-route-1.internal",
+        "ai-route-route-9.internal",
+        "gpustack-lb-ai-route-route-1.internal",
+        "gpustack-lb-ai-route-route-9.internal",
+        "gpustack-lb-unrelated",
+    ]
+
+    async def list_envoyfilters(namespace, label_selector):
+        if namespace != "higress-system":
+            return {"items": []}
+        return {"items": [{"metadata": {"name": name}} for name in names]}
+
+    api.list_envoyfilters = list_envoyfilters
+    api.delete_envoyfilter = AsyncMock()
+
+    await cleanup_orphaned_fallback_filters(
+        resource_namespace="gpustack",
+        gateway_namespace="higress-system",
+        expected_names=["ai-route-route-1.internal"],
+        networking_istio_api=api,
+    )
+
+    assert sorted(
+        call.kwargs["name"] for call in api.delete_envoyfilter.await_args_list
+    ) == ["ai-route-route-9.internal", "gpustack-lb-ai-route-route-9.internal"]
+
+
 def test_transformer_plugin_fallback_path_req_rules():
     # fix-4890: ai-proxy rewrites :path before upstream, so `use_original_request_uri`
     # is not enough. We snapshot :path into x-gpustack-original-path first, then on
@@ -267,6 +351,9 @@ def test_transformer_plugin_fallback_path_req_rules():
     cfg = MagicMock()
     cfg.gateway_plugin = {}
     cfg.gateway_plugin_server_url = "http://127.0.0.1"
+    cfg.get_namespace.return_value = "higress-system"
+    cfg.gateway_namespace = "higress-system"
+    cfg.get_derived_gateway_hop_marker.return_value = "gateway-hop-marker"
     _, spec = transformer_plugin(cfg)
     rules = spec.defaultConfig["reqRules"]
 

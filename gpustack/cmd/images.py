@@ -37,7 +37,7 @@ topograph_version = "v1.0.0"
 mooncake_version = "0.3.14-cpu"
 model_transfer_version = "v0.1.2"
 modelexpress_server_version = "v0.9.0"
-llm_router_version = "v0.6.3"
+llm_router_version = "v0.6.4"
 envoy_version = "distroless-v1.33.2"
 llm_d_router_disagg_sidecar_version = "v1.1.0"
 python_version = "3.12-alpine"
@@ -49,8 +49,8 @@ append_images(
     f"gpustack/mirrored-higress-higress:{higress_version}",
     f"gpustack/mirrored-higress-pilot:{higress_version}",
     f"gpustack/mirrored-higress-gateway:{higress_version}",
-    f"grafana/alloy:{alloy_version}",
-    f"grafana/tempo:{tempo_version}",
+    f"gpustack/mirrored-alloy:{alloy_version}",
+    f"gpustack/mirrored-tempo:{tempo_version}",
     # GPUStack Operator and its workload dependencies.
     # Includes SSH instances, Kueue, node discovery, and CSI storage.
     # Optional workloads use Topograph, Mooncake, model delivery, routers,

@@ -8,6 +8,8 @@ GPUStack'e katkıda bulunmaya zaman ayırdığınız için teşekkür ederiz!
 
 Lütfen [Davranış Kuralları](./code-of-conduct.md)'nı inceleyin ve uygulayın.
 
+Bir modelin başlatma ayarlarını eklemek veya güncellemek için [dağıtım tarifi katkı kılavuzuna](https://github.com/gpustack/gpustack/blob/main/recipes/CONTRIBUTING.md) bakın.
+
 ## Sorun Bildirme { #filing-issues }
 
 Herhangi bir hata bulursanız veya herhangi bir sorunla karşılaşırsanız, lütfen bildirilen sorunu arayın, çünkü birisi aynı sorunu yaşamış olabilir veya aktif olarak bir çözüm üzerinde çalışıyoruz.

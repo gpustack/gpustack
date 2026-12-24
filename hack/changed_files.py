@@ -9,14 +9,34 @@ import subprocess
 import sys
 from typing import Iterable, List, Optional, Sequence, Set
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 SPECIAL_TEST_MAP = {
+    "gpustack/api/auth.py": [
+        "tests/api",
+        "tests/routes/test_route_auth_invariants.py",
+        "tests/routes/test_tenant_isolation_matrix.py",
+    ],
+    "gpustack/api/route_invariants.py": [
+        "tests/routes/test_route_auth_invariants.py",
+        "tests/routes/test_tenant_isolation_invariants.py",
+    ],
+    "gpustack/api/tenant.py": [
+        "tests/api",
+        "tests/routes/test_route_auth_invariants.py",
+        "tests/routes/test_tenant_isolation_invariants.py",
+        "tests/routes/test_tenant_isolation_matrix.py",
+    ],
     "gpustack/routes": ["tests/routes", "tests/routers"],
     "gpustack/codegen": ["tests/client/test_codegen_freshness.py"],
     "gpustack/client": ["tests/client"],
     "gpustack/migrations": ["tests/migrations"],
+    "gpustack/schemas": [
+        "tests/schemas",
+        "tests/routes/test_tenant_isolation_invariants.py",
+        "tests/routes/test_tenant_isolation_matrix.py",
+    ],
+    "gpustack/mixins": ["tests/mixins"],
     "charts": ["tests/charts", "tests/k8s"],
     "pack": ["tests/pack"],
     "hack": ["tests/hack"],

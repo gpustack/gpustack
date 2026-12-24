@@ -54,6 +54,25 @@ def test_cached_lookup_never_falls_back_to_http(instance, enabled, watching, pre
     transport.get_httpx_client.assert_not_called()
 
 
+@pytest.mark.parametrize('enabled', [False, True])
+@pytest.mark.parametrize('watching', [False, True])
+@pytest.mark.parametrize('present', [False, True])
+def test_cached_list_never_falls_back_to_http(instance, enabled, watching, present):
+    transport = MagicMock()
+    client = ModelInstanceClient(transport, enable_cache=enabled)
+    client._watch_started = watching
+    client._cache = {instance.id: instance} if present else {}
+
+    if enabled and watching:
+        result = client.list_cached()
+        assert result.items == ([instance] if present else [])
+        assert result.pagination.total == (1 if present else 0)
+    else:
+        with pytest.raises(ServiceUnavailableException):
+            client.list_cached()
+    transport.get_httpx_client.assert_not_called()
+
+
 @pytest.mark.parametrize(
     'operation,payload,path,method',
     [
@@ -204,4 +223,35 @@ def test_configuration_checked_get_bypasses_watch_cache(instance, status):
         assert client.get(instance.id, check_configuration=True) == instance
     send.assert_called_once_with(
         '/model-instances/7', params={'check_configuration': True}
+    )
+
+
+@pytest.mark.parametrize('status', [200, 412])
+def test_conditional_delete_sends_the_expected_placement(status):
+    from gpustack.api.exceptions import PreconditionFailedException
+
+    transport = MagicMock()
+    send = transport.get_httpx_client.return_value.delete
+    send.return_value = httpx.Response(
+        status,
+        json=(
+            None
+            if status == 200
+            else {
+                'code': 412,
+                'reason': 'PreconditionFailed',
+                'message': 'Model instance placement has changed',
+            }
+        ),
+    )
+    client = ModelInstanceClient(transport)
+    if status == 412:
+        with pytest.raises(PreconditionFailedException):
+            client.delete_if_placed(7, 1, '192.0.2.4', None)
+    else:
+        assert client.delete_if_placed(7, 1, '192.0.2.4', None) is None
+    # An unset field is sent empty, so the server expects it to stay unset.
+    send.assert_called_once_with(
+        '/model-instances/7',
+        params={'worker_id': 1, 'worker_ip': '192.0.2.4', 'worker_ifname': ''},
     )

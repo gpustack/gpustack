@@ -15,6 +15,7 @@ from prometheus_client.core import (
     GaugeMetricFamily,
     InfoMetricFamily,
 )
+from gpustack.api.exceptions import ServiceUnavailableException
 from gpustack.client.generated_clientset import ClientSet
 from gpustack.config.config import Config
 from gpustack.logging import setup_logging, uvicorn_log_config
@@ -142,6 +143,7 @@ class MetricExporter(Collector):
         self._hardware_identity = None
         self._hardware_identity_lock = Lock()
         self._hardware_identity_refresh_lock = Lock()
+        self._collectors_registered = False
 
     def collect(self):
         with ThreadPoolExecutor() as executor:
@@ -333,16 +335,7 @@ class MetricExporter(Collector):
         # (compute_worker_allocated against the ModelInstance table). We
         # recompute here purely to keep the Prometheus metric working,
         # using the same helper to guarantee identical math.
-        allocated_vram: dict[int, int] = {}
-        try:
-            clientset = self._clientset_getter()
-            if clientset is not None:
-                model_instances = clientset.model_instances.list()
-                allocated_vram = compute_worker_allocated(
-                    model_instances.items, self._worker_id_getter()
-                ).vram
-        except Exception as e:
-            logger.error(f"Failed to compute allocated GPU memory for metrics: {e}")
+        allocated_vram = self._collect_allocated_vram()
 
         if status.gpu_devices is not None:
             for i, d in enumerate(status.gpu_devices):
@@ -443,6 +436,27 @@ class MetricExporter(Collector):
         yield filesystem_total
         yield filesystem_used
         yield filesystem_utilization_rate
+
+    def _collect_allocated_vram(self) -> dict[int, int]:
+        if self._clientset_getter is None:
+            return {}
+        try:
+            clientset = self._clientset_getter()
+            if clientset is None:
+                return {}
+            model_instances = clientset.model_instances.list_cached()
+            return compute_worker_allocated(
+                model_instances.items, self._worker_id_getter()
+            ).vram
+        except ServiceUnavailableException:
+            logger.debug(
+                "Model instance cache is not synchronized; omitting "
+                "allocated GPU memory for metrics."
+            )
+            return {}
+        except Exception as e:
+            logger.error(f"Failed to compute allocated GPU memory for metrics: {e}")
+            return {}
 
     def _worker_registration(self):
         if self._worker_uuid_getter is None:
@@ -619,13 +633,23 @@ class MetricExporter(Collector):
     def collect_runtime_metrics(self):
         yield from runtime_metrics_values(self._cache, "unified")
 
+    def _register_collectors(self):
+        """Register the collectors once; start() is retried after failures and
+        a second RawCollector would publish every raw sample twice."""
+        if self._collectors_registered:
+            return
+        raw_registry.register(RawCollector(cache=self._cache))
+        unified_registry.register(self)
+        self._collectors_registered = True
+
     def start(self):
+        """Serve the metrics endpoints, blocking until the server stops.
+
+        Startup failures are logged and the method returns, so the caller can
+        retry it periodically.
+        """
         try:
-            raw_collector = RawCollector(
-                cache=self._cache,
-            )
-            raw_registry.register(raw_collector)
-            unified_registry.register(self)
+            self._register_collectors()
 
             # Start FastAPI server
             app = FastAPI(
@@ -660,7 +684,16 @@ class MetricExporter(Collector):
             setup_logging()
             logger.info(f"Serving metric exporter on {config.host}:{config.port}.")
             server = uvicorn.Server(config)
-            server.run()
+            try:
+                server.run()
+            except SystemExit as e:
+                # uvicorn calls sys.exit() when it cannot start, e.g. when the
+                # port is already in use. Report it as an ordinary failure so
+                # it does not end the retrying thread.
+                raise RuntimeError(
+                    f"server on {config.host}:{config.port} failed to start "
+                    f"(exit code {e.code})"
+                ) from e
         except Exception as e:
             logger.error(f"Failed to start metric exporter: {e}")
 

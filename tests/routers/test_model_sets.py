@@ -1,6 +1,6 @@
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -241,8 +241,16 @@ def stub_catalog(monkeypatch):
     async def draft_models(_session):
         return DRAFT_MODELS
 
+    async def without_recipes(_session, sets, _org=None):
+        return sets
+
     monkeypatch.setattr(
         "gpustack.routes.model_sets.list_catalog_model_sets", model_sets
+    )
+    # Search and category filters are what these tests read; the recipe links
+    # and upstream-only cards are covered in tests/server/test_recipes.py.
+    monkeypatch.setattr(
+        "gpustack.routes.model_sets.catalog_with_recipes", without_recipes
     )
     monkeypatch.setattr(
         "gpustack.routes.draft_models.get_catalog_draft_models", draft_models
@@ -256,6 +264,7 @@ def params(page=1, perPage=100):
 async def call(**kwargs):
     kwargs.setdefault("params", params())
     kwargs.setdefault("session", None)
+    kwargs.setdefault("ctx", MagicMock(current_principal_id=None, user=None))
     # Both are declared with FastAPI defaults, which are marker objects rather
     # than None when the handler is called directly.
     kwargs.setdefault("search", None)
@@ -495,7 +504,60 @@ def test_model_specs_uses_visible_gpus(model_specs_api, is_admin, org_id, cluste
         "page": 2,
         "perPage": 1,
         "total": len(expected_specs),
-        "totalPage": len(expected_specs),
+        "totalPage": 1,
+    }
+
+
+@pytest.mark.parametrize("per_page", [0, -1])
+def test_model_specs_treats_page_size_below_one_as_unpaginated(
+    model_specs_api, per_page
+):
+    client, user, session, _ = model_specs_api
+    user.is_admin = True
+    session.exec.return_value.all.return_value = [
+        GPUDevice(
+            cluster_id=1,
+            owner_principal_id=10,
+            vendor="ascend",
+            arch_family="Ascend910B2",
+        ),
+        GPUDevice(
+            cluster_id=2,
+            owner_principal_id=20,
+            vendor="ascend",
+            arch_family="Ascend310P3",
+        ),
+    ]
+
+    response = client.get("/v2/model-sets/1/specs", params={"perPage": per_page})
+
+    assert response.status_code == 200
+    data = response.json()
+    assert [item["mode"] for item in data["items"]] == ["latency", "standard"]
+    assert data["pagination"] == {
+        "page": 1,
+        "perPage": per_page,
+        "total": 2,
+        "totalPage": 1,
+    }
+
+
+@pytest.mark.parametrize("per_page", [0, -1])
+def test_model_specs_with_no_results_has_no_pages(model_specs_api, per_page):
+    client, user, session, _ = model_specs_api
+    user.is_admin = True
+    session.exec.return_value.all.return_value = []
+
+    response = client.get("/v2/model-sets/1/specs", params={"perPage": per_page})
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["items"] == []
+    assert data["pagination"] == {
+        "page": 1,
+        "perPage": per_page,
+        "total": 0,
+        "totalPage": 0,
     }
 
 
@@ -549,3 +611,15 @@ async def test_draft_model_search_combines_with_algorithm():
     assert [item.name for item in result.items] == ["gpt-oss-120b-EAGLE3"]
     result = await call_drafts(search="gpt oss", algorithm="medusa")
     assert result.items == []
+
+
+@pytest.mark.asyncio
+async def test_only_recipe_aware_clients_receive_virtual_cards(monkeypatch):
+    from gpustack.schemas.model_sets import ModelSetPublic
+
+    async def combined(session, sets, owner):
+        return [*sets, ModelSetPublic(name="Recipes only", recipe_id="recipe")]
+
+    monkeypatch.setattr("gpustack.routes.model_sets.catalog_with_recipes", combined)
+    assert not any(item.recipe_id for item in (await call()).items)
+    assert (await call(include_recipes=True)).items[-1].recipe_id == "recipe"

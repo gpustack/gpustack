@@ -31,7 +31,7 @@ Alternatif olarak, `--database-url` bağımsız değişkenini (veya `GPUSTACK_DA
 !!! note
 
     - openGauss PostgreSQL uyumludur ve OceanBase MySQL uyumludur, dolayısıyla sırasıyla `postgresql://` ve `mysql://` URL şemalarını kullanırlar.
-    - openGauss kullanırken, varsayılan yalnızca `sha256` parola biçimi (`password_encryption_type = 2`) desteklenmediğinden, veritabanı rolünü oluşturmadan veya güncellemeden önce `password_encryption_type = 1` (önerilen) veya `0` olarak ayarlayın.
+    - openGauss kullanırken varsayılan yalnızca `sha256` parola biçimi (`password_encryption_type = 2`) desteklenmez. Veritabanı rolünü oluşturmadan veya güncellemeden önce `gs_guc reload` ile `password_encryption_type = 1` (önerilen) veya `0` olarak yapılandırın (örneğin, `gs_guc reload -D <data_dir> -c "password_encryption_type = 1"` veya küme için `-N all -I all`; oturum içi `SET` desteklenmez), ardından rolü oluşturun veya mevcut bir rolün parolasını `ALTER USER` ile sıfırlayın.
 
 Yapılandırma örnekleri için [Harici Veritabanı Kullanma](installation.md#using-an-external-database) konusuna bakın.
 
@@ -48,6 +48,7 @@ GPUStack, çıkarım arka uçları olarak çeşitli Genel Amaçlı Hızlandırı
 - [x] Iluvatar GPU (Deneysel)
 - [x] Cambricon MLU (Deneysel)
 - [x] T-Head PPU (Deneysel)
+- [x] Intel GPU (Deneysel)
 
 GPUStack'i çalıştırmadan önce gerekli tüm sürücülerin ve araç setlerinin kurulu olduğundan emin olun.
 
@@ -277,6 +278,50 @@ sudo ppu-smi
 
 - [x] [vLLM](https://github.com/vllm-project/vllm)
 - [x] [SGLang](https://github.com/sgl-project/sglang)
+- [x] Özel
+
+### Intel GPU { #intel-gpu }
+
+Docker ve Kubernetes dağıtımlarıyla Intel Arc Pro B60 (Battlemage) üzerinde doğrulanmıştır.
+
+#### Gereksinimler { #requirements_9 }
+
+- `/dev/dri/card*` ve `/dev/dri/renderD*` aygıtlarını sunan bir [Intel GPU çekirdek sürücüsü](https://dgpu-docs.intel.com/driver/installation.html) (`i915` veya `xe`).
+- **Docker**: [CDI](https://docs.docker.com/reference/cli/dockerd/#enable-cdi-devices) etkinleştirilmiş Docker (Docker < 28 için `/etc/docker/daemon.json` içinde `"features": {"cdi": true}`). Intel bir kapsayıcı çalışma zamanı sağlamaz, bu nedenle aygıtlar CDI (`intel.com/gpu`) aracılığıyla enjekte edilir. `-e GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY=CDI` parametresini geçirin ve CDI belirtim dizinini çalışan kapsayıcısına bağlayın (varsayılan `/var/run/cdi:/var/run/cdi`). Çalışan, aygıtları Intel'in kendi `intel-cdi-specs-generator` aracıyla aynı biçimde adlandırır (`0000-2b-00-0-0xe211`) ve aynı dosya adını (`intel.com-gpu.yaml`) yazar; böylece ikisi çakışmak yerine birbirinin yerini alır.
+- **Kubernetes**: Kapsayıcı `RuntimeClass` gerekmez. Çalışanlar, sınıf kapsamlı bir NFD `NodeFeatureRule` (`feature.node.kubernetes.io/pci-03_8086.present=true`) aracılığıyla Intel GPU düğümlerine zamanlanır. Intel'in kendi NFD etiketlerini zaten yayınlayan kümeler (örneğin `intel.feature.node.kubernetes.io/gpu=true`), çalışanı `worker.intel.nodeSelector` ile sabitleyebilir.
+
+!!! note "Kubernetes izolasyonu"
+
+    Varsayılan olarak `worker.intel.injectionPolicy` boş bırakılır ve seçim çalışma zamanının `Auto` moduna devredilir: kümenin operatörü Intel kartlarını yönetiyorsa (v0.13.0+) kartlar cihaz eklentisi (`KDP`) aracılığıyla enjekte edilir, aksi halde `Env` moduna geri dönülür. `Env` modunda model Pod'ları ayrıcalıklı çalışır ve kartları `ZE_AFFINITY_MASK` ile `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1` kullanarak seçer; Kubernetes zamanlayıcısı bir Pod'un hangi kartı kullandığını bilmez, bu nedenle kartları bir cihaz eklentisi veya DRA üzerinden talep eden iş yükleriyle paylaşmayın. Varsayılanı geçersiz kılmak için `worker.intel.injectionPolicy` değerini açıkça `Auto`, `KDP` veya `Env` olarak ayarlayın.
+
+Level Zero yükleyicisi ve Intel GPU kullanıcı modu sürücüsü GPUStack çalışan görüntüsüne dahil edilmiştir; bu nedenle aygıt algılaması için ana makinede kullanıcı alanı sürücüsü gerekmez. Çıkarım arka uç görüntüleri kendi kopyalarını taşır.
+
+Doğrulamak için aşağıdaki komutu çalıştırın:
+
+```bash
+ls /dev/dri/card* /dev/dri/renderD*
+```
+
+!!! note "Çalışanı `--privileged` olmadan çalıştırma"
+
+    Aygıtları kartın UUID'siyle CDI üzerinden geçirin ve çalışanın bellek kullanımını ve kullanım oranını okuyabilmesi için `PERFMON` yeteneğini ekleyin:
+
+    ```bash
+    docker run ... \
+        --device intel.com/gpu=<uuid> \
+        --cap-add PERFMON \
+        ...
+    ```
+
+    `PERFMON` (veya `CAP_SYS_ADMIN`) olmadan Xe sürücüsü kullanılan VRAM ve motor etkinliğini gizler; bu nedenle her kart tamamen boş olarak bildirilir, kullanım oranı kullanılamaz olarak raporlanır ve çalışan bir uyarı günlüğü yazar. Kullanım oranı ve güç tüketimi ayrıca platformun motor ve güç sayaçlarını sunmasına bağlıdır; bazı sanal makineler bunu sağlamaz. Bir çalışan yalnızca kendisine verilen kartları listeler, bu nedenle yönetmesi gereken kartları verin.
+
+!!! note "Bunun yerine ana makinenin Level Zero kitaplıklarını bağlama"
+
+    Yerleşik kitaplıkları ana makineninkileri bağlayarak değiştirirseniz, dinamik bağlayıcı (`ldconfig` veya `LD_LIBRARY_PATH`) `libze_loader.so.1` dosyasını bulabilmelidir. Çok eski dağıtım paketleri (örneğin Ubuntu 24.04'ün `libze-intel-gpu1` 23.43 paketi) Battlemage GPU'larını başlatamaz; Intel'in [compute-runtime](https://github.com/intel/compute-runtime/releases) sürümlerindeki paketleri kullanın.
+
+#### Desteklenen Çıkarım Arka Uçları { #supported-inference-backends_9 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm) (özel görüntü gerektirir; henüz yerleşik runner görüntüsü yok)
 - [x] Özel
 
 ## Ağ Gereksinimleri { #networking-requirements }

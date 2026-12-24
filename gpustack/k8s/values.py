@@ -324,12 +324,12 @@ def build_chart_values(config: TemplateConfig) -> Dict[str, Any]:
 # which `tests/k8s/test_chart_values.py` checks this against rather than
 # trusting the two copies to stay in step.
 #
-# Exclude `UNKNOWN` (no-GPU sentinel) and `INTEL` (the chart has no DaemonSet
-# template for Intel GPUs; its PCI vendor ID is shared with non-GPU devices).
+# UNKNOWN is the no-GPU sentinel and maps to no vendor DaemonSet.
+_NON_CHART_RUNTIMES = {
+    ManufacturerEnum.UNKNOWN,
+}
 CANONICAL_GPU_VENDORS = frozenset(
-    runtime.value
-    for runtime in ManufacturerEnum
-    if runtime not in (ManufacturerEnum.UNKNOWN, ManufacturerEnum.INTEL)
+    runtime.value for runtime in ManufacturerEnum if runtime not in _NON_CHART_RUNTIMES
 )
 
 

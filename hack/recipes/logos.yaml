@@ -1,0 +1,4 @@
+# Organization -> the logo its catalog cards show, for one that neither the
+# model catalog nor vLLM recipes has a logo for, or whose Hugging Face avatar is
+# not its logo.
+RadixArk: https://github.com/RadixArk.png

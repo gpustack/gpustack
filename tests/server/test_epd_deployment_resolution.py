@@ -65,6 +65,36 @@ def _runner(tag="0.33.0", platform="linux/amd64", dependencies=None, digest=None
     )
 
 
+def test_epd_keeps_independent_version_keys_without_comparing_them_as_releases():
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+
+    draft = _draft()
+    draft.backend = 'vendor'
+    draft.backend_version = 'prefill-build'
+    draft.roles[0].backend_version = 'encoder-build'
+    backend = InferenceBackend(
+        backend_name='vendor',
+        backend_family='vLLM',
+        version_configs=VersionConfigDict(
+            root={
+                key: {'image_name': f'example/vendor:{key}'}
+                for key in ('encoder-build', 'prefill-build')
+            }
+        ),
+    )
+    result = pd_mode_resolver.resolve_pd_deployment(
+        draft, {'nvidia'}, {'vendor': backend}, {}
+    )
+    assert result.plan is not None, result.reasons
+    assert result.status == 'needs_confirmation'
+    for role in ('encoder', 'prefill'):
+        assert result.plan.roles[role].backend_version == f'{role}-build'
+        assert any(
+            reason.role == role and reason.code == 'version_unconfirmed'
+            for reason in result.reasons
+        )
+
+
 def test_epd_uses_compact_standalone_router_for_the_router_worker_platform():
     from tests.pd_role_catalog import role_catalog
 
@@ -503,6 +533,65 @@ def test_epd_model_modality_is_advisory_in_preview(epd_catalog, metadata, adviso
 
 
 @pytest.mark.asyncio
+async def test_epd_independent_backend_reads_selected_worker_for_preview_and_save(
+    monkeypatch, tmp_path
+):
+    from gpustack.scheduler import calculator
+    from gpustack.schemas.inference_backend import InferenceBackend, VersionConfigDict
+    from gpustack.schemas.workers import Worker, WorkerStatus
+    from tests.pd_role_catalog import role_catalog
+
+    draft = _draft(meta={})
+    draft.backend = 'vendor'
+    draft.local_path = str(tmp_path / 'worker-only')
+    draft.worker_selector = {'pool': 'vision'}
+    draft.disaggregation.vendor = 'nvidia'
+    worker = Worker(
+        name='selected',
+        labels={'pool': 'vision'},
+        worker_version=pd_mode_resolver.__version__,
+        status=WorkerStatus(
+            kernel={'name': 'Linux', 'architecture': 'x86_64'},
+            pd_execution_versions=[1],
+            pd_execution_features=['frozen_backend_family'],
+        ),
+    )
+    backend = InferenceBackend(
+        backend_name='vendor',
+        owner_principal_id=7,
+        backend_family='vLLM',
+        version_configs=VersionConfigDict(
+            root={'build': {'image_name': 'example/vendor:build'}}
+        ),
+    )
+    monkeypatch.setattr(
+        InferenceBackend, 'all_by_fields', AsyncMock(return_value=[backend])
+    )
+    monkeypatch.setattr(
+        pd_mode_resolver.Worker, 'all_by_fields', AsyncMock(return_value=[worker])
+    )
+    client = AsyncMock()
+    read = client.__aenter__.return_value.read_model_config
+    read.return_value = {'model_type': 'llama', 'architectures': ['LlamaForCausalLM']}
+    monkeypatch.setattr(calculator, 'WorkerFilesystemClient', lambda: client)
+    context = pd_mode_resolver.PDResolutionContext(
+        workers_by_cluster={1: [worker]},
+        backends_by_scope={('vendor', 7): backend},
+        overrides=[],
+        role_catalog=role_catalog(),
+    )
+    preview = await pd_mode_resolver.load_pd_deployment_resolution(
+        None, draft, owner_principal_id=7, cluster_id=1, resolution_context=context
+    )
+    assert 'image_input_unsupported' in [reason.code for reason in preview.reasons]
+    probe = await pd_mode_resolver.prepare_pd_plan_probe(
+        None, draft, owner_principal_id=7, cluster_id=1
+    )
+    assert probe.image_input_supported is False
+    assert read.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_epd_negative_detection_allows_signed_admission(
     epd_catalog, monkeypatch, config
 ):
@@ -524,7 +613,7 @@ async def test_epd_negative_detection_allows_signed_admission(
     newest.image_manifest_digest = None
 
     async def resolve_with_model_facts(_session, draft, **_scope):
-        effective = await pd_mode_resolver._resolve_epd_model_facts(draft, [])
+        effective = await pd_mode_resolver._resolve_epd_model_facts(draft, [], {})
         return pd_mode_resolver.resolve_pd_deployment(
             effective, {"nvidia"}, {}, {"vLLM": [newest, _runner()]}
         )

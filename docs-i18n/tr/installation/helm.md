@@ -155,11 +155,13 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
   --set 'worker.gpuVendors={nvidia}'
 ```
 
-Desteklenen `worker.gpuVendors` değerleri: `nvidia`, `mthreads`, `amd`, `ascend`, `hygon`, `metax`, `iluvatar`, `cambricon`, `thead`.
+Desteklenen `worker.gpuVendors` değerleri: `nvidia`, `mthreads`, `amd`, `ascend`, `hygon`, `metax`, `iluvatar`, `cambricon`, `denglin`, `thead`, `intel`. Başka herhangi bir ad (örneğin yazım hatası) oluşturmanın başarısız olmasına neden olur ve desteklenen değerler listelenir.
 
 !!! note
 
     Her GPU DaemonSet, Node feature Discovery tarafından tanıtılan otomatik bir PCI varlığı `nodeSelector` etiketi (örneğin NVIDIA için `feature.node.kubernetes.io/pci-10de.present: "true"`) alır. Kümede **NFD kurulmalıdır**, aksi takdirde hiçbir düğüm gerekli etiketleri taşımaz ve tüm çalışan bölmeleri `Pending` kalır.
+
+    `intel` satıcısı bir istisnadır: Intel'in PCI satıcı kimliği (`8086`) NIC'ler ve tümleşik GPU'lar ile paylaşılır, bu nedenle chart, Intel görüntü sınıfı (`03xx`) cihazlar için `feature.node.kubernetes.io/pci-03_8086.present` etiketini yayınlayan bir NFD `NodeFeatureRule` kurar ve bunu `feature.gpustack.ai/acceleratable=true` ile birlikte seçer. Bunun için NFD `NodeFeatureRule` CRD gereklidir. Bunun yerine kendi etiketlerinizi kullanmak için (bu, yerleşik kuralı da atlar) `worker.intel.nodeSelector` ayarlayın, örneğin `--set-string 'worker.intel.nodeSelector.intel\.feature\.node\.kubernetes\.io/gpu=true'`. Yalnızca tümleşik GPU taşıyan düğümler operatör tarafından `acceleratable=false` olarak işaretlenir ve bunun yerine CPU çalışanını çalıştırır; ancak Intel tümleşik GPU'su ile başka bir satıcının ayrık GPU'sunu (örneğin NVIDIA) birlikte taşıyan bir iş istasyonu düğümü diğer satıcı üzerinden `acceleratable=true` olur, bu yüzden birden fazla satıcı etkinleştirildiğinde (örneğin `worker.gpuVendors={nvidia,intel}`) her iki DaemonSet ile de eşleşir ve ana bilgisayar adı anti-affinity kuralı altında yarış durumuna girer — Intel çalışanını ayrık Intel GPU düğümlerine sabitlemek için `worker.intel.nodeSelector` ayarlayın. Model Pod'ları Intel kartlarını `worker.intel.injectionPolicy` üzerinden alır (varsayılan olarak boştur ve seçimi çalışma zamanının `Auto` moduna bırakır: operatör Intel kartlarını yönettiğinde KDP, aksi halde `Env` kullanılır); bkz. [Intel GPU gereksinimleri](requirements.md#intel-gpu).
 
 En az bir GPU satıcısı listelendiğinde (yani `worker.gpuVendors` boş değilse), her çalışan podu ayrıca gerekli bir `podAntiAffinity` (topologyKey=ana bilgisayar adı) alır, böylece iki çalışan bir düğümü paylaşamaz — bu, `hostNetwork: true` bağlantı noktalarını çarpışmaya karşı korur.
 
@@ -400,8 +402,8 @@ Bu Helm sürümü sunucudan fazlasını kurar: `gpustack-operator` alt chart'ı 
 2. Operatörün kendi denetleyicilerini durdurun, ancak sürümü kurulu bırakın, böylece Kueue denetleyicileri çalışmaya devam eder; bir sonraki adımda silme işlemlerini sonlandıranlar onlardır. `gpustack-operator-worker` ve `gpustack-operator-device-manager-*` DaemonSets çalıştığı sürece, `LocalQueue`'leri, `ClusterQueue`'leri ve `gpustack-node-devices` AdmissionCheck'i sildiğiniz anda yeniden oluştururlar, böylece sayılar asla sıfıra ulaşmaz:
 
     ```bash
-    kubectl -n gpustack-system scale deploy/gpustack-operator-worker --replicas=0
-    kubectl -n gpustack-system get ds -l app.kubernetes.io/name=gpustack-operator-device-manager -o name | xargs -I {} \
+    kubectl -n gpustack-system scale deploy -l app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=operator --replicas=0
+    kubectl -n gpustack-system get ds -l app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=device-manager -o name | xargs -I {} \
       kubectl -n gpustack-system patch {} -p '{"spec":{"template":{"spec":{"nodeSelector":{"gpustack.ai/uninstall-pause":"true"}}}}}'
     ```
 

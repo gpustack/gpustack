@@ -7,18 +7,22 @@ from gpustack.api.exceptions import (
     InvalidException,
 )
 
-router = APIRouter()
-
 logger = logging.getLogger(__name__)
 
+# The log-level API on a router of its own: it is the only part of this module
+# the usage-ingest service mounts, and it mounts it at a weaker tier than the
+# server does -- the gateway token rather than an admin session. Everything
+# else here stays behind the admin tier.
+log_level_router = APIRouter()
 
-@router.get("/log_level")
+
+@log_level_router.get("/log_level")
 async def get_log_level():
     current_level = logging.getLogger().level
     return logging.getLevelName(current_level)
 
 
-@router.put("/log_level")
+@log_level_router.put("/log_level")
 async def set_log_level(request: Request):
     level = await request.body()
     level_str = level.decode("utf-8").upper().strip()
@@ -29,6 +33,10 @@ async def set_log_level(request: Request):
     logging.getLogger().setLevel(numeric_level)
     logger.info(f"Set log level to {level_str}")
     return "ok"
+
+
+router = APIRouter()
+router.include_router(log_level_router)
 
 
 @router.get("/memory")

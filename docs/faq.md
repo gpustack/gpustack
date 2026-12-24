@@ -4,7 +4,7 @@
 
 ### Hybrid Cluster Support
 
-GPUStack supports heterogeneous clusters spanning NVIDIA, AMD, Ascend NPUs, Hygon DCUs, Moore Threads, Iluvatar, MetaX, Cambricon and T-head PPUs, and works across both AMD64 and ARM64 architectures.
+GPUStack supports heterogeneous clusters spanning NVIDIA, AMD, Ascend NPUs, Hygon DCUs, Moore Threads, Iluvatar, MetaX, Cambricon, T-head PPUs and Intel GPUs, and works across both AMD64 and ARM64 architectures.
 
 ### Distributed Inference Support
 
@@ -24,9 +24,9 @@ GPUStack supports heterogeneous clusters spanning NVIDIA, AMD, Ascend NPUs, Hygo
 
     Related documentations:
 
-    **vLLM**：[Distributed Inference and Serving](https://docs.vllm.ai/en/latest/serving/distributed_serving.html)
+    **vLLM**: [Distributed Inference and Serving](https://docs.vllm.ai/en/latest/serving/parallelism_scaling/)
 
-    **SGLang**：[Multi-Node Deployment](https://docs.sglang.io/references/multi_node_deployment/multi_node_index.html)
+    **SGLang**: [Multi-Node Deployment](https://docs.sglang.io/references/multi_node_deployment/multi_node_index.html)
 
     **MindIE**: [Multi-Node Inference](https://www.hiascend.com/document/detail/zh/mindie/20RC2/envdeployment/instg/mindie_instg_0027.html)
 

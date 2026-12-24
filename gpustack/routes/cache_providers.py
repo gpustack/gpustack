@@ -36,11 +36,10 @@ router = APIRouter()
 
 @router.get("", response_model=PaginatedList[CacheProvider])
 async def list_cache_providers(
-    session: SessionDep,
     params: ListParamsDep,
     search: Optional[str] = None,
 ):
-    providers: List[CacheProvider] = await get_cache_providers(session)
+    providers: List[CacheProvider] = await get_cache_providers(copy=False)
     if search:
         search = search.strip().lower()
         # Every translation of the display name is searchable, not just
@@ -141,7 +140,8 @@ async def _reject_taking_away_a_provider_in_use(
     }
     blocked: List[str] = []
     for (name, version), services in sorted(
-        (await _services_by_pinned_provider(session)).items()
+        (await _services_by_pinned_provider(session)).items(),
+        key=lambda item: (item[0][0], item[0][1] or ""),
     ):
         used_by = f"(used by: {', '.join(sorted(services))})"
         provider = catalog.get(name)

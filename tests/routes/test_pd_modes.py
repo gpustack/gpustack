@@ -108,22 +108,10 @@ async def test_recipe_search_matches_flat_recipes_and_derives_facets():
     }
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("confirmable", [True, False])
-async def test_deployment_preview_hides_env_and_signs_confirmable_plans(
-    config, monkeypatch, confirmable
-):
-    from gpustack.routes import pd_modes
-    from gpustack.schemas.pd_mode_resolution import (
-        PDDeploymentResolveRequest,
-        PDResolutionReason,
-    )
-    from gpustack.server.pd.mode_resolver import (
-        resolve_pd_deployment,
-        verify_pd_preview_token,
-    )
+def _preview_request():
+    from gpustack.schemas.pd_mode_resolution import PDDeploymentResolveRequest
 
-    request = PDDeploymentResolveRequest.model_validate(
+    return PDDeploymentResolveRequest.model_validate(
         {
             'deployment': {
                 'name': 'draft',
@@ -137,13 +125,405 @@ async def test_deployment_preview_hides_env_and_signs_confirmable_plans(
             }
         }
     )
-    internal = resolve_pd_deployment(
+
+
+def _resolve_preview(request):
+    from gpustack.server.pd.mode_resolver import resolve_pd_deployment
+
+    return resolve_pd_deployment(
         request.deployment,
         {'nvidia'},
         {},
         {},
         router_platforms={'linux/amd64'},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('backend', ['vllm', ' vLlM '])
+async def test_confirm_pd_update_derives_distributed_default_from_canonical_backend(
+    monkeypatch, backend
+):
+    from gpustack.routes import models
+    from gpustack.schemas.models import (
+        DisaggregationSpec,
+        Model,
+        ModelUpdate,
+        PDCommitContext,
+        RoleSpec,
+        SourceEnum,
+    )
+
+    model = Model(
+        id=7,
+        name='pd',
+        source=SourceEnum.LOCAL_PATH,
+        local_path='/model',
+        backend='vLLM',
+        owner_principal_id=12,
+        cluster_id=None,
+        replicas=0,
+        disaggregation=DisaggregationSpec(mode='vllm-nixl'),
+        roles=[RoleSpec(name='prefill'), RoleSpec(name='decode')],
+        distributed_inference_across_workers=None,
+    )
+    update = ModelUpdate.model_validate(
+        {
+            **model.model_dump(),
+            'backend': backend,
+            'distributed_inference_across_workers': None,
+            'pd_plan_commit': {'preview_token': 'tok'},
+        }
+    )
+    seen = {}
+
+    async def confirm(_session, deployment, _context, **_kwargs):
+        seen['deployment'] = deployment
+        return SimpleNamespace(model_dump=lambda mode='json': {})
+
+    monkeypatch.setattr(models, 'assert_cluster_belongs_to_org', AsyncMock())
+    monkeypatch.setattr(
+        models, 'pd_commit_context', AsyncMock(return_value=PDCommitContext())
+    )
+    monkeypatch.setattr(models, 'confirm_pd_plan', confirm)
+
+    await models._confirm_pd_model_update(None, SimpleNamespace(), model, update)
+
+    assert update.distributed_inference_across_workers is True
+    assert seen['deployment'].distributed_inference_across_workers is True
+
+
+@pytest.mark.asyncio
+async def test_deployment_preview_token_verifies_for_create_spec(config, monkeypatch):
+    from gpustack.routes import pd_modes
+    from gpustack.schemas.models import ModelCreate
+    from gpustack.schemas.pd_mode_resolution import (
+        PDDeploymentResolveRequest,
+        PDResolutionReason,
+    )
+    from gpustack.server.pd import plan_commit as pd_plan_commit
+    from gpustack.server.pd.plan_commit import confirm_pd_plan
+
+    draft = {
+        'name': 'draft',
+        'source': 'local_path',
+        'local_path': '/model',
+        'backend': 'vllm',
+        'image_name': 'example/engine:release',
+        'roles': [
+            {
+                'name': 'prefill',
+                'backend': 'vLLM',
+                'image_name': 'example/engine:release',
+            },
+            {
+                'name': 'decode',
+                'backend': 'vLLM',
+                'image_name': 'example/engine:release',
+            },
+            {'name': 'router'},
+        ],
+        'disaggregation': {'mode': 'vllm-nixl', 'topology': 'pd'},
+    }
+    request = PDDeploymentResolveRequest.model_validate({'deployment': draft})
+    assert request.deployment.backend == 'vLLM'
+
+    internal = _resolve_preview(request)
+    assert internal.status == 'needs_confirmation'
+    internal.reasons = [
+        PDResolutionReason(
+            code='connector_dependency_unconfirmed',
+            role='prefill',
+            message='Confirm NIXL availability.',
+        )
+    ]
+    monkeypatch.setattr(
+        pd_modes,
+        'load_pd_deployment_resolution',
+        AsyncMock(return_value=internal.model_copy(deep=True)),
+    )
+    response = await pd_modes.resolve_pd_deployment(
+        None, SimpleNamespace(current_principal_id=12), request
+    )
+    assert response.preview_token
+    assert response.commit_context
+
+    create = ModelCreate.model_validate(
+        {
+            **draft,
+            'pd_plan_commit': {
+                **response.commit_context.model_dump(),
+                'preview_token': response.preview_token,
+            },
+        }
+    )
+    assert create.backend == 'vLLM'
+    monkeypatch.setattr(
+        pd_plan_commit,
+        'load_pd_deployment_resolution',
+        AsyncMock(return_value=internal.model_copy(deep=True)),
+    )
+
+    plan = await confirm_pd_plan(
+        None,
+        create,
+        response.commit_context,
+        owner_principal_id=12,
+        cluster_id=None,
+    )
+
+    assert plan is not None
+
+
+@pytest.mark.asyncio
+async def test_sparse_preview_and_confirm_match_for_inherited_legacy_backend(
+    config, monkeypatch
+):
+    from gpustack.routes import pd_modes
+    from gpustack.schemas.models import (
+        DisaggregationSpec,
+        Model,
+        ModelUpdate,
+        PDCommitContext,
+        RoleSpec,
+        SourceEnum,
+    )
+    from gpustack.schemas.pd_mode_resolution import PDDeploymentResolveRequest
+    from gpustack.server.pd import plan_commit as pd_plan_commit
+    from gpustack.server.pd.plan_commit import confirm_pd_plan
+    from gpustack.validation.pd.common import effective_model_spec
+
+    stored = Model(
+        id=7,
+        name='legacy-pd',
+        source=SourceEnum.LOCAL_PATH,
+        local_path='/model',
+        backend='vllm',
+        image_name='example/engine:release',
+        owner_principal_id=12,
+        cluster_id=None,
+        disaggregation=DisaggregationSpec(mode='vllm-nixl', topology='pd'),
+        roles=[
+            RoleSpec(
+                name='prefill', backend='vLLM', image_name='example/engine:release'
+            ),
+            RoleSpec(
+                name='decode', backend='vLLM', image_name='example/engine:release'
+            ),
+            RoleSpec(name='router'),
+        ],
+    )
+    request = PDDeploymentResolveRequest.model_validate(
+        {
+            'model_id': 7,
+            'deployment': {
+                'name': 'legacy-pd',
+                'source': 'local_path',
+                'local_path': '/model',
+                'image_name': 'example/engine:release',
+                'roles': [
+                    {
+                        'name': 'prefill',
+                        'backend': 'vLLM',
+                        'image_name': 'example/engine:release',
+                    },
+                    {
+                        'name': 'decode',
+                        'backend': 'vLLM',
+                        'image_name': 'example/engine:release',
+                    },
+                    {'name': 'router'},
+                ],
+                'disaggregation': {'mode': 'vllm-nixl', 'topology': 'pd'},
+            },
+        }
+    )
+    internal = _resolve_preview(_preview_request())
+    seen = []
+
+    async def resolve(_session, deployment, **_kwargs):
+        seen.append(deployment.backend)
+        return internal.model_copy(deep=True)
+
+    monkeypatch.setattr(pd_modes.Model, 'one_by_id', AsyncMock(return_value=stored))
+    monkeypatch.setattr(pd_modes, 'assert_resource_visible', lambda *_a, **_kw: None)
+    monkeypatch.setattr(pd_modes, 'load_pd_deployment_resolution', resolve)
+    monkeypatch.setattr(
+        pd_modes, 'pd_commit_context', AsyncMock(return_value=PDCommitContext())
+    )
+    response = await pd_modes.resolve_pd_deployment(
+        None, SimpleNamespace(current_principal_id=12), request
+    )
+    assert seen == ['vLLM']
+    assert response.preview_token
+
+    update = ModelUpdate.model_validate(
+        {
+            'name': 'legacy-pd',
+            'source': 'local_path',
+            'local_path': '/model',
+            'pd_plan_commit': {
+                **response.commit_context.model_dump(),
+                'preview_token': response.preview_token,
+            },
+        }
+    )
+    monkeypatch.setattr(
+        pd_plan_commit,
+        'load_pd_deployment_resolution',
+        AsyncMock(return_value=internal.model_copy(deep=True)),
+    )
+
+    plan = await confirm_pd_plan(
+        None,
+        effective_model_spec(update, stored),
+        response.commit_context,
+        owner_principal_id=12,
+        cluster_id=None,
+        model_id=7,
+        stored=stored,
+    )
+
+    assert plan is not None
+
+
+@pytest.mark.asyncio
+async def test_import_preview_and_confirm_match_for_legacy_backend(config, monkeypatch):
+    from gpustack.routes import models
+    from gpustack.schemas.deployment_document import (
+        DeploymentActionEnum,
+        DeploymentImportRequest,
+        DeploymentPlanEntry,
+        load_deployments,
+        preserve_unchanged_import_backends,
+    )
+    from gpustack.schemas.models import (
+        DisaggregationSpec,
+        Model,
+        PDCommitContext,
+        PDPlanCommit,
+        RoleSpec,
+        SourceEnum,
+    )
+    from gpustack.server.pd import plan_commit as pd_plan_commit
+    from gpustack.server.pd.plan_commit import confirm_pd_plan
+
+    stored = Model(
+        id=7,
+        name='legacy-pd',
+        source=SourceEnum.LOCAL_PATH,
+        local_path='/model',
+        backend='vllm',
+        image_name='example/engine:release',
+        owner_principal_id=12,
+        cluster_id=None,
+        disaggregation=DisaggregationSpec(mode='vllm-nixl', topology='pd'),
+        roles=[
+            RoleSpec(
+                name='prefill', backend='vLLM', image_name='example/engine:release'
+            ),
+            RoleSpec(
+                name='decode', backend='vLLM', image_name='example/engine:release'
+            ),
+            RoleSpec(name='router'),
+        ],
+    )
+    loaded = load_deployments(
+        """
+- name: legacy-pd
+  source: local_path
+  local_path: /model
+  backend: vllm
+  image_name: example/engine:release
+  roles:
+  - name: prefill
+    backend: vLLM
+    image_name: example/engine:release
+  - name: decode
+    backend: vLLM
+    image_name: example/engine:release
+  - name: router
+  disaggregation:
+    mode: vllm-nixl
+    topology: pd
+"""
+    )[0]
+    assert loaded.entry is not None
+    preserve_unchanged_import_backends(
+        loaded.entry,
+        raw_backend=loaded.raw_backend,
+        raw_role_backends=loaded.raw_role_backends,
+        stored=stored,
+    )
+    assert loaded.entry.backend == 'vllm'
+    plan_entry = DeploymentPlanEntry(
+        index=0, name='legacy-pd', action=DeploymentActionEnum.UPDATE
+    )
+    internal = _resolve_preview(_preview_request())
+    seen = []
+
+    async def resolve(_session, deployment, **_kwargs):
+        seen.append(deployment.backend)
+        return internal.model_copy(deep=True)
+
+    monkeypatch.setattr(models, 'load_pd_deployment_resolution', resolve)
+    monkeypatch.setattr(
+        models, 'pd_commit_context', AsyncMock(return_value=PDCommitContext())
+    )
+
+    await models._prepare_import_pd_plan(
+        None,
+        DeploymentImportRequest(
+            content='name: legacy-pd', dry_run=True, versioned_pd=True
+        ),
+        plan_entry,
+        loaded.entry,
+        stored,
+        12,
+    )
+    preview = plan_entry.pd_preview
+    assert seen == ['vLLM']
+    assert preview is not None and preview.preview_token
+
+    deployment = loaded.entry.model_copy(
+        deep=True,
+        update={
+            'pd_plan_commit': PDPlanCommit(
+                **preview.commit_context.model_dump(),
+                preview_token=preview.preview_token,
+            )
+        },
+    )
+    monkeypatch.setattr(
+        pd_plan_commit,
+        'load_pd_deployment_resolution',
+        AsyncMock(return_value=internal.model_copy(deep=True)),
+    )
+
+    plan = await confirm_pd_plan(
+        None,
+        deployment,
+        preview.commit_context,
+        owner_principal_id=12,
+        cluster_id=None,
+        model_id=7,
+        stored=stored,
+    )
+
+    assert plan is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmable", [True, False])
+async def test_deployment_preview_hides_env_and_signs_confirmable_plans(
+    config, monkeypatch, confirmable
+):
+    from gpustack.routes import pd_modes
+    from gpustack.schemas.pd_mode_resolution import PDResolutionReason
+    from gpustack.server.pd.mode_resolver import verify_pd_preview_token
+
+    request = _preview_request()
+    internal = _resolve_preview(request)
     assert internal.status == "needs_confirmation"
     if confirmable:
         internal.reasons = [
@@ -184,10 +564,82 @@ async def test_deployment_preview_hides_env_and_signs_confirmable_plans(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("env_patch", [{}, {"env": None}])
-async def test_edit_preview_can_save_with_omitted_fields(
-    config, monkeypatch, env_patch
+@pytest.mark.parametrize(
+    "provider, target, error",
+    [
+        ("Docker", "duplicate", "Duplicate volume mount_path '/output'"),
+        ("Docker", "pvc", "only supported on Kubernetes clusters"),
+        (None, "pvc", "valid target cluster is required"),
+        ("Docker", "router", "isolated container"),
+        ("Kubernetes", "pvc", None),
+    ],
+)
+async def test_deployment_preview_validates_mounts_before_signing(
+    config, monkeypatch, provider, target, error
 ):
+    from gpustack.api.tenant import TenantContext
+    from gpustack.routes import pd_modes
+    from gpustack.schemas.clusters import ClusterProvider
+    from gpustack.schemas.models import VolumeMount, find_role
+    from gpustack.schemas.principals import Principal, PrincipalType
+
+    ctx = TenantContext(
+        user=Principal(id=22, kind=PrincipalType.USER),
+        is_platform_admin=False,
+        current_principal_id=12,
+        org_role=None,
+    )
+    request = _preview_request()
+    deployment = request.deployment
+    if provider:
+        deployment.cluster_id = 3
+        cluster = SimpleNamespace(
+            owner_principal_id=12, provider=ClusterProvider(provider)
+        )
+        monkeypatch.setattr(
+            pd_modes.Cluster, "one_by_id", AsyncMock(return_value=cluster)
+        )
+    mount = VolumeMount(host_path="/data", mount_path="/output")
+    if target == "router":
+        find_role(deployment, "router").volume_mounts = [mount]
+    elif target == "pvc":
+        deployment.volume_mounts = [
+            VolumeMount(type="pvc", claim_name="results", mount_path="/output")
+        ]
+    else:
+        deployment.volume_mounts = [
+            mount,
+            VolumeMount(host_path="/other", mount_path="/output/"),
+        ]
+    resolved = _resolve_preview(request)
+    assert resolved.plan is not None
+    monkeypatch.setattr(
+        pd_modes, "load_pd_deployment_resolution", AsyncMock(return_value=resolved)
+    )
+
+    preview = await pd_modes.resolve_pd_deployment(None, ctx, request)
+    if error is None:
+        assert preview.can_commit
+        assert preview.preview_token
+        return
+    assert preview.status == "mismatch"
+    assert preview.plan is None
+    assert not preview.can_commit
+    assert preview.preview_token is None
+    assert preview.commit_context is None
+    assert any(
+        reason.code == "invalid_volume_mounts" and error in reason.message
+        for reason in preview.reasons
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env_patch", [{}, {"env": None}])
+@pytest.mark.parametrize("mandate", [None, "strict"])
+async def test_edit_preview_can_save_with_omitted_fields(
+    config, monkeypatch, env_patch, mandate
+):
+    from gpustack.api.exceptions import ConflictException
     from gpustack.api.tenant import TenantContext
     from gpustack.routes import models, pd_modes
     from gpustack.schemas.models import Model, ModelUpdate, PDCommitContext
@@ -211,12 +663,13 @@ async def test_edit_preview_can_save_with_omitted_fields(
         },
         "roles": [
             {"name": "prefill"},
-            {"name": "decode"},
+            {"name": "decode", "scheduler_validation": None},
             {"name": "router", "backend": "MindIE-Motor"},
         ],
         **env_patch,
     }
     saved_env = {"VLLM_LOGGING_LEVEL": "DEBUG"}
+    monkeypatch.setattr(config, "scheduler_validation", mandate)
     model = Model.model_validate(
         {
             **draft,
@@ -226,6 +679,10 @@ async def test_edit_preview_can_save_with_omitted_fields(
             "description": "existing deployment",
             "distributed_inference_across_workers": True,
             "env": saved_env,
+            "scheduler_validation": "warn",
+            "roles": [
+                {**role, "scheduler_validation": "strict"} for role in draft["roles"]
+            ],
         }
     )
     cluster = SimpleNamespace(id=3, owner_principal_id=12, deleted_at=None)
@@ -249,6 +706,11 @@ async def test_edit_preview_can_save_with_omitted_fields(
         _session, deployment, *, owner_principal_id, cluster_id, **_kwargs
     ):
         assert (owner_principal_id, cluster_id) == (12, 3)
+        assert deployment.scheduler_validation == "warn"
+        assert deployment.roles[0].scheduler_validation == "strict"
+        assert deployment.roles[1].scheduler_validation == (
+            "strict" if mandate else None
+        )
         return resolve_pd_deployment(
             deployment, {"ascend"}, {}, {"vLLM": [engine]}, role_catalog=role_catalog()
         )
@@ -283,6 +745,11 @@ async def test_edit_preview_can_save_with_omitted_fields(
     )
     assert "description" not in update.model_fields_set
     assert request.deployment.description is None
+    assert "scheduler_validation" not in update.roles[0].model_fields_set
+    update.pd_plan_commit.expected_saved_revision = 2
+    with pytest.raises(ConflictException) as exc:
+        await models._confirm_pd_model_update(None, ctx, model, update)
+    assert "deployment revision changed" in exc.value.message
 
 
 @pytest.mark.asyncio
@@ -321,6 +788,62 @@ async def test_deployment_preview_checks_cluster_visibility_before_loading_facts
     with pytest.raises(NotFoundException):
         await pd_modes.resolve_pd_deployment(None, ctx, request)
     resolve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'backend,canonical,expected',
+    [
+        ('vllm', 'vLLM', 'vllm-nixl'),
+        ('sglang', 'SGLang', 'sglang-mooncake'),
+        (' vLlM ', 'vLLM', 'vllm-nixl'),
+    ],
+)
+async def test_resolve_matches_canonical_builtin_backend(backend, canonical, expected):
+    from gpustack.routes import pd_modes
+
+    ctx = SimpleNamespace(current_principal_id=12)
+    result = await pd_modes.resolve(None, ctx, backend=backend, vendor='nvidia')
+    assert result.mode == expected
+    assert result == await pd_modes.resolve(
+        None, ctx, backend=canonical, vendor='nvidia'
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'principal,expected', [(12, 'vllm-nixl'), (None, 'sglang-mooncake'), (14, None)]
+)
+async def test_resolve_uses_callers_family_on_shared_cluster(
+    monkeypatch, principal, expected
+):
+    from gpustack.api.tenant import TenantContext
+    from gpustack.routes import pd_modes
+    from gpustack.schemas.inference_backend import InferenceBackend
+    from gpustack.schemas.principals import Principal, PrincipalType
+
+    ctx = TenantContext(
+        user=Principal(id=22, kind=PrincipalType.USER),
+        is_platform_admin=principal is None,
+        current_principal_id=principal,
+        org_role=None,
+        accessible_cluster_ids={3},
+    )
+    cluster = SimpleNamespace(id=3, owner_principal_id=13)
+    monkeypatch.setattr(pd_modes.Cluster, 'one_by_id', AsyncMock(return_value=cluster))
+    monkeypatch.setattr(pd_modes, 'cluster_vendors', AsyncMock(return_value={'nvidia'}))
+
+    async def lookup(session, fields):
+        owner = fields['owner_principal_id']
+        family = {12: 'vLLM', 13: 'SGLang'}.get(owner)
+        if family:
+            return InferenceBackend(
+                backend_name='vendor', owner_principal_id=owner, backend_family=family
+            )
+
+    monkeypatch.setattr(InferenceBackend, 'one_by_fields', lookup)
+    result = await pd_modes.resolve(None, ctx, cluster_id=3, backend='vendor')
+    assert result.mode == expected
 
 
 def test_route_is_registered_under_the_versioned_prefix():

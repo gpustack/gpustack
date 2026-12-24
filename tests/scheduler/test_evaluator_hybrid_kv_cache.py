@@ -227,14 +227,14 @@ async def test_unreadable_config_reports_nothing(monkeypatch):
         ("amd", "0.33.0"),
         ("amd", "0.34.0"),
         ("ascend", "0.23.0"),
+        ("ascend", "0.34.0"),
         ("ascend", None),
     ],
 )
-async def test_local_mode_on_simple_cpu_offload_reports_nothing(
+async def test_local_mode_on_native_cpu_offload_reports_nothing(
     monkeypatch, vendor, backend_version
 ):
-    """vLLM local extended KV cache uses SimpleCPUOffloadConnector on Ascend
-    and on CUDA/ROCm >= 0.33.0, which supports vLLM's hybrid memory allocator."""
+    """Both native vLLM connectors support the hybrid memory allocator."""
     _patch_config_unreachable(monkeypatch)
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
@@ -245,13 +245,16 @@ async def test_local_mode_on_simple_cpu_offload_reports_nothing(
 
 
 @pytest.mark.asyncio
-async def test_local_mode_on_legacy_lmcache_version_is_refused(monkeypatch):
+@pytest.mark.parametrize("backend", [None, "", BackendEnum.VLLM])
+async def test_local_mode_on_legacy_lmcache_version_is_refused(monkeypatch, backend):
     """CUDA/ROCm vLLM < 0.33.0 retains LMCacheConnectorV1, which does not
     support vLLM's hybrid memory allocator."""
     _patch_config(monkeypatch)
 
     compatible, messages = await evaluator.evaluate_hybrid_model_kv_cache(
-        None, _model(_local(), backend_version="0.32.0"), [_worker("nvidia")]
+        None,
+        _model(_local(), backend=backend, backend_version="0.32.0"),
+        [_worker("nvidia")],
     )
 
     assert compatible is False
@@ -457,6 +460,161 @@ async def test_role_cache_service_configuration_invalidates_the_evaluation(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("pd", [False, True])
+async def test_grouped_cache_preview_uses_role_policy_and_version(monkeypatch, pd):
+    from gpustack.schemas.models import DisaggregationSpec
+
+    service = _service()
+    provider = _provider()
+    provider.inference_backend_integrations[0].versions = ">=0.25.0"
+    lookup = AsyncMock(return_value=provider)
+    monkeypatch.setattr(evaluator, "get_cache_provider", lookup)
+    model = _model(None, backend_version="0.26.0")
+    model.roles = [
+        RoleSpec(
+            name="prefill",
+            backend="vLLM",
+            backend_version="0.24.1",
+            scheduler_validation="warn",
+            extended_kv_cache=_shared(service.id),
+        ),
+        RoleSpec(name="decode"),
+        RoleSpec(name="router"),
+    ]
+    if pd:
+        model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+    group = evaluator.GroupEvaluation(
+        total=evaluator.ResourceClaim(ram=1, vram=1),
+        candidates_by_role={
+            role.name: [types.SimpleNamespace(gpu_type="cuda", validation_warnings=[])]
+            for role in model.roles
+        },
+    )
+    monkeypatch.setattr(evaluator, "evaluate_group", AsyncMock(return_value=group))
+    monkeypatch.setattr(
+        evaluator, "_run_pre_placement_evaluations", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(evaluator, "_apply_context_length_evaluation", AsyncMock())
+    result = await evaluator.evaluate_model(
+        None,
+        None,
+        model,
+        [types.SimpleNamespace(cluster_id=1)],
+        [],
+        defaults_applied=True,
+        cache_services={service.id: service},
+    )
+    assert result.compatible
+    if pd:
+        assert not result.validation_warnings
+        lookup.assert_not_awaited()
+    else:
+        assert len(result.validation_warnings) == 1
+        assert result.validation_warnings[0].startswith(
+            "prefill: Backend version 0.24.1"
+        )
+        lookup.assert_awaited_once_with(None, service.provider_name)
+
+
+@pytest.mark.asyncio
+async def test_shared_cache_preview_checks_the_framework_of_each_replica(monkeypatch):
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+
+    service = _service()
+    provider = _provider()
+    provider.inference_backend_integrations = [
+        CacheProviderIntegration(backend="vLLM", frameworks=[framework], versions=floor)
+        for framework, floor in (("cuda", ">=0.25.0"), ("cann", ">=0.26.0"))
+    ]
+    lookup = AsyncMock(return_value=provider)
+    monkeypatch.setattr(evaluator, "get_cache_provider", lookup)
+    model = _model(_shared(service.id), backend_version="0.25.0")
+    model.scheduler_validation = "warn"
+    model.replicas = 3
+    candidates = [
+        ModelInstanceScheduleCandidate(
+            worker=types.SimpleNamespace(id=i, name=f"worker-{i}", cluster_id=1),
+            gpu_indexes=[0],
+            gpu_type=framework,
+            computed_resource_claim=ComputedResourceClaim(vram={0: 1024}),
+        )
+        for i, framework in enumerate(("cuda", "cann", "cann"), 1)
+    ]
+    monkeypatch.setattr(
+        evaluator, "_run_pre_placement_evaluations", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(
+        evaluator.scheduler,
+        "find_candidate",
+        AsyncMock(side_effect=[(c, []) for c in candidates]),
+    )
+    monkeypatch.setattr(evaluator, "_apply_context_length_evaluation", AsyncMock())
+
+    result = await evaluator.evaluate_model(
+        None,
+        None,
+        model,
+        [c.worker for c in candidates],
+        [],
+        defaults_applied=False,
+        include_placement=True,
+        cache_services={service.id: service},
+    )
+
+    assert result.compatible and result.placement_preview.placeable_replicas == 3
+    assert len(result.validation_warnings) == 1
+    assert ">=0.26.0" in result.validation_warnings[0]
+    assert not candidates[0].validation_warnings
+    lookup.assert_awaited_once_with(None, service.provider_name)
+
+
+@pytest.mark.asyncio
+async def test_catalog_rewrite_refreshes_cached_engine_version_warning(monkeypatch):
+    from gpustack.server.cache_provider_catalog import invalidate_cache_provider_catalog
+
+    service = _service()
+    _patch_query(monkeypatch, service)
+    provider = _provider()
+    _patch_provider(monkeypatch, provider)
+    integration = provider.inference_backend_integrations[0]
+    integration.versions = ">=0.25.0"
+    model = _model(_shared(service.id), backend_version="0.24.1")
+    model.scheduler_validation = "warn"
+
+    async def place(*, result, **kwargs):
+        result.resource_claim_by_cluster_id = {
+            1: evaluator.ResourceClaim(ram=1, vram=1)
+        }
+        candidate = types.SimpleNamespace(gpu_type="cuda", validation_warnings=[])
+        return {}, {}, {1: candidate}, {}
+
+    monkeypatch.setattr(evaluator, "cache_instances_in", AsyncMock(return_value=[]))
+    monkeypatch.setattr(evaluator, "evaluate_cache", {})
+    monkeypatch.setattr(evaluator, "set_default_spec", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        evaluator, "_run_pre_placement_evaluations", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(evaluator, "_evaluate_cluster_placements", place)
+    monkeypatch.setattr(evaluator, "_apply_context_length_evaluation", AsyncMock())
+
+    async def preview():
+        return await evaluator.evaluate_model_with_cache(None, None, model, [], [])
+
+    first = await preview()
+    assert first.compatible and len(first.validation_warnings) == 1
+    assert "0.25.0" in first.validation_warnings[0]
+    assert await preview() is first
+
+    integration.versions = ">=0.24.0"
+    await invalidate_cache_provider_catalog()
+    refreshed = await preview()
+    assert refreshed.compatible and not refreshed.validation_warnings
+
+
+@pytest.mark.asyncio
 async def test_another_provider_reports_nothing(monkeypatch):
     """The constraint belongs to LMCache's connector. A provider nobody has
     run against a hybrid model is not guessed about."""
@@ -652,6 +810,67 @@ async def test_a_failed_service_lookup_reports_the_spec_not_the_request(monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "vendor,grouped,violation",
+    [
+        ("ascend", False, "0.21.0"),
+        ("nvidia", False, "LMCacheConnectorV1"),
+        ("nvidia", True, "LMCacheConnectorV1"),
+        ("ascend", True, None),  # PD treats the Ascend version floor as advisory.
+    ],
+)
+@pytest.mark.parametrize("mandate", ["warn", "strict", None])
+async def test_scheduler_rechecks_local_cache_on_placement(
+    config, monkeypatch, vendor, grouped, violation, mandate
+):
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+    from gpustack.scheduler.scheduler import _validate_placements
+    from gpustack.schemas.models import DisaggregationSpec
+
+    monkeypatch.setattr(config, "scheduler_validation", mandate)
+    model = _model(None if grouped else _local(), backend_version="0.20.0")
+    if mandate == "strict":
+        model.scheduler_validation = "warn"
+    if grouped:
+        model.disaggregation = DisaggregationSpec(
+            mode="vllm-nixl" if vendor == "nvidia" else "vllm-ascend-mooncake"
+        )
+        model.roles = [
+            RoleSpec(name="prefill", extended_kv_cache=_local()),
+            RoleSpec(name="decode"),
+            RoleSpec(name="router", cpu_only=True),
+        ]
+    worker = _worker(vendor)
+    rows = [
+        types.SimpleNamespace(id=i, role=role.name if role else None)
+        for i, role in enumerate(model.roles or [None])
+    ]
+    candidates = {
+        row.id: ModelInstanceScheduleCandidate(
+            worker=worker,
+            gpu_indexes=[0],
+            computed_resource_claim=ComputedResourceClaim(),
+            pretrained_config=HYBRID_CONFIG,
+        )
+        for row in rows
+    }
+    reason = await _validate_placements(None, model, rows, candidates, [worker], {})
+    if violation and mandate != "warn":
+        assert reason is not None and violation in reason
+    else:
+        assert reason is None
+    for row in rows:
+        warnings = candidates[row.id].validation_warnings
+        if violation and mandate == "warn" and row.role in (None, "prefill"):
+            assert len(warnings) == 1 and violation in warnings[0]
+        else:
+            assert not warnings
+
+
+@pytest.mark.asyncio
 async def test_placed_check_refuses_hybrid_model_landed_on_legacy_cuda_in_mixed_cluster(
     monkeypatch,
 ):
@@ -751,6 +970,68 @@ async def test_placed_check_refuses_prefix_caching_conflict_on_placed_cuda_13():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "indexes,mode,blocked",
+    [
+        ([0], "warn", False),
+        ([0, 1], "warn", True),
+        ([0, 1], "strict", True),
+    ],
+)
+async def test_local_cache_checks_each_allocated_gpu_on_a_mixed_worker(
+    monkeypatch,
+    indexes,
+    mode,
+    blocked,
+):
+    from gpustack.policies.base import (
+        ComputedResourceClaim,
+        ModelInstanceScheduleCandidate,
+    )
+    from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStatus
+
+    _patch_config(monkeypatch, config={"architectures": ["LlamaForCausalLM"]})
+    worker = Worker(
+        id=1,
+        name="mixed",
+        labels={"os": "linux", "arch": "amd64"},
+        status=WorkerStatus(
+            gpu_devices=[
+                GPUDeviceStatus(
+                    vendor="nvidia",
+                    type="cuda",
+                    name="GPU",
+                    index=index,
+                    runtime_version=runtime,
+                )
+                for index, runtime in enumerate(("12.9", "13.0"))
+            ]
+        ),
+    )
+    model = _model(_local())
+    model.backend_parameters = ["--no-enable-prefix-caching"]
+    model.scheduler_validation = mode
+    candidate = ModelInstanceScheduleCandidate(
+        worker=worker,
+        gpu_type="cuda",
+        gpu_indexes=indexes,
+        computed_resource_claim=ComputedResourceClaim(),
+    )
+    assert evaluator.evaluate_local_extended_kv_cache(model, [worker]) is None
+    reason = await evaluator._check_placed_vllm_local_kv_cache(
+        model=model,
+        cluster_workers=[worker],
+        candidate=candidate,
+        candidates_by_role=None,
+        backend_families={},
+    )
+    assert (reason is not None) is blocked
+    assert not candidate.validation_warnings
+    if blocked:
+        assert "prefix caching" in reason
+
+
+@pytest.mark.asyncio
 async def test_placed_check_narrows_mixed_device_subordinate_by_gpu_type_and_index(
     monkeypatch,
 ):
@@ -833,48 +1114,17 @@ async def test_placed_check_narrows_mixed_device_subordinate_by_gpu_type_and_ind
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "backend_parameters, backend_version, blocked",
+    "backend_parameters, backend_version",
     [
-        # Dual-node Ascend 910B (1 card each): 0.32.0 defaults to Ray -> auto PP=2.
-        (None, "0.32.0", True),
-        # Explicit Ray executor with no explicit tp/pp/dp -> auto PP=2.
-        (["--distributed-executor-backend", "ray"], "0.32.0", True),
-        # Explicit MP on 2x1 cards with no parallelism flags derives DP=2, PP=1.
-        (["--distributed-executor-backend", "mp"], "0.32.0", False),
-        # Underscore alias and last-wins executor precedence match worker behavior.
-        (["--distributed_executor_backend=mp"], "0.32.0", False),
-        (
-            [
-                "--distributed-executor-backend",
-                "ray",
-                "--distributed-executor-backend",
-                "mp",
-            ],
-            "0.32.0",
-            False,
-        ),
-        (
-            [
-                "--distributed-executor-backend",
-                "mp",
-                "--distributed-executor-backend",
-                "ray",
-            ],
-            "0.32.0",
-            True,
-        ),
-        # Explicit TP=2 (hyphen or underscore) skips auto PP -> PP=1.
-        (["--tensor-parallel-size", "2"], "0.32.0", False),
-        (["--tensor_parallel_size=2"], "0.32.0", False),
-        # Version >= 0.33.0 allows auto PP=2.
-        (None, "0.33.0", False),
+        (None, "0.32.0"),
+        (["--distributed-executor-backend", "ray"], "0.34.0"),
+        (["--data-parallel-external-lb"], "0.34.0"),
     ],
 )
-async def test_placed_check_enforces_auto_derived_multinode_pp(
-    backend_parameters, backend_version, blocked
+async def test_placed_cache_check_allows_multinode_parallelism(
+    backend_parameters, backend_version
 ):
-    """Multi-node placements that auto-derive PP > 1 without explicit --pp
-    must enforce the vLLM >= 0.33.0 PP safety floor in post-placement checks."""
+    """Ray can derive PP at launch without invalidating the placement."""
     from gpustack.policies.base import (
         ComputedResourceClaim,
         ModelInstanceScheduleCandidate,
@@ -926,11 +1176,7 @@ async def test_placed_check_enforces_auto_derived_multinode_pp(
         candidates_by_role=None,
         backend_families={},
     )
-    if blocked:
-        assert message is not None
-        assert "0.33.0" in message
-    else:
-        assert message is None
+    assert message is None
 
 
 @pytest.mark.asyncio
@@ -957,7 +1203,7 @@ async def test_placed_check_enforces_auto_derived_multinode_pp(
             ["--enable-prefix-caching"],
             None,
         ),
-        # Explicit PP=2 in run_command on Ascend 0.32.0 (2 cards, TP=1) -> blocked.
+        # PP in the command or user parameters does not block placement.
         (
             "ascend",
             "cann",
@@ -965,16 +1211,15 @@ async def test_placed_check_enforces_auto_derived_multinode_pp(
             "0.32.0",
             "vllm serve {{model_path}} --pipeline-parallel-size=2",
             ["--tensor-parallel-size", "1"],
-            "0.33.0",
+            None,
         ),
-        # User backend_parameters overriding run_command PP=2 to PP=1 wins.
         (
             "ascend",
             "cann",
             "Ascend910B3",
-            "0.32.0",
-            "vllm serve {{model_path}} --pipeline-parallel-size=2",
-            ["--tensor-parallel-size", "2", "--pipeline-parallel-size", "1"],
+            "0.34.0",
+            None,
+            ["--pipeline-parallel-size {{gpu_count}}"],
             None,
         ),
     ],
@@ -1030,6 +1275,7 @@ async def test_placed_check_inspects_run_command_with_user_last_wins(
         candidates_by_role=None,
         backend_families={},
     )
+    assert model.backend_parameters == backend_parameters
     if expected is None:
         assert message is None
     else:
@@ -1060,73 +1306,3 @@ def test_narrow_worker_gpus_prefers_strict_intersection_then_index_fallback():
 
     fallback = evaluator._narrow_worker_gpus(worker, [2], "cuda")
     assert [(g.type, g.index) for g in fallback.status.gpu_devices] == [("rocm", 2)]
-
-
-def test_candidate_has_pipeline_parallel_respects_epd_extra_arguments():
-    """EPD deployments fold entrypoint/run_command args into parallelism
-    detection, matching vllm._build_command_args."""
-    from gpustack.policies.base import (
-        ComputedResourceClaim,
-        ModelInstanceScheduleCandidate,
-    )
-    from gpustack.schemas.models import (
-        DisaggregationSpec,
-        ModelInstanceSubordinateWorker,
-    )
-    from gpustack.schemas.workers import GPUDeviceStatus, Worker, WorkerStatus
-
-    def _ascend_worker(wid: int) -> Worker:
-        return Worker(
-            id=wid,
-            name=f"worker-{wid}",
-            labels={"os": "linux", "arch": "arm64"},
-            status=WorkerStatus(
-                gpu_devices=[
-                    GPUDeviceStatus(
-                        vendor="ascend",
-                        type="cann",
-                        index=0,
-                        name="Ascend910B3",
-                        arch_family="Ascend910B3",
-                    )
-                ]
-            ),
-        )
-
-    w1, w2 = _ascend_worker(1), _ascend_worker(2)
-    candidate = ModelInstanceScheduleCandidate(
-        worker=w1,
-        gpu_type="cann",
-        gpu_indexes=[0],
-        computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
-        subordinate_workers=[
-            ModelInstanceSubordinateWorker(
-                worker_id=2,
-                gpu_type="cann",
-                gpu_indexes=[0],
-                computed_resource_claim=ComputedResourceClaim(vram={0: 10**9}),
-            )
-        ],
-    )
-    epd_model = _model(_local(), backend_version="0.32.0")
-    epd_model.backend_parameters = ["--distributed-executor-backend", "ray"]
-    epd_model.disaggregation = DisaggregationSpec(mode="vllm-nixl", topology="epd")
-
-    assert (
-        evaluator._candidate_has_pipeline_parallel(
-            epd_model,
-            candidate,
-            [w1, w2],
-            extra_arguments=["--tensor-parallel-size", "2"],
-        )
-        is False
-    )
-    assert (
-        evaluator._candidate_has_pipeline_parallel(
-            epd_model,
-            candidate,
-            [w1, w2],
-            extra_arguments=None,
-        )
-        is True
-    )

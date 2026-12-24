@@ -14,4 +14,4 @@ __git_commit__ = 'HEAD'
 # stop reason the detail page has no text for.
 # Completed-count exclusions require producer evidence in the report.
 __benchmark_runner_version__ = 'v0.0.14'
-__operator_version__ = 'v0.13.0'
+__operator_version__ = 'v0.13.4'

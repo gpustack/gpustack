@@ -17,6 +17,7 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
 )
 from gpustack.policies.scorers.placement_scorer import PlacementScorer
 from gpustack.scheduler import scheduler
+from gpustack.scheduler.offer_slot import count_offer_slots
 from gpustack.schemas.models import (
     CategoryEnum,
     ComputedResourceClaim,
@@ -24,11 +25,14 @@ from gpustack.schemas.models import (
     ExtendedKVCacheConfig,
     KVCacheModeEnum,
     LoraListEntry,
+    ModelConfigSnapshot,
+    ModelInstanceLaunchIdentity,
     ModelInstanceStateEnum,
     ModelInstanceSubordinateWorker,
     BackendEnum,
     RoleSpec,
     SourceEnum,
+    member_worker_ids,
 )
 from tests.fixtures.workers.fixtures import (
     linux_nvidia_19_4090_24gx2,
@@ -1537,6 +1541,226 @@ async def test_manual_vllm_placement_checks_the_existing_distributed_engine(
     assert bool(candidates) is allowed
     if allowed:
         assert len(candidates[0].subordinate_workers) == 1
+
+
+@pytest.fixture
+def distributed_selector(config, monkeypatch):
+    monkeypatch.setattr(
+        'gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers',
+        AsyncMock(
+            return_value=SimpleNamespace(
+                num_attention_heads=8, max_position_embeddings=8192
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        'gpustack.policies.candidate_selectors.vllm_resource_fit_selector.estimate_model_vram',
+        AsyncMock(return_value=1),
+    )
+
+    def build(model, instances, **kwargs):
+        return VLLMResourceFitSelector(
+            config, model, instances, resource_view=ResourceView(instances), **kwargs
+        )
+
+    return build
+
+
+def _distributed_instance(model, primary, follower, *, managed=False):
+    instance = new_model_instance(2, 'existing', model.id, worker_id=primary)
+    instance.model = model
+    instance.distributed_servers = DistributedServers(
+        subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=follower)],
+        workloads=[] if managed else None,
+    )
+    return instance
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('manual', [False, True])
+@pytest.mark.parametrize('occupied', [0, 1])
+@pytest.mark.parametrize(
+    'backend,existing_backend,existing_primary',
+    [
+        (BackendEnum.VLLM, BackendEnum.VLLM, True),
+        (BackendEnum.VLLM, None, False),
+        (None, BackendEnum.VLLM, True),
+        (None, None, False),
+    ],
+)
+async def test_ray_placement_skips_bound_workers_and_keeps_alternatives(
+    distributed_selector, manual, occupied, backend, existing_backend, existing_primary
+):
+    workers = [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()]
+    busy = workers[occupied].id
+    binding = (busy, 333) if existing_primary else (333, busy)
+    existing = _distributed_instance(make_model(backend=existing_backend), *binding)
+
+    def selector():
+        ids = [f'{worker.name}:cuda:0' for worker in workers] if manual else None
+        model = make_model(2, ids, backend=backend, backend_parameters=['--tp=2'])
+        return distributed_selector(model, [existing])
+
+    blocked = selector()
+    assert await blocked.select_candidates(workers) == []
+    message = '\n'.join(blocked.get_messages())
+    assert 'Ray' in message
+    assert '\n\n' not in message
+
+    workers.append(linux_nvidia_0_4090_24gx1())
+    [candidate] = await selector().select_candidates(workers)
+    assert set(member_worker_ids(candidate)) == {w.id for w in workers} - {busy}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'parameters,manual_dp,slots',
+    [
+        (['--tp=2'], False, 1),
+        (['--tp=2', '--distributed-executor-backend=mp'], False, 2),
+        (['--dp=2', '--data-parallel-external-lb'], False, 2),
+        (['--dp=2', '--data-parallel-external-lb'], True, 1),
+    ],
+)
+async def test_distributed_capacity_respects_ray_ports(
+    distributed_selector, parameters, manual_dp, slots
+):
+    workers = [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()]
+    model = make_model(
+        backend=BackendEnum.VLLM,
+        backend_parameters=[*parameters, '--gpu-memory-utilization=0.4'],
+        env={'GPUSTACK_MANUAL_DP': '1'} if manual_dp else {},
+    )
+    offer = await count_offer_slots(
+        lambda instances: distributed_selector(model, instances), workers, [], limit=2
+    )
+    assert offer.unavailable is None
+    assert offer.slots == slots
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('manual', [False, True])
+@pytest.mark.parametrize(
+    'width,parameters',
+    [
+        (1, ['--tp=1']),
+        (2, ['--tp=2', '--distributed-executor-backend=mp']),
+        (2, ['--dp=2', '--data-parallel-external-lb']),
+    ],
+)
+async def test_single_node_and_mp_can_use_a_ray_leader(
+    distributed_selector, manual, width, parameters
+):
+    workers = [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()][:width]
+    ids = [f'{worker.name}:cuda:0' for worker in workers] if manual else None
+    model = make_model(
+        width, ids, backend=BackendEnum.VLLM, backend_parameters=parameters
+    )
+    existing = _distributed_instance(
+        make_model(backend=BackendEnum.VLLM), workers[0].id, 333
+    )
+    selector = distributed_selector(model, [existing])
+    [candidate] = await selector.select_candidates(workers)
+    assert member_worker_ids(candidate) == [worker.id for worker in workers]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'family,executor,managed,allowed',
+    [
+        (BackendEnum.VLLM, 'ray', False, False),
+        (BackendEnum.VLLM, 'mp', False, True),
+        (BackendEnum.VLLM, 'ray', True, True),
+        (BackendEnum.SGLANG, 'ray', False, True),
+    ],
+)
+async def test_ray_placement_uses_the_existing_role_launcher(
+    distributed_selector, family, executor, managed, allowed
+):
+    workers = [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()]
+    role = RoleSpec(
+        name='decode',
+        backend='vendor',
+        backend_parameters=[f'--distributed-executor-backend={executor}'],
+    )
+    model = make_model(backend=BackendEnum.SGLANG, roles=[role], owner_principal_id=7)
+    existing = _distributed_instance(model, workers[0].id, 333, managed=managed)
+    existing.role = role.name
+    selector = distributed_selector(
+        make_model(backend=BackendEnum.VLLM, backend_parameters=['--tp=2']),
+        [existing],
+        families_by_owner={7: {'vendor': family}},
+    )
+    assert bool(await selector.select_candidates(workers)) is allowed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('manual', [False, True])
+@pytest.mark.parametrize(
+    'started,saved,current,allowed',
+    [
+        ('ray', 'mp', True, False),
+        ('mp', 'ray', True, True),
+        ('ray', 'mp', False, True),
+        ('mp', 'ray', False, False),
+        ('ray', 'mp', None, True),
+    ],
+)
+async def test_ray_placement_only_trusts_the_current_launch(
+    distributed_selector, manual, started, saved, current, allowed
+):
+    workers = [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()]
+    model = make_model(
+        backend=BackendEnum.VLLM,
+        backend_parameters=[f'--distributed-executor-backend={saved}'],
+    )
+    existing = _distributed_instance(model, workers[0].id, 333)
+    existing.backend = BackendEnum.VLLM
+    existing.pid = 123 if current is not None else None
+    existing.model_config_snapshot = ModelConfigSnapshot(
+        backend_parameters=[f'--distributed-executor-backend={started}'],
+        launch_identity=ModelInstanceLaunchIdentity.from_instance(existing),
+    )
+    if current is False:
+        existing.restart_count = 1
+    ids = [f'{worker.name}:cuda:0' for worker in workers] if manual else None
+    target = make_model(2, ids, backend=BackendEnum.VLLM, backend_parameters=['--tp=2'])
+    selector = distributed_selector(target, [existing])
+    assert bool(await selector.select_candidates(workers)) is allowed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'backend,recorded,version,image,allowed',
+    [
+        (BackendEnum.VLLM, None, '0.18.0-custom', None, True),
+        (BackendEnum.VLLM, None, None, 'private:1', True),
+        ('vendor', BackendEnum.VLLM, None, None, False),
+        ('vendor', BackendEnum.SGLANG, None, None, True),
+    ],
+)
+async def test_ray_placement_uses_the_launched_backend(
+    distributed_selector, backend, recorded, version, image, allowed
+):
+    workers = [linux_nvidia_1_4090_24gx1(), linux_nvidia_3_4090_24gx1()]
+    model = make_model(backend=backend, owner_principal_id=7)
+    existing = _distributed_instance(model, workers[0].id, 333)
+    existing.backend = backend
+    existing.backend_version = version
+    existing.distributed_servers.recovery_backend = recorded
+    existing.pid = 123
+    existing.model_config_snapshot = ModelConfigSnapshot(
+        backend_parameters=['--distributed-executor-backend=ray'] if recorded else [],
+        image_name=image,
+        launch_identity=ModelInstanceLaunchIdentity.from_instance(existing),
+    )
+    family = BackendEnum.SGLANG if recorded == BackendEnum.VLLM else BackendEnum.VLLM
+    selector = distributed_selector(
+        make_model(backend=BackendEnum.VLLM, backend_parameters=['--tp=2']),
+        [existing],
+        families_by_owner={7: {'vendor': family}},
+    )
+    assert bool(await selector.select_candidates(workers)) is allowed
 
 
 @pytest.mark.asyncio

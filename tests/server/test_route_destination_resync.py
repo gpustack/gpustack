@@ -114,7 +114,14 @@ async def test_plain_replica_endpoint_notify(changed_fields, should_notify):
     )
 
     notify = AsyncMock()
-    with patch("gpustack.server.controllers.notify_model_route_target", notify):
+    notify_ai_proxy = AsyncMock()
+    with (
+        patch("gpustack.server.controllers.notify_model_route_target", notify),
+        patch(
+            "gpustack.server.controllers.notify_model_ai_proxy_change",
+            notify_ai_proxy,
+        ),
+    ):
         await _notify_model_instance_endpoints(
             session=None,
             model=model,
@@ -126,8 +133,10 @@ async def test_plain_replica_endpoint_notify(changed_fields, should_notify):
         )
 
     assert notify.await_count == (1 if should_notify else 0)
+    assert notify_ai_proxy.await_count == (1 if should_notify else 0)
     if should_notify:
         assert "instance_endpoints" in notify.await_args.kwargs["event"].changed_fields
+        assert notify_ai_proxy.await_args.args[1] == {MODEL_ID}
 
 
 class _NullSession:
@@ -230,6 +239,19 @@ async def test_resync_reconciles_every_live_route():
     assert cleanups["cleanup_ingresses"].await_args.kwargs[
         "expected_names"
     ] == _expected(live.id, created_mid_sweep.id)
-    assert cleanups["cleanup_fallback_filters"].await_count == 1
+    # Fallback and LB filters live in the gateway namespace; no fallback
+    # filter is expected in GPUStack's own.
+    assert {
+        (call.kwargs["namespace"], call.kwargs["cleanup_prefix"]): call.kwargs[
+            "expected_names"
+        ]
+        for call in cleanups["cleanup_fallback_filters"].await_args_list
+    } == {
+        ("higress-system", "ai-route-route-"): _expected(live.id, created_mid_sweep.id),
+        ("gpustack", "ai-route-route-"): [],
+        ("higress-system", "gpustack-lb-ai-route-route-"): [
+            f"gpustack-lb-{name}" for name in _expected(live.id, created_mid_sweep.id)
+        ],
+    }
     assert cleanups["cleanup_model_mapper"].await_count == 1
     assert cleanups["cleanup_generic_proxy_router"].await_count == 1

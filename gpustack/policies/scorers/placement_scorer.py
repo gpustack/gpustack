@@ -501,7 +501,12 @@ class PlacementScorer(ScheduleCandidatesScorer, ModelInstanceScorer):
     async def _score_binpack_subordinate_workers(
         self, subordinate_workers: List[ModelInstanceSubordinateWorker], scale_type: str
     ) -> float:
-        if subordinate_workers is None:
+        """The mean binpack score of the subordinate workers.
+
+        Callers weigh it by the number of subordinate workers, so each worker
+        counts once in the weighted mean with the main worker.
+        """
+        if not subordinate_workers:
             return 0
 
         async with async_session() as session:
@@ -521,7 +526,7 @@ class PlacementScorer(ScheduleCandidatesScorer, ModelInstanceScorer):
                     scale_type,
                 )
 
-            return score
+            return score / len(subordinate_workers)
 
     async def _get_worker_model_instance_count(self) -> dict:
         """

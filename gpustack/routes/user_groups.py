@@ -41,6 +41,7 @@ from gpustack.schemas.user_groups import (
 )
 from gpustack.schemas.users import User
 from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.server.services import delete_accessible_model_cache
 
 router = APIRouter()
 
@@ -102,6 +103,20 @@ async def _bulk_member_counts(session, group_ids: List[int]) -> Dict[int, int]:
         .group_by(PrincipalMembership.parent_principal_id)
     )
     return {row[0]: row[1] for row in (await session.exec(stmt)).all()}
+
+
+async def _group_user_ids(session, group_id: int) -> List[int]:
+    """Ids of the users that are active members of the group.
+
+    A group passes on every route shared with it, directly or through an
+    Org it belongs to, so these are the users whose cached
+    ``get_user_accessible_model_names`` set depends on the group.
+    """
+    stmt = select(PrincipalMembership.member_principal_id).where(
+        PrincipalMembership.parent_principal_id == group_id,
+        PrincipalMembership.deleted_at.is_(None),
+    )
+    return list((await session.exec(stmt)).all())
 
 
 def _index_group_memberships(
@@ -259,10 +274,18 @@ async def update_group(session: SessionDep, group_id: int, body: UserGroupUpdate
 )
 async def delete_group(session: SessionDep, group_id: int):
     group = await _load_group(session, group_id)
+    # Read the members while the group still exists: once it is deleted
+    # nothing names the users it covered.
+    member_ids = await _group_user_ids(session, group.id)
     try:
         await group.delete(session)
     except Exception as e:
         raise InvalidException(message=f"Failed to delete group: {e}")
+
+    # Deleting the group revokes every route shared with it. Token auth
+    # authorizes from the cached accessible-model set, so drop it for each
+    # former member instead of leaving the routes usable until TTL expiry.
+    await delete_accessible_model_cache(*member_ids)
 
 
 # ---- group members ---------------------------------------------------------
@@ -389,6 +412,11 @@ async def add_group_members(
         await session.rollback()
         raise InvalidException(message=f"Failed to add group members: {e}")
 
+    # Joining the group grants every route shared with it. Drop each added
+    # user's cached accessible-model set so the grant applies to their next
+    # request instead of after TTL expiry.
+    await delete_accessible_model_cache(*user_ids)
+
     return [
         UserGroupMembershipPublic(
             user_id=user.id,
@@ -430,3 +458,8 @@ async def remove_group_member(
     except Exception as e:
         await session.rollback()
         raise InvalidException(message=f"Failed to remove group member: {e}")
+
+    # Leaving the group revokes every route shared with it. Token auth
+    # authorizes from the cached accessible-model set, so drop it instead of
+    # leaving those routes usable until TTL expiry.
+    await delete_accessible_model_cache(user.id)

@@ -124,7 +124,9 @@ Tempo 会在定期清理时移除过期的块。保留时间控制块的保留�
 
 估算保留块的空间时，用每秒写入的 Trace 数乘以每条 Trace 对应的平均磁盘块字节数，再乘以保留秒数。以演算为例，假设每秒 10 个请求、100% 采样、每个采样请求产生一条 Trace，且每条 Trace 对应的磁盘块平均占 1,000 字节。每天约产生 864 MB 的块，七天约 6.05 GB。若假设再预留 50%，总量约为 9.1 GB。请在有代表性的负载下测量每条 Trace 对应的块字节数，以及 WAL、压缩合并和待删除块的峰值占用，据此确定所需容量和余量。
 
-部署详情中的 `Request Tracing` 标签页初始搜索最近 24 小时。查看 Trace 需要组织 Owner 角色或平台管理员权限。GPUStack 应用与部署指标相同的模型可见性规则。可以逐页查看结果，或粘贴 GPUStack 或 Tempo 中显示的请求 ID 或 Trace ID 进行搜索。如果配置了日志上报，可以从请求详情复制请求 ID 并到日志后端查询。使用外部 Tempo 时，通过 `GPUSTACK_TRACE_QUERY_URL` 或 `tracing.queryURL` 配置查询端点。
+部署详情中的 `Request Tracing` 标签页初始搜索最近 24 小时。查看 Trace 需要组织 Owner 角色或平台管理员权限。GPUStack 应用与部署指标相同的模型可见性规则。可以逐页查看结果，或粘贴 GPUStack 或 Tempo 中显示的请求 ID 或 Trace ID 进行搜索。每个目标均指向同一模型的路由所返回的 503 响应会在此处显示为错误，且不包含引擎指标。如果配置了日志上报，可以从请求详情复制请求 ID 并到日志后端查询。使用外部 Tempo 时，通过 `GPUSTACK_TRACE_QUERY_URL` 或 `tracing.queryURL` 配置查询端点。
+
+默认的**平台请求**范围按模型入口展示记录。发生 fallback 时，两个模型下可能各有一条记录。选择 **Router 调用**或**引擎调用**可查看各次下游调用，包括独立的 Prefill 和 Decode 执行。平台请求和 Router 调用支持按 HTTP 状态筛选。流式请求收到 HTTP 200 后断开，可同时命中 **2xx** 和**已断开**。打开详情可查看最终结果、重试和引擎耗时。
 
 使用外部 Tempo 时，每套 GPUStack 必须使用独立的 Tempo 实例或租户。若多套 GPUStack 共用一个 Tempo 集群，请将每套 GPUStack 的写入端点和查询端点都路由到各自的专属租户。模型 ID 仅在本套 GPUStack 内唯一，共享租户可能导致用户看到另一套 GPUStack 中相同模型 ID 的请求。
 
@@ -165,7 +167,7 @@ Docker 在同一个 GPUStack 容器中启动 Tempo 和 Alloy。Tempo 将 WAL 和
 
 内置 Higress 网关默认写入 JSON 访问日志。若要更改日志格式，请在 Helm values 中设置 `higress-core.meshConfig.accessLogEncoding` 和 `higress-core.meshConfig.accessLogFormat`。
 
-Tempo 和 Alloy 镜像使用 `global.hub`，默认值为 `docker.io`。将镜像同步到私有仓库时，请保留 `grafana/tempo` 和 `grafana/alloy` 仓库路径。
+Tempo 和 Alloy 镜像使用 `global.hub`，默认值为 `docker.io`。将镜像同步到私有仓库时，请保留 `gpustack/mirrored-tempo` 和 `gpustack/mirrored-alloy` 仓库路径。
 
 Chart 将 Tempo 与 Server Pod 独立部署，默认在 `/var/tempo` 挂载 `emptyDir`。替换 Tempo Pod 时，此卷中的历史 Trace 会丢失。若要在 Pod 替换后保留 Trace，请将 `tracing.tempo.existingClaim` 设为 release 所在命名空间中已有的 PVC。存储卷必须允许 UID 或组 `10001` 写入。若要调整块保留时间，请设置 `tracing.tempo.retention` 并升级 release。 保留时间为空或无效时使用 `168h`。
 
@@ -374,6 +376,11 @@ curl http://<gpustack_server_host>:<gpustack_server_port>/v2/metrics/default-con
 | gpustack:model_instance_status | Gauge | 每个模型实例的状态（包含 state 标签）。 |
 | gpustack:model_instance_restart_count | Gauge | 模型实例重启次数。 |
 | gpustack:model_instance_latest_restart_time | Gauge | 模型实例最近重启时间，以 Unix 时间戳秒数表示。 |
+| gpustack:server_gc_full_duration_seconds    | Histogram | 服务端完整垃圾回收（第 2 代）的耗时，单位为秒。 |
+
+在大规模集群中，频繁的完整垃圾回收可能延迟 API 请求。启用服务端指标后，使用 `100 * rate(gpustack:server_gc_full_duration_seconds_sum[15m])` 估算每个服务端进程花在完整回收上的时间占比（%），并对照请求延迟和进程常驻内存（RSS）。
+
+服务端默认保留 Python 的 GC 阈值。如需试验降低完整回收频率，可在服务端设置 [`GPUSTACK_SERVER_GC_THRESHOLD2=500`](../environment-variables.md#server-garbage-collection) 并重启。`threshold2` 末尾的 `2` 指 Python 最老的第 2 代。阈值以第 1 代回收的次数为单位，是否触发完整回收还取决于 [Python 的其他条件](https://docs.python.org/3.11/library/gc.html#gc.set_threshold)。worker 保持原有设置。较高的阈值可能让不可达对象保留更久，增加内存占用，也无法限制单次回收的时长。移除该环境变量并重启服务端即可还原。
 
 ### 事件总线指标 { #event-bus-metrics }
 

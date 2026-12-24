@@ -10,6 +10,7 @@ import logging
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from openai.types import Model as OAIModel
 from openai.pagination import SyncPage
+from pydantic import TypeAdapter
 from sqlmodel import or_, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from starlette.datastructures import UploadFile
@@ -31,7 +32,9 @@ from gpustack.http_proxy.load_balancer import LoadBalancer
 from gpustack.observability.tracing import current_inference_span, set_span_error
 from gpustack.routes.model_common import build_category_conditions
 from gpustack.schemas.images import IMAGE_GENERATION_ENDPOINTS, ImageRequestParams
+from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.models import Model, servable_instances
+from gpustack.server.cache import delete_cache_by_key
 from gpustack.utils.model_instance_workers import (
     get_model_instance_workloads,
     model_instance_endpoints,
@@ -67,6 +70,55 @@ from gpustack.gateway.utils import (
 
 logger = logging.getLogger(__name__)
 
+_STREAM_BOOL = TypeAdapter(bool)
+
+
+# A worker that is down or unroutable fails the connect quickly; the total
+# budget is for generation, which can legitimately run long. This bounds the
+# socket the server itself opens: the worker's for a direct-mode worker, the
+# local proxy listener's for a tunnel-mode one, whose connect through the
+# tunnel has its own timeouts in the websocket proxy.
+_WORKER_CONNECT_TIMEOUT = 10
+
+
+def _proxy_timeout() -> aiohttp.ClientTimeout:
+    return aiohttp.ClientTimeout(
+        total=envs.PROXY_TIMEOUT, sock_connect=_WORKER_CONNECT_TIMEOUT
+    )
+
+
+async def _get_dispatch_worker(
+    session: AsyncSession, worker_id: int
+) -> Optional[Worker]:
+    """Return the worker to dispatch to, with a current tunnel address.
+
+    The cached worker can predate its tunnel reconnecting: the cache entry is
+    dropped when the address is written, but a read that raced the write can
+    put the old row back for the cache's whole TTL. A tunnel-mode worker
+    without an address cannot be dispatched to at all, so that case is
+    re-read from the database before it is treated as disconnected.
+
+    The re-read is one attempt, in the request's own transaction: where that
+    reads from a snapshot (REPEATABLE READ, the MySQL default) it can still
+    miss an address committed after the transaction began. That request gets a
+    503, and the next one sees the address.
+    """
+    service = WorkerService(session)
+    worker = await service.get_by_id(worker_id)
+    if (
+        worker is None
+        or getattr(worker, "proxy_mode", None) != ModelInstanceProxyModeEnum.TUNNEL
+        or worker.proxy_address
+    ):
+        return worker
+    fresh = await Worker.one_by_id(session, worker_id, refresh=True)
+    if fresh is not None and fresh.proxy_address:
+        await delete_cache_by_key(service.get_by_id, worker_id, sync_coordinator=False)
+        session.expunge(fresh)
+        return fresh
+    return worker
+
+
 load_balancer = LoadBalancer()
 
 
@@ -77,11 +129,26 @@ load_balancer = LoadBalancer()
 # stays on the generic model proxy.
 _server_managed_elsewhere = {"/rerank", "/videos"}
 
+# vLLM serves these at the worker root rather than under /v1. The gateway
+# strips the version for both spellings; the direct worker proxy must do the
+# same when it rebuilds the upstream path.
+_root_model_endpoints = {
+    prefix.lstrip("/")
+    for route_prefix in openai_model_prefixes
+    if route_prefix.strip_version
+    for prefix in route_prefix.prefixes
+}
+
 
 def get_api_router() -> APIRouter:
     """Full OpenAI-compatible endpoint set, mounted at /v1."""
     router = APIRouter()
     router.add_api_route("/models", list_models, methods=["GET"])
+    # Must come before the next route, which would match "/models/" with an empty id.
+    router.add_api_route(
+        "/models/", list_models, methods=["GET"], include_in_schema=False
+    )
+    router.add_api_route("/models/{model:path}", retrieve_model, methods=["GET"])
     for rp in openai_model_prefixes:
         for endpoint in rp.prefixes:
             if endpoint in _server_managed_elsewhere:
@@ -156,6 +223,21 @@ async def list_models(
     return SyncPage[OAIModel](data=models, object="list")
 
 
+async def retrieve_model(
+    model: str,
+    request: Request,
+    user: CurrentUserDep,
+    session: SessionDep,
+    ctx: TenantContextDep,
+) -> OAIModel:
+    # Reads from list_models to apply the same access rules.
+    page = await list_models(request, user, session, ctx, categories=[], with_meta=None)
+    for oai_model in page.data:
+        if oai_model.id == model:
+            return oai_model
+    raise NotFoundException(message="Model not found", is_openai_exception=True)
+
+
 def _route_to_oai_model(
     route, principal_by_id: Dict[int, Principal], with_meta: Optional[bool]
 ) -> OAIModel:
@@ -218,6 +300,28 @@ async def _capture_image_request_params(
     )
 
 
+async def _attribute_unavailable_route(
+    model_route_service: ModelRouteService, model_route: ModelRoute
+) -> None:
+    """Attribute an unavailable route when it has exactly one local model."""
+    span = current_inference_span()
+    if not span.is_recording() or getattr(model_route, "deleted_at", None) is not None:
+        return
+
+    try:
+        model_ids = await model_route_service.get_live_target_model_ids(model_route.id)
+    except Exception:
+        logger.warning(
+            "Failed to load targets for unavailable model route %s",
+            model_route.id,
+            exc_info=True,
+        )
+        return
+
+    if len(model_ids) == 1 and model_ids[0] is not None:
+        span.set_attribute("gpustack.model_id", model_ids[0])
+
+
 async def proxy_request_by_model(
     request: Request,
     user: CurrentUserDep,
@@ -230,7 +334,7 @@ async def proxy_request_by_model(
     after the initial lookups, preventing long-lived streaming inference
     responses from holding a database connection.
     """
-    endpoint = re.sub(r"^.*/(?:v1|v1-openai)/", "", request.url.path)
+    endpoint = re.sub(r"^.*/(?:v1|v1-openai)/", "", request.url.path).lstrip("/")
     model_name, stream, body_json, form_data = await parse_request_body(request)
     await _capture_image_request_params(request, endpoint, body_json)
 
@@ -264,11 +368,13 @@ async def proxy_request_by_model(
             # misses /healthz does that to every model on it; a group with a
             # role at zero ready members does it too). 404 would tell the
             # caller a deployed model is gone and not to retry, so split them.
-            if await model_route_service.get_by_name(model_name) is None:
+            model_route = await model_route_service.get_by_name(model_name)
+            if model_route is None:
                 raise NotFoundException(
                     message="Model not found",
                     is_openai_exception=True,
                 )
+            await _attribute_unavailable_route(model_route_service, model_route)
             raise ServiceUnavailableException(
                 message="No running instances available",
                 is_openai_exception=True,
@@ -317,7 +423,7 @@ async def proxy_request_by_model(
                 model_instance_id=instance.id,
                 worker_id=lookup_worker_id,
             )
-        worker: Worker = await WorkerService(session).get_by_id(lookup_worker_id)
+        worker: Worker = await _get_dispatch_worker(session, lookup_worker_id)
         if not worker or getattr(worker, "deleted_at", None) is not None:
             raise InternalServerErrorException(
                 message=f"Worker with ID {lookup_worker_id} not found",
@@ -330,7 +436,7 @@ async def proxy_request_by_model(
             else f"{model_instance_prefix(instance)}.static"
         ),
     }
-    path = f"v1/{endpoint}"
+    path = endpoint if endpoint in _root_model_endpoints else f"v1/{endpoint}"
     logger.debug(
         "Proxying instance %s to Worker %s at %s:%s",
         instance.id,
@@ -376,7 +482,7 @@ async def proxy_request_by_model(
                     no_proxy_client=request.app.state.http_client_no_proxy,
                     data=data,
                     headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=envs.PROXY_TIMEOUT),
+                    timeout=_proxy_timeout(),
                     raise_on_error=False,
                 ),
             )
@@ -514,6 +620,12 @@ async def parse_json_body(request: Request):
         body_json = await request.json()
         model_name = body_json.get("model")
         stream = body_json.get("stream", False)
+        if stream is None:
+            # OpenAI clients can send null, but some engines require a boolean.
+            stream = body_json["stream"] = False
+        elif isinstance(stream, str):
+            # Match the engine's boolean aliases when choosing the SSE relay.
+            stream = body_json["stream"] = _STREAM_BOOL.validate_python(stream)
         return body_json, model_name, stream
     except Exception as e:
         raise BadRequestException(
@@ -639,7 +751,7 @@ async def _stream_response(
                 no_proxy_client=no_proxy_client,
                 data=data,
                 headers=headers,
-                timeout=aiohttp.ClientTimeout(total=envs.PROXY_TIMEOUT),
+                timeout=_proxy_timeout(),
             )
         ) as upstream:
             async for chunk, resp_headers, resp_status in upstream:
@@ -693,6 +805,7 @@ def filter_headers(headers, *, internal_inference: bool = False):
         "authorization",
         "x-api-key",
         "cookie",
+        "x-gpustack-gateway-hop",
     }
     if not internal_inference:
         # The Worker leg gets its trace context from the platform.

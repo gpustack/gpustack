@@ -1,20 +1,35 @@
+from io import BytesIO
 from pathlib import Path
 import shutil
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
+import httpx
+import httpx2
 import pytest
+import requests
 
 from gpustack.scheduler import evaluator
 from gpustack.policies import utils as policy_utils
 from gpustack.schemas.model_sets import ModelSpec
-from gpustack.schemas.models import DisaggregationSpec, RoleSpec, SourceEnum
+from gpustack.schemas.models import (
+    DisaggregationSpec,
+    DistributedServers,
+    ModelConfigSnapshot,
+    ModelInstanceLaunchIdentity,
+    ModelInstanceSubordinateWorker,
+    RoleSpec,
+    SourceEnum,
+)
 from gpustack.schemas.port_reservations import WorkerPortAvailability
 from gpustack.schemas.workers import CPUInfo, WorkerStateEnum
-from tests.fixtures.workers.fixtures import linux_nvidia_22_H100_80gx8
+from tests.fixtures.workers.fixtures import (
+    linux_ascend_1_910b_64gx8,
+    linux_nvidia_22_H100_80gx8,
+)
 from tests.utils.mock import mock_async_session
-from tests.utils.model import new_model_instance
+from tests.utils.model import make_model, new_model_instance
 
 
 def mock_evaluation_inventory(monkeypatch, workers):
@@ -87,6 +102,38 @@ async def test_evaluation_failure_logs_model_and_redacts_secrets(
     assert "private-" not in caplog.text
     assert "could not read configuration" in result.error_message
     assert "private-" not in result.error_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tp", ["3", "bad"])
+async def test_mindie_manual_gpu_sizing_distinguishes_engine_rules(
+    config, monkeypatch, tp
+):
+    worker = linux_ascend_1_910b_64gx8()
+    mock_evaluation_inventory(monkeypatch, [worker])
+    monkeypatch.setattr(
+        evaluator, "get_catalog_spec_by_source_key", AsyncMock(return_value=None)
+    )
+    model = ModelSpec(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/model",
+        backend="MindIE",
+        backend_parameters=[f"--tensor-parallel-size={tp}"],
+        gpu_selector={"gpu_ids": [f"{worker.name}:cann:{i}" for i in range(3)]},
+    )
+
+    (result,) = await evaluator.evaluate_models(
+        config, None, [model], worker_visible=lambda _: False
+    )
+
+    assert not result.compatible
+    if tp == "bad":
+        assert result.error
+        assert result.error_message == "Failed to evaluate model compatibility."
+    else:
+        assert not result.error
+        assert "power of 2" in " ".join(result.compatibility_messages)
+        assert not result.error_message
 
 
 @pytest.mark.asyncio
@@ -205,6 +252,24 @@ def _local_vllm_evaluation(
     return model, worker
 
 
+def _mock_local_workers(monkeypatch, workers):
+    from gpustack.scheduler import port_budget
+
+    snapshots = {
+        worker.id: WorkerPortAvailability(
+            worker_id=worker.id, generation=uuid4(), port_range='40000-40255'
+        )
+        for worker in workers
+    }
+    monkeypatch.setattr(
+        port_budget, 'worker_port_snapshots', AsyncMock(return_value=snapshots)
+    )
+    # Workers mount the fixture at the same path as the server.
+    path_exists = AsyncMock(return_value=SimpleNamespace(exists=True))
+    monkeypatch.setattr(evaluator.WorkerFilesystemClient, 'path_exists', path_exists)
+    return path_exists
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fits', [False, True])
 @pytest.mark.parametrize('tolerate_metadata_errors', [False, True])
@@ -222,28 +287,10 @@ def _local_vllm_evaluation(
 async def test_unsaved_spec_completes_real_resource_evaluation(
     config, monkeypatch, tmp_path, mode, pd, fits, tolerate_metadata_errors
 ):
-    from gpustack.scheduler import port_budget
-
     model, worker = _local_vllm_evaluation(
         monkeypatch, tmp_path, mode, pd, fits, tolerate_metadata_errors
     )
-    monkeypatch.setattr(
-        port_budget,
-        'worker_port_snapshots',
-        AsyncMock(
-            return_value={
-                worker.id: WorkerPortAvailability(
-                    worker_id=worker.id,
-                    generation=uuid4(),
-                    port_range='40000-40255',
-                )
-            }
-        ),
-    )
-
-    # The worker mounts the fixture at the same path as the server.
-    path_exists = AsyncMock(return_value=SimpleNamespace(exists=True))
-    monkeypatch.setattr(evaluator.WorkerFilesystemClient, 'path_exists', path_exists)
+    path_exists = _mock_local_workers(monkeypatch, [worker])
     preview = not tolerate_metadata_errors
     (result,) = await evaluator.evaluate_models(
         config, None, [model], cluster_id=1, include_placement=preview
@@ -281,6 +328,68 @@ async def test_unsaved_spec_completes_real_resource_evaluation(
             'decode',
             'router',
         }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["executor", "snapshot", "managed", "follower"])
+async def test_cached_evaluation_tracks_ray_workers(
+    config, monkeypatch, tmp_path, change
+):
+    model, worker = _local_vllm_evaluation(
+        monkeypatch,
+        tmp_path,
+        "internal",
+        pd=False,
+        fits=False,
+        tolerate_metadata_errors=False,
+    )
+    model.backend_parameters = ["--tp=2", "--distributed-executor-backend=ray"]
+    workers = [
+        worker,
+        worker.model_copy(update={"id": 99, "name": "second"}, deep=True),
+    ]
+    _mock_local_workers(monkeypatch, workers)
+    existing = new_model_instance(2, "existing", 1, worker_id=333)
+    existing.cluster_id = 1
+    existing.model = make_model(backend="vLLM")
+    existing.backend = "vLLM"
+    existing.distributed_servers = DistributedServers(
+        subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=worker.id)]
+    )
+
+    async def evaluate():
+        return await evaluator.evaluate_model_with_cache(
+            config, None, model, workers, [existing], cluster_id=1
+        )
+
+    blocked = await evaluate()
+    assert not blocked.compatible and not blocked.error, blocked.error_message
+    assert any("Ray" in message for message in blocked.scheduling_messages)
+    assert await evaluate() is blocked
+
+    # The instance ID, backend family and resource claims stay unchanged.
+    mp = ["--distributed-executor-backend=mp"]
+    if change == "executor":
+        existing.model.backend_parameters = mp
+    elif change == "snapshot":
+        existing.pid = 123
+        existing.model_config_snapshot = ModelConfigSnapshot(
+            backend_parameters=mp,
+            launch_identity=ModelInstanceLaunchIdentity.from_instance(existing),
+        )
+    elif change == "managed":
+        existing.distributed_servers.workloads = []
+    else:
+        existing.distributed_servers.subordinate_workers[0].worker_id = 334
+
+    fit = await evaluate()
+    assert fit.compatible and not fit.error, fit.scheduling_messages
+    assert await evaluate() is fit
+    if change == "snapshot":
+        existing.model.backend_parameters = ["--distributed-executor-backend=ray"]
+        assert await evaluate() is fit
+        existing.restart_count = 1
+        assert await evaluate() is blocked
 
 
 @pytest.mark.asyncio
@@ -336,6 +445,336 @@ async def test_cache_reservations_are_scoped_to_evaluation_workers(
     rows.reset_mock()
     assert await cache_instances_in(object(), cluster_id, worker_ids=[]) == []
     rows.assert_not_awaited()
+
+
+def _cached_metadata_check(monkeypatch, config, model, *, cached):
+    """Run the real metadata and cache path without scheduling or a database."""
+    mock_evaluation_inventory(monkeypatch, [])
+    monkeypatch.setattr(evaluator, "set_default_spec", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        evaluator, "evaluate_model_input", AsyncMock(return_value=(True, []))
+    )
+    monkeypatch.setattr(evaluator, "is_repo_cached", lambda *_: cached)
+    monkeypatch.setattr(
+        evaluator, "evaluate_environment", AsyncMock(return_value=(False, ["No GPU"]))
+    )
+
+    async def check():
+        return await evaluator.evaluate_model_with_cache(
+            config, None, model, [], [], families_by_owner={}
+        )
+
+    return check
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [408, 429, 503, "exhausted", 403, 404])
+async def test_modelscope_auth_cache(monkeypatch, config, tmp_path, status):
+    sdk = pytest.importorskip("modelscope_hub.config")
+    settings = sdk.HubConfig(cache_dir=tmp_path, config_dir=tmp_path, token="")
+    monkeypatch.setattr(sdk, "_default_config", settings)
+
+    def response(code):
+        result = requests.Response()
+        result.status_code = code
+        result._content = b'{"Data":{"Files":[]}}'
+        return result
+
+    failure = (
+        requests.exceptions.RetryError("retry limit")
+        if status == "exhausted"
+        else response(status)
+    )
+    request = Mock(side_effect=[failure, response(200)])
+    monkeypatch.setattr(requests.Session, "request", request)
+    monkeypatch.setattr(evaluator.scheduler, "evaluate_pretrained_config", AsyncMock())
+    model = ModelSpec(source=SourceEnum.MODEL_SCOPE, model_scope_model_id="org/model")
+    check = _cached_metadata_check(monkeypatch, config, model, cached=False)
+
+    first = await check()
+    assert request.call_count == 1
+    if status in (403, 404):
+        assert not first.error and not first.compatible
+        assert await check() is first
+        assert request.call_count == 1
+        return
+
+    assert first.error and not evaluator.evaluate_cache
+    assert "ModelScope" in first.error_message and "Files" not in first.error_message
+    verdict = await check()
+    assert verdict.compatibility_messages == ["No GPU"]
+    assert await check() is verdict
+    assert request.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fallback, overrides",
+    [
+        ("missing", {}),
+        ("wrapped", {}),
+        ("empty", {}),
+        ("malformed", {}),
+        ("readable", {}),
+        ("malformed", {"backend_parameters": ["--tokenizer-mode=mistral"]}),
+        ("empty", {"backend_version": "v1"}),
+        ("empty", {"image_name": "org/inference:v1"}),
+    ],
+)
+async def test_diffusers_timeout_only_retries_when_fallback_fails(
+    monkeypatch, config, caplog, fallback, overrides
+):
+    caplog.set_level("DEBUG", logger=evaluator.scheduler.__name__)
+    model = ModelSpec(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/model",
+        backend="vLLM",
+        **overrides,
+    )
+    check = _cached_metadata_check(monkeypatch, config, model, cached=True)
+    error = TimeoutError()
+    if fallback == "wrapped":
+        error = RuntimeError("index timeout at https://192.0.2.1/model_index.json")
+        error.__context__ = TimeoutError()
+    index = Mock(side_effect=[error, True])
+    monkeypatch.setattr("gpustack.utils.hub.HfApi.file_exists", index)
+    monkeypatch.setattr(
+        "gpustack.utils.hub.HfFileSystem.open",
+        Mock(
+            return_value=BytesIO(
+                b'{"_diffusers_version":"1","_class_name":"FluxPipeline"}'
+            )
+        ),
+    )
+    configs = {
+        "missing": FileNotFoundError("missing config.json"),
+        "wrapped": FileNotFoundError("missing config.json"),
+        "empty": ({}, {}),
+        "malformed": ValueError("malformed content at https://192.0.2.2/config.json"),
+        "readable": ({"architectures": ["LlamaForCausalLM"]}, {}),
+    }
+    root_config = Mock(side_effect=[configs[fallback]])
+    monkeypatch.setattr(
+        "gpustack.utils.hub.PretrainedConfig.get_config_dict", root_config
+    )
+
+    verdict = await check()
+    if fallback != "readable":
+        assert verdict.error and not evaluator.evaluate_cache
+        assert verdict.error_message == "Unable to fetch model metadata. Please retry."
+        assert "192.0.2." not in caplog.text
+        if isinstance(configs[fallback], Exception):
+            assert (
+                f"fallback failed ({type(configs[fallback]).__name__})" in caplog.text
+            )
+        verdict = await check()
+    assert verdict.compatibility_messages == ["No GPU"]
+    assert await check() is verdict
+    assert index.call_count == (1 if fallback == "readable" else 2)
+    root_config.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_raw_config_error_survives_diffusers_timeout(monkeypatch):
+    model = ModelSpec(
+        source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/model", backend="vLLM"
+    )
+    monkeypatch.setattr(
+        evaluator.scheduler,
+        "get_diffusers_model_index_with_workers",
+        AsyncMock(side_effect=TimeoutError("index timeout")),
+    )
+    failure = ValueError("invalid config")
+    monkeypatch.setattr(
+        evaluator.scheduler,
+        "get_pretrained_config_with_workers",
+        AsyncMock(side_effect=failure),
+    )
+
+    with pytest.raises(ValueError) as raised:
+        await evaluator.scheduler.evaluate_pretrained_config(model, raise_raw=True)
+    assert raised.value is failure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError(),
+        httpx.ReadTimeout("response timed out"),
+        httpx2.ConnectError("connection lost"),
+        requests.ConnectionError("connection lost"),
+        requests.exceptions.RetryError("retry limit reached at https://192.0.2.1"),
+        requests.HTTPError("unavailable", response=SimpleNamespace(status_code=503)),
+    ],
+)
+async def test_unavailable_hub_retries_then_caches_compatibility(
+    monkeypatch, config, error
+):
+    model = ModelSpec(source=SourceEnum.HUGGING_FACE, huggingface_repo_id="org/model")
+    check = _cached_metadata_check(monkeypatch, config, model, cached=False)
+    monkeypatch.setattr(evaluator, "run_in_thread", AsyncMock())
+    # Config readers wrap transport errors with model-specific context.
+    failed = error
+    if not isinstance(error, TimeoutError):
+        failed = RuntimeError("Failed to read model metadata")
+        failed.__cause__ = error
+    fetch = AsyncMock(side_effect=[failed, True])
+    monkeypatch.setattr(evaluator.scheduler, "evaluate_pretrained_config", fetch)
+
+    unavailable = await check()
+    assert unavailable.error and not unavailable.compatible
+    assert unavailable.error_message
+    assert "192.0.2.1" not in unavailable.error_message
+    assert not evaluator.evaluate_cache
+    verdict = await check()
+    assert not verdict.error and verdict.compatibility_messages == ["No GPU"]
+    assert await check() is verdict
+    assert fetch.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("skip", [False, True])
+@pytest.mark.parametrize("failure", ["status", "transport"])
+async def test_hub_failure_omits_signed_urls(
+    monkeypatch, config, caplog, skip, failure
+):
+    model = ModelSpec(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/model",
+        env={"GPUSTACK_SKIP_MODEL_EVALUATION": "1"} if skip else {},
+    )
+    check = _cached_metadata_check(monkeypatch, config, model, cached=False)
+    url = "https://example.org/model?X-Amz-Signature=synthetic-signature"
+    if failure == "status":
+        error = requests.HTTPError(url, response=SimpleNamespace(status_code=503))
+    else:
+        error = httpx.ReadTimeout(url)
+    monkeypatch.setattr(evaluator, "run_in_thread", AsyncMock(side_effect=error))
+
+    result = await check()
+    assert "synthetic-signature" not in (result.error_message or "") + caplog.text
+    if skip:
+        assert result.compatibility_messages == ["No GPU"]
+    else:
+        assert result.error and not evaluator.evaluate_cache
+        assert result.error_message == "Unable to fetch model metadata. Please retry."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stderr, retry",
+    [
+        (
+            b'failed to parse GGUF file: open http file: stat: do head request: '
+            b'do request: Head "https://huggingface.co/org/model/resolve/main/q2.gguf": '
+            b'lookup huggingface.co on 192.0.2.1:53: dial udp 192.0.2.1:53: i/o timeout',
+            True,
+        ),
+        (b"failed to parse GGUF file: open http file: status 408", True),
+        (
+            b'failed to parse GGUF file: open http file: stat: do head request: '
+            b'do request: Head "https://example.org/q2.gguf": EOF\n',
+            True,
+        ),
+        (
+            b'failed to parse GGUF file: open http file: stat: do get request: '
+            b'do request: Get "https://example.org/q2.gguf": '
+            b'net/http: HTTP/1.x transport connection broken: unexpected EOF',
+            True,
+        ),
+        (
+            b"failed to parse GGUF file: open http file: stat: do head request: "
+            b"stat: status code 429",
+            True,
+        ),
+        (
+            b"failed to parse GGUF file: open http file: stat: do get request: "
+            b"stat: status code 503",
+            True,
+        ),
+        (b"failed to parse GGUF file: read magic: context deadline exceeded", True),
+        (
+            b"failed to parse GGUF file: read magic: read tcp 192.0.2.1:443: i/o timeout",
+            True,
+        ),
+        (b"failed to parse GGUF file: read magic: 503 Service Unavailable", True),
+        (b"failed to parse GGUF file: read magic: 503 Backend unavailable", True),
+        (b"failed to parse GGUF file: read magic: 524 A Timeout Occurred", True),
+        (b"failed to parse GGUF file: read magic: 503 bytes", False),
+        (b"failed to parse GGUF file: read metadata: 503", True),
+        (b"failed to parse GGUF file: read magic: 503\n", True),
+        (b"failed to parse GGUF file: read magic: 429 \n", True),
+        (b"failed to parse GGUF file: read magic: 408\r\n", True),
+        (b"failed to parse GGUF file: read magic: 404\n", False),
+        (b"failed to parse GGUF file: read metadata: 503 bytes missing", False),
+        (b"failed to parse GGUF file: read version: 408 Request Timeout", True),
+        (
+            b"failed to parse GGUF file: read key: read uint64: 429 Too Many Requests",
+            True,
+        ),
+        (
+            b'failed to parse GGUF file: read magic: Get "https://example.org/q2.gguf": EOF',
+            True,
+        ),
+        (b"failed to parse GGUF file: read magic: 404 Not Found", False),
+        (b"failed to parse GGUF file: read magic: EOF", False),
+        (b"failed to parse GGUF file: invalid magic number", False),
+        (b"failed to parse GGUF file: read tensor data: unexpected EOF", False),
+        (b"failed to parse GGUF file: open http file: invalid header: EOF", False),
+        (b"failed to parse GGUF file: open http file: status 404", False),
+        (
+            b"failed to parse GGUF file: open http file: stat: do head request: "
+            b"stat: status code 403",
+            False,
+        ),
+        (b"failed to parse GGUF file: invalid metadata: status 503", False),
+        (b"failed to parse GGUF file: open http file: size 503 exceeds limit", False),
+    ],
+)
+async def test_gguf_parser_retries_transport_failure_only(
+    monkeypatch, config, caplog, stderr, retry
+):
+    model = ModelSpec(
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/model-GGUF",
+        huggingface_filename="q2.gguf",
+    )
+    check = _cached_metadata_check(monkeypatch, config, model, cached=True)
+    caplog.set_level("TRACE", logger="gpustack.scheduler.calculator")
+    monkeypatch.setattr(
+        "gpustack.scheduler.calculator._gguf_parser_command",
+        AsyncMock(return_value=["gguf-parser", "--rpc", "192.0.2.10:5000"]),
+    )
+    success = (
+        b'{"estimate":{"architecture":"llama","items":[{"fullOffloaded":true,'
+        b'"ram":{"uma":0,"nonuma":0},"vrams":[]}]}}'
+    )
+    parse = AsyncMock(
+        side_effect=[
+            SimpleNamespace(
+                returncode=1, communicate=AsyncMock(return_value=(b"", stderr))
+            ),
+            SimpleNamespace(
+                returncode=0, communicate=AsyncMock(return_value=(success, b""))
+            ),
+        ]
+    )
+    monkeypatch.setattr("asyncio.create_subprocess_exec", parse)
+
+    first = await check()
+    assert "192.0.2." not in caplog.text
+    if retry:
+        assert first.error and not evaluator.evaluate_cache
+        assert "GGUF" in first.error_message
+        assert "192.0.2.1" not in first.error_message
+        assert "https://" not in first.error_message + caplog.text
+        assert (await check()).compatibility_messages == ["No GPU"]
+        assert parse.await_count == 2
+    else:
+        assert not first.error and first.compatibility_messages == [stderr.decode()]
+        assert await check() is first
+        parse.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -562,3 +1001,162 @@ async def test_shared_cluster_path_checks_use_full_capacity_with_scoped_diagnost
             await create_model_evaluation(request, None, ctx, spec)
         ).results
         assert not shared_result.scheduling_messages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_tp", [True, False])
+async def test_vision_tp_preview_placement_and_vllm_launch(
+    config, monkeypatch, tmp_path, explicit_tp, caplog
+):
+    import json
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.scheduler import port_budget, scheduler
+    from datetime import datetime, timezone
+    from gpustack.schemas.workers import GPUDeviceConfig
+    from gpustack.utils.gpu_config import gpu_primary_key
+    from gpustack.schemas.models import (
+        GPUSelector,
+        Model,
+        ModelInstance,
+        ModelInstancePublic,
+    )
+    from gpustack.worker.backends.vllm import VLLMServer
+    from gpustack.utils.vllm_topology import parse_user_parallelism
+
+    spec, worker = _local_vllm_evaluation(
+        monkeypatch, tmp_path, 'internal', False, True, False
+    )
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["LlamaForCausalLM"],
+                "model_type": "llama",
+                "num_attention_heads": 12,
+                "hidden_size": 768,
+                "vision_config": {"num_attention_heads": 16},
+                "vocab_size": 12000,
+            }
+        )
+    )
+    spec.backend_parameters = ["--tensor-parallel-size=3"] if explicit_tp else []
+    if not explicit_tp:
+        spec.gpu_selector = GPUSelector(
+            label_selector={"pool": "test"}, gpus_per_replica=3
+        )
+        worker.gpu_device_configs = {
+            gpu_primary_key(gpu): GPUDeviceConfig(labels={"pool": "test"})
+            for gpu in worker.status.gpu_devices
+        }
+    spec.scheduler_validation = "warn"
+    monkeypatch.setattr(
+        evaluator.WorkerFilesystemClient,
+        "path_exists",
+        AsyncMock(return_value=SimpleNamespace(exists=True)),
+    )
+    monkeypatch.setattr(
+        port_budget,
+        "worker_port_snapshots",
+        AsyncMock(
+            return_value={
+                worker.id: WorkerPortAvailability(
+                    worker_id=worker.id, generation=uuid4(), port_range="40000-40255"
+                )
+            }
+        ),
+    )
+
+    async def preview():
+        (result,) = await evaluator.evaluate_models(
+            config, None, [spec], cluster_id=1, include_placement=True
+        )
+        return result
+
+    monkeypatch.setattr(config, "scheduler_validation", "strict")
+    strict = await preview()
+    assert not strict.compatible and not strict.error
+    assert "vision attention heads (16)" in str(strict.model_dump()), strict
+    assert not strict.validation_warnings
+    monkeypatch.setattr(config, "scheduler_validation", None)
+    result = await preview()
+    assert result.compatible and not result.error, result
+    assert len(result.validation_warnings) == 1
+    assert "vision attention heads (16)" in result.validation_warnings[0]
+    assert result.placement_preview.instances[0].parallelism["tp"] == 3
+
+    model = Model.model_validate(
+        {**spec.model_dump(), "id": 1, "name": "vision", "cluster_id": 1}
+    )
+    candidate, messages = await scheduler.find_candidate(
+        None,
+        config,
+        model,
+        [worker],
+        [],
+        resource_view=ResourceView([]),
+        backend_families={},
+        families_by_owner={},
+    )
+    assert candidate, messages
+    instance = new_model_instance(1, "vision-0", 1)
+    instance.cluster_id = 1
+    instance.source = model.source
+    instance.local_path = model.local_path
+    save = AsyncMock()
+    monkeypatch.setattr(
+        scheduler, "ModelInstanceService", lambda _: SimpleNamespace(update=save)
+    )
+    assert await scheduler.apply_candidate_to_instance(
+        None, model, instance, candidate, admission={1: instance}, backend_families={}
+    )
+    save.assert_awaited_once_with(instance)
+    assert "vision-0" in caplog.text and "vision attention heads (16)" in caplog.text
+    instance.created_at = instance.updated_at = datetime.now(timezone.utc)
+    public = ModelInstancePublic.model_validate(instance)
+    assert public.scheduler_validation_result.warnings == result.validation_warnings
+    assert len(public.gpu_indexes) == 3
+
+    backend = VLLMServer.__new__(VLLMServer)
+    backend.inference_backend = None
+    backend._model = model
+    backend._model_instance = ModelInstance.model_validate(
+        public.model_dump(mode="json")
+    )
+    assert (
+        backend._model_instance.scheduler_validation_result
+        == public.scheduler_validation_result
+    )
+    backend._worker = worker
+    backend._model_path = model.local_path
+    backend._get_selected_gpu_devices = lambda: worker.status.gpu_devices[:3]
+    argv, injected = backend._build_command_args(4000, False)
+    assert parse_user_parallelism(argv, last_wins=True).tp == 3
+    assert sum(arg.split("=")[0] == "--tensor-parallel-size" for arg in argv) == 1
+    assert ("--tensor-parallel-size" in injected) != explicit_tp
+    assert scheduler._retry_failed_placement(instance, [worker])
+    assert instance.scheduler_validation_result is None
+
+
+@pytest.mark.asyncio
+async def test_preflight_warnings_are_unique_when_environment_rejects(monkeypatch):
+    spec = ModelSpec(source=SourceEnum.LOCAL_PATH, local_path="/model", backend="vLLM")
+    warning = "prefill and decode declare different KV cache layouts"
+    warning_stage = AsyncMock(return_value=(True, [warning]))
+    monkeypatch.setattr(evaluator, "evaluate_model_input", warning_stage)
+    monkeypatch.setattr(evaluator, "evaluate_model_metadata", warning_stage)
+    monkeypatch.setattr(
+        evaluator, "evaluate_environment", AsyncMock(return_value=(False, ["No GPU"]))
+    )
+    result = await evaluator.evaluate_model(
+        None,
+        None,
+        spec,
+        [],
+        [],
+        defaults_applied=False,
+        backend_families={},
+        families_by_owner={},
+    )
+    assert warning_stage.await_count == 2
+    assert not result.compatible
+    assert result.compatibility_messages == ["No GPU"]
+    assert result.validation_warnings == [warning]

@@ -1,14 +1,17 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import requests
 
 from gpustack.policies import utils as policy_utils
 from gpustack.policies.candidate_selectors import (
     AscendMindIEResourceFitSelector,
     SGLangResourceFitSelector,
     VLLMResourceFitSelector,
+    base_candidate_selector,
 )
 from gpustack.policies.candidate_selectors.base_candidate_selector import (
     ModelParameters,
@@ -18,9 +21,12 @@ from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector 
 )
 from gpustack.policies.resource_view import ResourceView
 from gpustack.scheduler import calculator, scheduler
+from gpustack.scheduler.metadata_errors import transient_metadata_error
 from gpustack.schemas.models import BackendEnum, Model, SourceEnum
+from gpustack.validation.scheduler import EngineCompatibilityError
 from tests.fixtures.workers.fixtures import (
     linux_ascend_1_910b_64gx8,
+    linux_nvidia_1_4090_24gx1,
     linux_nvidia_22_H100_80gx8,
 )
 
@@ -59,6 +65,176 @@ def partial_model(tmp_path):
         local_path=str(tmp_path),
         backend=BackendEnum.VLLM,
     )
+
+
+@pytest.fixture
+def legacy_vllm_model(partial_model):
+    partial_model.backend = None
+    partial_model.categories = ["llm"]
+    partial_model.env = {
+        "GPUSTACK_SKIP_MODEL_EVALUATION": "1",
+        "GPUSTACK_MODEL_VRAM_CLAIM": str(4 * 1024**3),
+    }
+    return partial_model
+
+
+@pytest.mark.parametrize("backend", [None, ""])
+@pytest.mark.parametrize(
+    "read_error,classified",
+    [(None, True), (OSError, True), (FileNotFoundError, True), (OSError, False)],
+)
+@pytest.mark.asyncio
+async def test_legacy_vllm_reserves_memory_without_metadata(
+    config, legacy_vllm_model, monkeypatch, backend, read_error, classified
+):
+    legacy_vllm_model.backend = backend
+    if not classified:
+        legacy_vllm_model.categories = []
+        del legacy_vllm_model.env["GPUSTACK_SKIP_MODEL_EVALUATION"]
+    monkeypatch.setattr(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        AsyncMock(return_value=None, side_effect=read_error),
+    )
+    worker = linux_nvidia_1_4090_24gx1()
+    gpu = worker.status.gpu_devices[0]
+    gpu.memory.total = 24 * 1024**3
+    selector = scheduler.build_candidate_selector(
+        config, legacy_vllm_model, [], resource_view=ResourceView([])
+    )
+    (candidate,) = await selector.select_candidates([worker])
+    assert candidate.estimated_vram_claim == 4 * 1024**3
+    assert candidate.computed_resource_claim.vram == {
+        gpu.index: int(0.9 * gpu.memory.total)
+    }
+
+
+@pytest.mark.parametrize("category", ["embedding", "reranker"])
+@pytest.mark.parametrize("backend", [None, ""])
+@pytest.mark.asyncio
+async def test_legacy_vllm_pooling_models_honor_explicit_vram_without_config(
+    config, legacy_vllm_model, monkeypatch, category, backend
+):
+    legacy_vllm_model.backend = backend
+    legacy_vllm_model.categories = [category]
+    monkeypatch.setattr(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        AsyncMock(side_effect=FileNotFoundError("Missing config.json")),
+    )
+    selector = scheduler.build_candidate_selector(
+        config, legacy_vllm_model, [], resource_view=ResourceView([])
+    )
+    worker = linux_nvidia_1_4090_24gx1()
+    (candidate,) = await selector.select_candidates([worker])
+    assert candidate.estimated_vram_claim == 4 * 1024**3
+    assert candidate.computed_resource_claim.vram == {
+        worker.status.gpu_devices[0].index: 4 * 1024**3
+    }
+
+
+@pytest.mark.parametrize("claim", [None, "0", "-1", "invalid"])
+@pytest.mark.asyncio
+async def test_legacy_pooling_fallback_requires_positive_vram(
+    config, legacy_vllm_model, monkeypatch, claim
+):
+    legacy_vllm_model.categories = ["embedding"]
+    legacy_vllm_model.env = (
+        {} if claim is None else {"GPUSTACK_MODEL_VRAM_CLAIM": claim}
+    )
+    monkeypatch.setattr(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        AsyncMock(side_effect=FileNotFoundError("Missing config.json")),
+    )
+    selector = scheduler.build_candidate_selector(
+        config, legacy_vllm_model, [], resource_view=ResourceView([])
+    )
+    with pytest.raises(ValueError, match="Missing config.json"):
+        await selector.select_candidates([linux_nvidia_1_4090_24gx1()])
+
+
+@pytest.mark.parametrize("category", ["llm", "embedding", "reranker"])
+@pytest.mark.parametrize(
+    "transport_error,wrapped",
+    [
+        (TimeoutError, False),
+        (requests.ConnectionError, False),
+        (requests.Timeout, True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_legacy_vllm_propagates_transient_metadata_errors(
+    config, legacy_vllm_model, monkeypatch, transport_error, wrapped, category
+):
+    legacy_vllm_model.categories = [category]
+    del legacy_vllm_model.env["GPUSTACK_SKIP_MODEL_EVALUATION"]
+
+    def read_config(model):
+        error = transport_error("https://hub.example/model/config.json")
+        if wrapped:
+            raise ValueError("Failed to read config") from error
+        raise error
+
+    monkeypatch.setattr(calculator, "get_pretrained_config", read_config)
+    selector = scheduler.build_candidate_selector(
+        config, legacy_vllm_model, [], resource_view=ResourceView([])
+    )
+    with pytest.raises(ValueError, match="Please retry") as exc:
+        await selector.select_candidates([linux_nvidia_1_4090_24gx1()])
+    assert transient_metadata_error(exc.value) is not None
+    assert "hub.example" not in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_legacy_vllm_can_estimate_from_weights_without_config(
+    config, legacy_vllm_model, monkeypatch
+):
+    legacy_vllm_model.env = {}
+    monkeypatch.setattr(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        AsyncMock(side_effect=ValueError("Missing config.json")),
+    )
+    weights = AsyncMock(return_value=5 * 1024**3)
+    monkeypatch.setattr("gpustack.policies.utils.get_local_model_weight_size", weights)
+    selector = scheduler.build_candidate_selector(
+        config, legacy_vllm_model, [], resource_view=ResourceView([])
+    )
+    (candidate,) = await selector.select_candidates([linux_nvidia_1_4090_24gx1()])
+    weights.assert_awaited_once()
+    assert candidate.estimated_vram_claim == 8 * 1024**3
+
+
+@pytest.mark.parametrize(
+    "policy,metadata,message",
+    [
+        ("strict", None, "pretrained config"),
+        (
+            None,
+            EngineCompatibilityError("Unsupported architecture"),
+            "Unsupported architecture",
+        ),
+        (None, SimpleNamespace(num_attention_heads=3), "attention heads"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_legacy_vllm_preserves_metadata_checks(
+    config, legacy_vllm_model, monkeypatch, policy, metadata, message
+):
+    legacy_vllm_model.scheduler_validation = policy
+    legacy_vllm_model.run_command = "--tensor-parallel-size=2"
+    legacy_vllm_model.backend_parameters = ["--pipeline-parallel-size=2"]
+    monkeypatch.setattr(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        AsyncMock(side_effect=[metadata]),
+    )
+    selector = scheduler.build_candidate_selector(
+        config, legacy_vllm_model, [], resource_view=ResourceView([])
+    )
+    with pytest.raises(ValueError, match=message):
+        await selector.select_candidates([linux_nvidia_22_H100_80gx8()])
 
 
 @pytest.mark.parametrize(

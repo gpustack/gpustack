@@ -1,3 +1,4 @@
+import copy
 import re
 
 from typing import Tuple, Union, List, Callable
@@ -6,6 +7,25 @@ from gpustack.schemas.benchmark import GPUSnapshots
 from gpustack.schemas.workers import GPUDeviceStatus, WorkerBase
 
 pattern = r"^(?P<worker_name>.+):(?P<device>[^:]+):(?P<gpu_index>\d+)$"
+
+
+def copy_worker_with_gpu_devices(
+    worker: WorkerBase, devices: List[GPUDeviceStatus]
+) -> WorkerBase:
+    """Narrow a Worker's visible devices without mutating its shared inventory."""
+    status = worker.status
+    new_status = (
+        status.model_copy(update={"gpu_devices": devices})
+        if hasattr(status, "model_copy")
+        else copy.copy(status)
+    )
+    if not hasattr(status, "model_copy"):
+        new_status.gpu_devices = devices
+    if hasattr(worker, "model_copy"):
+        return worker.model_copy(update={"status": new_status})
+    copied = copy.copy(worker)
+    copied.status = new_status
+    return copied
 
 
 def parse_gpu_id(input: str) -> Tuple[bool, dict]:

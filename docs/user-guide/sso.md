@@ -18,6 +18,7 @@ The following CLI flags are available for OIDC configuration:
 | `--oidc-client-id`                                    | OIDC client ID.                                                                                                                                                      |
 | `--oidc-client-secret`                                | OIDC client secret.                                                                                                                                                  |
 | `--oidc-redirect-uri`                                 | The redirect URI configured in your OIDC application. This must be set to `<server-url>/auth/oidc/callback`.                                                         |
+| `--oidc-pkce` (Optional)                              | Enable PKCE with `S256` if your provider requires it. Disabled by default for compatibility. Keep the client secret configured.                                      |
 | `--external-auth-provider-name` (Optional)            | Name of the identity provider shown on the login page's SSO button, e.g., `Okta`. Defaults to `OIDC` when unset.                                                     |
 | `--external-auth-name` (Optional)                     | Mapping of OIDC user information to username, e.g., `preferred_username`. By default, the `email` claim is used if available.                                        |
 | `--external-auth-full-name` (Optional)                | Mapping of OIDC user information to user's full name. Multiple elements can be combined, e.g., `name` or `firstName+lastName`. By default, the `name` claim is used. |
@@ -33,6 +34,7 @@ GPUSTACK_OIDC_CLIENT_ID="your-client-id"
 GPUSTACK_OIDC_CLIENT_SECRET="your-client-secret"
 GPUSTACK_OIDC_REDIRECT_URI="{your-server-url}/auth/oidc/callback"
 # Optional
+GPUSTACK_OIDC_PKCE=true
 GPUSTACK_EXTERNAL_AUTH_PROVIDER_NAME="Okta"
 GPUSTACK_EXTERNAL_AUTH_NAME="email"
 GPUSTACK_EXTERNAL_AUTH_FULL_NAME="name"

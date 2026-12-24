@@ -8,7 +8,7 @@ translation_status: translated
 
 ### Поддержка гибридного кластера { #hybrid-cluster-support }
 
-GPUStack поддерживает гетерогенные кластеры, включающие процессоры NVIDIA, AMD, Ascend NPU, Hygon DCU, Moore Threads, Iluvatar, MetaX, Cambricon и T-Head PPU, и работает на архитектурах AMD64 и ARM64.
+GPUStack поддерживает гетерогенные кластеры, включающие процессоры NVIDIA, AMD, Ascend NPU, Hygon DCU, Moore Threads, Iluvatar, MetaX, Cambricon, T-Head PPU и Intel GPU, и работает на архитектурах AMD64 и ARM64.
 
 ### Поддержка распределенного вывода { #distributed-inference-support }
 
@@ -28,7 +28,7 @@ GPUStack поддерживает гетерогенные кластеры, в�
 
     Сопутствующая документация:
 
-    **vLLM**:[Распределенный вывод и обслуживание](https://docs.vllm.ai/en/latest/serving/distributed_serving.html)
+    **vLLM**:[Распределенный вывод и обслуживание](https://docs.vllm.ai/en/latest/serving/parallelism_scaling/)
 
     **SGLang**:[Многоузловое развертывание](https://docs.sglang.io/references/multi_node_deployment/multi_node_index.html)
 

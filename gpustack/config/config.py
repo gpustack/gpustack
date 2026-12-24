@@ -30,6 +30,8 @@ from pydantic import (
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from gpustack.security import DEFAULT_JWT_TOKEN_EXPIRE_MINUTES
 from gpustack.utils import validators
+from gpustack.utils.url_security import URLSecurityError, validate_http_url
+from gpustack.validation.scheduler import SchedulerValidation
 from gpustack.schemas.workers import (
     CPUInfo,
     FileSystemInfo,
@@ -168,6 +170,7 @@ class Config(WorkerConfig, BaseSettings):
         log_stream_timeout_seconds: Total timeout for live log requests to workers.
         force_auth_localhost: (Deprecated, no-op) Localhost callers are always authenticated.
                               Retained for backwards compatibility.
+        scheduler_validation: Optional server mandate for engine compatibility checks.
         disable_update_check: Disable update check.
         update_check_url: URL to check for updates.
         ota_server_url: URL of the OTA server the official content sources are read
@@ -287,6 +290,7 @@ class Config(WorkerConfig, BaseSettings):
     force_auth_localhost: Optional[bool] = None
     metrics_port: int = 10161
     disable_metrics: bool = False
+    scheduler_validation: Optional[SchedulerValidation] = None
     disable_update_check: bool = False
     disable_openapi_docs: bool = False
     update_check_url: Optional[str] = None
@@ -330,6 +334,7 @@ class Config(WorkerConfig, BaseSettings):
     oidc_client_secret: Optional[str] = None  # oidc client secret
     oidc_redirect_uri: Optional[str] = None  # oidc redirect uri
     oidc_issuer: Optional[str] = None  # oidc issuer
+    oidc_pkce: bool = False  # S256 proof key for authorization code exchange
     oidc_skip_userinfo: bool = False  # skip to request the oidc user_info endpoint
     oidc_use_userinfo: Optional[bool] = (
         None  # Deprecated, use oidc_skip_userinfo instead
@@ -457,6 +462,7 @@ class Config(WorkerConfig, BaseSettings):
 
     _set_worker_fields = {}
     _derive_gateway_token = None
+    _derive_gateway_hop_marker = None
     _derive_auth_cache_key = None
     _jwt_secret_key_user_provided = False
     _data_dir_was_fresh = False
@@ -551,6 +557,12 @@ class Config(WorkerConfig, BaseSettings):
         self._derive_gateway_token = hmac.new(
             self.jwt_secret_key.encode(), b"gateway-metrics-push", hashlib.sha256
         ).hexdigest()
+        # This marker only continues gateway tracing context. A separate,
+        # domain-separated value keeps it from authorizing metrics, identity,
+        # or trusted forwarded addresses if it is exposed independently.
+        self._derive_gateway_hop_marker = hmac.new(
+            self.jwt_secret_key.encode(), b"gateway-trace-hop", hashlib.sha256
+        ).hexdigest()
         # Signing key for the ``x-gpustack-auth-cache`` marker, which the gateway
         # plugin issues and verifies on its own (see the API-key auth design,
         # §3.5). Derived rather than reused for two independent reasons:
@@ -565,6 +577,13 @@ class Config(WorkerConfig, BaseSettings):
         self._derive_auth_cache_key = hmac.new(
             self.jwt_secret_key.encode(), b"gateway-auth-cache", hashlib.sha256
         ).hexdigest()
+
+    @field_validator("scheduler_validation", mode="before")
+    @classmethod
+    def _normalize_scheduler_validation(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip() or None
+        return value
 
     @field_validator("trace_otlp_endpoint", "trace_advertise_endpoint")
     @classmethod
@@ -605,34 +624,39 @@ class Config(WorkerConfig, BaseSettings):
         value = (value or "").strip().rstrip("/")
         if not value:
             return None
-        parsed = urlparse(value)
-        if (
-            parsed.scheme not in ("http", "https")
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.query
-            or parsed.fragment
-        ):
-            raise ValueError("trace_query_url must be an HTTP(S) base URL")
+        try:
+            validate_http_url(
+                value,
+                allowed_schemes=("http", "https"),
+                allow_credentials=False,
+                allow_query=False,
+                allow_fragment=False,
+                allow_port_zero=False,
+                max_length=None,
+            )
+        except URLSecurityError:
+            raise ValueError("trace_query_url must be an HTTP(S) base URL") from None
         return value
 
     @field_validator("log_query_url")
     @classmethod
     def _validate_log_query_url(cls, value: Optional[str]) -> Optional[str]:
+        value = (value or "").strip().rstrip("/")
+        if not value:
+            return None
         try:
-            value = cls._validate_trace_query_url(value)
-            if value is None:
-                return None
-            if (
-                urlparse(value).port != 0
-                and "?" not in value
-                and "#" not in value
-                and not any(char.isspace() or ord(char) < 32 for char in value)
-            ):
-                return value
-        except ValueError:
-            pass
-        raise ValueError("log_query_url must be an HTTP(S) base URL")
+            validate_http_url(
+                value,
+                allowed_schemes=("http", "https"),
+                allow_credentials=False,
+                allow_query=False,
+                allow_fragment=False,
+                allow_port_zero=False,
+                max_length=None,
+            )
+        except URLSecurityError:
+            raise ValueError("log_query_url must be an HTTP(S) base URL") from None
+        return value
 
     @model_validator(mode="after")
     def _validate_log_query_security(self):
@@ -1413,6 +1437,9 @@ class Config(WorkerConfig, BaseSettings):
 
     def get_derived_gateway_token(self) -> str:
         return self._derive_gateway_token
+
+    def get_derived_gateway_hop_marker(self) -> str:
+        return self._derive_gateway_hop_marker
 
     def get_derived_auth_cache_key(self) -> str:
         return self._derive_auth_cache_key

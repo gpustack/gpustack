@@ -12,15 +12,29 @@ from gpustack.api.exceptions import BadRequestException, register_handlers
 from gpustack.routes import models
 from gpustack.routes import models as models_routes
 from gpustack.routes.models import _validate_categories_update
+from gpustack.schemas.model_sets import ModelSpec
 from gpustack.schemas.models import (
     BackendEnum,
     LoraListEntry,
     Model,
     ModelUpdate,
     ModelCreate,
+    RequestPriorityModeEnum,
     SourceEnum,
 )
 from gpustack.server.deps import get_session, get_tenant_context
+
+
+@pytest.fixture(autouse=True)
+def no_seeded_run_commands(monkeypatch):
+    """The commands the backend versions seed are a database read; here the
+    deployment's own words are all the gateway reads, as where none is
+    loaded."""
+
+    async def none(session, model, owner_principal_id=None, *, cached=True):
+        return {}
+
+    monkeypatch.setattr(models_routes, "load_model_backend_seeds", none)
 
 
 @pytest.mark.asyncio
@@ -30,6 +44,20 @@ from gpustack.server.deps import get_session, get_tenant_context
 async def test_invalid_auto_route_name_returns_422_before_persistence(
     monkeypatch, name
 ):
+    message = await _invalid_create_message(monkeypatch, name=name, backend="vLLM")
+    assert "name must start with a letter," in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields", [{}, {"backend": None}, {"backend": ""}, {"backend": " \t\n"}]
+)
+async def test_create_requires_a_backend_before_persistence(monkeypatch, fields):
+    message = await _invalid_create_message(monkeypatch, name="qwen", **fields)
+    assert "backend" in message
+
+
+async def _invalid_create_message(monkeypatch, **fields):
     session = MagicMock(commit=AsyncMock(), rollback=AsyncMock())
     ctx = SimpleNamespace(current_principal_id=1)
     persist = AsyncMock(side_effect=AssertionError("must not persist invalid input"))
@@ -50,7 +78,7 @@ async def test_invalid_auto_route_name_returns_422_before_persistence(
         response = await client.post(
             "/v2/models",
             json={
-                "name": name,
+                **fields,
                 "source": "local_path",
                 "local_path": "/models/qwen",
                 "enable_model_route": True,
@@ -58,9 +86,9 @@ async def test_invalid_auto_route_name_returns_422_before_persistence(
         )
 
     assert response.status_code == 422
-    assert "name must start with a letter," in response.json()["message"]
     persist.assert_not_awaited()
     session.commit.assert_not_awaited()
+    return response.json()["message"]
 
 
 def _update(categories) -> ModelUpdate:
@@ -371,7 +399,7 @@ def test_create_schema_still_rejects_unknown_category():
     from gpustack.schemas.models import ModelCreate
 
     with pytest.raises(ValidationError, match="Invalid category"):
-        ModelCreate.model_validate(_payload(["Decision"]))
+        ModelCreate(backend="vLLM", **_payload(["Decision"]))
 
 
 @pytest.mark.asyncio
@@ -725,23 +753,32 @@ async def test_gpu_layers_accepts_counts_and_the_llama_cpp_modes(
     monkeypatch, parameters
 ):
     monkeypatch.setattr(models, 'validate_pd_config', AsyncMock())
-    model = ModelCreate(
+    model = ModelSpec(
         name='gguf',
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id='org/gguf',
         huggingface_filename='*Q4_K_M*.gguf',
         backend_parameters=parameters,
     )
-    await models.validate_model_in(MagicMock(), model)
+    await models.validate_model_in(MagicMock(), model, for_evaluation=True)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    'parameters', [['--gpu-layers=-3'], ['-ngl 1000'], ['-ngl all'], ['-ngl 1.5']]
+    'parameters',
+    [
+        ['--gpu-layers=-3'],
+        ['-ngl 1000'],
+        ['-ngl all'],
+        ['-ngl 1.5'],
+        ['--n_gpu_layers 1000'],
+        ['--gpu_layers \u00b2'],
+        ['-ngl 8', '--n_gpu-layers=-3'],
+    ],
 )
 async def test_gpu_layers_rejects_other_values(monkeypatch, parameters):
     monkeypatch.setattr(models, 'validate_pd_config', AsyncMock())
-    model = ModelCreate(
+    model = ModelSpec(
         name='gguf',
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id='org/gguf',
@@ -749,7 +786,7 @@ async def test_gpu_layers_rejects_other_values(monkeypatch, parameters):
         backend_parameters=parameters,
     )
     with pytest.raises(BadRequestException) as error:
-        await models.validate_model_in(MagicMock(), model)
+        await models.validate_model_in(MagicMock(), model, for_evaluation=True)
     assert 'Invalid backend parameter --gpu-layers' in error.value.message
 
 
@@ -784,8 +821,8 @@ def test_create_schema_rejects_a_six_field_cron():
     # Quartz-style "0 0 8 * * *" (08:00 daily) would open the window at 00:00
     # on the 8th of each month.
     with pytest.raises(ValidationError, match="five fields"):
-        ModelCreate.model_validate(_schedule_payload("0 0 8 * * *"))
-    ModelCreate.model_validate(_schedule_payload("0 8 * * *"))
+        ModelCreate(backend="vLLM", **_schedule_payload("0 0 8 * * *"))
+    ModelCreate(backend="vLLM", **_schedule_payload("0 8 * * *"))
 
 
 def test_update_rejects_a_new_six_field_cron():
@@ -825,6 +862,34 @@ async def test_validate_gpu_ids_rejects_gpus_per_replica_without_gpu_ids(gpu_ids
     with pytest.raises(BadRequestException) as exc_info:
         await models_routes.validate_gpu_ids(MagicMock(), model, cluster_id=1)
     assert "gpu_selector.gpu_ids" in exc_info.value.message
+
+
+@pytest.mark.parametrize(
+    "parameters,cpu_only",
+    [
+        (["--gpu_layers=0"], True),
+        (["-ngl 8", "--gpu-layers 0"], True),
+        (["-ngl 0", "--gpu-layers 8"], False),
+        (["--n-gpu_layers=0", "--gpu_layers=8"], False),
+    ],
+)
+def test_gpu_selection_uses_final_layer_count(parameters, cpu_only):
+    from gpustack.schemas.models import GPUSelector
+
+    model = ModelCreate(
+        name="gguf",
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/models/qwen.gguf",
+        backend="llama-box",
+        backend_parameters=parameters,
+        gpu_selector=GPUSelector(gpu_ids=["worker:cuda:0"]),
+    )
+    if cpu_only:
+        with pytest.raises(BadRequestException) as error:
+            models_routes._validate_platform_backend_parameters(model)
+        assert "Cannot set --gpu-layers to 0" in error.value.message
+    else:
+        models_routes._validate_platform_backend_parameters(model)
 
 
 def test_validate_platform_backend_parameters_handles_null_gpu_ids():
@@ -888,3 +953,121 @@ async def test_stored_count_only_gpu_selector_allows_sparse_updates_and_rejects_
     with pytest.raises(BadRequestException) as exc_info:
         await models.validate_model_in(MagicMock(), changed, stored=stored)
     assert "gpu_selector.gpu_ids" in exc_info.value.message
+
+
+def _priority_spec(**values) -> dict:
+    return {
+        "name": "prio",
+        "source": "huggingface",
+        "huggingface_repo_id": "org/moe",
+        **values,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend, parameters, mode",
+    [
+        # vLLM reads the lower value as the more urgent one, SGLang the higher.
+        ("vLLM", ["--scheduling-policy", "priority"], "INCREASE"),
+        ("SGLang", ["--enable-priority-scheduling"], "DECREASE"),
+        # No translation exists for an engine the gateway cannot name.
+        ("custom", [], "AUTO"),
+        # An inverted SGLang reads a priority the other way round: AUTO
+        # follows it, the direction it does not read is refused.
+        ("SGLang", ["--schedule-low-priority-values-first"], "INCREASE"),
+    ],
+)
+async def test_a_request_priority_mode_no_parameter_would_put_right_is_rejected(
+    monkeypatch, backend, parameters, mode
+):
+    monkeypatch.setattr(models, "validate_pd_config", AsyncMock())
+    model = ModelCreate(
+        backend=backend,
+        backend_parameters=parameters,
+        request_priority_mode=mode,
+        **{k: v for k, v in _priority_spec().items()},
+    )
+
+    with pytest.raises(BadRequestException) as error:
+        await models.validate_model_in(MagicMock(), model)
+    assert "request_priority_mode" in error.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend, mode",
+    [
+        ("vLLM", "AUTO"),
+        ("vLLM", "DECREASE"),
+        ("SGLang", "AUTO"),
+        ("SGLang", "INCREASE"),
+        # OFF translates nothing, so it fits every engine.
+        ("vLLM", "OFF"),
+        ("custom", "OFF"),
+    ],
+)
+async def test_a_request_priority_mode_the_engine_reads_is_accepted(
+    monkeypatch, backend, mode
+):
+    """Accepted though the engine is not started on priority scheduling yet:
+    that parameter is the operator's to add afterwards, and the gateway says
+    so in its log rather than the request being refused."""
+    monkeypatch.setattr(models, "validate_pd_config", AsyncMock())
+    model = ModelCreate(
+        backend=backend,
+        request_priority_mode=mode,
+        **{k: v for k, v in _priority_spec().items()},
+    )
+
+    await models.validate_model_in(MagicMock(), model)
+
+
+@pytest.mark.asyncio
+async def test_a_sparse_update_is_judged_against_the_stored_mode(monkeypatch):
+    """An update that omits the mode inherits the stored one, so what it does
+    change -- here, the engine's direction -- is judged against that."""
+    monkeypatch.setattr(models, "validate_pd_config", AsyncMock())
+    inverted = _priority_spec(
+        backend_parameters=["--schedule-low-priority-values-first"]
+    )
+
+    async def judged(mode):
+        stored = Model(
+            id=1,
+            backend="SGLang",
+            request_priority_mode=mode,
+            **_priority_spec(),
+        )
+        await models.validate_model_in(
+            MagicMock(), ModelUpdate.model_validate(inverted), stored=stored
+        )
+
+    # INCREASE stored: the update makes the engine read the other way.
+    with pytest.raises(BadRequestException):
+        await judged(RequestPriorityModeEnum.INCREASE)
+    # AUTO stored: it follows the engine, so the update is fine.
+    await judged(RequestPriorityModeEnum.AUTO)
+
+    left_alone = ModelUpdate.model_validate(
+        {**inverted, "request_priority_mode": "OFF"}
+    )
+    await models.validate_model_in(MagicMock(), left_alone, stored=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend, mode", [("vLLM", "AUTO"), ("SGLang", "AUTO")])
+async def test_the_seeded_commands_are_read_in_the_callers_scope_with_families_preloaded(
+    monkeypatch, backend, mode
+):
+    """The import path preloads the backend families, which used to leave the
+    owner unresolved for the seeded commands' scope; a priority deployment
+    must validate there as it does on the plain path."""
+    monkeypatch.setattr(models, "validate_pd_config", AsyncMock())
+    model = ModelCreate(
+        backend=backend,
+        request_priority_mode=mode,
+        **{k: v for k, v in _priority_spec().items()},
+    )
+
+    await models.validate_model_in(MagicMock(), model, backend_families={})

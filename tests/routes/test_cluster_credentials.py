@@ -5,7 +5,7 @@ import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import FastAPI
@@ -70,7 +70,11 @@ def cluster():
 
 @pytest.fixture
 def client(monkeypatch, cluster):
+    exec_result = MagicMock()
+    exec_result.all.return_value = []
+    exec_result.one.return_value = 0
     session = AsyncMock()
+    session.exec = AsyncMock(return_value=exec_result)
 
     @asynccontextmanager
     async def session_context():

@@ -1,0 +1,81 @@
+name: Contribute a recipe
+description: Share a deployment recipe exported from GPUStack.
+title: "[Recipe] "
+type: Enhancement
+labels: ["recipe"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        In **Model Catalog → Recipes**, select the configurations to share and click **Export YAML**.
+        **This issue will be public.** Check the entire file and any screenshots before posting.
+        Remove credentials, private model names, internal addresses and local paths.
+        Use public model repositories. Do not include logs or private prompts.
+        The AI reviewer receives launch details and filtered excerpts of **Validation Results**
+        and **Additional Notes**. It cannot see screenshots. Include key measurements in text.
+  - type: textarea
+    id: submission
+    attributes:
+      label: Recipe YAML
+      description: Paste the complete GPUStack export, including schema_version and recipes. No Markdown fences are needed.
+      render: yaml
+      placeholder: |
+        schema_version: 1
+        recipes:
+          - name: Qwen/Qwen3-8B
+            title: Qwen3-8B
+            variants:
+              - name: long-context
+                backend: vLLM
+                repo_id: Qwen/Qwen3-8B
+                hardware:
+                  id: h100
+                  label: H100
+                  vendor: nvidia
+                  gpu_count: 2
+                backend_parameters:
+                  - --tensor-parallel-size=2
+                  - --max-model-len=65536
+                env:
+                  OMP_NUM_THREADS: '8'
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Hardware & Environment
+      description: GPU model, memory, node count, interconnect, driver and backend versions.
+  - type: textarea
+    id: validation
+    attributes:
+      label: Validation Results
+      description: Describe your workload and include baseline and tuned throughput or latency if available.
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional Notes
+      description: Tuning choices, use cases, dependencies or known limitations.
+  - type: dropdown
+    id: credit
+    attributes:
+      label: Credit in GPUStack
+      description: Choose No to hide your username and contribution link in GPUStack. The GitHub issue and its author remain public.
+      options:
+        - "Yes"
+        - "No"
+      default: 0
+  - type: checkboxes
+    id: consent
+    attributes:
+      label: Public contribution
+      options:
+        - label: I have reviewed the submission and agree to share it publicly for inclusion in GPUStack.
+          required: true
+  - type: markdown
+    attributes:
+      value: |
+        The bot checks for duplicates and uses AI to compare launch settings.
+        It may open a draft pull request, ask for details or defer to a maintainer.
+        Edit the original issue to retry before a draft opens. Each issue gets one draft.
+        If the draft is closed without merging, submit revisions in a new issue.
+        Accepted recipes ship in a future recipe update.

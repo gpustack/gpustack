@@ -25,6 +25,7 @@ import aiofiles
 from aiofiles.threadpool.text import AsyncTextIOWrapper
 from fastapi import Depends, Query
 
+from gpustack.api.exceptions import BadRequestException, NotFoundException
 from gpustack.worker.log_sources import (
     MarkerCounts,
     is_marker_log_path,
@@ -46,6 +47,7 @@ class LogOptions:
     previous: bool = False
     offset: Optional[int] = None  # first line to return, 0-based
     limit: int = 1000
+    drain_on_stop: bool = False  # Internal preparation-to-container handoff only.
 
     def url_encode(self):
         params = f"tail={self.tail}&follow={self.follow}"
@@ -89,6 +91,40 @@ def get_log_options(
 
 
 LogOptionsDep = Annotated[LogOptions, Depends(get_log_options)]
+LogRestartCount = Annotated[Optional[int], Query(ge=0)]
+LOG_RESTART_HEADER = "X-Log-Restart-Count"
+
+
+def log_round_unavailable(
+    historical: bool, message: str = "Requested round logs are unavailable"
+) -> NotFoundException:
+    """Distinguish a pending current stream from missing retained logs."""
+    code = "historical_logs_unavailable" if historical else "logs_not_ready"
+    return NotFoundException(message=message, details={"code": code})
+
+
+def select_log_restart(
+    current: Optional[int],
+    restart_count: Optional[int],
+    previous: bool,
+    source: Optional[str],
+) -> Optional[int]:
+    """Bind a container read to the Server's current or immediately preceding round."""
+    if restart_count is not None:
+        if previous or source is not None:
+            raise BadRequestException(
+                message="restart_count cannot be combined with previous or source"
+            )
+        if current is None or not 0 <= restart_count <= current:
+            raise BadRequestException(message="Invalid log restart_count")
+        if restart_count < current - 1:
+            raise log_round_unavailable(historical=True)
+        return restart_count
+    if current is None or source is not None:
+        return None
+    if previous and current == 0:
+        raise log_round_unavailable(historical=True)
+    return current - int(previous)
 
 
 # A checkpoint every this many bytes. Counting newlines is C-speed, but every
@@ -583,6 +619,7 @@ async def log_generator(path: str, options: LogOptions, start_at: Optional[int] 
     """
     logger.debug(f"Reading logs from {path} with options {options}")
 
+    handoff = options.stop_event if options.follow and options.drain_on_stop else None
     while True:
         try:
             # By default, universal newline mode is used, which means that all of
@@ -593,7 +630,7 @@ async def log_generator(path: str, options: LogOptions, start_at: Optional[int] 
             ) as file:
                 if start_at is not None:
                     await file.seek(start_at)
-                    async for line in read_all_lines(file):
+                    async for line in read_all_lines(file, handoff):
                         yield line
                 elif options.tail > 0:
                     # Move to the end of the file and read the last 'tail' lines
@@ -608,11 +645,16 @@ async def log_generator(path: str, options: LogOptions, start_at: Optional[int] 
                     for line in buffer[-options.tail :]:
                         yield line
                 else:
-                    async for line in read_all_lines(file):
+                    async for line in read_all_lines(file, handoff):
                         yield line
 
                 if options.follow:
-                    async for line in follow_file(file, options.stop_event, path):
+                    async for line in follow_file(
+                        file,
+                        options.stop_event,
+                        path,
+                        drain_on_stop=options.drain_on_stop,
+                    ):
                         yield line
         except FileNotFoundError:
             # The cap dropped this shard while it was being read. The log goes
@@ -637,9 +679,11 @@ async def log_generator(path: str, options: LogOptions, start_at: Optional[int] 
         start_at = None
 
 
-async def read_all_lines(file: AsyncTextIOWrapper):
-    """Read all lines from the file."""
-    while True:
+async def read_all_lines(
+    file: AsyncTextIOWrapper, handoff: Optional[asyncio.Event] = None
+):
+    """Read to EOF or let the follower finish a bounded handoff."""
+    while handoff is None or not handoff.is_set():
         line = await file.readline()
         if not line:
             break
@@ -650,6 +694,8 @@ async def follow_file(
     file: AsyncTextIOWrapper,
     stop_event: Optional[asyncio.Event] = None,
     path: Optional[str] = None,
+    *,
+    drain_on_stop: bool = False,
 ):
     """Follow the file and yield new lines as they are written.
 
@@ -657,9 +703,15 @@ async def follow_file(
     leaving the caller to continue in the next one: its successor exists, or
     the cap already dropped it. The writer flushes a shard before creating its
     successor, so one more read takes the rest of it.
+
+    Only preparation readers drain on a container handoff. Other stop events
+    end the follow immediately, and cancellation never initiates a drain.
     """
     while True:
         if stop_event and stop_event.is_set():
+            if drain_on_stop:
+                async for line in _drain_preparation(file):
+                    yield line
             return
         line = await file.readline()
         if line:
@@ -673,6 +725,23 @@ async def follow_file(
                 yield remaining
             return
         await asyncio.sleep(0.1)  # wait before retrying
+
+
+async def _drain_preparation(file: AsyncTextIOWrapper):
+    """Finish unread preparation bytes without chasing a still-active writer."""
+    end = os.fstat(file.fileno()).st_size
+    position = await file.tell()
+    if position >= end:
+        return
+    # The text reader may have buffered data ahead of its logical cursor.
+    # Seek the same open file to that cursor and limit reads in bytes.
+    await file.seek(position)
+    while position < end:
+        data = await asyncio.to_thread(file.buffer.readline, end - position)
+        if not data:
+            break
+        position += len(data)
+        yield data.decode("utf-8", errors="ignore")
 
 
 @dataclass

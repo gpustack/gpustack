@@ -15,9 +15,9 @@ from gpustack.schemas.model_usage import OperationEnum
 from gpustack.server.metrics_collector import (
     ModelUsageMetrics,
     _make_buffer_key,
+    _rollups_from_details,
     accumulate_gateway_metrics,
     gateway_details_buffer,
-    gateway_metrics_buffer,
     operation_from_path,
 )
 
@@ -38,10 +38,8 @@ PLUGIN_IMAGE_REPORT = (
 
 @pytest.fixture(autouse=True)
 def clear_buffers():
-    gateway_metrics_buffer.clear()
     gateway_details_buffer.clear()
     yield
-    gateway_metrics_buffer.clear()
     gateway_details_buffer.clear()
 
 
@@ -61,8 +59,8 @@ async def test_plugin_image_report_is_stored_as_image_generation():
         )
 
     assert response.status_code == 200
-    (rollup,) = gateway_metrics_buffer.values()
     (detail,) = gateway_details_buffer
+    (rollup,) = _rollups_from_details(list(gateway_details_buffer))
     for metric in (rollup, detail):
         assert metric.operation == OperationEnum.IMAGE_GENERATION
         assert metric.image_count == 2
@@ -115,5 +113,5 @@ async def test_reported_operation_is_not_overridden():
     )
     await accumulate_gateway_metrics([metric])
 
-    (rollup,) = gateway_metrics_buffer.values()
+    (rollup,) = _rollups_from_details(list(gateway_details_buffer))
     assert rollup.operation == OperationEnum.EMBEDDING

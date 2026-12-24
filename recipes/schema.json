@@ -1,0 +1,729 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "GPUStack deployment recipe",
+  "$defs": {
+    "MaintainedProfile": {
+      "additionalProperties": false,
+      "description": "A reviewed launch shared by one or more accelerator models.",
+      "properties": {
+        "contributor": {
+          "anyOf": [
+            {
+              "description": "GitHub login of the community contributor, without the @ prefix.",
+              "maxLength": 39,
+              "pattern": "^[a-zA-Z0-9]+(-[a-zA-Z0-9]+)*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Contributor"
+        },
+        "issue": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Submission issue number in gpustack/gpustack. Without contributor, show Community only.",
+          "title": "Issue"
+        },
+        "contribution_url": {
+          "anyOf": [
+            {
+              "format": "uri",
+              "maxLength": 2083,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Public link to the contribution, overriding the issue.",
+          "title": "Contribution Url"
+        },
+        "backend": {
+          "enum": [
+            "vLLM",
+            "SGLang"
+          ],
+          "title": "Backend",
+          "type": "string"
+        },
+        "backend_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional PEP 440 constraint on the packaged Runner, e.g. >=0.23.0.",
+          "title": "Backend Version"
+        },
+        "quantization": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Precision of this checkpoint, e.g. bf16 or fp8.",
+          "title": "Quantization"
+        },
+        "hardware": {
+          "description": "IDs from hardware.yaml that use this same launch.",
+          "items": {
+            "type": "string",
+            "enum": [
+              "810e",
+              "a100",
+              "ascend_910b",
+              "ascend_910c",
+              "ascend_950dt",
+              "ascend_950dt_8x",
+              "ascend_950pr",
+              "ascend_950pr_8x",
+              "b200",
+              "b300",
+              "bw",
+              "dgx_spark_gb10",
+              "dgx_station_gb300",
+              "gb200",
+              "gb300",
+              "h100",
+              "h20-3e",
+              "h200",
+              "h800",
+              "k100_ai",
+              "l20",
+              "l40s",
+              "m890",
+              "mi300x",
+              "mi325x",
+              "mi350x",
+              "mi355x",
+              "rtx_3090_2x",
+              "rtx_4090",
+              "rtx_4090_2x",
+              "rtx_5090",
+              "rtx_5090_2x",
+              "rtx_pro_5000",
+              "rtx_pro_5000_4x",
+              "rtx_pro_6000",
+              "rtx_pro_6000_2x",
+              "rtx_pro_6000_4x",
+              "rtx_pro_6000_8x",
+              "z100"
+            ]
+          },
+          "minItems": 1,
+          "title": "Hardware",
+          "type": "array",
+          "uniqueItems": true
+        },
+        "gpu_count": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "GPUs per worker. Inferred for P/D and E/P/D.",
+          "title": "Gpu Count"
+        },
+        "worker_count": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Workers per deployment. Defaults to one or the sum of engine workers.",
+          "title": "Worker Count"
+        },
+        "disaggregation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecipeDisaggregation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "backend_parameters": {
+          "description": "One --flag or --flag=value per item.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Backend Parameters",
+          "type": "array"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Public environment settings without credentials.",
+          "title": "Env",
+          "type": "object"
+        }
+      },
+      "required": [
+        "backend",
+        "hardware"
+      ],
+      "title": "MaintainedProfile",
+      "type": "object",
+      "anyOf": [
+        {
+          "required": [
+            "gpu_count"
+          ],
+          "properties": {
+            "gpu_count": {
+              "type": "integer"
+            }
+          }
+        },
+        {
+          "required": [
+            "disaggregation"
+          ],
+          "properties": {
+            "disaggregation": {
+              "type": "object"
+            }
+          }
+        }
+      ]
+    },
+    "RecipeDisaggregation": {
+      "description": "Portable deployment intent. The target cluster resolves the launch plan.",
+      "properties": {
+        "mode": {
+          "title": "Mode",
+          "type": "string",
+          "enum": [
+            "sglang-mooncake",
+            "sglang-nixl",
+            "vllm-ascend-mooncake",
+            "vllm-mooncake",
+            "vllm-nixl"
+          ]
+        },
+        "topology": {
+          "default": "pd",
+          "enum": [
+            "pd",
+            "epd"
+          ],
+          "title": "Topology",
+          "type": "string"
+        },
+        "features": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Features",
+          "type": "array"
+        },
+        "vendor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Vendor"
+        },
+        "readiness": {
+          "default": "any_per_role",
+          "enum": [
+            "any_per_role",
+            "all"
+          ],
+          "title": "Readiness",
+          "type": "string"
+        },
+        "kv_load_failure_policy": {
+          "default": "fail",
+          "enum": [
+            "fail",
+            "recompute"
+          ],
+          "title": "Kv Load Failure Policy",
+          "type": "string"
+        },
+        "roles": {
+          "items": {
+            "$ref": "#/$defs/RecipeRole"
+          },
+          "title": "Roles",
+          "type": "array",
+          "minItems": 2
+        }
+      },
+      "required": [
+        "mode",
+        "roles"
+      ],
+      "title": "RecipeDisaggregation",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "RecipeLocalCache": {
+      "additionalProperties": false,
+      "description": "Per-engine cache sizing. A shared service ID belongs to one cluster.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "mode": {
+          "const": "local",
+          "default": "local",
+          "title": "Mode",
+          "type": "string"
+        },
+        "ram_ratio": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ram Ratio"
+        },
+        "ram_size": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ram Size"
+        },
+        "chunk_size": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Chunk Size"
+        }
+      },
+      "title": "RecipeLocalCache",
+      "type": "object"
+    },
+    "RecipeRole": {
+      "description": "Portable settings for one engine or a managed CPU service.",
+      "properties": {
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Env",
+          "type": "object"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string",
+          "enum": [
+            "encoder",
+            "prefill",
+            "decode",
+            "router",
+            "kv-conductor"
+          ]
+        },
+        "gpu_count": {
+          "default": 1,
+          "minimum": 1,
+          "title": "Gpu Count",
+          "type": "integer"
+        },
+        "worker_count": {
+          "default": 1,
+          "minimum": 1,
+          "title": "Worker Count",
+          "type": "integer"
+        },
+        "replicas": {
+          "default": 1,
+          "minimum": 1,
+          "title": "Replicas",
+          "type": "integer"
+        },
+        "backend": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Backend"
+        },
+        "backend_version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Backend Version"
+        },
+        "backend_parameters": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Backend Parameters",
+          "type": "array"
+        },
+        "default_suppressions": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoleDefaultSuppressions"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "resources": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoleResources"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "extended_kv_cache": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecipeLocalCache"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "RecipeRole",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "RoleDefaultSuppressions": {
+      "properties": {
+        "backend_parameters": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Backend Parameters",
+          "type": "array"
+        },
+        "env": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Env",
+          "type": "array"
+        }
+      },
+      "title": "RoleDefaultSuppressions",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "RoleResources": {
+      "description": "What a role's container asks for besides accelerators.\n\nOnly meaningful for a role that holds no weights, such as the router or\nKV Conductor. It is not a Model-level field with the usual inherit-when-None\nrule: prefill and decode get these numbers from sizing, and a hand-typed\nvalue there would only fight the estimate.",
+      "properties": {
+        "cpu": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cpu"
+        },
+        "memory": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Memory"
+        }
+      },
+      "title": "RoleResources",
+      "type": "object",
+      "additionalProperties": false
+    },
+    "StandaloneModel": {
+      "additionalProperties": false,
+      "description": "Reviewed hub metadata stored with the profiles for offline builds.",
+      "properties": {
+        "repo_id": {
+          "pattern": "^[a-zA-Z0-9_][\\w.-]*/[a-zA-Z0-9_][\\w.-]*$",
+          "title": "Repo Id",
+          "type": "string"
+        },
+        "source": {
+          "enum": [
+            "huggingface",
+            "model_scope"
+          ],
+          "title": "Source",
+          "type": "string"
+        },
+        "category": {
+          "enum": [
+            "llm",
+            "embedding",
+            "reranker",
+            "speech_to_text",
+            "text_to_speech"
+          ],
+          "title": "Category",
+          "type": "string"
+        },
+        "first_synced_at": {
+          "format": "date",
+          "title": "First Synced At",
+          "type": "string"
+        },
+        "created_at": {
+          "format": "date",
+          "title": "Created At",
+          "type": "string"
+        },
+        "fingerprint": {
+          "pattern": "^[a-f0-9]{16}$",
+          "title": "Fingerprint",
+          "type": "string"
+        },
+        "quantization_key": {
+          "minLength": 1,
+          "title": "Quantization Key",
+          "type": "string"
+        },
+        "licenses": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Licenses",
+          "type": "array"
+        },
+        "parameters": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Parameters"
+        },
+        "base_repo_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-zA-Z0-9_][\\w.-]*/[a-zA-Z0-9_][\\w.-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Base Repo Id"
+        },
+        "modelscope_id": {
+          "anyOf": [
+            {
+              "pattern": "^[a-zA-Z0-9_][\\w.-]*/[a-zA-Z0-9_][\\w.-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Modelscope Id"
+        },
+        "title": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Title"
+        },
+        "description": {
+          "default": "",
+          "title": "Description",
+          "type": "string"
+        },
+        "icon": {
+          "anyOf": [
+            {
+              "pattern": "^/static/catalog_icons/(providers/)?[\\w.-]+\\.(png|jpe?g|svg|webp|gif)$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Icon"
+        },
+        "active_parameters": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Active Parameters"
+        },
+        "context_length": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Context Length"
+        },
+        "capabilities": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Capabilities",
+          "type": "array"
+        }
+      },
+      "required": [
+        "repo_id",
+        "source",
+        "category",
+        "first_synced_at",
+        "created_at",
+        "fingerprint",
+        "quantization_key"
+      ],
+      "title": "StandaloneModel",
+      "type": "object"
+    },
+    "StandaloneProfiles": {
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "$ref": "#/$defs/StandaloneModel"
+        },
+        "profiles": {
+          "items": {
+            "$ref": "#/$defs/MaintainedProfile"
+          },
+          "minItems": 1,
+          "title": "Profiles",
+          "type": "array"
+        }
+      },
+      "required": [
+        "model",
+        "profiles"
+      ],
+      "title": "StandaloneProfiles",
+      "type": "object"
+    }
+  },
+  "anyOf": [
+    {
+      "items": {
+        "$ref": "#/$defs/MaintainedProfile"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    {
+      "$ref": "#/$defs/StandaloneProfiles"
+    }
+  ]
+}

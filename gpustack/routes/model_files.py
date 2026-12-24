@@ -18,10 +18,12 @@ from gpustack.api.tenant import (
     TenantContext,
     assert_cluster_visible,
     assert_cluster_writable,
+    assert_org_owned_writable,
     assert_resource_visible,
     tenant_list_conditions,
 )
 from gpustack.schemas.clusters import Cluster
+from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.models import ModelSource
 from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.workers import Worker
@@ -108,7 +110,7 @@ async def get_model_files(
     ctx: TenantContextDep,
     params: ModelFileListParams = Depends(),
     search: str = None,
-    worker_id: int = None,
+    worker_id: DatabaseId = None,
     include_tokenizer_only: bool = False,
 ):
     fields = {"worker_id": worker_id} if worker_id else {}
@@ -248,6 +250,7 @@ async def update_model_file(
     assert_resource_visible(
         ctx, model_file, not_found_message=f"Model file {id} not found"
     )
+    assert_org_owned_writable(ctx, model_file, resource_label="model file")
     # The target worker fixes both the tenant scope and the event destination.
     if (
         "worker_id" in model_file_in.model_fields_set
@@ -283,6 +286,7 @@ async def delete_model_file(
     assert_resource_visible(
         ctx, model_file, not_found_message=f"Model file {id} not found"
     )
+    assert_org_owned_writable(ctx, model_file, resource_label="model file")
 
     if model_file.instances:
         model_instance_names = ", ".join(
@@ -311,6 +315,7 @@ async def reset_model_file(session: SessionDep, ctx: TenantContextDep, id: int):
     assert_resource_visible(
         ctx, model_file, not_found_message=f"Model file {id} not found"
     )
+    assert_org_owned_writable(ctx, model_file, resource_label="model file")
 
     try:
         model_file.state = ModelFileStateEnum.DOWNLOADING

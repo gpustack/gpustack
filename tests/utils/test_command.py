@@ -23,8 +23,11 @@ from gpustack.utils.command import (
     parse_bool_flag_value,
     resolve_executor_backend,
     rewrite_value_bool_flags,
+    sglang_low_priority_values_first,
     safe_split,
     sanitize_args,
+    run_command_trust_remote_code,
+    trust_remote_code_enabled,
 )
 
 
@@ -955,3 +958,78 @@ def test_build_pypi_packages_install_script_preserves_caller_overrides_and_disab
     assert "TIMEOUT=600\n" in recorded
     assert "NOCACHE=0\n" in recorded
     assert "ARGS=pip install --system pkg[a] *\n" in recorded
+
+
+# SGLang's two priority flags are read alike: from the deployment's own
+# parameters, and from the command it seeds only where those do not name the
+# flag, the last value within a source winning.
+@pytest.mark.parametrize(
+    "read, flag",
+    [
+        (sglang_low_priority_values_first, "schedule-low-priority-values-first"),
+    ],
+)
+@pytest.mark.parametrize(
+    "parameters, run_command, expected",
+    [
+        # Neither source names the flag.
+        ([], None, False),
+        (None, "engine --serve", False),
+        # A bare flag, in either spelling, or one set to a true value.
+        (["--flag"], None, True),
+        (["--flag_underscores"], None, True),
+        (["--flag=true"], None, True),
+        # One set to a false value turns it off; the last value wins.
+        (["--flag", "false"], None, False),
+        (["--flag=0"], None, False),
+        (["--flag=false", "--flag"], None, True),
+        (["--flag", "--flag=false"], None, False),
+        # Read from the seeded command only where the parameters do not name it.
+        ([], "engine --flag", True),
+        ([], "engine --flag=false", False),
+        # The parameters are passed after that command, so theirs is the value.
+        (["--flag", "false"], "engine --flag", False),
+        (["--flag"], "engine --flag=false", True),
+    ],
+)
+def test_an_sglang_priority_flag_is_read_from_the_parameters_then_the_command(
+    read, flag, parameters, run_command, expected
+):
+    def spelled(value):
+        if value is None:
+            return None
+        return value.replace("flag_underscores", flag.replace("-", "_")).replace(
+            "flag", flag
+        )
+
+    run_command = spelled(run_command)
+    argv = run_command.split() if run_command else None
+
+    assert read([spelled(p) for p in parameters or []], argv) is expected
+
+
+@pytest.mark.parametrize(
+    "arguments,expected",
+    [
+        ("--trust-remote-code /weights/custom-model", True),
+        ("--trust_remote_code './weights/custom model'", True),
+        ("--trust-remote-code Qwen/Qwen3-8B", True),
+        ("--trust-remote-code {{model_path}}", True),
+        ("--trust-remote-code {{model_name}}", True),
+        ("--trust-remote-code -- Qwen/Qwen3-8B", True),
+        ("--trust-remote-code=/weights/custom-model", False),
+        ("--trust-remote-code=Qwen/Qwen3-8B", False),
+        ("--trust-remote-code false /weights/custom-model", False),
+        ("--trust-remote-code /weights/model --no-trust-remote-code", False),
+        ("--trust_remote_code Qwen/Qwen3-8B --no_trust_remote_code", False),
+        ("--trust-remote-code ••••••", False),
+        ("--trust-remote-code [redacted]", False),
+        ("--trust-remote-code /weights/••••••", False),
+        ("--trust-remote-code Qwen/••••••", False),
+        ("--trust-remote-code {{opaque_setting}}", False),
+        ("--trust-remote-code unknown", False),
+    ],
+)
+def test_trust_switch_before_positional_model(arguments, expected):
+    assert run_command_trust_remote_code(f"python serve.py {arguments}") is expected
+    assert trust_remote_code_enabled([arguments]) is expected

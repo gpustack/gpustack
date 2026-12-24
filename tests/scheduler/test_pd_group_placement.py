@@ -20,7 +20,7 @@ through the real `count_offer_slots`, and the placement is a real
 `solve_group_placement`. The only things patched are the ones that would reach
 the network or the database and answer nothing about placement:
 
-- `get_pretrained_config_with_workers` -- a HuggingFace download. Pinned to
+- `get_pretrained_config` -- a HuggingFace download. Pinned to
   Llama-3.1-8B's published hyperparameters so the VRAM estimate is a fixed
   number rather than whatever the hub serves today.
 - `get_model_weight_size` -- HuggingFace repository metadata, using the
@@ -33,7 +33,13 @@ Every assertion names **which worker and which cards**, because "a placement
 was returned" is the one thing all three defects above also did.
 """
 
+from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
+from gpustack.policies import lookup_table, utils as policy_utils
 from gpustack.policies.resource_view import ResourceView
+from gpustack.policies.worker_filters.local_path_filter import (
+    cached_path_diagnostics,
+    reuse_path_checks,
+)
 import re
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -56,7 +62,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.port_reservations import WorkerPortAvailability
 from gpustack.schemas.workers import CPUInfo, KernelInfo
-from gpustack.scheduler import group_schedule
+from gpustack.scheduler import calculator, group_schedule
 from gpustack.scheduler.group_capacity import GroupCapacity
 from gpustack.topology.tree import NODE_LAYER
 from gpustack.scheduler.group_schedule import schedule_group
@@ -94,10 +100,11 @@ LLAMA_31_8B = SimpleNamespace(
 )
 
 
-async def _pretrained_config(
-    model, workers=None, trust_remote_code=False, *, backend_family=None
-):
-    return LLAMA_31_8B
+@pytest.fixture(autouse=True)
+def hf_config_loader(monkeypatch):
+    loader = MagicMock(return_value=LLAMA_31_8B)
+    monkeypatch.setattr(calculator, "get_pretrained_config", loader)
+    return loader
 
 
 @pytest.fixture(autouse=True)
@@ -133,19 +140,21 @@ def _session_cm():
     return cm
 
 
-def _offline():
+def _offline(weight_size=None):
     """Replace remote reads for both the group solver and direct capacity tests."""
+    weight_patch = (
+        patch("gpustack.policies.utils.get_model_weight_size", new=weight_size)
+        if weight_size is not None
+        else patch(
+            "gpustack.policies.utils.get_model_weight_size", return_value=16 * GIB
+        )
+    )
     return (
-        patch(
-            "gpustack.policies.candidate_selectors.base_candidate_selector."
-            "get_pretrained_config_with_workers",
-            new=_pretrained_config,
-        ),
         patch(
             "gpustack.policies.worker_filters.backend_framework_filter.async_session",
             side_effect=_session_cm,
         ),
-        patch("gpustack.policies.utils.get_model_weight_size", return_value=16 * GIB),
+        weight_patch,
     )
 
 
@@ -253,6 +262,7 @@ async def _place(
     workers: Sequence,
     topology=None,
     raw: bool = False,
+    weight_size=None,
 ) -> Tuple[Optional[Placement], List[str]]:
     """Drive `schedule_group` and read the answer off the member rows.
 
@@ -268,14 +278,13 @@ async def _place(
     """
     rows = _members(model)
     cluster = SimpleNamespace(id=1, topology=topology)
-    pretrained, backend_session, weight_size = _offline()
+    backend_session, weight_size_patch = _offline(weight_size=weight_size)
     with (
         patch.object(
             group_schedule.Cluster, "one_by_id", AsyncMock(return_value=cluster)
         ),
-        pretrained,
         backend_session,
-        weight_size,
+        weight_size_patch,
     ):
         by_instance, messages = await schedule_group(
             session=_read_only_session(),
@@ -382,6 +391,367 @@ async def test_a_2p2d_at_tp4_fills_two_eight_card_hosts_exactly(config):
         "decode": [(22, [0, 1, 2, 3]), (23, [0, 1, 2, 3])],
     }
     assert len(set(_cards(placed))) == 16
+
+
+@pytest.mark.parametrize(
+    "source_mode",
+    ["huggingface_direct", "huggingface_config_json_fallback", "modelscope"],
+)
+@pytest.mark.asyncio
+async def test_group_loads_hf_config_once_per_placement_attempt(
+    config, hf_config_loader, monkeypatch, source_mode
+):
+    model = _pd_model(1, 1, params=["--tensor-parallel-size=8"])
+    model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+    if source_mode == "modelscope":
+        model.source = SourceEnum.MODEL_SCOPE
+        model.huggingface_repo_id = None
+        model.model_scope_model_id = "LLM-Research/Meta-Llama-3.1-8B-Instruct"
+    fleet = _fleet("H100x8", 2)
+    snapshots = {
+        worker.id: WorkerPortAvailability(
+            worker_id=worker.id, generation=uuid4(), port_range="40000-40063"
+        )
+        for worker in fleet
+    }
+    monkeypatch.setattr(
+        group_schedule, "worker_port_snapshots", AsyncMock(return_value=snapshots)
+    )
+    fallback_reader = None
+    if source_mode == "huggingface_config_json_fallback":
+        hf_config_loader.side_effect = ValueError(
+            "Transformers does not recognize this architecture"
+        )
+        fallback_reader = MagicMock(
+            return_value={**vars(LLAMA_31_8B), "model_type": "llama"}
+        )
+        monkeypatch.setattr(calculator, "read_repo_file_content", fallback_reader)
+
+    weight_size_loader = MagicMock(return_value=16 * GIB)
+    tensor_reader = MagicMock(return_value={})
+    monkeypatch.setattr(lookup_table, "read_safetensors_tensors", tensor_reader)
+
+    for expected_calls in (1, 2):
+        placed, messages = await _place(
+            config, model, fleet, weight_size=weight_size_loader
+        )
+
+        assert messages == []
+        assert placed == {
+            "prefill": [(23, list(range(8)))],
+            "decode": [(22, list(range(8)))],
+        }
+        assert hf_config_loader.call_count == expected_calls
+        assert weight_size_loader.call_count == expected_calls
+        assert tensor_reader.call_count == expected_calls
+        if fallback_reader is not None:
+            assert fallback_reader.call_count == expected_calls
+
+
+@pytest.mark.asyncio
+async def test_group_reuses_worker_local_path_metadata_once_per_placement_attempt(
+    config, monkeypatch
+):
+    model = _pd_model(1, 1, params=["--tensor-parallel-size=8"])
+    model.source = SourceEnum.LOCAL_PATH
+    model.huggingface_repo_id = None
+    model.local_path = "/worker-only/llama-3.1-8b"
+    model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+    fleet = _fleet("H100x8", 2)
+    snapshots = {
+        worker.id: WorkerPortAvailability(
+            worker_id=worker.id, generation=uuid4(), port_range="40000-40063"
+        )
+        for worker in fleet
+    }
+    monkeypatch.setattr(
+        group_schedule, "worker_port_snapshots", AsyncMock(return_value=snapshots)
+    )
+
+    path_exists = AsyncMock(return_value=SimpleNamespace(exists=True))
+    read_model_config = AsyncMock(
+        return_value={**vars(LLAMA_31_8B), "model_type": "llama"}
+    )
+    get_weight_size = AsyncMock(return_value=16 * GIB)
+    read_tensors = AsyncMock(return_value={})
+    monkeypatch.setattr(WorkerFilesystemClient, "__init__", lambda self: None)
+    monkeypatch.setattr(WorkerFilesystemClient, "close", AsyncMock())
+    monkeypatch.setattr(WorkerFilesystemClient, "path_exists", path_exists)
+    monkeypatch.setattr(WorkerFilesystemClient, "read_model_config", read_model_config)
+    monkeypatch.setattr(
+        WorkerFilesystemClient, "get_model_weight_size", get_weight_size
+    )
+    monkeypatch.setattr(
+        WorkerFilesystemClient, "read_safetensors_tensors", read_tensors
+    )
+
+    for expected_calls in (1, 2):
+        placed, messages = await _place(config, model, fleet)
+
+        assert messages == []
+        assert placed == {
+            "prefill": [(23, list(range(8)))],
+            "decode": [(22, list(range(8)))],
+        }
+        assert path_exists.call_count == 2 * expected_calls
+        assert read_model_config.call_count == expected_calls
+        assert get_weight_size.call_count == expected_calls
+        assert read_tensors.call_count == expected_calls
+
+
+@pytest.mark.asyncio
+async def test_group_reuses_server_local_path_metadata_once_per_placement_attempt(
+    config, hf_config_loader, monkeypatch, tmp_path
+):
+    model = _pd_model(1, 1, params=["--tensor-parallel-size=8"])
+    model.source = SourceEnum.LOCAL_PATH
+    model.huggingface_repo_id = None
+    model.local_path = str(tmp_path)
+    model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+    fleet = _fleet("H100x8", 2)
+    snapshots = {
+        worker.id: WorkerPortAvailability(
+            worker_id=worker.id, generation=uuid4(), port_range="40000-40063"
+        )
+        for worker in fleet
+    }
+    monkeypatch.setattr(
+        group_schedule, "worker_port_snapshots", AsyncMock(return_value=snapshots)
+    )
+
+    path_exists = AsyncMock(return_value=SimpleNamespace(exists=True))
+    monkeypatch.setattr(WorkerFilesystemClient, "__init__", lambda self: None)
+    monkeypatch.setattr(WorkerFilesystemClient, "close", AsyncMock())
+    monkeypatch.setattr(WorkerFilesystemClient, "path_exists", path_exists)
+
+    local_weight_size = MagicMock(return_value=16 * GIB)
+    monkeypatch.setattr(
+        policy_utils, "calculate_local_model_weight_size", local_weight_size
+    )
+    tensor_reader = MagicMock(return_value={})
+    monkeypatch.setattr(lookup_table, "read_safetensors_tensors", tensor_reader)
+
+    for expected_calls in (1, 2):
+        placed, messages = await _place(config, model, fleet)
+
+        assert messages == []
+        assert placed == {
+            "prefill": [(23, list(range(8)))],
+            "decode": [(22, list(range(8)))],
+        }
+        assert path_exists.call_count == 2 * expected_calls
+        assert hf_config_loader.call_count == expected_calls
+        assert local_weight_size.call_count == expected_calls
+        assert tensor_reader.call_count == expected_calls
+
+
+@pytest.mark.asyncio
+async def test_group_preserves_outer_path_check_diagnostics(config, monkeypatch):
+    model = _pd_model(1, 1, params=["--tensor-parallel-size=8"])
+    model.source = SourceEnum.LOCAL_PATH
+    model.huggingface_repo_id = None
+    model.local_path = "/worker-only/missing"
+    model.disaggregation = DisaggregationSpec(mode="vllm-nixl")
+    fleet = _fleet("H100x8", 2)
+    snapshots = {
+        worker.id: WorkerPortAvailability(
+            worker_id=worker.id, generation=uuid4(), port_range="40000-40063"
+        )
+        for worker in fleet
+    }
+    monkeypatch.setattr(
+        group_schedule, "worker_port_snapshots", AsyncMock(return_value=snapshots)
+    )
+
+    async def fake_path_exists(self, worker, path):
+        return SimpleNamespace(exists=(worker.id == fleet[0].id))
+
+    monkeypatch.setattr(WorkerFilesystemClient, "__init__", lambda self: None)
+    monkeypatch.setattr(WorkerFilesystemClient, "close", AsyncMock())
+    monkeypatch.setattr(WorkerFilesystemClient, "path_exists", fake_path_exists)
+    monkeypatch.setattr(
+        WorkerFilesystemClient,
+        "read_model_config",
+        AsyncMock(return_value={**vars(LLAMA_31_8B), "model_type": "llama"}),
+    )
+    monkeypatch.setattr(
+        WorkerFilesystemClient,
+        "get_model_weight_size",
+        AsyncMock(return_value=16 * GIB),
+    )
+    monkeypatch.setattr(
+        WorkerFilesystemClient, "read_safetensors_tensors", AsyncMock(return_value={})
+    )
+
+    with reuse_path_checks():
+        placed, _ = await _place(config, model, fleet)
+        diagnostics = cached_path_diagnostics(fleet)
+
+    assert placed is None
+    assert any(fleet[1].name in msg for msg in diagnostics)
+    assert not any(fleet[0].name in msg for msg in diagnostics)
+
+
+@pytest.mark.asyncio
+async def test_group_capacity_memoizes_worker_offers_across_layers_and_roles(
+    monkeypatch, config
+):
+    from gpustack.policies.candidate_selectors.vllm_resource_fit_selector import (
+        VLLMResourceFitSelector,
+    )
+
+    model = _pd_model(1, 1, router=0, params=["--tensor-parallel-size=8"])
+    fleet = _fleet("H100x8", 2)
+    selector_calls = []
+    real_select = VLLMResourceFitSelector.select_candidates
+
+    async def spy_select(self, workers):
+        selector_calls.append(([w.id for w in workers], len(self._model_instances)))
+        return await real_select(self, workers)
+
+    monkeypatch.setattr(VLLMResourceFitSelector, "select_candidates", spy_select)
+
+    placed, messages = await _place(config, model, fleet)
+
+    assert messages == []
+    assert placed == {
+        "prefill": [(23, list(range(8)))],
+        "decode": [(22, list(range(8)))],
+    }
+    # Untouched workers are probed once during sizing, then reused across
+    # NODE_LAYER, cluster root, and the identical-projection decode role;
+    # only the placed worker is re-probed when already occupied, plus 2 commit
+    # calls = 6 total selector passes.
+    assert len(selector_calls) == 6
+    assert selector_calls[:2] == [([22], 0), ([23], 0)]
+
+
+@pytest.mark.asyncio
+async def test_group_capacity_does_not_share_offers_across_different_role_overrides(
+    config,
+):
+    model = Model(
+        name="pd",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="meta-llama/Llama-3.1-8B-Instruct",
+        backend=BackendEnum.VLLM.value,
+        roles=[
+            RoleSpec(
+                name="prefill",
+                replicas=2,
+                backend_parameters=["--gpu-memory-utilization=0.9"],
+            ),
+            RoleSpec(
+                name="decode",
+                replicas=2,
+                backend_parameters=["--gpu-memory-utilization=0.45"],
+            ),
+        ],
+    )
+    model.id = 1
+    model.cluster_id = 1
+    fleet = _fleet("A100x2", 1, cards=1)
+
+    backend_session, weight_size = _offline()
+    with backend_session, weight_size:
+        capacity = GroupCapacity(
+            config, model, fleet, [], [], resource_view=ResourceView([])
+        )
+        prefill_slots = await capacity("prefill", [fleet[0].id], [])
+        decode_slots = await capacity("decode", [fleet[0].id], [])
+
+    assert prefill_slots == {fleet[0].id: 1}
+    assert decode_slots == {fleet[0].id: 2}
+
+
+@pytest.mark.asyncio
+async def test_group_capacity_reprobes_when_cached_offer_hit_lower_limit(
+    monkeypatch, config
+):
+    from gpustack.policies.candidate_selectors.vllm_resource_fit_selector import (
+        VLLMResourceFitSelector,
+    )
+
+    model = _pd_model(2, 1, router=0, params=["--gpu-memory-utilization=0.9"])
+    fleet = _fleet("A100x2", 1)
+    selector_calls = 0
+    real_select = VLLMResourceFitSelector.select_candidates
+
+    async def spy_select(self, workers):
+        nonlocal selector_calls
+        selector_calls += 1
+        return await real_select(self, workers)
+
+    monkeypatch.setattr(VLLMResourceFitSelector, "select_candidates", spy_select)
+
+    backend_session, weight_size = _offline()
+    with backend_session, weight_size:
+        capacity = GroupCapacity(
+            config, model, fleet, [], [], resource_view=ResourceView([])
+        )
+        decode_slots = await capacity("decode", [fleet[0].id], [])
+        prefill_slots = await capacity("prefill", [fleet[0].id], [])
+        repeat_decode = await capacity("decode", [fleet[0].id], [])
+
+    assert decode_slots == {fleet[0].id: 1}
+    assert prefill_slots == {fleet[0].id: 2}
+    assert repeat_decode == {fleet[0].id: 1}
+    # 1 pass for decode (cap=1), 2 passes for prefill (limit=2 fits both), 0 for repeat decode.
+    assert selector_calls == 3
+
+
+@pytest.mark.asyncio
+async def test_group_placement_quiets_selector_info_logs_and_preserves_refusals(
+    caplog, config
+):
+    import logging
+    from gpustack.policies.event_recorder.recorder import (
+        EventCollector,
+        EventLevelEnum,
+    )
+
+    caplog.set_level(logging.INFO)
+    fleet = _fleet("H100x8", 2)
+
+    caplog.clear()
+    placed, messages = await _place(
+        config, _pd_model(1, 1, router=0, params=["--tensor-parallel-size=8"]), fleet
+    )
+    assert messages == []
+    assert placed is not None
+    selector_info = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.INFO
+        and r.name.startswith("gpustack.policies.candidate_selectors")
+    ]
+    summary_info = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.INFO
+        and r.name == "gpustack.scheduler.group_capacity"
+        and "Calculated resource claim for model" in r.getMessage()
+    ]
+    assert selector_info == []
+    assert len(summary_info) == 2
+
+    caplog.clear()
+    refused, refusal_messages = await _place(
+        config, _pd_model(2, 2, router=0, params=["--tensor-parallel-size=8"]), fleet
+    )
+    assert refused is None
+    assert any("requires approximately" in m for m in refusal_messages)
+
+    caplog.clear()
+    direct_logger = logging.getLogger("gpustack.test.direct_selector")
+    collector = EventCollector(_pd_model(1, 1, router=0), event_logger=direct_logger)
+    collector.add(EventLevelEnum.INFO, "direct_msg", "direct event")
+    assert any(
+        r.levelno == logging.INFO
+        and r.name == "gpustack.test.direct_selector"
+        and "direct event" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 @pytest.mark.asyncio
@@ -720,8 +1090,8 @@ async def test_e_a_worker_reporting_no_memory_is_unknown_not_zero(config):
     fleet = _fleet("A100x2", 2, ram=[0, 185695764480])
     model = _pd_model(2, 2)
 
-    pretrained, backend_session, weight_size = _offline()
-    with pretrained, backend_session, weight_size:
+    backend_session, weight_size = _offline()
+    with backend_session, weight_size:
         capacity = GroupCapacity(
             config, model, fleet, [], [], resource_view=ResourceView([])
         )
@@ -988,3 +1358,299 @@ async def test_g_the_tree_is_built_over_one_cluster_not_the_whole_fleet(config):
         "The group needs 4 placements and the cluster has room for 2."
     )
     assert "could not be measured" not in messages[0]
+
+
+@pytest.mark.asyncio
+async def test_group_capacity_caches_unavailable_zero_slot_worker(config):
+    """A persistently unavailable worker (slots=0) is probed once across retries."""
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.scheduler.group_capacity import GroupCapacity
+    from gpustack.scheduler.offer_slot import OfferSlot
+
+    worker = _fleet("H100x8", 1)[0]
+    model = _pd_model(1, 1)
+    cap = GroupCapacity(
+        config,
+        model,
+        [worker],
+        [],
+        resource_view=ResourceView([]),
+    )
+    await cap._eligible_for("prefill")
+    projected = cap._projected["prefill"]
+
+    calls = 0
+
+    async def fake_count(*_a, **_kw):
+        nonlocal calls
+        calls += 1
+        return OfferSlot(
+            worker_id=worker.id,
+            slots=0,
+            placements=[],
+            unavailable="probe error",
+            notes=["probe failed"],
+        )
+
+    cap._count_offer_slots = fake_count
+
+    first = await cap._worker_offer(
+        "prefill", projected, worker, [], limit=2, worker_placed_key=()
+    )
+    second = await cap._worker_offer(
+        "prefill", projected, worker, [], limit=1, worker_placed_key=()
+    )
+
+    assert calls == 1
+    assert first.unavailable == "probe error"
+    assert second.unavailable == "probe error"
+    assert first is not second
+    assert second.notes == ["probe failed"]
+
+
+@pytest.mark.asyncio
+async def test_group_capacity_marks_partial_unavailable_offer_as_incomplete_and_retries(
+    config,
+):
+    """A partial unavailable offer during sizing marks the worker incomplete and retries."""
+    from gpustack.policies.base import ModelInstanceScheduleCandidate
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.scheduler.group_capacity import GroupCapacity, role_demands
+    from gpustack.scheduler.group_solver import (
+        GatherRequest,
+        GroupPlacement,
+        RoleDemand,
+        solve_group_placement,
+    )
+    from gpustack.scheduler.offer_slot import OfferSlot
+    from gpustack.topology.tree import TopologyLayerSpec, build_topology, layer_names
+
+    w1, w2 = _fleet("H100x8", 2)
+    w1.labels = {"rack": "rack-a"}
+    w2.labels = {"rack": "rack-b"}
+    model = _pd_model(2, 1, router=0)
+    specs = [TopologyLayerSpec(layer="rack", label_keys=["rack"])]
+    root = build_topology(specs, [w1, w2])
+    scopes = layer_names(specs)
+
+    def _cand(worker, gpu_idx):
+        return ModelInstanceScheduleCandidate(
+            worker=worker,
+            gpu_indexes=[gpu_idx],
+            gpu_type="cuda",
+            overcommit=False,
+            computed_resource_claim=SimpleNamespace(vram={gpu_idx: 20 * GIB}, ram=GIB),
+        )
+
+    def _make_capacity():
+        probes = {w1.id: 0, w2.id: 0}
+        cap = GroupCapacity(
+            config,
+            model,
+            [w1, w2],
+            [],
+            resource_view=ResourceView([]),
+        )
+        real_worker_offer = cap._worker_offer
+        current_role = {}
+
+        async def tracked_worker_offer(
+            role, projected, worker, instances, limit, worker_placed_key
+        ):
+            current_role[worker.id] = role
+            return await real_worker_offer(
+                role, projected, worker, instances, limit, worker_placed_key
+            )
+
+        async def stub_count(projected, workers, instances, limit):
+            worker = workers[0]
+            if current_role[worker.id] == "prefill":
+                probes[worker.id] += 1
+                if worker.id == w1.id and probes[w1.id] == 1:
+                    return OfferSlot(
+                        worker_id=w1.id,
+                        slots=1,
+                        placements=[_cand(w1, 0)],
+                        unavailable="transient probe error",
+                    )
+                return OfferSlot(
+                    worker_id=worker.id,
+                    slots=min(limit, 2),
+                    placements=[_cand(worker, i) for i in range(min(limit, 2))],
+                )
+            if worker.id == w1.id:
+                return OfferSlot(worker_id=w1.id, slots=1, placements=[_cand(w1, 7)])
+            return OfferSlot(worker_id=w2.id, slots=0, placements=[])
+
+        cap._worker_offer = tracked_worker_offer
+        cap._count_offer_slots = stub_count
+        return cap, probes
+
+    sizing_cap, _ = _make_capacity()
+    solve_cap, solve_probes = _make_capacity()
+    demands = [RoleDemand(**d) for d in role_demands(model)]
+    with _offline()[0]:
+        sizing = await sizing_cap.sizing("prefill", [w1.id, w2.id])
+        assert sizing == {w1.id: 1, w2.id: 2}
+        assert sizing_cap.incomplete_workers("prefill") == {w1.id}
+
+        placement = await solve_group_placement(
+            root,
+            demands,
+            solve_cap,
+            scopes,
+            GatherRequest(layer="rack", must=True),
+        )
+
+    assert isinstance(placement, GroupPlacement)
+    assert placement.domain == f"rack-a / {w1.name}"
+    assert placement.assignments == {"prefill": [w1.id, w1.id], "decode": [w1.id]}
+    assert solve_probes[w1.id] == 2
+    assert solve_cap.incomplete_workers("prefill") == set()
+
+
+@pytest.mark.asyncio
+async def test_group_capacity_offer_cache_distinguishes_subordinate_gpu_type(config):
+    """Offer cache keys include effective subordinate gpu_type on mixed-type Workers."""
+    from gpustack.policies.base import ModelInstanceScheduleCandidate
+    from gpustack.schemas.models import (
+        ComputedResourceClaim,
+        DistributedServers,
+        ModelInstanceSubordinateWorker,
+    )
+    from gpustack.schemas.workers import GPUDeviceStatus, MemoryInfo, SystemReserved
+    from gpustack.scheduler.group_capacity import _placed_by_worker
+    from gpustack.scheduler.offer_slot import OfferSlot
+
+    worker = _fleet("H100x8", 1)[0]
+    worker.system_reserved = SystemReserved(ram=0, vram=0)
+    cuda_dev = worker.status.gpu_devices[0].model_copy(
+        update={
+            "index": 0,
+            "type": "cuda",
+            "vendor": "NVIDIA",
+            "memory": MemoryInfo(total=80 * GIB),
+        }
+    )
+    rocm_dev = GPUDeviceStatus(
+        index=0,
+        name="AMD Instinct MI300X",
+        vendor="AMD",
+        type="rocm",
+        memory=MemoryInfo(total=80 * GIB),
+    )
+    worker.status.gpu_devices = [cuda_dev, rocm_dev]
+
+    def _sub_stand_in(entry_gpu_type: Optional[str], sub_gpu_type: Optional[str]):
+        return SimpleNamespace(
+            worker_id=999,
+            gpu_type=entry_gpu_type,
+            gpu_indexes=None,
+            computed_resource_claim=None,
+            distributed_servers=DistributedServers(
+                subordinate_workers=[
+                    ModelInstanceSubordinateWorker(
+                        worker_id=worker.id,
+                        gpu_type=sub_gpu_type,
+                        gpu_indexes=[0],
+                        computed_resource_claim=ComputedResourceClaim(
+                            vram={0: 70 * GIB}
+                        ),
+                    )
+                ]
+            ),
+        )
+
+    cuda_sub = _sub_stand_in(None, "cuda")
+    rocm_sub = _sub_stand_in(None, "rocm")
+    inherited_cuda_sub = _sub_stand_in("cuda", None)
+    inherited_rocm_sub = _sub_stand_in("rocm", None)
+
+    assert _placed_by_worker([cuda_sub])[worker.id] != (
+        _placed_by_worker([rocm_sub])[worker.id]
+    )
+    assert _placed_by_worker([inherited_cuda_sub])[worker.id] != (
+        _placed_by_worker([inherited_rocm_sub])[worker.id]
+    )
+    assert (
+        _placed_by_worker([cuda_sub])[worker.id]
+        == _placed_by_worker([inherited_cuda_sub])[worker.id]
+    )
+
+    model = _pd_model(1, 1)
+    cap = GroupCapacity(
+        config,
+        model,
+        [worker],
+        [],
+        resource_view=ResourceView([]),
+    )
+    calls = 0
+
+    async def fake_count(projected, workers, instances, limit):
+        nonlocal calls
+        calls += 1
+        target = workers[0]
+        free_cuda = ResourceView(instances).allocatable(target, "cuda").vram.get(0, 0)
+        slots = 1 if free_cuda >= 50 * GIB else 0
+        placements = (
+            [
+                ModelInstanceScheduleCandidate(
+                    worker=target,
+                    gpu_indexes=[0],
+                    gpu_type="cuda",
+                    overcommit=False,
+                    computed_resource_claim=ComputedResourceClaim(vram={0: 50 * GIB}),
+                )
+            ]
+            if slots
+            else []
+        )
+        return OfferSlot(worker_id=target.id, slots=slots, placements=placements)
+
+    cap._count_offer_slots = fake_count
+
+    with _offline()[0]:
+        assert (await cap("prefill", [worker.id], already_placed=[cuda_sub])) == {
+            worker.id: 0
+        }
+        assert (await cap("prefill", [worker.id], already_placed=[rocm_sub])) == {
+            worker.id: 1
+        }
+        assert calls == 2
+
+        assert (await cap("prefill", [worker.id], already_placed=[rocm_sub])) == {
+            worker.id: 1
+        }
+        assert calls == 2
+
+        assert (
+            await cap("prefill", [worker.id], already_placed=[inherited_cuda_sub])
+        ) == {worker.id: 0}
+        assert calls == 2
+
+        assert (
+            await cap("prefill", [worker.id], already_placed=[inherited_rocm_sub])
+        ) == {worker.id: 1}
+        assert calls == 2
+
+        inherited_rocm_larger = _sub_stand_in("rocm", None)
+        inherited_rocm_larger.distributed_servers.subordinate_workers[
+            0
+        ].computed_resource_claim = ComputedResourceClaim(vram={0: 65 * GIB})
+        inherited_cuda_larger = _sub_stand_in("cuda", None)
+        inherited_cuda_larger.distributed_servers.subordinate_workers[
+            0
+        ].computed_resource_claim = ComputedResourceClaim(vram={0: 65 * GIB})
+        assert (
+            await cap("prefill", [worker.id], already_placed=[inherited_cuda_larger])
+        ) == {worker.id: 0}
+        assert (
+            await cap("prefill", [worker.id], already_placed=[inherited_rocm_larger])
+        ) == {worker.id: 1}
+        assert calls == 4
+
+        assert (
+            await cap("prefill", [worker.id], already_placed=[inherited_rocm_larger])
+        ) == {worker.id: 1}
+        assert calls == 4

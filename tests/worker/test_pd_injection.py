@@ -522,7 +522,7 @@ def _backend(model, instance, *, server_class=None):
     backend._model_path = "/models/llm"
     backend.inference_backend = None
     backend._get_selected_gpu_devices = lambda: []
-    backend._resolve_image = lambda backend_name=None: (
+    backend._resolve_image = lambda **kwargs: (
         "gpustack/runner:cuda12.8-vllm0.20.0",
         None,
     )
@@ -778,11 +778,23 @@ def test_a_role_that_writes_its_own_connector_keeps_it(caplog):
     assert KV_TRANSFER_CONFIG_FLAG in caplog.text
 
 
-def test_bound_nixl_connector_edits_render_once_with_the_recipe_context():
+@pytest.fixture(params=["vLLM", "vendor-custom"])
+def vllm_definition(request):
+    from gpustack.schemas.inference_backend import InferenceBackend
+
+    return InferenceBackend(
+        backend_name=request.param,
+        backend_family="vLLM" if request.param != "vLLM" else None,
+    )
+
+
+def test_bound_nixl_connector_edits_render_once_with_the_recipe_context(
+    vllm_definition,
+):
     from gpustack.server.pd.mode_catalog import get_pd_mode
 
     model = _model(
-        backend="vLLM",
+        backend=vllm_definition.backend_name,
         backend_parameters=[
             KV_TRANSFER_CONFIG_FLAG,
             '{"kv_connector":"NixlConnector","kv_role":"kv_producer",'
@@ -793,6 +805,8 @@ def test_bound_nixl_connector_edits_render_once_with_the_recipe_context():
     )
     model._frozen_pd_mode = get_pd_mode("vllm-nixl")
     backend = _backend(model, _instance())
+    backend.inference_backend = vllm_definition
+    backend._backend_family = vllm_definition.backend_family
 
     argv = backend._flatten_backend_param()
     assert argv.count(KV_TRANSFER_CONFIG_FLAG) == 1
@@ -808,7 +822,7 @@ def test_bound_nixl_connector_edits_render_once_with_the_recipe_context():
 @pytest.mark.parametrize(
     ("role", "kv_role"), [("prefill", "kv_producer"), ("decode", "kv_consumer")]
 )
-def test_bound_ascend_connector_edits_keep_json_types(role, kv_role):
+def test_bound_ascend_connector_edits_keep_json_types(vllm_definition, role, kv_role):
     from gpustack.server.pd.mode_catalog import get_pd_mode
     from gpustack.worker.backends.vllm import VLLMServer
 
@@ -833,7 +847,7 @@ def test_bound_ascend_connector_edits_keep_json_types(role, kv_role):
     }
     model = _model(
         mode=PDModeEnum.VLLM_ASCEND_MOONCAKE,
-        backend="vLLM",
+        backend=vllm_definition.backend_name,
         backend_parameters=["--tp=1", KV_TRANSFER_CONFIG_FLAG, json.dumps(descriptor)],
     )
     model.name = "001"
@@ -842,7 +856,10 @@ def test_bound_ascend_connector_edits_keep_json_types(role, kv_role):
         role, named_ports={"kv_port": PortBand(base=5600, count=1)}, gpu_indexes=[0]
     )
     instance.model_name = model.name
-    argv = _backend(model, instance, server_class=VLLMServer)._flatten_backend_param()
+    backend = _backend(model, instance, server_class=VLLMServer)
+    backend.inference_backend = vllm_definition
+    backend._backend_family = vllm_definition.backend_family
+    argv = backend._flatten_backend_param()
     assert argv.count(KV_TRANSFER_CONFIG_FLAG) == 1
     assert json.loads(argv[argv.index(KV_TRANSFER_CONFIG_FLAG) + 1]) == {
         **descriptor,
@@ -1249,8 +1266,10 @@ def test_host_files_generate_read_only_kubernetes_file_volumes(monkeypatch, mirr
     pod_container = k8s.V1Container(name="engine")
     pod = k8s.V1Pod(spec=k8s.V1PodSpec(containers=[pod_container]))
     plan = WorkloadPlan(name="test", containers=[container])
-    KubernetesDeployer._append_pod_volumes(pod, plan, {})
-    KubernetesDeployer._append_container_volume_mounts(pod_container, container, 0, {})
+    volume_name_mappings = KubernetesDeployer._append_pod_volumes(pod, plan, {})
+    KubernetesDeployer._append_container_volume_mounts(
+        pod_container, container, 0, {}, *volume_name_mappings
+    )
 
     volume = next(v for v in pod.spec.volumes if v.host_path.path == "/etc/hccn.conf")
     mount = next(m for m in pod_container.volume_mounts if m.name == volume.name)
@@ -2109,6 +2128,29 @@ def test_epd_prefills_hybrid_nixl_state_layout(
     assert env.get(key) == expected
 
 
+@pytest.mark.parametrize("version", ["nightly", "1.0.0"])
+def test_epd_nixl_layout_ignores_vendor_version_keys(epd_execution_model, version):
+    from gpustack.schemas.models import find_role
+    from gpustack.worker.backends.vllm import VLLMServer
+
+    epd_execution_model.backend_version = "0.33.0"
+    role = find_role(epd_execution_model, "prefill")
+    role.backend = "vendor-custom"
+    role.backend_version = version
+    worker = _backend(
+        epd_execution_model, _instance("prefill"), server_class=VLLMServer
+    )
+    worker._get_pretrained_config = Mock(
+        return_value={"layer_types": ["full_attention", "linear_attention"]}
+    )
+    env = {}
+    worker._set_epd_nixl_conv_state_layout(
+        env, [KV_TRANSFER_CONFIG_FLAG, '{"kv_connector":"NixlConnector"}']
+    )
+
+    assert "VLLM_SSM_CONV_STATE_LAYOUT" not in env
+
+
 def test_mooncake_epd_preserves_the_per_rank_bootstrap_band():
     from gpustack.server.pd.mode_catalog import load_pd_mode_catalog
     from gpustack.worker.pd_injection import band_specs_for
@@ -2244,6 +2286,42 @@ def test_epd_engine_command_keeps_user_parallelism(
         )
         for arg in injected
     )
+
+
+@pytest.mark.parametrize(
+    "response_role,command_flags,parameters,expected_tp",
+    [
+        ("user's assistant", "", [], 2),
+        ("assistant --tp=1", "", [], 2),
+        ("assistant", " --tp=1", [], 1),
+        ("assistant", "", ["--tp 1"], 1),
+    ],
+)
+def test_epd_parallelism_respects_rendered_command_tokens(
+    epd_execution_model, response_role, command_flags, parameters, expected_tp
+):
+    from gpustack.utils.command import find_int_parameter
+    from gpustack.worker.backends.vllm import VLLMServer
+
+    encoder = next(role for role in epd_execution_model.roles if role.name == "encoder")
+    encoder.run_command = (
+        "{{model_path}} " + f'--response-role="{response_role}"{command_flags}'
+    )
+    encoder.backend_parameters = parameters
+    instance = _instance("encoder", gpu_indexes=[0, 1])
+    backend = _backend(epd_execution_model, instance, server_class=VLLMServer)
+    backend._derive_max_model_len = lambda: None
+    backend._engine_inference_backend = lambda _: None
+
+    args, _ = backend._build_command_args(
+        port=40000, is_distributed=False, entrypoint=["vllm", "serve"]
+    )
+
+    assert f"--response-role={response_role}" in args
+    tp_flags = {"--tp", "--tensor-parallel-size"}
+    assert sum(arg.partition("=")[0] in tp_flags for arg in args) == 1
+    tp = find_int_parameter(args, ["tp", "tensor-parallel-size"], tokenized=True)
+    assert tp == expected_tp
 
 
 @pytest.mark.parametrize(

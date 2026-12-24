@@ -4,7 +4,7 @@ from fastapi import APIRouter, Query
 from sqlmodel import desc, distinct, select, func, col, and_, or_
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.schemas.common import ItemList
+from gpustack.schemas.common import DatabaseId, ItemList
 from gpustack.schemas.dashboard import (
     CurrentSystemLoad,
     HistorySystemLoad,
@@ -60,7 +60,7 @@ def _resolve_dashboard_scope(ctx: TenantContext) -> Optional[int]:
 async def dashboard(
     session: SessionDep,
     ctx: TenantContextDep,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
 ):
     # Cluster visibility grants infrastructure statistics. Model activity
     # requires dashboard permissions and is scoped to the caller's tenant.
@@ -710,11 +710,11 @@ async def usage(
     end_date: Optional[date] = Query(
         None, description="End date for the usage data (YYYY-MM-DD). Defaults to today."
     ),
-    model_ids: Optional[List[int]] = Query(
+    model_ids: Optional[List[DatabaseId]] = Query(
         None,
         description="Filter by model IDs. Defaults to all models.",
     ),
-    user_ids: Optional[List[int]] = Query(
+    user_ids: Optional[List[DatabaseId]] = Query(
         None, description="Filter by user IDs. Defaults to all users."
     ),
     provider_model_names: Optional[List[str]] = Query(
@@ -754,11 +754,11 @@ async def usage_stats(
     end_date: Optional[date] = Query(
         None, description="End date for the usage data (YYYY-MM-DD). Defaults to today."
     ),
-    model_ids: Optional[List[int]] = Query(
+    model_ids: Optional[List[DatabaseId]] = Query(
         None,
         description="Filter by model IDs. Defaults to all models.",
     ),
-    user_ids: Optional[List[int]] = Query(
+    user_ids: Optional[List[DatabaseId]] = Query(
         None, description="Filter by user IDs. Defaults to all users."
     ),
     provider_model_names: Optional[List[str]] = Query(

@@ -14,13 +14,16 @@ from gpustack.schemas.models import (
 )
 from gpustack.utils.context_length import (
     DEFAULT_MAX_CONTEXT_LENGTH,
+    DEFAULT_SPEECH_TO_TEXT_MAX_CONTEXT_LENGTH,
     FALLBACK_CONTEXT_LENGTH,
+    default_context_length_cap,
     estimate_available_kv_bytes_per_gpu,
     estimate_request_kv_cache_bytes_per_gpu,
     estimate_weight_bytes_from_vram_claim,
     has_explicit_context_length,
     is_context_length_applicable,
     recommend_context_length,
+    resolve_candidate_parallelism,
     resolve_kv_cache_dtype_from_parameters,
 )
 from gpustack.utils.model_config import safe_pretrained_config_from_dict
@@ -59,6 +62,27 @@ def _candidate(vram_per_gpu: list[int], estimated_vram_claim: int):
             BackendEnum.VLLM,
             BackendEnum.VLLM,
             [CategoryEnum.SPEECH_TO_TEXT],
+            None,
+            True,
+        ),
+        (
+            BackendEnum.VLLM,
+            BackendEnum.VLLM,
+            [CategoryEnum.SPEECH_TO_TEXT],
+            ["--omni"],
+            False,
+        ),
+        (
+            BackendEnum.SGLANG,
+            BackendEnum.SGLANG,
+            [CategoryEnum.SPEECH_TO_TEXT],
+            None,
+            False,
+        ),
+        (
+            BackendEnum.VLLM,
+            BackendEnum.VLLM,
+            [CategoryEnum.TEXT_TO_SPEECH],
             None,
             False,
         ),
@@ -745,7 +769,7 @@ def test_kv_cache_mimo_hybrid_layer_pattern_and_deepseek_v41_conservative_fallba
     # DeepSeek-V4.1-Flash: bare sliding_window=128 without layer_types or
     # use_sliding_window=True falls back conservatively to full attention.
     ds_cfg = safe_pretrained_config_from_dict(
-        json.loads((fixtures_dir / "DeepSeek-V4.1-Flash-1017.json").read_text())
+        json.loads((fixtures_dir / "DeepSeek-V4.1-Flash-1214.json").read_text())
     )
     ds_kv = estimate_request_kv_cache_bytes_per_gpu(ds_cfg, seq_len)
     assert ds_kv == 10 * GIB
@@ -1197,6 +1221,39 @@ def test_hybrid_disable_flags_follow_last_wins_semantics():
         estimate_request_kv_cache_bytes_per_gpu(
             hybrid,
             seq_len,
+            backend_family=BackendEnum.VLLM,
+            backend_parameters=["--response-role=a --disable-hybrid-kv-cache-manager"],
+            tokenized=True,
+        )
+        == swa_kv
+    )
+    # A separate value remains one token even if it contains a flag name.
+    assert (
+        estimate_request_kv_cache_bytes_per_gpu(
+            hybrid,
+            seq_len,
+            backend_family=BackendEnum.VLLM,
+            backend_parameters=[
+                "--response-role",
+                "a --disable-hybrid-kv-cache-manager",
+            ],
+        )
+        == swa_kv
+    )
+    # A line continuation within a packed parameter introduces a real flag.
+    assert (
+        estimate_request_kv_cache_bytes_per_gpu(
+            hybrid,
+            seq_len,
+            backend_family=BackendEnum.VLLM,
+            backend_parameters=["--tp 2 \\\n--disable-hybrid-kv-cache-manager"],
+        )
+        == full_kv
+    )
+    assert (
+        estimate_request_kv_cache_bytes_per_gpu(
+            hybrid,
+            seq_len,
             backend_family=BackendEnum.SGLANG,
             backend_parameters=[
                 "--disable-hybrid-swa-memory=true",
@@ -1294,6 +1351,17 @@ def test_is_context_length_applicable_detects_omni_in_run_command():
         run_command="vllm serve {{model_path}} --omni",
     )
     assert is_context_length_applicable(omni_with_categories, BackendEnum.VLLM) is False
+
+
+def test_context_applicability_splits_only_stored_parameters():
+    model = SimpleNamespace(
+        categories=None,
+        run_command='{{model_path}} --response-role="a --config demo"',
+        backend_parameters=None,
+    )
+    assert is_context_length_applicable(model, BackendEnum.VLLM)
+    model.backend_parameters = ["--config /etc/vllm.yaml"]
+    assert not is_context_length_applicable(model, BackendEnum.VLLM)
 
 
 def test_vllm_kv_cache_memory_bytes_caps_available_kv_budget():
@@ -1572,3 +1640,106 @@ def test_vllm_managed_lb_and_executor_params_match_worker_parallelism():
     )
     assert (tp_exec, pp_exec) == (1, 1)
     assert abs(avail_exec - expected_full_weight) < 1024
+
+
+@pytest.mark.parametrize(
+    "executor_params,expected_pp",
+    [(None, 1), (["--distributed-executor-backend ray"], 2)],
+)
+def test_executor_selection_keeps_rendered_values_intact(executor_params, expected_pp):
+    tp, pp, _ = resolve_candidate_parallelism(
+        ["--response-role=a --distributed-executor-backend=ray"],
+        BackendEnum.VLLM,
+        num_gpus=2,
+        per_node_gpus=[1, 1],
+        backend=BackendEnum.VLLM,
+        image_name="vllm/vllm-openai:v0.18.0",
+        executor_parameters=executor_params,
+        tokenized=True,
+    )
+    assert (tp, pp) == (1, expected_pp)
+
+
+@pytest.mark.parametrize(
+    "categories,expected_cap",
+    [
+        ([CategoryEnum.SPEECH_TO_TEXT], DEFAULT_SPEECH_TO_TEXT_MAX_CONTEXT_LENGTH),
+        ([CategoryEnum.LLM], DEFAULT_MAX_CONTEXT_LENGTH),
+        ([CategoryEnum.LLM, CategoryEnum.SPEECH_TO_TEXT], DEFAULT_MAX_CONTEXT_LENGTH),
+        ([], DEFAULT_MAX_CONTEXT_LENGTH),
+    ],
+)
+def test_default_context_length_cap(categories, expected_cap):
+    model = Model(
+        name="m",
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id="org/m",
+        backend=BackendEnum.VLLM,
+        categories=categories,
+    )
+    assert default_context_length_cap(model) == expected_cap
+
+
+def test_speech_to_text_weight_inversion_and_qwen3_asr_recommendation():
+    """Non-LLM VRAM claims invert 512 MiB overhead and cap Qwen3-ASR at 8K."""
+    fixture = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "model_configs"
+        / "catalog"
+        / "Qwen3-ASR-1.7B.json"
+    )
+    cfg = safe_pretrained_config_from_dict(json.loads(fixture.read_text()))
+
+    # Qwen3-ASR-1.7B: ~4.375 GiB weights * 1.2 + 512 MiB = 5.75 GiB claim.
+    weight_bytes = int(4.375 * GIB)
+    vram_claim = int(weight_bytes * 1.2) + 512 * 1024**2
+    cand_16g = _candidate([int(16 * GIB * 0.9)], estimated_vram_claim=vram_claim)
+    avail_16g, tp, pp = estimate_available_kv_bytes_per_gpu(
+        cand_16g, [], BackendEnum.VLLM, is_llm=False
+    )
+    expected_avail = int(16 * GIB * 0.9) - int(weight_bytes * 1.05 + 2 * GIB)
+    assert (tp, pp) == (1, 1)
+    assert abs(avail_16g - expected_avail) < 1024
+    assert (
+        recommend_context_length(
+            cfg,
+            available_kv_bytes_per_gpu=avail_16g,
+            cap=DEFAULT_SPEECH_TO_TEXT_MAX_CONTEXT_LENGTH,
+            backend_family=BackendEnum.VLLM,
+        )
+        == 8192
+    )
+
+    cand_8g = _candidate([int(8 * GIB * 0.9)], estimated_vram_claim=vram_claim)
+    avail_8g, _, _ = estimate_available_kv_bytes_per_gpu(
+        cand_8g, [], BackendEnum.VLLM, is_llm=False
+    )
+    assert (
+        recommend_context_length(
+            cfg,
+            available_kv_bytes_per_gpu=avail_8g,
+            cap=DEFAULT_SPEECH_TO_TEXT_MAX_CONTEXT_LENGTH,
+            backend_family=BackendEnum.VLLM,
+        )
+        == 4096
+    )
+
+    # Whisper models have native max_target_positions <= 8192 and need no override.
+    whisper_cfg = _cfg(
+        num_hidden_layers=32,
+        num_attention_heads=20,
+        num_key_value_heads=20,
+        head_dim=64,
+        max_target_positions=448,
+        torch_dtype="float16",
+    )
+    assert (
+        recommend_context_length(
+            whisper_cfg,
+            available_kv_bytes_per_gpu=avail_16g,
+            cap=DEFAULT_SPEECH_TO_TEXT_MAX_CONTEXT_LENGTH,
+            backend_family=BackendEnum.VLLM,
+        )
+        is None
+    )

@@ -18,6 +18,7 @@ from gpustack.policies.candidate_selectors.instance_type_whole_card_selector imp
 from gpustack.policies.base import Allocated
 from gpustack.policies.resource_view import ResourceView
 from gpustack.schemas.models import (
+    BackendEnum,
     ComputedResourceClaim,
     Model,
     SourceEnum,
@@ -246,6 +247,40 @@ def test_gpu_grouping_uses_shared_memory_after_reservations(ram_claim, expected_
         assert groups[0][0].allocatable_vram == 45
 
 
+@pytest.mark.parametrize(
+    "devices,gpu_type,rocm_vram,expected",
+    [
+        ([(0, "cuda", 80)], None, 0, {0: 60}),
+        ([(1, "cuda", 80)], None, 0, {1: 60}),
+        ([(0, "cuda", 80), (1, "cuda", 80)], None, 0, {0: 60, 1: 60}),
+        ([(0, "rocm", 80), (1, "cuda", 80)], "cuda", 0, {1: 60}),
+        # VRAM committed on a GPU of any type comes out of the shared memory.
+        ([(0, "rocm", 80), (1, "cuda", 80)], "cuda", 20, {1: 40}),
+        ([(0, "rocm", 80), (1, "cuda", 80)], None, 20, {0: 40, 1: 40}),
+        # Per-GPU capacity still counts only claims of the requested type.
+        ([(0, "rocm", 30), (0, "cuda", 30)], "cuda", 20, {0: 30}),
+    ],
+)
+def test_unified_memory_caps_every_reported_gpu(devices, gpu_type, rocm_vram, expected):
+    worker = _worker()
+    worker.status = WorkerStatus(
+        memory=MemoryInfo(total=100, is_unified_memory=True),
+        gpu_devices=[
+            {"index": index, "type": type_, "memory": {"total": total}}
+            for index, type_, total in devices
+        ],
+    )
+    rocm = _instance(1, ram=0, vram=rocm_vram)
+    rocm.gpu_type = "rocm"
+    resources = ResourceView(
+        [rocm] if rocm_vram else [], {1: Allocated(ram=30, vram={})}
+    )
+
+    allocatable = resources.allocatable(worker, gpu_type)
+    assert allocatable.vram == expected
+    assert allocatable.ram == 60 - rocm_vram
+
+
 def test_scheduling_policies_require_an_explicit_resource_view():
     from gpustack.scheduler.scheduler import build_candidate_selector
     from gpustack.policies.scorers.placement_scorer import PlacementScorer
@@ -282,14 +317,24 @@ def test_every_backend_uses_reservations_from_its_constructor(selector_type):
 
 
 @pytest.mark.parametrize("worker_id", [1, 2])
-def test_distributed_deployment_limit_uses_model_bindings(worker_id):
-    from gpustack.schemas.models import BackendEnum
-
+@pytest.mark.parametrize(
+    "backend,existing_backend",
+    [
+        (BackendEnum.VLLM, BackendEnum.VLLM),
+        (None, BackendEnum.VLLM),
+        (BackendEnum.VLLM, ""),
+        ("", None),
+    ],
+)
+def test_distributed_deployment_limit_uses_model_bindings(
+    worker_id, backend, existing_backend
+):
     model = _model()
-    model.backend = BackendEnum.VLLM
+    model.backend = backend
     existing = _instance(1)
     existing.name = "distributed-model"
-    existing.model = SimpleNamespace(backend=BackendEnum.VLLM)
+    existing.model = _model()
+    existing.model.backend = existing_backend
     existing.distributed_servers = SimpleNamespace(
         subordinate_workers=[SimpleNamespace(worker_id=2)]
     )
@@ -305,14 +350,15 @@ def test_distributed_deployment_limit_uses_model_bindings(worker_id):
 
 
 @pytest.mark.parametrize("worker_id", [1, 2])
-@pytest.mark.parametrize("backend, allowed", [("vllm", True), ("sglang", False)])
+@pytest.mark.parametrize(
+    "backend, allowed",
+    [(BackendEnum.VLLM, True), (None, True), (BackendEnum.SGLANG, False)],
+)
 def test_managed_vllm_bindings_use_resource_and_port_admission(
     worker_id, backend, allowed
 ):
-    from gpustack.schemas.models import BackendEnum
-
     model = _model()
-    model.backend = BackendEnum.VLLM if backend == "vllm" else BackendEnum.SGLANG
+    model.backend = backend
     existing = _instance(1)
     existing.name = "managed-model"
     existing.model = model

@@ -142,14 +142,22 @@ def _worker():
 
 
 @pytest.mark.asyncio
-async def test_schedule_assignment_reresolves_shared_cache_config():
+async def test_schedule_assignment_reresolves_shared_cache_config(caplog):
     scheduler = Scheduler(SimpleNamespace(cache_dir=None))
     model = _shared_cache_model()
+    model.scheduler_validation = "warn"
+    model.env = {"API_KEY": "private-value"}
     model_instance = _instance()
     worker = _worker()
     candidate = _candidate(worker)
+    candidate.validation_warnings = ["engine rule private-value"]
     snapshot = CacheConfigSnapshot(cache_service_id=5, injected=True)
-    resolve_mock = AsyncMock(return_value=snapshot)
+
+    async def resolve(*args, validation, **kwargs):
+        validation.warn("cache version private-value")
+        return snapshot
+
+    resolve_mock = AsyncMock(side_effect=resolve)
     service_mock = MagicMock()
     service_mock.return_value.update = AsyncMock()
 
@@ -167,6 +175,12 @@ async def test_schedule_assignment_reresolves_shared_cache_config():
     assert model_instance.worker_id == 7
     assert model_instance.state == ModelInstanceStateEnum.SCHEDULED
     service_mock.return_value.update.assert_awaited_once_with(model_instance)
+    warnings = model_instance.scheduler_validation_result.warnings
+    assert len(warnings) == 2
+    assert "private-value" not in str(warnings)
+    assert "private-value" not in caplog.text
+    for warning in warnings:
+        assert caplog.text.count(warning) == 1
 
 
 @pytest.mark.asyncio

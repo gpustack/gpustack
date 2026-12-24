@@ -6,39 +6,12 @@ import asyncio
 from contextlib import asynccontextmanager
 import pytest
 import uuid
-import uvicorn
-from fastapi import FastAPI
 from gpustack.websocket_proxy.proxy_server import HTTPSProxyServer
-from gpustack.websocket_proxy.message_server import MessageServerHandler, router
-
-
-def get_free_port(host: str) -> int:
-    """Get a free port on the host"""
-    import socket
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind((host, 0))
-        return s.getsockname()[1]
-
-
-async def start_websocket_server(
-    message_handler: MessageServerHandler, host: str, port: int
-):
-    """Start WebSocket server using uvicorn"""
-    app = FastAPI()
-    app.state.message_server_handler = message_handler
-    app.include_router(router)
-
-    actual_port = get_free_port(host) if port == 0 else port
-
-    config = uvicorn.Config(app, host=host, port=actual_port, log_level="error")
-    server = uvicorn.Server(config)
-
-    server_task = asyncio.create_task(server.serve())
-
-    await asyncio.sleep(0.5)
-
-    return server, server_task, actual_port
+from gpustack.websocket_proxy.message_server import MessageServerHandler
+from tests.websocket_proxy.server_helper import (
+    start_websocket_server,
+    stop_websocket_server,
+)
 
 
 class TestProxyAuthenticator:
@@ -52,7 +25,7 @@ class TestProxyAuthenticator:
             listen_port=0,
             proxy_port=0,
         )
-        _, ws_task, ws_port = await start_websocket_server(
+        ws_server, ws_task, ws_port = await start_websocket_server(
             message_handler, "127.0.0.1", 0
         )
 
@@ -129,11 +102,7 @@ class TestProxyAuthenticator:
             await proxy_server.stop()
             test_server.close()
             await test_server.wait_closed()
-            ws_task.cancel()
-            try:
-                await ws_task
-            except asyncio.CancelledError:
-                pass
+            await stop_websocket_server(ws_server, ws_task)
 
     @pytest.mark.asyncio
     async def test_authenticator_allows_valid_request(self):
@@ -143,7 +112,7 @@ class TestProxyAuthenticator:
             listen_port=0,
             proxy_port=0,
         )
-        _, ws_task, ws_port = await start_websocket_server(
+        ws_server, ws_task, ws_port = await start_websocket_server(
             message_handler, "127.0.0.1", 0
         )
 
@@ -227,11 +196,7 @@ class TestProxyAuthenticator:
             await proxy_server.stop()
             test_server.close()
             await test_server.wait_closed()
-            ws_task.cancel()
-            try:
-                await ws_task
-            except asyncio.CancelledError:
-                pass
+            await stop_websocket_server(ws_server, ws_task)
 
     @pytest.mark.asyncio
     async def test_authenticator_rejects_invalid_request(self):
@@ -298,11 +263,7 @@ class TestProxyAuthenticator:
                 pass
 
             await proxy_server.stop()
-            ws_task.cancel()
-            try:
-                await ws_task
-            except asyncio.CancelledError:
-                pass
+            await stop_websocket_server(ws_server, ws_task)
 
     @pytest.mark.asyncio
     async def test_authenticator_with_basic_auth(self):
@@ -312,7 +273,7 @@ class TestProxyAuthenticator:
             listen_port=0,
             proxy_port=0,
         )
-        _, ws_task, ws_port = await start_websocket_server(
+        ws_server, ws_task, ws_port = await start_websocket_server(
             message_handler, "127.0.0.1", 0
         )
 
@@ -405,11 +366,7 @@ class TestProxyAuthenticator:
             await proxy_server.stop()
             test_server.close()
             await test_server.wait_closed()
-            ws_task.cancel()
-            try:
-                await ws_task
-            except asyncio.CancelledError:
-                pass
+            await stop_websocket_server(ws_server, ws_task)
 
 
 class TestHTTPProxy:
@@ -1087,3 +1044,177 @@ async def test_component_tunnel_disconnect_releases_upstream_stream():
                     break
             await asyncio.wait_for(closed.wait(), 2)
     route.assert_awaited_once()
+
+
+@asynccontextmanager
+async def _proxy_to_local_target(target_port):
+    """Proxy whose tunnel for any address leads to ``127.0.0.1:target_port``.
+
+    Yields the proxy port plus the addresses looked up and the tunnel targets
+    dialed, so a test can check how a worker address is formatted, parsed and
+    routed on its way through the proxy. Every tunnel dials ``127.0.0.1``
+    whatever its target, so a passing test does not show that a worker
+    listening on that address accepts the connection. The proxy has no
+    authenticator.
+    """
+    from types import SimpleNamespace
+    from gpustack.websocket_proxy.connection import AsyncIOConnection
+
+    class ChunkConnection(AsyncIOConnection):
+        async def read(self, n=-1, timeout=None):
+            return await super().read(65536 if n < 0 else n, timeout)
+
+    lookups, targets = [], []
+
+    async def connect(target_url):
+        targets.append(target_url)
+        reader, writer = await asyncio.open_connection('127.0.0.1', target_port)
+        return ChunkConnection(reader, writer)
+
+    def connection_manager_getter(ip):
+        lookups.append(ip)
+        return SimpleNamespace(connect=connect)
+
+    proxy = HTTPSProxyServer('127.0.0.1', 0, connection_manager_getter)
+    async with await asyncio.start_server(
+        proxy._handle_client, '127.0.0.1', 0
+    ) as server:
+        yield server.sockets[0].getsockname()[1], lookups, targets
+
+
+_WORKER_ADDRESSES = [('10.0.0.5', '10.0.0.5'), ('fd00::10', '[fd00::10]')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('address', 'url_host'), _WORKER_ADDRESSES)
+async def test_http_request_reaches_worker_address_through_tunnel(address, url_host):
+    # aiohttp is the client the server dials workers with.
+    import aiohttp
+    from aiohttp import web
+    from tests.routes.test_worker_proxy import _fake_inference_server
+
+    hosts = []
+
+    async def handler(request):
+        hosts.append(request.headers['Host'])
+        return web.Response(text='ok')
+
+    async with _fake_inference_server(handler) as port:
+        async with _proxy_to_local_target(port) as (proxy_port, lookups, targets):
+            async with aiohttp.ClientSession() as session:
+                async with session.get(
+                    f'http://{url_host}:10150/healthz',
+                    proxy=f'http://127.0.0.1:{proxy_port}',
+                    timeout=aiohttp.ClientTimeout(total=5),
+                ) as response:
+                    status = response.status
+
+    assert status == 200
+    assert lookups == [address]
+    assert targets == [f'tcp://{url_host}:10150']
+    assert hosts == [f'{url_host}:10150']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('address', 'url_host'), _WORKER_ADDRESSES)
+async def test_peer_forwarding_reaches_worker_address(address, url_host):
+    """The peer CONNECT carries the worker address to the peer's route lookup.
+
+    This covers address formatting and routing with proxy authentication
+    disabled. ``RemoteConnectionManager.connect`` sends no proxy credential,
+    so a peer proxy that requires one answers 401 before the route lookup.
+    """
+    from gpustack.websocket_proxy.connection_manager import RemoteConnectionManager
+
+    async def echo(reader, writer):
+        writer.write(await reader.read(4))
+        await writer.drain()
+        writer.close()
+
+    async with await asyncio.start_server(echo, '127.0.0.1', 0) as target:
+        target_port = target.sockets[0].getsockname()[1]
+        async with _proxy_to_local_target(target_port) as (
+            peer_proxy_port,
+            lookups,
+            targets,
+        ):
+            peer = RemoteConnectionManager('127.0.0.1', peer_proxy_port)
+            connection = await peer.connect(f'tcp://{url_host}:10150')
+            await connection.write(b'ping')
+            echoed = await connection.read(4, timeout=5)
+            await connection.close()
+
+    assert echoed == b'ping'
+    assert lookups == [address]
+    assert targets == [f'tcp://{url_host}:10150']
+
+
+_MALFORMED_CONNECT_TARGETS = [
+    '10.0.0.5:10150/bad',
+    '10.0.0.5:10150?q=1',
+    '10.0.0.5:10150#frag',
+    'user@10.0.0.5:10150',
+    ':10150',
+    '10.0.0.5:',
+    '10.0.0.5:99999',
+    'fd00::10:10150',
+    '[fd00::10]x:10150',
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('target', _MALFORMED_CONNECT_TARGETS)
+async def test_malformed_connect_target_is_rejected_before_route_lookup(
+    monkeypatch, target
+):
+    from unittest.mock import AsyncMock, MagicMock
+    from gpustack.websocket_proxy import proxy_server as module
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(f'CONNECT {target} HTTP/1.1\r\n\r\n'.encode())
+    reader.feed_eof()
+    connection = MagicMock(send_error=AsyncMock(), close=AsyncMock())
+    monkeypatch.setattr(module, 'AsyncIOConnection', lambda **kwargs: connection)
+    getter = MagicMock()
+    proxy = HTTPSProxyServer('127.0.0.1', 0, getter)
+    await proxy._handle_client(reader, MagicMock())
+
+    getter.assert_not_called()
+    assert connection.send_error.call_args.args[0] == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('target', 'tunnel_target'),
+    [
+        ('10.0.0.5:10150', 'tcp://10.0.0.5:10150'),
+        ('10.0.0.5', 'tcp://10.0.0.5:443'),
+        ('[fd00::10]:10150', 'tcp://[fd00::10]:10150'),
+        ('[fd00::10]', 'tcp://[fd00::10]:443'),
+    ]
+    + [(target, None) for target in _MALFORMED_CONNECT_TARGETS],
+)
+async def test_connect_tunnels_only_to_a_host_and_port(target, tunnel_target):
+    from unittest.mock import AsyncMock, MagicMock
+    from gpustack.websocket_proxy.proxy_server import _handle_connect
+
+    client = MagicMock(send_error=AsyncMock())
+    manager = MagicMock(connect=AsyncMock(side_effect=OSError('unreachable')))
+    await _handle_connect(client, target, manager)
+
+    if tunnel_target is None:
+        manager.connect.assert_not_awaited()
+        client.send_error.assert_awaited_once_with(400, 'Invalid CONNECT target')
+    else:
+        manager.connect.assert_awaited_once_with(tunnel_target)
+
+
+@pytest.mark.parametrize(
+    'host',
+    ['10.0.0.5', 'fd00::10', 'fe80::1%eth0', '[fd00::10]', 'worker-1', 'not:an:ip'],
+)
+def test_tunnel_url_host_follows_format_url_host(host):
+    from gpustack.utils.network import format_url_host
+    from gpustack.websocket_proxy.proxy_server import _url_host
+
+    assert _url_host(host) == format_url_host(host)

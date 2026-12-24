@@ -1,11 +1,14 @@
 import json
 import re
+from dataclasses import dataclass, field
 import sys
 import sysconfig
 from os.path import dirname, abspath, join
 import shutil
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 import shlex
+
+from huggingface_hub.utils import HFValidationError, validate_repo_id
 
 from gpustack_runtime.deployer.__utils__ import compare_versions
 
@@ -681,6 +684,75 @@ def is_parameter_key(token: str) -> bool:
         return True
 
 
+TRUST_REMOTE_CODE_PARAMS = ["trust-remote-code", "trust_remote_code"]
+
+
+def is_model_path_operand(value: str) -> bool:
+    """Recognize an explicit, unmasked positional model reference."""
+    if any(mask in value for mask in ("••••••", "[redacted]", REDACTED)):
+        return False
+    if value.startswith(("/", "./", "../", "~/")) or value in (
+        "{{model_path}}",
+        "{{model_name}}",
+    ):
+        return True
+    if value.count("/") != 1:
+        return False
+    try:
+        validate_repo_id(value)
+    except HFValidationError:
+        return False
+    return True
+
+
+def trust_remote_code_enabled(
+    parameters: Optional[List[str]], *, tokenized: bool = False
+) -> bool:
+    """Recognize an explicit tokenizer trust setting, including in old reports."""
+    try:
+        tokens = (parameters or []) if tokenized else flatten_to_argv(parameters)
+    except ValueError:
+        return False
+
+    # The final explicit setting wins, including a negative alias.
+    for index in reversed(range(len(tokens))):
+        token = tokens[index]
+        if not is_parameter_key(token):
+            continue
+        key, inline, value = token.lstrip("-").partition("=")
+        if key.replace("_", "-") == "no-trust-remote-code":
+            return False
+        if key not in TRUST_REMOTE_CODE_PARAMS:
+            continue
+        if inline:
+            return value.strip().lower() in _TRUTHY_VALUES
+        if index + 1 == len(tokens) or is_parameter_key(tokens[index + 1]):
+            return True
+        # A standalone switch may precede a positional model path. Never
+        # infer consent from an unknown or masked operand.
+        operand = tokens[index + 1]
+        return (
+            operand == "--"
+            or is_model_path_operand(operand)
+            or operand.strip().lower() in _TRUTHY_VALUES
+        )
+    return False
+
+
+def run_command_trust_remote_code(run_command: Optional[str]) -> bool:
+    """Read the tokenizer trust flag without running the deployment command."""
+    if not run_command or not run_command.strip():
+        return False
+    try:
+        tokens = safe_split(run_command)
+    except ValueError:
+        try:
+            tokens = shlex.split(run_command)
+        except ValueError:
+            return False
+    return trust_remote_code_enabled(tokens, tokenized=True)
+
+
 def flatten_to_argv(parameters: Optional[List[str]]) -> List[str]:
     """
     Reduce a ``backend_parameters`` list to its argv-equivalent flat token list.
@@ -736,6 +808,204 @@ def backend_version_in_range(
             # A CUDA build tag such as 0.17.0-cu128 denotes the local build 0.17.0+cu128.
             version = re.sub(r"-(cu[0-9]+)$", r"+\1", version)
     return version_in_range(version, version_range) is True
+
+
+# How vLLM spells its scheduling policy flag, both ways round.
+VLLM_SCHEDULING_POLICY_FLAGS = ["scheduling-policy", "scheduling_policy"]
+
+# How SGLang spells the flag that turns priority scheduling on.
+SGLANG_PRIORITY_SCHEDULING_FLAGS = [
+    "enable-priority-scheduling",
+    "enable_priority_scheduling",
+]
+
+# How SGLang spells the flag that inverts the direction of a priority.
+SGLANG_LOW_PRIORITY_VALUES_FIRST_FLAGS = [
+    "schedule-low-priority-values-first",
+    "schedule_low_priority_values_first",
+]
+
+
+@dataclass(frozen=True)
+class BackendSeed:
+    """What a backend version seeds an engine with. The run command, where the
+    deployment has none of its own, seeds any engine; the default parameters
+    are the PD plan's to resolve into a role's own words, the defaults first,
+    and no plain deployment's command line sees them. The entrypoint is the
+    container override the worker prepends to the arguments, scheduling words
+    and all. The gateway reads what the launcher applies, so the two cannot
+    disagree about a scheduling policy."""
+
+    run_command: Optional[str] = None
+    parameters: List[str] = field(default_factory=list)
+    entrypoint: List[str] = field(default_factory=list)
+
+
+# The first engine versions that take the priority scheduling flags. The
+# worker starts an engine on the flag only from these, and the gateway
+# reads the same answer under AUTO, so the two cannot disagree.
+VLLM_PRIORITY_SCHEDULING_MIN_VERSION = "0.9.2"
+SGLANG_PRIORITY_SCHEDULING_MIN_VERSION = "0.5.3"
+_PRIORITY_SCHEDULING_MIN_VERSIONS = {
+    "vllm": VLLM_PRIORITY_SCHEDULING_MIN_VERSION,
+    "sglang": SGLANG_PRIORITY_SCHEDULING_MIN_VERSION,
+}
+
+
+def engine_version_schedules_by_priority(
+    family: str, backend_version: Optional[str]
+) -> bool:
+    """Whether an engine of ``family`` at ``backend_version`` knows the flag.
+
+    False only where the version is known and predates the flag, which is
+    where starting it with the flag would fail. A version that names no
+    release -- ``auto``, an independent backend's own key, none -- is taken
+    to be current: it is the catalog's latest, or not this family's version
+    at all.
+    """
+    minimum = _PRIORITY_SCHEDULING_MIN_VERSIONS.get(family)
+    if minimum is None:
+        return True
+    version = (backend_version or "").lower().removesuffix("-custom")
+    if "+" not in version:
+        # A CUDA build tag such as 0.9.1-cu128 denotes 0.9.1+cu128; left as
+        # a hyphen it names no release, and an engine from before the flag
+        # would pass as current.
+        version = re.sub(r"-(cu[0-9]+)$", lambda m: "+" + m.group(1), version)
+    return version_in_range(version, f">={minimum}") is not False
+
+
+def _bool_flag_on(
+    parameters: Optional[List[str]],
+    argv: Optional[List[str]],
+    flags: List[str],
+) -> Optional[bool]:
+    """The state of a boolean flag, or ``None`` where neither source has it.
+
+    The flag is read from the deployment's own parameters first, then from a
+    command line already seeded with them -- the engine is started with the
+    parameters after that command, so theirs is the value it runs with. Only
+    the source that mentions the flag is consulted, and within it the last
+    value wins: a bare flag turns it on, one set to a false value turns it
+    off.
+    """
+    for source, tokenized in ((parameters, False), (argv, True)):
+        # The last mention is the one the engine runs with. A value that is
+        # a template placeholder is not a value yet -- the worker substitutes
+        # it before the engine sees it, and ``{{on}}`` may stand for
+        # ``false`` -- so that mention makes the state unknown here rather
+        # than falling back to an earlier one.
+        values = [
+            value
+            for key, value in _iter_param_pairs(source or [], tokenized=tokenized)
+            if key in flags
+        ]
+        if values:
+            value = values[-1]
+            if value and "{{" in value:
+                return None
+            return value is None or value.lower() not in _FALSY_VALUES
+    return None
+
+
+def sglang_low_priority_values_first(
+    backend_parameters: Optional[List[str]], argv: Optional[List[str]] = None
+) -> bool:
+    """Whether the deployment started SGLang scheduling the lower value first.
+
+    With ``--schedule-low-priority-values-first`` a larger priority means
+    less urgent -- vLLM's direction -- where the gateway's translation for
+    SGLang assumes the engine's default, the opposite. Read like the flag
+    that turns priority scheduling on; see :func:`_bool_flag_on`.
+    """
+    return (
+        _bool_flag_on(backend_parameters, argv, SGLANG_LOW_PRIORITY_VALUES_FIRST_FLAGS)
+        is True
+    )
+
+
+def vllm_priority_scheduling_state(
+    backend_parameters: Optional[List[str]], argv: Optional[List[str]] = None
+) -> Optional[bool]:
+    """What the deployment's own parameters say about vLLM priority scheduling.
+
+    ``None`` where neither source names ``--scheduling-policy``: nothing is
+    said, and GPUStack starts the engine on ``priority`` itself; see
+    :func:`extend_vllm_priority_scheduling_arguments`. ``True`` or ``False``
+    where the deployment chose a policy, and that is what the engine runs
+    with -- GPUStack does not override it.
+    """
+    policy = find_last_parameter(backend_parameters or [], VLLM_SCHEDULING_POLICY_FLAGS)
+    if policy is None:
+        policy = find_last_parameter(
+            argv or [], VLLM_SCHEDULING_POLICY_FLAGS, tokenized=True
+        )
+    if policy is None:
+        return None
+    if "{{" in policy:
+        # A placeholder the worker substitutes: not a policy that can be
+        # read here.
+        return None
+    return policy.lower() == "priority"
+
+
+def sglang_priority_scheduling_state(
+    backend_parameters: Optional[List[str]], argv: Optional[List[str]] = None
+) -> Optional[bool]:
+    """What the deployment's own parameters say about SGLang priority scheduling.
+
+    ``None`` where nothing names the flag and GPUStack starts the engine with
+    it on; see :func:`extend_sglang_priority_scheduling_arguments`. Otherwise
+    the state the deployment set, which is what the engine runs with.
+    """
+    return _bool_flag_on(backend_parameters, argv, SGLANG_PRIORITY_SCHEDULING_FLAGS)
+
+
+def request_priority_injection_enabled(model: Any) -> bool:
+    """Whether ``model``'s ``request_priority_mode`` has the engine started on
+    priority scheduling by GPUStack.
+
+    Anything but ``OFF`` does: the mode is one switch for the whole chain --
+    the engine's parameters here, the gateway's translation of a caller's
+    priority there. A spec with no mode at all is off.
+    """
+    mode = getattr(model, "request_priority_mode", None)
+    value = getattr(mode, "value", mode)
+    # Spelled out rather than imported: ``schemas.models`` reads this module.
+    return value is not None and str(value) != "OFF"
+
+
+def extend_vllm_priority_scheduling_arguments(
+    arguments: List[str], backend_parameters: Optional[List[str]]
+) -> bool:
+    """Start vLLM on priority scheduling, unless the deployment chose a policy.
+
+    Added only where nothing else names ``--scheduling-policy``: a deployment
+    that passed ``fcfs`` meant it, and a version's command that already sets
+    one is left to it. Returns whether the parameter was added.
+    """
+    if vllm_priority_scheduling_state(backend_parameters, arguments) is not None:
+        return False
+    extend_args_no_exist(arguments, ("--scheduling-policy", "priority"))
+    return True
+
+
+def extend_sglang_priority_scheduling_arguments(
+    arguments: List[str], backend_parameters: Optional[List[str]]
+) -> bool:
+    """Turn SGLang priority scheduling on, unless the deployment set the flag.
+
+    Added only where nothing else names ``--enable-priority-scheduling``, so a
+    deployment that passed it, or a version's command that carries it, is left
+    alone. Returns whether the parameter was added.
+    """
+    if (
+        _bool_flag_on(backend_parameters, arguments, SGLANG_PRIORITY_SCHEDULING_FLAGS)
+        is not None
+    ):
+        return False
+    extend_args_no_exist(arguments, "--enable-priority-scheduling")
+    return True
 
 
 def should_default_to_ray(

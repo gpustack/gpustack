@@ -1,6 +1,6 @@
 import logging
 import shlex
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.policies.resource_view import ResourceView
@@ -15,7 +15,11 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
     RequestEstimateUsage,
     ScheduleCandidatesSelector,
 )
-from gpustack.policies.event_recorder.recorder import EventCollector, EventLevelEnum
+from gpustack.policies.event_recorder.recorder import (
+    EventCollector,
+    EventLevelEnum,
+    log_selector_info,
+)
 from gpustack.policies.utils import (
     ListMessageBuilder,
     group_workers_by_gpu_type,
@@ -272,9 +276,12 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
         if declared_ram is not None:
             self._ram_claim = declared_ram
 
-        logger.info(
-            f"Calculated resource claim for model {self._model.readable_source}, "
-            f"VRAM claim: {self._vram_claim}, RAM claim: {self._ram_claim}"
+        log_selector_info(
+            logger,
+            "Calculated resource claim for model %s, VRAM claim: %s, RAM claim: %s",
+            self._model.readable_source,
+            self._vram_claim,
+            self._ram_claim,
         )
 
         # Default message (VRAM/RAM claims)
@@ -610,11 +617,17 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
                     if target_gpu_count is not None
                     else available_gpus
                 )
-                selected_vram = (
+                considered_vram = (
                     sum(vram for _, vram in selected_gpus)
                     if target_gpu_count is not None
                     else total_available_vram
                 )
+                considered_gpu_count = len(selected_gpus)
+                if self._whole_card_fraction is None:
+                    selected_gpus = self._gpus_holding_even_share(
+                        selected_gpus, fixed_count=target_gpu_count is not None
+                    )
+                selected_vram = sum(vram for _, vram in selected_gpus)
 
                 # Per card, not the weights split across them: the fraction is
                 # what each engine rank seizes on the card it runs on, so a
@@ -648,9 +661,9 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
                         )
                         candidates.append(candidate)
                 # Track largest worker VRAM for diagnostics
-                if selected_vram > largest_worker_vram:
-                    largest_worker_vram = selected_vram
-                    largest_worker_gpu_count = len(selected_gpus)
+                if considered_vram > largest_worker_vram:
+                    largest_worker_vram = considered_vram
+                    largest_worker_gpu_count = considered_gpu_count
 
         if not candidates and largest_worker_gpu_count >= 2:
             # Only emit the multi-GPU diagnostic when at least one worker with
@@ -666,6 +679,36 @@ class CustomBackendResourceFitSelector(ScheduleCandidatesSelector):
                 str(event_msg_list),
             )
         return candidates
+
+    def _gpus_holding_even_share(
+        self, gpus: List[Tuple[int, int]], fixed_count: bool
+    ) -> List[Tuple[int, int]]:
+        """The cards to split the weights over evenly, each with room for its share.
+
+        Without a declared fraction the weights are divided evenly across the
+        cards, so every card has to hold its own share; enough memory in total
+        is not enough. With a fixed card count the share is fixed too, and one
+        card short of it rules the set out. Otherwise the cards with the least
+        room are dropped until the rest each hold the larger share, which keeps
+        the widest set that fits.
+
+        Args:
+            gpus: (GPU index, allocatable VRAM) pairs, in placement order.
+            fixed_count: Whether the number of cards was requested.
+        Returns:
+            The cards that hold their share, in the given order, or an empty
+            list when no set of them does.
+        """
+        if not gpus:
+            return []
+        ranked = sorted(gpus, key=lambda item: item[1], reverse=True)
+        counts = [len(ranked)] if fixed_count else range(len(ranked), 0, -1)
+        for count in counts:
+            share = self._vram_claim // count
+            if ranked[count - 1][1] >= share:
+                kept = {index for index, _ in ranked[:count]}
+                return [gpu for gpu in gpus if gpu[0] in kept]
+        return []
 
     def _find_cpu_only_candidates(
         self, workers: List[Worker]

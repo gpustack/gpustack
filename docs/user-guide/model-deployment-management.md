@@ -308,7 +308,7 @@ This feature works for certain backends and frameworks only.
 | vLLM    | CUDA, ROCm, CANN |
 | SGLang  | CUDA, ROCm, CANN |
 
-Local extended KV cache with vLLM on CANN requires vLLM Ascend v0.21.0 or later (excluding Atlas 300I Duo / 310P), and pipeline parallelism on CANN requires vLLM Ascend v0.33.0 or later.
+Local extended KV cache with vLLM on CANN requires vLLM Ascend v0.21.0 or later (excluding Atlas 300I Duo / 310P). When using pipeline parallelism, GPUStack may skip automatic cache setup on some vLLM Ascend versions.
 
 When using vLLM's native CPU offload (vLLM v0.33.0 or later on CUDA/ROCm, and vLLM Ascend on CANN), keep prefix caching enabled (do not pass `--no-enable-prefix-caching`).
 
@@ -371,6 +371,12 @@ For full list of supported parameters, please refer to the [Inference Backends](
 ### Environment Variables
 
 Environment variables used when running the model. These variables are passed to the backend process at startup.
+
+### Volume Mounts
+
+!!! warning
+
+    Before configuring `volume_mounts`, upgrade every Worker that can run the deployment to the same version as the Server. Older Workers may silently ignore mounts and write data to temporary container storage. Removing the container can then delete that data.
 
 ### LoRA Adapters
 

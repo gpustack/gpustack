@@ -6,8 +6,13 @@ from fastapi import APIRouter
 from gpustack.api.tenant import assert_cluster_visible, assert_resource_visible
 from gpustack.schemas.cache_services import CacheService
 from gpustack.schemas.clusters import Cluster
-from gpustack.schemas.common import PaginatedList, Pagination
-from gpustack.schemas.models import Model, shared_cache_service_ids_by_role
+from gpustack.schemas.common import DatabaseId, PaginatedList, Pagination
+from gpustack.schemas.models import (
+    Model,
+    canonical_builtin_backend_name,
+    canonicalize_model_backend_names,
+    shared_cache_service_ids_by_role,
+)
 from gpustack.schemas.pd_mode_resolution import (
     PDDeploymentResolution,
     PDDeploymentResolveRequest,
@@ -26,7 +31,11 @@ from gpustack.server.pd.mode_resolver import (
 )
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.server.pd.plan_commit import pd_commit_context
+from gpustack.utils.inference_backend import resolve_backend_family_name
 from gpustack.validation.pd.common import effective_model_spec
+from gpustack.validation.volume_mounts import (
+    apply_pd_resolution_volume_mount_validation,
+)
 
 router = APIRouter()
 recipe_router = APIRouter()
@@ -72,7 +81,9 @@ async def resolve_pd_deployment(
     if request.model_id is not None:
         stored = await Model.one_by_id(session, request.model_id)
         assert_resource_visible(ctx, stored, not_found_message='Model not found')
-    deployment = effective_model_spec(request.deployment, stored)
+    deployment = canonicalize_model_backend_names(
+        effective_model_spec(request.deployment, stored)
+    )
     cluster_id = deployment.cluster_id
     cluster = None
     if cluster_id is not None:
@@ -96,6 +107,12 @@ async def resolve_pd_deployment(
         owner_principal_id=owner_id,
         cluster_id=cluster_id,
         **resolve_options,
+    )
+    apply_pd_resolution_volume_mount_validation(
+        resolution,
+        deployment,
+        cluster=cluster,
+        require_cluster=True,
     )
     resolution.can_commit = resolution_can_commit(resolution)
     if resolution.can_commit:
@@ -167,7 +184,7 @@ async def list_pd_modes(
 async def resolve(
     session: SessionDep,
     ctx: TenantContextDep,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseId] = None,
     backend: Optional[str] = None,
     vendor: Optional[str] = None,
 ):
@@ -182,6 +199,7 @@ async def resolve(
     (Docker / Kubernetes), which is the infrastructure provider, not the
     accelerator vendor.
     """
+    cluster = None
     if cluster_id is not None:
         # The catalog itself carries no tenant data, but the accelerators a
         # cluster reports do: answering for an id the caller cannot see would
@@ -192,6 +210,15 @@ async def resolve(
         cluster = await Cluster.one_by_id(session, cluster_id)
         assert_cluster_visible(
             ctx, cluster, not_found_message=f"cluster {cluster_id} not found"
+        )
+    if backend:
+        owner_id = (
+            ctx.current_principal_id
+            or (cluster.owner_principal_id if cluster else None)
+            or platform_principal_id()
+        )
+        backend = await resolve_backend_family_name(
+            session, canonical_builtin_backend_name(backend), owner_id, cached=False
         )
     vendors = await cluster_vendors(session, cluster_id)
     return resolve_pd_mode(backend, vendors, vendor=vendor)

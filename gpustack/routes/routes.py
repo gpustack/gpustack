@@ -35,8 +35,11 @@ from gpustack.routes import (
     pd_modes,
     probes,
     proxy,
+    recipes,
+    request_priority_classes,
     request_traces,
     skills,
+    custom_recipes,
     source_probe,
     system_diagnostics,
     update,
@@ -217,6 +220,14 @@ v1_base_router.include_router(
     user_groups.router,
     tags=["User Groups"],
     include_in_schema=_EXTENDED_API_IN_SCHEMA,
+)
+# Reading the request priority classes is for every authenticated caller: a
+# grant names one and a recorded request's value is shown as one. Each
+# mutating route carries its own platform-admin check.
+v1_base_router.include_router(
+    request_priority_classes.router,
+    prefix="/request-priority-classes",
+    tags=["Request Priority Classes"],
 )
 v1_base_router.include_router(
     metrics.router, prefix="/metrics", include_in_schema=False
@@ -416,6 +427,22 @@ tenant_routers = model_routers + [
         "prefix": "/model-evaluations",
         "tags": ["Model Evaluations"],
         "dependencies": _org_owner_only,
+    },
+    # Deployment recipes are platform content, but only someone who can deploy
+    # a model has a use for them; evaluation reads the caller's cluster.
+    {
+        "router": recipes.router,
+        "prefix": "/recipes",
+        "tags": ["Recipes"],
+        "dependencies": _org_owner_only,
+    },
+    # Recipes managed in the UI. An Org owner manages the Org's own, which no
+    # other Org sees. An admin in All manages platform recipes visible to every Org.
+    {
+        "router": custom_recipes.router,
+        "prefix": "/custom-recipes",
+        "tags": ["Custom Recipes"],
+        "dependencies": _org_management_only,
     },
     # Read-only platform catalogs (no tenant data) — every logged-in user
     # needs them to deploy models, including Org owners/managers.

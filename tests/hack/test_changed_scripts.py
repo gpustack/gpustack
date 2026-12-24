@@ -130,3 +130,26 @@ def test_deleted_source_file_maps_to_tests_while_excluded_from_lint(tmp_path):
     assert map_changed_to_test_targets(
         repo, [*committed_deleted, "tests/utils/test_removed.py"]
     ) == ["tests/utils"]
+
+
+def test_map_changed_to_test_targets_runs_tenant_isolation_tests():
+    assert map_changed_to_test_targets(ROOT, ["gpustack/api/auth.py"]) == [
+        "tests/api",
+        "tests/routes/test_route_auth_invariants.py",
+        "tests/routes/test_tenant_isolation_matrix.py",
+    ]
+    assert map_changed_to_test_targets(ROOT, ["gpustack/api/route_invariants.py"]) == [
+        "tests/routes/test_route_auth_invariants.py",
+        "tests/routes/test_tenant_isolation_invariants.py",
+    ]
+    assert map_changed_to_test_targets(ROOT, ["gpustack/api/tenant.py"]) == [
+        "tests/api",
+        "tests/routes/test_route_auth_invariants.py",
+        "tests/routes/test_tenant_isolation_invariants.py",
+        "tests/routes/test_tenant_isolation_matrix.py",
+    ]
+    assert map_changed_to_test_targets(ROOT, ["gpustack/schemas/models.py"]) == [
+        "tests/routes/test_tenant_isolation_invariants.py",
+        "tests/routes/test_tenant_isolation_matrix.py",
+        "tests/schemas",
+    ]

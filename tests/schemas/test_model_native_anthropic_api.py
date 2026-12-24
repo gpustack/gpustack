@@ -20,6 +20,7 @@ def _payload(**overrides) -> dict:
         "name": "m",
         "source": SourceEnum.HUGGING_FACE,
         "huggingface_repo_id": "repo/m",
+        "backend": "vLLM",
         "replicas": 1,
     }
     payload.update(overrides)

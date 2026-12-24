@@ -40,6 +40,8 @@ Three things this module has to get right, in order of consequence:
   apart on who gets in.
 """
 
+import asyncio
+import contextlib
 import json
 import logging
 from dataclasses import dataclass
@@ -79,7 +81,6 @@ from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.common import Pagination, UTCDateTime
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.model_provider import ModelProvider
-from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.model_routes import ModelRoute
 from gpustack.schemas.model_usage_details import (
     USAGE_STATUS_ERROR,
@@ -118,6 +119,7 @@ from gpustack.routes.usage import (
     _organization_info_by_id,
     _resolve_effective_scope,
     _self_scope_consumer_condition,
+    _stream_result,
 )
 from gpustack.utils.export_delivery import (
     ExportSheetPlan,
@@ -137,7 +139,9 @@ from gpustack.utils.usage_details_export import (
     DETAILS_EXPORT_SHEET_KEY,
     build_details_export_columns,
     details_export_column_keys,
-    details_export_row,
+    details_export_row_from_record,
+    duration_ms as _duration_ms,
+    operation_from_label as _operation_from_label,
 )
 
 logger = logging.getLogger(__name__)
@@ -444,22 +448,6 @@ def _projected(model: Any, name: str):
     return getattr(model, name)
 
 
-def _operation_from_label(label: Any) -> Optional[OperationEnum]:
-    """The operation a projected row carries, whichever form it arrived in.
-
-    A row read through the cast is the member's name as text; one read
-    without it is the member itself. A label that matches neither — a
-    classification retired from the enum — stays ``None`` rather than
-    failing the whole page.
-    """
-    if label is None or isinstance(label, OperationEnum):
-        return label
-    try:
-        return OperationEnum(label)
-    except ValueError:
-        return OperationEnum.__members__.get(str(label))
-
-
 def _request_time(rows: Any):
     """When the request finished, falling back to when the row was written.
 
@@ -594,11 +582,7 @@ def _build_item(row: Any, org_info_by_id: Dict[int, tuple]) -> UsageDetailsItem:
     """
     started_at = row.started_at
     completed_at = row.completed_at
-    duration_ms = (
-        int((completed_at - started_at).total_seconds() * 1000)
-        if started_at is not None and completed_at is not None
-        else None
-    )
+    duration_ms = _duration_ms(started_at, completed_at)
     prompt_tokens = int(row.prompt_token_count or 0)
     completion_tokens = int(row.completion_token_count or 0)
     # An image request carries no token block: what it consumed is the
@@ -989,21 +973,18 @@ async def get_usage_details_meta(
     )
 
 
-class _DetailItemBuilder:
-    """Turns projected rows into the items the audit list returns, over a run.
+class _OrgInfoCache:
+    """Consumer-tenant names remembered across batches of one export.
 
-    The consumer-tenant names come from the enrichment session, which is a
-    second connection: it cannot be the one holding the export cursor open.
-    What each id resolved to, and which entities still exist, is remembered
-    for the rest of the run.
+    The names come from the enrichment session, which is a second connection:
+    it cannot be the one holding the export cursor open.
     """
 
     def __init__(self) -> None:
         self._org_info: Dict[int, tuple] = {}
         self._checked_orgs: set = set()
-        self._existence = _EntityExistence()
 
-    async def __call__(self, rows, session) -> List[UsageDetailsItem]:
+    async def resolve(self, rows: Sequence[Any], session) -> Dict[int, tuple]:
         missing = {
             r.consumer_principal_id
             for r in rows
@@ -1015,26 +996,24 @@ class _DetailItemBuilder:
                 await _organization_info_by_id(session, list(missing))
             )
             self._checked_orgs |= missing
-        items = [_build_item(row, self._org_info) for row in rows]
-        await self._existence.resolve(session, items)
-        return items
+        return self._org_info
 
 
 async def _stream_rows(
     session,
     query: DetailsQuery,
-    build_items: Callable,
-    to_row: Callable,
+    build_batch: Callable[[Sequence[Any], Any], List[Sequence[Any]]],
     label: str,
     total: int,
+    *,
+    enrich: Optional[Callable[[Sequence[Any], Any], Any]] = None,
 ) -> AsyncIterator[Sequence[Any]]:
     """Yield export rows straight off a server-side cursor.
 
-    Rows are turned into the same items the list returns first, so an
-    exported number is produced by exactly the code that produced the one on
-    screen. ``build_items`` does that on the enrichment session — a second
-    connection, since the first holds the cursor open — and may keep what it
-    resolved from one batch to the next.
+    Optional ``enrich`` runs on a second connection (the first holds the
+    cursor open) and may memoize what it resolves across batches. Row
+    flattening runs on a worker thread so building each batch does not stall
+    the event loop.
 
     The stream stops at ``total``, the count the export was planned with. The
     count and the cursor are two statements, and on a database that takes a
@@ -1048,32 +1027,49 @@ async def _stream_rows(
     timer = ExportStageTimer()
     rows_out = 0
     batches = 0
-    planned_rows_out = False
 
-    async with async_session() as enrich_session:
-        result = await session.stream(query.items_statement)
+    if total <= 0:
+        logger.info(
+            "%s export streamed: rows=0 batches=0 %s",
+            label,
+            timer.summary(),
+        )
+        return
+
+    @contextlib.asynccontextmanager
+    async def _enricher():
+        if enrich is None:
+            yield None
+            return
+        async with async_session() as enrich_session:
+            yield enrich_session
+
+    async with _enricher() as enrich_session:
+        result = await _stream_result(session, query.items_statement)
         try:
             partitions = result.partitions(envs.USAGE_EXPORT_STREAM_CHUNK_ROWS)
-            while True:
+            while rows_out < total:
                 with timer.stage("query" if batches == 0 else "fetch"):
                     partition = await anext(partitions, None)
                 if partition is None:
                     break
                 batches += 1
-                batch_rows = list(partition)
-                with timer.stage("enrich"):
-                    items = await build_items(batch_rows, enrich_session)
+                remaining = total - rows_out
+                batch_rows = list(partition[:remaining])
+                partition = None
+                enriched = None
+                if enrich is not None:
+                    with timer.stage("enrich"):
+                        enriched = await enrich(batch_rows, enrich_session)
                 with timer.stage("build"):
-                    for item in items:
-                        if rows_out >= total:
-                            # The planned rows are out: what the cursor still
-                            # holds was committed after the count.
-                            planned_rows_out = True
-                            break
-                        yield to_row(item)
-                        rows_out += 1
-                if planned_rows_out:
-                    break
+                    export_rows = await asyncio.to_thread(
+                        build_batch, batch_rows, enriched
+                    )
+                batch_rows = None
+                for row in export_rows:
+                    yield row
+                    rows_out += 1
+                export_rows = None
         finally:
             # Reached on the normal end of the stream and on an abandoned
             # download alike: the cursor is server-side, so leaving it open
@@ -1089,13 +1085,24 @@ async def _stream_rows(
     )
 
 
+def _build_details_export_batch(
+    rows: Sequence[Any], org_info: Dict[int, tuple]
+) -> List[Sequence[Any]]:
+    return [details_export_row_from_record(row, org_info) for row in rows]
+
+
 async def _stream_details_rows(
     session, query: DetailsQuery, total: int
 ) -> AsyncIterator[Sequence[Any]]:
     """The audit list's export rows: ``total`` is the count it was planned with."""
-    builder = _DetailItemBuilder()
+    org_cache = _OrgInfoCache()
     async for row in _stream_rows(
-        session, query, builder, details_export_row, "usage details", total
+        session,
+        query,
+        _build_details_export_batch,
+        "usage details",
+        total,
+        enrich=org_cache.resolve,
     ):
         yield row
 

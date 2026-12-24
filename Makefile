@@ -40,13 +40,15 @@ help:
 	#
 	#   * [dev] `make deps`, prepare all dependencies.
 	#
+	#   * [dev] `make build-recipes`, rebuild deployment recipes and the editor schema offline.
+	#
 	#   * [dev] `make generate`, generate codes.
 	#
 	#   * [dev] `make lint`, check style.
 	#
 	#   * [dev] `make lint-changed`, check style and bugbear rules on changed files only.
 	#
-	#   * [dev] `make guardrails`, run migration, codegen, and changed-file bugbear guardrails.
+	#   * [dev] `make guardrails`, run migration, codegen, AST security, and changed-file bugbear guardrails.
 	#
 	#   * [dev] `make test`, execute unit testing.
 	#

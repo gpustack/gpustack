@@ -5,13 +5,14 @@ interpretation is also available to the scheduler, controller and worker from
 the corresponding modules without importing the admission dependencies.
 """
 
-from typing import Optional, Union, Mapping
+from typing import List, Optional, Union, Mapping
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.exceptions import BadRequestException
 from gpustack.schemas.models import Model, ModelCreate, ModelSpecBase, ModelUpdate
 from gpustack.utils.envs import should_skip_model_evaluation
+from gpustack.validation.scheduler import skip_legacy_pairing
 
 
 async def validate_pd_config(
@@ -25,6 +26,8 @@ async def validate_pd_config(
     plan_verified: bool = False,
     for_evaluation: bool = False,
     skip_runtime_availability: bool = False,
+    stopping_only: bool = False,
+    validation_warnings: Optional[List[str]] = None,
 ) -> None:
     """Validate the effective PD configuration before accepting a deployment.
 
@@ -38,8 +41,10 @@ async def validate_pd_config(
             for the effective deployment. This skips the legacy PD option and
             runtime compatibility checks.
         for_evaluation: The read-only resource check can run before a plan is confirmed.
+        validation_warnings: Receives waived compatibility checks for the preview.
         skip_runtime_availability: Skip live cluster accelerator availability checks
             when stopping or pausing an existing deployment without changing its PD mode.
+        stopping_only: An unchanged deployment is being stopped or paused.
     """
     from gpustack.validation.pd.pairing import validate_role_pairing
     from gpustack.validation.pd.placement import validate_gather_layer
@@ -83,10 +88,10 @@ async def validate_pd_config(
                 raise BadRequestException(
                     message="Router requires a command or entrypoint from its role."
                 )
-    skip_evaluation = should_skip_model_evaluation(effective.env)
+    skip_evaluation = skip_legacy_pairing(effective)
     config = (
         None
-        if skip_evaluation
+        if skip_evaluation or stopping_only
         else await resolve_pairing_model_config(
             model_in, stored=stored, backend_families=backend_families
         )
@@ -96,13 +101,15 @@ async def validate_pd_config(
         stored=stored,
         pretrained_config=config,
         skip_compatibility=skip_evaluation,
+        stopping_only=stopping_only,
+        warnings=validation_warnings,
         backend_families=backend_families,
     )
     unchanged_pd_mode = stored is not None and getattr(
         stored.disaggregation, "mode", None
     ) == getattr(effective.disaggregation, "mode", None)
     if not (
-        skip_evaluation
+        should_skip_model_evaluation(effective.env)
         or plan_verified
         or (skip_runtime_availability and unchanged_pd_mode)
     ):

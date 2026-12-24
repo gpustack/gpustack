@@ -12,6 +12,7 @@ on:
       - main
     paths:
       - 'gpustack/assets/model-catalog.yaml'
+      - 'gpustack/assets/model-recipes.yaml'
       - 'gpustack/assets/model-catalog-modelscope.yaml'
       - 'gpustack/assets/community-inference-backends.yaml'
   workflow_dispatch: {}

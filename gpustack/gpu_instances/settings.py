@@ -93,11 +93,6 @@ over the cluster proxy.
 """
 
 
-async def reconcile_gpustack_operator_settings(config: Config):
-    """Watch Cluster and Worker events and keep the operator settings converged."""
-    await OperatorSettingsReconciler(config).start()
-
-
 @dataclass
 class _Target:
     """What one cluster needs and what it takes to reach it.

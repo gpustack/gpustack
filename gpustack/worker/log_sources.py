@@ -1622,13 +1622,20 @@ async def monitor_container_content(
     container_source: ContainerLogSource,
     stop_event: asyncio.Event,
     check_interval: float = 1.0,
-) -> None:
-    """Monitor container logs for content and signal stop when found.
+    *,
+    pending_source: Optional[LogSource] = None,
+) -> List[Path]:
+    """Watch for container output and a missing preparation stream on one timer.
 
     Args:
         container_source: Container log source to monitor
         stop_event: Event to set when container log has content
         check_interval: Time between checks in seconds
+        pending_source: A startup or download stream absent when follow opened.
+
+    Returns:
+        Files to join to the live merge. Continue monitoring without that
+        source unless the container is already ready.
     """
     logger.debug("Starting background task to monitor container logs for content")
 
@@ -1636,12 +1643,18 @@ async def monitor_container_content(
         await asyncio.sleep(check_interval)
 
         if stop_event.is_set():
-            return
+            break
 
-        if await container_source.has_content():
+        # Both files can arrive in the same interval. Include the last
+        # preparation output before handing the stream over to the container.
+        ready = await container_source.has_content()
+        files = await pending_source.get_files() if pending_source is not None else []
+        if ready:
             logger.debug("Container log now has content, stopping main log follow")
             stop_event.set()
-            return
+        if files:
+            return files
+    return []
 
 
 def engine_log_targets(instance, worker_id: int) -> List[Tuple[str, Optional[str]]]:
@@ -2014,10 +2027,25 @@ def list_log_sources(
 
 
 def resolve_log_source(
-    log_dir: Path, instance_id: int, worker_id: int, current_restart: int, selector: str
+    log_dir: Path,
+    instance_id: int,
+    worker_id: int,
+    current_restart: int,
+    selector: str,
+    model_file_id: Optional[int] = None,
 ) -> ResolvedLogSource:
     """Resolve an opaque ID against local trusted sources, never against a path."""
     for source in list_log_sources(log_dir, instance_id, worker_id, current_restart):
-        if source.descriptor.id == selector and source.descriptor.available:
+        if source.descriptor.id != selector:
+            continue
+        if (
+            source.descriptor.kind == 'preparation'
+            and not source.descriptor.previous
+            and model_file_id is not None
+        ):
+            download = log_dir / f'model_file_{model_file_id}.download.log'
+            if download.is_file():
+                source.paths.insert(0, download)
+        if source.paths:
             return source
     raise ValueError('Log source is unavailable')

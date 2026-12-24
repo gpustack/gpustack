@@ -28,8 +28,9 @@ from gpustack.api.tenant import (
     validate_owner_principal,
 )
 from gpustack.schemas import Worker
+from gpustack.schemas.workers import WorkerStateEnum
 from gpustack.schemas.clusters import Cluster
-from gpustack.schemas.common import Pagination
+from gpustack.schemas.common import DatabaseIdOrAll, Pagination
 from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.inference_backend import (
     InferenceBackend,
@@ -69,6 +70,7 @@ from gpustack.server.db import async_session
 from gpustack.server.deps import ListParamsDep, SessionDep, TenantContextDep
 from gpustack.schemas.source import SourceContent, SourceTypeEnum
 from gpustack.server.sources.routes import SourceConfigSpec
+from gpustack.utils.inference_backend import version_config_matches_worker_gpu_types
 from gpustack_runtime.detector.ascend import get_ascend_cann_variant
 from gpustack_runtime.detector import ManufacturerEnum
 
@@ -373,6 +375,80 @@ def get_runner_deprecate(runners: List[ServiceVersionedRunner]) -> bool:
     )
 
 
+def _collect_worker_gpu_types(workers: List[Worker]) -> Optional[Set[str]]:
+    """Collect normalized GPU framework types from workers with reported inventory.
+
+    Returns ``None`` when no workers exist or none have reported real GPU
+    inventory yet (e.g. ``status is None``, ``status.gpu_devices is None``
+    before GPU detection completes, or pending/placeholder workers created
+    with ``WorkerStatus.get_default_status()``), signalling that version filtering
+    should not hide configured versions. Returns an empty set when at least one
+    worker has reported real host hardware with an explicit empty GPU device list
+    (CPU-only cluster).
+    """
+    if not workers:
+        return None
+
+    has_reported_inventory = False
+    gpu_types: Set[str] = set()
+    for worker in workers:
+        status = worker.status
+        if status is None or status.gpu_devices is None:
+            continue
+        if status.gpu_devices:
+            for gpu in status.gpu_devices:
+                gpu_type = (gpu.type or "").strip().lower()
+                if gpu_type:
+                    has_reported_inventory = True
+                    gpu_types.add(gpu_type)
+            continue
+        state = getattr(worker, "state", None)
+        if isinstance(state, WorkerStateEnum) and state.is_provisioning:
+            continue
+        cpu = getattr(status, "cpu", None)
+        memory = getattr(status, "memory", None)
+        if (cpu is not None and (cpu.total or 0) > 0) or (
+            memory is not None and (memory.total or 0) > 0
+        ):
+            has_reported_inventory = True
+
+    if not has_reported_inventory:
+        return None
+    return gpu_types
+
+
+def _resolve_default_version(
+    backend: InferenceBackend,
+    root_configs: Optional[Dict[str, VersionConfig]],
+    versions: List[VersionListItem],
+    worker_gpu_types: Optional[Set[str]],
+    runner_default_version: Optional[str] = None,
+) -> Optional[str]:
+    """Return the effective default version after GPU-type filtering.
+
+    If a configured ``default_version`` was filtered out as incompatible with
+    the cluster's GPU types, fall back only to a remaining compatible version
+    (preferring ``runner_default_version`` when it is still available).
+    """
+    available_versions = {item.version for item in versions}
+    fallback = (
+        runner_default_version
+        if runner_default_version and runner_default_version in available_versions
+        else (versions[0].version if versions else None)
+    )
+    if (
+        backend.default_version
+        and worker_gpu_types is not None
+        and root_configs
+        and backend.default_version in root_configs
+        and backend.default_version not in available_versions
+    ):
+        return fallback
+    if backend.is_built_in:
+        return backend.default_version or fallback
+    return backend.default_version
+
+
 def merge_list_runners(  # noqa: C901
     backend_name: str, workers: List[Worker], overrides: List[RunnerOverrideEntry]
 ) -> Tuple[Dict[str, List[ServiceVersionedRunner]], VersionConfigDict, Optional[str]]:
@@ -479,7 +555,7 @@ async def get_runner_override_entries(
 async def list_backend_configs(  # noqa: C901
     session: SessionDep,
     ctx: TenantContextDep,
-    cluster_id: Optional[int] = None,
+    cluster_id: Optional[DatabaseIdOrAll] = None,
 ):
     """
     Get list of available backend configurations with version information.
@@ -543,27 +619,49 @@ async def list_backend_configs(  # noqa: C901
                 grouped[backend.backend_name] = merge_backend_definitions(
                     platform, owner
                 )
+        worker_gpu_types = _collect_worker_gpu_types(workers)
+
         for backend in grouped.values():
+            if (
+                not backend.is_built_in
+                and backend.backend_source == BackendSourceEnum.COMMUNITY
+                and not backend.enabled
+            ):
+                continue
             effective_version_configs = backend.version_configs
-            # Get versions from version_config
+            root_configs = (
+                effective_version_configs.root if effective_version_configs else None
+            )
+            # Get versions from version_config, filtered to frameworks compatible
+            # with the selected cluster's (or visible) workers' GPU types.
             versions: List[VersionListItem] = []
-            if effective_version_configs and effective_version_configs.root:
-                versions = [
-                    VersionListItem(
-                        **version_config.model_dump(exclude={'env'}),
-                        version=version,
-                        env=backend.get_backend_env(version),
-                    )
-                    for version, version_config in effective_version_configs.root.items()
-                ]
+            rejected_versions: Set[str] = set()
+            if root_configs:
+                for version, version_config in root_configs.items():
+                    if version_config_matches_worker_gpu_types(
+                        version_config, worker_gpu_types
+                    ):
+                        versions.append(
+                            VersionListItem(
+                                **version_config.model_dump(exclude={'env'}),
+                                version=version,
+                                env=backend.get_backend_env(version),
+                            )
+                        )
+                    else:
+                        rejected_versions.add(version)
 
             if backend.is_built_in:
                 # For built-in backends, add runner versions and use special show name
                 runner_versions, version_configs, default_version = merge_list_runners(
                     backend.backend_name, workers, overrides
                 )
-                # Merge runner versions with existing versions
+                # Merge runner versions with existing versions, excluding any
+                # version key whose configured override was rejected above
+                # (deployment prioritizes version_configs over built-in runners).
                 for version, config in version_configs.root.items():
+                    if version in rejected_versions:
+                        continue
                     # Check if this version has any built-in frameworks
                     if config.built_in_frameworks:
                         # Versions are only marked deprecated when no worker is compatible with them.
@@ -584,9 +682,16 @@ async def list_backend_configs(  # noqa: C901
                 # Remove duplicates while preserving order
                 versions = deduplicate_versions(versions)
 
-                # Use the runner-derived default if the row didn't set one;
+                # Use the runner-derived default if the row didn't set one or if
+                # its configured default was filtered out for this cluster;
                 # local var so we don't mutate the ORM object.
-                effective_default_version = backend.default_version or default_version
+                effective_default_version = _resolve_default_version(
+                    backend,
+                    root_configs,
+                    versions,
+                    worker_gpu_types,
+                    runner_default_version=default_version,
+                )
 
                 backend_item = InferenceBackendListItem(
                     backend_name=backend.backend_name,
@@ -603,16 +708,17 @@ async def list_backend_configs(  # noqa: C901
                     common_parameters=backend.common_parameters,
                 )
             else:
-                if (
-                    backend.backend_source == BackendSourceEnum.COMMUNITY
-                    and not backend.enabled
-                ):
-                    continue
+                effective_default_version = _resolve_default_version(
+                    backend,
+                    root_configs,
+                    versions,
+                    worker_gpu_types,
+                )
                 # For custom backends, use backend_name as show_name
                 backend_item = InferenceBackendListItem(
                     backend_name=backend.backend_name,
                     backend_family=backend.backend_family,
-                    default_version=backend.default_version,
+                    default_version=effective_default_version,
                     default_backend_param=backend.default_backend_param,
                     default_command_version=backend.resolve_target_version(),
                     default_run_command=backend.default_run_command,
@@ -1047,15 +1153,20 @@ async def get_inference_backends(  # noqa: C901
 
     # Apply pagination to merged results
     total = len(filter_backends)
-    start_idx = (params.page - 1) * params.perPage
-    end_idx = start_idx + params.perPage
-    paginated_backends = filter_backends[start_idx:end_idx]
+    paginated_backends = filter_backends
+    total_page = int(total > 0)
+    # perPage < 1 means no pagination, as in paginated_by_query.
+    if params.perPage > 0:
+        start_idx = (params.page - 1) * params.perPage
+        end_idx = start_idx + params.perPage
+        paginated_backends = filter_backends[start_idx:end_idx]
+        total_page = max(math.ceil(total / params.perPage), 1)
 
     pagination = Pagination(
         page=params.page,
         perPage=params.perPage,
         total=total,
-        totalPage=max(math.ceil(total / params.perPage), 1),
+        totalPage=total_page,
     )
 
     # Create the response with the same structure as the original
@@ -1132,6 +1243,22 @@ async def get_inference_backend_by_name(
     return backend
 
 
+def _reject_reserved_backend_name(
+    backend_name: str, owner_principal_id: Optional[int]
+) -> None:
+    # Orgs may extend built-in engines. Router names are reserved in every scope.
+    lookup_name = backend_name.strip()
+    if is_built_in_pd_router(lookup_name) or (
+        owner_principal_id is None and is_built_in_backend(lookup_name)
+    ):
+        raise BadRequestException(
+            message=(
+                f"Backend name {backend_name} duplicates with built-in backends "
+                "(case-insensitive). Please use another name."
+            ),
+        )
+
+
 @router.post("", response_model=InferenceBackend)
 async def create_inference_backend(
     session: SessionDep,
@@ -1155,17 +1282,7 @@ async def create_inference_backend(
         resource_label="inference backend",
     )
 
-    # Platform-scoped rows can't shadow a built-in name (case-insensitive)
-    # — the seeding controller owns those. Org-scoped rows MAY use the same
-    # name to extend / override a built-in for that Org.
-    if is_built_in_pd_router(backend_in.backend_name) or (
-        target_org_id is None and is_built_in_backend(backend_in.backend_name)
-    ):
-        raise BadRequestException(
-            message=(
-                f"Backend name {backend_in.backend_name} duplicates with built-in backends (case-insensitive). Please use another name."
-            ),
-        )
+    _reject_reserved_backend_name(backend_in.backend_name, target_org_id)
 
     backend_in.backend_source = BackendSourceEnum.CUSTOM
     backend_in.enabled = True
@@ -1532,6 +1649,8 @@ async def create_inference_backend_from_yaml(  # noqa: C901
         # Validate required fields
         if not req_yaml_data.get("backend_name"):
             raise BadRequestException(message="backend_name is required in YAML")
+        if not isinstance(req_yaml_data["backend_name"], str):
+            raise BadRequestException(message="backend_name must be a string")
 
         target_org_id = req_yaml_data.get("owner_principal_id")
         validate_owner_principal(
@@ -1540,15 +1659,7 @@ async def create_inference_backend_from_yaml(  # noqa: C901
             resource_label="inference backend",
         )
 
-        # Platform rows can't shadow built-in names; Org rows may extend them.
-        if is_built_in_pd_router(req_yaml_data["backend_name"]) or (
-            target_org_id is None and is_built_in_backend(req_yaml_data["backend_name"])
-        ):
-            raise BadRequestException(
-                message=(
-                    f"Backend name {req_yaml_data['backend_name']} duplicates with built-in backends (case-insensitive). Please use another name."
-                ),
-            )
+        _reject_reserved_backend_name(req_yaml_data["backend_name"], target_org_id)
         req_yaml_data["backend_source"] = BackendSourceEnum.CUSTOM
         req_yaml_data["enabled"] = True
 
@@ -1683,6 +1794,13 @@ async def update_inference_backend_from_yaml(  # noqa: C901
         versions = await _prepare_backend_version_update(session, backend, versions)
         if versions is not None:
             yaml_data['version_configs'] = versions
+            # Replacing a custom version list also replaces its default selection.
+            # A metadata-only edit leaves both intact.
+            if "default_version" in allowed_keys and backend.backend_source in (
+                BackendSourceEnum.CUSTOM,
+                None,
+            ):
+                yaml_data.setdefault("default_version", None)
         # Same ownership rule as the JSON route: the stored row keeps its
         # source, so /from-yaml cannot demote a BUILT_IN row either.
         if 'backend_source' in yaml_data:

@@ -89,12 +89,12 @@ If you need to customize Higress parameters, refer to the [Higress documentation
 ### Observability
 
 Setting `logging.endpoint` enables the release's Alloy Deployment using
-`grafana/alloy:v1.22.0`. The chart mounts the Alloy ConfigMap at
+`gpustack/mirrored-alloy:v1.22.0`. The chart mounts the Alloy ConfigMap at
 `/etc/gpustack/logging`. Alloy stores Kubernetes log read positions in an
 `emptyDir`. Replacing its Pod can replay logs that Kubernetes still retains.
 
 With tracing enabled and `tracing.endpoint` empty, the Server release runs a
-separate `grafana/tempo:2.10.10` Deployment. It reads the mounted ConfigMap at
+separate `gpustack/mirrored-tempo:2.10.10` Deployment. It reads the mounted ConfigMap at
 `/etc/tempo/config.yaml` and stores the WAL and blocks under `/var/tempo`.
 By default, Tempo uses an `emptyDir` and replacing its Pod discards traces stored
 there. Set `tracing.tempo.existingClaim` to an existing PVC in the
@@ -184,7 +184,9 @@ create a new Secret, and update the Helm value to roll the Tempo and Server Pods
 | higressPlugins.image.tag                 | "" (follows image.tag)            | Required together with repository when pinning a dedicated image          |
 | higressPlugins.image.pullPolicy          | IfNotPresent                      | Higress plugins image pull policy                                         |
 | higressPlugins.resources                 | limits 2000m / 1024Mi             | Plugin-server pod resources; the limits carry the gateway start-up wasm download burst |
-| worker.gpuVendors                        | [nvidia]                          | List of GPU vendors; `[]` renders the CPU worker DaemonSet only           |
+| worker.gpuVendors                        | [nvidia]                          | GPU vendors; `[]` renders the CPU DaemonSet only; unknown names fail      |
+| worker.intel.nodeSelector                | {}                                | `intel` vendor only: replaces the class-scoped NFD GPU label and skips the bundled `NodeFeatureRule` |
+| worker.intel.injectionPolicy             | ""                                | `intel` vendor only: how model Pods get their cards (`Env`, `Auto`, `KDP`); empty leaves it to the runtime (`Auto`) |
 | worker.cpuEnabled                        | true                              | Render the CPU worker DaemonSet; `false` requires a GPU vendor            |
 | worker.nodeSelector                      | {}                                | Base worker nodeSelector; replaces `global.nodeSelector` when non-empty   |
 | worker.port                              | 10150                             | Worker service port                                                       |
@@ -200,7 +202,11 @@ To customize parameters, use `--set key=value` or `-f your-values.yaml` during i
 
 ### Multi-vendor Worker Deployment
 
-When `worker.gpuVendors` lists one or more vendors, the chart renders a per-vendor DaemonSet (`<release>-worker-<vendor>`) for each, alongside the CPU DaemonSet (`<release>-worker`) unless `worker.cpuEnabled` is false. Each vendor DS gets the per-vendor driver mounts, `runtimeClassName`, and an automatic PCI-presence nodeSelector label (e.g. `feature.node.kubernetes.io/pci-10de.present: "true"` for NVIDIA) based on the vendor's PCI ID. Whenever at least one GPU vendor is listed, all worker pods additionally get a required `podAntiAffinity` (topologyKey=hostname, namespaceSelector={}) so two workers can't share a node — protects the `hostNetwork: true` ports from collision across namespaces.
+When `worker.gpuVendors` lists one or more vendors, the chart renders a per-vendor DaemonSet (`<release>-worker-<vendor>`) for each, alongside the CPU DaemonSet (`<release>-worker`) unless `worker.cpuEnabled` is false. Each vendor DS gets the per-vendor driver mounts and an automatic PCI-presence nodeSelector label (e.g. `feature.node.kubernetes.io/pci-10de.present: "true"` for NVIDIA) based on the vendor's PCI ID. Whenever at least one GPU vendor is listed, all worker pods additionally get a required `podAntiAffinity` (topologyKey=hostname, namespaceSelector={}) so two workers can't share a node — protects the `hostNetwork: true` ports from collision across namespaces.
+
+Workers use the bundled operator's RuntimeClass when the runtime injects the vendor's driver libraries (`runtimeInjectsDriver: true`). The defaults are `nvidia` for NVIDIA, `mthreads` for Moore Threads, and `dlrt` for Denglin. CPU workers and workers that only need device injection omit `runtimeClassName`. A worker also omits the field if the operator's effective configuration has no entry for its vendor or the entry has an empty `runtimeName`.
+
+Set `global.manufacturers.<vendor>.runtimeName` to the runtime handler configured on the nodes. For example, if NVIDIA nodes use `runc` with `nvidia-container-runtime`, override the `nvidia` default with `--set global.manufacturers.nvidia.runtimeName=runc`. With this override, the NVIDIA worker requests `runc`. If RuntimeClass creation is enabled and the class is absent, the operator creates it with name and handler `runc`.
 
 > **Prerequisite:** The PCI-presence labels are advertised by [Node Feature Discovery (NFD)](https://kubernetes-sigs.github.io/node-feature-discovery/). NFD must be installed in the cluster for worker pods to schedule onto GPU nodes. Without NFD, no nodes will carry the required labels and all worker pods will remain Pending.
 
@@ -244,8 +250,8 @@ helm install -n gpustack-system gpustack-server oci://registry-1.docker.io/gpust
 The `image.repository` values include the namespace (e.g. `gpustack/gpustack`), so `global.hub` only needs the registry host. Mirrors that flatten namespaces are not covered by it: those need the per-image `repository` values overridden individually.
 
 Tempo and Alloy also use `global.hub`, which defaults to `docker.io`. For a
-private registry, mirror `grafana/tempo:2.10.10` and `grafana/alloy:v1.22.0` under
-their existing `grafana` namespace.
+private registry, mirror `gpustack/mirrored-tempo:2.10.10` and
+`gpustack/mirrored-alloy:v1.22.0` under the `gpustack` namespace.
 
 > `global.hub` reaches the `gpustack-operator` sub-chart tree through an alias that chart added in **0.8.7**. When this chart is pinned to an older operator — check the dependency version in `Chart.yaml` — a mirrored install with `worker.enabled=true` needs one more value, or the operator, Kueue, NFD and the CSI drivers keep pulling from Docker Hub:
 >

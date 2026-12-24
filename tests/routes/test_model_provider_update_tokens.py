@@ -9,6 +9,7 @@ through the public view, which is what the caller and the listing read.
 import hashlib
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -105,7 +106,7 @@ async def test_update_token_semantics(
     )
 
     result = await route_module.update_model_provider(
-        session=object(), ctx=_ctx(), id=5, input=input
+        session=SimpleNamespace(commit=AsyncMock()), ctx=_ctx(), id=5, input=input
     )
 
     assert stored_provider.row.api_tokens == expected_stored

@@ -34,6 +34,14 @@ def create_model(backend="vLLM", backend_version=None, **kwargs) -> Model:
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", [None, "", BackendEnum.CUSTOM])
+async def test_gguf_custom_backend_needs_no_catalog_runner(backend):
+    model = create_model(backend=backend, huggingface_filename="model.gguf")
+    workers = [linux_cpu_1()]
+    assert await BackendFrameworkFilter(model).filter(workers) == (workers, [])
+
+
 def create_inference_backend(
     backend_name="vLLM",
     version_configs=None,
@@ -708,6 +716,38 @@ async def test_auto_matching_mode():
 
         assert len(filtered_workers) == 1
         assert len(messages) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config, supported",
+    [
+        (VersionConfig(custom_framework="CUDA"), True),
+        (VersionConfig(custom_framework=" CuDa "), True),
+        (VersionConfig(built_in_frameworks=["rocm", " CUDA "]), True),
+        (VersionConfig(custom_framework=" CPU "), True),
+        (VersionConfig(built_in_frameworks=["RoCm"]), False),
+        (VersionConfig(custom_framework=" ", built_in_frameworks=[]), False),
+        (VersionConfig(), False),
+    ],
+)
+async def test_declared_frameworks_match_cuda_worker(config, supported):
+    model = create_model(backend="vendor-custom", backend_version="v1-custom")
+    backend = create_inference_backend(
+        backend_name=model.backend, version_configs={model.backend_version: config}
+    )
+    with patch(
+        "gpustack.policies.worker_filters.backend_framework_filter.merged_service_runners",
+        return_value=[],
+    ) as runners:
+        result = await BackendFrameworkFilter(model)._has_supported_runners(
+            [backend], [], "cuda", model.backend_version, None
+        )
+    assert result is supported
+    if supported:
+        runners.assert_not_called()
+    else:
+        runners.assert_called_once()
 
 
 @pytest.mark.asyncio

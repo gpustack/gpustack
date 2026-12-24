@@ -342,7 +342,7 @@ def test_offload_is_limited_to_supported_models_and_backends():
 @pytest.mark.parametrize(
     "filename,expected",
     [
-        ("catalog/DeepSeek-V4.1-Flash-1017.json", 202758032400),
+        ("catalog/DeepSeek-V4.1-Flash-1214.json", 202758032400),
         # Table metadata from nvidia/DeepSeek-V4.1-Flash-NVFP4 config.json.
         ("deepseek_engram_mxfp4.json", 104451107600),
         ("qwen_ple.json", 51200000000),
@@ -816,6 +816,38 @@ async def test_missing_worker_weight_sizes_follow_the_estimator_fallback(tmp_pat
         with pytest.raises(FileNotFoundError, match="weight size"):
             await get_local_model_weight_size(missing, workers)
         assert await estimate_model_vram(local_model, workers=workers) == 2 * GIB
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw_size", [None, -1024, True])
+async def test_estimate_model_vram_guards_invalid_weight_size(raw_size):
+    local_model = model().model_copy(
+        update={"source": SourceEnum.LOCAL_PATH, "local_path": "/missing/model.gguf"}
+    )
+    with patch(
+        "gpustack.policies.utils.get_local_model_weight_size",
+        new=AsyncMock(return_value=raw_size),
+    ):
+        assert await estimate_model_vram(local_model) == 2 * GIB
+
+
+@pytest.mark.asyncio
+async def test_estimate_diffusion_model_vram_guards_none_weight_size():
+    from gpustack.policies.utils import estimate_diffusion_model_vram
+    from gpustack.schemas.models import CategoryEnum
+
+    local_model = model().model_copy(
+        update={
+            "source": SourceEnum.LOCAL_PATH,
+            "local_path": "/missing/diffusion",
+            "categories": [CategoryEnum.IMAGE],
+        }
+    )
+    with patch(
+        "gpustack.policies.utils._estimate_local_diffusion_weight_size",
+        new=AsyncMock(return_value=None),
+    ):
+        assert await estimate_diffusion_model_vram(local_model) == 0
 
 
 @pytest.mark.asyncio

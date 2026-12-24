@@ -13,6 +13,7 @@ from prometheus_client.core import (
 import uvicorn
 from gpustack.config.config import Config
 from gpustack.exporter.bus_metrics import BusMetricsCollector
+from gpustack.exporter.gc_metrics import track_full_gc_duration
 from gpustack.logging import setup_logging, uvicorn_log_config
 from gpustack.schemas.cache_providers import DEFAULT_METRICS_PORT_NAME
 from gpustack.schemas.cache_services import (
@@ -39,7 +40,7 @@ from gpustack.utils.model_instance_workers import (
 )
 import logging
 from sqlmodel.ext.asyncio.session import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import defer, selectinload
 from fastapi import FastAPI, Response
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,7 @@ logger = logging.getLogger(__name__)
 # Prometheus label name pattern
 # https://prometheus.io/docs/concepts/data_model/#metric-names-and-labels
 label_name_pattern = r'^[a-zA-Z_:][a-zA-Z0-9_:]*$'
+_label_name_re = re.compile(label_name_pattern)
 
 DEFAULT_METRICS_PATH = "/metrics"
 _RUNTIME_INFO_TTL_SECONDS = 30
@@ -241,7 +243,10 @@ class MetricExporter(Collector):
         clusters = await Cluster.all(
             session,
             options=[
-                selectinload(Cluster.cluster_workers),
+                # Exporter metrics only read worker metadata/labels, not status/token.
+                selectinload(Cluster.cluster_workers)
+                .defer(Worker.status)
+                .defer(Worker.token),
                 selectinload(Cluster.cluster_models).selectinload(Model.instances),
             ],
         )
@@ -282,7 +287,7 @@ class MetricExporter(Collector):
                     "worker_name": worker.name,
                 }
                 for k, v in (worker.labels or {}).items():
-                    if not re.match(label_name_pattern, k):
+                    if not _label_name_re.match(k):
                         continue
                     worker_dynamic_label_keys.append(k)
                     worker_info_metric_values[k] = v
@@ -546,7 +551,8 @@ class MetricExporter(Collector):
             setup_logging()
             logger.info(f"Serving metric exporter on {config.host}:{config.port}.")
             server = uvicorn.Server(config)
-            await server.serve()
+            with track_full_gc_duration(REGISTRY):
+                await server.serve()
         except Exception as e:
             logger.error(f"Failed to start metric exporter: {e}")
 
@@ -561,7 +567,13 @@ async def _metrics_targets(session: AsyncSession, is_proxy: bool):
     """
     targets = []
     worker_list = await Worker.all(
-        session=session, options=[selectinload(Worker.cluster)]
+        session=session,
+        options=[
+            selectinload(Worker.cluster),
+            # Target discovery only inspects address/port/proxy/state fields.
+            defer(Worker.status),
+            defer(Worker.token),
+        ],
     )
     cluster_workers = {}
     for worker in worker_list:

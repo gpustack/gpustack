@@ -1387,3 +1387,296 @@ async def test_coalesced_scalar_has_local_history_shape(remote_first, old, new):
             )
         )
     assert (await subscriber.receive()).changed_fields["config"] == (before, after)
+
+
+@pytest.mark.asyncio
+async def test_route_key_dispatches_only_matching_subscribers_and_wildcards():
+    from types import SimpleNamespace
+
+    bus = EventBus()
+    sub_c1 = bus.subscribe(
+        "modelinstance", source="streaming", route_key=("cluster_id", 1)
+    )
+    sub_c2 = bus.subscribe(
+        "modelinstance", source="streaming", route_key=("cluster_id", 2)
+    )
+    sub_all = bus.subscribe("modelinstance", source="controller")
+
+    ev = Event(
+        type=EventType.UPDATED,
+        data=SimpleNamespace(id=10, cluster_id=1),
+        id=10,
+    )
+    await bus.publish("modelinstance", ev)
+
+    assert not bus._pending_tasks
+    assert sub_c1.queue.qsize() == 1
+    assert sub_c2.queue.qsize() == 0
+    assert sub_all.queue.qsize() == 1
+    assert (await sub_c1.receive()).id == 10
+    assert (await sub_all.receive()).id == 10
+
+    bus.unsubscribe("modelinstance", sub_c1)
+    bus.unsubscribe("modelinstance", sub_c2)
+    bus.unsubscribe("modelinstance", sub_all)
+    assert "modelinstance" not in bus._indexed_subscribers
+    assert "modelinstance" not in bus._wildcard_subscribers
+
+
+@pytest.mark.asyncio
+async def test_id_only_tombstone_broadcasts_to_indexed_subscribers():
+    bus = EventBus()
+    sub_c1 = bus.subscribe(
+        "modelinstance", source="streaming", route_key=("cluster_id", 1)
+    )
+    sub_c2 = bus.subscribe(
+        "modelinstance", source="streaming", route_key=("cluster_id", 2)
+    )
+
+    tombstone = Event(type=EventType.DELETED, data={"id": 42}, id=42)
+    await bus.publish("modelinstance", tombstone)
+
+    assert (await sub_c1.receive()).id == 42
+    assert (await sub_c2.receive()).id == 42
+    bus.unsubscribe("modelinstance", sub_c1)
+    bus.unsubscribe("modelinstance", sub_c2)
+
+
+@pytest.mark.asyncio
+async def test_subscriber_preserves_fifo_when_backpressure_drains():
+    """A newer event arriving while an earlier backpressured put is still
+    pending must not jump ahead via put_nowait once the consumer frees a slot."""
+    bus = EventBus()
+    sub = Subscriber(topic="t", source="test", queue_size=1)
+    bus.subscribers["t"] = [sub]
+    bus._wildcard_subscribers["t"] = [sub]
+
+    e1 = Event(type=EventType.CREATED, data={"id": 1}, id=1)
+    e2 = Event(type=EventType.CREATED, data={"id": 2}, id=2)
+    e3 = Event(type=EventType.DELETED, data={"id": 2}, id=2)
+
+    # Fill the single slot, then park e2 on backpressure.
+    await bus.publish("t", e1)
+    await bus.publish("t", e2)
+    assert sub._pending_puts == 1
+
+    # Free the slot without letting e2's task resume first, then publish e3.
+    first = sub.queue.get_nowait()
+    assert first.id == 1
+    assert not sub.queue.full()
+
+    await bus.publish("t", e3)
+    assert sub._pending_puts == 2
+
+    second = await sub.receive()
+    third = await sub.receive()
+    assert [second.type, third.type] == [EventType.CREATED, EventType.DELETED]
+    assert [second.id, third.id] == [2, 2]
+    assert sub._pending_puts == 0
+
+
+@pytest.mark.asyncio
+async def test_route_event_tolerates_unhashable_indexed_field_values():
+    from types import SimpleNamespace
+
+    bus = EventBus()
+    sub_indexed = bus.subscribe("t", source="streaming", route_key=("cluster_id", 1))
+    sub_wildcard = bus.subscribe("t", source="controller")
+
+    ev = Event(
+        type=EventType.UPDATED,
+        data=SimpleNamespace(id=7, cluster_id=["unexpected"]),
+        id=7,
+    )
+    await bus.publish("t", ev)
+
+    assert sub_indexed.queue.qsize() == 0
+    assert (await sub_wildcard.receive()).id == 7
+    bus.unsubscribe("t", sub_indexed)
+    bus.unsubscribe("t", sub_wildcard)
+
+
+@pytest.mark.asyncio
+async def test_closed_subscriber_skips_unstarted_backpressure_put():
+    """Closing a subscriber before a spawned backpressure task starts must not
+    enqueue into the drained queue or bump ENQUEUED."""
+    from gpustack.server.bus import EventCountKind
+
+    bus = EventBus()
+    sub = Subscriber(topic="t", source="test", queue_size=1)
+    bus.subscribers["t"] = [sub]
+    bus._wildcard_subscribers["t"] = [sub]
+
+    await bus.publish("t", Event(type=EventType.CREATED, data={"id": 1}, id=1))
+    await bus.publish("t", Event(type=EventType.CREATED, data={"id": 2}, id=2))
+    assert sub._pending_puts == 1
+
+    # Close before the backpressure task for id=2 has run its first step.
+    sub.close()
+    await asyncio.sleep(0)
+
+    assert sub.queue.empty()
+    assert sub.latest_by_key == {}
+    assert sub._pending_puts == 0
+    assert sub.event_counts.get((EventCountKind.ENQUEUED, EventType.CREATED.name)) == 1
+
+
+@pytest.mark.asyncio
+async def test_partial_dict_missing_route_field_broadcasts_to_indexed_subscribers():
+    """A partial dict payload that has extra keys (so not id-only) but omits the
+    indexed route field must fall back to broadcasting to every bucket on that
+    field rather than being silently dropped."""
+    bus = EventBus()
+    sub_c1 = bus.subscribe(
+        "modelinstance", source="streaming", route_key=("cluster_id", 1)
+    )
+    sub_c2 = bus.subscribe(
+        "modelinstance", source="streaming", route_key=("cluster_id", 2)
+    )
+
+    partial = Event(
+        type=EventType.UPDATED,
+        data={"id": 55, "state": "error"},
+        id=55,
+    )
+    await bus.publish("modelinstance", partial)
+
+    assert (await sub_c1.receive()).id == 55
+    assert (await sub_c2.receive()).id == 55
+    bus.unsubscribe("modelinstance", sub_c1)
+    bus.unsubscribe("modelinstance", sub_c2)
+
+
+@pytest.mark.asyncio
+async def test_coordinator_event_enriches_cluster_and_worker_pool_summary_counts():
+    """Cross-instance coordinator enrichment for cluster and workerpool topics
+    must populate lightweight summary counts before routing to watch subscribers."""
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlmodel.ext.asyncio.session import AsyncSession
+
+    from gpustack.schemas.clusters import (
+        Cluster,
+        ClusterPublic,
+        WorkerPool,
+        WorkerPoolPublic,
+    )
+    from gpustack.schemas.models import Model, SourceEnum
+    from gpustack.schemas.workers import (
+        GPUDeviceStatus,
+        MemoryInfo,
+        Worker,
+        WorkerStateEnum,
+        WorkerStatus,
+    )
+
+    clear_all_caches()
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Cluster.__table__.create)
+            await conn.run_sync(WorkerPool.__table__.create)
+            await conn.run_sync(Worker.__table__.create)
+            await conn.run_sync(Model.__table__.create)
+
+        def _gpu_status(count: int) -> WorkerStatus:
+            return WorkerStatus(
+                gpu_devices=[
+                    GPUDeviceStatus(
+                        index=i,
+                        name="NVIDIA A100",
+                        vendor="nvidia",
+                        memory=MemoryInfo(total=80 * 1024**3, used=0),
+                    )
+                    for i in range(count)
+                ]
+            )
+
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            session.add_all(
+                [
+                    Cluster(id=1, name="ha-cluster", owner_principal_id=1),
+                    WorkerPool(
+                        id=10,
+                        name="ha-pool",
+                        cluster_id=1,
+                        owner_principal_id=1,
+                        instance_type="gpu-1",
+                        os_image="ubuntu-22.04",
+                        image_name="gpustack/gpustack:dev",
+                    ),
+                    Worker(
+                        id=101,
+                        name="w1",
+                        hostname="h1",
+                        cluster_id=1,
+                        worker_pool_id=10,
+                        owner_principal_id=1,
+                        ip="10.0.0.1",
+                        ifname="eth0",
+                        port=10150,
+                        metrics_port=10151,
+                        worker_uuid="uuid-101",
+                        state=WorkerStateEnum.READY,
+                        status=_gpu_status(4),
+                    ),
+                    Worker(
+                        id=102,
+                        name="w2",
+                        hostname="h2",
+                        cluster_id=1,
+                        worker_pool_id=10,
+                        owner_principal_id=1,
+                        ip="10.0.0.2",
+                        ifname="eth0",
+                        port=10150,
+                        metrics_port=10151,
+                        worker_uuid="uuid-102",
+                        state=WorkerStateEnum.NOT_READY,
+                        status=_gpu_status(2),
+                    ),
+                    Model(
+                        id=1,
+                        name="m1",
+                        cluster_id=1,
+                        owner_principal_id=1,
+                        source=SourceEnum.HUGGING_FACE,
+                        huggingface_repo_id="org/m1",
+                        backend="vllm",
+                    ),
+                ]
+            )
+            await session.commit()
+
+        bus = EventBus()
+        bus.set_coordinator(_FakeDistributedCoordinator())
+        cluster_sub = bus.subscribe("cluster", source="streaming")
+        pool_sub = bus.subscribe("workerpool", source="streaming")
+
+        with patch(
+            "gpustack.server.db.async_session",
+            lambda: AsyncSession(engine, expire_on_commit=False),
+        ):
+            await bus._process_coordinator_event(
+                Event(type=EventType.UPDATED, data={"id": 1}, id=1), "cluster"
+            )
+            await bus._process_coordinator_event(
+                Event(type=EventType.UPDATED, data={"id": 10}, id=10), "workerpool"
+            )
+
+        cluster_event = await asyncio.wait_for(cluster_sub.receive(), timeout=1)
+        cluster_pub = ClusterPublic.model_validate(cluster_event.data)
+        assert (
+            cluster_pub.workers,
+            cluster_pub.ready_workers,
+            cluster_pub.gpus,
+            cluster_pub.models,
+        ) == (2, 1, 6, 1)
+
+        pool_event = await asyncio.wait_for(pool_sub.receive(), timeout=1)
+        pool_pub = WorkerPoolPublic.model_validate(pool_event.data)
+        assert (pool_pub.workers, pool_pub.ready_workers) == (2, 1)
+
+        bus.unsubscribe("cluster", cluster_sub)
+        bus.unsubscribe("workerpool", pool_sub)
+    finally:
+        await engine.dispose()

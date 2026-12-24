@@ -26,6 +26,7 @@ from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.auth import get_admin_user
+from gpustack.api.tenant import get_tenant_context
 from gpustack.api.exceptions import (
     BadRequestException,
     NotFoundException,
@@ -288,7 +289,11 @@ async def _catalog_materialized(session) -> dict:
 class TestCatalogSourceConfig:
     @pytest_asyncio.fixture
     async def session(self):
-        async with _make_source_session(CatalogSource, CatalogModelEntry) as session:
+        # The model-set list joins deployment recipes, which read the backend
+        # versions GPUStack runs.
+        async with _make_source_session(
+            CatalogSource, CatalogModelEntry, InferenceBackend, RunnerOverrideEntry
+        ) as session:
             yield session
 
     @pytest.mark.asyncio
@@ -307,6 +312,10 @@ class TestCatalogSourceConfig:
         app = FastAPI()
         app.include_router(model_sets.router, prefix="/v2/model-sets")
         app.dependency_overrides[get_session] = lambda: session
+        # The catalog as an admin acting in no Org reads it.
+        app.dependency_overrides[get_tenant_context] = lambda: SimpleNamespace(
+            current_principal_id=None, user=None
+        )
         if source_type == SourceTypeEnum.URL:
             _install_fake_url_fetch(monkeypatch)
 
@@ -315,9 +324,10 @@ class TestCatalogSourceConfig:
         ) as client:
 
             async def assert_marker(expected):
-                response = await client.get("/v2/model-sets")
+                response = await client.get("/v2/model-sets", params={"page": -1})
                 assert response.status_code == 200
-                (item,) = response.json()["items"]
+                # Models only upstream recipes cover are listed with no id.
+                (item,) = [i for i in response.json()["items"] if i["id"] is not None]
                 assert item["id"] == entry_id
                 assert item["experimental"] is expected
 
@@ -988,6 +998,54 @@ class TestBackendSourceConfig:
     @pytest.fixture(autouse=True)
     def _fake_fetch(self, monkeypatch):
         _install_fake_url_fetch(monkeypatch)
+
+    @pytest.mark.asyncio
+    async def test_padded_engine_name_cannot_replace_community_source(self, session):
+        valid = _backends("vendor-vllm", "v1")
+        await _configure_community(session, valid)
+        original = await _configured_content(session)
+
+        with pytest.raises(BadRequestException) as rejected:
+            await _configure_community(session, _backends(" vLlM ", "nightly"))
+        assert "built-in engine" in rejected.value.message
+        assert await _configured_content(session) == original
+
+        _REMOTE["doc"] = _backends("SGLang ", "nightly")
+        with pytest.raises(BadRequestException) as rejected:
+            await reload_source_config(session, _COMMUNITY_BACKEND_SPEC, None)
+        assert "built-in engine" in rejected.value.message
+        assert await _configured_content(session) == original
+
+    @pytest.mark.asyncio
+    async def test_blank_backend_name_cannot_replace_community_source(self, session):
+        await _configure_community(session, _backends("vendor", "v1"))
+        original = await _configured_content(session)
+        blank = _backends("   ", "v2")
+        with pytest.raises(BadRequestException) as rejected:
+            await _configure_community(session, blank)
+        assert "missing backend_name" in rejected.value.message
+        assert await _configured_content(session) == original
+
+        _REMOTE["doc"] = blank
+        with pytest.raises(BadRequestException) as rejected:
+            await reload_source_config(session, _COMMUNITY_BACKEND_SPEC, None)
+        assert "missing backend_name" in rejected.value.message
+        assert await _configured_content(session) == original
+
+    @pytest.mark.asyncio
+    async def test_community_url_skips_padded_routers_on_write_and_reload(
+        self, session
+    ):
+        valid = yaml.safe_load(_backends("Vendor-vllm", "v1"))
+        router = yaml.safe_load(_backends(" sgl-router ", "nightly"))
+        await _configure_community(session, yaml.safe_dump(router + valid))
+        assert yaml.safe_load(await _configured_content(session)) == valid
+
+        updated = yaml.safe_load(_backends("Vendor-vllm", "v2"))
+        router = yaml.safe_load(_backends(" vLLM Router ", "nightly"))
+        _REMOTE["doc"] = yaml.safe_dump(updated + router)
+        await reload_source_config(session, _COMMUNITY_BACKEND_SPEC, None)
+        assert yaml.safe_load(await _configured_content(session)) == updated
 
     @pytest.mark.asyncio
     async def test_family_refresh_preserves_deployed_backend_identity(self, session):

@@ -289,3 +289,43 @@ def test_a_card_that_cannot_hold_its_own_fraction_is_left_out(config):
     assert 3 not in vram, vram
     assert len(set(vram.values())) == 1, vram
     assert all(v > 4 * 1024**3 for v in vram.values()), vram
+
+
+_16G = 16 * 1024**3
+
+
+@pytest.mark.parametrize(
+    "last_card_free",
+    [0, 4 * 1024**3],
+    ids=["card-taken-by-another-model", "card-short-of-its-share"],
+)
+def test_without_a_fraction_every_card_holds_its_share_of_the_weights(
+    config, last_card_free
+):
+    """The weights are split evenly over the cards the member lands on, so
+    each card must have room for its own share. Three roomy cards covering a
+    full one in the sum books memory on the full card that the ledger says is
+    taken: the member is admitted as fitting and runs out of memory there."""
+    selector = _selector(config, ["--some-unrelated-flag=1"])
+    selector._vram_claim = 40 * 1024**3
+    worker = linux_nvidia_4_4080_16gx4()
+    free = [_16G, _16G, _16G, last_card_free]
+
+    vram = _distribute(selector, worker, free)
+
+    assert vram is not None, "the three roomy cards can hold 40 GiB"
+    assert 3 not in vram, vram
+    assert sum(vram.values()) >= 40 * 1024**3 - 2, vram
+    for index, booked in vram.items():
+        assert booked <= free[index], (index, booked, free[index])
+
+
+def test_without_a_fraction_a_member_too_wide_for_its_cards_is_refused(config):
+    """With a requested card count the share is fixed, and a card short of it
+    cannot be made up for by the others."""
+    selector = _selector(config, ["--some-unrelated-flag=1"])
+    selector._vram_claim = 40 * 1024**3
+    selector._gpu_count = 4
+    worker = linux_nvidia_4_4080_16gx4()
+
+    assert _distribute(selector, worker, [_16G, _16G, _16G, 4 * 1024**3]) is None

@@ -2,10 +2,26 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
+from urllib.parse import unquote
 
 SKIP_MODEL_EVALUATION_ENV = "GPUSTACK_SKIP_MODEL_EVALUATION"
 _URL_CREDENTIALS_RE = re.compile(r"(://)([^/\s?#]+)@")
+_COMMON_URL_USERNAMES = frozenset(
+    {
+        "admin",
+        "api",
+        "default",
+        "git",
+        "oauth2",
+        "postgres",
+        "proxy",
+        "redis",
+        "root",
+        "token",
+        "user",
+    }
+)
 WORKER_CA_ENV_KEYS = ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
 BENCHMARK_RESERVED_ENV_PREFIXES = ("GPUSTACK_",)
 
@@ -94,6 +110,20 @@ def is_docker_env() -> bool:
     return os.path.exists("/.dockerenv")
 
 
+def iter_url_credentials(value: str) -> Iterable[str]:
+    """Yield credential aliases in URL userinfo, skipping generic account names."""
+    for match in _URL_CREDENTIALS_RE.finditer(value):
+        # Split before decoding so escaped colons and literal plus signs survive.
+        username, _, password = match.group(2).partition(":")
+        components = (password,)
+        if unquote(username).lower() not in _COMMON_URL_USERNAMES:
+            components = (username, password)
+        for component in components:
+            if component and component != "***":
+                yield component
+                yield unquote(component)
+
+
 def redact_url_credentials(value: str) -> str:
     """Hide URL userinfo without changing addresses, paths or query strings."""
     return _URL_CREDENTIALS_RE.sub(r"\1***@", value)
@@ -124,6 +154,37 @@ def sanitize_env(env: Dict[str, str]) -> Dict[str, str]:
         and not k.endswith(suffixes)
         and k not in ("OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS")
     }
+
+
+def launch_added_env(
+    env: Dict[str, str],
+    configured: Optional[Dict[str, str]] = None,
+    inherited: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """
+    Select the variables a launch set beyond what it was given.
+
+    A variable is given when it still holds the value it was given: the user's
+    value when the user configured it, otherwise the value inherited from the
+    host environment. Anything else was set by the launch itself — including a
+    configured variable it overrode, even back to the host's value.
+
+    Args:
+        env: The environment the process is started with.
+        configured: The user's variables, with their values as rendered.
+        inherited: The host variables passed through to the process.
+
+    Returns:
+        The variables the launch set, with their final values.
+    """
+    configured = configured or {}
+    inherited = inherited or {}
+    added = {}
+    for key, value in env.items():
+        given = configured if key in configured else inherited
+        if key not in given or given[key] != value:
+            added[key] = value
+    return added
 
 
 def filter_env_vars(env_dict: dict) -> dict:

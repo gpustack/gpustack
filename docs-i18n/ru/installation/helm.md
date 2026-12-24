@@ -155,11 +155,13 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
   --set 'worker.gpuVendors={nvidia}'
 ```
 
-Поддерживаемые значения `worker.gpuVendors`: `nvidia`, `mthreads`, `amd`, `ascend`, `hygon`, `metax`, `iluvatar`, `cambricon`, `thead`.
+Поддерживаемые значения `worker.gpuVendors`: `nvidia`, `mthreads`, `amd`, `ascend`, `hygon`, `metax`, `iluvatar`, `cambricon`, `denglin`, `thead`, `intel`. Любое другое имя (например, опечатка) приводит к ошибке рендеринга со списком поддерживаемых значений.
 
 !!! note
 
     Каждый набор демонов графического процессора получает автоматическую метку присутствия PCI `nodeSelector` (например, `feature.node.kubernetes.io/pci-10de.present: "true"` для NVIDIA), рекламируемую Node Feature Discovery. **NFD должен быть установлен** в кластере, иначе ни один узел не будет нести необходимые метки и все рабочие модули останутся `Pending`.
+
+    Производитель `intel` является исключением: идентификатор PCI-производителя Intel (`8086`) используется также сетевыми картами и встроенными GPU, поэтому чарт устанавливает правило NFD `NodeFeatureRule`, которое публикует метку `feature.node.kubernetes.io/pci-03_8086.present` для устройств Intel класса дисплея (`03xx`), и выбирает узлы по ней вместе с `feature.gpustack.ai/acceleratable=true`. Для этого требуется CRD `NodeFeatureRule` из NFD. Чтобы вместо этого использовать собственные метки (это также отключает встроенное правило), задайте `worker.intel.nodeSelector`, например `--set-string 'worker.intel.nodeSelector.intel\.feature\.node\.kubernetes\.io/gpu=true'`. Узлы только со встроенным GPU помечаются оператором как `acceleratable=false` и запускают CPU-воркер; однако узел рабочей станции со встроенным GPU Intel и дискретным GPU другого производителя (например, NVIDIA) получает `acceleratable=true` от другого производителя, поэтому при включении нескольких производителей (например, `worker.gpuVendors={nvidia,intel}`) соответствует обоим DaemonSet и вызывает гонку из-за podAntiAffinity по имени хоста — задайте `worker.intel.nodeSelector`, чтобы привязать Intel-воркер к узлам с дискретными Intel GPU. Pod-ы моделей получают карты Intel через `worker.intel.injectionPolicy` (по умолчанию пусто, что передаёт выбор рантайму `Auto`: KDP при управлении картами Intel оператором и откат к `Env` в остальных случаях); см. [требования к Intel GPU](requirements.md#intel-gpu).
 
 Всякий раз, когда в списке указан хотя бы один поставщик графического процессора (т. е. `worker.gpuVendors` не пусто), каждый рабочий модуль дополнительно получает обязательный `podAntiAffinity` (topologyKey=hostname), поэтому два рабочих не могут совместно использовать узел — это защищает порты `hostNetwork: true` от коллизий.
 
@@ -400,8 +402,8 @@ global:
 2. Остановите собственные контроллеры оператора, но оставьте версию установленной, чтобы контроллеры Kueue продолжали работать — именно они завершают удаление на следующем этапе. Пока `gpustack-operator-worker` и `gpustack-operator-device-manager-*` DaemonSets работают, они воссоздают `LocalQueue`, `ClusterQueue` и `gpustack-node-devices` AdmissionCheck, как только вы их удаляете, поэтому счетчики никогда не достигают нуля:
 
     ```bash
-    kubectl -n gpustack-system scale deploy/gpustack-operator-worker --replicas=0
-    kubectl -n gpustack-system get ds -l app.kubernetes.io/name=gpustack-operator-device-manager -o name | xargs -I {} \
+    kubectl -n gpustack-system scale deploy -l app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=operator --replicas=0
+    kubectl -n gpustack-system get ds -l app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=device-manager -o name | xargs -I {} \
       kubectl -n gpustack-system patch {} -p '{"spec":{"template":{"spec":{"nodeSelector":{"gpustack.ai/uninstall-pause":"true"}}}}}'
     ```
 

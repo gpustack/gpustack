@@ -316,6 +316,57 @@ def test_worker_requires_reported_execution_schema_and_role_platform():
     assert [reason.role for reason in result.reasons] == ['router']
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'worker_version, schemas, router_version, expected_error',
+    [
+        ('v0.0.0', [], None, 'worker_unconfirmed'),
+        ('v2.3.1', [1], None, 'worker_unconfirmed'),
+        ('v0.0.0', [1], '9.9.9', 'router_catalog_image_unavailable'),
+        ('v0.0.0', [1], None, None),
+    ],
+)
+async def test_router_preview_distinguishes_worker_and_image_compatibility(
+    monkeypatch, worker_version, schemas, router_version, expected_error
+):
+    from gpustack.schemas.workers import KernelInfo
+    from gpustack.server.pd import mode_resolver
+    from tests.fixtures.workers.fixtures import linux_nvidia_22_H100_80gx8
+    from tests.pd_role_catalog import role_catalog
+
+    monkeypatch.setattr(mode_resolver, '__version__', 'v0.0.0')
+    worker = linux_nvidia_22_H100_80gx8()
+    worker.worker_version = worker_version
+    worker.status.kernel = KernelInfo(name='Linux', architecture='x86_64')
+    worker.status.pd_execution_versions = schemas
+    context = mode_resolver.PDResolutionContext(
+        workers_by_cluster={1: [worker]},
+        backends_by_scope={},
+        overrides=[],
+        role_catalog=role_catalog(),
+    )
+    result = await mode_resolver.load_pd_deployment_resolution(
+        None,
+        deployment(backend='vLLM Router', backend_version=router_version),
+        owner_principal_id=1,
+        cluster_id=1,
+        resolution_context=context,
+        skip_remote_probes=True,
+    )
+
+    if expected_error is None:
+        assert result.plan is not None, result.reasons
+        assert result.plan.roles['router'].artifact.platform == 'linux/amd64'
+        return
+    assert result.status == 'mismatch'
+    assert result.plan is None
+    reason = result.reasons[0]
+    assert (reason.code, reason.role) == (expected_error, 'router')
+    if expected_error == 'worker_unconfirmed':
+        assert reason.setting is None
+    assert result.candidates[0].reasons[0] == reason
+
+
 def test_preview_suppression_preserves_user_values_and_catalog_defaults():
     from gpustack.schemas.pd_mode_resolution import PDImageArtifact
     from gpustack.schemas.role_images import RoleImageCatalog
@@ -378,10 +429,15 @@ def test_nixl_preview_preserves_recipe_templates_with_editable_connector_and_env
         ({'kv_connector': 'NixlConnector', 'kv_role': 'kv_consumer'}, 'kv_role'),
     ],
 )
-def test_nixl_connector_override_cannot_change_transport_or_role(descriptor, setting):
+@pytest.mark.parametrize('legacy_skip', [False, True])
+def test_nixl_connector_override_cannot_change_transport_or_role(
+    descriptor, setting, legacy_skip
+):
     from gpustack.server.pd.mode_resolver import resolve_pd_deployment
 
     model = deployment()
+    if legacy_skip:
+        model.env = {"GPUSTACK_SKIP_MODEL_EVALUATION": "1"}
     model.roles[0].backend_parameters = ['--kv-transfer-config', json.dumps(descriptor)]
     result = resolve_pd_deployment(model, {'nvidia'}, {}, {})
 
@@ -1611,6 +1667,238 @@ async def test_sparse_preview_to_commit_preserves_omitted_distributed_inference_
     plan = await models._confirm_pd_model_update(None, ctx, stored, update)
     assert plan.router == "MindIE-Motor"
     assert seen_distributed == [expected_distributed, expected_distributed]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'family,mode,command',
+    [('vLLM', 'vllm-nixl', 'vllm serve'), ('SGLang', 'sglang-nixl', 'sglang serve')],
+)
+@pytest.mark.parametrize('independent', [False, True])
+async def test_pd_recipe_uses_declared_family_and_keeps_backend_identity(
+    family, mode, command, independent
+):
+    from gpustack.server.pd.launch_preview import build_role_launch_preview
+    from gpustack.server.pd.mode_resolver import (
+        PDResolutionContext,
+        load_pd_deployment_resolution,
+        resolution_can_commit,
+    )
+    from tests.pd_role_catalog import role_catalog
+
+    draft = deployment()
+    draft.disaggregation = DisaggregationSpec(mode=mode, topology='pd', vendor='nvidia')
+    draft.image_name = None
+    draft.backend = family if independent else 'vendor'
+    if independent:
+        for role in draft.roles[:2]:
+            role.backend = 'vendor'
+            role.backend_version = '99.0.0'
+    backend = InferenceBackend(
+        backend_name='vendor',
+        backend_family=family,
+        default_version='0.0.1',
+        default_entrypoint=command,
+        version_configs=VersionConfigDict(
+            root={
+                '0.0.1': {
+                    'image_name': 'example/vendor:nightly',
+                    'custom_framework': 'cuda',
+                },
+                '99.0.0': {
+                    'image_name': 'example/vendor:pinned',
+                    'custom_framework': 'cuda',
+                },
+            }
+        ),
+    )
+    context = PDResolutionContext(
+        workers_by_cluster={1: []},
+        backends_by_scope={
+            ('vendor', 7): backend,
+            ('vendor', 8): InferenceBackend(backend_name='vendor'),
+        },
+        overrides=[],
+        role_catalog=role_catalog(),
+    )
+    result = await load_pd_deployment_resolution(
+        object(), draft, owner_principal_id=7, cluster_id=1, resolution_context=context
+    )
+    assert result.plan is not None, result.reasons
+    assert resolution_can_commit(result)
+    for name in ('prefill', 'decode'):
+        resolved = result.plan.roles[name]
+        assert resolved.backend == 'vendor'
+        assert resolved.backend_version == ('99.0.0' if independent else '0.0.1')
+        assert resolved.image_name == (
+            'example/vendor:pinned' if independent else 'example/vendor:nightly'
+        )
+        assert '--enable-prompt-tokens-details' not in resolved.launch_preview
+        assert '--enable-cache-report' not in resolved.launch_preview
+        assert resolved.launch_preview[:2] == command.split()
+        assert '--served-model-name' in resolved.launch_preview
+        assert build_role_launch_preview(name, resolved, result.plan, draft) == (
+            resolved.launch_preview
+        )
+        assert any(
+            r.role == name and r.code == 'version_unconfirmed' for r in result.reasons
+        )
+
+
+@pytest.mark.asyncio
+async def test_ascend_independent_prefill_probes_same_layout_before_save(monkeypatch):
+    from gpustack.scheduler import scheduler
+    from gpustack.server.pd import mode_resolver as resolver
+    from tests.pd_role_catalog import role_catalog
+
+    draft = deployment()
+    draft.image_name = None
+    draft.disaggregation = DisaggregationSpec(
+        mode='vllm-ascend-mooncake', topology='pd', vendor='ascend'
+    )
+    for role in draft.roles[:2]:
+        role.backend = 'vendor'
+    backend = InferenceBackend(
+        backend_name='vendor',
+        owner_principal_id=7,
+        backend_family='vLLM',
+        version_configs=VersionConfigDict(
+            root={'build': {'image_name': 'example/vendor:build'}}
+        ),
+    )
+    context = resolver.PDResolutionContext(
+        workers_by_cluster={},
+        backends_by_scope={('vendor', 7): backend},
+        overrides=[],
+        role_catalog=role_catalog(),
+    )
+    monkeypatch.setattr(
+        InferenceBackend, 'all_by_fields', AsyncMock(return_value=[backend])
+    )
+    read = AsyncMock(return_value=SimpleNamespace(model_type='qwen3'))
+    monkeypatch.setattr(scheduler, 'get_pretrained_config_with_workers', read)
+    scope = dict(owner_principal_id=7, cluster_id=None)
+    preview = await resolver.load_pd_deployment_resolution(
+        None, draft, resolution_context=context, **scope
+    )
+    assert preview.plan is not None, preview.reasons
+    connector = preview.plan.mode_spec.role('prefill').connector
+    assert connector['kv_connector'] == 'MooncakeConnectorV1'
+    probe = await resolver.prepare_pd_plan_probe(None, draft, **scope)
+    assert probe.layout_config is read.return_value
+    assert [call.kwargs['backend_family'] for call in read.await_args_list] == [
+        'vLLM',
+        'vLLM',
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'pin,available,second_vendor,expected',
+    [
+        (None, ['amd', 'nv'], 'AMD', ('nv', 'nv')),
+        ('nv', ['amd', 'nv'], 'AMD', ('nv', 'nv')),
+        ('amd', ['amd', 'nv'], 'AMD', None),
+        (None, ['amd'], 'AMD', None),
+        (None, ['amd', 'nv'], 'NVIDIA', ('amd', 'nv')),
+    ],
+)
+async def test_pd_independent_versions_follow_role_frameworks(
+    pin, available, second_vendor, expected
+):
+    from gpustack.server.pd import mode_resolver as resolver
+    from tests.pd_role_catalog import role_catalog
+
+    draft = deployment()
+    draft.image_name = None
+    draft.backend = 'vendor-custom'
+    draft.roles[1].backend_version = pin
+    draft.roles[1].worker_selector = {'pool': 'nv'}
+    configs = {
+        'amd': {'image_name': 'example/engine:amd', 'custom_framework': 'rocm'},
+        'nv': {'image_name': 'example/engine:nv', 'built_in_frameworks': ['cuda']},
+    }
+    backend = InferenceBackend(
+        backend_name=draft.backend,
+        backend_family='vLLM',
+        default_version='amd',
+        version_configs=VersionConfigDict(
+            root={key: configs[key] for key in available}
+        ),
+    )
+    workers = [
+        SimpleNamespace(
+            name=pool,
+            worker_version=resolver.__version__,
+            labels={'pool': pool},
+            status=SimpleNamespace(
+                gpu_devices=[
+                    SimpleNamespace(vendor=vendor, type=framework, runtime_version=None)
+                ],
+                kernel=SimpleNamespace(name='Linux', architecture='x86_64'),
+                pd_execution_versions=[1],
+                pd_execution_features=['frozen_backend_family'],
+            ),
+        )
+        for pool, vendor, framework in [
+            ('nv', 'NVIDIA', 'cuda'),
+            ('amd', second_vendor, 'rocm'),
+        ]
+    ]
+    context = resolver.PDResolutionContext(
+        workers_by_cluster={1: workers},
+        backends_by_scope={(draft.backend, 7): backend},
+        overrides=[],
+        role_catalog=role_catalog(),
+    )
+    result = await resolver.load_pd_deployment_resolution(
+        object(), draft, owner_principal_id=7, cluster_id=1, resolution_context=context
+    )
+    assert backend.default_version == 'amd'
+    assert list(backend.version_configs.root) == available
+    assert draft.backend_version is None
+    if expected is None:
+        assert result.plan is None
+        assert result.status == 'mismatch'
+        assert not resolver.resolution_can_commit(result)
+        if pin:
+            assert result.reasons[0].role == 'decode'
+            assert result.reasons[0].code == 'version_not_found'
+        return
+    assert result.plan is not None, result.reasons
+    assert resolver.resolution_can_commit(result)
+    for name, version in zip(('prefill', 'decode'), expected):
+        assert result.plan.roles[name].backend_version == version
+        assert result.plan.roles[name].image_name == configs[version]['image_name']
+
+
+@pytest.mark.parametrize('family', [None, 'SGLang'])
+def test_pd_recipe_rejects_missing_or_incompatible_engine_family(family):
+    from gpustack.server.pd.mode_resolver import resolve_pd_deployment
+
+    draft = deployment()
+    draft.roles[1].backend = 'vendor'
+    backend = InferenceBackend(backend_name='vendor', backend_family=family)
+    result = resolve_pd_deployment(draft, {'nvidia'}, {'vendor': backend}, {})
+    assert result.plan is None
+    assert result.reasons[0].code == 'invalid_roles'
+    assert 'vendor' in result.reasons[0].message
+    assert 'backend_families is required' not in result.reasons[0].message
+
+
+def test_compatible_vllm_role_cannot_override_the_nixl_transport():
+    from gpustack.server.pd.mode_resolver import resolve_pd_deployment
+
+    draft = deployment()
+    draft.backend = 'vendor'
+    draft.roles[0].backend_parameters = [
+        '--kv-transfer-config',
+        '{"kv_connector":"Different","kv_role":"kv_producer"}',
+    ]
+    backend = InferenceBackend(backend_name='vendor', backend_family='vLLM')
+    result = resolve_pd_deployment(draft, {'nvidia'}, {'vendor': backend}, {})
+    assert result.plan is None
+    assert result.reasons[0].code == 'invalid_connector_override'
 
 
 def test_custom_image_needs_confirmation_and_can_commit():
@@ -2853,3 +3141,40 @@ def test_resolve_pd_deployment_skips_feature_probing_when_base_plan_is_none(
     assert res.plan is None
     assert res.available_features == []
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "legacy_skip,server,model,prefill,expected_reason",
+    [
+        (False, None, None, None, "invalid_configuration"),
+        (False, None, "warn", None, "engine_validation_warning"),
+        (False, "strict", "warn", None, "invalid_configuration"),
+        (True, None, None, None, None),
+        (True, "strict", None, None, "invalid_configuration"),
+        (True, None, "strict", None, "invalid_configuration"),
+        (True, None, None, "strict", "invalid_configuration"),
+        (True, None, "warn", None, "engine_validation_warning"),
+    ],
+)
+def test_resolved_pairing_respects_legacy_skip_and_explicit_policies(
+    config, monkeypatch, legacy_skip, server, model, prefill, expected_reason
+):
+    from gpustack.server.pd.mode_resolver import (
+        resolve_pd_deployment,
+        resolution_can_commit,
+    )
+
+    monkeypatch.setattr(config, "scheduler_validation", server)
+    draft = deployment()
+    if legacy_skip:
+        draft.env = {"GPUSTACK_SKIP_MODEL_EVALUATION": "1"}
+    draft.roles[0].backend_parameters = ["--dtype=float16"]
+    draft.roles[1].backend_parameters = ["--dtype=bfloat16"]
+    draft.scheduler_validation = model
+    draft.roles[0].scheduler_validation = prefill
+    result = resolve_pd_deployment(draft, {"nvidia"}, {}, {})
+    assert resolution_can_commit(result) is (expected_reason != "invalid_configuration")
+    dtype_reasons = [
+        reason.code for reason in result.reasons if "different dtype" in reason.message
+    ]
+    assert dtype_reasons == ([expected_reason] if expected_reason else [])

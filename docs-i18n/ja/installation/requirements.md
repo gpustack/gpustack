@@ -31,7 +31,7 @@ GPUStack サーバーは状態を SQL データベースに保存します。サ
 !!! note
 
     - openGauss は PostgreSQL、OceanBase は MySQL と互換性があるため、URL スキームにはそれぞれ `postgresql://` と `mysql://` を使用します。
-    - openGauss を使用する場合、デフォルトの `sha256` 専用パスワード形式（`password_encryption_type = 2`）はサポートされていないため、データベースロールを作成または更新する前に `password_encryption_type = 1`（推奨）または `0` を設定してください。
+    - openGauss を使用する場合、デフォルトの `sha256` 専用パスワード形式（`password_encryption_type = 2`）はサポートされていません。データベースロールを作成または更新する前に、`gs_guc reload` を使用して `password_encryption_type = 1`（推奨）または `0` を設定し（例：`gs_guc reload -D <data_dir> -c "password_encryption_type = 1"`、クラスターの場合は `-N all -I all`。セッション内の `SET` は使用できません）、ロールを作成するか `ALTER USER` で既存ロールのパスワードを再設定してください。
 
 設定例は、[外部データベースの使用](installation.md#using-an-external-database)をご覧ください。
 
@@ -48,6 +48,7 @@ GPUStack は、推論バックエンド用に次の汎用アクセラレータ�
 - [x] Iluvatar GPU（実験的）
 - [x] Cambricon MLU（実験的）
 - [x] T-Head PPU（実験的）
+- [x] Intel GPU（実験的）
 
 GPUStack を実行する前に、必要なドライバーとツールキットがすべてインストールされていることを確認してください。
 
@@ -277,6 +278,50 @@ sudo ppu-smi
 
 - [x] [vLLM](https://github.com/vllm-project/vllm)
 - [x] [SGLang](https://github.com/sgl-project/sglang)
+- [x] カスタム
+
+### Intel GPU { #intel-gpu }
+
+Intel Arc Pro B60（Battlemage）上の Docker および Kubernetes デプロイメントで検証済みです。
+
+#### 要件 { #requirements_9 }
+
+- `/dev/dri/card*` と `/dev/dri/renderD*` を公開する [Intel GPU カーネルドライバー](https://dgpu-docs.intel.com/driver/installation.html)（`i915` または `xe`）。
+- **Docker**：[CDI](https://docs.docker.com/reference/cli/dockerd/#enable-cdi-devices) が有効な Docker（Docker < 28 では `/etc/docker/daemon.json` に `"features": {"cdi": true}` を設定）。Intel はコンテナランタイムを提供しないため、デバイスは CDI（`intel.com/gpu`）経由で注入されます。`-e GPUSTACK_RUNTIME_DOCKER_RESOURCE_INJECTION_POLICY=CDI` を渡し、CDI 仕様ディレクトリをワーカーコンテナにバインドマウントしてください（デフォルト `/var/run/cdi:/var/run/cdi`）。ワーカーは Intel の `intel-cdi-specs-generator` と同じ命名規則（`0000-2b-00-0-0xe211`）でデバイスを命名し、同じファイル名（`intel.com-gpu.yaml`）を書き出すため、競合せず互いに置き換わります。
+- **Kubernetes**：コンテナ `RuntimeClass` は不要です。ワーカーはクラス指定の NFD `NodeFeatureRule`（`feature.node.kubernetes.io/pci-03_8086.present=true`）によって Intel GPU ノードにスケジュールされます。すでに Intel 独自の NFD ラベル（例：`intel.feature.node.kubernetes.io/gpu=true`）を公開しているクラスターでは、`worker.intel.nodeSelector` でワーカーを固定できます。
+
+!!! note "Kubernetes の分離"
+
+    デフォルトでは `worker.intel.injectionPolicy` は空で、ランタイムの `Auto` に委任されます。クラスターのオペレーターが Intel カードを管理している場合（v0.13.0+）はデバイスプラグイン（`KDP`）経由でカードを注入し、それ以外の場合は `Env` にフォールバックします。`Env` モードではモデル Pod は特権モードで動作し、`ZE_AFFINITY_MASK` と `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1` でカードを選択するため、Kubernetes スケジューラーは Pod がどのカードを使用しているかを把握しません。デバイスプラグインや DRA 経由でカードを要求するワークロードと共有しないでください。動作を上書きする場合は `worker.intel.injectionPolicy` を `Auto`、`KDP`、または `Env` に明示的に設定します。
+
+Level Zero ローダーと Intel GPU ユーザーモードドライバーは GPUStack ワーカーイメージに同梱されているため、デバイス検出のためにホストにユーザー空間ドライバーをインストールする必要はありません。推論バックエンドイメージにはそれぞれ独自のコピーが含まれています。
+
+次のコマンドで確認します。
+
+```bash
+ls /dev/dri/card* /dev/dri/renderD*
+```
+
+!!! note "`--privileged` なしでワーカーを実行する"
+
+    カードの UUID を指定して CDI 経由でデバイスを渡し、ワーカーがメモリ使用量と使用率を読み取れるように `PERFMON` ケイパビリティを追加します。
+
+    ```bash
+    docker run ... \
+        --device intel.com/gpu=<uuid> \
+        --cap-add PERFMON \
+        ...
+    ```
+
+    `PERFMON`（または `CAP_SYS_ADMIN`）がない場合、Xe ドライバーは使用中 VRAM とエンジン稼働状況を隠すため、すべてのカードが完全に空きとして報告され、使用率は利用不可となり、ワーカーは警告ログを出力します。使用率と消費電力は、プラットフォームがエンジンおよび電力カウンターを公開していることにも依存するため、一部の仮想マシンでは取得できません。ワーカーは割り当てられたカードのみを一覧表示するため、管理対象とするカードをすべて渡してください。
+
+!!! note "代わりにホストの Level Zero ライブラリをマウントする"
+
+    ホストのライブラリをマウントして同梱ライブラリを置き換える場合、動的リンカー（`ldconfig` または `LD_LIBRARY_PATH`）が `libze_loader.so.1` を見つけられる必要があります。古すぎるディストリビューションのパッケージ（例：Ubuntu 24.04 の `libze-intel-gpu1` 23.43）は Battlemage GPU を初期化できません。Intel の [compute-runtime](https://github.com/intel/compute-runtime/releases) リリースのパッケージを使用してください。
+
+#### 対応推論バックエンド { #supported-inference-backends_9 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm)（カスタムイメージが必要。組み込みランナーイメージは未提供）
 - [x] カスタム
 
 ## ネットワークの要件 { #networking-requirements }

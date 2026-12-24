@@ -32,7 +32,7 @@ are refused by the parameter models rather than accepted and ignored; see
 import logging
 from functools import partial
 from math import ceil
-from typing import Annotated, Any, AsyncIterator, Dict, List
+from typing import Annotated, Any, AsyncIterator, Dict, List, Sequence
 
 from fastapi import APIRouter, Query
 from sqlalchemy import String, case, cast, func, literal, select
@@ -71,11 +71,12 @@ from gpustack.utils.export_limits import (
     build_export_estimate,
     export_columns_payload,
 )
+from gpustack.utils.usage_details_export import duration_ms as _duration_ms
 from gpustack.utils.usage_requests_export import (
     REQUESTS_EXPORT_SHEET_KEY,
     build_requests_export_columns,
     requests_export_column_keys,
-    requests_export_row,
+    requests_export_row_from_record,
 )
 
 logger = logging.getLogger(__name__)
@@ -185,11 +186,7 @@ def _build_request_item(row: Any) -> UsageRequestItem:
     """One projected row → one of the caller's own requests."""
     started_at = row.started_at
     completed_at = row.completed_at
-    duration_ms = (
-        int((completed_at - started_at).total_seconds() * 1000)
-        if started_at is not None and completed_at is not None
-        else None
-    )
+    duration_ms = _duration_ms(started_at, completed_at)
     input_tokens = int(row.prompt_token_count or 0)
     output_tokens = int(row.completion_token_count or 0)
     return UsageRequestItem(
@@ -247,23 +244,20 @@ class _RequestKeyExistence:
             key.deleted = key.id not in self._existing
 
 
+def _build_request_export_batch(rows: Sequence[Any], _: Any) -> List[Sequence[Any]]:
+    return [requests_export_row_from_record(row, _shown_model(row)) for row in rows]
+
+
 async def _stream_request_rows(
     session, query: DetailsQuery, total: int
 ) -> AsyncIterator[Any]:
-    """The own-requests export rows, built exactly as the list builds them.
+    """The own-requests export rows, built with the same field rules as the list.
 
     ``total`` is the count the export was planned with; the stream stops
     there, for the reason ``usage_details._stream_rows`` gives.
     """
-    existence = _RequestKeyExistence()
-
-    async def build(rows, enrich_session) -> List[UsageRequestItem]:
-        items = [_build_request_item(row) for row in rows]
-        await existence.resolve(enrich_session, items)
-        return items
-
     async for row in _stream_rows(
-        session, query, build, requests_export_row, "own requests", total
+        session, query, _build_request_export_batch, "own requests", total
     ):
         yield row
 

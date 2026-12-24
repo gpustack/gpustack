@@ -7,6 +7,7 @@ cache is refused at configuration time instead of starting degraded.
 """
 
 import types
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -63,6 +64,156 @@ def _local():
     return ExtendedKVCacheConfig(enabled=True, ram_size=20)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["strict", "warn"])
+@pytest.mark.parametrize("grouped", [False, True])
+async def test_local_cache_skips_310p_before_scoring_or_group_capacity(
+    config, monkeypatch, mode, grouped
+):
+    from gpustack.policies.resource_view import ResourceView
+    from gpustack.scheduler.group_capacity import GroupCapacity
+    from gpustack.scheduler.scheduler import find_candidate
+    from gpustack.schemas.models import DisaggregationSpec, RoleSpec
+    from tests.fixtures.workers.fixtures import (
+        linux_ascend_1_910b_64gx8,
+        linux_ascend_2_910b_64gx8,
+    )
+    from tests.utils.model import new_model
+
+    first = linux_ascend_1_910b_64gx8(return_device=1)
+    second = linux_ascend_2_910b_64gx8(return_device=1)
+    first.status.gpu_devices[0].arch_family = "Ascend310P3"
+    second.status.gpu_devices[0].arch_family = "Ascend910B3"
+    workers = [first, second]
+    model = new_model(
+        1,
+        "cache",
+        huggingface_repo_id="org/model",
+        backend=BackendEnum.VLLM,
+        image_name="custom-vllm",
+        backend_version="0.23.0",
+        cluster_id=first.cluster_id,
+        scheduler_validation=mode,
+        env={"GPUSTACK_MODEL_VRAM_CLAIM": str(2 * 1024**3)},
+        extended_kv_cache=None if grouped else _local(),
+    )
+    monkeypatch.setattr("gpustack.envs.SCHEDULER_SCALE_UP_LOCALITY_MAX_SCORE", 0)
+    metadata = types.SimpleNamespace(
+        architectures=["LlamaForCausalLM"],
+        num_hidden_layers=2,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        hidden_size=1024,
+        vocab_size=32768,
+        max_position_embeddings=2048,
+        torch_dtype="bfloat16",
+    )
+    monkeypatch.setattr(
+        "gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers",
+        AsyncMock(return_value=metadata),
+    )
+    view = ResourceView([])
+    if grouped:
+        model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
+        model.roles = [
+            RoleSpec(name="prefill", extended_kv_cache=_local()),
+            RoleSpec(name="decode"),
+        ]
+        capacity = GroupCapacity(config, model, workers, [], resource_view=view)
+        ids = [first.id, second.id]
+        assert await capacity("prefill", ids, []) == {first.id: 0, second.id: 1}
+        assert await capacity("decode", ids, []) == {first.id: 1, second.id: 1}
+    else:
+        winner, messages = await find_candidate(
+            None,
+            config,
+            model,
+            workers,
+            [],
+            resource_view=view,
+            backend_families={},
+            families_by_owner={},
+        )
+        assert winner and winner.worker.id == second.id, messages
+        assert not winner.validation_warnings
+        assert "310P" not in " ".join(messages)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,command,params,expected,reads",
+    [
+        ("strict", None, [], [1], 1),
+        ("warn", None, [], [0, 1], 0),
+        ("warn", None, ["--no-enable-prefix-caching"], [0], 0),
+        ("warn", "vllm serve /m --no-enable-prefix-caching", [], [0], 0),
+        (
+            "warn",
+            "vllm serve /m --no-enable-prefix-caching",
+            ["--enable-prefix-caching"],
+            [0, 1],
+            0,
+        ),
+        ("warn", "vllm serve /m --no-enable-prefix-caching={{disable}}", [], [0, 1], 0),
+    ],
+)
+async def test_local_cache_narrows_mixed_worker_using_auto_runner_snapshot(
+    monkeypatch, mode, command, params, expected, reads
+):
+    from gpustack.policies.base import WorkerFilterChain
+    from gpustack.policies.worker_filters.backend_framework_filter import (
+        BackendFrameworkFilter,
+    )
+    from gpustack.scheduler import evaluator, scheduler
+    from gpustack.schemas.runner_source import RunnerOverrideEntry
+    from tests.fixtures.workers.fixtures import linux_nvidia_4_4080_16gx4
+    from tests.utils.mock import mock_async_session
+    from tests.utils.model import new_model
+
+    worker = linux_nvidia_4_4080_16gx4()
+    worker.status.gpu_devices = worker.status.gpu_devices[:2]
+    for gpu, runtime in zip(worker.status.gpu_devices, ("12.9", "13.0")):
+        gpu.runtime_version = runtime
+    model = new_model(
+        1,
+        "hybrid",
+        huggingface_repo_id="org/model",
+        backend=BackendEnum.VLLM,
+        cluster_id=worker.cluster_id,
+        scheduler_validation=mode,
+        run_command=command,
+        backend_parameters=params,
+        extended_kv_cache=_local(),
+    )
+    monkeypatch.setattr(
+        "gpustack.policies.worker_filters.backend_framework_filter.async_session",
+        mock_async_session,
+    )
+    monkeypatch.setattr(
+        BackendFrameworkFilter, "_has_supported_runners", AsyncMock(return_value=True)
+    )
+    overrides = [object()]
+    fetch = AsyncMock(return_value=overrides)
+    monkeypatch.setattr(RunnerOverrideEntry, "all", fetch)
+
+    def resolve(_model, _worker, gpu, runner_overrides=None):
+        assert runner_overrides is overrides
+        return "0.32.0" if gpu.runtime_version == "12.9" else "0.34.0"
+
+    monkeypatch.setattr(evaluator, "_resolve_target_vllm_version", resolve)
+    metadata = AsyncMock(
+        return_value={"layer_types": ["linear_attention", "full_attention"]}
+    )
+    monkeypatch.setattr(evaluator, "get_pretrained_config_with_workers", metadata)
+    chain = WorkerFilterChain(scheduler.placement_worker_filters(model, None))
+    kept, messages = await chain.filter([worker])
+    assert len(kept) == 1, messages
+    assert [g.index for g in kept[0].status.gpu_devices] == expected
+    assert [g.index for g in worker.status.gpu_devices] == [0, 1]
+    fetch.assert_awaited_once()
+    assert metadata.await_count == reads
+
+
 @pytest.mark.parametrize(
     "gpus, backend_version",
     [
@@ -100,34 +251,46 @@ def test_ascend_backend_version_below_floor_is_reported():
     assert "0.20.2" in message
 
 
+def test_warn_allows_ascend_version_floor_but_requires_prefix_caching():
+    from gpustack.validation.scheduler import EngineValidation
+
+    model = _model(_local(), "0.20.2-custom")
+    workers = [_worker(("ascend", "Ascend910B3"))]
+    validation = EngineValidation(mode="warn")
+    assert (
+        evaluate_local_extended_kv_cache(model, workers, validation=validation) is None
+    )
+    assert len(validation.warnings) == 1
+    assert "vLLM Ascend 0.21.0" in validation.warnings[0]
+
+    model.scheduler_validation = "warn"
+    model.backend_parameters = ["--no-enable-prefix-caching"]
+    assert "prefix caching" in evaluate_local_extended_kv_cache(model, workers)
+
+
 @pytest.mark.parametrize(
-    "gpu, backend_version, supported",
+    "gpu, backend_version",
     [
-        # Pipeline parallelism on SimpleCPUOffloadConnector requires vLLM >= 0.33.0.
-        (("ascend", "Ascend910B3"), "0.32.0", False),
-        (("ascend", "Ascend910B3"), "0.33.0", True),
-        (("nvidia", None), "0.33.0", True),
-        (("nvidia", None), "0.34.0", True),
-        (("amd", None), "0.33.0", True),
-        # Earlier CUDA/ROCm releases (< 0.33.0) use legacy LMCacheConnectorV1.
-        (("nvidia", None), "0.32.0", True),
-        (("amd", None), "0.32.0", True),
+        (("ascend", "Ascend910B3"), "V0.32.0-custom"),
+        (("ascend", "Ascend910B3"), "0.33.0"),
+        (("ascend", "Ascend910B3"), "0.34.0"),
+        (("ascend", "Ascend910B3"), "0.34.0-rc1-custom"),
+        (("ascend", "Ascend910B3"), "0.35.0-custom"),
+        (("ascend", "Ascend910B3"), "nightly-custom"),
+        (("ascend", "Ascend910B3"), None),
+        (("nvidia", None), "0.33.0"),
+        (("nvidia", None), "0.34.0"),
+        (("amd", None), "0.33.0"),
+        (("nvidia", None), "0.32.0"),
+        (("amd", None), "0.32.0"),
     ],
 )
 @pytest.mark.parametrize("pp_args", [["--pipeline-parallel-size", "2"], ["-pp", "2"]])
-def test_pipeline_parallel_requires_vllm_0_33_for_simple_cpu_offload(
-    gpu, backend_version, supported, pp_args
-):
-    message = evaluate_local_extended_kv_cache(
-        _model(_local(), backend_version, backend_parameters=pp_args), [_worker(gpu)]
-    )
-
-    if supported:
-        assert message is None
-    else:
-        assert message is not None
-        assert "vLLM Ascend 0.33.0" in message
-        assert backend_version in message
+def test_pipeline_parallel_does_not_block_deployment(gpu, backend_version, pp_args):
+    model = _model(_local(), backend_version, backend_parameters=pp_args)
+    if backend_version is None:
+        model.image_name = "custom/ascend:latest"
+    assert evaluate_local_extended_kv_cache(model, [_worker(gpu)]) is None
 
 
 @pytest.mark.parametrize(
@@ -169,14 +332,14 @@ def test_prefix_caching_disabled_conflict_is_reported(
         (("ascend", "Ascend910B3", "9.0"), None, "0.21.0"),
         # Auto on CANN 9.3 resolves to vLLM 0.34.0, which meets the floor.
         (("ascend", "Ascend910B3", "9.3"), None, None),
+        (("ascend", "Ascend910B3", "9.3"), ["--pp=3"], None),
         # Auto on CUDA 12.9 resolves to vLLM 0.32.0 (legacy LMCacheConnectorV1).
         (("nvidia", None, "12.9"), None, None),
         (("nvidia", None, "12.9"), ["--pipeline-parallel-size", "2"], None),
         # Auto on CUDA 13.0 resolves to vLLM 0.34.0: OK with PP, blocks disabled prefix caching.
         (("nvidia", None, "13.0"), ["--pipeline-parallel-size", "2"], None),
         (("nvidia", None, "13.0"), ["--no-enable-prefix-caching"], "prefix caching"),
-        # Auto on CANN 9.2 resolves to vLLM 0.32.0: blocked with PP.
-        (("ascend", "Ascend910B3", "9.2"), ["--pipeline-parallel-size", "2"], "0.33.0"),
+        (("ascend", "Ascend910B3", "9.2"), ["--pipeline-parallel-size", "2"], None),
     ],
 )
 def test_auto_selected_runner_version_enforces_the_same_floor(
@@ -320,33 +483,14 @@ def test_pd_advisory_engine_range_keeps_accelerator_incompatibility():
     assert "0.21.0" not in message
 
 
-def test_pd_mode_enforces_pipeline_parallel_safety_floor():
-    """Known unsafe PP block-count bounds (< 0.33.0) stay enforced even in PD
-    mode while the general Ascend 0.21.0 floor remains advisory."""
+@pytest.mark.parametrize("version", ["0.32.0", "0.33.0", "0.34.0", "nightly-custom"])
+def test_ascend_pd_allows_pipeline_parallelism(version):
     from gpustack.schemas.models import DisaggregationSpec
 
-    model = _model(
-        _local(),
-        "0.32.0",
-        backend_parameters=["--pipeline-parallel-size", "2"],
-    )
+    model = _model(_local(), version, backend_parameters=["--pp=3"])
     model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
-    message = evaluate_local_extended_kv_cache(
-        model, [_worker(("ascend", "Ascend910B3"))]
-    )
-    assert message is not None
-    assert "0.33.0" in message
-
-    model_safe = _model(
-        _local(),
-        "0.33.0",
-        backend_parameters=["--pipeline-parallel-size", "2"],
-    )
-    model_safe.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
     assert (
-        evaluate_local_extended_kv_cache(
-            model_safe, [_worker(("ascend", "Ascend910B3"))]
-        )
+        evaluate_local_extended_kv_cache(model, [_worker(("ascend", "Ascend910B3"))])
         is None
     )
 

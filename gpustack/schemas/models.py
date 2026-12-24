@@ -53,8 +53,10 @@ from gpustack.schemas.links import (
     ModelInstanceModelFileLink,
 )
 from gpustack.utils.name import bounded_follower_name
+from gpustack.utils.recipes import SPECULATIVE_ALGORITHM_PATTERN
 from gpustack.utils.command import find_parameter, find_bool_parameter
 from gpustack.utils.envs import should_skip_model_evaluation
+from gpustack.validation.scheduler import EngineValidation, SchedulerValidation
 from gpustack.schemas.model_routes import (
     ModelRoute,
     ModelRouteTarget,
@@ -106,6 +108,15 @@ class PlacementStrategyEnum(str, Enum):
     BINPACK = "binpack"
 
 
+class RequestPriorityModeEnum(str, Enum):
+    """How the gateway hands a caller's request priority to an engine."""
+
+    OFF = "OFF"
+    AUTO = "AUTO"
+    INCREASE = "INCREASE"
+    DECREASE = "DECREASE"
+
+
 class BackendEnum(str, Enum):
     VLLM = "vLLM"
     VOX_BOX = "VoxBox"
@@ -115,6 +126,20 @@ class BackendEnum(str, Enum):
 
 
 _RESERVED_BACKEND_NAMES = frozenset(backend.value.lower() for backend in BackendEnum)
+
+
+def canonical_builtin_backend_name(name: Optional[str]) -> Optional[str]:
+    """Resolve built-in names case-insensitively and preserve other backend names."""
+    if not isinstance(name, str):
+        return name
+    return next(
+        (
+            backend.value
+            for backend in BackendEnum
+            if backend.value.lower() == name.strip().lower()
+        ),
+        name,
+    )
 
 
 class BackendSourceEnum(str, Enum):
@@ -516,12 +541,22 @@ class ModelSource(BaseModel):
 
 
 class SpeculativeConfig(BaseModel):
-    """Configuration for speculative decoding."""
+    """Configuration for speculative decoding.
+
+    Further options are backend parameters, e.g. vLLM's
+    --speculative-config.draft_sample_method=probabilistic, which the worker
+    merges with these fields; the parameters win where both set a key.
+    """
 
     enabled: bool = False
     """Whether speculative decoding is enabled."""
-    algorithm: Optional[SpeculativeAlgorithmEnum] = None
-    """The algorithm to use for speculative decoding."""
+    algorithm: Optional[str] = None
+    """The algorithm to use for speculative decoding, lower-cased.
+
+    eagle3, mtp and ngram are mapped to each backend's own name for them; any
+    other is passed on as the backend names it, e.g. dflash, as vLLM's method
+    and, upper-cased, as SGLang's algorithm. Unset with a draft model, vLLM
+    takes the method from the draft model's config."""
     draft_model: Optional[str] = None
     """The draft model to use for speculative decoding.
 
@@ -533,6 +568,24 @@ class SpeculativeConfig(BaseModel):
     """Minimum length of the n-gram to match."""
     ngram_max_match_length: Optional[int] = None
     """Maximum length of the n-gram to match."""
+
+    @field_validator("algorithm", mode="before")
+    @classmethod
+    def _lower_algorithm(cls, value):
+        if isinstance(value, Enum):
+            value = value.value
+        if isinstance(value, str):
+            value = value.strip().lower() or None
+        if value is not None and (
+            not isinstance(value, str)
+            or not SPECULATIVE_ALGORITHM_PATTERN.fullmatch(value)
+        ):
+            raise ValueError(
+                f"{value!r} is not a speculative decoding algorithm. Use a name "
+                "starting with a letter and containing only letters, digits "
+                "and underscores, e.g. eagle3 or deepseek_mtp."
+            )
+        return value
 
 
 # Prefill/decode disaggregation. A Model with `roles` set is a *group*: one
@@ -593,6 +646,54 @@ ROUTER_DEFAULT_CPU = 2.0
 ROUTER_DEFAULT_MEMORY = 2 * 1024**3
 
 
+class VolumeMountTypeEnum(str, Enum):
+    HOST_PATH = "host_path"
+    PVC = "pvc"
+
+
+class VolumeMount(BaseModel):
+    """A deployment-level volume mount attached to inference containers."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: VolumeMountTypeEnum = PydanticField(
+        default=VolumeMountTypeEnum.HOST_PATH,
+        description="Volume source type: 'host_path' or 'pvc' (Kubernetes only).",
+    )
+    mount_path: str = PydanticField(
+        description="Absolute target path inside the inference container.",
+    )
+    read_only: bool = PydanticField(
+        default=False,
+        description="Mount the volume read-only inside the container.",
+    )
+    host_path: Optional[str] = PydanticField(
+        default=None,
+        description="Absolute host directory path (required when type is 'host_path').",
+    )
+    claim_name: Optional[str] = PydanticField(
+        default=None,
+        description=(
+            "Existing Kubernetes PersistentVolumeClaim name in the workload "
+            "namespace (required when type is 'pvc')."
+        ),
+    )
+    sub_path: Optional[str] = PydanticField(
+        default=None,
+        description=(
+            "Optional relative sub-path within the PersistentVolumeClaim "
+            "(only valid when type is 'pvc')."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _validate_and_normalize(self):
+        from gpustack.validation.volume_mounts import validate_volume_mount_entry
+
+        validate_volume_mount_entry(self)
+        return self
+
+
 class RoleDefaultSuppressions(BaseModel):
     backend_parameters: List[str] = Field(default_factory=list)
     env: List[str] = Field(default_factory=list)
@@ -646,7 +747,9 @@ class RoleSpec(BaseModel):
         return value.strip() or None if isinstance(value, str) else value
 
     backend_parameters: Optional[List[str]] = None
+    scheduler_validation: Optional[SchedulerValidation] = None
     env: Optional[Dict[str, str]] = None
+    volume_mounts: Optional[List[VolumeMount]] = None
     default_suppressions: Optional[RoleDefaultSuppressions] = None
     env_mode: Optional[Literal["merge", "replace"]] = Field(
         default=None,
@@ -1098,6 +1201,54 @@ class DegradationReasonEnum(str, Enum):
         return self.value
 
 
+def canonicalize_role_backends(
+    roles: Optional[List[RoleSpec]],
+) -> Optional[List[RoleSpec]]:
+    if roles is None:
+        return None
+    canonical_roles = []
+    changed = False
+    for role in roles:
+        backend = canonical_builtin_backend_name(role.backend)
+        if backend != role.backend:
+            role = role.model_copy(update={"backend": backend})
+            changed = True
+        canonical_roles.append(role)
+    return canonical_roles if changed else roles
+
+
+def canonicalize_model_backend_names(model: "ModelSpecBase") -> "ModelSpecBase":
+    """Return a view with canonical built-in backend and role names."""
+    update = {}
+    backend = canonical_builtin_backend_name(getattr(model, "backend", None))
+    if backend != getattr(model, "backend", None):
+        update["backend"] = backend
+    roles = getattr(model, "roles", None)
+    canonical_roles = canonicalize_role_backends(roles)
+    if canonical_roles != roles:
+        update["roles"] = canonical_roles
+    return model.model_copy(update=update) if update else model
+
+
+def canonicalize_changed_role_backends(
+    roles: Optional[List[RoleSpec]],
+    stored_roles: Optional[List[RoleSpec]],
+) -> Optional[List[RoleSpec]]:
+    """Canonicalize new or changed roles while preserving unchanged stored values."""
+    if roles is None:
+        return None
+    stored_by_name = {role.name: role for role in stored_roles or []}
+    canonical_roles = []
+    for role in roles:
+        stored_role = stored_by_name.get(role.name)
+        if stored_role is None or role.backend != stored_role.backend:
+            backend = canonical_builtin_backend_name(role.backend)
+            if backend != role.backend:
+                role = role.model_copy(update={"backend": backend})
+        canonical_roles.append(role)
+    return canonical_roles
+
+
 class ModelSpecBase(SQLModel, ModelSource):
 
     name: str = Field(index=True)
@@ -1135,6 +1286,9 @@ class ModelSpecBase(SQLModel, ModelSource):
     backend: Optional[str] = None
     backend_version: Optional[str] = None
     backend_parameters: Optional[List[str]] = Field(sa_type=JSON, default=None)
+    scheduler_validation: Optional[SchedulerValidation] = Field(
+        sa_type=String(6), default=None
+    )
     image_name: Optional[str] = None
     run_command: Optional[str] = Field(sa_type=Text, default=None)
     # Whether this deployment's inference server implements the Anthropic
@@ -1161,7 +1315,38 @@ class ModelSpecBase(SQLModel, ModelSource):
         sa_column_kwargs={"server_default": sa_false()},
     )
 
+    # Whether the gateway takes charge of the request priority on this
+    # deployment, and in which direction the engine reads one. ``OFF``, the
+    # default, leaves a request's priority alone: the gateway translates none,
+    # and one the client put in the body reaches the engine as sent. Every
+    # other value has the gateway overwrite it with the caller's own priority,
+    # in the direction the mode names -- ``AUTO`` being the engine family's
+    # own, larger values more urgent on SGLang and smaller ones first on vLLM.
+    #
+    # It is one switch for the whole chain: with any value but ``OFF`` the
+    # worker also starts the engine on priority scheduling --
+    # ``--scheduling-policy priority`` for vLLM, ``--enable-priority-scheduling``
+    # for SGLang -- unless the deployment's own parameters or run command
+    # already name a policy. So it is an execution field: changing it on a
+    # running deployment starts a new generation, and the instances the
+    # gateway translates a priority into are ones started to take it.
+    #
+    # Not nullable, for the reason ``native_anthropic_api`` is not: a NULL
+    # would be a second spelling of ``OFF``.
+    request_priority_mode: RequestPriorityModeEnum = Field(
+        default=RequestPriorityModeEnum.OFF,
+        nullable=False,
+        sa_column_kwargs={"server_default": RequestPriorityModeEnum.OFF.value},
+    )
+
     env: Optional[Dict[str, str]] = Field(sa_type=JSON, default=None)
+    volume_mounts: Optional[List[VolumeMount]] = Field(
+        default=None,
+        sa_column=Column(
+            pydantic_column_type(List[VolumeMount], exclude_none=True),
+            nullable=True,
+        ),
+    )
     restart_on_error: Optional[bool] = True
     distributable: Optional[bool] = Field(
         default=False,
@@ -1174,7 +1359,7 @@ class ModelSpecBase(SQLModel, ModelSource):
         schema_extra={"json_schema_extra": {"deprecated": True}},
     )
 
-    # Extended KV Cache configuration. Maps to vLLM's SimpleCPUOffloadConnector in local
+    # Extended KV Cache configuration. Maps to vLLM's CPU offload connector in local
     # mode (or a cache service in shared mode), and to SGLang's native HiCache
     # (LMCache in shared mode).
     extended_kv_cache: Optional[ExtendedKVCacheConfig] = Field(
@@ -1407,8 +1592,20 @@ class ModelWriteBase(ModelBase):
     pd_plan_commit: Optional[PDPlanCommit] = Field(default=None, exclude=True)
 
 
-class ModelCreate(ModelWriteBase):
+class ModelCreateDraft(ModelWriteBase):
+    """A deployment form can request a placement preview before selecting an engine."""
+
     enable_model_route: Optional[bool] = Field(default=None)
+
+    @field_validator("backend", mode="before")
+    @classmethod
+    def _canonicalize_backend(cls, v):
+        return canonical_builtin_backend_name(v)
+
+    @field_validator("roles")
+    @classmethod
+    def _canonicalize_role_backends(cls, v):
+        return canonicalize_role_backends(v)
 
     @field_validator("scaling_schedule")
     @classmethod
@@ -1446,6 +1643,10 @@ class ModelCreate(ModelWriteBase):
             if category not in known:
                 raise ValueError(f"Invalid category: {category}")
         return v
+
+
+class ModelCreate(ModelCreateDraft):
+    backend: str = PydanticField(pattern=r"\S")
 
 
 class ModelUpdate(ModelWriteBase):
@@ -1503,6 +1704,9 @@ class ModelPublic(
     _frozen_pd_mode: Optional[PDMode] = PrivateAttr(default=None)
     _frozen_pd_router: Optional["PDResolvedRole"] = PrivateAttr(default=None)
     _frozen_pd_role_platforms: Dict[str, str] = PrivateAttr(default_factory=dict)
+    _frozen_pd_engine_roles: Dict[str, "PDResolvedRole"] = PrivateAttr(
+        default_factory=dict
+    )
     _configured_kv_conductor: Optional[bool] = PrivateAttr(default=None)
     _frozen_pd_entrypoints: Dict[str, Optional[List[str]]] = PrivateAttr(
         default_factory=dict
@@ -1584,12 +1788,16 @@ class RoleEffectiveModel(ModelBase):
     _frozen_pd_mode: Optional[PDMode] = PrivateAttr(default=None)
     _frozen_pd_router: Optional["PDResolvedRole"] = PrivateAttr(default=None)
     _frozen_pd_role_platforms: Dict[str, str] = PrivateAttr(default_factory=dict)
+    _frozen_pd_engine_roles: Dict[str, "PDResolvedRole"] = PrivateAttr(
+        default_factory=dict
+    )
     _frozen_pd_entrypoints: Dict[str, Optional[List[str]]] = PrivateAttr(
         default_factory=dict
     )
     _frozen_pd_runner_roles: Dict[str, "PDResolvedRole"] = PrivateAttr(
         default_factory=dict
     )
+    _frozen_pd_runner_image: Optional[str] = PrivateAttr(default=None)
     # None, not False: a projection of a raw `Model` carries no bound plan,
     # and readers then derive the answer from the roles themselves.
     _configured_kv_conductor: Optional[bool] = PrivateAttr(default=None)
@@ -1624,6 +1832,7 @@ FROZEN_PD_ATTRS = (
     "_frozen_pd_mode",
     "_frozen_pd_router",
     "_frozen_pd_role_platforms",
+    "_frozen_pd_engine_roles",
     "_frozen_pd_entrypoints",
     "_frozen_pd_runner_roles",
     "_configured_kv_conductor",
@@ -1865,6 +2074,11 @@ def role_effective_model(model, role_name: Optional[str]):
     for name in FROZEN_PD_ATTRS:
         if hasattr(model, name):
             setattr(projected, name, getattr(model, name))
+    # A bound Runner is pinned in image_name just like a user image. Only
+    # the current role can establish its provenance, even if peers use the same tag.
+    if role.image_name:
+        runner = projected._frozen_pd_runner_roles.get(role.name)
+        projected._frozen_pd_runner_image = runner.pull_reference if runner else None
     if projected.disaggregation is not None:
         deployment_flag = getattr(model, "_deployment_skip_model_evaluation", None)
         projected._deployment_skip_model_evaluation = (
@@ -1928,6 +2142,15 @@ class ModelConfigSnapshot(BaseModel):
     env: Optional[Dict[str, str]] = None
     image_name: Optional[str] = None
     launch_image: Optional[str] = None
+    # Report overrides protect references to launch-only credentials without
+    # changing the inputs used for scheduling and runtime configuration.
+    report_backend_parameters: Optional[List[str]] = None
+    report_env: Optional[Dict[str, str]] = None
+    # Read from the Worker arguments before they are redacted for reporting.
+    injected_trust_remote_code: Optional[bool] = None
+    injected_env: Optional[Dict[str, str]] = None
+    """Variables the Worker set for this launch beyond `env` and the inherited
+    host environment, with credential values masked."""
     run_command: Optional[str] = None
     extended_kv_cache: Optional[ExtendedKVCacheConfig] = None
     speculative_config: Optional[SpeculativeConfig] = None
@@ -2629,6 +2852,10 @@ class ModelInstance(ModelInstanceBase, BaseModelMixin, table=True):
         "pd_revision_id",
     )
     id: Optional[int] = Field(default=None, primary_key=True)
+    scheduler_validation_result: Optional[EngineValidation] = Field(
+        default=None,
+        sa_column=Column(pydantic_column_type(EngineValidation), nullable=True),
+    )
     adapter_state: Optional[Dict[str, Dict[str, Any]]] = Field(
         sa_column=Column(JSON(none_as_null=True), nullable=True),
         default=None,
@@ -2737,6 +2964,7 @@ class ModelInstancePublic(
 ):
     id: int
     pd_revision_id: Optional[int] = None
+    scheduler_validation_result: Optional[EngineValidation] = None
     image_name: Optional[str] = None
     created_at: datetime
     updated_at: datetime
@@ -2778,6 +3006,7 @@ class ModelInstanceLogSource(BaseModel):
 class ModelInstanceLogRestartEntry(BaseModel):
     """One main serve log session on disk, with optional UX label time."""
 
+    restart_count: Optional[int] = Field(default=None, ge=0)
     sources: List[ModelInstanceLogSource] = Field(default_factory=list)
     previous: bool = False
     started_at: Optional[datetime] = Field(
@@ -2802,6 +3031,9 @@ class ModelInstanceLogWorkerOption(BaseModel):
 
     worker_id: int
     name: str = ""
+    current_restart_count: Optional[int] = Field(
+        default=None, ge=0, description="Set by Workers supporting absolute log rounds."
+    )
     restarts: List[ModelInstanceLogRestartEntry] = Field(default_factory=list)
     error: Optional[str] = Field(
         default=None,
@@ -2812,6 +3044,7 @@ class ModelInstanceLogWorkerOption(BaseModel):
 class ServeLogOptionsResponse(BaseModel):
     """Worker GET /serveLogOptions JSON; also validates that payload when the server proxies."""
 
+    current_restart_count: Optional[int] = Field(default=None, ge=0)
     restarts: List[ModelInstanceLogRestartEntry] = Field(default_factory=list)
 
     @model_validator(mode="before")
@@ -3056,10 +3289,12 @@ def get_backend(model: ModelSpecBase, role: Optional[RoleSpec] = None) -> str:
     if model.backend:
         return model.backend
 
-    if is_gguf_model(model):
-        return BackendEnum.CUSTOM
+    return default_backend(model)
 
-    return BackendEnum.VLLM
+
+def default_backend(model: ModelSource) -> BackendEnum:
+    """Resolve an unselected engine from the deployment's model source."""
+    return BackendEnum.CUSTOM if is_gguf_model(model) else BackendEnum.VLLM
 
 
 def get_engine_version(
@@ -3081,18 +3316,43 @@ def get_engine_version(
     )
 
 
+def frozen_backend_family(
+    model: ModelSpecBase, role: Optional[RoleSpec] = None
+) -> Optional[str]:
+    """Read the independent engine selected by this execution revision."""
+    engines = getattr(model, "_frozen_pd_engine_roles", None)
+    if not engines:
+        return None
+    if role is not None:
+        engine = engines.get(role.name)
+        return engine.backend_family if engine else None
+    # A role projection has its own backend at the top level. Names are
+    # unique within the deployment owner's merged backend definitions.
+    backend = get_backend(model)
+    return next(
+        (
+            engine.backend_family
+            for engine in engines.values()
+            if engine.backend == backend
+        ),
+        None,
+    )
+
+
 def get_backend_family(
     model: ModelSpecBase,
     backend_families: Optional[Mapping[str, str]],
     role: Optional[RoleSpec] = None,
 ) -> str:
     """Read the effective engine from the operation's resolved definitions."""
-    backend = get_backend(model, role)
+    backend = canonical_builtin_backend_name(get_backend(model, role))
     if backend.lower() in _RESERVED_BACKEND_NAMES or (
         role is not None
         and role.name in (RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value)
     ):
         return backend
+    if frozen := frozen_backend_family(model, role):
+        return frozen
     if backend_families is None:
         raise ValueError(
             f"backend_families is required for non-built-in backend '{backend}'"

@@ -2,11 +2,16 @@ import itertools
 import logging
 import math
 import os
+import re
 import copy
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from gpustack.policies.event_recorder.recorder import EventCollector, EventLevelEnum
+from gpustack.policies.event_recorder.recorder import (
+    EventCollector,
+    EventLevelEnum,
+    log_selector_info,
+)
 from gpustack.policies.utils import (
     ListMessageBuilder,
     get_vram_claim_from_model_env,
@@ -36,7 +41,7 @@ from gpustack.schemas.models import (
     require_backend_family,
 )
 from gpustack.schemas.workers import Worker
-from gpustack.utils.command import find_parameter
+from gpustack.utils.command import find_last_parameter
 from gpustack.utils.convert import safe_int
 from gpustack.utils.gpu import parse_gpu_id, group_gpu_ids_by_worker
 from gpustack.utils.inference_backend import ScopedBackendFamilies
@@ -167,7 +172,7 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         no share, as llama.cpp does.
         """
         try:
-            weights = [float(x) for x in tensor_split.split(",")]
+            weights = [float(x) for x in re.split(r"[,/]+", tensor_split.rstrip(",/"))]
         except ValueError:
             return None
         if not all(math.isfinite(weight) and weight >= 0 for weight in weights):
@@ -183,8 +188,8 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
         self._param_gpu_layers = None
         self._param_ctx_size = None
         if model.backend_parameters:
-            self._param_tensor_split = find_parameter(
-                model.backend_parameters, ["ts", "tensor-split"]
+            self._param_tensor_split = find_last_parameter(
+                model.backend_parameters, ["ts", "tensor-split", "tensor_split"]
             )
             if self._param_tensor_split:
                 # llama.cpp parses --tensor-split values as relative split
@@ -206,8 +211,17 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
                 else:
                     self._param_tensor_split_weights = weights
 
-            _param_gpu_layers = find_parameter(
-                model.backend_parameters, ["ngl", "gpu-layers", "n-gpu-layers"]
+            _param_gpu_layers = find_last_parameter(
+                model.backend_parameters,
+                [
+                    "ngl",
+                    "gpu-layers",
+                    "gpu_layers",
+                    "n-gpu-layers",
+                    "n_gpu_layers",
+                    "n-gpu_layers",
+                    "n_gpu-layers",
+                ],
             )
             if _param_gpu_layers:
                 gpu_layers = safe_int(_param_gpu_layers, default=None)
@@ -217,8 +231,8 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
                 if gpu_layers is not None and (gpu_layers >= 0 or gpu_layers == -2):
                     self._param_gpu_layers = gpu_layers
 
-            _param_ctx_size = find_parameter(
-                self._model.backend_parameters, ["ctx-size", "c"]
+            _param_ctx_size = find_last_parameter(
+                model.backend_parameters, ["ctx-size", "ctx_size", "c"]
             )
             if _param_ctx_size:
                 # The context size is a number of tokens, not a number of bytes.
@@ -238,8 +252,10 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
 
         if self._param_tensor_split:
             # ignore the gpu_selector if tensor split is set.
-            logger.info(
-                f"Model {self._model.name} has tensor-split, ignore the gpu_selector"
+            log_selector_info(
+                logger,
+                "Model %s has tensor-split, ignore the gpu_selector",
+                self._model.name,
             )
             self._selected_gpu_ids_by_worker = {}
             self._selected_gpu_ids = []
@@ -501,17 +517,22 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
                 continue
 
             func_start_time = time.time()
-            logger.info(
-                f"Begin filter candidates with resource fit selector: "
-                f"{candidate_func.__name__}, model {self._model.name or self._model.readable_source}",
+            log_selector_info(
+                logger,
+                "Begin filter candidates with resource fit selector: %s, model %s",
+                candidate_func.__name__,
+                self._model.name or self._model.readable_source,
             )
 
             candidates = await candidate_func(workers)
             func_latency = time.time() - func_start_time
-            logger.info(
-                f"Finished filter candidates with resource fit selector: "
-                f"{candidate_func.__name__}, model {self._model.name or self._model.readable_source}, "
-                f"latency: {func_latency:.2f}s, candidates: {len(candidates)}",
+            log_selector_info(
+                logger,
+                "Finished filter candidates with resource fit selector: %s, model %s, latency: %.2fs, candidates: %s",
+                candidate_func.__name__,
+                self._model.name or self._model.readable_source,
+                func_latency,
+                len(candidates),
             )
             if candidates is not None and len(candidates) > 0:
                 break
@@ -541,9 +562,12 @@ class GGUFResourceFitSelector(ScheduleCandidatesSelector):
             )
 
         overall_latency = time.time() - overall_start_time
-        logger.info(
-            f"Finished resource fit selector found {len(candidates)} candidates, model {self._model.name or self._model.readable_source}, "
-            f"latency: {overall_latency:.2f}s",
+        log_selector_info(
+            logger,
+            "Finished resource fit selector found %s candidates, model %s, latency: %.2fs",
+            len(candidates),
+            self._model.name or self._model.readable_source,
+            overall_latency,
         )
 
         self._set_messages(candidates)

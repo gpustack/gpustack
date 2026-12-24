@@ -46,9 +46,11 @@ from gpustack.schemas.models import Model
 from gpustack.schemas.users import User
 from gpustack.security import JWTManager
 from gpustack.api.auth import (
+    GATEWAY_HOP_HEADER,
     OIDC_ID_TOKEN_COOKIE_NAME,
     SESSION_COOKIE_NAME,
     SSO_LOGIN_COOKIE_NAME,
+    is_trusted_gateway_hop,
 )
 
 from gpustack.server.metrics_collector import (
@@ -62,6 +64,7 @@ logger = logging.getLogger(__name__)
 inference_access_logger = logging.getLogger("gpustack.inference.access")
 
 GPUSTACK_REQUEST_ID_HEADER = "X-GPUStack-Request-Id"
+GATEWAY_HOP_TRUSTED_STATE = "gateway_hop_trusted"
 _VLLM_PD_RESPONSE_ID = re.compile(
     r"(?:chatcmpl-|cmpl-)"
     r"(___prefill_addr_[A-Za-z0-9_.:\[\]-]{1,256}"
@@ -69,13 +72,61 @@ _VLLM_PD_RESPONSE_ID = re.compile(
 )
 
 
+class GatewayHopMiddleware:
+    """Trust and remove the gateway tracing marker at the server boundary."""
+
+    def __init__(self, app: ASGIApp, cfg: Any):
+        self.app = app
+        self.cfg = cfg
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+
+        # Decide trust before removing every copy so no downstream forwarding
+        # path can expose the tracing-only secret to workers or providers.
+        trusted = is_trusted_gateway_hop(scope, self.cfg)
+        scope.setdefault("state", {})[GATEWAY_HOP_TRUSTED_STATE] = trusted
+        del MutableHeaders(scope=scope)[GATEWAY_HOP_HEADER]
+        await self.app(scope, receive, send)
+
+
+def _prepare_inference_headers(scope: Scope, gateway_downstream: bool) -> str:
+    trusted_gateway = gateway_downstream and bool(
+        scope.get("state", {}).get(GATEWAY_HOP_TRUSTED_STATE, False)
+    )
+    headers = MutableHeaders(scope=scope)
+    request_id = headers.get("X-Request-Id") if trusted_gateway else None
+    request_id = request_id or str(uuid4())
+    # Only a marked gateway hop may choose the trace parent and request ID.
+    context_headers = ["tracestate"]
+    if gateway_downstream:
+        context_headers.append("baggage")
+    if not trusted_gateway:
+        context_headers.append("traceparent")
+    for name in context_headers:
+        del headers[name]
+    headers["X-Request-Id"] = request_id
+    del headers[GPUSTACK_REQUEST_ID_HEADER]
+    return request_id
+
+
 class InferenceAccessMiddleware:
     """Assign a request ID before authentication and optionally log responses."""
 
-    def __init__(self, app: ASGIApp, paths: Set[str], *, log_access: bool = False):
+    def __init__(
+        self,
+        app: ASGIApp,
+        paths: Set[str],
+        *,
+        log_access: bool = False,
+        gateway_downstream: bool = False,
+    ):
         self.app = app
         self.paths = paths
         self.log_access = log_access
+        self.gateway_downstream = gateway_downstream
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope["method"] != "POST":
@@ -86,13 +137,7 @@ class InferenceAccessMiddleware:
             await self.app(scope, receive, send)
             return
 
-        request_id = str(uuid4())
-        headers = MutableHeaders(scope=scope)
-        # Public callers cannot choose the platform trace or sampling decision.
-        for name in ("traceparent", "tracestate"):
-            del headers[name]
-        headers["X-Request-Id"] = request_id
-        del headers[GPUSTACK_REQUEST_ID_HEADER]
+        request_id = _prepare_inference_headers(scope, self.gateway_downstream)
         access = {"request_id": request_id, "method": "POST", "path": path}
         state = scope.setdefault("state", {})
         state["inference_request_id"] = request_id
@@ -103,7 +148,10 @@ class InferenceAccessMiddleware:
         async def send_with_request_id(message: Message) -> None:
             if message["type"] == "http.response.start":
                 access["response_code"] = message["status"]
-                MutableHeaders(scope=message)[GPUSTACK_REQUEST_ID_HEADER] = request_id
+                if not self.gateway_downstream:
+                    MutableHeaders(scope=message)[GPUSTACK_REQUEST_ID_HEADER] = (
+                        request_id
+                    )
             await send(message)
 
         async def record_access(scope: Scope, receive: Receive, send: Send) -> None:
@@ -242,6 +290,16 @@ class RequestTimeMiddleware:
             await response(scope, receive, send)
 
 
+def _response_id(response_dict: Any) -> Optional[str]:
+    """The model's own id for the response, or ``None`` when the body has none."""
+    if not isinstance(response_dict, dict):
+        return None
+    response_id = response_dict.get("id")
+    if not isinstance(response_id, str) or not response_id:
+        return None
+    return response_id
+
+
 async def _record_non_streaming_usage(
     request: Request,
     response_body: bytes,
@@ -254,9 +312,11 @@ async def _record_non_streaming_usage(
     try:
         usage = None
         generated_image_count = None
+        response_id = None
         if content_type.lower().startswith("application/json"):
             response_dict = json.loads(response_body)
             _capture_pd_coordinator_id(request, response_dict)
+            response_id = _response_id(response_dict)
             response_instance = response_class(**response_dict)
             if hasattr(response_instance, "usage"):
                 usage = response_instance.usage
@@ -269,6 +329,7 @@ async def _record_non_streaming_usage(
             usage,
             operation,
             generated_image_count=generated_image_count,
+            upstream_response_id=response_id,
         )
     except Exception as e:
         # Parser and validation errors can include the model response.
@@ -502,6 +563,7 @@ async def record_model_usage(
     operation: OperationEnum,
     generated_image_count: Optional[int] = None,
     completed: bool = True,
+    upstream_response_id: Optional[str] = None,
 ):
     """Report one direct-path inference request to the usage collector.
 
@@ -515,6 +577,9 @@ async def record_model_usage(
             back to the ``n`` the request asked for.
         completed: False for an image stream that failed or ended early
             without a usage event; its partial image counts still apply.
+        upstream_response_id: The model's own id for the response, taken
+            verbatim from the response body. ``None`` when the response
+            carries none.
     """
     total_tokens = getattr(usage, 'total_tokens', 0) or 0
     prompt_tokens = getattr(usage, 'prompt_tokens', total_tokens) or total_tokens
@@ -583,6 +648,7 @@ async def record_model_usage(
         completed_at=int(now.timestamp() * 1000),
         ttft_ms=ttft_ms,
         request_id=getattr(request.state, "inference_request_id", None),
+        upstream_response_id=upstream_response_id,
         # The middleware knows the path outright; the operation above is its
         # classification, and the path is what gets stored as the fact. Read
         # like the state attributes beside it: a caller may hand over a
@@ -748,7 +814,9 @@ async def process_chunk(
             yield f"{line}\n\n".encode("utf-8")
             continue
 
-        data = line.split('data: ')[-1]
+        # The payload is everything after the field name. Generated text inside
+        # the JSON can itself contain "data: ", so the line is not split on it.
+        data = line.removeprefix('data: ')
         if data.startswith('[DONE]'):
             request.state.stream_done = True
             yield "data: [DONE]\n\n".encode("utf-8")
@@ -774,7 +842,12 @@ async def process_chunk(
                     # keep it for the stream-end record instead of billing now.
                     request.state.image_stream_usage = response_chunk.usage
                 else:
-                    await record_model_usage(request, response_chunk.usage, operation)
+                    await record_model_usage(
+                        request,
+                        response_chunk.usage,
+                        operation,
+                        upstream_response_id=_response_id(response_dict),
+                    )
 
                 # Fill rate metrics. These are extended info not included in OAI APIs.
                 # llama-box provides them out-of-the-box. Align with other backends here.

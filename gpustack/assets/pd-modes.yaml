@@ -1486,9 +1486,10 @@ modes:
     # none:
     #   P: PD(P)
     #   D: PD(D)
-    # in_process (NPU/CPU offload):
-    #   P: MultiConnector[PD(P), SimpleCPUOffloadConnector(B)]
-    #   D: MultiConnector[PD(D), SimpleCPUOffloadConnector(B)]
+    # In-process CPU offload defaults to OffloadingConnector. Known Ascend
+    # versions below 0.34 use SimpleCPUOffloadConnector.
+    #   P: MultiConnector[PD(P), CPU offload(B)]
+    #   D: MultiConnector[PD(D), CPU offload(B)]
     # cache_service (Mooncake only):
     #   P: MultiConnector[PD(P), AscendStoreConnector(P)]
     #   D: MultiConnector[PD(D), AscendStoreConnector(D)]
