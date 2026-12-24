@@ -1,7 +1,8 @@
 import asyncio
 import re
 from time import monotonic
-from typing import List, Optional, Tuple
+from types import SimpleNamespace
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
 from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, generate_latest
@@ -39,6 +40,7 @@ from gpustack.utils.model_instance_workers import (
     model_instance_metrics_placements,
 )
 import logging
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from sqlalchemy.orm import defer, selectinload
 from fastapi import FastAPI, Response
@@ -240,16 +242,43 @@ class MetricExporter(Collector):
         cluster_id_to_name = {}
         model_id_to_name = {}
         model_id_to_cluster_id = {}
-        clusters = await Cluster.all(
-            session,
-            options=[
-                # Exporter metrics only read worker metadata/labels, not status/token.
+        use_scalar_workers = hasattr(session, "exec")
+        cluster_options = [
+            selectinload(Cluster.cluster_models).selectinload(Model.instances),
+        ]
+        if not use_scalar_workers:
+            cluster_options.insert(
+                0,
                 selectinload(Cluster.cluster_workers)
                 .defer(Worker.status)
                 .defer(Worker.token),
-                selectinload(Cluster.cluster_models).selectinload(Model.instances),
-            ],
-        )
+            )
+        clusters = await Cluster.all(session, options=cluster_options)
+
+        workers_by_cluster: Optional[Dict[int, List]] = None
+        if use_scalar_workers:
+            workers_by_cluster = {}
+            worker_rows = (
+                await session.exec(
+                    select(
+                        Worker.id,
+                        Worker.cluster_id,
+                        Worker.name,
+                        Worker.state,
+                        Worker.labels,
+                    )
+                )
+            ).all()
+            for wid, cid, wname, wstate, wlabels in worker_rows:
+                workers_by_cluster.setdefault(cid, []).append(
+                    SimpleNamespace(
+                        id=wid,
+                        cluster_id=cid,
+                        name=wname,
+                        state=wstate,
+                        labels=wlabels,
+                    )
+                )
 
         for cluster in clusters:
             cluster_id_to_name[str(cluster.id)] = cluster.name
@@ -270,7 +299,11 @@ class MetricExporter(Collector):
             )
 
             # worker metrics
-            workers = cluster.cluster_workers
+            workers = (
+                workers_by_cluster.get(cluster.id, [])
+                if workers_by_cluster is not None
+                else cluster.cluster_workers
+            )
             workers_by_id = {worker.id: worker for worker in workers}
             for worker in workers:
                 worker_label_values = cluster_label_values + [
@@ -566,15 +599,59 @@ async def _metrics_targets(session: AsyncSession, is_proxy: bool):
     worker's management health check.
     """
     targets = []
-    worker_list = await Worker.all(
-        session=session,
-        options=[
-            selectinload(Worker.cluster),
-            # Target discovery only inspects address/port/proxy/state fields.
-            defer(Worker.status),
-            defer(Worker.token),
-        ],
-    )
+    if hasattr(session, "exec"):
+        rows = (
+            await session.exec(
+                select(
+                    Worker.id,
+                    Worker.name,
+                    Worker.cluster_id,
+                    Worker.advertise_address,
+                    Worker.ip,
+                    Worker.state,
+                    Worker.metrics_port,
+                    Worker.proxy_mode,
+                    Worker.deleted_at,
+                    Cluster.name,
+                ).join(Cluster, Worker.cluster_id == Cluster.id)
+            )
+        ).all()
+        worker_list = [
+            SimpleNamespace(
+                id=wid,
+                name=wname,
+                cluster_id=cid,
+                advertise_address=adv_addr,
+                ip=ip,
+                state=state,
+                metrics_port=mport,
+                proxy_mode=pmode,
+                deleted_at=deleted_at,
+                cluster=SimpleNamespace(name=cname),
+            )
+            for (
+                wid,
+                wname,
+                cid,
+                adv_addr,
+                ip,
+                state,
+                mport,
+                pmode,
+                deleted_at,
+                cname,
+            ) in rows
+        ]
+    else:
+        worker_list = await Worker.all(
+            session=session,
+            options=[
+                selectinload(Worker.cluster),
+                # Target discovery only inspects address/port/proxy/state fields.
+                defer(Worker.status),
+                defer(Worker.token),
+            ],
+        )
     cluster_workers = {}
     for worker in worker_list:
         preferred_address = worker.advertise_address if not is_proxy else worker.ip

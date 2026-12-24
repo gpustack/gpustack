@@ -388,6 +388,7 @@ class Server:
             access_log=False,
             log_level="error",
             log_config=uvicorn_log_config(),
+            backlog=envs.SERVER_UVICORN_BACKLOG,
         )
 
         setup_logging()

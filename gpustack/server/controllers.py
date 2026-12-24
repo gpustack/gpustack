@@ -6404,6 +6404,29 @@ class WorkerController:
             except Exception as e:
                 logger.error(f"Failed to reconcile worker: {e}")
 
+    def _reconcile_needs(
+        self, event: Event, worker: Worker
+    ) -> Tuple[bool, bool, bool, bool, bool]:
+        needs_cache_reconcile = event.type == EventType.UPDATED and (
+            _is_cache_worker_unreachable(worker)
+        )
+        changed = (event.changed_fields or {}).keys()
+        availability_changed = event.type == EventType.DELETED or (
+            event.type == EventType.UPDATED and bool({"state", "unreachable"} & changed)
+        )
+        unavailable = event.type == EventType.DELETED or (
+            self._managed_worker_unavailable(worker)
+        )
+        maintenance = worker.state == WorkerStateEnum.MAINTENANCE
+        needs_instance_reconcile = availability_changed or unavailable or maintenance
+        return (
+            needs_cache_reconcile,
+            needs_instance_reconcile,
+            availability_changed,
+            unavailable,
+            maintenance,
+        )
+
     async def _reconcile(self, event: Event):
         """
         Propagate worker availability and deletion to its instances.
@@ -6417,23 +6440,22 @@ class WorkerController:
         legacy_allowed = not (
             worker.state.is_provisioning and worker.state != WorkerStateEnum.DELETING
         )
+        (
+            needs_cache_reconcile,
+            needs_instance_reconcile,
+            availability_changed,
+            unavailable,
+            maintenance,
+        ) = self._reconcile_needs(event, worker)
+        if not needs_cache_reconcile and not needs_instance_reconcile:
+            return
 
         async with async_session() as session:
             # Coalesced updates can hide availability fields behind a label edit.
             # Managed availability is rechecked against current persisted state.
             await self._reconcile_cache_instances(session, worker, event.type)
-            changed = (event.changed_fields or {}).keys()
-            availability_changed = event.type == EventType.DELETED or (
-                event.type == EventType.UPDATED
-                and bool({"state", "unreachable"} & changed)
-            )
-            unavailable = (
-                event.type == EventType.DELETED
-                or self._managed_worker_unavailable(worker)
-            )
-            maintenance = worker.state == WorkerStateEnum.MAINTENANCE
             # A later update may replace the field delta for a reconnect.
-            if not (availability_changed or unavailable or maintenance):
+            if not needs_instance_reconcile:
                 return
             legacy_unreachable = worker.unreachable or worker.state in (
                 WorkerStateEnum.UNREACHABLE,

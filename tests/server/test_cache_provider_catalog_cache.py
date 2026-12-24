@@ -274,3 +274,36 @@ async def test_warm_cache_preserves_the_callers_transaction_view(
         0
     ].default_version == "v1"
     assert reader.query.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_list_cache_providers_reuses_and_invalidates_serialized_json(reader):
+    import json
+    from fastapi.encoders import jsonable_encoder
+    from gpustack.routes import cache_providers as route
+    from gpustack.schemas.cache_providers import CacheProvider
+    from gpustack.schemas.common import ListParams, PaginatedList, Pagination
+
+    route._full_catalog_json_cache = None
+    params = ListParams(page=-1, perPage=100)
+
+    resp1 = await route.list_cache_providers(params=params, search=None)
+    resp2 = await route.list_cache_providers(params=params, search=None)
+    assert resp1.body == resp2.body
+    data1 = json.loads(resp1.body)
+    expected_providers = await catalog.get_cache_providers(copy=False)
+    expected = jsonable_encoder(
+        PaginatedList[CacheProvider](
+            items=expected_providers,
+            pagination=Pagination(page=1, perPage=1, total=1, totalPage=1),
+        )
+    )
+    assert data1 == expected
+    assert [item["name"] for item in data1["items"]] == ["Demo"]
+    assert data1["items"][0]["default_version"] == "v1"
+
+    reader.query.return_value = [_entry(version="v2")]
+    await catalog.invalidate_cache_provider_catalog()
+    resp3 = await route.list_cache_providers(params=params, search=None)
+    data3 = json.loads(resp3.body)
+    assert data3["items"][0]["default_version"] == "v2"

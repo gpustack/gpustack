@@ -2,6 +2,7 @@ import logging
 from datetime import datetime, timezone
 from uuid import uuid4
 from typing import List, NamedTuple, Optional, Tuple, Union, Set
+from cachetools import LRUCache
 from sqlalchemy import delete, func, or_, inspect
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import SQLModel, select
@@ -121,30 +122,40 @@ class RouteTargetResolution(NamedTuple):
 
 class UserService:
 
-    def __init__(self, session: AsyncSession):
+    def __init__(self, session: Optional[AsyncSession] = None):
+        """Initialize with a session; ``session=None`` is only supported for
+        lazy-session cached reads via ``get_by_id``."""
         self.session = session
 
     @locked_cached()
     async def get_by_id(self, user_id: int) -> Optional[User]:
-        result = await User.one_by_id(
-            self.session,
-            user_id,
-            options=[selectinload(User.worker), selectinload(User.cluster)],
-        )
-        if result is None:
-            return None
-        if result.worker is not None:
-            # detach worker to avoid lazy loading
-            self.session.expunge(result.worker)
-        if result.cluster is not None:
-            # detach cluster too — the cached User outlives this session
-            # and tenant-context resolution reads cluster.id /
-            # cluster.owner_principal_id on later requests; an instance
-            # still tied to the closed session risks DetachedInstanceError
-            # if anything expires it.
-            self.session.expunge(result.cluster)
-        self.session.expunge(result)
-        return result
+        options = [selectinload(User.worker), selectinload(User.cluster)]
+        if self.session is not None:
+            result = await User.one_by_id(self.session, user_id, options=options)
+            if result is None:
+                return None
+            if result.worker is not None:
+                # detach worker to avoid lazy loading
+                self.session.expunge(result.worker)
+            if result.cluster is not None:
+                # detach cluster too — the cached User outlives this session
+                # and tenant-context resolution reads cluster.id /
+                # cluster.owner_principal_id on later requests; an instance
+                # still tied to the closed session risks DetachedInstanceError
+                # if anything expires it.
+                self.session.expunge(result.cluster)
+            self.session.expunge(result)
+            return result
+        async with async_session() as session:
+            result = await User.one_by_id(session, user_id, options=options)
+            if result is None:
+                return None
+            if result.worker is not None:
+                session.expunge(result.worker)
+            if result.cluster is not None:
+                session.expunge(result.cluster)
+            session.expunge(result)
+            return result
 
     @locked_cached()
     async def get_by_username(self, username: str) -> Optional[User]:
@@ -516,7 +527,9 @@ async def sync_user_group_memberships(
 
 
 class APIKeyService:
-    def __init__(self, session: AsyncSession):
+    def __init__(self, session: Optional[AsyncSession] = None):
+        """Initialize with a session; ``session=None`` is only supported for
+        lazy-session cached reads via ``get_by_access_key``."""
         self.session = session
 
     @locked_cached()
@@ -539,13 +552,19 @@ class APIKeyService:
         the first ``soft=True`` caller must not silently keep the credential
         alive on the one path that still answers when the gateway cannot.
         """
-        result = await ApiKey.one_by_fields(
-            self.session, {"access_key": access_key, "deleted_at": None}
-        )
-        if result is None:
-            return None
-        self.session.expunge(result)
-        return result
+        fields = {"access_key": access_key, "deleted_at": None}
+        if self.session is not None:
+            result = await ApiKey.one_by_fields(self.session, fields)
+            if result is None:
+                return None
+            self.session.expunge(result)
+            return result
+        async with async_session() as session:
+            result = await ApiKey.one_by_fields(session, fields)
+            if result is None:
+                return None
+            session.expunge(result)
+            return result
 
     async def get_by_user_id(self, user_id: int) -> List[ApiKey]:
         results = await ApiKey.all_by_field(self.session, "user_id", user_id)
@@ -660,9 +679,8 @@ class WorkerService:
         result = await self.session.exec(statement)
         return list(result.all())
 
-    # Short TTL bounds cross-instance staleness for high-frequency status and
-    # heartbeat writes that skip coordinator broadcast, while single-node hit
-    # rates remain unchanged because status flushes invalidate every 5s.
+    # Short TTL bounds cross-instance staleness for high-frequency worker status
+    # and syncer batch writes that skip coordinator broadcast.
     @locked_cached(ttl=15)
     async def get_by_id(self, worker_id: int) -> Optional[Worker]:
         if self.session is not None:
@@ -843,11 +861,23 @@ class WorkerService:
         return result
 
 
+_worker_commit_gen: LRUCache[int, int] = LRUCache(
+    maxsize=envs.SERVER_CACHE_LOCKS_MAX_SIZE
+)
+
+
+def get_worker_commit_gen(worker_id: int) -> int:
+    """Return the monotonic count of local ORM commits observed for ``worker_id``."""
+    return _worker_commit_gen.get(worker_id, 0)
+
+
 def _invalidate_worker_cache_on_commit(event: Event) -> None:
-    if event.id is not None:
-        invalidate_cache_by_key_sync(
-            WorkerService.get_by_id, event.id, sync_coordinator=False
-        )
+    if event.id is None:
+        return
+    _worker_commit_gen[event.id] = _worker_commit_gen.get(event.id, 0) + 1
+    invalidate_cache_by_key_sync(
+        WorkerService.get_by_id, event.id, sync_coordinator=False
+    )
 
 
 register_post_commit_hook("worker", _invalidate_worker_cache_on_commit)

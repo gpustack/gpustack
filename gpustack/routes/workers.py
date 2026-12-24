@@ -447,6 +447,36 @@ def _cached_worker_public(
     return public
 
 
+def _cached_worker_public_json(
+    worker: Worker,
+    me: bool,
+    allocated: Tuple[int, Dict[int, int]],
+    cluster_kv_transfer_ifname: Optional[str] = None,
+) -> bytes:
+    """Reuse pre-serialized ``WorkerPublic`` JSON bytes on a detached cached
+    ``Worker`` so frequent worker identity polls avoid repeated Pydantic
+    projection and FastAPI ``jsonable_encoder`` work."""
+    ram, vram = allocated
+    cache_key = (
+        me,
+        ram,
+        tuple(sorted(vram.items())) if vram else (),
+        cluster_kv_transfer_ifname,
+    )
+    json_cache = getattr(worker, "_public_json_cache", None)
+    if json_cache is not None and cache_key in json_cache:
+        return json_cache[cache_key]
+    public = _cached_worker_public(worker, me, allocated, cluster_kv_transfer_ifname)
+    payload = public.model_dump_json(by_alias=True).encode("utf-8")
+    if json_cache is None:
+        json_cache = {}
+        worker._public_json_cache = json_cache
+    elif len(json_cache) >= 8:
+        json_cache.clear()
+    json_cache[cache_key] = payload
+    return payload
+
+
 @router.get("/{id}", response_model=WorkerPublic)
 async def get_worker(
     user: CurrentUserDep,
@@ -454,7 +484,8 @@ async def get_worker(
     id: int,
 ):
     # Served from WorkerService.get_by_id's 15s-TTL cache (evicted locally on
-    # ORM commit); concurrent delete/transfer fills have at most a 15s tail.
+    # ORM commit; status flushes write through with 15s TTL in HA / 35s on
+    # single-node).
     worker = await WorkerService().get_by_id(id)
     assert_resource_visible(ctx, worker, not_found_message="worker not found")
     me = user.worker is not None and user.worker.id == worker.id
@@ -463,9 +494,10 @@ async def get_worker(
         cluster = await ClusterService().get_by_id(worker.cluster_id)
         if cluster is not None and cluster.deleted_at is None and cluster.worker_config:
             cluster_kv_transfer_ifname = cluster.worker_config.kv_transfer_ifname
-    return _cached_worker_public(
+    payload = _cached_worker_public_json(
         worker, me, await _lookup_allocated(worker.id), cluster_kv_transfer_ifname
     )
+    return Response(content=payload, media_type="application/json")
 
 
 @router.get("/{id}/dashboard")
