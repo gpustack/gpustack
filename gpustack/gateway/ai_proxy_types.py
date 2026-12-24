@@ -77,6 +77,14 @@ class AIProxyDefaultConfig(CustomConfig):
     # ``apiTokens: []``, or ai-proxy stops falling back to the inbound
     # ``Authorization`` header.
     apiTokens: Optional[List[str]] = None
+    # The upstream name each inbound model name is rewritten to, applied by
+    # ai-proxy at the body phase -- after the gateway has already picked the
+    # cluster the request is delivered to, and on the entry selected by that
+    # cluster. The entry is therefore the one the request actually reaches, so
+    # the rewrite follows delivery instead of racing it. Keys are matched exact
+    # first, then ``k*`` prefixes and ``~`` regexes, and only then the ``*``
+    # wildcard, so an exact entry always beats the wildcard.
+    modelMapping: Optional[Dict[str, str]] = None
     failover: FailoverConfig = Field(default_factory=FailoverConfig)
     retryOnFailure: EnableState = Field(default_factory=EnableState)
     type: ModelProviderTypeEnum
