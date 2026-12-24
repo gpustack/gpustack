@@ -169,6 +169,26 @@ class TestMapperRuleDeclaration:
         assert rules[0].service == ["svc-a.static"]
 
     @pytest.mark.asyncio
+    async def test_lb_disabled_route_declares_main_path_mapping(self, monkeypatch):
+        # Opting a route out of LB while the LB module is available still
+        # needs the legacy main-path modelMapping rule: no LB rule/rewrite
+        # is active, so without it the upstream sees the route name.
+        route, target = _route()
+        ctx = _Ctx(
+            route,
+            fallback_destinations=[],
+            destinations=[(1, "real-model", _Registry("svc-a.static"))],
+        )
+        await _run(monkeypatch, [target], ctx, lb_enabled=False)
+
+        kwargs = _declarations(ctx)
+        rules = kwargs["rules"]
+        assert len(rules) == 1
+        assert rules[0].config == {"modelMapping": {"org1/route": "real-model"}}
+        assert rules[0].ingress == ["gpustack/ai-route-route-1.internal"]
+        assert rules[0].service == ["svc-a.static"]
+
+    @pytest.mark.asyncio
     async def test_degraded_mode_skips_self_mapping(self, monkeypatch):
         # A route whose model already answers to the route name needs no
         # rewrite rule even in degraded mode.
