@@ -427,18 +427,12 @@ class ScheduleCandidatesSelector(ABC):
     async def _load_pretrained_config(
         self, workers: List[Worker]
     ) -> Optional[PretrainedConfig]:
-        # Only a confirmed absence on every matching worker is optional here.
-        # Keep transport and parsing failures out of the legacy fallback.
-        if self._allows_missing_worker_config():
+        try:
             return await get_pretrained_config_with_workers(
                 self._model,
                 workers,
                 backend_family=self._backend_family,
-                allow_missing_worker_config=True,
-            )
-        try:
-            return await get_pretrained_config_with_workers(
-                self._model, workers, backend_family=self._backend_family
+                allow_missing_worker_config=self._allows_missing_worker_config(),
             )
         except (EngineCompatibilityError, PDPairingError):
             raise
