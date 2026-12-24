@@ -296,6 +296,7 @@ class TestSupportedPlugins:
             "ai-statistics",
             "gpustack-ext-auth",
             "gpustack-generic-proxy-router",
+            "gpustack-mcp-provider",
             # the standalone model-mapper module was folded into gpustack-lb
             # (the context role reuses its CR name and behaviour), and the lb
             # capability band ships as separate modules.

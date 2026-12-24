@@ -64,14 +64,14 @@ async def test_a_live_server_writes_its_provider_rule_before_its_ingress(
     async def _registries(servers):
         calls.append("registries")
 
-    async def _transformer(server):
+    async def _provider(server):
         calls.append("provider")
 
     monkeypatch.setattr(
         "gpustack.server.mcp_server_controller.ensure_mcp_server_ingress", _ingress
     )
     controller._ensure_registries_for_servers = _registries
-    controller._ensure_mcp_provider_rules_for_server = _transformer
+    controller._ensure_mcp_provider_rules_for_server = _provider
     controller._owner_name = AsyncMock(return_value="default")
 
     await controller._reconcile_live_server(_server())
@@ -90,7 +90,7 @@ async def test_a_provider_failure_never_exposes_the_ingress(monkeypatch):
     async def _registries(servers):
         calls.append("registries")
 
-    async def _transformer(server):
+    async def _provider(server):
         raise RuntimeError("wasm unavailable")
 
     async def _mark_state(server, state, message):
@@ -100,7 +100,7 @@ async def test_a_provider_failure_never_exposes_the_ingress(monkeypatch):
         "gpustack.server.mcp_server_controller.ensure_mcp_server_ingress", _ingress
     )
     controller._ensure_registries_for_servers = _registries
-    controller._ensure_mcp_provider_rules_for_server = _transformer
+    controller._ensure_mcp_provider_rules_for_server = _provider
     controller._mark_state = _mark_state
     controller._owner_name = AsyncMock(return_value="default")
 
