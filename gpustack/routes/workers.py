@@ -467,7 +467,7 @@ def _cached_worker_public_json(
     if json_cache is not None and cache_key in json_cache:
         return json_cache[cache_key]
     public = _cached_worker_public(worker, me, allocated, cluster_kv_transfer_ifname)
-    payload = public.model_dump_json(by_alias=True, exclude_unset=True).encode("utf-8")
+    payload = public.model_dump_json(by_alias=True).encode("utf-8")
     if json_cache is None:
         json_cache = {}
         worker._public_json_cache = json_cache
@@ -483,9 +483,9 @@ async def get_worker(
     ctx: TenantContextDep,
     id: int,
 ):
-    # Served from WorkerService.get_by_id's 35s-TTL cache (refreshed/evicted
-    # locally on ORM commit); concurrent delete/transfer fills have at most a
-    # 35s tail.
+    # Served from WorkerService.get_by_id's 15s-TTL cache (evicted locally on
+    # ORM commit; status flushes write through with 15s TTL in HA / 35s on
+    # single-node).
     worker = await WorkerService().get_by_id(id)
     assert_resource_visible(ctx, worker, not_found_message="worker not found")
     me = user.worker is not None and user.worker.id == worker.id

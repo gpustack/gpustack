@@ -59,7 +59,7 @@ async def list_cache_providers(
         )
         payload = (
             PaginatedList[CacheProvider](items=providers, pagination=pagination)
-            .model_dump_json(by_alias=True, exclude_unset=True)
+            .model_dump_json(by_alias=True)
             .encode("utf-8")
         )
         _full_catalog_json_cache = (revision, provider_ids, payload)

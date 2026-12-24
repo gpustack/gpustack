@@ -576,13 +576,13 @@ async def test_cluster_post_commit_hook_invalidates_cached_cluster(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_worker_post_commit_hook_refreshes_or_evicts_cached_worker():
-    from datetime import datetime, timezone
+async def test_worker_post_commit_hook_evicts_cached_worker():
     from gpustack.schemas.workers import Worker, WorkerStateEnum, WorkerStatus
     from gpustack.server.bus import Event, EventType
     from gpustack.server.services import (
         WorkerService,
         _invalidate_worker_cache_on_commit,
+        get_worker_commit_gen,
     )
 
     await global_cache.clear()
@@ -600,19 +600,66 @@ async def test_worker_post_commit_hook_refreshes_or_evicts_cached_worker():
             state=WorkerStateEnum.READY,
             status=WorkerStatus(),
         )
-        # Full non-deleted UPDATED snapshot refreshes the in-memory cache.
+        await cache_module.set_cache_by_key(key, worker, ttl=30)
+        assert await global_cache.get(key) is worker
+        gen_before = get_worker_commit_gen(42)
+
         _invalidate_worker_cache_on_commit(
             Event(type=EventType.UPDATED, data=worker, id=42)
         )
-        assert await global_cache.get(key) is worker
-
-        # Soft-delete or DELETE evicts the cached worker.
-        deleted_worker = worker.model_copy(
-            update={"deleted_at": datetime.now(timezone.utc)}
-        )
-        _invalidate_worker_cache_on_commit(
-            Event(type=EventType.UPDATED, data=deleted_worker, id=42)
-        )
         assert await global_cache.get(key) is None
+        assert get_worker_commit_gen(42) == gen_before + 1
     finally:
         await global_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_locked_cached_skips_store_when_invalidated_during_fetch():
+    """An in-flight cache miss must not write back a stale snapshot after a
+    concurrent invalidation or write-through updates the same key."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    class MyService:
+        @locked_cached()
+        async def fetch(self, item_id: int):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                started.set()
+                await release.wait()
+                return "stale"
+            return "fresh"
+
+    svc = MyService()
+    await global_cache.clear()
+    try:
+        task = asyncio.create_task(svc.fetch(7))
+        await started.wait()
+        await delete_cache_by_key(svc.fetch, 7, sync_coordinator=False)
+        release.set()
+
+        assert await task == "stale"
+        key = cache_module.build_cache_key(svc.fetch, 7)
+        assert await global_cache.get(key) is None
+        assert await svc.fetch(7) == "fresh"
+        assert calls == 2
+    finally:
+        await global_cache.clear()
+
+
+def test_is_distributed_cache_enabled(monkeypatch):
+    from types import SimpleNamespace
+    from gpustack.server.coordinator.local import LocalCoordinator
+
+    monkeypatch.setattr(cache_module, "_coordinator", None)
+    assert cache_module.is_distributed_cache_enabled() is False
+
+    monkeypatch.setattr(cache_module, "_coordinator", LocalCoordinator())
+    assert cache_module.is_distributed_cache_enabled() is False
+
+    monkeypatch.setattr(
+        cache_module, "_coordinator", SimpleNamespace(is_distributed=True)
+    )
+    assert cache_module.is_distributed_cache_enabled() is True

@@ -225,3 +225,37 @@ async def test_worker_get_reads_cluster_default_for_its_own_identity(monkeypatch
     public = json.loads(resp.body)
     assert public.get("cluster_kv_transfer_ifname") is None
     assert lookup_cluster.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_worker_get_wire_format_matches_jsonable_encoder(monkeypatch):
+    import json
+    from fastapi.encoders import jsonable_encoder
+    from gpustack.schemas.workers import GPUDeviceInfo
+    from gpustack.server.services import WorkerService
+
+    worker = _worker(
+        status={
+            "gpu_devices": [
+                GPUDeviceInfo(index=0, name="Mock GPU", vendor="nvidia").model_dump()
+            ]
+        }
+    )
+    monkeypatch.setattr(WorkerService, "get_by_id", AsyncMock(return_value=worker))
+    monkeypatch.setattr(workers, "_lookup_allocated", AsyncMock(return_value=(0, {})))
+    user = SimpleNamespace(kind=PrincipalType.USER, worker=None)
+    ctx = TenantContext(
+        user=user,
+        is_platform_admin=False,
+        current_principal_id=10,
+        org_role=OrgRole.OWNER,
+    )
+
+    resp = await workers.get_worker(user, ctx, worker.id)
+    actual = json.loads(resp.body)
+    expected = jsonable_encoder(workers.to_worker_public(worker, False, (0, {})))
+    assert actual == expected
+    assert "me" in actual
+    assert "provision_progress" in actual
+    assert "labels" in actual["status"]["gpu_devices"][0]
+    assert "maintenance" in actual["status"]["gpu_devices"][0]

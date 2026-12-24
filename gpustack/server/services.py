@@ -2,6 +2,7 @@ import logging
 from datetime import datetime, timezone
 from uuid import uuid4
 from typing import List, NamedTuple, Optional, Tuple, Union, Set
+from cachetools import LRUCache
 from sqlalchemy import delete, func, or_, inspect
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import SQLModel, select
@@ -73,10 +74,9 @@ from gpustack.server.cache import (
     delete_cache_by_key,
     invalidate_cache_by_key_sync,
     locked_cached,
-    set_cache_by_key_sync,
 )
 from gpustack.mixins.active_record import register_post_commit_hook
-from gpustack.server.bus import Event, EventType
+from gpustack.server.bus import Event
 from gpustack.server.db import async_session
 from gpustack.server.cache_services import (
     report_cache_warnings,
@@ -679,10 +679,9 @@ class WorkerService:
         result = await self.session.exec(statement)
         return list(result.all())
 
-    # 35s TTL exceeds the 30s status sync interval so write-through commits keep
-    # steady-state worker identity reads hot while bounding cross-instance HA
-    # staleness for high-frequency status flushes that skip coordinator broadcast.
-    @locked_cached(ttl=35)
+    # Short TTL bounds cross-instance staleness for high-frequency worker status
+    # and syncer batch writes that skip coordinator broadcast.
+    @locked_cached(ttl=15)
     async def get_by_id(self, worker_id: int) -> Optional[Worker]:
         if self.session is not None:
             result = await Worker.one_by_id(self.session, worker_id)
@@ -787,10 +786,9 @@ class WorkerService:
         updated = await Worker.batch_update(self.session, workers)
 
         for w, old_key in zip(workers, old_keys):
-            if sync_coordinator:
-                await delete_cache_by_key(
-                    self.get_by_id, w.id, sync_coordinator=sync_coordinator
-                )
+            await delete_cache_by_key(
+                self.get_by_id, w.id, sync_coordinator=sync_coordinator
+            )
             await delete_cache_by_key(self.get_by_name, w.name, sync_coordinator=False)
 
             for cluster_id, name in {old_key, (w.cluster_id, w.name)}:
@@ -863,22 +861,20 @@ class WorkerService:
         return result
 
 
-_WORKER_COLUMN_KEYS = frozenset(col.key for col in Worker.__mapper__.column_attrs)
+_worker_commit_gen: LRUCache[int, int] = LRUCache(
+    maxsize=envs.SERVER_CACHE_LOCKS_MAX_SIZE
+)
+
+
+def get_worker_commit_gen(worker_id: int) -> int:
+    """Return the monotonic count of local ORM commits observed for ``worker_id``."""
+    return _worker_commit_gen.get(worker_id, 0)
 
 
 def _invalidate_worker_cache_on_commit(event: Event) -> None:
     if event.id is None:
         return
-    if (
-        event.type == EventType.UPDATED
-        and isinstance(event.data, Worker)
-        and event.data.deleted_at is None
-        and _WORKER_COLUMN_KEYS.issubset(event.data.__dict__)
-        and set_cache_by_key_sync(
-            WorkerService.get_by_id, event.id, value=event.data, ttl=35
-        )
-    ):
-        return
+    _worker_commit_gen[event.id] = _worker_commit_gen.get(event.id, 0) + 1
     invalidate_cache_by_key_sync(
         WorkerService.get_by_id, event.id, sync_coordinator=False
     )

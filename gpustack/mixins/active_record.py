@@ -207,6 +207,14 @@ def snapshot_pending_events(session: Session, flush_context) -> None:
             event.snapshot()
 
 
+def _has_loaded_relationships(obj: Any) -> bool:
+    """True when ``obj`` has any ORM relationship already populated in memory."""
+    state = inspect(obj, raiseerr=False)
+    if not isinstance(state, InstanceState):
+        return False
+    return any(rel.key in state.dict for rel in state.mapper.relationships)
+
+
 @sa_event.listens_for(Session, "before_flush")
 def find_history(session: Session, flush_context, instances):
     events: List[CommitEvent] = session.info.get("pending_events", [])
@@ -217,7 +225,12 @@ def find_history(session: Session, flush_context, instances):
     changed_ids = dirty_obj_ids | {id(obj) for obj in (*session.new, *session.deleted)}
     for event in events:
         obj_id = id(event.data)
-        if obj_id in changed_ids:
+        # Re-snapshot whenever the event's own row changed, or when any other
+        # row in the same flush changed and this event carries loaded related
+        # rows whose values may have been updated in that later flush.
+        if obj_id in changed_ids or (
+            changed_ids and _has_loaded_relationships(event.data)
+        ):
             event.needs_snapshot = True
         if obj_id not in dirty_obj_ids:
             continue

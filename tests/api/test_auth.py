@@ -3387,3 +3387,82 @@ async def test_api_key_auth_opens_session_when_authenticated_hook_registered(
     assert authed is expected_user
     auth_mock.assert_awaited_once_with(provided_session, "sk_test_value")
     assert hook_calls == [(provided_session, None)]
+
+
+@pytest.mark.asyncio
+async def test_api_key_auth_cache_miss_opens_lazy_sessions(monkeypatch):
+    """When API-key auth misses in-memory caches with ``session=None``, each
+    service lookup opens its own short-lived DB session and succeeds."""
+    from gpustack.schemas.api_keys import ApiKey
+    from gpustack.schemas.users import User
+    from gpustack.security import new_secret_key_digest
+    from gpustack.server.cache import delete_cache_by_key
+    from gpustack.server.services import APIKeyService, UserService
+
+    access_key = "miss0123456789ab"
+    secret = "0123456789abcdef0123456789abcdef"
+    token = f"gpustack_{access_key}_{secret}"
+    api_key = ApiKey(
+        id=9101,
+        name="miss-key",
+        access_key=access_key,
+        hashed_secret_key="unused",
+        secret_key_digest=new_secret_key_digest(
+            secret_key=secret, is_custom=False, access_key=access_key
+        ),
+        user_id=9102,
+    )
+    user = User(id=9102, name="miss-user", is_active=True)
+
+    sessions_opened = []
+
+    @asynccontextmanager
+    async def fake_service_session():
+        s = SimpleNamespace(expunge=lambda obj: None)
+        sessions_opened.append(s)
+        yield s
+
+    monkeypatch.setattr("gpustack.server.services.async_session", fake_service_session)
+    monkeypatch.setattr(ApiKey, "one_by_fields", AsyncMock(return_value=api_key))
+    monkeypatch.setattr(User, "one_by_id", AsyncMock(return_value=user))
+
+    await delete_cache_by_key(APIKeyService.get_by_access_key, access_key)
+    await delete_cache_by_key(UserService.get_by_id, 9102)
+    request = _make_request()
+    try:
+        authed = await authenticate_request(
+            request,
+            bearer_token=HTTPAuthorizationCredentials(
+                scheme="Bearer", credentials=token
+            ),
+        )
+        assert authed is user
+        assert request.state.api_key is api_key
+        assert len(sessions_opened) == 2
+    finally:
+        await delete_cache_by_key(APIKeyService.get_by_access_key, access_key)
+        await delete_cache_by_key(UserService.get_by_id, 9102)
+
+
+@pytest.mark.asyncio
+async def test_system_principal_basic_auth_wrong_password_returns_401_without_session(
+    monkeypatch,
+):
+    """System-principal Basic auth rejects a wrong password with 401 on the
+    session-free fast path without opening a DB session."""
+    from fastapi.security import HTTPBasicCredentials
+
+    def _no_session():
+        raise AssertionError("system-principal Basic auth should not open a DB session")
+
+    monkeypatch.setattr("gpustack.api.auth.async_session", _no_session)
+    request = _make_request()
+    request.app.state.server_config.token = "expected-token"
+
+    with pytest.raises(UnauthorizedException):
+        await authenticate_request(
+            request,
+            basic_credentials=HTTPBasicCredentials(
+                username="system/worker/1", password="wrong-password"
+            ),
+        )
