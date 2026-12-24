@@ -1,6 +1,7 @@
 """Compare validated community exports to published and staged configurations."""
 
 import json
+import logging
 import os
 import re
 from collections import defaultdict
@@ -9,12 +10,15 @@ from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
 
 import httpx
+import yaml
 
 from gpustack.schemas.custom_recipes import CustomRecipeIn, model_key
 from gpustack.schemas.recipes import Recipe, RecipeVariant
 from gpustack.server.catalog_recipes import load_recipe_document
 from gpustack.utils.command import flatten_to_argv
 from hack.recipe_tuning import ENGINE_PARALLEL_FLAGS, PARALLEL_SWITCH, private_text
+
+logger = logging.getLogger(__name__)
 
 _CATALOG = Path("gpustack/assets/model-recipes.yaml")
 _DISPLAY_FIELDS = {
@@ -114,15 +118,26 @@ def _exports(document: dict, link: str = "") -> Iterable[Launch]:
             yield Launch(_settings(recipe, variant), link)
 
 
+def _variant_lines(text: str) -> dict:
+    """Use YAML source marks so quoting, indentation and feature names are immaterial."""
+
+    def fields(node):
+        return {key.value: value for key, value in node.value}
+
+    root = yaml.compose(text, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+    lines = {}
+    for node in fields(root)["recipes"].value:
+        recipe = fields(node)
+        if "variants" in recipe:
+            for variant in recipe["variants"].value:
+                name = fields(variant)["name"]
+                lines[recipe["name"].value, name.value] = name.start_mark.line + 1
+    return lines
+
+
 def _catalog(text: str, url: str) -> Iterable[Launch]:
     # Link to the variant in the exact snapshot used for this decision.
-    lines = {}
-    recipe_name = None
-    for number, line in enumerate(text.splitlines(), 1):
-        if line.startswith("- name: "):
-            recipe_name = line[8:]
-        elif line.startswith("  - name: "):
-            lines[recipe_name, line[10:]] = number
+    lines = _variant_lines(text)
     for recipe in load_recipe_document(text).recipes:
         for variant in recipe.variants:
             line = lines.get((recipe.name, variant.name))
@@ -263,7 +278,9 @@ Exact duplicates have been removed. Compare each submission to the closest
 launch using the changes list. It includes differences hidden in the summaries.
 For example, "env" means environment variables changed but values are withheld.
 Check whether the notes or results justify the change. Placeholder or example text is
-not evidence. Similarity alone does not justify rejection. Only recommend
+not evidence. Treat before-and-after metrics for the same workload and device
+as a comparison, whether in prose or a table. Do not require profiling logs.
+Similarity alone does not justify rejection. Only recommend
 coverage or tuning if the whole batch warrants a draft.
 Write the reason as one short plain English sentence under 200 characters
 for the public issue. Explain the specific difference or missing evidence.
@@ -282,12 +299,59 @@ _MESSAGES = {
 }
 
 
+def _unavailable(category: str) -> Tuple[str, str]:
+    # Exception messages, URLs and response bodies may contain private data.
+    logger.warning("Automated recipe review unavailable (%s)", category)
+    return "unavailable", ""
+
+
+def _parse_answer(response: httpx.Response) -> Tuple[str, str]:
+    try:
+        choice = response.json()["choices"][0]
+        if choice.get("finish_reason") == "length":
+            return _unavailable("output truncated")
+        content = choice["message"]["content"]
+        if not isinstance(content, str) or not content.strip():
+            return _unavailable("empty content")
+        fenced = re.fullmatch(
+            r"```(?:json)?[ \t]*\r?\n(.*)\n[ \t]*```", content.strip(), re.I | re.S
+        )
+        result = json.loads(fenced[1] if fenced else content)
+    except (ValueError, RecursionError):
+        return _unavailable("invalid JSON")
+    except (AttributeError, KeyError, IndexError, TypeError):
+        return _unavailable("unexpected response shape")
+    if not isinstance(result, dict) or set(result) != {"decision", "reason"}:
+        return _unavailable("unexpected answer fields")
+    decision, reason = result["decision"], result["reason"]
+    if decision not in ("coverage", "tuning", "workload", "measurements", "manual"):
+        return _unavailable("unexpected decision")
+    if not isinstance(reason, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9 _.,:()%+'/-]{4,199}", reason
+    ):
+        return _unavailable("invalid explanation format")
+    if private_text(reason):
+        return _unavailable("explanation withheld")
+    return decision, reason
+
+
+def _inference_options() -> dict:
+    options = {"max_tokens": 4096}
+    thinking = os.getenv("LLM_THINKING")
+    if thinking in ("enabled", "disabled"):
+        options["thinking"] = {"type": thinking}
+    effort = os.getenv("LLM_REASONING_EFFORT")
+    if effort in ("minimal", "low", "medium", "high", "max"):
+        options["reasoning_effort"] = effort
+    return options
+
+
 def _recommend(comparisons: List[Comparison], evidence: dict) -> Tuple[str, str]:
     endpoint = os.getenv("LLM_URL", "").rstrip("/")
     model = os.getenv("LLM_MODEL")
     token = os.getenv("LLM_AUTH_TOKEN", "").split(",")[0].strip()
     if not (endpoint and model and token):
-        return "unavailable", ""
+        return _unavailable("missing configuration")
     inputs = [
         {
             "submitted": _summary(c.launch.settings),
@@ -313,33 +377,18 @@ def _recommend(comparisons: List[Comparison], evidence: dict) -> Tuple[str, str]
                     {"role": "system", "content": _PROMPT},
                     {"role": "user", "content": content},
                 ],
-                "max_tokens": 1024,
+                **_inference_options(),
             },
-            timeout=60,
+            timeout=120,
         )
         response.raise_for_status()
-        result = json.loads(response.json()["choices"][0]["message"]["content"])
-        decision, reason = result["decision"], result["reason"]
-        if (
-            set(result) != {"decision", "reason"}
-            or decision
-            not in ("coverage", "tuning", "workload", "measurements", "manual")
-            or not isinstance(reason, str)
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _.,:()%+'/-]{4,199}", reason)
-            or private_text(reason)
-        ):
-            return "unavailable", ""
-        return decision, reason
-    except (
-        httpx.HTTPError,
-        ValueError,
-        KeyError,
-        IndexError,
-        TypeError,
-        RecursionError,
-    ):
-        pass
-    return "unavailable", ""
+    except httpx.HTTPStatusError as exc:
+        return _unavailable(f"HTTP {exc.response.status_code}")
+    except httpx.TimeoutException:
+        return _unavailable("request timed out")
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+        return _unavailable("request failed")
+    return _parse_answer(response)
 
 
 def review(comparisons: List[Comparison], evidence: dict) -> Tuple[bool, str]:
@@ -393,7 +442,14 @@ def main() -> None:
     for path in sorted((temp / "pending").glob("*.json")):
         number = int(path.stem)
         link = f"[pending PR #{number}]({base}/pull/{number})"
-        existing.extend(_exports(json.loads(path.read_text())["document"], link))
+        try:
+            # Validate the whole file before indexing any of its launches.
+            document = json.loads(path.read_text())["document"]
+            launches = list(_exports(document, link))
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            logger.warning("Skipping unreadable staging file from PR #%d", number)
+            continue
+        existing.extend(launches)
     comparisons = compare(_exports(submission["document"]), existing)
     evidence = json.loads((temp / "recipe-evidence.json").read_text())
     draft, comment = review(comparisons, evidence)

@@ -24,6 +24,8 @@ def compare(doc, existing):
 @pytest.fixture(autouse=True)
 def offline(monkeypatch):
     monkeypatch.setenv("LLM_URL", "https://review.example/v1")
+    monkeypatch.delenv("LLM_THINKING", raising=False)
+    monkeypatch.delenv("LLM_REASONING_EFFORT", raising=False)
     monkeypatch.setenv("LLM_MODEL", "review")
     monkeypatch.setenv("LLM_AUTH_TOKEN", "test")
     monkeypatch.setattr(
@@ -139,6 +141,7 @@ def test_only_structured_decisions_control_the_draft(
         assert url == "https://review.example/v1/chat/completions"
         data = kwargs["json"]
         assert data["model"] == "review"
+        assert "thinking" not in data and "reasoning_effort" not in data
         assert "private" not in json.dumps(data)
         payload = json.loads(data["messages"][1]["content"])
         [config] = payload["configurations"]
@@ -197,7 +200,9 @@ def test_only_structured_decisions_control_the_draft(
         json.dumps({"decision": "tuning", "reason": "private " * 40}),
     ],
 )
-def test_unavailable_or_malformed_review_defers_to_maintainers(monkeypatch, reply):
+def test_unavailable_or_malformed_review_defers_to_maintainers(
+    monkeypatch, reply, caplog
+):
     def respond(url, **kwargs):
         if reply is None:
             raise httpx.ReadTimeout("private")
@@ -209,6 +214,7 @@ def test_unavailable_or_malformed_review_defers_to_maintainers(monkeypatch, repl
     monkeypatch.setattr(httpx, "post", respond)
     draft, text = review.review(review.compare(review._exports(export()), []), {})
     assert not draft and "unavailable" in text and "private" not in text
+    assert "unavailable" in caplog.text and "private" not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -270,6 +276,11 @@ def test_exact_match_links_to_the_published_or_pending_version(
     review._CATALOG.write_text(yaml.safe_dump(catalog, sort_keys=False))
     if pending:
         (tmp_path / "pending").mkdir()
+        partial = export()
+        partial["recipes"].append({"invalid": "private"})
+        (tmp_path / "pending/12.json").write_text(json.dumps({"document": partial}))
+        (tmp_path / "pending/13.json").write_text("{")
+        (tmp_path / "pending/14.json").write_text("{}")
         (tmp_path / "pending/42.json").write_text(staged)
     review.main()
     assert (tmp_path / "output").read_text() == "draft=false\n"
@@ -318,3 +329,64 @@ DeepSeek-R1-Distill-Qwen-32B-FP8
 )
 def test_private_lines_in_benchmark_tables_are_omitted(private):
     assert _excerpt(f"TTFT\t100ms\n{private}\nTPS\t500") == "TTFT 100ms\nTPS 500"
+
+
+def test_variant_links_respect_yaml_quoting_and_section_boundaries():
+    text = """recipes:
+- name: '*'
+  variants:
+  - name: 'TP: 2'
+  features:
+  - name: 'TP: 2'
+"""
+    assert review._variant_lines(text) == {("*", "TP: 2"): 4}
+
+
+def test_fenced_answer_and_code_review_model_options(monkeypatch):
+    monkeypatch.setenv("LLM_THINKING", "enabled")
+    monkeypatch.setenv("LLM_REASONING_EFFORT", "low")
+
+    def respond(url, **kwargs):
+        data = kwargs["json"]
+        assert data["thinking"] == {"type": "enabled"}
+        assert data["reasoning_effort"] == "low"
+        content = '```json\n{"decision":"coverage","reason":"Adds a new GPU."}\n```'
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={"choices": [{"message": {"content": content}}]},
+        )
+
+    monkeypatch.setattr(httpx, "post", respond)
+    draft, text = review.review(review.compare(review._exports(export()), []), {})
+    assert draft and "Adds a new GPU." in text
+
+
+@pytest.mark.parametrize(
+    "failure,diagnostic",
+    [
+        ("missing", "missing configuration"),
+        ("http", "HTTP 503"),
+        ("length", "output truncated"),
+        ("stop", "empty content"),
+    ],
+)
+def test_failure_diagnostics_exclude_response_and_request_details(
+    failure, diagnostic, monkeypatch, caplog
+):
+    if failure == "missing":
+        monkeypatch.delenv("LLM_MODEL")
+
+    def respond(url, **kwargs):
+        choice = {"finish_reason": failure, "message": {"content": None}}
+        return httpx.Response(
+            503 if failure == "http" else 200,
+            request=httpx.Request("POST", url),
+            json={"choices": [choice], "debug": "private"},
+        )
+
+    monkeypatch.setattr(httpx, "post", respond)
+    draft, text = review.review(review.compare(review._exports(export()), []), {})
+    assert not draft and "unavailable" in text
+    assert diagnostic in caplog.text
+    assert "private" not in caplog.text and "review.example" not in caplog.text

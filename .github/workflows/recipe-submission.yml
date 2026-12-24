@@ -59,7 +59,10 @@ jobs:
           # Approval applies only to the labeled event, never to later edits.
           if [[ "$state" == new ]] && jq -e '.action == "labeled" and (.label.name | ascii_downcase) == "recipe-approved"' "$GITHUB_EVENT_PATH" >/dev/null; then
             sender=$(jq -r '.sender.login' "$GITHUB_EVENT_PATH")
-            permission=$(gh api "repos/{owner}/{repo}/collaborators/$sender/permission" --jq .permission)
+            if ! permission=$(gh api "repos/{owner}/{repo}/collaborators/$sender/permission" --jq .permission); then
+              echo "::warning::Could not verify approval permission. Running the review."
+              permission=none
+            fi
             if [[ "$permission" == admin || "$permission" == write ]]; then
               echo "approved=true" >> "$GITHUB_OUTPUT"
             fi
@@ -90,6 +93,7 @@ jobs:
           jq '.issue' "$GITHUB_EVENT_PATH" | .venv/bin/python -m hack.recipe_submission
 
       - name: Collect open community drafts from this repository
+        id: collect
         if: steps.check.outputs.state == 'new' && steps.check.outputs.approved != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -102,12 +106,18 @@ jobs:
               [.number, (.head.ref | split("-") | last)] | @tsv' |
             while read -r pr issue; do
               # Converted drafts no longer contain a staging file.
-              blob=$(gh api --paginate "repos/{owner}/{repo}/pulls/$pr/files?per_page=100" |
+              if ! blob=$(gh api --paginate "repos/{owner}/{repo}/pulls/$pr/files?per_page=100" |
                 jq -r --arg file "recipes/staging/issue-$issue.json" \
-                  '.[] | select(.filename == $file and .status != "removed") | .sha')
+                  '.[] | select(.filename == $file and .status != "removed") | .sha'); then
+                echo "::warning::Skipping PR #$pr because its files are unavailable."
+                continue
+              fi
               if [[ -n "$blob" ]]; then
-                gh api "repos/{owner}/{repo}/git/blobs/$blob" --jq .content |
-                  base64 --decode > "$RUNNER_TEMP/pending/$pr.json"
+                if ! gh api "repos/{owner}/{repo}/git/blobs/$blob" --jq .content |
+                  base64 --decode > "$RUNNER_TEMP/pending/$pr.json"; then
+                  rm -f "$RUNNER_TEMP/pending/$pr.json"
+                  echo "::warning::Skipping PR #$pr because its staging file is unavailable."
+                fi
               fi
             done
 
@@ -117,6 +127,8 @@ jobs:
         env:
           LLM_URL: ${{ vars.CI_GPUSTACK_CODEREVIEW_LLM_URL }}
           LLM_MODEL: ${{ vars.CI_GPUSTACK_CODEREVIEW_LLM_MODEL }}
+          LLM_THINKING: ${{ vars.CI_GPUSTACK_CODEREVIEW_LLM_THINKING }}
+          LLM_REASONING_EFFORT: ${{ vars.CI_GPUSTACK_CODEREVIEW_LLM_REASONING_EFFORT }}
           LLM_AUTH_TOKEN: ${{ secrets.CI_GPUSTACK_CODEREVIEW_LLM_AUTH_TOKEN }}
         run: .venv/bin/python -m hack.recipe_review
 
@@ -177,6 +189,7 @@ jobs:
           REVIEW_STATE: ${{ steps.check.outputs.state }}
           GH_TOKEN: ${{ github.token }}
           FEEDBACK: ${{ steps.validate.outputs.feedback }}
+          COLLECT: ${{ steps.collect.outcome }}
           CONFLICT: ${{ steps.stage.outputs.conflict }}
         run: |
           set -euo pipefail
@@ -191,6 +204,9 @@ jobs:
             text="The review branch already contains different changes. A maintainer needs to check the branch and rerun the workflow. Your submission has not overwritten any work."
           elif [[ -n "$FEEDBACK" ]]; then
             text="$FEEDBACK Please edit the original issue to retry."
+          elif [[ "$COLLECT" == failure ]]; then
+            DRAFT=false
+            text="GPUStack could not check pending submissions. A maintainer can retry the workflow or approve a draft after checking for duplicates."
           elif [[ -n "$PR_URL" || "$DRAFT" == false ]]; then
             if [[ "$APPROVED" == true ]]; then
               text="A maintainer approved this submission for review."
@@ -210,7 +226,9 @@ jobs:
               echo "::warning::Could not create the recipe-approved label. Check repository labels."
           fi
           body="<!-- recipe-validation -->
-          Thanks for contributing a recipe! $text"
+          Thanks for contributing a recipe!
+
+          $text"
           # Update only the recipe validator's own comment on repeated edits.
           comments="repos/{owner}/{repo}/issues/$ISSUE/comments"
           previous=$(gh api --paginate "$comments" --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- recipe-validation -->"))) | .id' | tail -1)

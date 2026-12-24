@@ -383,6 +383,7 @@ def _workflow():
         ("labeled", "write", True),
         ("labeled", "admin", True),
         ("labeled", "read", False),
+        ("labeled", "missing", False),
         ("edited", "write", False),
     ],
 )
@@ -409,7 +410,9 @@ def test_only_a_writer_applying_the_label_can_approve(
             """
         gh() {
           case "$*" in
-            *collaborators/maintainer/permission*) echo "$PERMISSION" ;;
+            *collaborators/maintainer/permission*)
+              [[ "$PERMISSION" != missing ]] || return 1
+              echo "$PERMISSION" ;;
             *pulls*) echo new ;;
             *) return 1 ;;
           esac
@@ -480,10 +483,15 @@ def test_pending_drafts_use_only_same_repository_staging_blobs(tmp_path):
         gh() {
           case "$*" in
             *pulls?state*)
-              echo '[{"number":4,"base":{"repo":{"full_name":"org/main"}},"head":{"repo":{"full_name":"org/main"},"ref":"recipe-submissions/issue-1"}},
+              echo '[{"number":2,"base":{"repo":{"full_name":"org/main"}},"head":{"repo":{"full_name":"org/main"},"ref":"recipe-submissions/issue-7"}},
+              {"number":3,"base":{"repo":{"full_name":"org/main"}},"head":{"repo":{"full_name":"org/main"},"ref":"recipe-submissions/issue-8"}},
+              {"number":4,"base":{"repo":{"full_name":"org/main"}},"head":{"repo":{"full_name":"org/main"},"ref":"recipe-submissions/issue-1"}},
               {"number":5,"base":{"repo":{"full_name":"org/main"}},"head":{"repo":{"full_name":"fork/main"},"ref":"recipe-submissions/issue-2"}},
               {"number":6,"base":{"repo":{"full_name":"org/main"}},"head":{"repo":{"full_name":"org/main"},"ref":"recipe-submissions/issue-3"}}]'
               ;;
+            *pulls/2/files*) return 1 ;;
+            *pulls/3/files*) echo '[{"filename":"recipes/staging/issue-8.json","sha":"bad","status":"added"}]' ;;
+            *git/blobs/bad*) echo "e30=" ; return 1 ;;
             *pulls/4/files*) echo '[{"filename":"recipes/staging/issue-1.json","sha":"abc","status":"added"}]' ;;
             *pulls/6/files*) echo '[{"filename":"recipes/staging/issue-3.json","status":"removed"}]' ;;
             *git/blobs/abc*) echo "e30=" ;;
@@ -501,7 +509,7 @@ def test_pending_drafts_use_only_same_repository_staging_blobs(tmp_path):
 
 
 @pytest.mark.skipif(not shutil.which("jq"), reason="GitHub Actions uses jq")
-@pytest.mark.parametrize("state", ["held", "approved", "draft", "stale"])
+@pytest.mark.parametrize("state", ["held", "approved", "draft", "stale", "unavailable"])
 def test_bot_updates_the_review_and_links_the_draft(tmp_path, state):
     job = _workflow()
     step = job["steps"][-1]
@@ -542,18 +550,28 @@ def test_bot_updates_the_review_and_links_the_draft(tmp_path, state):
             "REVIEW_STATE": "new",
             "FEEDBACK": "",
             "CONFLICT": "",
-            "DRAFT": "false" if state in ("held", "stale") else "true",
+            "COLLECT": "failure" if state == "unavailable" else "success",
+            "DRAFT": (
+                ""
+                if state == "unavailable"
+                else ("false" if state in ("held", "stale") else "true")
+            ),
             "APPROVED": "true" if state == "approved" else "",
             "PR_URL": url if state in ("draft", "approved") else "",
         },
         cwd=tmp_path,
         check=True,
     )
-    assert (tmp_path / "label").exists() == (state == "held")
+    assert (tmp_path / "label").exists() == (state in ("held", "unavailable"))
     if state == "stale":
         assert not (tmp_path / "comment").exists()
         return
     comment = (tmp_path / "comment").read_text()
     assert "PATCH" in comment
+    assert "Thanks for contributing a recipe!\n\n" in comment
+    if state == "unavailable":
+        assert "could not check pending submissions" in comment
+        assert url not in comment
+        return
     assert ("Review result" in comment) == (state != "approved")
     assert (url in comment) == (state != "held")

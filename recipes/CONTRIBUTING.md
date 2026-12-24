@@ -59,8 +59,12 @@ consent or export validation and does not merge the PR.
 
 The workflow uses the same `CI_GPUSTACK_CODEREVIEW_LLM_URL` and
 `CI_GPUSTACK_CODEREVIEW_LLM_MODEL` variables and
-`CI_GPUSTACK_CODEREVIEW_LLM_AUTH_TOKEN` secret as code review. If the service
-is unavailable or its answer is invalid, the bot requests human review.
+`CI_GPUSTACK_CODEREVIEW_LLM_AUTH_TOKEN` secret as code review. It also honors
+`CI_GPUSTACK_CODEREVIEW_LLM_THINKING` and
+`CI_GPUSTACK_CODEREVIEW_LLM_REASONING_EFFORT` when configured. If the service
+is unavailable, its answer is invalid or the bot cannot list pending PRs,
+the bot requests human review. An unreadable staging file skips only that
+PR. Check the workflow warnings for any drafts that need manual comparison.
 The bot creates the `recipe-approved` label the first time it holds a submission.
 
 The draft stores the export under `document` in
