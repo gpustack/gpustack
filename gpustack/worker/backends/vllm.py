@@ -79,6 +79,8 @@ from gpustack.worker.speculative import (
 from gpustack.utils.vllm_topology import (
     MultinodeShape,
     MultinodeUserParallelism,
+    VLLM_HYBRID_LB_ALIASES,
+    VLLM_HYBRID_LB_NEGATIVE_ALIASES,
     VLLM_MP_CONNECTING_PORT_COUNT,
     parse_user_parallelism,
     ray_dp_requires_rpc_port,
@@ -2129,8 +2131,8 @@ class VLLMServer(InferenceServer):
         # opts into it.
         hybrid_lb = find_bool_parameter(
             self._distributed_parameters(ctx),
-            ["data-parallel-hybrid-lb", "dph"],
-            negative_param_names=["no-data-parallel-hybrid-lb"],
+            VLLM_HYBRID_LB_ALIASES,
+            negative_param_names=VLLM_HYBRID_LB_NEGATIVE_ALIASES,
             last_wins=True,
             tokenized=True,
         )

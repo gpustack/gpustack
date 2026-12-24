@@ -203,7 +203,7 @@ def find_bool_parameter(
     *,
     last_wins: bool = False,
     tokenized: bool = False,
-    negative_param_names: Optional[List[str]] = None,
+    negative_param_names: Optional[Sequence[str]] = None,
 ) -> bool:
     """
     Return whether any parameter whose key is in ``param_names`` is "enabled".

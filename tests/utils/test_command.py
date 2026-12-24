@@ -822,6 +822,7 @@ def test_find_bool_parameter_can_use_the_last_alias(parameters, expected):
     assert find_bool_parameter(parameters, ['foo', 'bar'], last_wins=True) == expected
 
 
+@pytest.mark.parametrize('alias_type', [list, tuple])
 @pytest.mark.parametrize('tokenized', [False, True])
 @pytest.mark.parametrize(
     'parameters,expected',
@@ -835,13 +836,13 @@ def test_find_bool_parameter_can_use_the_last_alias(parameters, expected):
     ],
 )
 def test_find_bool_parameter_resolves_explicit_negative_aliases(
-    parameters, expected, tokenized
+    parameters, expected, tokenized, alias_type
 ):
     assert (
         find_bool_parameter(
             parameters if tokenized else [' '.join(parameters)],
-            ['foo', 'bar'],
-            negative_param_names=['no-foo'],
+            alias_type(('foo', 'bar')),
+            negative_param_names=alias_type(('no-foo',)),
             last_wins=True,
             tokenized=tokenized,
         )

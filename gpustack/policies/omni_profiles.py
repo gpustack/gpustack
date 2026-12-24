@@ -811,8 +811,8 @@ _ADVANCED_OMNI_VALUE_FLAGS: Tuple[Tuple[str, ...], ...] = (
     ("hsdp-shard-size", "hsdp_shard_size"),
     ("hsdp-replicate-size", "hsdp_replicate_size"),
 )
-_ADVANCED_OMNI_BOOL_FLAGS = ["use-hsdp", "use_hsdp"]
-_ADVANCED_OMNI_BOOL_NEG_FLAGS = ["no-use-hsdp", "no_use_hsdp"]
+_ADVANCED_OMNI_BOOL_FLAGS = ("use-hsdp", "use_hsdp")
+_ADVANCED_OMNI_BOOL_NEG_FLAGS = ("no-use-hsdp", "no_use_hsdp")
 
 
 def declared_omni_arguments(model: Model) -> List[str]:
