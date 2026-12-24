@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import (
 
 from gpustack.cmd.start import get_gpustack_env
 from gpustack import envs
+from gpustack.utils.db import disable_mysql_autocommit
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -302,4 +303,5 @@ async def init_db_engine(db_url: str):
         pool_timeout=envs.DB_POOL_TIMEOUT,
         connect_args=connect_args,
     )
+    disable_mysql_autocommit(engine.sync_engine)
     return engine
