@@ -5,6 +5,7 @@ from typing import Dict, List, Optional, Set
 
 from sqlalchemy import or_, update
 from sqlalchemy.exc import StatementError
+from sqlalchemy.orm import defer
 from sqlmodel import select
 
 from gpustack.schemas.workers import Worker
@@ -118,9 +119,20 @@ async def _write_worker_status(reports: Dict[int, dict]) -> None:
         _ReportsRejected: Applying or writing the reports failed after the
             worker rows were locked.
     """
+    # When every report in the batch supplies a fresh status payload, skip
+    # fetching and Pydantic-deserializing the overwritten status JSON column.
+    load_options = (
+        [defer(Worker.status)]
+        if all("status" in report for report in reports.values())
+        else None
+    )
     async with async_session() as session:
         workers = await Worker.all_by_ids(
-            session, list(reports), for_update=True, refresh=True
+            session,
+            list(reports),
+            for_update=True,
+            refresh=True,
+            options=load_options,
         )
         try:
             workers = [worker for worker in workers if worker.deleted_at is None]

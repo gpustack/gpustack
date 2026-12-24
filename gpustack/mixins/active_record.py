@@ -63,12 +63,29 @@ def _copy_field_value(value: Any, memo: dict) -> Any:
     if isinstance(value, _IMMUTABLE_EVENT_TYPES):
         return value
     if isinstance(value, BaseModel):
-        return value.model_copy(deep=True)
+        obj_id = id(value)
+        cached = memo.get(obj_id)
+        if cached is not None:
+            return cached
+        copied = value.model_copy(deep=True)
+        memo[obj_id] = copied
+        return copied
     if type(value) is dict:
         return {k: _copy_field_value(v, memo) for k, v in value.items()}
     if type(value) is list:
         return [_copy_field_value(v, memo) for v in value]
+    if type(value) is tuple:
+        return tuple(_copy_field_value(v, memo) for v in value)
     return deepcopy(value, memo)
+
+
+def _copy_changed_fields(
+    changed_fields: Optional[dict], memo: Optional[dict] = None
+) -> dict:
+    if not changed_fields:
+        return {}
+    memo = {} if memo is None else memo
+    return {k: _copy_field_value(v, memo) for k, v in changed_fields.items()}
 
 
 def _copy_event_data(data: Any, memo: Optional[dict] = None) -> Any:
@@ -122,17 +139,18 @@ class CommitEvent:
 
     def snapshot(self) -> None:
         """Keep a payload usable after rollback expires the source object."""
-        payload = _copy_event_data(self.data)
+        memo: dict = {}
+        payload = _copy_event_data(self.data, memo)
         state = inspect(self.data, raiseerr=False)
         for key in state.expired_attributes if isinstance(state, InstanceState) else ():
             if key in self.event.data.__dict__:
-                payload.__dict__[key] = _copy_event_data(self.event.data.__dict__[key])
+                payload.__dict__[key] = _copy_event_data(
+                    self.event.data.__dict__[key], memo
+                )
         self.event = Event(
             type=self.event.type,
             data=payload,
-            changed_fields=(
-                deepcopy(self.event.changed_fields) if self.event.changed_fields else {}
-            ),
+            changed_fields=_copy_changed_fields(self.event.changed_fields, memo),
             id=self.event.id,
         )
         self.needs_snapshot = False
@@ -153,7 +171,7 @@ def checkpoint_pending_events(
                 Event(
                     type=event.event.type,
                     data=event.event.data,
-                    changed_fields=deepcopy(event.event.changed_fields),
+                    changed_fields=_copy_changed_fields(event.event.changed_fields),
                     id=event.event.id,
                 ),
             )
@@ -195,11 +213,13 @@ def find_history(session: Session, flush_context, instances):
     if len(events) == 0:
         return
     dirty_objs = [obj for obj in session.dirty if instances is None or obj in instances]
-    changed_ids = {id(obj) for obj in (*dirty_objs, *session.new, *session.deleted)}
+    dirty_obj_ids = {id(obj) for obj in dirty_objs}
+    changed_ids = dirty_obj_ids | {id(obj) for obj in (*session.new, *session.deleted)}
     for event in events:
-        if id(event.data) in changed_ids:
+        obj_id = id(event.data)
+        if obj_id in changed_ids:
             event.needs_snapshot = True
-        if event.data not in dirty_objs:
+        if obj_id not in dirty_obj_ids:
             continue
         obj = event.data
         relationship_keys = set(rel.key for rel in obj.__mapper__.relationships)
@@ -249,9 +269,10 @@ def send_post_commit_events(session: Session):
     events: List[CommitEvent] = session.info.pop("pending_events", [])
     for event in events:
         try:
-            # Capture final loaded values and preserve flushed values for any
-            # attributes expired by a SAVEPOINT rollback. No SQL is issued.
-            event.snapshot()
+            # Capture final loaded values if not already snapshotted by
+            # after_flush_postexec or a SAVEPOINT checkpoint. No SQL is issued.
+            if event.needs_snapshot:
+                event.snapshot()
             bus_event = event.event
             for hook in _POST_COMMIT_HOOKS.get(event.name, ()):
                 try:
@@ -435,6 +456,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         *,
         for_update: bool = False,
         refresh: bool = False,
+        options: Optional[List] = None,
     ) -> List[SQLModel]:
         """Read distinct primary keys in order; omit missing rows.
 
@@ -446,6 +468,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             ids: Primary keys to read; absent rows are omitted.
             for_update: Hold row locks until the caller ends the transaction.
             refresh: Reload existing objects without autoflush. Defaults to False.
+            options: Optional SQLAlchemy loader options (e.g. ``defer``).
         """
         identities = sorted(set(ids))
         if not identities:
@@ -457,6 +480,8 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             .where(cls.id.in_(identities))
             .order_by(*cls.__mapper__.primary_key)
         )
+        if options:
+            statement = statement.options(*options)
         if refresh:
             statement = statement.execution_options(
                 populate_existing=True, autoflush=False
@@ -1216,6 +1241,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
 
             heartbeat_interval = timedelta(seconds=15)
             last_event_time = datetime.now(timezone.utc)
+            heartbeat_event = Event(type=EventType.HEARTBEAT, data=None)
 
             while True:
                 try:
@@ -1228,7 +1254,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                         datetime.now(timezone.utc) - last_event_time
                         >= heartbeat_interval
                     ):
-                        yield Event(type=EventType.HEARTBEAT, data=None)
+                        yield heartbeat_event
                         last_event_time = datetime.now(timezone.utc)
         finally:
             event_bus.unsubscribe(cls.__name__.lower(), subscriber)

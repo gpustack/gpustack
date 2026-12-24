@@ -384,3 +384,41 @@ async def test_status_flush_never_moves_the_heartbeat_back(
 
     assert worker.heartbeat_time == max(flushed, reported)
     assert worker.state == WorkerStateEnum.READY
+
+
+@pytest.mark.asyncio
+async def test_status_flush_defers_existing_status_column_when_overwritten(
+    monkeypatch, engine
+):
+    from gpustack.schemas.workers import CPUInfo
+
+    (received,) = _recent_times(1)
+    await _add_workers(engine, 1, 2)
+    monkeypatch.setattr(observation, "_observation_started_at", None)
+    _flush_to(monkeypatch, engine)
+
+    select_sqls: List[str] = []
+
+    def _capture_select(conn, clauseelement, multiparams, params, execution_options):
+        if isinstance(clauseelement, Select):
+            select_sqls.append(str(clauseelement.compile(dialect=postgresql.dialect())))
+
+    event.listen(engine.sync_engine, "before_execute", _capture_select)
+    try:
+        new_status = WorkerStatus(cpu=CPUInfo(total=16, utilization_rate=25.0))
+        buffer.worker_status_flush_buffer.update(
+            {
+                1: {"status": new_status, "heartbeat_time": received},
+                2: {"status": new_status, "heartbeat_time": received},
+            }
+        )
+        await buffer.flush_worker_status()
+    finally:
+        event.remove(engine.sync_engine, "before_execute", _capture_select)
+
+    assert len(select_sqls) == 1
+    assert "workers.status" not in select_sqls[0]
+
+    async with AsyncSession(engine) as session:
+        rows = await Worker.all_by_ids(session, [1, 2])
+    assert [w.status.cpu.total for w in rows] == [16, 16]
