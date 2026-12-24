@@ -172,8 +172,8 @@ class ModelAIProxyGroup:
     token of the deployment's cluster — so one provider per Model is both
     necessary and sufficient, and it is shared by every route pointing at
     that Model. Model names the deployment serves (LoRA aliases, overrides)
-    are not services: they are expressed on the mapper/lb CR, so they never
-    enter the group.
+    are not services: they are expressed on the mapper/lb CR, and they enter
+    the group only as the identity keys of the entry's ``modelMapping``.
 
     The match rule is service-only: a deployment's service names are globally
     unique (``model-<id>-<inst>.<type>``), so one rule per Model selects its
@@ -187,6 +187,12 @@ class ModelAIProxyGroup:
     model_id: int
     api_tokens: List[str] = dataclass_field(default_factory=list)
     service_names: Set[str] = dataclass_field(default_factory=set)
+    # The names this deployment serves, and the base name every other name
+    # falls back to: the entry's ``modelMapping``, which makes the name a
+    # function of the deployment a request was actually delivered to. See
+    # :func:`ai_proxy_deployment_model_mapping`.
+    base_model_name: Optional[str] = None
+    served_names: Set[str] = dataclass_field(default_factory=set)
     # Declared on the deployment (``Model.native_anthropic_api``). One answer
     # per Model is not a simplification but a constraint: the provider entry is
     # per Model, while the image -- and so the API surfaces actually served --
@@ -1452,6 +1458,24 @@ def provider_proxy_plugin_spec(
             **provider.config.model_dump_with_default_override(),
             "type": provider.config.type.value,
         }
+        # The entry is selected by the cluster the request is delivered to, so
+        # its mapping is what decides the name that reaches the provider: every
+        # model GPUStack declares for this provider maps to itself, and any
+        # other name is refused at the gateway instead of being forwarded for
+        # the provider to reject with a 404 that names a model the caller never
+        # asked for. Assigned after the config dump so a provider config
+        # carrying these keys cannot override the gating. Raises when the
+        # provider declares a model named like the sentinel.
+        #
+        # A passthrough entry (``protocol: original``) is left alone: the
+        # plugin skips the whole body transform there, so neither the mapping
+        # nor the deny could ever fire, and an entry claiming a gate it does
+        # not run would misdescribe what the gateway does.
+        if default_config_data.get("protocol") != "original":
+            default_config_data["modelMapping"] = ai_proxy_provider_model_mapping(
+                [model.name for model in provider.models or []]
+            )
+            default_config_data["modelDenySentinel"] = ai_proxy_model_deny_sentinel
         accessible_llm_model = next(
             (model.name for model in provider.models or [] if model.category == "llm"),
             None,
@@ -2808,6 +2832,111 @@ ai_proxy_model_provider_type = "gpustack-model"
 _ai_proxy_protocol_openai = "openai"
 _ai_proxy_protocol_anthropic = "anthropic"
 
+# The wildcard key of an ai-proxy ``modelMapping``, and the two shapes the
+# plugin reads a key as besides an exact name: a ``k*`` prefix and a ``~``
+# regex. A generated mapping must never carry the latter two, because a
+# replacement under either can manufacture a value the entry never declared --
+# the deny sentinel most of all.
+ai_proxy_model_mapping_wildcard = "*"
+_ai_proxy_model_mapping_prefix_suffix = "*"
+_ai_proxy_model_mapping_regex_prefix = "~"
+
+# The name an external provider entry maps every undeclared model to, and the
+# value the plugin answers a local 404 for. Deliberately implausible as a real
+# model id, and the plugin compares the *mapped* name against it, so a client
+# can never reach it by asking for it. The writer refuses to render it at all
+# when the provider declares a model by that name (see
+# ``ai_proxy_provider_model_mapping``).
+ai_proxy_model_deny_sentinel = "__gpustack_model_not_found__"
+
+
+def _ai_proxy_identity_model_mapping(
+    names: Iterable[str],
+) -> Dict[str, str]:
+    """Identity entries -- ``name -> name`` -- for the names an upstream serves.
+
+    Only names the plugin reads as an exact key survive: a name ending in
+    ``*`` or starting with ``~`` would also act as a prefix or regex rule for
+    every other name, and the wildcard slot belongs to the backstop the
+    callers add. Such a name is dropped with a warning; it then takes the
+    backstop like any other undeclared name.
+    """
+    mapping: Dict[str, str] = {}
+    for name in names:
+        if not name:
+            continue
+        if (
+            name == ai_proxy_model_mapping_wildcard
+            or name.endswith(_ai_proxy_model_mapping_prefix_suffix)
+            or name.startswith(_ai_proxy_model_mapping_regex_prefix)
+        ):
+            logger.warning(
+                "Model name %r cannot be an exact ai-proxy modelMapping key "
+                "(the plugin reads it as a wildcard, prefix or regex rule); "
+                "it falls back to the entry's wildcard mapping.",
+                name,
+            )
+            continue
+        mapping[name] = name
+    return mapping
+
+
+def ai_proxy_deployment_model_mapping(
+    base_model_name: str,
+    served_names: Iterable[str],
+) -> Dict[str, str]:
+    """The ``modelMapping`` of a self-hosted deployment's provider entry.
+
+    Every name the deployment serves -- its base name and each LoRA adapter's
+    ``<base>:<lora>`` name -- maps to itself, so the name the gateway already
+    wrote for the candidate it selected reaches the engine untouched. Anything
+    else, the route alias of a request that arrived before any rewrite ran
+    included, takes the base name: the deployment serves it whatever the
+    caller asked for, which is why a self-hosted entry carries no deny
+    sentinel.
+
+    The keys are the names ai-proxy sees *after* the gateway's own rewrite --
+    the LB finisher's per-candidate ``modelName`` or the legacy mapper's
+    target name -- because ai-proxy runs behind both (AUTHN/325 and AUTHN/340
+    against its own UNSPECIFIED/100).
+    """
+    mapping = _ai_proxy_identity_model_mapping(served_names)
+    mapping[ai_proxy_model_mapping_wildcard] = base_model_name
+    return mapping
+
+
+def ai_proxy_provider_model_mapping(
+    declared_names: Iterable[str],
+    sentinel: str = ai_proxy_model_deny_sentinel,
+) -> Dict[str, str]:
+    """The ``modelMapping`` of an external provider's entry.
+
+    Every model the provider declares in GPUStack maps to itself; every other
+    name maps to ``sentinel``, which the plugin answers with a local 404
+    naming the model the client asked for. Exact entries beat the wildcard in
+    ai-proxy's lookup, so a declared model is never denied -- which is also
+    why a provider that declares a model literally named like the sentinel is
+    refused here rather than rendered: its exact entry would map the name to
+    itself and the deny check would then fire on it.
+    """
+    declared = list(declared_names)
+    if sentinel in declared:
+        raise ValueError(
+            f"Model provider declares a model named {sentinel!r}, which is the "
+            "ai-proxy model deny sentinel; rename the model or the sentinel."
+        )
+    mapping = _ai_proxy_identity_model_mapping(declared)
+    # Identity values are the declared names, and the sentinel was just shown
+    # not to be one; checked against the rendered entries anyway so a future
+    # entry shape that is not an identity cannot slip a colliding value in.
+    if sentinel in mapping or sentinel in mapping.values():
+        raise ValueError(
+            f"The ai-proxy model deny sentinel {sentinel!r} collides with a "
+            "rendered modelMapping entry."
+        )
+    mapping[ai_proxy_model_mapping_wildcard] = sentinel
+    return mapping
+
 
 # Manifest name, which is also the ``gateway_plugin`` key -- the same name
 # ``plugin_spec_overrides`` resolves the module URL by. Kept beside the model
@@ -3010,6 +3139,8 @@ def ai_proxy_model_provider_config(
     native_anthropic_api: bool = False,
     engine: Optional[str] = None,
     request_priority_target: Optional[str] = None,
+    base_model_name: Optional[str] = None,
+    served_names: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
     """Build the ``gpustack-model`` provider entry for a self-hosted upstream.
 
@@ -3038,6 +3169,13 @@ def ai_proxy_model_provider_config(
     ``request_priority_target`` names the engine the upstream runs, which is
     what lets ai-proxy turn the caller's request priority into that engine's
     scheduling input. Omitted, ai-proxy leaves the priority alone.
+
+    ``base_model_name`` and ``served_names`` render the entry's
+    ``modelMapping`` (see :func:`ai_proxy_deployment_model_mapping`), which
+    makes the name a function of the deployment the request was actually
+    delivered to. Both omitted leaves the mapping off, which is what an entry
+    that predates the mapping -- or one written before the deployment's names
+    were read -- carries.
     """
     dumped = ai_proxy_types.AIProxyDefaultConfig(
         type=ModelProviderTypeEnum.OPENAI,
@@ -3050,6 +3188,11 @@ def ai_proxy_model_provider_config(
         ),
         engine=engine,
         requestPriorityTarget=request_priority_target,
+        modelMapping=(
+            ai_proxy_deployment_model_mapping(base_model_name, served_names or [])
+            if base_model_name
+            else None
+        ),
         failover=ai_proxy_types.FailoverConfig(enabled=False),
         retryOnFailure=ai_proxy_types.EnableState(enabled=False),
         # ``exclude_unset`` keeps the nested configs down to the flags set here,
@@ -3088,6 +3231,8 @@ def model_ai_proxy_plugin_spec(
                 native_anthropic_api=group.native_anthropic_api,
                 engine=group.engine,
                 request_priority_target=group.request_priority_target,
+                base_model_name=group.base_model_name,
+                served_names=group.served_names,
             )
         )
         match_rules.append(

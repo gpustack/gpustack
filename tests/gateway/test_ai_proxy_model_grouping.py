@@ -11,10 +11,13 @@ from gpustack.gateway.client.extensions_higress_io_v1_api import (
 )
 from gpustack.gateway.utils import (
     ModelAIProxyGroup,
+    ai_proxy_deployment_model_mapping,
     ai_proxy_diff_spec,
+    ai_proxy_model_deny_sentinel,
     ai_proxy_model_provider_config,
     ai_proxy_model_provider_type,
     ai_proxy_override,
+    ai_proxy_provider_model_mapping,
     apply_ai_proxy_override,
     cleanup_ai_proxy_config,
     log_request_priority_warnings,
@@ -1656,3 +1659,123 @@ def test_a_trailing_placeholder_cannot_be_assumed_away_from_a_read_flag():
         backend_parameters=["--host", "{{worker_ip}}"],
     )
     assert request_priority_target(safe) == "vllm"
+
+
+# --- modelMapping ---------------------------------------------------------
+
+
+def test_the_deployment_mapping_is_identity_plus_a_base_backstop():
+    # ai-proxy picks the entry by the cluster the request was delivered to, so
+    # the names the gateway already wrote for the selected candidate have to
+    # survive untouched, and anything else has to become a name this
+    # deployment serves.
+    mapping = ai_proxy_deployment_model_mapping(
+        "qwen3", ["qwen3", "qwen3:adapter-a", "qwen3:adapter-b"]
+    )
+
+    assert mapping == {
+        "qwen3": "qwen3",
+        "qwen3:adapter-a": "qwen3:adapter-a",
+        "qwen3:adapter-b": "qwen3:adapter-b",
+        "*": "qwen3",
+    }
+
+
+def test_the_deployment_entry_carries_the_mapping_and_no_sentinel():
+    entry = ai_proxy_model_provider_config(
+        "gpustack-model-7",
+        base_model_name="qwen3",
+        served_names=["qwen3", "qwen3:adapter-a"],
+    )
+
+    assert entry["modelMapping"] == {
+        "qwen3": "qwen3",
+        "qwen3:adapter-a": "qwen3:adapter-a",
+        "*": "qwen3",
+    }
+    # A self-hosted deployment serves its base name whatever the caller asked
+    # for, so there is nothing to deny.
+    assert "modelDenySentinel" not in entry
+
+
+def test_an_entry_without_names_carries_no_mapping():
+    # Omitted rather than an empty map: an entry written before the
+    # deployment's names were read must not claim a mapping it does not have.
+    assert "modelMapping" not in ai_proxy_model_provider_config("gpustack-model-7")
+
+
+def test_the_group_renders_its_served_names():
+    providers, _rules = model_ai_proxy_plugin_spec(
+        groups=[
+            ModelAIProxyGroup(
+                model_id=9,
+                service_names={"model-9-1.static"},
+                base_model_name="qwen3",
+                served_names={"qwen3", "qwen3:adapter-a"},
+            )
+        ]
+    )
+
+    assert providers[0]["modelMapping"] == {
+        "qwen3": "qwen3",
+        "qwen3:adapter-a": "qwen3:adapter-a",
+        "*": "qwen3",
+    }
+
+
+def test_the_provider_mapping_denies_everything_undeclared():
+    mapping = ai_proxy_provider_model_mapping(["gpt-4o", "gpt-4o-mini"])
+
+    assert mapping == {
+        "gpt-4o": "gpt-4o",
+        "gpt-4o-mini": "gpt-4o-mini",
+        "*": ai_proxy_model_deny_sentinel,
+    }
+    # The default has to be implausible as a model id: a client that guessed
+    # it would otherwise be denied by name rather than by the mapping.
+    assert ai_proxy_model_deny_sentinel == "__gpustack_model_not_found__"
+
+
+def test_a_provider_without_declared_models_denies_everything():
+    # No route can target such a provider (a provider target's name must be
+    # declared), so refusing every name is the closed answer, not a gap.
+    assert ai_proxy_provider_model_mapping([]) == {"*": ai_proxy_model_deny_sentinel}
+
+
+@pytest.mark.parametrize(
+    "sentinel, declared",
+    [
+        (ai_proxy_model_deny_sentinel, [ai_proxy_model_deny_sentinel]),
+        (ai_proxy_model_deny_sentinel, ["gpt-4o", ai_proxy_model_deny_sentinel]),
+        ("gpt-4o", ["gpt-4o"]),
+    ],
+)
+def test_a_declared_model_named_like_the_sentinel_is_refused(sentinel, declared):
+    # Exact entries beat the wildcard, so such a model would map to itself and
+    # the plugin would then deny it: a false 404 for a model the provider
+    # declares. Refused at write time instead.
+    with pytest.raises(ValueError):
+        ai_proxy_provider_model_mapping(declared, sentinel=sentinel)
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["qwen3", "qwen*"],
+        ["qwen3", "~qwen.*"],
+        ["qwen3", "*"],
+        ["qwen3", ""],
+    ],
+)
+def test_no_prefix_or_regex_entry_is_ever_rendered(names):
+    # The plugin reads a key ending in ``*`` as a prefix rule and one starting
+    # with ``~`` as a regex, and a replacement under either can manufacture a
+    # name the entry never declared -- the deny sentinel above all.
+    for mapping in (
+        ai_proxy_deployment_model_mapping("qwen3", names),
+        ai_proxy_provider_model_mapping(names),
+    ):
+        keys = set(mapping) - {"*"}
+        assert all(not k.endswith("*") and not k.startswith("~") for k in keys)
+        # A dropped name still takes the backstop rather than vanishing.
+        assert mapping["*"] in ("qwen3", ai_proxy_model_deny_sentinel)
