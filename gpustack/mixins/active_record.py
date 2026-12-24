@@ -136,6 +136,7 @@ class CommitEvent:
         self.data = data
         self.event = Event(type=type, data=data)
         self.needs_snapshot = True
+        self.needs_commit_snapshot = False
 
     def snapshot(self) -> None:
         """Keep a payload usable after rollback expires the source object."""
@@ -154,6 +155,7 @@ class CommitEvent:
             id=self.event.id,
         )
         self.needs_snapshot = False
+        self.needs_commit_snapshot = False
 
 
 @sa_event.listens_for(Session, "after_transaction_create")
@@ -163,7 +165,7 @@ def checkpoint_pending_events(
     if transaction.nested:
         events = session.info.get("pending_events", [])
         for event in events:
-            if event.needs_snapshot:
+            if event.needs_snapshot or event.needs_commit_snapshot:
                 event.snapshot()
         session.info.setdefault("pending_event_savepoints", {})[transaction] = [
             (
@@ -196,6 +198,7 @@ def discard_uncommitted_events(
             for event, snapshot in checkpoint:
                 event.event = snapshot
                 event.needs_snapshot = False
+                event.needs_commit_snapshot = False
         if not checkpoints:
             session.info.pop("pending_event_savepoints", None)
 
@@ -225,13 +228,12 @@ def find_history(session: Session, flush_context, instances):
     changed_ids = dirty_obj_ids | {id(obj) for obj in (*session.new, *session.deleted)}
     for event in events:
         obj_id = id(event.data)
-        # Re-snapshot whenever the event's own row changed, or when any other
-        # row in the same flush changed and this event carries loaded related
-        # rows whose values may have been updated in that later flush.
-        if obj_id in changed_ids or (
-            changed_ids and _has_loaded_relationships(event.data)
-        ):
+        if obj_id in changed_ids:
             event.needs_snapshot = True
+        elif changed_ids and _has_loaded_relationships(event.data):
+            # Defer re-snapshotting loaded related rows until commit (or a
+            # SAVEPOINT checkpoint) so N sequential flushes stay O(N).
+            event.needs_commit_snapshot = True
         if obj_id not in dirty_obj_ids:
             continue
         obj = event.data
@@ -282,9 +284,10 @@ def send_post_commit_events(session: Session):
     events: List[CommitEvent] = session.info.pop("pending_events", [])
     for event in events:
         try:
-            # Capture final loaded values if not already snapshotted by
-            # after_flush_postexec or a SAVEPOINT checkpoint. No SQL is issued.
-            if event.needs_snapshot:
+            # Capture final loaded values if the row changed after its last
+            # flush snapshot or if a later flush may have updated a loaded
+            # related row. No SQL is issued.
+            if event.needs_snapshot or event.needs_commit_snapshot:
                 event.snapshot()
             bus_event = event.event
             for hook in _POST_COMMIT_HOOKS.get(event.name, ()):
