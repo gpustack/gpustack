@@ -30,7 +30,7 @@ compares each configuration with published recipes, open community drafts
 that still have a staging file, and earlier configurations in the same issue.
 
 - For exact matches, the bot links to the existing configuration. Remove
-  duplicates from a mixed submission and edit the issue to retry. New test
+  duplicates from a mixed submission. New test
   results on an existing recipe are still useful to maintainers.
 - For other submissions, an AI reviewer compares structured launch details
   such as hardware, topology and parallelism. It receives changed setting names
@@ -42,7 +42,8 @@ that still have a staging file, and earlier configurations in the same issue.
 - The bot posts a short explanation on the issue. Reported results help
   maintainers assess a change and remain unverified until reproduced.
 - The bot may open a draft PR, ask for more details or defer to a maintainer.
-  Edit the original issue to retry. The bot updates its comment in place.
+  Before a PR opens, edit the original issue to retry. The bot updates its
+  comment in place. Once a PR exists, ask a maintainer to rerun the review.
 
 Each issue gets at most one draft. Later edits do not overwrite the review
 branch. If the draft is closed without merging, open a new recipe issue for
@@ -56,6 +57,10 @@ and evidence on the issue. A repository writer can apply the
 the duplicate and AI checks only for the issue body at the time of labeling.
 Remove and reapply the label to approve a revision. Approval never skips
 consent or export validation and does not merge the PR.
+
+A manual publish run or an issue edit can replace a queued approval run.
+If that happens, review the latest issue body, then remove and reapply
+`recipe-approved` to approve it. Dry runs use a separate queue.
 
 The workflow uses the same `CI_GPUSTACK_CODEREVIEW_LLM_URL` and
 `CI_GPUSTACK_CODEREVIEW_LLM_MODEL` variables and

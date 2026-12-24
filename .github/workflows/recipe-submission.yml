@@ -230,7 +230,7 @@ jobs:
 
       - name: Report the review on the issue or in the run summary
         if: >-
-          !cancelled() && steps.check.outcome == 'success' &&
+          !cancelled() &&
           (failure() || steps.check.outputs.state == 'closed' ||
            steps.review.outcome == 'success' || steps.stage.outputs.url)
         env:
@@ -239,6 +239,7 @@ jobs:
           DRAFT: ${{ steps.review.outputs.draft }}
           CAN_STAGE: ${{ steps.check.outputs.can_stage }}
           EXISTING_PR: ${{ steps.check.outputs.url }}
+          CHECK_OUTCOME: ${{ steps.check.outcome }}
           REVIEW_STATE: ${{ steps.check.outputs.state }}
           GH_TOKEN: ${{ github.token }}
           FEEDBACK: ${{ steps.validate.outputs.feedback }}
@@ -246,8 +247,17 @@ jobs:
           CONFLICT: ${{ steps.stage.outputs.conflict }}
         run: |
           set -euo pipefail
+          # An issue event has its own snapshot even when the PR lookup fails.
+          if [[ "$GITHUB_EVENT_NAME" == issues ]]; then
+            event="$GITHUB_EVENT_PATH"
+          elif [[ "$CHECK_OUTCOME" == success ]]; then
+            event="$RUNNER_TEMP/recipe-event.json"
+          else
+            echo "Could not start the manual review. Check the workflow log for details." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           current=$(gh api "repos/{owner}/{repo}/issues/$ISSUE" |
-            jq --slurpfile event "$RUNNER_TEMP/recipe-event.json" "$CURRENT_SUBMISSION")
+            jq --slurpfile event "$event" "$CURRENT_SUBMISSION")
           if [[ "$current" != true ]]; then
             echo "Issue #$ISSUE changed during review. Run the review again." >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -255,10 +265,10 @@ jobs:
           if [[ "$CONFLICT" == true ]]; then
             text="The review branch already contains different changes. A maintainer needs to check the branch and rerun the workflow. Your submission has not overwritten any work."
           elif [[ -n "$FEEDBACK" ]]; then
-            text="$FEEDBACK Please edit the original issue to retry."
+            text="$FEEDBACK"
           elif [[ "$COLLECT" == failure ]]; then
             DRAFT=false
-            text="GPUStack could not check pending submissions. A maintainer can retry the workflow or approve a draft after checking for duplicates."
+            text="GPUStack could not check pending submissions."
           elif [[ -n "$PR_URL" || "$DRAFT" == false || ( "$CAN_STAGE" != true && -n "$DRAFT" ) ]]; then
             if [[ "$APPROVED" == true ]]; then
               text="A maintainer approved this submission for review."
@@ -271,7 +281,7 @@ jobs:
           elif [[ "$REVIEW_STATE" == closed && "$GITHUB_EVENT_NAME" == issues ]]; then
             text=""
           else
-            text="GPUStack could not process this submission. A maintainer can check the [workflow run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) and retry."
+            text="GPUStack could not process this submission. See the [workflow run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) for details."
           fi
           if [[ "$DRY_RUN" == true ]]; then
             {
@@ -290,9 +300,15 @@ jobs:
             exit 0
           fi
           if [[ "$REVIEW_STATE" == open ]]; then
-            text+=$'\n\n'"Maintainers can sync accepted changes to the [existing pull request]($EXISTING_PR) manually."
+            text+=$'\n\n'"Maintainers can apply accepted changes to the [existing pull request]($EXISTING_PR). If you edit this issue, ask a maintainer to rerun the review manually."
           elif [[ "$REVIEW_STATE" == closed ]]; then
             text="${text:+$text$'\n\n'}The [pull request]($EXISTING_PR) was closed without merging. To submit a revision, [open a new recipe issue]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/issues/new?template=6_recipe.yml) and reference #$ISSUE."
+          elif [[ -n "$FEEDBACK" ]]; then
+            text+=$'\n\n'"Please edit the original issue to retry."
+          elif [[ "$COLLECT" == failure ]]; then
+            text+=$'\n\n'"A maintainer can retry the workflow or approve a draft after checking for duplicates."
+          elif [[ "$DRAFT" == false ]]; then
+            text+=$'\n\n'"No draft was opened. Edit the original issue to retry or ask a maintainer to review it."
           fi
           # A label lookup or creation failure must not hide the review.
           if [[ "$REVIEW_STATE" == new && "$DRAFT" == false ]] && ! gh api --silent 'repos/{owner}/{repo}/labels/recipe-approved' 2>/dev/null; then
