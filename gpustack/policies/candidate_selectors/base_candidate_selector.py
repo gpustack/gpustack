@@ -51,6 +51,7 @@ from gpustack.policies.utils import (
     default_manual_gpu_count,
     get_computed_ram_claim,
     get_model_num_attention_heads,
+    group_workers_by_gpu_type,
     get_model_vision_num_attention_heads,
     get_vram_claim_from_model_env,
     get_worker_model_instances,
@@ -79,6 +80,18 @@ EVENT_ACTION_AUTO_SINGLE_WORKER_MULTI_GPU = (
     "auto_single_worker_multi_gpu_scheduling_msg"
 )
 EVENT_ACTION_AUTO_SINGLE_GPU = "auto_single_gpu_scheduling_msg"
+
+# Bound the length of a message that is stored on the instance row.
+_MAX_BLOCKED_GPUS_SHOWN = 3
+_MAX_VRAM_HOLDERS_SHOWN = 3
+
+
+def gpu_utilization_requirement(utilization: float) -> str:
+    """Describe the share of a card an engine reserves, for scheduling messages."""
+    return (
+        f"each GPU needs at least {round(utilization * 100, 1):g}% "
+        "of its total VRAM allocatable"
+    )
 
 
 @dataclass
@@ -337,6 +350,8 @@ class ScheduleCandidatesSelector(ABC):
         self._selected_gpu_indexes_by_gpu_type_and_worker = {}
         self._vram_totals_by_gpu_type_and_worker_and_gpu_idxs = {}
         self._workers_allocatable_resource_by_gpu_type = {}
+        # The workers under evaluation, kept for explaining a refusal.
+        self._evaluated_workers: List[Worker] = []
 
     @abstractmethod
     def get_messages(self) -> List[str]:
@@ -772,6 +787,103 @@ class ScheduleCandidatesSelector(ABC):
         """Allow backends to refine RAM claims using the complete candidate layout."""
         pass
 
+    def _blocked_gpus_message(
+        self, workers: List[Worker], gpu_memory_utilization: Dict[str, float]
+    ) -> Optional[str]:
+        """Name the GPUs whose existing allocations rule them out.
+
+        An engine that reserves a fraction of the whole card cannot use a GPU
+        with less than that left, even if the card is idle.
+
+        Args:
+            workers: The workers under evaluation.
+            gpu_memory_utilization: Required fraction by GPU type, "*" for all types.
+
+        Returns:
+            One line listing the GPUs closest to fitting, or None if every GPU
+            meets the fraction.
+        """
+        if not any(gpu_memory_utilization.values()):
+            return None
+
+        blocked = []
+        gpu_count = 0
+        for gpu_type, typed_workers in group_workers_by_gpu_type(workers).items():
+            utilization = gpu_memory_utilization.get(
+                gpu_type, gpu_memory_utilization.get("*", 0)
+            )
+            if not utilization:
+                continue
+            selected = self._selected_gpu_indexes_by_gpu_type_and_worker
+            for worker in typed_workers:
+                allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
+                for gpu in worker.status.gpu_devices or []:
+                    if not gpu.memory or not gpu.memory.total:
+                        continue
+                    if selected and gpu.index not in selected.get(gpu_type, {}).get(
+                        worker.name, []
+                    ):
+                        continue
+                    gpu_count += 1
+                    total = gpu.memory.total
+                    available = allocatable.vram.get(gpu.index, 0)
+                    if available < int(total * utilization):
+                        blocked.append((available, total, worker, gpu.index, gpu_type))
+        if not blocked:
+            return None
+
+        blocked.sort(key=lambda item: item[0] / item[1], reverse=True)
+        details = [
+            f"worker {worker.name} GPU {index} has {byte_to_gib(available):.2f} of "
+            f"{byte_to_gib(total):.2f} GiB allocatable ({available / total:.1%})"
+            + self._vram_holders_suffix(worker, index, gpu_type)
+            for available, total, worker, index, gpu_type in blocked[
+                :_MAX_BLOCKED_GPUS_SHOWN
+            ]
+        ]
+        if len(blocked) > _MAX_BLOCKED_GPUS_SHOWN:
+            details.append(f"and {len(blocked) - _MAX_BLOCKED_GPUS_SHOWN} more")
+        return (
+            f"{len(blocked)}/{gpu_count} of GPUs do not have enough allocatable VRAM "
+            f"to meet the VRAM utilization ratio: {'; '.join(details)}."
+        )
+
+    def _vram_holders_suffix(
+        self, worker: Worker, gpu_index: int, gpu_type: Optional[str]
+    ) -> str:
+        """Describe who holds VRAM on a GPU.
+
+        Workers can be shared between organizations, so only instances with the
+        same owner as this deployment are named. The rest are only counted.
+        """
+        holders = self._resource_view.vram_holders(worker.id, gpu_type).get(
+            gpu_index, []
+        )
+        if not holders:
+            return ""
+        owner = getattr(self._model, "owner_principal_id", None)
+        named = []
+        other_count = other_vram = 0
+        for instance, vram in sorted(holders, key=lambda item: item[1], reverse=True):
+            name = getattr(instance, "name", None)
+            if (
+                name
+                and owner is not None
+                and getattr(instance, "owner_principal_id", None) == owner
+                and len(named) < _MAX_VRAM_HOLDERS_SHOWN
+            ):
+                named.append(f"{name} ({byte_to_gib(vram):.2f} GiB)")
+            else:
+                other_count += 1
+                other_vram += vram
+        if other_count:
+            label = "other instance" if named else "instance"
+            named.append(
+                f"{other_count} {label}{'s' if other_count > 1 else ''} "
+                f"({byte_to_gib(other_vram):.2f} GiB)"
+            )
+        return f", allocated to {', '.join(named)}"
+
     def _worker_ram_overcommit_message(
         self, worker: Worker, ram: Optional[int], gpu_type: Optional[str] = None
     ) -> str:
@@ -817,6 +929,7 @@ class ScheduleCandidatesSelector(ABC):
         selected_gpu_count = len(self._model.gpu_selector.gpu_ids)
         satisfied_gpus_by_worker = {}
         satisfied_gpus_count = 0
+        satisfied_gpus_reservable_vram = 0
         satisfied_gpus_total_allocatable_vram_for_non_llms = 0
         selected_gpus_total_allocatable_vram_for_non_llms = 0
         for (
@@ -854,14 +967,17 @@ class ScheduleCandidatesSelector(ABC):
                             allocatable_vram / total_vram
                         )
                         if allocatable_gpu_memory_utilization >= gpu_memory_utilization:
+                            reservable_vram = int(total_vram * gpu_memory_utilization)
                             satisfied_gpus_count += 1
+                            satisfied_gpus_reservable_vram += reservable_vram
                             satisfied_gpus_by_worker.setdefault(
                                 gpu_type, {}
-                            ).setdefault(wn, {})[gpu_index] = True
+                            ).setdefault(wn, {})[gpu_index] = reservable_vram
 
         # 3. Summarize the total VRAM and the number that meets the utilization for used GPUs.
         used_gpu_count = 0
         used_satisfied_count = 0
+        used_satisfied_reservable_vram = 0
         used_gpus_total_allocatable_vram_for_non_llms = 0
         used_vram_claim_total = 0
         used_ram_claim_total = 0
@@ -901,13 +1017,12 @@ class ScheduleCandidatesSelector(ABC):
                 allocatable_vram = wa.vram.get(idx)
                 used_gpus_total_allocatable_vram_for_non_llms += allocatable_vram or 0
 
-                if (
-                    satisfied_gpus_by_worker.get(gpu_type, {})
-                    .get(wn, {})
-                    .get(idx, None)
-                    is not None
-                ):
+                reservable_vram = (
+                    satisfied_gpus_by_worker.get(gpu_type, {}).get(wn, {}).get(idx)
+                )
+                if reservable_vram is not None:
                     used_satisfied_count += 1
+                    used_satisfied_reservable_vram += reservable_vram
 
         # 4. Determine if overcommit occurred.
         overcommit = (
@@ -961,7 +1076,7 @@ class ScheduleCandidatesSelector(ABC):
                         f"Using {used_devices_msg} out of {selected_gpu_count} selected devices.",
                         f"Used GPUs provide {byte_to_gib(used_gpus_total_allocatable_vram_for_non_llms):.2f} GiB allocatable VRAM, "
                         f"{used_satisfied_count}/{used_gpu_count} of GPUs meet the VRAM utilization ratio, "
-                        f"providing {byte_to_gib(effective_vram):.2f} GiB of allocatable VRAM.",
+                        f"providing {byte_to_gib(used_satisfied_reservable_vram):.2f} GiB of allocatable VRAM.",
                     ]
                 )
             else:
@@ -973,7 +1088,7 @@ class ScheduleCandidatesSelector(ABC):
                     [
                         f"Selected GPUs have {byte_to_gib(selected_gpus_total_allocatable_vram_for_non_llms):.2f} GiB allocatable VRAM, "
                         f"{satisfied_gpus_count}/{selected_gpu_count} of GPUs meet the VRAM utilization ratio, "
-                        f"providing {byte_to_gib(effective_vram):.2f} GiB of allocatable VRAM."
+                        f"providing {byte_to_gib(satisfied_gpus_reservable_vram):.2f} GiB of allocatable VRAM."
                     ]
                 )
 

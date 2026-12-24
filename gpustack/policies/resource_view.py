@@ -1,7 +1,7 @@
 """Resource accounting for one scheduling view, independent of workload storage."""
 
 import logging
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from gpustack.policies.base import Allocated, Allocatable
 from gpustack.schemas.models import ModelInstance, RoleNameEnum
@@ -150,6 +150,22 @@ class ResourceView:
             for index, vram in reservation.vram.items():
                 allocated.vram[index] = allocated.vram.get(index, 0) + vram
         return allocated
+
+    def vram_holders(
+        self, worker_id: int, gpu_type: Optional[str] = None
+    ) -> Dict[int, List[Tuple[ModelInstance, int]]]:
+        """Map each GPU index of a worker to the instances holding VRAM on it.
+
+        Every bound instance counts, whatever its state, because each of them
+        reduces ``allocatable``. The amounts are bytes.
+        """
+        holders: Dict[int, List[Tuple[ModelInstance, int]]] = {}
+        for instance in self._model_instances:
+            claims = compute_worker_allocated([instance], worker_id, gpu_type).vram
+            for index, vram in claims.items():
+                if vram:
+                    holders.setdefault(index, []).append((instance, vram))
+        return holders
 
     def allocatable(
         self, worker: Worker, gpu_type: Optional[str] = None

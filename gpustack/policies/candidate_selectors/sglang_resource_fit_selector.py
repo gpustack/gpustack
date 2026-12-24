@@ -21,6 +21,7 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
     ModelParameters,
     RequestEstimateUsage,
     ScheduleCandidatesSelector,
+    gpu_utilization_requirement,
 )
 from gpustack.policies.event_recorder.recorder import (
     EventCollector,
@@ -136,6 +137,12 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self._largest_multi_gpu_vram: int = 0
         self._largest_multi_gpu_total = 0
         self._largest_multi_gpu_utilization_satisfied_count = 0
+        self._largest_multi_gpu_reservable_vram = 0
+        # The best set of GPUs on that worker that SGLang can run on together.
+        self._largest_multi_gpu_group_vram = 0
+        self._largest_multi_gpu_group_size = 0
+        self._largest_single_gpu_vram = 0
+        self._largest_single_gpu_vram_utilization = 0
         # What one member would actually reserve on a card it lands on, as
         # opposed to what the model's weights need. For an engine that takes a
         # fraction of the whole card (vLLM's `--gpu-memory-utilization`, SGLang's
@@ -363,6 +370,13 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 messages += event_messages[action]
                 break
 
+        if blocked_gpus := self._blocked_gpus_message(
+            self._evaluated_workers, self._mem_fraction_static_by_gpu_type
+        ):
+            messages = (
+                messages.rstrip("\n") + "\n" + str(ListMessageBuilder(blocked_gpus))
+            )
+
         self._messages.append(messages)
 
     def _add_message(self, message: str):
@@ -377,6 +391,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         """
         Get schedule candidates that fit the GPU resources requirement for SGLang.
         """
+
+        self._evaluated_workers = workers
 
         # Initialize model parameters.
         await self._init_model_parameters(workers)
@@ -433,7 +449,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             default_msg_list.append(
                 f"With --mem-fraction-static={max_mem_fraction_static}, "
                 f"all GPUs combined need to provide at least {byte_to_gib(int(self._vram_claim / max_mem_fraction_static))} GiB of total VRAM "
-                f"and each GPU needs {int(max_mem_fraction_static * 100)}% of allocatable VRAM."
+                f"and {gpu_utilization_requirement(max_mem_fraction_static)}."
             )
         self._event_collector.add(
             EventLevelEnum.INFO,
@@ -623,9 +639,6 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         if not worker.status.gpu_devices:
             return []
 
-        largest_single_gpu_vram = 0
-        largest_single_gpu_utilization = 0
-
         for _, gpu in enumerate(worker.status.gpu_devices):
             if not gpu.memory or not gpu.memory.total:
                 continue
@@ -634,9 +647,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             allocatable_vram = allocatable.vram.get(gpu_index, 0)
             allocatable_gpu_utilization = allocatable_vram / gpu.memory.total
 
-            if allocatable_vram > largest_single_gpu_vram:
-                largest_single_gpu_vram = allocatable_vram
-                largest_single_gpu_utilization = allocatable_gpu_utilization
+            if allocatable_vram > self._largest_single_gpu_vram:
+                self._largest_single_gpu_vram = allocatable_vram
+                self._largest_single_gpu_vram_utilization = allocatable_gpu_utilization
             fraction = self._mem_fraction_static_by_gpu_type.get(gpu_type)
             if fraction and not self._is_diffusion:
                 self._reserved_vram = max(
@@ -688,14 +701,14 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             )
 
         if not candidates:
-            event_msg = f"The current available GPU only has {byte_to_gib(largest_single_gpu_vram)} GiB allocatable VRAM."
+            event_msg = f"The current available GPU only has {byte_to_gib(self._largest_single_gpu_vram)} GiB allocatable VRAM."
             if (
                 self._mem_fraction_static_by_gpu_type.get(gpu_type) != 0
                 and not self._is_diffusion
             ):
                 event_msg = (
                     event_msg.rstrip(".")
-                    + f" ({(largest_single_gpu_utilization * 100):.2f}%)."
+                    + f" ({(self._largest_single_gpu_vram_utilization * 100):.2f}%)."
                 )
             self._event_collector.add(
                 EventLevelEnum.INFO,
@@ -728,6 +741,50 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
         return candidates
 
+    def _record_multi_gpu_capacity(
+        self,
+        worker: Worker,
+        gpu_type: Optional[str],
+        gpu_groups: List[List[WorkerGPUInfo]],
+    ) -> None:
+        """Remember the worker with the most allocatable VRAM for a refusal message.
+
+        Args:
+            worker: The worker to measure.
+            gpu_type: The GPU type being placed.
+            gpu_groups: The worker's GPUs grouped by similar allocatable VRAM.
+        """
+        fraction = self._mem_fraction_static_by_gpu_type.get(gpu_type) or 0
+        allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
+        worker_vram = sum(allocatable.vram.values())
+        if (
+            self._largest_multi_gpu_total
+            and worker_vram <= self._largest_multi_gpu_vram
+        ):
+            return
+
+        reservable = {
+            gpu.index: int(gpu.memory.total * fraction)
+            for gpu in worker.status.gpu_devices
+            if gpu.memory
+            and gpu.memory.total
+            and allocatable.vram.get(gpu.index, 0) / gpu.memory.total >= fraction
+        }
+        group_claims = [
+            [reservable[info.gpu_device.index] for info in group]
+            for group in gpu_groups
+            if len(group) > 1
+            and all(info.gpu_device.index in reservable for info in group)
+        ]
+        best_group = max(group_claims, key=sum, default=[])
+
+        self._largest_multi_gpu_vram = worker_vram
+        self._largest_multi_gpu_total = len(worker.status.gpu_devices)
+        self._largest_multi_gpu_utilization_satisfied_count = len(reservable)
+        self._largest_multi_gpu_reservable_vram = sum(reservable.values())
+        self._largest_multi_gpu_group_vram = sum(best_group)
+        self._largest_multi_gpu_group_size = len(best_group)
+
     def _find_single_worker_multi_gpu_full_offloading_candidates(  # noqa: C901
         self, worker: Worker, gpu_type: Optional[str] = None
     ) -> List[ModelInstanceScheduleCandidate]:
@@ -744,6 +801,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             gpu_type=gpu_type,
             resource_view=self._resource_view,
         )
+
+        if not self._is_diffusion:
+            self._record_multi_gpu_capacity(worker, gpu_type, gpu_group)
 
         for info in gpu_group:
             gpu_list = info
@@ -763,10 +823,12 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             if not gpu_list or len(gpu_list) < 2:
                 continue
 
-            if total_allocatable_vram > self._largest_multi_gpu_vram:
+            if (
+                self._is_diffusion
+                and total_allocatable_vram > self._largest_multi_gpu_vram
+            ):
                 self._largest_multi_gpu_vram = total_allocatable_vram
-                self._largest_multi_gpu_utilization_satisfied_count = len(gpu_list)
-                self._largest_multi_gpu_total = len(worker.status.gpu_devices)
+                self._largest_multi_gpu_group_size = len(gpu_list)
 
             if total_allocatable_vram < self._cal_effective_vram(gpu_type):
                 continue
@@ -830,9 +892,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                     )
                 ]
         event_msg_list = []
-        if message := self._single_worker_tp_error(
-            self._largest_multi_gpu_utilization_satisfied_count
-        ):
+        if message := self._single_worker_tp_error(self._largest_multi_gpu_group_size):
             event_msg_list.append(message)
 
         # Nothing was measured: no worker offered a GPU set this branch could
@@ -853,31 +913,22 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 "No worker offered a GPU set that could be sized for this model."
             )
         elif len(event_msg_list) == 0:
-            event_msg = (
-                f"The largest available worker has {byte_to_gib(self._largest_multi_gpu_vram):.2f} GiB allocatable VRAM."
-                if not self._is_diffusion
-                else f"SGLang Diffusion requires each GPU to provide {byte_to_gib(int(self._cal_effective_vram(gpu_type)))} GiB of allocatable VRAM when running in parallel."
-            )
-            if (
-                self._mem_fraction_static_by_gpu_type.get(gpu_type) != 0
-                and not self._is_diffusion
-            ):
-                effective_vram = (
-                    byte_to_gib(
-                        int(
-                            self._largest_multi_gpu_vram
-                            * self._mem_fraction_static_by_gpu_type.get(gpu_type)
-                            * self._largest_multi_gpu_utilization_satisfied_count
-                            / self._largest_multi_gpu_total
-                        )
-                    )
-                    if self._largest_multi_gpu_total > 0
-                    else 0
-                )
+            fraction = self._mem_fraction_static_by_gpu_type.get(gpu_type)
+            if self._is_diffusion:
+                event_msg = f"SGLang Diffusion requires each GPU to provide {byte_to_gib(int(self._cal_effective_vram(gpu_type)))} GiB of allocatable VRAM when running in parallel."
+            else:
+                event_msg = f"The largest available worker has {byte_to_gib(self._largest_multi_gpu_vram):.2f} GiB allocatable VRAM."
+            if fraction != 0 and not self._is_diffusion:
                 event_msg = (
                     event_msg.rstrip(".")
-                    + f", {self._largest_multi_gpu_utilization_satisfied_count}/{self._largest_multi_gpu_total} of GPUs meet the VRAM utilization ratio, providing {effective_vram} GiB of allocatable VRAM."
+                    + f", {self._largest_multi_gpu_utilization_satisfied_count}/{self._largest_multi_gpu_total} of GPUs meet the VRAM utilization ratio, providing {byte_to_gib(self._largest_multi_gpu_reservable_vram):.2f} GiB of allocatable VRAM."
                 )
+                if (
+                    self._largest_multi_gpu_utilization_satisfied_count > 1
+                    and self._largest_multi_gpu_group_vram
+                    < self._largest_multi_gpu_reservable_vram
+                ):
+                    event_msg += f" SGLang can combine at most {byte_to_gib(self._largest_multi_gpu_group_vram):.2f} GiB of it, because it needs GPUs with similar allocatable VRAM."
             event_msg_list.append(event_msg)
 
         self._event_collector.add(
