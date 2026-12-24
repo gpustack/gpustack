@@ -327,7 +327,6 @@ async def authenticate_request(
         elif (
             (bearer_token or x_api_key)
             and not basic_credentials
-            and not cookie_token
             and session is None
             and not _has_authenticated_hooks(request)
         ):
