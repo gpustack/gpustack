@@ -198,7 +198,8 @@ def test_only_structured_decisions_control_the_draft(
         '{"decision":"coverage","reason":"Use sk-private instead."}',
         '{"decision":"tuning","reason":"See #1234 for details."}',
         '{"decision":"coverage","reason":"Please read this.","extra":"private"}',
-        json.dumps({"decision": "tuning", "reason": "private " * 40}),
+        '{"decision":"tuning","reason":null}',
+        '{"decision":"coverage","reason":"Ping ＠private now."}',
     ],
 )
 def test_unavailable_or_malformed_review_defers_to_maintainers(
@@ -391,3 +392,50 @@ def test_failure_diagnostics_exclude_response_and_request_details(
     assert not draft and "unavailable" in text
     assert diagnostic in caplog.text
     assert "private" not in caplog.text and "review.example" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "Coverage for 2× H100 — why use TP=2?",
+        "模型支持 2× H100。",
+        "What’s the p95 latency at 128 → 256 sequences?",
+        "The contributor reports ~20% higher throughput; TTFT rose.",
+    ],
+)
+def test_public_explanation_preserves_technical_text(reason):
+    content = json.dumps({"decision": "workload", "reason": reason})
+    response = httpx.Response(
+        200, json={"choices": [{"message": {"content": content}}]}
+    )
+    assert review._parse_answer(response) == ("workload", reason)
+
+
+@pytest.mark.parametrize(
+    "decision,reason,expected",
+    [
+        ("coverage", "New **hardware** support.", True),
+        ("tuning", "unpublishable " * 20, True),
+        ("measurements", "Add data.\nUse two runs.", False),
+        ("workload", "", False),
+    ],
+)
+def test_format_only_failure_keeps_decision_and_uses_standard_message(
+    monkeypatch, caplog, decision, reason, expected
+):
+    def respond(url, **kwargs):
+        content = json.dumps({"decision": decision, "reason": reason})
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={"choices": [{"message": {"content": content}}]},
+        )
+
+    monkeypatch.setattr(httpx, "post", respond)
+    draft, text = review.review(review.compare(review._exports(export()), []), {})
+    assert draft is expected
+    assert review._MESSAGES[decision] in text
+    assert "unavailable" not in text
+    assert "standard recipe feedback" in caplog.text
+    if reason:
+        assert reason.strip() not in text + caplog.text

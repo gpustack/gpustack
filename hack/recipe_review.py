@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -326,12 +327,18 @@ def _parse_answer(response: httpx.Response) -> Tuple[str, str]:
     decision, reason = result["decision"], result["reason"]
     if decision not in ("coverage", "tuning", "workload", "measurements", "manual"):
         return _unavailable("unexpected decision")
-    if not isinstance(reason, str) or not re.fullmatch(
-        r"[A-Za-z0-9][A-Za-z0-9 _.,:()%+'/-]{4,199}", reason
-    ):
-        return _unavailable("invalid explanation format")
-    if private_text(reason):
+    if not isinstance(reason, str):
+        return _unavailable("unexpected explanation type")
+    # Check the same normalized text that would appear on the public issue.
+    reason = unicodedata.normalize("NFKC", reason).strip()
+    if private_text(reason) or re.search(r"#\d+", reason):
         return _unavailable("explanation withheld")
+    if not re.fullmatch(
+        r"""[^\W_][\w .,;:!?()%"'+/=~–—“”‘’→×≤≥≈±、。-]{4,199}""", reason
+    ):
+        # The decision has its own public message when free text cannot be shown.
+        logger.warning("Using standard recipe feedback (invalid explanation format)")
+        return decision, ""
     return decision, reason
 
 
@@ -406,10 +413,12 @@ def review(comparisons: List[Comparison], evidence: dict) -> Tuple[bool, str]:
         draft = decision in ("coverage", "tuning")
         message = _MESSAGES[decision]
         if draft:
-            message = f"**{message} (AI review)**\n\n{reason}"
+            message = f"**{message} (AI review)**"
+            if reason:
+                message += f"\n\n{reason}"
             if decision == "tuning" and evidence.get("results"):
                 message += (
-                    " Reported measurements have not been independently verified."
+                    "\n\nReported measurements have not been independently verified."
                 )
         elif reason:
             message = f"**AI review**\n\n{reason}\n\n{message}"
