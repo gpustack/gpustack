@@ -2242,6 +2242,35 @@ def test_model_allocations_key_tracks_per_gpu_vram_occupancy():
     assert key_gpu0[1]["vram"] == {"cuda:0": 72 * GIB}
 
 
+@pytest.mark.parametrize(
+    "change", [{"id": 2}, {"name": "renamed"}, {"owner_principal_id": 8}]
+)
+def test_model_allocations_key_tracks_who_holds_vram(change):
+    # Refusal messages name the holders, so an equal claim by another instance
+    # must not reuse the cached message.
+    worker = SimpleNamespace(
+        id=1,
+        status=SimpleNamespace(memory=SimpleNamespace(is_unified_memory=False)),
+    )
+    holder = dict(
+        id=1,
+        name="holder",
+        owner_principal_id=7,
+        worker_id=1,
+        gpu_type="cuda",
+        gpu_indexes=[0],
+        computed_resource_claim=ComputedResourceClaim(vram={0: 8 * GIB}, ram=0),
+        distributed_servers=None,
+    )
+
+    def key(**fields):
+        instance = SimpleNamespace(**{**holder, **fields})
+        return evaluator._model_allocations_key([worker], [instance], include_cpu=False)
+
+    assert key() == key()
+    assert key() != key(**change)
+
+
 @pytest.mark.asyncio
 async def test_simulate_replica_candidates_truncation_caps_at_fallback(monkeypatch):
     # When replicas > 64 and all 64 simulated placements fit 128K without hitting
