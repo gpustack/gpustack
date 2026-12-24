@@ -3345,7 +3345,7 @@ def get_backend_family(
     role: Optional[RoleSpec] = None,
 ) -> str:
     """Read the effective engine from the operation's resolved definitions."""
-    backend = get_backend(model, role)
+    backend = canonical_builtin_backend_name(get_backend(model, role))
     if backend.lower() in _RESERVED_BACKEND_NAMES or (
         role is not None
         and role.name in (RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value)
