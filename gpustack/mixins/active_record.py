@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
 from enum import Enum
@@ -407,74 +408,132 @@ def _select_route_key(
 
 _HEARTBEAT_INTERVAL_SECONDS = 15.0
 _HEARTBEAT_TICK_SECONDS = 1.0
-_HEARTBEAT_BUCKETS = 15
-_HEARTBEAT_MIN_IDLE_SECONDS = 14.5
+# Shared read-only sentinel pushed to idle subscribers; consumers must not
+# mutate this Event instance.
 _HEARTBEAT_EVENT = Event(type=EventType.HEARTBEAT, data=None)
 _HEARTBEAT_WHEELS: (
     "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _HeartbeatWheel]"
 ) = weakref.WeakKeyDictionary()
+# Set by ActiveRecordMixin.streaming() so subscribe() delegates activity resets
+# to actual delivered frames rather than events that streaming() filters out.
+_STREAM_ACTIVITY_HOOK: ContextVar[Optional[List[Callable[[], None]]]] = ContextVar(
+    "_stream_activity_hook", default=None
+)
 
 
 class _HeartbeatWheel:
-    """Staggered 1-second timer wheel that pushes shared HEARTBEAT events to
-    idle EventBus subscribers without per-subscriber ``asyncio.wait_for``
-    Task allocation or cancellation."""
+    """Deadline-based 1-second timer wheel that pushes shared HEARTBEAT events
+    to idle EventBus subscribers without per-subscriber ``asyncio.wait_for``
+    Task allocation or cancellation.
+
+    Activity resets update only a subscriber's deadline timestamp in O(1); when
+    the wheel reaches the subscriber's current slot and its deadline has moved
+    out, the subscriber is lazily re-slotted into the exact future bucket.
+    """
 
     def __init__(self, loop: asyncio.AbstractEventLoop):
         self._loop = loop
-        self._buckets: List[set] = [set() for _ in range(_HEARTBEAT_BUCKETS)]
+        self._interval_seconds = _HEARTBEAT_INTERVAL_SECONDS
+        self._tick_seconds = _HEARTBEAT_TICK_SECONDS
+        self._num_buckets = max(
+            2, int(math.ceil(self._interval_seconds / self._tick_seconds)) + 1
+        )
+        self._buckets: List[set] = [set() for _ in range(self._num_buckets)]
         self._bucket_of: dict = {}
-        self._last_activity: dict = {}
-        self._next_bucket: int = 0
+        self._deadlines: dict = {}
+        self._heartbeat_pending: set = set()
         self._tick_index: int = 0
         self._task: Optional[asyncio.Task] = None
 
+    def _slot_for_delay(self, delay_seconds: float) -> int:
+        ticks = max(
+            1, min(self._num_buckets, int(round(delay_seconds / self._tick_seconds)))
+        )
+        return (self._tick_index + ticks - 1) % self._num_buckets
+
+    def _place(self, subscriber: Any, delay_seconds: float) -> None:
+        target = self._slot_for_delay(delay_seconds)
+        self._buckets[target].add(subscriber)
+        self._bucket_of[subscriber] = target
+
     def register(self, subscriber: Any) -> None:
-        idx = self._next_bucket
-        self._next_bucket = (idx + 1) % _HEARTBEAT_BUCKETS
-        self._buckets[idx].add(subscriber)
-        self._bucket_of[subscriber] = idx
-        self._last_activity[subscriber] = time.monotonic()
+        now = time.monotonic()
+        self._deadlines[subscriber] = now + self._interval_seconds
+        self._place(subscriber, self._interval_seconds)
         if self._task is None or self._task.done():
             self._task = self._loop.create_task(self._run())
 
     def mark_activity(self, subscriber: Any) -> None:
-        if subscriber in self._last_activity:
-            self._last_activity[subscriber] = time.monotonic()
+        if subscriber in self._deadlines:
+            self._deadlines[subscriber] = time.monotonic() + self._interval_seconds
+
+    def clear_heartbeat_pending(self, subscriber: Any) -> None:
+        self._heartbeat_pending.discard(subscriber)
 
     def unregister(self, subscriber: Any) -> None:
         idx = self._bucket_of.pop(subscriber, None)
         if idx is not None:
             self._buckets[idx].discard(subscriber)
-        self._last_activity.pop(subscriber, None)
-        if not self._bucket_of and self._task is not None and not self._task.done():
+        self._deadlines.pop(subscriber, None)
+        self._heartbeat_pending.discard(subscriber)
+        if not self._deadlines and self._task is not None and not self._task.done():
             self._task.cancel()
             self._task = None
 
     async def _run(self) -> None:
         try:
-            while self._bucket_of:
-                await asyncio.sleep(_HEARTBEAT_TICK_SECONDS)
-                bucket = self._buckets[self._tick_index]
-                self._tick_index = (self._tick_index + 1) % _HEARTBEAT_BUCKETS
-                if not bucket:
+            half_tick = self._tick_seconds * 0.5
+            while self._deadlines:
+                await asyncio.sleep(self._tick_seconds)
+                due = self._buckets[self._tick_index]
+                self._buckets[self._tick_index] = set()
+                self._tick_index = (self._tick_index + 1) % self._num_buckets
+                if not due:
                     continue
                 now = time.monotonic()
-                for subscriber in list(bucket):
-                    if (
-                        getattr(subscriber, "_closed", False)
-                        or not subscriber.queue.empty()
-                    ):
+                for subscriber in due:
+                    deadline = self._deadlines.get(subscriber)
+                    if deadline is None or getattr(subscriber, "_closed", False):
                         continue
-                    last = self._last_activity.get(subscriber, 0.0)
-                    if now - last >= _HEARTBEAT_MIN_IDLE_SECONDS:
-                        try:
-                            subscriber.queue.put_nowait(_HEARTBEAT_EVENT)
-                            self._last_activity[subscriber] = now
-                        except asyncio.QueueFull:
-                            pass
+                    remaining = deadline - now
+                    if remaining > half_tick:
+                        self._place(subscriber, remaining)
+                        continue
+                    if subscriber in self._heartbeat_pending:
+                        self._deadlines[subscriber] = now + self._interval_seconds
+                        self._place(subscriber, self._interval_seconds)
+                        continue
+                    try:
+                        subscriber.queue.put_nowait(_HEARTBEAT_EVENT)
+                        self._heartbeat_pending.add(subscriber)
+                        self._deadlines[subscriber] = now + self._interval_seconds
+                        self._place(subscriber, self._interval_seconds)
+                    except asyncio.QueueFull:
+                        # Queue is saturated with real events; recheck on the
+                        # next tick without advancing the expired deadline.
+                        self._place(subscriber, self._tick_seconds)
         except asyncio.CancelledError:
             return
+
+
+async def _next_stream_event(
+    events: AsyncGenerator[Event, None],
+    mark_frame_delivered: List[Callable[[], None]],
+) -> Optional[Event]:
+    """Pull the next event from ``subscribe()``, scoping the activity hook
+    ContextVar strictly around ``__anext__()`` so it never spans a yield."""
+    if not mark_frame_delivered:
+        hook_token = _STREAM_ACTIVITY_HOOK.set(mark_frame_delivered)
+        try:
+            return await events.__anext__()
+        except StopAsyncIteration:
+            return None
+        finally:
+            _STREAM_ACTIVITY_HOOK.reset(hook_token)
+    try:
+        return await events.__anext__()
+    except StopAsyncIteration:
+        return None
 
 
 def _get_heartbeat_wheel() -> _HeartbeatWheel:
@@ -1344,9 +1403,16 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             if isinstance(getattr(subscriber, "queue", None), asyncio.Queue):
                 wheel = _get_heartbeat_wheel()
                 wheel.register(subscriber)
+                activity_hook = _STREAM_ACTIVITY_HOOK.get()
+                external_activity_tracking = activity_hook is not None
+                if external_activity_tracking:
+                    activity_hook.append(lambda: wheel.mark_activity(subscriber))
                 while True:
                     event = await subscriber.receive()
-                    wheel.mark_activity(subscriber)
+                    if event.type == EventType.HEARTBEAT:
+                        wheel.clear_heartbeat_pending(subscriber)
+                    elif not external_activity_tracking:
+                        wheel.mark_activity(subscriber)
                     yield event
             else:
                 while True:
@@ -1417,8 +1483,13 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         )
         cache_key = (cls, event_transform) if cacheable_transform else None
 
+        mark_frame_delivered: List[Callable[[], None]] = []
         try:
-            async for event in events:
+            while True:
+                event = await _next_stream_event(events, mark_frame_delivered)
+                if event is None:
+                    break
+
                 if event.type == EventType.HEARTBEAT:
                     yield "\n\n"
                     continue
@@ -1439,6 +1510,8 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                         delivered_ids.discard(delivered_id)
                     elif delivered_id is not None:
                         delivered_ids.add(delivered_id)
+                if mark_frame_delivered:
+                    mark_frame_delivered[0]()
                 yield formatted
         except asyncio.CancelledError:
             # Re-raise to ensure proper structured concurrency cancellation state

@@ -633,8 +633,7 @@ async def test_heartbeat_wheel_delivers_heartbeats_and_cleans_up_task(monkeypatc
     from gpustack.server.bus import Subscriber
 
     monkeypatch.setattr(ar, "_HEARTBEAT_TICK_SECONDS", 0.01)
-    monkeypatch.setattr(ar, "_HEARTBEAT_BUCKETS", 2)
-    monkeypatch.setattr(ar, "_HEARTBEAT_MIN_IDLE_SECONDS", 0.015)
+    monkeypatch.setattr(ar, "_HEARTBEAT_INTERVAL_SECONDS", 0.03)
 
     loop = asyncio.get_running_loop()
     wheel = ar._HeartbeatWheel(loop)
@@ -651,38 +650,166 @@ async def test_heartbeat_wheel_delivers_heartbeats_and_cleans_up_task(monkeypatc
         await asyncio.sleep(0)
 
     assert wheel._task is None
-    assert not wheel._bucket_of
+    assert not wheel._deadlines
 
 
 @pytest.mark.asyncio
-async def test_heartbeat_wheel_skips_non_empty_and_closed_subscribers(monkeypatch):
+async def test_heartbeat_wheel_dedupes_pending_and_skips_closed_subscribers(
+    monkeypatch,
+):
     import asyncio
     from gpustack.mixins import active_record as ar
     from gpustack.server.bus import Subscriber
 
     monkeypatch.setattr(ar, "_HEARTBEAT_TICK_SECONDS", 0.01)
-    monkeypatch.setattr(ar, "_HEARTBEAT_BUCKETS", 1)
-    monkeypatch.setattr(ar, "_HEARTBEAT_MIN_IDLE_SECONDS", 0.005)
+    monkeypatch.setattr(ar, "_HEARTBEAT_INTERVAL_SECONDS", 0.02)
 
     loop = asyncio.get_running_loop()
     wheel = ar._HeartbeatWheel(loop)
-    busy_sub = Subscriber(topic="test", source="busy")
+    idle_sub = Subscriber(topic="test", source="idle")
     closed_sub = Subscriber(topic="test", source="closed")
-    real_event = Event(type=EventType.CREATED, data={"id": 1})
-    busy_sub.queue.put_nowait(real_event)
     closed_sub.close()
 
-    wheel.register(busy_sub)
+    wheel.register(idle_sub)
     wheel.register(closed_sub)
     try:
-        await asyncio.sleep(0.04)
-        assert busy_sub.queue.qsize() == 1
-        assert await busy_sub.receive() is real_event
+        await asyncio.sleep(0.08)
+        # Only one heartbeat is queued while unread (no duplicate buildup).
+        assert idle_sub.queue.qsize() == 1
+        assert (await idle_sub.receive()).type == EventType.HEARTBEAT
         assert closed_sub.queue.empty()
     finally:
-        wheel.unregister(busy_sub)
+        wheel.unregister(idle_sub)
         wheel.unregister(closed_sub)
         await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_wheel_reschedules_to_deadline_after_activity(monkeypatch):
+    import asyncio
+    import time
+    from gpustack.mixins import active_record as ar
+    from gpustack.server.bus import Subscriber
+
+    monkeypatch.setattr(ar, "_HEARTBEAT_TICK_SECONDS", 0.01)
+    monkeypatch.setattr(ar, "_HEARTBEAT_INTERVAL_SECONDS", 0.08)
+
+    loop = asyncio.get_running_loop()
+    wheel = ar._HeartbeatWheel(loop)
+    sub = Subscriber(topic="test", source="reschedule")
+    wheel.register(sub)
+    try:
+        await asyncio.sleep(0.03)
+        activity_at = time.monotonic()
+        wheel.mark_activity(sub)
+
+        ev = await asyncio.wait_for(sub.receive(), timeout=1.0)
+        elapsed = time.monotonic() - activity_at
+        assert ev.type == EventType.HEARTBEAT
+        # Should fire near 1x interval (~0.08s), not wait a full second cycle (~0.16s).
+        assert 0.06 <= elapsed <= 0.12
+    finally:
+        wheel.unregister(sub)
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filter_period", [0.025, 0.065])
+async def test_streaming_heartbeats_not_starved_by_periodic_filtered_events(
+    monkeypatch, filter_period
+):
+    """Periodic events filtered out by streaming() must not reset the
+    heartbeat deadline or starve idle clients of heartbeat frames."""
+    import asyncio
+    import time
+    from gpustack.mixins import active_record as ar
+    from gpustack.server.bus import EventBus
+
+    interval = 0.06
+    monkeypatch.setattr(ar, "_HEARTBEAT_TICK_SECONDS", 0.01)
+    monkeypatch.setattr(ar, "_HEARTBEAT_INTERVAL_SECONDS", interval)
+    monkeypatch.setattr(ar, "_HEARTBEAT_WHEELS", ar.weakref.WeakKeyDictionary())
+
+    bus = EventBus()
+    monkeypatch.setattr(ar, "event_bus", bus)
+    monkeypatch.setattr(
+        GPUInstanceType, "cached_all", classmethod(lambda cls, **kw: _async_list([]))
+    )
+
+    stream = GPUInstanceType.streaming(filter_func=lambda row: row.cluster_id == 999)
+    frames = []
+    timestamps = []
+    stop_publishing = asyncio.Event()
+
+    async def publish_filtered():
+        while not stop_publishing.is_set():
+            await bus.publish(
+                GPUInstanceType.__name__.lower(),
+                Event(type=EventType.UPDATED, data=_row(cluster_id=1)),
+            )
+            await asyncio.sleep(filter_period)
+
+    pub_task = asyncio.create_task(publish_filtered())
+    start = time.monotonic()
+    try:
+        async for frame in stream:
+            frames.append(frame)
+            timestamps.append(time.monotonic())
+            if len(frames) >= 3:
+                break
+    finally:
+        stop_publishing.set()
+        await pub_task
+        await stream.aclose()
+
+    assert frames == ["\n\n", "\n\n", "\n\n"]
+    gaps = [timestamps[0] - start] + [
+        timestamps[i] - timestamps[i - 1] for i in range(1, len(timestamps))
+    ]
+    assert all(
+        gap <= interval * 2.0 for gap in gaps
+    ), f"heartbeat gaps too large: {gaps}"
+
+
+async def _async_list(items):
+    return items
+
+
+@pytest.mark.asyncio
+async def test_cache_service_instances_worker_id_zero_leaves_route_key_unset(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+    from gpustack.api.tenant import TenantContext
+    from gpustack.routes import cache_service_instances as route
+    from gpustack.schemas.common import ListParams
+    from gpustack.schemas.principals import PrincipalType
+
+    captured = {}
+
+    def fake_tenant_streaming(model, ctx, **kwargs):
+        captured.update(kwargs)
+
+        async def _empty():
+            if False:
+                yield ""
+
+        return _empty()
+
+    monkeypatch.setattr(route, "tenant_streaming", fake_tenant_streaming)
+    ctx = TenantContext(
+        user=SimpleNamespace(id=1, kind=PrincipalType.USER, is_admin=True),
+        is_platform_admin=True,
+        current_principal_id=None,
+        org_role=None,
+    )
+    await route.get_cache_service_instances(
+        ctx=ctx,
+        params=ListParams(watch=True),
+        worker_id=0,
+    )
+    assert captured["fields"] == {}
+    assert captured["route_key"] is None
 
 
 @pytest.mark.asyncio
