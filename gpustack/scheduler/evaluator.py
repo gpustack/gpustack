@@ -1656,6 +1656,7 @@ async def evaluate_group(
             stand_in(
                 c,
                 role_effective_model(group_model, role),
+                role=role,
                 backend_family=get_backend_family(
                     group_model, backend_families, find_role(group_model, role)
                 ),

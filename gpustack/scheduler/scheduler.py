@@ -90,6 +90,12 @@ from gpustack.policies.worker_filters.gpu_schedulability_filter import (
 )
 from gpustack.policies.worker_filters.local_path_filter import LocalPathFilter
 from gpustack.policies.worker_filters.pd_mode_filter import PDModeRuntimeFilter
+from gpustack.scheduler.pd_devices import (
+    MOONCAKE_SEPARATION,
+    conflicts_after_lock,
+    exclude_peer_devices,
+    peer_devices,
+)
 from gpustack.policies.worker_filters.cluster_filter import ClusterFilter
 from gpustack.policies.worker_filters.gather_floor_filter import GatherFloorFilter
 from gpustack.scheduler.model_registry import detect_model_type
@@ -1431,6 +1437,8 @@ def _describe_post_lock_failure(
             )
     if not set(candidates).issubset(identities):
         return "candidate keys do not match locked instances"
+    if conflicts_after_lock(model, rows, candidates):
+        return MOONCAKE_SEPARATION
     return None
 
 
@@ -2739,6 +2747,16 @@ async def find_candidate(
     topology = await _group_topology(session, model, group_id, workers)
     await end_read_transaction(session, enabled=release_read_tx)
     workers, platform_messages = filter_pd_artifact_workers(model, role, workers)
+    siblings = (
+        mi
+        for mi in model_instances
+        if group_id is not None
+        and getattr(mi, "group_id", None) == group_id
+        and getattr(mi, "model_id", None) == model_id
+    )
+    if blocked := peer_devices(model, role, siblings):
+        workers = exclude_peer_devices(workers, blocked)
+        platform_messages.append(MOONCAKE_SEPARATION)
     workers, placed_gpu_memory_bands, gpu_memory_messages = (
         _filter_pd_role_gpu_memory_homogeneity(
             model, role, group_id, cpu_only, workers, all_workers, model_instances

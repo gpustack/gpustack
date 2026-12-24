@@ -1067,6 +1067,40 @@ async def test_port_admission_filters_candidates_before_the_score_chain(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "peer,group,mode,expected",
+    [
+        ("prefill", "g1", PDModeEnum.VLLM_ASCEND_MOONCAKE, [1]),
+        ("decode", "g1", PDModeEnum.VLLM_ASCEND_MOONCAKE, [0, 1]),
+        ("prefill", "g2", PDModeEnum.VLLM_ASCEND_MOONCAKE, [0, 1]),
+        ("prefill", "g1", PDModeEnum.CUSTOM, [0, 1]),
+    ],
+)
+async def test_mooncake_scale_out_only_excludes_same_group_peer(
+    harness, peer, group, mode, expected
+):
+    from tests.fixtures.workers.fixtures import linux_ascend_1_910b_64gx8
+
+    worker = linux_ascend_1_910b_64gx8(return_device=2)
+    model = _pd_model()
+    model.disaggregation = DisaggregationSpec(mode=mode)
+    placed = new_model_instance(10, "pd-0", model.id, worker_id=worker.id)
+    placed.role, placed.group_id, placed.gpu_indexes = peer, group, [0]
+    await scheduler.find_candidate(
+        None,
+        SimpleNamespace(cache_dir=None),
+        model,
+        [worker],
+        [placed],
+        role="decode",
+        group_id="g1",
+    )
+    chosen = harness.selectors["VLLMResourceFitSelector"].seen[-1].workers
+    assert [d.index for d in chosen[0].status.gpu_devices] == expected
+    assert [d.index for d in worker.status.gpu_devices] == [0, 1]
+
+
+@pytest.mark.asyncio
 async def test_pd_role_single_instance_scale_out_enforces_gpu_memory_homogeneity(
     harness,
 ):
