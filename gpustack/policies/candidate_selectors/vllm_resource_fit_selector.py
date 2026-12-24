@@ -304,12 +304,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 messages += event_messages[action]
                 break
 
-        if blocked_gpus := self._blocked_gpus_message(
-            self._evaluated_workers, {"*": self._gpu_memory_utilization}
-        ):
-            messages = (
-                messages.rstrip("\n") + "\n" + str(ListMessageBuilder(blocked_gpus))
-            )
+        self._find_blocked_gpus({"*": self._gpu_memory_utilization})
 
         if search_limit := event_messages.get(_EVENT_ACTION_GPU_SUBSET_SEARCH_LIMIT):
             messages += "\n" + search_limit
@@ -322,6 +317,9 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         self._messages.append(message)
 
     def get_messages(self) -> List[str]:
+        return self._with_blocked_gpus(self._messages)
+
+    def get_notes(self) -> List[str]:
         return self._messages
 
     def _get_worker_vram(self, worker: Worker) -> Dict[int, int]:

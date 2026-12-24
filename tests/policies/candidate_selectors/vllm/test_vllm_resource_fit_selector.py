@@ -1906,7 +1906,7 @@ async def test_manual_schedule_multi_work_multi_gpu(config):
 - 2/2 of GPUs do not have enough allocatable VRAM to meet the VRAM utilization ratio: worker host4090 GPU 0 has 13.05 of 24.23 GiB allocatable (53.9%); worker host-2-4090 GPU 0 has 12.81 of 23.99 GiB allocatable (53.4%)."""
         ]
 
-        assert resource_fit_selector2._messages == expect_msg2
+        assert resource_fit_selector2.get_messages() == expect_msg2
 
 
 @pytest.mark.parametrize(

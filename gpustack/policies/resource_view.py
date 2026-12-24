@@ -122,6 +122,17 @@ class ResourceView:
         """Replace model bindings, including any simulated assignments."""
         return ResourceView(instances, self._reservations)
 
+    def persisted(self) -> "ResourceView":
+        """Leave out members that a group solve has placed but not saved."""
+        saved = [
+            instance
+            for instance in self._model_instances
+            if getattr(instance, "id", None) is not None
+        ]
+        if len(saved) == len(self._model_instances):
+            return self
+        return self.with_model_instances(saved)
+
     def has_reservation(self, worker_id: int) -> bool:
         """Whether this worker has a non-model resource reservation."""
         claim = self._reservations.get(worker_id)

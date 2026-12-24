@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from gpustack.scheduler import port_budget
+from gpustack.scheduler.offer_slot import OfferSlot
 from gpustack.schemas.cache_services import CacheServiceInstanceBase
 from gpustack.schemas.models import BackendEnum, RoleNameEnum
 
@@ -538,8 +539,8 @@ class TestPortsCommittedDuringOneSolve:
             group_capacity,
             "count_offer_slots",
             AsyncMock(
-                return_value=SimpleNamespace(
-                    slots=2, placements=candidates, notes=[], claim=None
+                return_value=OfferSlot(
+                    worker_id=candidates[0].worker.id, slots=2, placements=candidates
                 )
             ),
         )

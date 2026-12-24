@@ -46,12 +46,12 @@ from gpustack.policies.base import (
     MemberResourceClaim,
     ModelInstanceScheduleCandidate,
 )
+from gpustack.policies.blocked_gpus import BlockedGPUs, find_blocked_gpus
 from gpustack.policies.utils import (
     ListMessageBuilder,
     default_manual_gpu_count,
     get_computed_ram_claim,
     get_model_num_attention_heads,
-    group_workers_by_gpu_type,
     get_model_vision_num_attention_heads,
     get_vram_claim_from_model_env,
     get_worker_model_instances,
@@ -80,10 +80,6 @@ EVENT_ACTION_AUTO_SINGLE_WORKER_MULTI_GPU = (
     "auto_single_worker_multi_gpu_scheduling_msg"
 )
 EVENT_ACTION_AUTO_SINGLE_GPU = "auto_single_gpu_scheduling_msg"
-
-# Bound the length of a message that is stored on the instance row.
-_MAX_BLOCKED_GPUS_SHOWN = 3
-_MAX_VRAM_HOLDERS_SHOWN = 3
 
 
 def gpu_utilization_requirement(utilization: float) -> str:
@@ -352,6 +348,7 @@ class ScheduleCandidatesSelector(ABC):
         self._workers_allocatable_resource_by_gpu_type = {}
         # The workers under evaluation, kept for explaining a refusal.
         self._evaluated_workers: List[Worker] = []
+        self._blocked_gpus: Optional[BlockedGPUs] = None
 
     @abstractmethod
     def get_messages(self) -> List[str]:
@@ -360,6 +357,18 @@ class ScheduleCandidatesSelector(ABC):
         :return: A list of diagnostic messages.
         """
         pass
+
+    def get_blocked_gpus(self) -> Optional[BlockedGPUs]:
+        """GPUs ruled out by existing allocations, if this selector tracks them."""
+        return self._blocked_gpus
+
+    def get_notes(self) -> List[str]:
+        """The messages without the blocked GPUs.
+
+        A caller that asks about many workers in turn reports those once for
+        all of them, using ``get_blocked_gpus``.
+        """
+        return self.get_messages()
 
     def get_resource_claim(self) -> Optional[MemberResourceClaim]:
         """What one instance of this model costs, as this selector priced it.
@@ -787,102 +796,23 @@ class ScheduleCandidatesSelector(ABC):
         """Allow backends to refine RAM claims using the complete candidate layout."""
         pass
 
-    def _blocked_gpus_message(
-        self, workers: List[Worker], gpu_memory_utilization: Dict[str, float]
-    ) -> Optional[str]:
-        """Name the GPUs whose existing allocations rule them out.
-
-        An engine that reserves a fraction of the whole card cannot use a GPU
-        with less than that left, even if the card is idle.
-
-        Args:
-            workers: The workers under evaluation.
-            gpu_memory_utilization: Required fraction by GPU type, "*" for all types.
-
-        Returns:
-            One line listing the GPUs closest to fitting, or None if every GPU
-            meets the fraction.
-        """
-        if not any(gpu_memory_utilization.values()):
-            return None
-
-        blocked = []
-        gpu_count = 0
-        for gpu_type, typed_workers in group_workers_by_gpu_type(workers).items():
-            utilization = gpu_memory_utilization.get(
-                gpu_type, gpu_memory_utilization.get("*", 0)
-            )
-            if not utilization:
-                continue
-            selected = self._selected_gpu_indexes_by_gpu_type_and_worker
-            for worker in typed_workers:
-                allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
-                for gpu in worker.status.gpu_devices or []:
-                    if not gpu.memory or not gpu.memory.total:
-                        continue
-                    if selected and gpu.index not in selected.get(gpu_type, {}).get(
-                        worker.name, []
-                    ):
-                        continue
-                    gpu_count += 1
-                    total = gpu.memory.total
-                    available = allocatable.vram.get(gpu.index, 0)
-                    if available < int(total * utilization):
-                        blocked.append((available, total, worker, gpu.index, gpu_type))
-        if not blocked:
-            return None
-
-        blocked.sort(key=lambda item: item[0] / item[1], reverse=True)
-        details = [
-            f"worker {worker.name} GPU {index} has {byte_to_gib(available):.2f} of "
-            f"{byte_to_gib(total):.2f} GiB allocatable ({available / total:.1%})"
-            + self._vram_holders_suffix(worker, index, gpu_type)
-            for available, total, worker, index, gpu_type in blocked[
-                :_MAX_BLOCKED_GPUS_SHOWN
-            ]
-        ]
-        if len(blocked) > _MAX_BLOCKED_GPUS_SHOWN:
-            details.append(f"and {len(blocked) - _MAX_BLOCKED_GPUS_SHOWN} more")
-        return (
-            f"{len(blocked)}/{gpu_count} of GPUs do not have enough allocatable VRAM "
-            f"to meet the VRAM utilization ratio: {'; '.join(details)}."
+    def _find_blocked_gpus(self, gpu_memory_utilization: Dict[str, float]) -> None:
+        """Record the evaluated GPUs whose existing allocations rule them out."""
+        self._blocked_gpus = find_blocked_gpus(
+            self._evaluated_workers,
+            self._resource_view,
+            gpu_memory_utilization,
+            getattr(self._model, "owner_principal_id", None),
+            self._selected_gpu_indexes_by_gpu_type_and_worker,
         )
 
-    def _vram_holders_suffix(
-        self, worker: Worker, gpu_index: int, gpu_type: Optional[str]
-    ) -> str:
-        """Describe who holds VRAM on a GPU.
-
-        Workers can be shared between organizations, so only instances with the
-        same owner as this deployment are named. The rest are only counted.
-        """
-        holders = self._resource_view.vram_holders(worker.id, gpu_type).get(
-            gpu_index, []
-        )
-        if not holders:
-            return ""
-        owner = getattr(self._model, "owner_principal_id", None)
-        named = []
-        other_count = other_vram = 0
-        for instance, vram in sorted(holders, key=lambda item: item[1], reverse=True):
-            name = getattr(instance, "name", None)
-            if (
-                name
-                and owner is not None
-                and getattr(instance, "owner_principal_id", None) == owner
-                and len(named) < _MAX_VRAM_HOLDERS_SHOWN
-            ):
-                named.append(f"{name} ({byte_to_gib(vram):.2f} GiB)")
-            else:
-                other_count += 1
-                other_vram += vram
-        if other_count:
-            label = "other instance" if named else "instance"
-            named.append(
-                f"{other_count} {label}{'s' if other_count > 1 else ''} "
-                f"({byte_to_gib(other_vram):.2f} GiB)"
-            )
-        return f", allocated to {', '.join(named)}"
+    def _with_blocked_gpus(self, messages: List[str]) -> List[str]:
+        """Add the blocked GPUs to the last message, which explains the refusal."""
+        line = self._blocked_gpus.message() if self._blocked_gpus else None
+        if not line or not messages:
+            return messages
+        last = messages[-1].rstrip("\n")
+        return [*messages[:-1], f"{last}\n{ListMessageBuilder(line)}"]
 
     def _worker_ram_overcommit_message(
         self, worker: Worker, ram: Optional[int], gpu_type: Optional[str] = None
