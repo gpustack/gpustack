@@ -6064,6 +6064,35 @@ async def sync_gateway(
     # fallback plugin's; this function keeps the shared inputs (the
     # destinations pass, the effective name) and the core-path artifacts.
     collector = RouteArtifactCollector()
+    # FIXME: Copy the fallback destination to the main ingress for now to make sure the fallback
+    # route is always hit when fallback is configured, even if the main route has no valid
+    # destination. This is to avoid potential misconfiguration that causes the main route to
+    # have no destination and the fallback route is not hit at all.
+    ingress_destinations = (
+        destinations if len(destinations) > 0 else fallback_destinations
+    )
+    ingress_kwargs = dict(
+        ingress_class_name=cfg.gateway_ingress_class,
+        event_type=event_type,
+        ingress_name=ingress_name,
+        route_name=effective_name,
+        namespace=cfg.get_namespace(),
+        destinations=ingress_destinations,
+        networking_api=networking_api,
+        included_generic_route=False,
+        included_proxy_route=model_route.generic_proxy,
+    )
+    # Order by direction: when the ingress is going away (route deleted, or
+    # no usable destination left), remove it BEFORE the plugins strip the LB
+    # rule and delete the cluster_header EnvoyFilter — traffic then falls
+    # through to the server, which answers a route with no ACTIVE target with
+    # a retryable 503. Deleting the filter while the ingress still serves
+    # would let Envoy roll weighted_clusters independently of the finisher's
+    # rewrite (a wrong-model 404). On create/update the ingress stays LAST:
+    # the rule and the filter are written before the route can serve.
+    ingress_teardown = event_type == EventType.DELETED or not ingress_destinations
+    if ingress_teardown:
+        await mcp_handler.ensure_model_ingress(**ingress_kwargs)
     await dispatch_route_reconcile(
         RouteReconcileContext(
             cfg=cfg,
@@ -6080,21 +6109,8 @@ async def sync_gateway(
             destinations=destinations,
         )
     )
-    # FIXME: Copy the fallback destination to the main ingress for now to make sure the fallback
-    # route is always hit when fallback is configured, even if the main route has no valid
-    # destination. This is to avoid potential misconfiguration that causes the main route to
-    # have no destination and the fallback route is not hit at all.
-    await mcp_handler.ensure_model_ingress(
-        ingress_class_name=cfg.gateway_ingress_class,
-        event_type=event_type,
-        ingress_name=ingress_name,
-        route_name=effective_name,
-        namespace=cfg.get_namespace(),
-        destinations=destinations if len(destinations) > 0 else fallback_destinations,
-        networking_api=networking_api,
-        included_generic_route=False,
-        included_proxy_route=model_route.generic_proxy,
-    )
+    if not ingress_teardown:
+        await mcp_handler.ensure_model_ingress(**ingress_kwargs)
     # Generic-proxy router: inject x-higress-llm-model when /model/proxy/<id>/
     # is hit, so the existing main ingress header matcher + fallback chain apply.
     # A video route needs the same entry for its job follow-ups, whose
