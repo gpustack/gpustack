@@ -35,7 +35,7 @@ function httpReadinessCheck() {
         deadline=$((SECONDS + timeout))
     fi
     while true; do
-        if curl -sf --max-time 1 "$url" >/dev/null 2>&1; then
+        if curl -sf --noproxy '*' --max-time 1 "$url" >/dev/null 2>&1; then
             return 0
         fi
         if [ "$timeout" -gt 0 ] && [ "$SECONDS" -ge "$deadline" ]; then

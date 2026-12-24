@@ -22,6 +22,17 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 S6_RC_DIR = REPO_ROOT / "pack" / "rootfs" / "etc" / "s6-overlay" / "s6-rc.d"
 BASE_SH = REPO_ROOT / "pack" / "rootfs" / "etc" / "s6-overlay" / "scripts" / "base.sh"
 ISTIO_MESH_CONFIG = REPO_ROOT / "pack" / "rootfs" / "etc" / "istio" / "config" / "mesh"
+HIGRESS_DEFAULT_CONFIGMAP = (
+    REPO_ROOT
+    / "pack"
+    / "rootfs"
+    / "etc"
+    / "gpustack"
+    / "data"
+    / "defaultConfig"
+    / "configmaps"
+    / "higress-config.yaml"
+)
 
 DEFAULT_TIMEOUT_FINISH_MS = 5000
 MAX_TIMEOUT_KILL_MS = 20000
@@ -138,16 +149,32 @@ def _parse_duration_seconds(raw: str) -> float:
 def test_istio_mesh_drain_stops_listeners_before_envoy_termination():
     """Envoy must stop accepting new connections before pilot-agent terminates
     it so in-flight requests finish and the token-usage plugin's 500ms tick
-    flushes queued reports while usage-ingest is still running."""
+    flushes queued reports while usage-ingest is still running. Both the
+    bundled mesh file and the defaultConfig ConfigMap that apiserver/run
+    renders over it must carry matching drain bounds."""
     mesh = yaml.safe_load(ISTIO_MESH_CONFIG.read_text(encoding="utf-8"))
-    default_config = mesh["defaultConfig"]
-    drain_s = _parse_duration_seconds(default_config["drainDuration"])
-    termination_s = _parse_duration_seconds(default_config["terminationDrainDuration"])
+    configmap = yaml.safe_load(HIGRESS_DEFAULT_CONFIGMAP.read_text(encoding="utf-8"))
+    cm_mesh = yaml.safe_load(configmap["data"]["mesh"])
     gateway_kill_s = _read_positive_int(S6_RC_DIR / "gateway" / "timeout-kill") / 1000.0
 
-    assert 0 < drain_s < termination_s
-    assert termination_s - drain_s >= 1.0
-    assert termination_s < gateway_kill_s
+    for source in (mesh, cm_mesh):
+        default_config = source["defaultConfig"]
+        drain_s = _parse_duration_seconds(default_config["drainDuration"])
+        termination_s = _parse_duration_seconds(
+            default_config["terminationDrainDuration"]
+        )
+        assert 0 < drain_s < termination_s
+        assert termination_s - drain_s >= 1.0
+        assert termination_s < gateway_kill_s
+
+    assert (
+        mesh["defaultConfig"]["drainDuration"]
+        == cm_mesh["defaultConfig"]["drainDuration"]
+    )
+    assert (
+        mesh["defaultConfig"]["terminationDrainDuration"]
+        == cm_mesh["defaultConfig"]["terminationDrainDuration"]
+    )
 
 
 @_UNIX_ONLY
@@ -155,9 +182,11 @@ def test_http_readiness_check_succeeds_after_transient_failure(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     counter = tmp_path / "attempts"
+    args_file = tmp_path / "curl_args"
     curl_stub = bin_dir / "curl"
     curl_stub.write_text(
         f"#!/bin/sh\n"
+        f"printf '%s\\n' \"$@\" > '{args_file}'\n"
         f"n=$(cat '{counter}' 2>/dev/null || echo 0)\n"
         f"n=$((n + 1))\n"
         f"echo \"$n\" > '{counter}'\n"
@@ -169,6 +198,8 @@ def test_http_readiness_check_succeeds_after_transient_failure(tmp_path):
         **os.environ,
         "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
         "GPUSTACK_RUN_DIR": str(tmp_path / "run"),
+        "HTTP_PROXY": "http://proxy.invalid:3128",
+        "http_proxy": "http://proxy.invalid:3128",
     }
 
     result = subprocess.run(
@@ -185,6 +216,9 @@ def test_http_readiness_check_succeeds_after_transient_failure(tmp_path):
 
     assert result.returncode == 0, result.stderr
     assert int(counter.read_text(encoding="utf-8").strip()) == 2
+    recorded_args = args_file.read_text(encoding="utf-8").splitlines()
+    assert "--noproxy" in recorded_args
+    assert recorded_args[recorded_args.index("--noproxy") + 1] == "*"
 
 
 @_UNIX_ONLY

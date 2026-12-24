@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import signal
 from unittest.mock import AsyncMock
 
 import pytest
@@ -119,20 +120,122 @@ async def test_app_lifespan_drains_gateway_metrics_on_shutdown(config, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_server_drain_gateway_metrics_is_idempotent(config, monkeypatch):
-    """Calling _drain_gateway_metrics from both lifespan and signal teardown
-    must drain only once."""
-    drain_mock = AsyncMock()
+async def test_server_drain_gateway_metrics_is_single_flight(config, monkeypatch):
+    """Concurrent callers (e.g. FastAPI lifespan and signal shutdown) must all
+    wait on the same in-flight drain task and execute the flush only once."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+    completed = []
+    calls = 0
+
+    async def _slow_drain(stop, flusher):
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        completed.append("drained")
+
     monkeypatch.setattr(
-        "gpustack.server.server.drain_gateway_metrics_flusher", drain_mock
+        "gpustack.server.server.drain_gateway_metrics_flusher", _slow_drain
     )
     server = Server(config=config, worker_process=None)
     server._gateway_metrics_stop = asyncio.Event()
 
-    await server._drain_gateway_metrics()
+    first = asyncio.create_task(server._drain_gateway_metrics())
+    await started.wait()
+    second = asyncio.create_task(server._drain_gateway_metrics())
+    await asyncio.sleep(0)
+
+    # Second caller must wait until the single drain finishes, not return early.
+    assert not first.done()
+    assert not second.done()
+
+    release.set()
+    await asyncio.gather(first, second)
+    # Subsequent call after completion returns immediately without re-running.
     await server._drain_gateway_metrics()
 
-    drain_mock.assert_awaited_once()
+    assert calls == 1
+    assert completed == ["drained"]
+
+
+@pytest.mark.asyncio
+async def test_add_signal_handlers_in_loop_ignores_duplicate_signals_during_drain(
+    monkeypatch,
+):
+    """Duplicate signals delivered while on_shutdown is running must not spawn
+    a second shutdown_event_loop task that cancels the first mid-flush."""
+    registered = {}
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(
+        loop,
+        "add_signal_handler",
+        lambda sig, cb, *args: registered.__setitem__(sig, (cb, args)),
+    )
+    monkeypatch.setattr(process_utils.platform, "system", lambda: "linux")
+    terminated = []
+    monkeypatch.setattr(
+        process_utils,
+        "handle_termination_signal",
+        lambda sig=None: terminated.append(sig),
+    )
+
+    hook_started = asyncio.Event()
+    release_hook = asyncio.Event()
+    worker_ready = asyncio.Event()
+    hook_events = []
+
+    async def _worker():
+        worker_ready.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            hook_events.append("worker_cancelled")
+            raise
+
+    async def _on_shutdown():
+        hook_events.append("start")
+        hook_started.set()
+        await release_hook.wait()
+        hook_events.append("done")
+
+    real_all_tasks = asyncio.all_tasks
+    test_task = asyncio.current_task()
+    monkeypatch.setattr(
+        asyncio,
+        "all_tasks",
+        lambda _loop=None: [t for t in real_all_tasks(_loop) if t is not test_task],
+    )
+
+    original_set = process_utils.threading_stop_event.is_set()
+    worker_task = asyncio.create_task(_worker())
+    await worker_ready.wait()
+    process_utils.add_signal_handlers_in_loop(on_shutdown=_on_shutdown)
+
+    cb, args = registered[signal.SIGTERM]
+    try:
+        cb(*args)
+        await hook_started.wait()
+        # Deliver duplicate SIGTERM and SIGINT while the drain hook is in flight.
+        cb(*args)
+        sigint_cb, sigint_args = registered[signal.SIGINT]
+        sigint_cb(*sigint_args)
+        await asyncio.sleep(0)
+
+        assert not worker_task.cancelled()
+        release_hook.set()
+        for task in list(real_all_tasks(loop)):
+            if task is not test_task and task is not worker_task:
+                await task
+    finally:
+        if not worker_task.done():
+            worker_task.cancel()
+            await asyncio.gather(worker_task, return_exceptions=True)
+        if not original_set:
+            process_utils.threading_stop_event.clear()
+
+    assert hook_events == ["start", "done", "worker_cancelled"]
+    assert terminated == [signal.SIGTERM]
 
 
 @pytest.mark.asyncio

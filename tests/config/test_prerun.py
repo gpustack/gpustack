@@ -1198,3 +1198,44 @@ def test_prepare_gateway_config_exports_local_usage_ingest_settings(
     )
     assert values["GPUSTACK_USAGE_INGEST_ENABLED"] == expected
     assert values["GPUSTACK_USAGE_INGEST_PORT"] == str(usage_ingest_port)
+
+
+@pytest.mark.parametrize("disable_tracing", [False, True])
+def test_prepare_gateway_config_backfills_missing_mesh_drain_defaults(
+    embedded_gateway, disable_tracing
+):
+    """Upgrading a persistent DATA_DIR whose higress-config.yaml lacks
+    drainDuration/terminationDrainDuration must backfill both defaults whether
+    tracing is enabled or disabled, while preserving custom overrides."""
+    cfg, apiserver, templates, prepare = embedded_gateway
+    configmap_path = apiserver / HIGRESS_CONFIGMAP_PATH
+    configmap_path.parent.mkdir(parents=True)
+    configmap = yaml.safe_load((templates / HIGRESS_CONFIGMAP_PATH).read_text())
+    mesh = yaml.safe_load(configmap["data"]["mesh"])
+    mesh["defaultConfig"].pop("drainDuration", None)
+    mesh["defaultConfig"].pop("terminationDrainDuration", None)
+    configmap["data"]["mesh"] = yaml.safe_dump(mesh, sort_keys=False)
+    configmap_path.write_text(yaml.safe_dump(configmap, sort_keys=False))
+
+    update = {"disable_tracing": disable_tracing}
+    if not disable_tracing:
+        update["trace_otlp_endpoint"] = "collector.example:4317"
+    prepare(cfg.model_copy(update=update))
+
+    updated_cm = yaml.safe_load(configmap_path.read_text())
+    updated_mesh = yaml.safe_load(updated_cm["data"]["mesh"])
+    assert updated_mesh["defaultConfig"]["drainDuration"] == "1s"
+    assert updated_mesh["defaultConfig"]["terminationDrainDuration"] == "5s"
+
+    # Custom operator overrides must be preserved on subsequent starts.
+    updated_mesh["defaultConfig"]["drainDuration"] = "2s"
+    updated_mesh["defaultConfig"]["terminationDrainDuration"] = "7s"
+    updated_cm["data"]["mesh"] = yaml.safe_dump(updated_mesh, sort_keys=False)
+    configmap_path.write_text(yaml.safe_dump(updated_cm, sort_keys=False))
+
+    prepare(cfg.model_copy(update=update))
+
+    preserved_cm = yaml.safe_load(configmap_path.read_text())
+    preserved_mesh = yaml.safe_load(preserved_cm["data"]["mesh"])
+    assert preserved_mesh["defaultConfig"]["drainDuration"] == "2s"
+    assert preserved_mesh["defaultConfig"]["terminationDrainDuration"] == "7s"

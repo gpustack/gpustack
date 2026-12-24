@@ -66,6 +66,30 @@ current-context: higress
         )
 
 
+def _backfill_mesh_drain_defaults(mesh: dict, defaults: dict) -> bool:
+    """Backfill missing Envoy drain settings on upgraded ConfigMaps.
+
+    Existing values are preserved so operator overrides survive upgrades.
+    """
+    if not isinstance(mesh, dict) or not isinstance(defaults, dict):
+        return False
+    default_proxy = defaults.get("defaultConfig")
+    if not isinstance(default_proxy, dict):
+        return False
+    proxy_cfg = mesh.get("defaultConfig")
+    if proxy_cfg is None:
+        proxy_cfg = {}
+        mesh["defaultConfig"] = proxy_cfg
+    elif not isinstance(proxy_cfg, dict):
+        return False
+    changed = False
+    for key in ("drainDuration", "terminationDrainDuration"):
+        if key not in proxy_cfg and key in default_proxy:
+            proxy_cfg[key] = default_proxy[key]
+            changed = True
+    return changed
+
+
 def _set_higress_access_log_context(
     configmap_path: Path, template: dict, *, trace_enabled: bool, log_enabled: bool
 ) -> None:
@@ -76,9 +100,11 @@ def _set_higress_access_log_context(
         else template
     )
     mesh = yaml.safe_load(configmap["data"]["mesh"])
-    if configure_higress_access_log_context(
+    access_log_changed = configure_higress_access_log_context(
         mesh, defaults, trace_enabled=trace_enabled, log_enabled=log_enabled
-    ):
+    )
+    drain_changed = _backfill_mesh_drain_defaults(mesh, defaults)
+    if access_log_changed or drain_changed:
         configmap["data"]["mesh"] = yaml.safe_dump(mesh, sort_keys=False)
         write_text_atomically(
             configmap_path, yaml.safe_dump(configmap, sort_keys=False)

@@ -30,15 +30,22 @@ def add_signal_handlers_in_loop(
         return
 
     loop = asyncio.get_event_loop()
+    shutdown_task: Optional[asyncio.Task] = None
+
+    def _schedule_shutdown(sig: signal.Signals) -> None:
+        nonlocal shutdown_task
+        if shutdown_task is not None and not shutdown_task.done():
+            logger.debug(
+                "Shutdown already in progress; ignoring duplicate signal %s.", sig
+            )
+            return
+        shutdown_task = asyncio.create_task(
+            shutdown_event_loop(sig, loop, on_shutdown=on_shutdown)
+        )
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         logger.debug(f"Adding signal handler for {sig}")
-        loop.add_signal_handler(
-            sig,
-            lambda s=sig: asyncio.create_task(
-                shutdown_event_loop(s, loop, on_shutdown=on_shutdown)
-            ),
-        )
+        loop.add_signal_handler(sig, _schedule_shutdown, sig)
 
 
 async def shutdown_event_loop(

@@ -284,7 +284,7 @@ class Server:
         self._benchmark_monitoring_archiver_task = None
         self._gateway_metrics_stop: Optional[asyncio.Event] = None
         self._gateway_metrics_flusher_task: Optional[asyncio.Task] = None
-        self._gateway_metrics_drained = False
+        self._gateway_metrics_drain_task: Optional[asyncio.Task] = None
 
     @property
     def all_processes(self):
@@ -609,7 +609,7 @@ class Server:
         # ModelUsageMiddleware feed the same buffer, so the flusher must run
         # even when the external gateway is disabled.
         self._gateway_metrics_stop = asyncio.Event()
-        self._gateway_metrics_drained = False
+        self._gateway_metrics_drain_task = None
         self._gateway_metrics_flusher_task = self._create_supervised_task(
             "flush_gateway_metrics_to_db",
             partial(flush_gateway_metrics_to_db, self._gateway_metrics_stop),
@@ -619,13 +619,14 @@ class Server:
 
     async def _drain_gateway_metrics(self) -> None:
         """Stop the periodic metrics flusher once and drain buffered rows."""
-        if self._gateway_metrics_drained:
-            return
-        self._gateway_metrics_drained = True
-        await drain_gateway_metrics_flusher(
-            self._gateway_metrics_stop,
-            self._gateway_metrics_flusher_task,
-        )
+        if self._gateway_metrics_drain_task is None:
+            self._gateway_metrics_drain_task = asyncio.create_task(
+                drain_gateway_metrics_flusher(
+                    self._gateway_metrics_stop,
+                    self._gateway_metrics_flusher_task,
+                )
+            )
+        await asyncio.shield(self._gateway_metrics_drain_task)
 
     def _start_worker_instance_cleaner(self):
         worker_instance_cleaner = WorkerInstanceCleaner()
