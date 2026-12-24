@@ -6,7 +6,10 @@ import sys
 
 import pytest
 
-from gpustack.usage_ingest import _SHUTDOWN_BUDGET_SECONDS
+from gpustack.usage_ingest import (
+    _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+    _SHUTDOWN_BUDGET_SECONDS,
+)
 
 _UNIX_ONLY = pytest.mark.skipif(
     sys.platform == "win32",
@@ -19,6 +22,9 @@ BASE_SH = REPO_ROOT / "pack" / "rootfs" / "etc" / "s6-overlay" / "scripts" / "ba
 
 DEFAULT_TIMEOUT_FINISH_MS = 5000
 MAX_TIMEOUT_KILL_MS = 20000
+PILOT_MAX_TIMEOUT_KILL_MS = 3000
+POSTGRES_MIN_TIMEOUT_KILL_MS = 60000
+POSTGRES_MAX_TIMEOUT_KILL_MS = 120000
 
 
 def _longrun_service_dirs() -> list[Path]:
@@ -58,9 +64,25 @@ def test_every_s6_longrun_defines_bounded_timeout_kill():
         timeout_kill_file = svc_dir / "timeout-kill"
         assert timeout_kill_file.is_file(), f"Missing timeout-kill for {svc_dir.name}"
         timeout_kill = _read_positive_int(timeout_kill_file)
-        assert (
-            timeout_kill <= MAX_TIMEOUT_KILL_MS
-        ), f"{svc_dir.name} timeout-kill ({timeout_kill}ms) exceeds {MAX_TIMEOUT_KILL_MS}ms"
+        if svc_dir.name == "pilot":
+            assert timeout_kill <= PILOT_MAX_TIMEOUT_KILL_MS, (
+                f"pilot timeout-kill ({timeout_kill}ms) exceeds "
+                f"{PILOT_MAX_TIMEOUT_KILL_MS}ms"
+            )
+        elif svc_dir.name == "postgres":
+            assert (
+                POSTGRES_MIN_TIMEOUT_KILL_MS
+                <= timeout_kill
+                <= POSTGRES_MAX_TIMEOUT_KILL_MS
+            ), (
+                f"postgres timeout-kill ({timeout_kill}ms) must be within "
+                f"[{POSTGRES_MIN_TIMEOUT_KILL_MS}ms, {POSTGRES_MAX_TIMEOUT_KILL_MS}ms]"
+            )
+        else:
+            assert timeout_kill <= MAX_TIMEOUT_KILL_MS, (
+                f"{svc_dir.name} timeout-kill ({timeout_kill}ms) exceeds "
+                f"{MAX_TIMEOUT_KILL_MS}ms"
+            )
 
         timeout_down_file = svc_dir / "timeout-down"
         if timeout_down_file.is_file():
@@ -77,7 +99,10 @@ def test_every_s6_longrun_defines_bounded_timeout_kill():
             )
 
     usage_ingest_kill = _read_positive_int(S6_RC_DIR / "usage-ingest" / "timeout-kill")
-    assert usage_ingest_kill > int(_SHUTDOWN_BUDGET_SECONDS * 1000)
+    assert isinstance(_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS, int)
+    assert (
+        _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS + _SHUTDOWN_BUDGET_SECONDS
+    ) * 1000 < usage_ingest_kill
 
 
 def _run_base_sh_handler(
