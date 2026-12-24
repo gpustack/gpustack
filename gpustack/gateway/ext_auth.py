@@ -611,7 +611,7 @@ def _database_owned_parts(
 
 
 def _without_unrestricted(table: Dict[str, Any]) -> Dict[str, Any]:
-    """``table`` with the authorization-skip flag dropped from every entry.
+    """``table`` with the authorization-skip flags dropped from every entry.
 
     A non-dict entry is passed through untouched rather than repaired: a
     hand-edited CR is the reconciler's to overwrite on its next pass, and
@@ -619,7 +619,11 @@ def _without_unrestricted(table: Dict[str, Any]) -> Dict[str, Any]:
     """
     return {
         access_key: (
-            {k: v for k, v in entry.items() if k != "unrestricted"}
+            {
+                k: v
+                for k, v in entry.items()
+                if k not in ("unrestricted", "mcp_unrestricted")
+            }
             if isinstance(entry, dict)
             else entry
         )
@@ -647,18 +651,19 @@ def ext_auth_init_spec_diff(
     with the flattened entry and clears ``matchRules``, which has to be empty
     for ``_rules_`` to survive the Higress controller.
 
-    ``unrestricted`` is the exception, and is stripped from every entry carried
-    over. What is carried here is a *stale* copy of the database, and this
-    process runs before the schema is even migrated -- the first reconcile is a
-    whole server boot away, not a moment.
+    ``unrestricted`` and ``mcp_unrestricted`` are the exceptions, and are
+    stripped from every entry carried over. What is carried here is a *stale*
+    copy of the database, and this process runs before the schema is even
+    migrated -- the first reconcile is a whole server boot away, not a moment.
 
-    It is singled out because it is the only thing carried here that decides an
-    authorization on its own. A stale key entry still has to verify a secret
-    against the digest it carries; a stale rule only restates a policy that
-    cannot have changed while no server was running to change it. This one is
-    the whole of the authorization check on an AUTHED route, so republishing
-    one the database has since withdrawn lets that key reach a model its
-    ``allowed_model_names`` no longer admits, for as long as the boot takes.
+    They are singled out because they are the only things carried here that
+    decide an authorization on their own. A stale key entry still has to verify
+    a secret against the digest it carries; a stale rule only restates a policy
+    that cannot have changed while no server was running to change it. These
+    are the whole of the authorization check on an AUTHED or ``authed_mcp``
+    route, so republishing one the database has since withdrawn lets that key
+    reach a model or an MCP server its scope or ``allowed_model_names`` no
+    longer admits, for as long as the boot takes.
 
     Dropping it costs the round trip its own encoding was designed around:
     absent means "ask the server", so those requests authorize per request

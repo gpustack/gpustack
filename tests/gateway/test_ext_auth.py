@@ -50,6 +50,7 @@ from gpustack.server.gateway_auth_reconciler import (
     build_skippable_routes,
     split_cr_budget,
     gateway_digest_publishable,
+    gateway_key_mcp_unrestricted,
     gateway_key_unrestricted,
     gateway_ref_eligible,
     gateway_ref_indexable,
@@ -199,7 +200,7 @@ async def test_refs_holds_a_custom_key_only_where_none_may_be_published(monkeypa
     # the consumer anyway. ``unrestricted`` is the one thing a refs entry does
     # share with a keys entry -- a marker or a cache hit can name a ref, and
     # both may then skip an authed route's call.
-    assert refs["2"] == {"unrestricted": True}
+    assert refs["2"] == {"unrestricted": True, "mcp_unrestricted": True}
     assert "user_id" not in refs["2"]
 
 
@@ -393,6 +394,7 @@ async def test_keys_carry_the_user_id_for_local_consumer_rebuilding():
         "digest": _CONFIG_DIGEST,
         "user_id": 7,
         "unrestricted": True,
+        "mcp_unrestricted": True,
     }
 
 
@@ -573,6 +575,30 @@ def test_unrestricted_is_both_key_side_checks_and_nothing_else(
     assert gateway_key_unrestricted(scope, allowed_model_names, kind) is expected
 
 
+@pytest.mark.parametrize(
+    "scope,allowed_model_names,expected",
+    [
+        # Earns it: the two scopes that admit MCP, and no model list.
+        ([PermissionScope.ALL], None, True),
+        ([PermissionScope.MCP], None, True),
+        ([PermissionScope.MCP], [], True),
+        ([PermissionScope.INFERENCE, PermissionScope.MCP], None, True),
+        # mcp_scope would have refused: no scope admitting MCP.
+        ([PermissionScope.INFERENCE], None, False),
+        ([PermissionScope.MANAGEMENT], None, False),
+        ([], None, False),
+        (None, None, False),
+        # The model restriction has no model to match on MCP, so it refuses.
+        ([PermissionScope.ALL], ["llama"], False),
+        ([PermissionScope.MCP], ["llama", "qwen"], False),
+    ],
+)
+def test_mcp_unrestricted_is_the_mcp_scope_and_no_model_list(
+    scope, allowed_model_names, expected
+):
+    assert gateway_key_mcp_unrestricted(scope, allowed_model_names) is expected
+
+
 @pytest.mark.asyncio
 async def test_a_key_naming_models_carries_no_flag_at_all():
     """Absent, not ``false``. The plugin reads absence as "ask the server", so
@@ -587,6 +613,7 @@ async def test_a_key_naming_models_carries_no_flag_at_all():
 
     assert keys["ak-open"]["unrestricted"] is True
     assert "unrestricted" not in keys["ak-narrowed"]
+    assert "mcp_unrestricted" not in keys["ak-narrowed"]
 
 
 @pytest.mark.asyncio
@@ -598,6 +625,30 @@ async def test_a_management_only_key_carries_no_flag():
     keys, _ = await build_local_auth_tables(_FakeSession(rows))
 
     assert "unrestricted" not in keys["3192253c1f4a9b7e"]
+
+
+@pytest.mark.asyncio
+async def test_an_inference_only_key_carries_no_mcp_flag():
+    """``mcp_scope`` would have refused it outright, so a skip would let an
+    inference-only key reach an MCP server or the hub."""
+    rows = [_row(scope=[PermissionScope.INFERENCE])]
+
+    keys, _ = await build_local_auth_tables(_FakeSession(rows))
+
+    assert keys["3192253c1f4a9b7e"]["unrestricted"] is True
+    assert "mcp_unrestricted" not in keys["3192253c1f4a9b7e"]
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_only_key_carries_no_model_flag():
+    """The other direction of the same split: an MCP-only key must not skip
+    the authorization call on a model route."""
+    rows = [_row(scope=[PermissionScope.MCP])]
+
+    keys, _ = await build_local_auth_tables(_FakeSession(rows))
+
+    assert "unrestricted" not in keys["3192253c1f4a9b7e"]
+    assert keys["3192253c1f4a9b7e"]["mcp_unrestricted"] is True
 
 
 @pytest.mark.asyncio
@@ -614,6 +665,7 @@ async def test_the_flag_rides_the_entry_it_belongs_to():
         "digest": _CONFIG_DIGEST,
         "user_id": 7,
         "unrestricted": True,
+        "mcp_unrestricted": True,
     }
 
 
@@ -881,9 +933,10 @@ def test_startup_strips_the_authorization_skip_flag():
                         "user_id": 7,
                         "exp": 4102444800,
                         "unrestricted": True,
+                        "mcp_unrestricted": True,
                     }
                 },
-                "refs": {"7": {"unrestricted": True}},
+                "refs": {"7": {"unrestricted": True, "mcp_unrestricted": True}},
             },
             "_rules_": [
                 {
@@ -902,7 +955,9 @@ def test_startup_strips_the_authorization_skip_flag():
 
     local_auth = merged.defaultConfig["local_auth"]
     assert "unrestricted" not in local_auth["keys"]["ak"]
+    assert "mcp_unrestricted" not in local_auth["keys"]["ak"]
     assert "unrestricted" not in local_auth["refs"]["7"]
+    assert "mcp_unrestricted" not in local_auth["refs"]["7"]
     # Only that key is dropped -- authentication still happens locally from the
     # same entry, which is the whole reason the table is carried over at all.
     assert local_auth["keys"]["ak"] == {

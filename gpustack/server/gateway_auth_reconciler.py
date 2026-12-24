@@ -322,6 +322,36 @@ def gateway_key_unrestricted(
     return not allowed_model_names
 
 
+def gateway_key_mcp_unrestricted(
+    scope: Optional[List[Any]],
+    allowed_model_names: Optional[List[str]],
+) -> bool:
+    """Whether this key adds nothing to what its user may already reach on MCP.
+
+    The MCP counterpart of :func:`gateway_key_unrestricted`. The plugin skips
+    the authorization call on an ``authed_mcp`` route for a caller whose entry
+    carries this flag, so the flag has to stand in for everything
+    ``/token-auth`` would have evaluated after authentication:
+    ``mcp_scope(request, user)``, plus the ``allowed_model_names`` refusal
+    below.
+
+    There is no per-user RBAC term to stand in for, unlike the model-route
+    flag. An AUTHED MCP server admits any authenticated caller
+    (``mcp_server_allowed_for_user``), and the hub admits any authenticated
+    caller holding the scope, so the scope test is the whole verdict. That is
+    also why this one does not require ``PrincipalType.USER``: no branch of
+    the MCP authorization narrows by principal kind.
+
+    ``allowed_model_names`` still refuses. An MCP request has no model to
+    match the restriction against, so a narrowed key can never satisfy it and
+    must not degrade to a blanket grant.
+    """
+    scopes = scope or []
+    if PermissionScope.ALL not in scopes and PermissionScope.MCP not in scopes:
+        return False
+    return not allowed_model_names
+
+
 async def build_local_auth_tables(
     session: AsyncSession, max_entries: Optional[int] = None
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -348,11 +378,13 @@ async def build_local_auth_tables(
     Both predicates are evaluated here on every pass rather than trusted from
     key creation, because a stored digest outlives the switch that allowed it.
 
-    An entry in either table may also carry ``unrestricted``, which is what
-    lets the plugin skip the authorization call on an AUTHED route. It rides
-    the entry rather than a table of its own precisely so that withdrawing it
-    is the same write, on the same immediate flush, as withdrawing the entry --
-    see :func:`gateway_key_unrestricted`.
+    An entry in either table may also carry ``unrestricted`` and
+    ``mcp_unrestricted``, which are what let the plugin skip the authorization
+    call on an AUTHED route and an ``authed_mcp`` route respectively. They ride
+    the entry rather than a table of their own precisely so that withdrawing
+    one is the same write, on the same immediate flush, as withdrawing the
+    entry -- see :func:`gateway_key_unrestricted` and
+    :func:`gateway_key_mcp_unrestricted`.
 
     An entry may also carry ``priority``, the caller's inference request
     priority with the key's grant resolved against its owner's default. The
@@ -520,6 +552,8 @@ async def build_local_auth_tables(
         # bytes of the shared budget per entry to say what silence says.
         if gateway_key_unrestricted(scope, allowed_model_names, principal_kind):
             entry["unrestricted"] = True
+        if gateway_key_mcp_unrestricted(scope, allowed_model_names):
+            entry["mcp_unrestricted"] = True
         # Emitted only when one is configured, like ``unrestricted``: absent
         # already means "no priority" to the plugin.
         priority = resolve_request_priority(
