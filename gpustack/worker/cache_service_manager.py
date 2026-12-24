@@ -189,7 +189,8 @@ class CacheServiceManager:
         while True:
             try:
                 await self._clientset.cache_service_instances.awatch(
-                    callback=self._handle_cache_service_instance_event
+                    callback=self._handle_cache_service_instance_event,
+                    params={"worker_id": self._worker_id},
                 )
             except asyncio.CancelledError:
                 break

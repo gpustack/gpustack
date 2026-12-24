@@ -80,6 +80,7 @@ def tenant_streaming(
     options: Optional[List] = None,
     event_transform: Optional[Callable[[Event], Awaitable[None]]] = None,
     send_delete_for_previously_delivered: bool = False,
+    route_key: Optional[Tuple[str, Any]] = None,
 ) -> AsyncGenerator[str, None]:
     """Stream resource events within an explicit tenant context.
 
@@ -109,11 +110,8 @@ def tenant_streaming(
         visibility_filter = tenant_stream_filter(ctx, model)
     if filter_func is not None:
         visibility_filter = _combine_filters(visibility_filter, filter_func)
-    route_key = (
-        None
-        if send_delete_for_previously_delivered
-        else _tenant_route_key(ctx, model, has_custom_visibility)
-    )
+    if route_key is None and not send_delete_for_previously_delivered:
+        route_key = _tenant_route_key(ctx, model, has_custom_visibility)
     return model.streaming(
         fields=fields,
         fuzzy_fields=fuzzy_fields,

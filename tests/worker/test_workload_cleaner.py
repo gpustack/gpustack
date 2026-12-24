@@ -224,7 +224,9 @@ def test_cleanup_only_lists_resources_for_local_workload_types(kinds):
         assert listing.call_count == int(kind in kinds)
     assert delete.call_args_list == [call(kind) for kind in kinds]
     if "benchmark" in kinds:
-        clientset.benchmarks.list.assert_called_once_with(params={"page": -1})
+        clientset.benchmarks.list.assert_called_once_with(
+            params={"worker_id": 1, "page": -1}
+        )
     if "cache-service" in kinds:
         clientset.cache_service_instances.list.assert_called_once_with(
             params={"worker_id": 1, "page": -1}

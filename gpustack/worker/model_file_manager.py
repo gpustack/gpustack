@@ -79,7 +79,10 @@ class ModelFileManager:
                 logger.debug("Started watching model files.")
                 await self._clientset.model_files.awatch(
                     callback=self._handle_model_file_event,
-                    params={"include_tokenizer_only": True},
+                    params={
+                        "worker_id": self._worker_id,
+                        "include_tokenizer_only": True,
+                    },
                 )
             except asyncio.CancelledError:
                 break
@@ -437,7 +440,7 @@ class ModelFileDownloadTask:
                 f.seek(0, 2)  # Move to end of file for appending
                 f.write(log_message)
                 f.flush()  # Ensure immediate write to disk
-            except (OSError, IOError):
+            except OSError:
                 # If locking fails, fallback to basic write
                 f.seek(0, 2)  # Move to end of file for appending
                 f.write(log_message)
@@ -446,7 +449,7 @@ class ModelFileDownloadTask:
                 try:
                     f.seek(0)
                     msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-                except (OSError, IOError):
+                except OSError:
                     pass  # Ignore unlock errors
 
     def _write_log_with_unix_lock(self, log_file_path: str, log_message: str):
