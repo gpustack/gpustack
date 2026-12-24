@@ -1254,6 +1254,60 @@ def test_model_usage_middleware_records_non_json_audio_speech_response(monkeypat
     assert (metric.input_token, metric.output_token) == (0, 0)
 
 
+@pytest.mark.parametrize(
+    "first_token_logprob, first_top_logprobs",
+    [
+        pytest.param(-1.0, {"Hello": -1.0}, id="without-echo"),
+        # The first prompt token has no preceding token to be scored against.
+        pytest.param(None, None, id="with-echo"),
+    ],
+)
+def test_model_usage_middleware_records_completion_with_logprobs(
+    monkeypatch, first_token_logprob, first_top_logprobs
+):
+    from fastapi.responses import Response
+
+    collect = AsyncMock()
+    monkeypatch.setattr(middlewares, "accumulate_gateway_metrics", collect)
+    app = FastAPI()
+    app.add_middleware(middlewares.ModelUsageMiddleware)
+    app.add_middleware(middlewares.RequestTimeMiddleware)
+    payload = {
+        "id": "cmpl-1",
+        "created": 0,
+        "model": "qwen3",
+        "object": "text_completion",
+        "choices": [
+            {
+                "index": 0,
+                "text": "Hello world",
+                "finish_reason": "length",
+                "logprobs": {
+                    "text_offset": [0, 5],
+                    "tokens": ["Hello", " world"],
+                    "token_logprobs": [first_token_logprob, -0.5],
+                    "top_logprobs": [first_top_logprobs, {" world": -0.5}],
+                },
+            }
+        ],
+        "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
+    }
+    raw = json.dumps(payload).encode()
+
+    @app.post("/v1/completions")
+    async def complete(request: Request):
+        request.state.user = _USER
+        request.state.model = SimpleNamespace(id=1, name="qwen3")
+        return Response(content=raw, media_type="application/json")
+
+    response = TestClient(app).post("/v1/completions")
+    assert response.status_code == 200
+    assert response.content == raw
+    collect.assert_awaited_once()
+    (metric,) = collect.await_args.args[0]
+    assert (metric.input_token, metric.output_token) == (2, 1)
+
+
 @pytest.mark.asyncio
 async def test_model_usage_middleware_skips_usage_when_content_type_missing(
     monkeypatch,
