@@ -748,7 +748,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         return self._mem_fraction_static_by_gpu_type.get(gpu_type) or 0
 
     def _all_gpus_meet_ratio(self, worker: Worker, gpu_type: Optional[str]) -> bool:
-        """Whether every GPU of the worker has enough of its VRAM allocatable."""
+        """Whether the worker has GPUs, all with enough of their VRAM allocatable."""
+        if not worker.status or not worker.status.gpu_devices:
+            return False
         ratio = self._min_allocatable_ratio(gpu_type)
         if not ratio:
             return True

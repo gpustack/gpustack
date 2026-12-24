@@ -249,7 +249,7 @@ async def _sglang_candidates(config, vram_claim, workers, used):
         _holder(index, worker, int(gpu.memory.total * share))
         for worker in workers
         for index, (gpu, share) in enumerate(
-            zip(worker.status.gpu_devices, used[worker.name])
+            zip(worker.status.gpu_devices or [], used.get(worker.name, []))
         )
         if share
     ]
@@ -306,6 +306,21 @@ async def test_sglang_spans_the_workers_with_similar_vram(config, names, other_u
         worker.worker_name for worker in candidates[0].subordinate_workers
     }
     assert placed == {"a", "b"}
+
+
+@pytest.mark.parametrize("gpu_devices", [None, []])
+@pytest.mark.asyncio
+async def test_sglang_spans_workers_in_a_cluster_with_a_cpu_worker(config, gpu_devices):
+    workers = _named_workers("a", "b", "cpu")
+    workers[2].status.gpu_devices = gpu_devices
+
+    candidates = await _sglang_candidates(
+        config, 75 * GIB, workers[2:] + workers[:2], {"a": [0] * 4, "b": [0] * 4}
+    )
+
+    assert len(candidates) == 1
+    assert candidates[0].worker.name == "a"
+    assert [w.worker_name for w in candidates[0].subordinate_workers] == ["b"]
 
 
 @pytest.mark.parametrize("reverse", [False, True])
