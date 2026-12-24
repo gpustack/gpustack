@@ -2592,22 +2592,21 @@ def get_expected_match_list(
     model_name_to_registries: Optional[Dict[str, List[str]]] = None,
 ) -> List[WasmPluginMatchRule]:
     """Match rules the mapper sync owns: fallback traffic always, and —
-    only when ``model_name_to_registries`` is passed (the LB module is
-    unavailable, degraded mode) — the legacy main-path model rewrite.
-    With the LB module present the main-path rewrite is the LB rule's
-    job: its candidates carry one model name per cluster, which a
-    route-name-keyed ``modelMapping`` cannot express when a single
-    upstream serves several models and the rewrite must follow the LB
-    selection."""
+    when ``model_name_to_registries`` is passed (the route is not using
+    LB, either because the LB module is unavailable or the route opted
+    out) — the legacy main-path model rewrite. With LB active on the
+    route the main-path rewrite is the LB rule's job: its candidates
+    carry one model name per cluster, which a route-name-keyed
+    ``modelMapping`` cannot express when a single upstream serves several
+    models and the rewrite must follow the LB selection."""
     match_list: List[WasmPluginMatchRule] = []
     ingress_name = f"{ingress_prefix}{ingress_name}"
     for model_name, service_names in (model_name_to_registries or {}).items():
         if route_name == model_name:
             # Skip self mapping
             continue
-        # Degraded mode: the LB module is unavailable, so the legacy
-        # per-route main-path rewrite keeps the upstream model name
-        # correct until the plugins manifest is upgraded.
+        # LB is not active for this route, so the legacy per-route
+        # main-path rewrite keeps the upstream model name correct.
         match_list.append(
             WasmPluginMatchRule(
                 config={"modelMapping": {route_name: model_name}},
