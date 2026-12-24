@@ -1,3 +1,5 @@
+from typing import List
+
 from alembic import op
 import sqlalchemy as sa
 
@@ -53,3 +55,34 @@ def table_exists(table_name) -> bool:
     """
     inspector = sa.inspect(op.get_bind())
     return table_name in inspector.get_table_names()
+
+
+def foreign_key_names(table_name) -> List[str]:
+    """List the names of the foreign keys defined on a table.
+
+    OceanBase prints ``REFERENCES`` clauses in a form SQLAlchemy's MySQL
+    reflection does not match, so ``Inspector.get_foreign_keys`` silently
+    returns nothing there. MySQL-compatible databases are read from the
+    catalog instead.
+
+    Args:
+        table_name (str): The name of the table.
+    Returns:
+        List[str]: The constraint names, sorted.
+    """
+    conn = op.get_bind()
+    if conn.dialect.name == 'mysql':
+        # One row per constrained column, hence DISTINCT.
+        names = conn.execute(
+            sa.text(
+                "SELECT DISTINCT CONSTRAINT_NAME "
+                "FROM information_schema.KEY_COLUMN_USAGE "
+                "WHERE TABLE_SCHEMA = DATABASE() "
+                "AND TABLE_NAME = :table_name "
+                "AND REFERENCED_TABLE_NAME IS NOT NULL"
+            ),
+            {"table_name": table_name},
+        ).scalars()
+    else:
+        names = (fk["name"] for fk in sa.inspect(conn).get_foreign_keys(table_name))
+    return sorted(name for name in names if name)
