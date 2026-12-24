@@ -723,6 +723,16 @@ class ScheduleCandidatesSelector(ABC):
         ] = vram_by_idxs
         return vram_by_idxs
 
+    def _reservable_vram(
+        self, total_vram: int, allocatable_vram: int, gpu_memory_utilization: float
+    ) -> int:
+        """What an engine reserves on one GPU at the given utilization.
+
+        Most engines take the fraction of the whole card. One that takes it of
+        the VRAM free at startup overrides this.
+        """
+        return int(total_vram * gpu_memory_utilization)
+
     def _get_worker_resource_claim(
         self,
         worker: Worker,
@@ -745,7 +755,12 @@ class ScheduleCandidatesSelector(ABC):
             claim = 0
             # LLMs
             if gpu_memory_utilization > 0:
-                claim = int(gpu.memory.total * gpu_memory_utilization)
+                allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
+                claim = self._reservable_vram(
+                    gpu.memory.total,
+                    allocatable.vram.get(gpu.index, 0),
+                    gpu_memory_utilization,
+                )
             # non LLMs
             else:
                 if request is not None:
@@ -897,7 +912,9 @@ class ScheduleCandidatesSelector(ABC):
                             allocatable_vram / total_vram
                         )
                         if allocatable_gpu_memory_utilization >= gpu_memory_utilization:
-                            reservable_vram = int(total_vram * gpu_memory_utilization)
+                            reservable_vram = self._reservable_vram(
+                                total_vram, allocatable_vram, gpu_memory_utilization
+                            )
                             satisfied_gpus_count += 1
                             satisfied_gpus_reservable_vram += reservable_vram
                             satisfied_gpus_by_worker.setdefault(
