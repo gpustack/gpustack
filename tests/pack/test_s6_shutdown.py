@@ -1,0 +1,275 @@
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+import pytest
+
+from gpustack.usage_ingest import (
+    _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+    _SHUTDOWN_BUDGET_SECONDS,
+)
+
+_UNIX_ONLY = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="s6-overlay shell tests require a Unix-like environment with bash",
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+S6_RC_DIR = REPO_ROOT / "pack" / "rootfs" / "etc" / "s6-overlay" / "s6-rc.d"
+BASE_SH = REPO_ROOT / "pack" / "rootfs" / "etc" / "s6-overlay" / "scripts" / "base.sh"
+
+DEFAULT_TIMEOUT_FINISH_MS = 5000
+MAX_TIMEOUT_KILL_MS = 20000
+PILOT_MAX_TIMEOUT_KILL_MS = 3000
+POSTGRES_MIN_TIMEOUT_KILL_MS = 45000
+POSTGRES_MAX_TIMEOUT_KILL_MS = 50000
+S6_KILL_GRACETIME_MS = 3000
+DOCUMENTED_DOCKER_STOP_GRACE_MS = 60000
+
+
+def _longrun_service_dirs() -> list[Path]:
+    return sorted(
+        d
+        for d in S6_RC_DIR.iterdir()
+        if d.is_dir()
+        and (d / "type").is_file()
+        and (d / "type").read_text(encoding="utf-8").strip() == "longrun"
+    )
+
+
+def _read_positive_int(path: Path) -> int:
+    raw = path.read_text(encoding="utf-8").strip()
+    assert raw.isdigit(), f"{path} must contain a positive integer, got {raw!r}"
+    value = int(raw)
+    assert value > 0, f"{path} must be positive, got {value}"
+    return value
+
+
+def test_every_s6_longrun_defines_bounded_timeout_kill():
+    # s6-supervise never escalates down-signal to SIGKILL unless timeout-kill
+    # is set; every s6-rc longrun must bound its own shutdown so a wedged
+    # service cannot block container stop until Docker sends SIGKILL.
+    longruns = _longrun_service_dirs()
+    names = {d.name for d in longruns}
+    assert {
+        "pilot",
+        "postgres",
+        "tempo",
+        "usage-ingest",
+        "gateway",
+        "apiserver",
+    } <= names
+
+    for svc_dir in longruns:
+        timeout_kill_file = svc_dir / "timeout-kill"
+        assert timeout_kill_file.is_file(), f"Missing timeout-kill for {svc_dir.name}"
+        timeout_kill = _read_positive_int(timeout_kill_file)
+        if svc_dir.name == "pilot":
+            assert timeout_kill <= PILOT_MAX_TIMEOUT_KILL_MS, (
+                f"pilot timeout-kill ({timeout_kill}ms) exceeds "
+                f"{PILOT_MAX_TIMEOUT_KILL_MS}ms"
+            )
+        elif svc_dir.name == "postgres":
+            assert (
+                POSTGRES_MIN_TIMEOUT_KILL_MS
+                <= timeout_kill
+                <= POSTGRES_MAX_TIMEOUT_KILL_MS
+            ), (
+                f"postgres timeout-kill ({timeout_kill}ms) must be within "
+                f"[{POSTGRES_MIN_TIMEOUT_KILL_MS}ms, {POSTGRES_MAX_TIMEOUT_KILL_MS}ms]"
+            )
+        else:
+            assert timeout_kill <= MAX_TIMEOUT_KILL_MS, (
+                f"{svc_dir.name} timeout-kill ({timeout_kill}ms) exceeds "
+                f"{MAX_TIMEOUT_KILL_MS}ms"
+            )
+
+        timeout_down_file = svc_dir / "timeout-down"
+        if timeout_down_file.is_file():
+            timeout_finish_file = svc_dir / "timeout-finish"
+            timeout_finish = (
+                _read_positive_int(timeout_finish_file)
+                if timeout_finish_file.is_file()
+                else DEFAULT_TIMEOUT_FINISH_MS
+            )
+            timeout_down = _read_positive_int(timeout_down_file)
+            assert timeout_down > timeout_kill + timeout_finish, (
+                f"{svc_dir.name} timeout-down ({timeout_down}ms) must exceed "
+                f"timeout-kill + timeout-finish ({timeout_kill + timeout_finish}ms)"
+            )
+
+    usage_ingest_kill = _read_positive_int(S6_RC_DIR / "usage-ingest" / "timeout-kill")
+    postgres_kill = _read_positive_int(S6_RC_DIR / "postgres" / "timeout-kill")
+    assert isinstance(_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS, int)
+    assert (
+        _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS + _SHUTDOWN_BUDGET_SECONDS
+    ) * 1000 < usage_ingest_kill
+    assert (
+        usage_ingest_kill + postgres_kill + S6_KILL_GRACETIME_MS
+        < DOCUMENTED_DOCKER_STOP_GRACE_MS
+    )
+
+
+def _run_base_sh_handler(
+    tmp_path: Path,
+    *,
+    handler: str,
+    service: str,
+    exit_code: int,
+    exit_signal: int,
+    wanted_up: str,
+    initial_container_exit_code: int | None = 0,
+) -> tuple[subprocess.CompletedProcess[str], str | None, bool]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+
+    svstat = bin_dir / "s6-svstat"
+    svstat.write_text(f"#!/bin/sh\necho {wanted_up}\n", encoding="utf-8")
+    svstat.chmod(svstat.stat().st_mode | stat.S_IXUSR)
+
+    halt_marker = tmp_path / "halt_called"
+    halt_bin = bin_dir / "halt"
+    halt_bin.write_text(f"#!/bin/sh\ntouch '{halt_marker}'\n", encoding="utf-8")
+    halt_bin.chmod(halt_bin.stat().st_mode | stat.S_IXUSR)
+
+    exit_code_file = tmp_path / "exitcode"
+    if initial_container_exit_code is not None:
+        exit_code_file.write_text(f"{initial_container_exit_code}\n", encoding="utf-8")
+
+    run_dir = tmp_path / "run"
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "GPUSTACK_RUN_DIR": str(run_dir),
+        "S6_EXIT_CODE_FILE": str(exit_code_file),
+        "S6_HALT_BIN": str(halt_bin),
+    }
+
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{BASE_SH}" && {handler} "{service}" "{exit_code}" "{exit_signal}"',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    recorded_exit_code = (
+        exit_code_file.read_text(encoding="utf-8").strip()
+        if exit_code_file.exists()
+        else None
+    )
+    return result, recorded_exit_code, halt_marker.exists()
+
+
+@_UNIX_ONLY
+@pytest.mark.parametrize(
+    (
+        "wanted_up",
+        "exit_code",
+        "exit_signal",
+        "initial_exit_code",
+        "expected_exit_code",
+        "expect_halt",
+        "expected_stderr",
+    ),
+    [
+        # Intentional shutdown: SIGKILL from timeout-kill logs a warning,
+        # preserves container exit code 0, and does not invoke halt.
+        (
+            "false",
+            256,
+            9,
+            0,
+            "0",
+            False,
+            "[WARN] Service 'pilot' terminated by signal 9",
+        ),
+        # Intentional shutdown: SIGTERM leaves container exit code 0.
+        ("false", 256, 15, 0, "0", False, ""),
+        # Intentional shutdown: non-zero exit logs a warning and preserves exit code.
+        ("false", 1, 0, 0, "0", False, "[WARN] Service 'pilot' exited with code 1"),
+        # Intentional shutdown: clean exit does not invoke halt.
+        ("false", 0, 0, 0, "0", False, ""),
+        # Intentional shutdown: preserves an existing non-zero container exit code.
+        (
+            "false",
+            256,
+            9,
+            1,
+            "1",
+            False,
+            "[WARN] Service 'pilot' terminated by signal 9",
+        ),
+        # Runtime SIGTERM: writes 0 (not 143) and halts container.
+        ("true", 256, 15, 0, "0", True, ""),
+        # Runtime SIGTERM does not clobber a prior non-zero container exit code.
+        ("true", 256, 15, 1, "1", True, ""),
+        # Runtime unexpected SIGKILL (e.g. OOM): propagates 137 and halts container.
+        ("true", 256, 9, 0, "137", True, ""),
+        # Runtime non-zero crash: propagates exit code and halts container.
+        ("true", 2, 0, 0, "2", True, ""),
+        # Runtime non-zero crash preserves an earlier failure exit code.
+        ("true", 2, 0, 1, "1", True, ""),
+    ],
+)
+def test_handle_service_exit(
+    tmp_path,
+    wanted_up,
+    exit_code,
+    exit_signal,
+    initial_exit_code,
+    expected_exit_code,
+    expect_halt,
+    expected_stderr,
+):
+    result, recorded_exit_code, halt_called = _run_base_sh_handler(
+        tmp_path,
+        handler="handleServiceExit",
+        service="pilot",
+        exit_code=exit_code,
+        exit_signal=exit_signal,
+        wanted_up=wanted_up,
+        initial_container_exit_code=initial_exit_code,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert recorded_exit_code == expected_exit_code
+    assert halt_called is expect_halt
+    if expected_stderr:
+        assert expected_stderr in result.stderr
+
+
+@_UNIX_ONLY
+@pytest.mark.parametrize(
+    ("exit_code", "exit_signal", "expected_stderr"),
+    [
+        (
+            256,
+            9,
+            "[WARN] Service 'usage-ingest' terminated by signal 9 during shutdown",
+        ),
+        (256, 15, "[INFO] Service 'usage-ingest' stopped during shutdown"),
+        (1, 0, "[WARN] Service 'usage-ingest' exited with code 1 during shutdown"),
+    ],
+)
+def test_handle_optional_service_exit_during_shutdown(
+    tmp_path, exit_code, exit_signal, expected_stderr
+):
+    result, _, halt_called = _run_base_sh_handler(
+        tmp_path,
+        handler="handleOptionalServiceExit",
+        service="usage-ingest",
+        exit_code=exit_code,
+        exit_signal=exit_signal,
+        wanted_up="false",
+    )
+
+    assert result.returncode == 125
+    assert not halt_called
+    assert expected_stderr in result.stderr
+    assert "will be restarted" not in result.stderr

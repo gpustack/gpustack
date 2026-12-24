@@ -35,7 +35,7 @@ v0.7 より前のインストールについては、[移行ガイド](../migrat
 ```bash
 docker pull gpustack/gpustack:latest  # or: docker pull gpustack/gpustack:vx.y.z
 
-docker stop gpustack
+docker stop -t 60 gpustack
 docker rm gpustack
 
 docker run -d --name gpustack \
@@ -69,3 +69,7 @@ cd docker-compose
 sudo docker compose -f docker-compose.server.yaml pull
 sudo docker compose -f docker-compose.server.yaml up -d
 ```
+
+!!! note
+
+    同梱の `docker-compose.server.yaml` では、組み込みサービスが正常に終了できるよう GPUStack サーバーサービスに `stop_grace_period: 60s` を設定しています。カスタムの Docker Compose ファイルでも同様に `stop_grace_period: 60s` を設定してください。組み込み PostgreSQL のチェックポイント負荷が大きい大規模なデプロイメントでは、より長い猶予期間（`stop_grace_period` および `docker stop -t` の両方）が必要になる場合があります。

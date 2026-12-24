@@ -31,7 +31,7 @@
 ```bash
 docker pull gpustack/gpustack:latest  # or: docker pull gpustack/gpustack:vx.y.z
 
-docker stop gpustack
+docker stop -t 60 gpustack
 docker rm gpustack
 
 docker run -d --name gpustack \
@@ -65,3 +65,7 @@ cd docker-compose
 sudo docker compose -f docker-compose.server.yaml pull
 sudo docker compose -f docker-compose.server.yaml up -d
 ```
+
+!!! note
+
+    仓库自带的 `docker-compose.server.yaml` 已为 GPUStack Server 服务配置 `stop_grace_period: 60s`，使内嵌服务有足够时间正常退出；自定义 Docker Compose 文件也应配置 `stop_grace_period: 60s`。对于内嵌 PostgreSQL 检查点负载较重的大型部署，可能需要设置更长的宽限时间（同时适用于 `stop_grace_period` 和 `docker stop -t`）。
