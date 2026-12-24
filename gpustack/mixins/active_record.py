@@ -1,13 +1,15 @@
 import asyncio
 from contextlib import nullcontext
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from enum import Enum
 import importlib
 from inspect import isawaitable
 import logging
 import math
+import time
 import types
+import weakref
 from uuid import UUID
 from typing import (
     AbstractSet,
@@ -388,17 +390,100 @@ def _select_route_key(
 ) -> Optional[Tuple[str, Any]]:
     """Choose the most selective exact-match field for EventBus routing.
 
-    Disabled whenever ``send_delete_for_previously_delivered`` is true so
-    deletions after an ownership or scope change still reach subscribers
-    tracking previously delivered IDs.
+    Auto-derived ``fields`` routing is disabled when
+    ``send_delete_for_previously_delivered`` is true so deletions after an
+    ownership or scope change still reach subscribers tracking previously
+    delivered IDs; an explicit caller-verified ``explicit_route_key`` for an
+    immutable partition field is still honored.
     """
     if send_delete_for_previously_delivered:
-        return None
+        return explicit_route_key
     if fields:
         for key in _ROUTABLE_FIELD_PRIORITY:
             if key in fields and fields[key] is not None:
                 return (key, fields[key])
     return explicit_route_key
+
+
+_HEARTBEAT_INTERVAL_SECONDS = 15.0
+_HEARTBEAT_TICK_SECONDS = 1.0
+_HEARTBEAT_BUCKETS = 15
+_HEARTBEAT_MIN_IDLE_SECONDS = 14.5
+_HEARTBEAT_EVENT = Event(type=EventType.HEARTBEAT, data=None)
+_HEARTBEAT_WHEELS: (
+    "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _HeartbeatWheel]"
+) = weakref.WeakKeyDictionary()
+
+
+class _HeartbeatWheel:
+    """Staggered 1-second timer wheel that pushes shared HEARTBEAT events to
+    idle EventBus subscribers without per-subscriber ``asyncio.wait_for``
+    Task allocation or cancellation."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop):
+        self._loop = loop
+        self._buckets: List[set] = [set() for _ in range(_HEARTBEAT_BUCKETS)]
+        self._bucket_of: dict = {}
+        self._last_activity: dict = {}
+        self._next_bucket: int = 0
+        self._tick_index: int = 0
+        self._task: Optional[asyncio.Task] = None
+
+    def register(self, subscriber: Any) -> None:
+        idx = self._next_bucket
+        self._next_bucket = (idx + 1) % _HEARTBEAT_BUCKETS
+        self._buckets[idx].add(subscriber)
+        self._bucket_of[subscriber] = idx
+        self._last_activity[subscriber] = time.monotonic()
+        if self._task is None or self._task.done():
+            self._task = self._loop.create_task(self._run())
+
+    def mark_activity(self, subscriber: Any) -> None:
+        if subscriber in self._last_activity:
+            self._last_activity[subscriber] = time.monotonic()
+
+    def unregister(self, subscriber: Any) -> None:
+        idx = self._bucket_of.pop(subscriber, None)
+        if idx is not None:
+            self._buckets[idx].discard(subscriber)
+        self._last_activity.pop(subscriber, None)
+        if not self._bucket_of and self._task is not None and not self._task.done():
+            self._task.cancel()
+            self._task = None
+
+    async def _run(self) -> None:
+        try:
+            while self._bucket_of:
+                await asyncio.sleep(_HEARTBEAT_TICK_SECONDS)
+                bucket = self._buckets[self._tick_index]
+                self._tick_index = (self._tick_index + 1) % _HEARTBEAT_BUCKETS
+                if not bucket:
+                    continue
+                now = time.monotonic()
+                for subscriber in list(bucket):
+                    if (
+                        getattr(subscriber, "_closed", False)
+                        or not subscriber.queue.empty()
+                    ):
+                        continue
+                    last = self._last_activity.get(subscriber, 0.0)
+                    if now - last >= _HEARTBEAT_MIN_IDLE_SECONDS:
+                        try:
+                            subscriber.queue.put_nowait(_HEARTBEAT_EVENT)
+                            self._last_activity[subscriber] = now
+                        except asyncio.QueueFull:
+                            pass
+        except asyncio.CancelledError:
+            return
+
+
+def _get_heartbeat_wheel() -> _HeartbeatWheel:
+    loop = asyncio.get_running_loop()
+    wheel = _HEARTBEAT_WHEELS.get(loop)
+    if wheel is None:
+        wheel = _HeartbeatWheel(loop)
+        _HEARTBEAT_WHEELS[loop] = wheel
+    return wheel
 
 
 class ActiveRecordMixin(ImmutableFieldsMixin):
@@ -1245,6 +1330,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             id(subscriber),
         )
 
+        wheel: Optional[_HeartbeatWheel] = None
         try:
             if replay_existing:
                 include_created = (
@@ -1255,24 +1341,24 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                     for item in initial_items:
                         yield Event(type=EventType.CREATED, data=item)
 
-            heartbeat_interval = timedelta(seconds=15)
-            last_event_time = datetime.now(timezone.utc)
-            heartbeat_event = Event(type=EventType.HEARTBEAT, data=None)
-
-            while True:
-                try:
-                    event = await asyncio.wait_for(
-                        subscriber.receive(), timeout=heartbeat_interval.total_seconds()
-                    )
+            if isinstance(getattr(subscriber, "queue", None), asyncio.Queue):
+                wheel = _get_heartbeat_wheel()
+                wheel.register(subscriber)
+                while True:
+                    event = await subscriber.receive()
+                    wheel.mark_activity(subscriber)
                     yield event
-                except asyncio.TimeoutError:
-                    if (
-                        datetime.now(timezone.utc) - last_event_time
-                        >= heartbeat_interval
-                    ):
-                        yield heartbeat_event
-                        last_event_time = datetime.now(timezone.utc)
+            else:
+                while True:
+                    try:
+                        async with asyncio.timeout(_HEARTBEAT_INTERVAL_SECONDS):
+                            event = await subscriber.receive()
+                        yield event
+                    except TimeoutError:
+                        yield _HEARTBEAT_EVENT
         finally:
+            if wheel is not None:
+                wheel.unregister(subscriber)
             event_bus.unsubscribe(cls.__name__.lower(), subscriber)
 
     @classmethod

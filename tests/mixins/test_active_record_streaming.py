@@ -624,3 +624,103 @@ def test_copy_event_data_preserves_private_summary_counts():
     public_pool = WorkerPoolPublic.model_validate(copied_pool)
     assert public_pool.workers == 3
     assert public_pool.ready_workers == 2
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_wheel_delivers_heartbeats_and_cleans_up_task(monkeypatch):
+    import asyncio
+    from gpustack.mixins import active_record as ar
+    from gpustack.server.bus import Subscriber
+
+    monkeypatch.setattr(ar, "_HEARTBEAT_TICK_SECONDS", 0.01)
+    monkeypatch.setattr(ar, "_HEARTBEAT_BUCKETS", 2)
+    monkeypatch.setattr(ar, "_HEARTBEAT_MIN_IDLE_SECONDS", 0.015)
+
+    loop = asyncio.get_running_loop()
+    wheel = ar._HeartbeatWheel(loop)
+    sub = Subscriber(topic="test", source="unit")
+
+    wheel.register(sub)
+    assert wheel._task is not None and not wheel._task.done()
+    try:
+        ev = await asyncio.wait_for(sub.receive(), timeout=1.0)
+        assert ev.type == EventType.HEARTBEAT
+        assert ev.data is None
+    finally:
+        wheel.unregister(sub)
+        await asyncio.sleep(0)
+
+    assert wheel._task is None
+    assert not wheel._bucket_of
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_wheel_skips_non_empty_and_closed_subscribers(monkeypatch):
+    import asyncio
+    from gpustack.mixins import active_record as ar
+    from gpustack.server.bus import Subscriber
+
+    monkeypatch.setattr(ar, "_HEARTBEAT_TICK_SECONDS", 0.01)
+    monkeypatch.setattr(ar, "_HEARTBEAT_BUCKETS", 1)
+    monkeypatch.setattr(ar, "_HEARTBEAT_MIN_IDLE_SECONDS", 0.005)
+
+    loop = asyncio.get_running_loop()
+    wheel = ar._HeartbeatWheel(loop)
+    busy_sub = Subscriber(topic="test", source="busy")
+    closed_sub = Subscriber(topic="test", source="closed")
+    real_event = Event(type=EventType.CREATED, data={"id": 1})
+    busy_sub.queue.put_nowait(real_event)
+    closed_sub.close()
+
+    wheel.register(busy_sub)
+    wheel.register(closed_sub)
+    try:
+        await asyncio.sleep(0.04)
+        assert busy_sub.queue.qsize() == 1
+        assert await busy_sub.receive() is real_event
+        assert closed_sub.queue.empty()
+    finally:
+        wheel.unregister(busy_sub)
+        wheel.unregister(closed_sub)
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+async def test_tenant_streaming_honors_explicit_route_key_with_delete_tracking(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+    from gpustack.api.streaming import tenant_streaming
+    from gpustack.api.tenant import TenantContext
+    from gpustack.schemas.cache_services import CacheServiceInstance
+    from gpustack.schemas.principals import PrincipalType
+
+    captured = []
+
+    async def fake_subscribe(**kwargs):
+        captured.append(kwargs)
+        if False:
+            yield None
+
+    monkeypatch.setattr(CacheServiceInstance, "subscribe", fake_subscribe)
+
+    worker_ctx = TenantContext(
+        user=SimpleNamespace(id=10, kind=PrincipalType.SYSTEM, is_admin=False),
+        is_platform_admin=False,
+        current_principal_id=None,
+        org_role=None,
+        scoped_cluster_id=7,
+        scoped_cluster_owner_id=3,
+    )
+    _ = [
+        frame
+        async for frame in tenant_streaming(
+            CacheServiceInstance,
+            worker_ctx,
+            fields={"worker_id": 42},
+            visibility_filter=lambda _row: True,
+            send_delete_for_previously_delivered=True,
+            route_key=("worker_id", 42),
+        )
+    ]
+    assert captured[-1]["route_key"] == ("worker_id", 42)
