@@ -3,12 +3,11 @@ import datetime
 import logging
 from typing import Dict, List, Optional, Set
 
-from sqlalchemy import or_, update
+from sqlalchemy import inspect, or_, update
 from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import defer
 from sqlmodel import select
 
-from gpustack.mixins.active_record import _copy_event_data
 from gpustack.schemas.common import UTCDateTime
 from gpustack.schemas.workers import Worker
 from gpustack.server.cache import (
@@ -124,23 +123,25 @@ class _ReportsRejected(Exception):
     """
 
 
-def _snapshot_worker_for_cache(worker: Worker) -> Optional[Worker]:
-    """Return a detached copy of a full-column ``Worker`` with UTC-aware
-    timestamps matching ``UTCDateTime.process_result_value``."""
+def _detach_worker_for_cache(session, worker: Worker) -> Optional[Worker]:
+    """Detach a committed full-column ``Worker`` from ``session`` and normalize
+    naive ``UTCDateTime`` attributes to UTC without deep-copying its JSON status."""
     if worker.deleted_at is not None or not _WORKER_COLUMN_KEYS.issubset(
         worker.__dict__
     ):
         return None
-    cached = _copy_event_data(worker)
+    state = inspect(worker, raiseerr=False)
+    if state is not None and state.session is not None and hasattr(session, "expunge"):
+        session.expunge(worker)
     for col_name in _WORKER_UTC_DATETIME_COLUMNS:
-        value = getattr(cached, col_name, None)
+        value = worker.__dict__.get(col_name)
         if isinstance(value, datetime.datetime) and value.tzinfo is None:
-            setattr(cached, col_name, value.replace(tzinfo=datetime.timezone.utc))
-    return cached
+            worker.__dict__[col_name] = value.replace(tzinfo=datetime.timezone.utc)
+    return worker
 
 
 def _write_through_flushed_workers(
-    workers: List[Worker], commit_gens_before: Dict[int, int]
+    session, workers: List[Worker], commit_gens_before: Dict[int, int]
 ) -> None:
     """Populate ``WorkerService.get_by_id`` cache for rows just committed by the
     locked status flush, skipping any row touched by another local commit."""
@@ -152,7 +153,7 @@ def _write_through_flushed_workers(
     for worker in workers:
         if get_worker_commit_gen(worker.id) != commit_gens_before.get(worker.id, 0) + 1:
             continue
-        cached = _snapshot_worker_for_cache(worker)
+        cached = _detach_worker_for_cache(session, worker)
         if cached is not None:
             set_cache_by_key_sync(
                 WorkerService.get_by_id, worker.id, value=cached, ttl=ttl
@@ -209,7 +210,7 @@ async def _write_worker_status(reports: Dict[int, dict]) -> None:
                 # out of the logs.
                 e.hide_parameters = True
             raise _ReportsRejected(str(e)) from e
-        _write_through_flushed_workers(workers, commit_gens_before)
+        _write_through_flushed_workers(session, workers, commit_gens_before)
 
 
 async def _retry_heartbeats(reports: Dict[int, dict]) -> None:
