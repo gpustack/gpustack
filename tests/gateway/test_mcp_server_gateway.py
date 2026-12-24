@@ -16,6 +16,9 @@ from gpustack.gateway.ext_auth import (
 from gpustack.gateway.utils import (
     _is_higress_annotation,
     generate_mcp_server_ingress,
+    mcp_server_hub_ingress_name,
+    mcp_server_hub_ingress_names_for_plugins,
+    mcp_server_ingress_prefix,
     mcp_server_ingress_names_for_plugins,
     mcp_server_public_path,
     mcp_server_registry,
@@ -213,6 +216,21 @@ def test_the_provider_route_gate_covers_the_mcp_family():
     spec = mcp_provider_plugin(_cfg(), [])
 
     assert spec.defaultConfig["route_match_regexes"] == [r"^default/mcp\-server\-"]
+
+
+def test_the_hub_route_name_is_covered_by_the_provider_gate():
+    """The hub has to fall inside the mcp-provider gate, or a hub
+    ``tools/call`` the router rewrites to a provider route would skip the
+    credential injection and the tool policy."""
+    import re
+
+    spec = mcp_provider_plugin(_cfg(), [])
+    name = mcp_server_hub_ingress_name()
+    route_name = mcp_server_hub_ingress_names_for_plugins("default", "higress-system")
+
+    assert name.startswith(mcp_server_ingress_prefix)
+    assert route_name == "default/mcp-server-hub-mcp"
+    assert re.match(spec.defaultConfig["route_match_regexes"][0], route_name)
 
 
 def test_a_server_with_no_credential_renders_an_explicit_none_auth():

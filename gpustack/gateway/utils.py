@@ -1202,6 +1202,29 @@ def mcp_server_ingress_name(server_id: int) -> str:
     return f"{mcp_server_ingress_prefix}{server_id}"
 
 
+mcp_server_hub_ingress_prefix = "mcp-server-hub-"
+
+
+def mcp_server_hub_ingress_name() -> str:
+    """The ingress name of the hub ``/mcp`` route.
+
+    The ``mcp-server-`` prefix is a naming contract with the gateway plugins:
+    ``gpustack-mcp-provider`` gates its route match on it, and the hub has to
+    fall inside the gate so the provider can inject the upstream credential
+    and enforce tool policy on a hub ``tools/call`` the router rewrites to a
+    provider route.
+    """
+    return f"{mcp_server_hub_ingress_prefix}mcp"
+
+
+def mcp_server_hub_ingress_names_for_plugins(
+    resource_namespace: str, gateway_namespace: str
+) -> str:
+    """The hub ingress name as a WasmPlugin match rule stores it."""
+    prefix = "" if resource_namespace == gateway_namespace else f"{resource_namespace}/"
+    return f"{prefix}{mcp_server_hub_ingress_name()}"
+
+
 def mcp_server_ingress_names_for_plugins(
     server_id: int, resource_namespace: str, gateway_namespace: str
 ) -> str:
