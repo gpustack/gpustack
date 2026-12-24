@@ -84,6 +84,11 @@ def test_get_4xx_5xx_fallback_value_default():
     # routes of the video category carry such pins, and re-entering would
     # only miss the pin again.
     assert "pin_miss" in rejection_values
+    # ai-proxy's model deny is final as well: the name the request carried is
+    # not one the delivered entry declares, and re-entering would only
+    # re-select and be denied again. Listed before the plugin that emits it is
+    # pinned, so the predicate already excludes it when that plugin ships.
+    assert "model_denied" in rejection_values
     for p in not_lb["not_matcher"]["or_matcher"]["predicate"]:
         typed = p["single_predicate"]["input"]["typed_config"]
         assert typed == {
