@@ -35,7 +35,7 @@ translation_status: translated
 ```bash
 docker pull gpustack/gpustack:latest  # or: docker pull gpustack/gpustack:vx.y.z
 
-docker stop --time 60 gpustack
+docker stop -t 60 gpustack
 docker rm gpustack
 
 docker run -d --name gpustack \
@@ -72,4 +72,4 @@ sudo docker compose -f docker-compose.server.yaml up -d
 
 !!! note
 
-    Для развёртываний с Docker Compose задайте `stop_grace_period: 60s` для сервиса сервера GPUStack, чтобы встроенные сервисы успевали корректно завершить работу. Для более крупных развёртываний с тяжёлыми контрольными точками встроенной PostgreSQL может потребоваться большее время ожидания (как для `stop_grace_period`, так и для `docker stop --time`).
+    В поставляемом `docker-compose.server.yaml` для сервиса сервера GPUStack задано `stop_grace_period: 60s`, чтобы встроенные сервисы успевали корректно завершить работу; в собственных файлах Docker Compose также следует задать `stop_grace_period: 60s`. Для более крупных развёртываний с тяжёлыми контрольными точками встроенной PostgreSQL может потребоваться большее время ожидания (как для `stop_grace_period`, так и для `docker stop -t`).

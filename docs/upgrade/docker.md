@@ -31,7 +31,7 @@ Upgrade the **server** first, then upgrade the **workers**. The server is upgrad
 ```bash
 docker pull gpustack/gpustack:latest  # or: docker pull gpustack/gpustack:vx.y.z
 
-docker stop --time 60 gpustack
+docker stop -t 60 gpustack
 docker rm gpustack
 
 docker run -d --name gpustack \
@@ -68,4 +68,4 @@ sudo docker compose -f docker-compose.server.yaml up -d
 
 !!! note
 
-    For Docker Compose deployments, configure `stop_grace_period: 60s` on the GPUStack server service so embedded services have enough time to shut down cleanly. Larger deployments with heavier embedded PostgreSQL checkpoints may require a higher grace period (for both `stop_grace_period` and `docker stop --time`).
+    The bundled `docker-compose.server.yaml` configures `stop_grace_period: 60s` on the GPUStack server service so embedded services have enough time to shut down cleanly; custom Docker Compose files should set `stop_grace_period: 60s` as well. Larger deployments with heavier embedded PostgreSQL checkpoints may require a higher grace period (for both `stop_grace_period` and `docker stop -t`).

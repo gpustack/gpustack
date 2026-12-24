@@ -3,6 +3,7 @@ services:
     image: ${IMAGE_REGISTRY:-docker.io}/${IMAGE_NAMESPACE:-gpustack}/gpustack:${GPUSTACK_TAG:-latest}
     container_name: gpustack-server
     restart: unless-stopped
+    stop_grace_period: 60s
     volumes:
       - gpustack-data:/var/lib/gpustack
     ports:
