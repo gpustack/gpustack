@@ -608,15 +608,17 @@ def provider_proxy_plugin_spec(
         }
         # The entry is selected by the cluster the request is delivered to, so
         # its mapping is what decides the name that reaches the provider: every
-        # model GPUStack declares for this provider maps to itself. Assigned
-        # after the config dump so a provider config carrying the plugin's own
-        # key cannot override it.
+        # model GPUStack declares for this provider maps to itself. The key is
+        # dropped from the config dump first, so a provider config carrying the
+        # plugin's own key can neither override the generated mapping nor
+        # survive on a provider that declares nothing.
         #
         # A passthrough entry (``protocol: original``) is left alone: the
         # plugin routes such a request on the provider's own protocol, and an
         # entry claiming a gate whose effect nobody has verified there would
         # misdescribe what the gateway does.
         if default_config_data.get("protocol") != "original":
+            default_config_data.pop("modelMapping", None)
             model_mapping = ai_proxy_provider_model_mapping(
                 [model.name for model in provider.models or []]
             )
@@ -1700,11 +1702,32 @@ _ai_proxy_anthropic_capabilities: Dict[str, str] = {
 
 # The wildcard key of an ai-proxy ``modelMapping``, and the two shapes the
 # plugin reads a key as besides an exact name: a ``k*`` prefix and a ``~``
-# regex. A generated mapping must never carry the latter two, because a
-# replacement under either can manufacture a value the entry never declared.
+# regex. A raw name of either shape must never be written as a key, because
+# the plugin would then apply it as a rule over every other inbound name.
 ai_proxy_model_mapping_wildcard = "*"
 _ai_proxy_model_mapping_prefix_suffix = "*"
 _ai_proxy_model_mapping_regex_prefix = "~"
+
+
+def _ai_proxy_exact_regex_key(name: str) -> str:
+    """An ai-proxy regex key that matches ``name`` and nothing else.
+
+    The plugin strips the leading ``~`` and compiles the rest as a Go regex,
+    so the name is escaped and anchored. Without the anchors a metacharacter
+    in the name would widen the rule to other inbound names, and without the
+    escaping the name could fail to compile at all.
+    """
+    return f"{_ai_proxy_model_mapping_regex_prefix}^{re.escape(name)}$"
+
+
+def _ai_proxy_regex_replacement(name: str) -> str:
+    """The value of an exact regex entry, escaped for the plugin's template.
+
+    The plugin returns ``re.ReplaceAllString(model, value)``, which expands
+    ``$`` references in the value, so a literal ``$`` has to be doubled or the
+    mapped name would lose whatever followed it.
+    """
+    return name.replace("$", "$$")
 
 
 def _ai_proxy_identity_model_mapping(
@@ -1712,27 +1735,38 @@ def _ai_proxy_identity_model_mapping(
 ) -> Dict[str, str]:
     """Identity entries -- ``name -> name`` -- for the names an upstream serves.
 
-    Only names the plugin reads as an exact key survive: a name ending in
-    ``*`` or starting with ``~`` would also act as a prefix or regex rule for
-    every other name, and the wildcard slot belongs to the backstop a caller
-    may add. Such a name is dropped with a warning; it then finds no entry of
-    its own, exactly like a name the upstream never declared.
+    A name the plugin would read as a rule rather than as a name -- one ending
+    in ``*`` or starting with ``~`` -- cannot be an exact key without acting on
+    every other inbound name too, so it is rendered as an anchored, escaped
+    regex that matches the name and nothing else. Dropping it instead would
+    let a name the upstream does serve fall through to whatever the caller put
+    in the wildcard slot.
+
+    The literal ``*`` is the mapping's own wildcard slot and has no exact
+    form; it is dropped, and then finds no entry of its own exactly like a
+    name the upstream never declared.
     """
     mapping: Dict[str, str] = {}
     for name in names:
         if not name:
             continue
-        if (
-            name == ai_proxy_model_mapping_wildcard
-            or name.endswith(_ai_proxy_model_mapping_prefix_suffix)
-            or name.startswith(_ai_proxy_model_mapping_regex_prefix)
+        if name == ai_proxy_model_mapping_wildcard:
+            logger.warning(
+                "Model name %r is the ai-proxy modelMapping wildcard key and "
+                "cannot be an entry of its own; it gets no mapping.",
+                name,
+            )
+            continue
+        if name.endswith(_ai_proxy_model_mapping_prefix_suffix) or name.startswith(
+            _ai_proxy_model_mapping_regex_prefix
         ):
             logger.warning(
                 "Model name %r cannot be an exact ai-proxy modelMapping key "
-                "(the plugin reads it as a wildcard, prefix or regex rule); "
-                "it gets no entry of its own.",
+                "(the plugin reads it as a prefix or regex rule); it is "
+                "rendered as an anchored regex matching only that name.",
                 name,
             )
+            mapping[_ai_proxy_exact_regex_key(name)] = _ai_proxy_regex_replacement(name)
             continue
         mapping[name] = name
     return mapping

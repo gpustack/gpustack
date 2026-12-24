@@ -1,3 +1,4 @@
+import re
 from typing import Any, Dict, List, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -738,23 +739,55 @@ def test_a_provider_without_declared_models_maps_nothing():
     assert ai_proxy_provider_model_mapping([]) == {}
 
 
-@pytest.mark.parametrize(
-    "names",
-    [
-        ["qwen3", "qwen*"],
-        ["qwen3", "~qwen.*"],
-        ["qwen3", "*"],
-        ["qwen3", ""],
-    ],
-)
-def test_no_prefix_or_regex_entry_is_ever_rendered(names):
-    # The plugin reads a key ending in ``*`` as a prefix rule and one starting
-    # with ``~`` as a regex, and a replacement under either can manufacture a
-    # name the entry never declared.
-    deployment = ai_proxy_deployment_model_mapping("qwen3", names)
-    assert set(deployment) - {"*"} == {"qwen3"}
-    # A dropped name still takes the backstop rather than vanishing.
-    assert deployment["*"] == "qwen3"
+def _plugin_answers(key: str, name: str) -> bool:
+    """Whether ai-proxy's lookup would answer ``key`` for the inbound ``name``.
 
-    provider = ai_proxy_provider_model_mapping(names)
-    assert provider == {"qwen3": "qwen3"}
+    Mirrors the plugin: exact first, then a ``k*`` prefix, then a ``~`` regex,
+    then the ``*`` wildcard.
+    """
+    if key == name or key == "*":
+        return True
+    if key.endswith("*") and name.startswith(key[:-1]):
+        return True
+    return key.startswith("~") and re.search(key[1:], name) is not None
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["qwen3", "qwen*", "~qwen.*", "a$b", "base:adapt*"],
+)
+def test_a_declared_name_maps_to_itself_and_to_nothing_else(name):
+    # A raw key of a shape the plugin reads as a rule would answer for every
+    # other inbound name too, so such a name is rendered as an anchored,
+    # escaped regex -- and it still reaches the upstream unchanged.
+    for mapping in (
+        ai_proxy_deployment_model_mapping("qwen3", [name]),
+        ai_proxy_provider_model_mapping([name]),
+    ):
+        keys = [k for k in mapping if k != "*"]
+        assert keys, name
+        for other in ("qwenX", "qwen3", "~qwen", "aXb", "base:adapter"):
+            if other != name:
+                assert not any(_plugin_answers(k, other) for k in keys), (name, other)
+        assert any(_plugin_answers(k, name) for k in keys)
+        # ``$`` is doubled in a regex entry because the plugin expands the
+        # value as a replacement template; an exact entry returns it verbatim.
+        assert mapping[[k for k in keys if _plugin_answers(k, name)][0]] == (
+            name.replace("$", "$$") if keys[0].startswith("~") else name
+        )
+
+
+def test_the_wildcard_name_gets_no_entry_of_its_own():
+    # ``*`` is the mapping's own backstop slot, so it cannot be an exact name;
+    # an inbound ``*`` therefore takes whatever the caller put in that slot.
+    deployment = ai_proxy_deployment_model_mapping("qwen3", ["*", "qwen3"])
+
+    assert deployment == {"qwen3": "qwen3", "*": "qwen3"}
+    assert ai_proxy_provider_model_mapping(["*"]) == {}
+
+
+def test_an_empty_name_is_skipped():
+    assert ai_proxy_deployment_model_mapping("qwen3", ["", "qwen3"]) == {
+        "qwen3": "qwen3",
+        "*": "qwen3",
+    }
