@@ -18,6 +18,16 @@ from gpustack.utils.version import version_in_range
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on", "t", "y"})
 _FALSY_VALUES = frozenset({"0", "false", "no", "off", "f", "n"})
 
+GGUF_GPU_LAYER_ALIASES = (
+    "ngl",
+    "gpu-layers",
+    "gpu_layers",
+    "n-gpu-layers",
+    "n_gpu_layers",
+    "n-gpu_layers",
+    "n_gpu-layers",
+)
+
 REDACTED = "***"
 
 # Flags whose value is a credential GPUStack injects itself, rather than
@@ -127,7 +137,7 @@ def find_parameter(
 
 
 def find_last_parameter(
-    parameters: List[str], param_names: List[str], *, tokenized: bool = False
+    parameters: List[str], param_names: Sequence[str], *, tokenized: bool = False
 ) -> Optional[str]:
     """
     Return the value of the *last* parameter whose key is in ``param_names`` --
