@@ -11,6 +11,8 @@ body:
         **This issue will be public.** Check the entire file and any screenshots before posting.
         Remove credentials, private model names, internal addresses and local paths.
         Use public model repositories. Do not include logs or private prompts.
+        The AI reviewer receives launch details and filtered excerpts of **Validation Results**
+        and **Additional Notes**. It cannot see screenshots. Include key measurements in text.
   - type: textarea
     id: submission
     attributes:
@@ -47,7 +49,7 @@ body:
     id: validation
     attributes:
       label: Validation Results
-      description: What did you test? Include workload, throughput and latency or a screenshot if available.
+      description: Describe your workload and include baseline and tuned throughput or latency if available.
   - type: textarea
     id: notes
     attributes:
@@ -72,7 +74,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        After validation, a draft pull request opens automatically for review.
-        If validation fails, edit this issue to retry. Each issue gets one draft.
+        The bot checks for duplicates and uses AI to compare launch settings.
+        It may open a draft pull request, ask for details or defer to a maintainer.
+        Edit the original issue to retry before a draft opens. Each issue gets one draft.
         If the draft is closed without merging, submit revisions in a new issue.
         Accepted recipes ship in a future recipe update.
