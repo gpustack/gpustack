@@ -1759,3 +1759,26 @@ def test_a_provider_without_declared_models_carries_no_mapping():
     (config,) = provider_proxy_plugin_spec(_model_provider())[0]
 
     assert "modelMapping" not in config
+
+
+def test_a_stale_mapping_in_the_config_cannot_survive_a_provider_without_models():
+    # The generated key is the entry's own, so a mapping left in the provider
+    # config must not ride through when there is nothing to generate.
+    provider = _model_provider()
+    provider.config = OpenAIConfig(
+        type=ModelProviderTypeEnum.OPENAI,
+        modelMapping={"*": "gpt-4o"},
+    )
+
+    (config,) = provider_proxy_plugin_spec(provider)[0]
+
+    assert "modelMapping" not in config
+
+
+def test_a_declared_name_the_plugin_would_read_as_a_rule_still_maps_to_itself():
+    (config,) = provider_proxy_plugin_spec(_model_provider("gpt-4o", "gpt-4*"))[0]
+
+    assert config["modelMapping"] == {
+        "gpt-4o": "gpt-4o",
+        "~^gpt\\-4\\*$": "gpt-4*",
+    }
