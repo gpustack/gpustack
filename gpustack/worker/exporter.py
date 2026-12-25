@@ -29,6 +29,7 @@ from gpustack.utils.hardware_metrics import (
     is_gpu_partition,
     verified_gpu_devices,
 )
+from gpustack.utils.watch_metrics import register_watch_rotation_metrics
 from gpustack.worker.collector import WorkerStatusCollector
 from gpustack.worker.runtime_metrics_aggregator import runtime_metrics_values
 import uvicorn
@@ -855,6 +856,7 @@ class MetricExporter(Collector):
             return
         raw_registry.register(RawCollector(cache=self._cache))
         unified_registry.register(self)
+        register_watch_rotation_metrics(unified_registry)
         self._collectors_registered = True
 
     def start(self):

@@ -83,6 +83,17 @@ PROXY_UPSTREAM_IDLE_TIMEOUT = int(
     os.getenv("GPUSTACK_PROXY_UPSTREAM_IDLE_TIMEOUT_SECONDS", 3)
 )
 
+# How long a worker keeps one watch/SSE stream open before replacing it with a
+# fresh connection. A gateway that rebuilds its Wasm plugins can only reclaim
+# the memory an old stream still holds once that stream closes, so long-lived
+# watch streams rotate: a replacement is opened, its replay is buffered, then
+# the old stream is closed. The replacement waits for the same max age before
+# rotating again. 0 disables rotation. Read whenever a watch starts, so a
+# change applies on the next reconnect.
+WATCH_STREAM_MAX_AGE_SECONDS = int(
+    os.getenv("GPUSTACK_WATCH_STREAM_MAX_AGE_SECONDS", 1800)
+)  # in seconds
+
 # HTTP client TCP connector configuration
 TCP_CONNECTOR_LIMIT = int(os.getenv("GPUSTACK_TCP_CONNECTOR_LIMIT", 1000))
 
