@@ -277,7 +277,16 @@ def delete_path(
     elif os.path.isdir(path):
         for item in os.scandir(path):
             delete_path(item.path, allowed_base_dir=allowed_base_dir)
-        shutil.rmtree(path)
+        if resolved_bases is not None:
+            try:
+                os.rmdir(path)
+            except OSError:
+                logger.warning(
+                    "Directory %s not removed because preserved entries remain",
+                    path,
+                )
+        else:
+            shutil.rmtree(path)
 
 
 def getsize(path: str) -> int:

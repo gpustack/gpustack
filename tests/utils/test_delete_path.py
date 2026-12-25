@@ -115,3 +115,24 @@ def test_delete_path_supports_multiple_bases_without_unlinking_base_symlink(tmp_
     delete_path(str(hf_link / "escape.bin"), allowed_base_dir=allowed)
     assert not escaping_link.is_symlink()
     assert outside_file.exists()
+
+
+def test_delete_path_preserves_protected_entries_inside_deleted_dir(tmp_path):
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    volume_hf = tmp_path / "volume_hf"
+    volume_hf.mkdir()
+    parent_dir = cache_dir / "nested"
+    parent_dir.mkdir()
+    removable = parent_dir / "temp.bin"
+    removable.write_bytes(b"tmp")
+    protected_link = parent_dir / "hf_mount"
+    protected_link.symlink_to(volume_hf)
+
+    allowed = [str(cache_dir), str(volume_hf)]
+    delete_path(str(parent_dir), allowed_base_dir=allowed)
+
+    assert not removable.exists()
+    assert protected_link.is_symlink()
+    assert parent_dir.exists()
+    assert volume_hf.exists()
