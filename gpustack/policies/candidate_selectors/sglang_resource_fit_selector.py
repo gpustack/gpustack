@@ -1,5 +1,5 @@
 import logging
-from collections import Counter, defaultdict
+from collections import defaultdict
 from dataclasses import replace
 from typing import Dict, List, Optional, Tuple
 
@@ -1076,53 +1076,89 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
         workers_by_gpu_type = group_workers_by_gpu_type(workers)
         for gpu_type, workers_of_type in workers_by_gpu_type.items():
-            # A worker joins with all of its GPUs, so one GPU below the ratio rules
-            # out that worker, but no other.
-            usable_workers = [
-                worker
-                for worker in workers_of_type
-                if self._all_gpus_meet_ratio(worker, gpu_type)
-            ]
-            gpu_group = group_worker_gpu_by_memory(
-                usable_workers,
-                ram_claim=self._ram_claim,
-                gpu_type=gpu_type,
-                resource_view=self._resource_view,
-            )
-
-            workers_candidates = []
-            may_mix_groups = False
-            for gpu_list in gpu_group:
-                if len(gpu_list) <= 1:
-                    continue
-                worker_gpu_cnt = Counter(gpu_info.worker_id for gpu_info in gpu_list)
-                if len(set(worker_gpu_cnt.values())) == 1:
-                    may_mix_groups = True
-
-                # SGLang refuses to start when free VRAM differs too much between
-                # GPUs, so look for workers whose GPUs are all in one group first.
-                balanced_workers = [
-                    worker
-                    for worker in usable_workers
-                    if worker_gpu_cnt.get(worker.id) == len(worker.status.gpu_devices)
-                ]
-                workers_candidates = self.auto_select_multi_worker_multi_gpu_candidates(
-                    balanced_workers, gpu_type
-                )
-                if workers_candidates:
-                    # Groups are in ascending order of VRAM, so this is the smallest
-                    # one that fits.
-                    break
-
-            # Mixing groups is a last resort, and only when some group has the same
-            # number of GPUs from each of its workers.
-            if not workers_candidates and may_mix_groups:
-                workers_candidates = self.auto_select_multi_worker_multi_gpu_candidates(
+            candidates.extend(
+                self.auto_select_multi_worker_multi_gpu_candidates(
                     workers_of_type, gpu_type
                 )
-            candidates.extend(workers_candidates)
+            )
 
         return candidates
+
+    def _requires_similar_vram(self, gpus_per_worker: int) -> bool:
+        """Whether SGLang refuses to start on workers with different free VRAM.
+
+        With tensor parallelism, every GPU of all pipeline stages needs at least 90%
+        of the free VRAM of any other.
+        """
+        check = (self._model.env or {}).get("SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK")
+        if str(check).lower() in ("false", "0", "no", "n"):
+            return False
+        layout = placement_parallelism(
+            self._model, self._backend_family, [gpus_per_worker] * 2
+        )
+        return layout.tp > 1
+
+    def _similar_worker_sets(
+        self, workers: List[Worker], gpu_type: Optional[str]
+    ) -> List[List[Worker]]:
+        """The largest sets of workers with similar allocatable VRAM on all GPUs.
+
+        Sets are in ascending order of VRAM and may overlap: a worker can be similar
+        to two others that are not similar to each other.
+        """
+        vram_ranges = []
+        for worker in workers:
+            allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
+            vram = [
+                allocatable.vram.get(gpu.index, 0) for gpu in worker.status.gpu_devices
+            ]
+            vram_ranges.append((min(vram), max(vram)))
+
+        similar_sets: List[List[int]] = []
+        for floor in sorted({lowest for lowest, _ in vram_ranges}):
+            members = [
+                position
+                for position, (lowest, highest) in enumerate(vram_ranges)
+                if lowest >= floor and highest * 0.9 <= floor
+            ]
+            if members and not (
+                similar_sets and set(members).issubset(similar_sets[-1])
+            ):
+                similar_sets.append(members)
+        return [[workers[position] for position in members] for members in similar_sets]
+
+    @staticmethod
+    def _split_by_gpu_count(workers: List[Worker]) -> List[List[Worker]]:
+        """Split workers by their number of GPUs, the highest number first."""
+        by_count = defaultdict(list)
+        for worker in workers:
+            by_count[len(worker.status.gpu_devices)].append(worker)
+        return [by_count[count] for count in sorted(by_count, reverse=True)]
+
+    def _worker_pools(
+        self, workers: List[Worker], gpu_type: Optional[str]
+    ) -> List[List[Worker]]:
+        """Workers with the same number of GPUs that can run one model together.
+
+        Args:
+            workers: Workers that can each join a placement.
+            gpu_type: The GPU type being placed.
+
+        Returns:
+            The pools in the order to try them. Those with similar VRAM come first,
+            the smallest VRAM before the others, so that no more is taken than needed.
+        """
+        pools = [
+            pool
+            for members in self._similar_worker_sets(workers, gpu_type)
+            for pool in self._split_by_gpu_count(members)
+        ]
+        pools.extend(
+            pool
+            for pool in self._split_by_gpu_count(workers)
+            if not self._requires_similar_vram(len(pool[0].status.gpu_devices))
+        )
+        return pools
 
     def _worker_gpu_budget(self, worker: Worker, gpu_type: Optional[str]) -> int:
         """The VRAM SGLang can use on each GPU when it takes the whole worker."""
@@ -1173,60 +1209,93 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self, workers: List[Worker], gpu_type: Optional[str] = None
     ) -> List[ModelInstanceScheduleCandidate]:
         """Auto select multi worker multi GPU candidates for SGLang."""
-        candidates = []
-
-        if not workers or len(workers) < 2:
-            return candidates
-
-        sort_workers_by_gpu_count(workers)
-
-        workers_by_gpu_count_dict = defaultdict(list)
+        # A worker joins with all of its GPUs, so only equal GPU counts combine.
+        workers_by_gpu_count = defaultdict(list)
         for worker in workers:
-            if not worker.status or not worker.status.gpu_devices:
-                continue
-
-            workers_by_gpu_count_dict[len(worker.status.gpu_devices)].append(worker)
+            if worker.status and worker.status.gpu_devices:
+                workers_by_gpu_count[len(worker.status.gpu_devices)].append(worker)
+        workers_by_gpu_count = {
+            gpu_count: group
+            for gpu_count, group in workers_by_gpu_count.items()
+            if len(group) > 1 and self._can_span_workers(gpu_count)
+        }
+        usable_workers = self._workers_by_gpu_budget(
+            [worker for group in workers_by_gpu_count.values() for worker in group],
+            gpu_type,
+        )
 
         # Store the optimal combination info to show
         workers_combination: List[Worker] = []
         largest_vram = 0
-        unusable_count = 0
-        device_count_per_worker = 0
-
-        # Loop through worker groups with the same number of GPUs.
-        for gpu_count, worker_group in workers_by_gpu_count_dict.items():
-            if len(worker_group) < 2 or not self._can_span_workers(gpu_count):
-                continue
-
-            selected_workers: List[Worker] = []
-            gpu_sum = 0
-            usable_workers = self._workers_by_gpu_budget(worker_group, gpu_type)
-            for worker in usable_workers:
-                selected_workers.append(worker)
-                gpu_sum += gpu_count
-                vram_sum = gpu_sum * self._worker_gpu_budget(worker, gpu_type)
+        for pool in self._worker_pools(usable_workers, gpu_type):
+            for size, vram_sum in self._combination_sizes(pool, gpu_type):
                 if vram_sum > largest_vram:
-                    workers_combination = list(selected_workers)
+                    workers_combination = pool[:size]
                     largest_vram = vram_sum
-                    unusable_count = len(worker_group) - len(usable_workers)
-                    device_count_per_worker = gpu_count
-
-                if len(selected_workers) < 2 or gpu_sum < self._gpu_count:
+                if not self._is_full_combination(pool, size):
                     continue
-                if self._gpu_count and gpu_sum > self._gpu_count:
-                    break
+                if vram_sum < self._vram_claim:
+                    continue
+                candidate = _create_candidate(
+                    self._model,
+                    pool[:size],
+                    self._mem_fraction_static_by_gpu_type.get(gpu_type),
+                    offloaded_ram=self._offloaded_ram,
+                )
+                if self._fits_parallelism(candidate):
+                    return [candidate]
 
-                if vram_sum >= self._vram_claim:
-                    candidate = _create_candidate(
-                        self._model,
-                        selected_workers,
-                        self._mem_fraction_static_by_gpu_type.get(gpu_type),
-                        offloaded_ram=self._offloaded_ram,
-                    )
-                    if self._fits_parallelism(candidate):
-                        return [candidate]
+        self._report_no_worker_combination(
+            workers_by_gpu_count,
+            usable_workers,
+            workers_combination,
+            largest_vram,
+            gpu_type,
+        )
+        return []
 
-        # Nothing can be return, construct scheduling message
+    def _combination_sizes(
+        self, pool: List[Worker], gpu_type: Optional[str]
+    ) -> List[Tuple[int, int]]:
+        """How many workers of the pool to take, and the VRAM they provide together.
+
+        Args:
+            pool: Workers with the same number of GPUs, those with most VRAM first.
+            gpu_type: The GPU type being placed.
+        """
+        gpu_count = len(pool[0].status.gpu_devices)
+        return [
+            (size, size * gpu_count * self._worker_gpu_budget(worker, gpu_type))
+            for size, worker in enumerate(pool, start=1)
+            if not self._gpu_count or size * gpu_count <= self._gpu_count
+        ]
+
+    def _is_full_combination(self, pool: List[Worker], size: int) -> bool:
+        """Whether that many workers of the pool have all GPUs a replica needs."""
+        gpu_count = len(pool[0].status.gpu_devices)
+        return size > 1 and size * gpu_count >= self._gpu_count
+
+    def _report_no_worker_combination(
+        self,
+        workers_by_gpu_count: Dict[int, List[Worker]],
+        usable_workers: List[Worker],
+        workers_combination: List[Worker],
+        largest_vram: int,
+        gpu_type: Optional[str],
+    ) -> None:
+        """Explain why no workers were combined.
+
+        Args:
+            workers_by_gpu_count: The workers considered, by their number of GPUs.
+            usable_workers: Those that can join a placement, with most VRAM first.
+            workers_combination: The combination with most VRAM, if any.
+            largest_vram: The VRAM that combination provides.
+            gpu_type: The GPU type being placed.
+        """
+        if not usable_workers:
+            # The single-worker messages tell what is wrong with the GPUs.
+            return
+
         event_message = ListMessageBuilder([])
         if workers_combination:
             worker_names = [worker.name for worker in workers_combination]
@@ -1237,9 +1306,27 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 else str(worker_names)
             )
             message = f"The optimal combination {worker_names_msg} provides {byte_to_gib(largest_vram)} GiB of allocatable VRAM."
+            gpu_count = len(workers_combination[0].status.gpu_devices)
+            unusable_count = len(workers_by_gpu_count[gpu_count]) - sum(
+                len(worker.status.gpu_devices) == gpu_count for worker in usable_workers
+            )
             if unusable_count > 0:
-                message += f" There are {unusable_count} {'workers' if unusable_count > 1 else 'worker'} that can provide {device_count_per_worker} {'GPUs' if device_count_per_worker > 1 else 'GPU'}, as the workers in the combination, but some GPUs among them fail to meet requirements."
+                message += f" There are {unusable_count} {'workers' if unusable_count > 1 else 'worker'} that can provide {gpu_count} {'GPUs' if gpu_count > 1 else 'GPU'}, as the workers in the combination, but some GPUs among them fail to meet requirements."
             event_message.append(message)
+
+        dissimilar_vram = max(
+            (
+                vram_sum
+                for pool in self._split_by_gpu_count(usable_workers)
+                for size, vram_sum in self._combination_sizes(pool, gpu_type)
+                if self._is_full_combination(pool, size)
+            ),
+            default=0,
+        )
+        if largest_vram < self._vram_claim <= dissimilar_vram:
+            event_message.append(
+                f"Workers with different allocatable VRAM could provide {byte_to_gib(dissimilar_vram)} GiB together, but SGLang needs GPUs with similar allocatable VRAM."
+            )
 
         event_message.append(
             "Cannot find a suitable worker combination to run the model in distributed mode. "
@@ -1250,8 +1337,6 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             EVENT_ACTION_AUTO_MULTI_WORKER_MULTI_GPU,
             str(event_message),
         )
-
-        return []
 
 
 def _create_candidate(

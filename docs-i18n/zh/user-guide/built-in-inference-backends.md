@@ -115,6 +115,7 @@ vLLM 支持的完整参数列表参见[此处](https://docs.vllm.ai/en/stable/cl
 - `--tp-size`：张量并行大小。未显式提供时，GPUStack 根据所选 GPU 推导并设置此参数。
 - `--pp-size`：流水线并行大小。多节点部署中，GPUStack 根据模型和集群配置确定 `--tp-size` 与 `--pp-size` 的组合。
 - 多节点参数：`--nnodes`、`--node-rank`、`--dist-init-addr`。启用分布式推理时，GPUStack 注入这些参数以初始化多节点通信。
+- GPU 显存均衡：使用张量并行时，只要任意一张 GPU 的空闲显存低于其他 GPU 的 90%，SGLang 就会拒绝启动，跨 Worker 时也是如此。只有关闭该检查后，自动调度才会组合这样的 Worker。如需关闭，请设置模型环境变量 `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=false`。
 
 更多详情参见 [SGLang 文档](https://docs.sglang.ai/index.html)。
 

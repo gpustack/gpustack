@@ -116,6 +116,7 @@ Gerektiğinde GPUStack, geniş bağlamlı modeller için çeşitli parametreleri
 - `--tp-size`: Tensör paralel boyutu. Açıkça sağlanmadığında, GPUStack bu parametreyi seçilen GPU'lara göre çıkarır ve ayarlar.
 - `--pp-size`: Boru hattı paralel boyutu. Çok düğümlü dağıtımlarda GPUStack, modele ve küme yapılandırmasına göre `--tp-size` ve `--pp-size` kombinasyonunu belirler.
 - Çok düğümlü bağımsız değişkenler: `--nnodes`, `--node-rank`, `--dist-init-addr`. Dağıtılmış çıkarım etkinleştirildiğinde GPUStack, çok düğümlü iletişimi başlatmak için bu bağımsız değişkenleri enjekte eder.
+- GPU bellek dengesi: Tensör paralelliğinde, herhangi bir GPU'nun boş VRAM'i bir diğerininkinin %90'ının altındaysa SGLang başlamayı reddeder; bu, farklı Worker'lar için de geçerlidir. Otomatik zamanlama bu tür Worker'ları yalnızca bu denetim kapalıyken birleştirir. Kapatmak için modelin `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=false` ortam değişkenini ayarlayın.
 
 Daha fazla ayrıntı için lütfen [SGLang belgelerine](https://docs.sglang.ai/index.html) bakın.
 
