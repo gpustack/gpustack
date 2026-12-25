@@ -53,6 +53,7 @@ from gpustack.schemas.models import (
     BackendEnum,
     DisaggregationSpec,
     GatherSpec,
+    GPUSelector,
     Model,
     ModelInstance,
     ModelInstanceStateEnum,
@@ -1234,6 +1235,54 @@ async def test_f_a_role_wider_than_one_machine_spans_several(config):
     assert prefill_cards == list(range(8))
     assert decode_cards == list(range(8))
     assert prefill_host != decode_host
+
+
+@pytest.mark.asyncio
+async def test_f_manual_sglang_decode_replicas_take_disjoint_worker_pairs(config):
+    decode_workers = _fleet("H100x8", 4)
+    prefill_workers = _fleet("H100x8", 4)
+    for worker in prefill_workers:
+        worker.id += 100
+        worker.name = f"prefill-{worker.id}"
+        worker.ip = f"192.0.2.{worker.id}"
+
+    model = _pd_model(prefill=4, decode=2, router=0)
+    model.backend = BackendEnum.SGLANG.value
+    for role, workers, tp in zip(
+        model.roles, (prefill_workers, decode_workers), (8, 16)
+    ):
+        role.backend_parameters = [f"--tp={tp}", "--mem-fraction-static=0.8"]
+        role.gpu_selector = GPUSelector(
+            gpus_per_replica=tp,
+            gpu_ids=[
+                f"{worker.name}:cuda:{index}"
+                for worker in workers
+                for index in range(8)
+            ],
+        )
+
+    placed, messages = await _place(
+        config, model, prefill_workers + decode_workers, raw=True
+    )
+
+    assert placed is not None, messages
+    rows = _members(model)
+    assert placed.keys() == {row.id for row in rows}
+
+    prefill_ids = set()
+    decode_ids = set()
+    for row in rows:
+        candidate = placed[row.id]
+        assert candidate.gpu_indexes == list(range(8))
+        if row.role == "prefill":
+            assert not candidate.subordinate_workers
+            prefill_ids.add(candidate.worker.id)
+        else:
+            [subordinate] = candidate.subordinate_workers
+            assert subordinate.gpu_indexes == list(range(8))
+            decode_ids.update((candidate.worker.id, subordinate.worker_id))
+    assert prefill_ids == {worker.id for worker in prefill_workers}
+    assert decode_ids == {worker.id for worker in decode_workers}
 
 
 @pytest.mark.asyncio

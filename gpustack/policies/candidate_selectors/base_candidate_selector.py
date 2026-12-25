@@ -1304,6 +1304,20 @@ class ScheduleCandidatesSelector(ABC):
             )
         ]
 
+    def _pinned_worker_gpus_fit(
+        self, worker: Worker, gpu_memory_utilization: float, gpu_type: Optional[str]
+    ) -> bool:
+        gpu_indexes = self._selected_gpu_indexes_by_gpu_type_and_worker.get(
+            gpu_type, {}
+        ).get(worker.name, [])
+        allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
+        totals = self._get_worker_vram_totals(worker, gpu_type)
+        return bool(gpu_indexes) and all(
+            totals.get(index, 0) > 0
+            and allocatable.vram.get(index, 0) / totals[index] >= gpu_memory_utilization
+            for index in gpu_indexes
+        )
+
     def _manual_select_multi_worker_multi_gpu_candidates(
         self,
         workers: List[Worker],
@@ -1315,7 +1329,17 @@ class ScheduleCandidatesSelector(ABC):
         if len(workers) < 2:
             return []
 
-        # Main worker is the first one (with most GPUs)
+        if self._model.replicas > 1 and gpu_memory_utilization > 0:
+            # Prefer workers whose pinned GPUs can fit another replica. Keep
+            # the existing GPU-count order among workers with the same fit.
+            workers = sorted(
+                workers,
+                key=lambda worker: self._pinned_worker_gpus_fit(
+                    worker, gpu_memory_utilization, gpu_type
+                ),
+                reverse=True,
+            )
+
         main_worker = workers[0]
         main_worker_name = main_worker.name
         main_gpu_indexes = self._selected_gpu_indexes_by_gpu_type_and_worker.get(
