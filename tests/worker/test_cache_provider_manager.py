@@ -290,3 +290,55 @@ def test_etag_304_preserves_catalog_and_refreshes_authoritative_timestamp(monkey
     provider_manager.sync()
     assert http.calls[2]["headers"] == {"If-None-Match": '"rev-1"'}
     assert provider_manager.get("Demo").default_version == "v2"
+
+
+def test_304_does_not_pair_newer_etag_with_older_catalog_after_concurrent_200():
+    class _Response304:
+        status_code = 304
+        headers = {"ETag": '"rev-2"'}
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            raise AssertionError("304 response must not parse JSON body")
+
+    class _Response200:
+        def __init__(self, items, etag):
+            self.status_code = 200
+            self._items = items
+            self.headers = {"ETag": etag}
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"items": self._items}
+
+    http = _HttpxClient()
+    provider_manager = CacheProviderManager(lambda: _ClientSet(http))
+
+    # Seed catalog at rev-2.
+    def _seed(path, params=None, headers=None):
+        return _Response200([_declaration("Demo", "v2")], '"rev-2"')
+
+    http.get = _seed
+    provider_manager.sync()
+    assert provider_manager._etag == '"rev-2"'
+
+    # Simulate an in-flight 304 for rev-2 while a delayed 200 overwrites state with rev-1.
+    def _racy_304(path, params=None, headers=None):
+        with manager_module._cache_lock:
+            provider_manager._providers = {
+                "demo": manager_module.CacheProvider.model_validate(
+                    _declaration("Demo", "v1")
+                )
+            }
+            provider_manager._etag = '"rev-1"'
+        return _Response304()
+
+    http.get = _racy_304
+    provider_manager.refresh(force=True)
+    # The 304 must not restore rev-2 onto the v1 catalog.
+    assert provider_manager.get("Demo").default_version == "v1"
+    assert provider_manager._etag == '"rev-1"'

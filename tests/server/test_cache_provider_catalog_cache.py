@@ -334,6 +334,16 @@ async def test_list_cache_providers_etag_and_not_modified(reader):
     )
     assert resp_weak.status_code == 304
 
+    # Content-based ETag stays identical across independent revision UUIDs
+    # (such as separate HA server replicas serving the same catalog).
+    await catalog.invalidate_cache_provider_catalog()
+    route._full_catalog_json_cache = None
+    resp_same_content = await route.list_cache_providers(
+        params=params, search=None, if_none_match=etag1
+    )
+    assert resp_same_content.status_code == 304
+    assert resp_same_content.headers["etag"] == etag1
+
     reader.query.return_value = [_entry(version="v2")]
     await catalog.invalidate_cache_provider_catalog()
     resp2 = await route.list_cache_providers(

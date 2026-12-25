@@ -152,9 +152,9 @@ class CacheProviderManager:
                 }
                 self._loaded = True
                 self._etag = new_etag
-            elif new_etag:
-                self._etag = new_etag
-            self._loaded_at = time.monotonic()
+                self._loaded_at = time.monotonic()
+            elif self._etag == etag:
+                self._loaded_at = time.monotonic()
         logger.debug(
             f"Cache provider catalog refreshed: "
             f"{', '.join(sorted(self._providers)) or 'no providers'}"

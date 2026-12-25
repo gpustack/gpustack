@@ -1,3 +1,4 @@
+import hashlib
 import math
 from typing import Annotated, Dict, List, Optional, Set, Tuple
 
@@ -34,7 +35,7 @@ from gpustack.server.sources.routes import SourceConfigSpec
 
 router = APIRouter()
 
-_full_catalog_json_cache: Optional[Tuple[str, Tuple[int, ...], bytes]] = None
+_full_catalog_json_cache: Optional[Tuple[str, Tuple[int, ...], str, bytes]] = None
 
 
 def _etag_matches(if_none_match: Optional[str], etag: str) -> bool:
@@ -60,31 +61,28 @@ async def list_cache_providers(
     global _full_catalog_json_cache
     if not search and (params.page < 1 or params.perPage < 1):
         revision = await cache_provider_catalog_revision()
-        etag = f'"{revision}"'
-        if _etag_matches(if_none_match, etag):
-            return Response(status_code=304, headers={"ETag": etag})
         providers: List[CacheProvider] = await get_cache_providers(copy=False)
         provider_ids = tuple(id(p) for p in providers)
         cached = _full_catalog_json_cache
         if cached is not None and cached[0] == revision and cached[1] == provider_ids:
-            return Response(
-                content=cached[2],
-                media_type="application/json",
-                headers={"ETag": etag},
+            etag, payload = cached[2], cached[3]
+        else:
+            count = len(providers)
+            pagination = Pagination(
+                page=1,
+                perPage=count,
+                total=count,
+                totalPage=1,
             )
-        count = len(providers)
-        pagination = Pagination(
-            page=1,
-            perPage=count,
-            total=count,
-            totalPage=1,
-        )
-        payload = (
-            PaginatedList[CacheProvider](items=providers, pagination=pagination)
-            .model_dump_json(by_alias=True)
-            .encode("utf-8")
-        )
-        _full_catalog_json_cache = (revision, provider_ids, payload)
+            payload = (
+                PaginatedList[CacheProvider](items=providers, pagination=pagination)
+                .model_dump_json(by_alias=True)
+                .encode("utf-8")
+            )
+            etag = f'"{hashlib.sha256(payload).hexdigest()[:32]}"'
+            _full_catalog_json_cache = (revision, provider_ids, etag, payload)
+        if _etag_matches(if_none_match, etag):
+            return Response(status_code=304, headers={"ETag": etag})
         return Response(
             content=payload,
             media_type="application/json",

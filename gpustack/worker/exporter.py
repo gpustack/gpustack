@@ -35,6 +35,7 @@ from fastapi import FastAPI, Response
 
 logger = logging.getLogger(__name__)
 HARDWARE_IDENTITY_TTL_SECONDS = 30.0
+MAX_PIGGYBACKED_IDENTITY_TTL_SECONDS = 60.0
 
 unified_registry = CollectorRegistry()
 raw_registry = CollectorRegistry()
@@ -142,6 +143,7 @@ class MetricExporter(Collector):
         self._clientset_getter = clientset_getter
         self._worker_uuid_getter = worker_uuid_getter
         self._hardware_identity = None
+        self._hardware_identity_version = 0
         self._hardware_identity_lock = Lock()
         self._hardware_identity_refresh_lock = Lock()
         self._collectors_registered = False
@@ -511,15 +513,19 @@ class MetricExporter(Collector):
         identity = self._parse_worker_identity(registration, worker)
         if identity is None:
             return False
-        ttl = max(
-            HARDWARE_IDENTITY_TTL_SECONDS,
-            float(envs.WORKER_STATUS_SYNC_INTERVAL) + 20.0,
+        ttl = min(
+            MAX_PIGGYBACKED_IDENTITY_TTL_SECONDS,
+            max(
+                HARDWARE_IDENTITY_TTL_SECONDS,
+                float(envs.WORKER_STATUS_SYNC_INTERVAL) + 20.0,
+            ),
         )
         snapshot = (*identity, time.monotonic() + ttl)
         with self._hardware_identity_lock:
             if self._worker_registration() != registration:
                 return False
             self._hardware_identity = snapshot
+            self._hardware_identity_version += 1
         return True
 
     def refresh_worker_identity_if_needed(self) -> None:
@@ -540,6 +546,8 @@ class MetricExporter(Collector):
         """Refresh the server-verified owner outside the Prometheus scrape path."""
         with self._hardware_identity_refresh_lock:
             registration = self._worker_registration()
+            with self._hardware_identity_lock:
+                started_version = self._hardware_identity_version
             snapshot = None
             transient = False
             try:
@@ -567,12 +575,15 @@ class MetricExporter(Collector):
                     and exc.response.is_server_error
                 )
             with self._hardware_identity_lock:
+                if self._hardware_identity_version != started_version:
+                    return
                 cached = self._hardware_identity
                 if self._worker_registration() != registration:
                     snapshot = None
                 elif transient and self._identity_is_current(cached, registration):
                     return
                 self._hardware_identity = snapshot
+                self._hardware_identity_version += 1
             if cached is not None and snapshot is None:
                 logger.warning('Stable hardware identity became unavailable')
 

@@ -130,6 +130,7 @@ def runtime_metrics_values(cache: Optional[dict], kind: str) -> Iterator:
 
 
 _WORKER_IDENTITY_CACHE_TTL_SECONDS = 30.0
+_MAX_SHARED_WORKER_IDENTITY_TTL_SECONDS = 60.0
 
 
 # sgl-router counts every HTTP route at ingress, including probes and scrapes.
@@ -607,9 +608,12 @@ class RuntimeMetricsAggregator:
         """
         now = monotonic()
         ttl = (
-            max(
-                _WORKER_IDENTITY_CACHE_TTL_SECONDS,
-                float(envs.WORKER_STATUS_SYNC_INTERVAL) + 20.0,
+            min(
+                _MAX_SHARED_WORKER_IDENTITY_TTL_SECONDS,
+                max(
+                    _WORKER_IDENTITY_CACHE_TTL_SECONDS,
+                    float(envs.WORKER_STATUS_SYNC_INTERVAL) + 20.0,
+                ),
             )
             if self._worker_identity_getter is not None
             else _WORKER_IDENTITY_CACHE_TTL_SECONDS

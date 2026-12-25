@@ -1851,3 +1851,12 @@ def test_worker_identity_reuses_shared_snapshot_and_forces_post_scrape_get(monke
     now[0] += 60.0
     aggregator._list_worker_models(1)
     assert client.workers.get.call_count == 2
+
+    # Shared identity TTL is capped even when status sync interval is large.
+    monkeypatch.setattr(rma.envs, "WORKER_STATUS_SYNC_INTERVAL", 600)
+    shared[0] = (shared[0][0], now[0])
+    aggregator._list_worker_models(1)
+    assert client.workers.get.call_count == 2
+    now[0] += rma._MAX_SHARED_WORKER_IDENTITY_TTL_SECONDS
+    aggregator._list_worker_models(1)
+    assert client.workers.get.call_count == 3

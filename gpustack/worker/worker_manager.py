@@ -5,6 +5,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 
 import httpx
 
+from gpustack.api.exceptions import HTTPException
 from gpustack.client import ClientSet
 from gpustack.client.worker_manager_clients import (
     WorkerStatusClient,
@@ -51,7 +52,7 @@ class WorkerManager:
         cfg: Config,
         is_embedded: bool,
         collector: WorkerStatusCollector,
-        on_identity_update: Optional[Callable[[Dict[str, Any]], None]] = None,
+        on_identity_update: Optional[Callable[[Optional[Dict[str, Any]]], None]] = None,
     ):
         self._is_embedded = is_embedded
         self._cfg = cfg
@@ -87,8 +88,24 @@ class WorkerManager:
             self.last_status_sync_monotonic = time.monotonic()
         except Exception as e:
             logger.error(f"Failed to update worker status: {e}")
+            status_code = (
+                getattr(e, "status_code", None)
+                if isinstance(e, HTTPException)
+                else (
+                    e.response.status_code
+                    if isinstance(e, httpx.HTTPStatusError)
+                    else None
+                )
+            )
+            if status_code in (401, 403, 404) and self._on_identity_update is not None:
+                try:
+                    self._on_identity_update(None)
+                except Exception as cb_err:
+                    logger.debug(
+                        f"Failed to refresh worker identity after rejection: {cb_err}"
+                    )
             return
-        if identity is not None and self._on_identity_update is not None:
+        if self._on_identity_update is not None:
             try:
                 self._on_identity_update(identity)
             except Exception as e:

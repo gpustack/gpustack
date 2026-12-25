@@ -399,3 +399,43 @@ def test_piggybacked_identity_skips_get_while_fresh_and_falls_back_near_expiry(
     http.get.assert_called_once_with('/workers/7', timeout=2.0)
     samples = [s for m in exporter._collect_stable_hardware(status) for s in m.samples]
     assert samples and all(s.labels['owner_principal_id'] == '17' for s in samples)
+
+
+def test_piggybacked_identity_ttl_is_capped_for_large_sync_interval(monkeypatch):
+    exporter, http, status = _identity_exporter()
+    now = [100.0]
+    monkeypatch.setattr(exporter_module.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(exporter_module.envs, 'WORKER_STATUS_SYNC_INTERVAL', 600)
+
+    assert (
+        exporter.update_worker_identity({'id': 7, 'me': True, 'owner_principal_id': 42})
+        is True
+    )
+    now[0] += exporter_module.MAX_PIGGYBACKED_IDENTITY_TTL_SECONDS
+    assert list(exporter._collect_stable_hardware(status)) == []
+
+
+@pytest.mark.parametrize('get_outcome', ['stale_owner', 'http_404'])
+def test_slow_identity_get_does_not_overwrite_newer_piggybacked_identity(
+    get_outcome, monkeypatch
+):
+    exporter, http, status = _identity_exporter()
+    now = [100.0]
+    monkeypatch.setattr(exporter_module.time, 'monotonic', lambda: now[0])
+
+    def slow_get(*args, **kwargs):
+        # While the GET is in flight, a newer status sync updates the identity.
+        exporter.update_worker_identity({'id': 7, 'me': True, 'owner_principal_id': 99})
+        if get_outcome == 'http_404':
+            return httpx.Response(
+                404, request=httpx.Request('GET', 'http://server/workers/7')
+            )
+        resp = Mock()
+        resp.json.return_value = {'id': 7, 'me': True, 'owner_principal_id': 17}
+        return resp
+
+    http.get.side_effect = slow_get
+    exporter.refresh_worker_identity()
+
+    samples = [s for m in exporter._collect_stable_hardware(status) for s in m.samples]
+    assert samples and all(s.labels['owner_principal_id'] == '99' for s in samples)

@@ -234,8 +234,23 @@ class Worker:
         self._worker_uuid = worker_list.items[0].worker_uuid
         set_worker_log_identity(self._worker_id, self._cluster_id, self._worker_name)
 
-    def _on_worker_identity_update(self, worker_payload: Dict[str, Any]) -> None:
+    def _on_worker_identity_update(
+        self, worker_payload: Optional[Dict[str, Any]]
+    ) -> None:
         """Share the server-verified identity piggybacked on status sync."""
+        if worker_payload is None:
+            with self._worker_identity_lock:
+                self._shared_worker_identity = None
+            if self._exporter_enabled:
+                self._exporter.refresh_worker_identity()
+            return
+        if self._exporter_enabled and not self._exporter.update_worker_identity(
+            worker_payload
+        ):
+            with self._worker_identity_lock:
+                self._shared_worker_identity = None
+            self._exporter.refresh_worker_identity()
+            return
         snapshot = SimpleNamespace(
             id=worker_payload.get("id"),
             name=worker_payload.get("name"),
@@ -247,7 +262,6 @@ class Worker:
         )
         with self._worker_identity_lock:
             self._shared_worker_identity = (snapshot, time.monotonic())
-        self._exporter.update_worker_identity(worker_payload)
 
     def _shared_worker_identity_snapshot(
         self,
@@ -792,17 +806,18 @@ class Worker:
         if self._worker_id is None:
             logger.debug("Worker ID is not set, skipping heartbeat.")
             return
-        last_status = getattr(
-            getattr(self, "_worker_manager", None),
-            "last_status_sync_monotonic",
-            None,
-        )
-        if isinstance(last_status, (int, float)):
-            skip_window = envs.WORKER_HEARTBEAT_INTERVAL + min(
-                5.0, envs.WORKER_HEARTBEAT_INTERVAL * 0.25
+        if envs.WORKER_STATUS_SYNC_INTERVAL <= envs.WORKER_HEARTBEAT_INTERVAL:
+            last_status = getattr(
+                getattr(self, "_worker_manager", None),
+                "last_status_sync_monotonic",
+                None,
             )
-            if (time.monotonic() - last_status) < skip_window:
-                return
+            if isinstance(last_status, (int, float)):
+                skip_window = envs.WORKER_HEARTBEAT_INTERVAL + min(
+                    5.0, envs.WORKER_HEARTBEAT_INTERVAL * 0.25
+                )
+                if (time.monotonic() - last_status) < skip_window:
+                    return
         try:
             resp = self._clientset.http_client.get_httpx_client().post(
                 "/worker-heartbeat", json={}
