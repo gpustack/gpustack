@@ -90,8 +90,9 @@ PROXY_UPSTREAM_IDLE_TIMEOUT = int(
 # the old stream is closed. The replacement waits for the same max age before
 # rotating again. 0 disables rotation. Read whenever a watch starts, so a
 # change applies on the next reconnect.
+WATCH_STREAM_MAX_AGE_ENV = "GPUSTACK_WATCH_STREAM_MAX_AGE_SECONDS"
 WATCH_STREAM_MAX_AGE_SECONDS = int(
-    os.getenv("GPUSTACK_WATCH_STREAM_MAX_AGE_SECONDS", 1800)
+    os.getenv(WATCH_STREAM_MAX_AGE_ENV, 1800)
 )  # in seconds
 
 # HTTP client TCP connector configuration

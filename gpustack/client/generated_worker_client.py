@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import random
 import sys
 import threading
@@ -78,6 +79,7 @@ class WorkerClient:
         self._cache_lock = threading.Lock()
         self._watch_started = False
         self._initial_sync_logged = False
+        self._rotation_retry_delay = 0.0
 
     def list(
         self, params: Dict[str, Any] = None, use_cache: bool = True
@@ -379,10 +381,10 @@ class WorkerClient:
     async def _finish_rotation(
         self, task: asyncio.Task, current: _WatchStream, started_at: float
     ):
-        """Swap in a completed rotation, or schedule a retry after a failure.
+        """Swap in a completed rotation, or report a failed attempt.
 
-        Returns ``(replacement_stream, retry_at)``. ``replacement_stream`` is
-        None after a failed attempt, and ``retry_at`` is None after a swap.
+        Returns the replacement stream after a swap, or None after a failure.
+        The caller owns the retry schedule so consecutive failures can back off.
         """
         now = time.monotonic()
         try:
@@ -398,11 +400,12 @@ class WorkerClient:
                 now - started_at,
                 exc.cause,
             )
-            return None, now + watch_reconnect_delay()
+            return None
 
         if self._enable_cache:
             with self._cache_lock:
                 self._cache = new_cache
+        self._rotation_retry_delay = 0.0
         record_watch_rotation(self._resource_name, "swapped")
         logger.info(
             "watch rotation swapped resource=%s old_age_seconds=%.1f "
@@ -412,16 +415,32 @@ class WorkerClient:
             replay_count,
             now - started_at,
         )
-        return replacement, None
+        return replacement
+
+    @staticmethod
+    def _next_abort_delay(previous: float, max_age: float) -> float:
+        """Return the retry delay after a failed rotation attempt.
+
+        The first failure uses the ordinary watch reconnect backoff; each
+        consecutive failure doubles it, capped at the stream max age. The cap
+        keeps a mixed-version rolling upgrade, where an older server never
+        emits the marker, from turning into a fleet-wide replay storm.
+        """
+        if previous <= 0:
+            return watch_reconnect_delay()
+        return min(previous * 2, max(max_age, previous))
 
     @staticmethod
     async def _cancel_tasks(*tasks: Optional[asyncio.Task]) -> None:
-        for task in tasks:
-            if task is None or task.done():
-                continue
+        pending = [task for task in tasks if task is not None and not task.done()]
+        for task in pending:
             task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+        if pending:
+            # ``return_exceptions`` keeps a child's cancellation from escaping,
+            # while a cancellation of *this* task still propagates through the
+            # gather. Suppressing CancelledError directly would swallow it and
+            # leave the watch loop running.
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def _consume_watch_stream(
         self,
@@ -479,12 +498,15 @@ class WorkerClient:
 
                 if rotation_task is not None and rotation_task in done:
                     task, rotation_task = rotation_task, None
-                    replacement, retry_at = await self._finish_rotation(
+                    replacement = await self._finish_rotation(
                         task, current, rotation_started_at
                     )
                     if replacement is not None:
                         return replacement
-                    rotation_at = retry_at
+                    self._rotation_retry_delay = self._next_abort_delay(
+                        self._rotation_retry_delay, max_age
+                    )
+                    rotation_at = time.monotonic() + self._rotation_retry_delay
                     continue
 
                 if rotation_task is not None and not rotation_task.done():
@@ -504,7 +526,13 @@ class WorkerClient:
 
     async def _awatch_session(self, params, callback, stop_condition) -> None:
         """Run one watch connection, rotating it at the configured max age."""
-        max_age = envs.WATCH_STREAM_MAX_AGE_SECONDS
+        max_age = float(
+            os.getenv(
+                envs.WATCH_STREAM_MAX_AGE_ENV,
+                envs.WATCH_STREAM_MAX_AGE_SECONDS,
+            )
+        )
+        self._rotation_retry_delay = 0.0
         current = await self._open_watch_stream(params, mark_replay_end=False)
         try:
             # Connection is up. The server's replay_existing=True snapshot

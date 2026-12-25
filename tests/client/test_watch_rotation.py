@@ -85,6 +85,26 @@ class FakeWatchServer:
         return httpx.Response(200, stream=response)
 
 
+class BackoffWatchServer:
+    """Serve the old stream, then stalled streams until told to serve the
+    replacement. Keeps a retry sequence from racing the test's feed."""
+
+    def __init__(self, old, replacement):
+        self.old = old
+        self.replacement = replacement
+        self.requests = []
+        self.serve_replacement = False
+
+    def __call__(self, request):
+        self.requests.append(request)
+        if len(self.requests) == 1:
+            return httpx.Response(200, stream=self.old)
+        if self.serve_replacement:
+            self.serve_replacement = False
+            return httpx.Response(200, stream=self.replacement)
+        return httpx.Response(200, stream=ControlledStream())
+
+
 def _client(server, enable_cache=True):
     http_client = HTTPClient(
         base_url="http://server.example",
@@ -106,13 +126,14 @@ async def _cancel(task):
     task.cancel()
     try:
         await task
-    except asyncio.CancelledError:
+    except (asyncio.CancelledError, Exception):
         pass
 
 
 @pytest.fixture(autouse=True)
 def _fast_rotation(monkeypatch):
     reset_watch_rotation_counts()
+    monkeypatch.delenv(envs.WATCH_STREAM_MAX_AGE_ENV, raising=False)
     monkeypatch.setattr(envs, "WATCH_STREAM_MAX_AGE_SECONDS", 0.05)
     monkeypatch.setattr(model_client, "watch_reconnect_delay", lambda: 0.005)
     yield
@@ -236,6 +257,54 @@ async def test_marker_timeout_aborts_the_replacement(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_consecutive_aborts_back_off_and_a_swap_resets_the_delay(monkeypatch):
+    monkeypatch.setattr(model_client, "_WATCH_REPLAY_END_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(model_client, "watch_reconnect_delay", lambda: 0.05)
+    monkeypatch.setattr(envs, "WATCH_STREAM_MAX_AGE_SECONDS", 0.5)
+
+    old = ControlledStream()
+    replacement = ControlledStream()
+    server = BackoffWatchServer(old, replacement)
+    client = _client(server)
+
+    task = asyncio.create_task(client.awatch())
+    try:
+        await _eventually(lambda: len(server.requests) == 1)
+        old.line(_created(1, "old"))
+        await _eventually(lambda: client.get_cached(1) is not None)
+
+        # 0.05, 0.1, 0.2, still below the 0.5 stream max age.
+        for attempt, delay in enumerate([0.05, 0.1, 0.2], start=1):
+            await _eventually(
+                lambda attempt=attempt, delay=delay: (
+                    watch_rotation_counts() == {("models", "aborted"): attempt}
+                    and abs(client._rotation_retry_delay - delay) < 1e-9
+                )
+            )
+
+        server.serve_replacement = True
+        replacement.line(_created(1, "new"))
+        replacement.line(REPLAY_END)
+        await _eventually(lambda: client.get_cached(1).name == "new")
+        assert client._rotation_retry_delay == 0.0
+        assert watch_rotation_counts() == {
+            ("models", "aborted"): 3,
+            ("models", "swapped"): 1,
+        }
+    finally:
+        await _cancel(task)
+
+    # A new awatch session starts with a fresh backoff.
+    fresh_client = _client(FakeWatchServer([ControlledStream()]))
+    fresh_client._rotation_retry_delay = 99.0
+    fresh_task = asyncio.create_task(fresh_client.awatch())
+    try:
+        await _eventually(lambda: fresh_client._rotation_retry_delay == 0.0)
+    finally:
+        await _cancel(fresh_task)
+
+
+@pytest.mark.asyncio
 async def test_old_stream_disconnect_aborts_the_replacement():
     old = ControlledStream()
     stalled = ControlledStream()
@@ -343,3 +412,17 @@ def test_rotation_jitter_stays_within_bounds():
     assert all(80 <= delay <= 120 for delay in delays)
     assert model_client._rotation_delay_seconds(0) is None
     assert model_client._rotation_delay_seconds(-1) is None
+
+
+def test_abort_retry_delay_doubles_up_to_the_stream_max_age(monkeypatch):
+    monkeypatch.setattr(model_client, "watch_reconnect_delay", lambda: 2.0)
+    client = _client(FakeWatchServer([]))
+
+    delays = []
+    delay = 0.0
+    for _ in range(6):
+        delay = client._next_abort_delay(delay, 10.0)
+        delays.append(delay)
+
+    assert delays == [2.0, 4.0, 8.0, 10.0, 10.0, 10.0]
+    assert client._next_abort_delay(2.0, 0.5) == 2.0
