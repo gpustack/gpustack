@@ -470,6 +470,24 @@ async def expand_grant_user_ids(
     return sorted(user_ids)
 
 
+async def platform_admin_user_ids(session: AsyncSession) -> List[int]:
+    """The user ids the gateway must admit on every granted tool.
+
+    The plugin matches the caller's user id against the rendered ``users``
+    list, so platform admins have to appear there explicitly rather than
+    relying on the management-plane admin bypass.
+    """
+    rows = (
+        await session.exec(
+            select(Principal.id).where(
+                Principal.is_admin.is_(True),
+                Principal.deleted_at.is_(None),
+            )
+        )
+    ).all()
+    return sorted(rows)
+
+
 async def provider_tool_table(
     session: AsyncSession, server: McpServer
 ) -> List[Dict[str, Any]]:
@@ -493,6 +511,7 @@ async def provider_tool_table(
     if not tools:
         return []
     server_grants: Optional[List[int]] = None
+    admin_ids: Optional[List[int]] = None
     table: List[Dict[str, Any]] = []
     for tool in tools:
         policy = effective_tool_policy(tool, server)
@@ -525,6 +544,9 @@ async def provider_tool_table(
                     ]
                 grant_ids = server_grants
             users = await expand_grant_user_ids(session, grant_ids)
+            if admin_ids is None:
+                admin_ids = await platform_admin_user_ids(session)
+            users = sorted(set(users) | set(admin_ids))
         table.append(
             {
                 "name": tool.name,

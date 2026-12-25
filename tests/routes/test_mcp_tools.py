@@ -560,7 +560,7 @@ async def test_provider_tool_table_renders_policy_and_users(session):
         "users": [],
     }
     assert table["override-tool"]["policy"] == "allowed_principals"
-    assert table["override-tool"]["users"] == [MEMBER_ID]
+    assert table["override-tool"]["users"] == [ADMIN_ID, MEMBER_ID]
     assert table["disabled-tool"]["enabled"] is False
 
 
@@ -574,7 +574,18 @@ async def test_provider_tool_table_inherit_uses_server_grants(session):
 
     (row,) = await service.provider_tool_table(session, server)
     assert row["policy"] == "allowed_principals"
-    assert row["users"] == [MEMBER_ID, OWNER_ID]
+    assert row["users"] == [ADMIN_ID, MEMBER_ID, OWNER_ID]
+
+
+@pytest.mark.asyncio
+async def test_provider_tool_table_admits_platform_admins_without_grants(session):
+    """A platform admin is admitted at the edge even when the server has no
+    grant row at all: the plugin only sees the rendered user list."""
+    server = await _add(session, _server("srv", AccessPolicyEnum.ALLOWED_PRINCIPALS))
+    await _add(session, _tool(server.id, "t", enabled=True))
+
+    (row,) = await service.provider_tool_table(session, server)
+    assert row["users"] == [ADMIN_ID]
 
 
 @pytest.mark.asyncio
