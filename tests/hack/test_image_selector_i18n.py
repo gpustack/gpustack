@@ -96,6 +96,11 @@ class Node {
         this.textContent = '';
         this.classList = {add() {}, toggle() {}};
     }
+    get innerHTML() { return this._html; }
+    set innerHTML(html) {
+        this._html = html;
+        this.children.length = 0;
+    }
     querySelectorAll() { return []; }
     querySelector() { return null; }
     addEventListener(name, fn) { this.events[name] = fn; }
@@ -257,6 +262,11 @@ assert.ok(
     )
 );
 standalone.renderCardSelector();
+const vendors = standalone.nodes['card-selector'].children.map(node => node.dataset.value);
+assert.equal(vendors.length, new Set(vendors).size, 'each vendor renders only once');
+const thead = vendors.indexOf('t-head');
+assert.ok(thead >= 0);
+assert.equal(vendors[thead + 1], 'maca', 'T-Head precedes MetaX as in Add Worker');
 const cambricon = standalone.nodes['card-selector'].children.find(
     node => node.dataset.value === 'cambricon'
 );

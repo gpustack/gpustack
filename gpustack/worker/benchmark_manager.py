@@ -31,6 +31,7 @@ from gpustack.utils.process import (
     terminate_multiprocessing_process,
     add_signal_handlers,
 )
+from gpustack.utils.task import watch_reconnect_delay
 from gpustack.worker.benchmark import analysis, artifacts
 from gpustack.worker.benchmark.runner import BenchmarkRunner
 from gpustack.worker.benchmark.request_stats import (
@@ -239,7 +240,7 @@ class BenchmarkManager:
                 break
             except Exception as e:
                 logger.error(f"Error watching benchmarks: {e}")
-                await asyncio.sleep(5)
+                await asyncio.sleep(watch_reconnect_delay())
 
     async def _recover_active_benchmark(self):
         """Reserve the queue for an existing run before processing replay."""
@@ -1308,31 +1309,21 @@ class BenchmarkManager:
     def _is_target_instance_alive(self, name: str) -> Optional[bool]:
         """True / False / None for "cannot tell", for the instance called `name`.
 
-        Reads through `ClientSet.model_instances`, which ServeManager's watch
-        keeps populated for the WHOLE cluster (`awatch` there passes no filter)
-        and which this manager shares -- the worker builds one ClientSet for
-        both. So the normal path is a dict scan, not a request, which is what
-        makes a 15-second check affordable. When the watch is down the client
-        falls back to an unpaginated GET by itself.
-
-        The empty-result guard is the important part: a reconnecting watch
-        clears its cache before replaying, so there is a window where the cache
-        is considered authoritative and holds nothing. Reading that as "the
-        target is gone" would fail every running benchmark in the cluster at
-        once, on nothing but a dropped stream. A cluster that genuinely has zero
-        instances also has no benchmark running against one, so treating the
-        empty set as unknown costs nothing real.
+        Queries the server directly with a name search so benchmarks targeting
+        instances on other workers remain observable even though ServeManager's
+        watch cache is scoped to the local worker. Throttled to once every
+        ``BENCHMARK_TARGET_CHECK_INTERVAL_SECONDS`` while a run is active.
         """
         try:
-            instances = self._clientset.model_instances.list()
+            instances = self._clientset.model_instances.list(
+                params={"search": name, "page": -1},
+                use_cache=False,
+            )
         except Exception as e:
             logger.debug(f"Could not check benchmark target instance '{name}': {e}")
             return None
 
         items = getattr(instances, "items", None) or []
-        if not items:
-            return None
-
         target = next((i for i in items if i.name == name), None)
         if target is None:
             return False

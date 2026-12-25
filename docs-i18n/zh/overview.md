@@ -109,20 +109,20 @@ GPUStack 支持多种用于 AI 推理的加速器：
     <div class="logo-tile" data-tooltip="海光 DCU">
         <img src="../assets/logos/hygon.png" alt="海光" class="off-glb">
     </div>
+    <div class="logo-tile" data-tooltip="平头哥 PPU">
+        <img src="../assets/logos/thead.png" alt="平头哥" class="off-glb">
+    </div>
+    <div class="logo-tile" data-tooltip="沐曦 GPU">
+        <img src="../assets/logos/metax.png" alt="沐曦" class="off-glb">
+    </div>
     <div class="logo-tile" data-tooltip="摩尔线程 GPU">
         <img src="../assets/logos/mthreads.png" alt="摩尔线程" class="off-glb">
     </div>
     <div class="logo-tile" data-tooltip="天数智芯 GPU">
         <img src="../assets/logos/iluvatar.png" alt="天数智芯" class="off-glb">
     </div>
-    <div class="logo-tile" data-tooltip="沐曦 GPU">
-        <img src="../assets/logos/metax.png" alt="沐曦" class="off-glb">
-    </div>
     <div class="logo-tile" data-tooltip="寒武纪 MLU">
         <img src="../assets/logos/cambricon.png" alt="寒武纪" class="off-glb">
-    </div>
-    <div class="logo-tile" data-tooltip="平头哥 PPU">
-        <img src="../assets/logos/thead.png" alt="平头哥" class="off-glb">
     </div>
     <div class="logo-tile" data-tooltip="Intel GPU">
         <img src="../assets/logos/intel.png" alt="Intel" class="off-glb">

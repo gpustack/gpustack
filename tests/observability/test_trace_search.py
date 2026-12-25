@@ -1,27 +1,25 @@
-import asyncio
 import base64
-import threading
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-import pytest_asyncio
-from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
-    ExportTraceServiceRequest,
-    ExportTraceServiceResponse,
-)
-from sqlalchemy.dialects import mysql, postgresql
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlmodel import select
-from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack.api.exceptions import ServiceUnavailableException
 from gpustack.observability import request_traces, trace_search
 from gpustack.observability.request_traces import (
+    TempoQueryClient,
     TracePagePosition,
     _Span,
 )
-from gpustack.observability.trace_search import _entry_row
-from gpustack.schemas.request_trace_entry import RequestTraceEntry as Entry
+from gpustack.observability.trace_search import (
+    NATIVE_FIELDS,
+    PLATFORM_FIELDS,
+    _entry_row,
+    matches_http_status,
+    native_predicate,
+    platform_predicate,
+    search_trace_entries,
+)
 
 TRACE_ID = "7aa51dd6415cde19d997cb2e027d8719"
 _CHAT = "/v1/chat/completions"
@@ -45,6 +43,42 @@ def gateway_span():
         },
         kind="client",
     )
+
+
+def test_platform_predicate_keeps_attribution_on_one_span():
+    predicate = platform_predicate(1, 12, "4xx")
+
+    assert "{" not in predicate
+    assert 'resource.service.name="gpustack.higress"' in predicate
+    assert 'span.http.method="POST"' in predicate
+    assert 'span.gpustack.request_id=~".+"' in predicate
+    assert 'span.upstream_cluster=~"^outbound' in predicate
+    assert "model-1-12(-dp[0-9]+|-w[0-9]+)?[.](static|dns)$" in predicate
+    assert 'span.http.status_code=~"^0*4[0-9][0-9]$"' in predicate
+    assert 'resource.service.name="gpustack.server"&&span:kind=server' in predicate
+    assert "span.http.route!=nil" in predicate
+    assert "span.gpustack.model_id=1&&span.gpustack.model_instance_id=12" in predicate
+    assert (
+        "span.http.response.status_code>=400&&span.http.response.status_code<500"
+        in predicate
+    )
+
+
+def test_platform_predicate_reads_zero_and_disconnected_status():
+    unfiltered = platform_predicate(1, None, None)
+    assert 'span.http.status_code=~"^(0+|0*[1-5][0-9][0-9])$"' in unfiltered
+    disconnected = platform_predicate(1, None, "disconnected")
+    assert 'span.response_flags=~"(^|.*,)' in disconnected
+    assert "span.gpustack.cancelled=true" in disconnected
+
+
+@pytest.mark.parametrize("http_status", [None, "2xx", "disconnected"])
+def test_gateway_status_comes_from_a_string_predicate_only(http_status):
+    predicate = platform_predicate(1, None, http_status)
+
+    assert "span.http.status_code" not in PLATFORM_FIELDS
+    assert predicate.count("span.http.status_code") == 1
+    assert 'span.http.status_code=~"' in predicate
 
 
 @pytest.mark.parametrize(
@@ -133,7 +167,11 @@ def test_platform_row_keeps_http_status_and_disconnect_independent(
     assert row is not None
     assert row.status_code == code
     assert row.response_flags == flags
-    assert request_traces.has_disconnect_flag(flags) == ("disconnected" in filters)
+    assert {
+        criteria
+        for criteria in ("2xx", "3xx", "4xx", "5xx", "disconnected")
+        if matches_http_status(row, criteria)
+    } == filters
 
 
 def test_platform_row_accepts_public_server_entry_only(gateway_span):
@@ -162,7 +200,7 @@ def test_platform_row_accepts_public_server_entry_only(gateway_span):
     assert row.instance_name == "instance-name"
     assert row.stream is True
     assert row.status_code == 200
-    assert request_traces.has_disconnect_flag(row.response_flags)
+    assert matches_http_status(row, "disconnected")
     assert _entry_row("platform", TRACE_ID, span, 10) is None
     assert (
         _entry_row("platform", TRACE_ID, replace(span, service="gpustack.worker"), 1)
@@ -215,6 +253,34 @@ def _router(**overrides):
         ),
         **overrides,
     )
+
+
+def test_router_predicate_constrains_identity_ingress_and_http_status():
+    predicate = native_predicate("router", 42, 8, "2xx")
+
+    assert (
+        '(resource.gpustack.model_id="42"||resource.gpustack.model_id=42)' in predicate
+    )
+    assert (
+        '(resource.gpustack.engine_instance_id="8"||'
+        "resource.gpustack.engine_instance_id=8)" in predicate
+    )
+    assert 'resource.gpustack.engine_role="router"&&span:kind=server' in predicate
+    assert 'span.http.request.method="POST"' in predicate
+    assert "(span.http.route!=nil||span.url.path!=nil)" in predicate
+    assert "span.http.response.status_code>=200" in predicate
+    assert "span.http.response.status_code<300" in predicate
+    assert 'span.http.response.status_code=~"0*2[0-9][0-9]"' in predicate
+    assert "span:kind" in NATIVE_FIELDS
+
+
+def test_engine_predicate_constrains_managed_request_signatures():
+    predicate = native_predicate("engine", 42, None, None)
+
+    assert 'resource.gpustack.engine_role=~"engine|prefill|decode"' in predicate
+    assert "resource.gpustack.engine_instance_id>0" in predicate
+    assert 'name="llm_request"' in predicate
+    assert 'span.module="sglang::request"&&span.rid=~".+"' in predicate
 
 
 def test_router_row_preserves_local_http_response_and_request_id():
@@ -343,534 +409,673 @@ def test_engine_row_rechecks_managed_resource_scope(key, value):
     assert _entry_row("engine", TRACE_ID, span, 42) is None
 
 
-_START = 1_234_567_890_123_456_789
+def _entry(
+    number,
+    *,
+    model=42,
+    instance=7,
+    request_id="shared",
+    status="200",
+    start=100111000000,
+):
+    attrs = {
+        "service.name": "gpustack.higress",
+        "http.method": "POST",
+        "gpustack.request_id": request_id,
+        "upstream_cluster": f"outbound|80||model-{model}-{instance}.dns",
+        "http.status_code": status,
+        "response_flags": "DC" if status == "0" else "-",
+    }
+    return {
+        "spanID": f"{number:016x}",
+        "startTimeUnixNano": str(start),
+        "durationNanos": "2300000",
+        "attributes": [
+            {"key": k, "value": {"stringValue": v}} for k, v in attrs.items()
+        ],
+    }
 
 
-def _attrs(attributes, **values):
-    for key, value in values.items():
-        attr = attributes.add(key=key)
-        attr.value.string_value = value
+def _trace(trace_id, *spans, matched=None):
+    return {
+        "traceID": trace_id,
+        "startTimeUnixNano": "100000000000",
+        "spanSets": [{"spans": list(spans), "matched": matched or len(spans)}],
+    }
 
 
-def _otlp_batch():
-    data = ExportTraceServiceRequest()
-    for i, role in enumerate(("platform", "router", "prefill", "decode"), 1):
-        group = data.resource_spans.add()
-        resource = group.resource.attributes
-        item = group.scope_spans.add().spans.add(
-            name="request",
-            trace_id=bytes.fromhex("0" * 30 + "ad"),
-            span_id=i.to_bytes(8, "big"),
-            start_time_unix_nano=_START,
-            end_time_unix_nano=_START + 54321,
-            kind=2,
-        )
-        if role == "platform":
-            _attrs(resource, **{"service.name": "gpustack.higress"})
-            _attrs(
-                item.attributes,
-                **{
-                    "http.method": "POST",
-                    "gpustack.request_id": "gateway",
-                    "upstream_cluster": "outbound|80||model-42-8.static",
-                    "http.status_code": "200",
-                    "response_flags": "UC, DC",
-                },
-            )
-            continue
-        _attrs(
-            resource,
-            **{
-                "service.name": role,
-                "gpustack.model_id": "42",
-                "gpustack.engine_instance_id": "8",
-                "gpustack.engine_role": role,
-            },
-        )
-        if role == "router":
-            _attrs(
-                item.attributes,
-                **{
-                    "http.request.method": "POST",
-                    "http.route": "/v1/chat/completions",
-                    "http.response.status_code": "429",
-                    "request_id": "router",
-                },
-            )
-        else:
-            _attrs(
-                item.attributes,
-                module="sglang::request",
-                rid="native",
-                **{"gen_ai.request.id": "other"},
-            )
-    return data
+def _grouped_trace(trace_id, *spans):
+    trace = _trace(trace_id)
+    trace["spanSets"] = [{"spans": [span], "matched": 1} for span in spans]
+    return trace
 
 
-@pytest_asyncio.fixture
-async def session(monkeypatch):
-    engine = create_async_engine("sqlite+aiosqlite://")
-    async with engine.begin() as connection:
-        await connection.run_sync(Entry.__table__.create)
-    monkeypatch.setattr(trace_search, "async_session", lambda: AsyncSession(engine))
-    async with AsyncSession(engine) as session:
-        yield session
-    await engine.dispose()
+def _client(*traces):
+    client = TempoQueryClient(Mock())
+    client.get_json = AsyncMock(return_value={"traces": list(traces)})
+    return client
 
 
-async def _index_page(session, scope, *, size=10, cursor=None, model=42, **filters):
-    second = _START // 10**9
+async def _page(
+    client,
+    cursor=None,
+    page_size=10,
+    q=None,
+    instance=None,
+    status=None,
+    scope="platform",
+):
     position = (
         TracePagePosition.model_validate_json(base64.urlsafe_b64decode(cursor))
         if cursor
-        else TracePagePosition(start=second, end=second + 1)
+        else TracePagePosition(start=90, end=110, before=110)
     )
-    return await trace_search.search_index(
-        session,
-        model,
-        scope=scope,
+    return await search_trace_entries(
+        client,
+        "http://tempo",
+        42,
         position=position,
-        page_size=size,
-        **dict(
-            {"instance_id": None, "identifier": None, "http_status": None}, **filters
-        ),
+        page_size=page_size,
+        identifier=q,
+        instance_id=instance,
+        scope=scope,
+        http_status=status,
     )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "filters",
-    [
-        {},
-        {"http_status": "2xx"},
-        {"http_status": "5xx"},
-        {"http_status": "disconnected"},
-        {"instance_id": 7},
-        {"instance_id": 7, "http_status": "4xx"},
-        {"identifier": TRACE_ID},
-        {"identifier": "request-42", "instance_id": 7},
-    ],
-)
-async def test_trace_pages_ignore_mysql_expiry_index(filters):
-    session = Mock(spec=AsyncSession)
-    session.exec.return_value = Mock()
-    session.exec.return_value.all.return_value = []
-    await _index_page(session, "platform", **filters)
+async def test_platform_search_only_reads_metadata_and_rechecks_each_entry():
+    first = _entry(1, status="0")
+    grouped = _grouped_trace("001a", first, _entry(2, model=420), _entry(3), first)
+    client = _client()
 
-    stmt = session.exec.await_args.args[0]
-    hint = "IGNORE INDEX (ix_trace_expiry)"
-    for dialect in (mysql.dialect(), postgresql.dialect()):
-        sql = str(stmt.compile(dialect=dialect, compile_kwargs={"literal_binds": True}))
-        assert (hint in sql) == (dialect.name == "mysql")
-        if "instance_id" in filters:
-            assert "request_trace_entries.instance_id = 7" in sql
-        if filters.get("http_status") == "5xx":
-            assert "request_trace_entries.status_class = 5" in sql
+    def search_fragments(url, params):
+        # Tempo preserves separate entries when they form distinct groups.
+        if " | by(span:id) | select(" in params["q"]:
+            return {"traces": [grouped]}
+        return {"traces": [_trace("001a", first)]}
 
-
-@pytest.mark.asyncio
-async def test_accepted_entries_deduplicate_and_keep_scope_filters(session):
-    rows = trace_search._project_batch(_otlp_batch())
-    assert [r["scope"] for r in rows] == ["platform", "router", "engine", "engine"]
-    assert [r["status_class"] for r in rows] == [2, 4, None, None]
-    await trace_search._insert_entries(rows[:2])
-    await trace_search._insert_entries(rows + rows)
-    entry = (await _index_page(session, "platform", http_status="disconnected")).items[
-        0
+    client.get_json.side_effect = search_fragments
+    page = await _page(client)
+    assert [(r.trace_id, r.entry_span_id, r.status_code) for r in page.items] == [
+        ("1a", "0000000000000003", 200),
+        ("1a", "0000000000000001", 0),
     ]
-    assert entry.status_code == 200 and entry.request_id == "gateway"
-    assert entry.duration_ms == 0.054321
-    assert entry.started_at_ms == _START // 10**6
-    assert len((await _index_page(session, "platform", http_status="2xx")).items) == 1
-    assert not (await _index_page(session, "platform", model=43)).items
-    assert not (await _index_page(session, "router", http_status="2xx")).items
-    assert not (await _index_page(session, "router", instance_id=7)).items
-    assert len((await _index_page(session, "router", http_status="4xx")).items) == 1
-    assert not (await _index_page(session, "engine", identifier="other")).items
-    for identifier in ("native", "00AD"):
-        page = await _index_page(session, "engine", identifier=identifier)
-        assert [r.engine_phase for r in page.items] == ["decode", "prefill"]
-        assert page.next_cursor is None
+    assert all(r.outcome is None and r.has_engine is None for r in page.items)
+    assert page.items[0].started_at_ms == 100111
+    assert page.items[0].duration_ms == 2.3
+    assert page.next_cursor is None
+    client.get_json.assert_awaited_once()
+    url, params = client.get_json.await_args.args
+    assert url == "http://tempo/api/search"
+    assert " | by(span:id) | select(span:id," in params["q"]
+    assert "most_recent=true" in params["q"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["2xx", "3xx", "4xx", "5xx"])
-async def test_instance_and_status_filters_keep_page_boundaries(session, status):
-    batch = _otlp_batch()
-    del batch.resource_spans[1:]
-    gateway = batch.resource_spans[0].scope_spans[0].spans[0]
-    attrs = {a.key: a.value for a in gateway.attributes}
+async def test_platform_search_excludes_higress_dispatch_with_post_method():
+    ingress = _entry(1)
+    dispatch = _entry(2)
+    dispatch["name"] = "router outbound|80||model-42-7.dns egress"
+    client = _client(_grouped_trace("ab", ingress, dispatch))
 
-    def entry(i, code, instance=8):
-        attrs["http.status_code"].string_value = str(code)
-        (row,) = trace_search._project_batch(batch)
-        return dict(row, trace_id=f"{i:x}", instance_id=instance)
+    page = await _page(client)
 
-    start = int(status[0]) * 100
-    codes = [0, start - 1, start, start + 99]
-    if start < 500:
-        codes.append(start + 100)
-    await trace_search._insert_entries(
-        [entry(i, code) for i, code in enumerate(codes, 1)] + [entry(10, start, 9)]
-    )
-    filters = dict(size=1, instance_id=8, http_status=status)
-    first = await _index_page(session, "platform", **filters)
-    assert [r.status_code for r in first.items] == [start + 99]
-    assert first.next_cursor
-    last = await _index_page(session, "platform", cursor=first.next_cursor, **filters)
-    assert [r.status_code for r in last.items] == [start]
-    assert last.next_cursor is None
+    assert [row.entry_span_id for row in page.items] == [ingress["spanID"]]
+    assert not page.items[0].usage_ambiguous
+    assert page.next_cursor is None
+    client.get_json.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", [1, 10, 50])
-async def test_complete_pages_with_tied_starts_and_late_decode(session, size):
-    row = trace_search._project_batch(_otlp_batch())[-1]
-    rows = [
-        dict(row, trace_id=f"{i // 3 + 1:x}", entry_span_id=f"{i:016x}")
-        for i in range(1, 102)
-    ]
-    rows[0]["started_ns"] += 1
-    await trace_search._insert_entries(rows[::-1])
-    expected = sorted(
-        [(r["started_ns"], r["trace_id"], r["entry_span_id"]) for r in rows],
-        reverse=True,
+async def test_same_second_and_partial_trace_use_only_search_across_pages():
+    client = _client(
+        _grouped_trace("b", _entry(1), _entry(2, start=100111000001)),
+        _trace("a", _entry(4, start=100111000002)),
     )
     cursor = None
-    found = []
-    while True:
-        page = await _index_page(session, "engine", size=size, cursor=cursor)
-        found.extend((e.trace_id, e.entry_span_id) for e in page.items)
-        assert len(found) <= len(rows)
-        if not page.next_cursor:
-            break
-        assert len(page.items) == size
+    for expected in (4, 2, 1):
+        page = await _page(client, cursor, page_size=1)
+        assert [r.entry_span_id for r in page.items] == [f"{expected:016x}"]
         cursor = page.next_cursor
-    assert found == [key[1:] for key in expected]
+    assert cursor is None
+    assert {call.args[0] for call in client.get_json.await_args_list} == {
+        "http://tempo/api/search"
+    }
 
 
-@pytest.mark.asyncio
-async def test_cleanup_by_time_and_capacity(session, monkeypatch):
-    monkeypatch.setattr(trace_search.time, "time_ns", lambda: _START + 100)
-    monkeypatch.setattr(trace_search, "tempo_retention_ns", lambda: 100)
-    monkeypatch.setattr(trace_search, "_DELETE_BATCH", 2)
-    row = trace_search._project_batch(_otlp_batch())[0]
-    rows = [
-        dict(row, trace_id=f"{i + 5:x}", started_ns=_START + i) for i in range(-2, 11)
-    ]
-    await trace_search._insert_entries(rows)
-    await trace_search.prune_entries()
-    assert min((await session.exec(select(Entry.started_ns))).all()) == _START
-    monkeypatch.setattr(
-        trace_search.envs,
-        "TRACE_INDEX_MAX_BYTES",
-        10 * trace_search.envs.TRACE_INDEX_ENTRY_BYTES,
-    )
-    await trace_search.prune_entries()
-    await trace_search.prune_entries()
-    starts = (
-        await session.exec(select(Entry.started_ns).order_by(Entry.started_ns))
-    ).all()
-    assert starts == list(range(_START + 2, _START + 11))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("replicas", [2, 3])
-async def test_concurrent_pruners_keep_the_same_newest_rows(
-    session, monkeypatch, replicas
-):
-    monkeypatch.setattr(trace_search.time, "time_ns", lambda: _START + 100)
-    monkeypatch.setattr(trace_search, "tempo_retention_ns", lambda: 100)
-    monkeypatch.setattr(trace_search, "_DELETE_BATCH", 1)
-    monkeypatch.setattr(
-        trace_search.envs,
-        "TRACE_INDEX_MAX_BYTES",
-        10 * trace_search.envs.TRACE_INDEX_ENTRY_BYTES,
-    )
-    row = trace_search._project_batch(_otlp_batch())[0]
-    await trace_search._insert_entries(
-        [dict(row, trace_id=f"{i + 1:x}", started_ns=_START + i) for i in range(11)]
-    )
-
-    # All replicas count the same rows. Resume the slow ones after the first
-    # replica has already reclaimed the excess.
-    counted = asyncio.Barrier(replicas)
-    finished = asyncio.Event()
-    execute = AsyncSession.exec
-
-    async def delay_after_count(self, statement, *args, **kwargs):
-        result = await execute(self, statement, *args, **kwargs)
-        if "count(" in str(statement).lower():
-            if await counted.wait():
-                await finished.wait()
-        return result
-
-    async def prune():
-        try:
-            await trace_search.prune_entries()
-        finally:
-            finished.set()
-
-    monkeypatch.setattr(AsyncSession, "exec", delay_after_count)
-    await asyncio.wait_for(asyncio.gather(*(prune() for _ in range(replicas))), 5)
-    starts = (
-        await session.exec(select(Entry.started_ns).order_by(Entry.started_ns))
-    ).all()
-    assert starts == list(range(_START + 2, _START + 11))
-
-
-@pytest.mark.asyncio
-async def test_capacity_cutoff_preserves_entries_tied_at_the_boundary(
-    session, monkeypatch
-):
-    monkeypatch.setattr(trace_search.time, "time_ns", lambda: _START + 100)
-    monkeypatch.setattr(trace_search, "tempo_retention_ns", lambda: 100)
-    monkeypatch.setattr(
-        trace_search.envs,
-        "TRACE_INDEX_MAX_BYTES",
-        10 * trace_search.envs.TRACE_INDEX_ENTRY_BYTES,
-    )
-    row = trace_search._project_batch(_otlp_batch())[0]
-    starts = [-1, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]
-    await trace_search._insert_entries(
-        [
-            dict(row, trace_id=f"{i + 1:x}", started_ns=_START + t)
-            for i, t in enumerate(starts)
-        ]
-    )
-    await trace_search.prune_entries()
-    kept = (
-        await session.exec(select(Entry.started_ns).order_by(Entry.started_ns))
-    ).all()
-    assert kept == [_START + t for t in starts[1:]]
-
-
-@pytest.mark.asyncio
-async def test_partial_rejection_skips_index_batch(caplog):
-    sink = trace_search.TraceIndex()
-    response = ExportTraceServiceResponse()
-    response.partial_success.rejected_spans = 1
-    await sink.accept(_otlp_batch(), response)
-    assert not sink.pending
-    assert "partial Tempo rejection" in caplog.text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("serialized", [True, False])
-async def test_projection_failure_keeps_valid_entries(monkeypatch, serialized):
-    sink = trace_search.TraceIndex()
-    batch = _otlp_batch()
-    project = trace_search._project
-
-    def fail_engine(span, trace_id, scope, model_id):
-        if scope == "engine":
-            raise ValueError
-        return project(span, trace_id, scope, model_id)
-
-    monkeypatch.setattr(trace_search, "_project", fail_engine)
-    await sink.accept(
-        batch.SerializeToString() if serialized else batch, ExportTraceServiceResponse()
-    )
-    assert [row["scope"] for row in sink.pending] == ["platform", "router"]
-
-
-@pytest.mark.asyncio
-async def test_undecodable_batch_is_logged(caplog):
-    sink = trace_search.TraceIndex()
-    await sink.accept(b"invalid protobuf", ExportTraceServiceResponse())
-    assert not sink.pending
-    assert "Failed to decode trace batch" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_cancelled_projection_holds_slot_until_thread_finishes(monkeypatch):
-    sink = trace_search.TraceIndex()
-    sink._projection_slots = asyncio.Semaphore(1)
-    started, release = threading.Event(), threading.Event()
-
-    def project(batch):
-        started.set()
-        assert release.wait(timeout=5)
-        return [{"batch": batch}]
-
-    monkeypatch.setattr(trace_search, "_project_batch", project)
-    result = ExportTraceServiceResponse()
-    first = asyncio.create_task(sink.accept(b"first", result))
-    try:
-        assert await asyncio.to_thread(started.wait, 2)
-        for _ in range(2):
-            first.cancel()
-            await asyncio.sleep(0)
-            assert sink._projection_slots.locked()
-    finally:
-        release.set()
-        await asyncio.gather(first, return_exceptions=True)
-    assert first.cancelled()
-    await asyncio.wait_for(sink.accept(b"second", result), timeout=2)
-    assert list(sink.pending) == [{"batch": b"second"}]
-
-
-@pytest.mark.asyncio
-async def test_flush_during_decode_keeps_the_incoming_batch(monkeypatch):
-    sink = trace_search.TraceIndex()
-    drained = sink.pending
-
-    async def decode(function, *args):
-        sink.pending = type(drained)()
-        return function(*args)
-
-    monkeypatch.setattr(trace_search.asyncio, "to_thread", decode)
-    await sink.accept(_otlp_batch(), ExportTraceServiceResponse())
-    assert not drained
-    assert len(sink.pending) == 4
-
-
-@pytest.mark.asyncio
-async def test_shutdown_drains_pending_rows_and_retries_one_failed_write(monkeypatch):
-    sink = trace_search.TraceIndex()
-    insert = AsyncMock(side_effect=[RuntimeError(), None])
-    monkeypatch.setattr(trace_search, "_insert_entries", insert)
-    monkeypatch.setattr(trace_search.asyncio, "sleep", AsyncMock())
-    await sink.accept(_otlp_batch(), ExportTraceServiceResponse())
-    sink.stopped.set()
-    await sink.run()
-    assert insert.await_count == 2
-    assert len(insert.await_args.args[0]) == 4
-    assert not sink.pending
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("second", [11, 12])
-async def test_platform_usage_ambiguity_survives_pagination_and_filters(
-    session, second
-):
-    row = trace_search._project_batch(_otlp_batch())[0]
-    rows = [
-        dict(
-            row,
-            entry_span_id=f"{i:016x}",
-            started_ns=_START - i,
-            request_id="shared" if i in (10, second) else f"unique-{i}",
-            instance_id=i,
+def _block_client(*blocks):
+    client = _client()
+    fragments = []
+    for block in blocks:
+        metadata = []
+        for trace in block:
+            started = int(trace["startTimeUnixNano"])
+            ended = max(
+                int(span["startTimeUnixNano"]) + int(span["durationNanos"])
+                for group in trace["spanSets"]
+                for span in group["spans"]
+            )
+            metadata.append((started, ended, trace))
+        fragments.append(
+            (min(t[0] for t in metadata), max(t[1] for t in metadata), metadata)
         )
-        for i in range(1, 21)
+
+    def search(url, params):
+        start, end = params["start"] * 10**9, params["end"] * 10**9
+        overlapping = {}
+        for block_start, block_end, block in fragments:
+            if block_end < start or block_start > end:
+                continue
+            for started, ended, trace in block:
+                if ended < start or started > end:
+                    continue
+                groups = trace["spanSets"]
+                if "trace:duration>span:duration" in params["q"]:
+                    groups = [
+                        group
+                        for group in groups
+                        if any(
+                            ended - started > int(span["durationNanos"])
+                            for span in group["spans"]
+                        )
+                    ]
+                if groups:
+                    # Tempo merges the matching fragments before ranking traces.
+                    combined = overlapping.setdefault(
+                        trace["traceID"], {**trace, "spanSets": []}
+                    )
+                    combined["startTimeUnixNano"] = str(
+                        min(started, int(combined["startTimeUnixNano"]))
+                    )
+                    combined["spanSets"].extend(groups)
+        ordered = sorted(
+            overlapping.values(),
+            key=lambda trace: int(trace["startTimeUnixNano"]),
+            reverse=True,
+        )
+        return {"traces": ordered[: params["limit"]]}
+
+    client.get_json.side_effect = search
+    return client
+
+
+def _sliced_client(*traces):
+    client = _client()
+
+    def search(url, params):
+        start, end = params["start"] * 10**9, params["end"] * 10**9
+        overlapping = []
+        for trace in traces:
+            groups = [
+                group
+                for group in trace["spanSets"]
+                if any(
+                    int(span["startTimeUnixNano"]) <= end
+                    and int(span["startTimeUnixNano"]) + int(span["durationNanos"])
+                    >= start
+                    for span in group["spans"]
+                )
+            ]
+            if groups:
+                overlapping.append({**trace, "spanSets": groups})
+        overlapping.sort(
+            key=lambda trace: int(trace["startTimeUnixNano"]), reverse=True
+        )
+        return {"traces": overlapping[: params["limit"]]}
+
+    client.get_json.side_effect = search
+    return client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("page_size", [3, 10])
+@pytest.mark.parametrize("cross_block", [False, True])
+async def test_pd_entries_survive_pagination(page_size, cross_block):
+    def span(number, second, role):
+        return {
+            "spanID": f"{number:016x}",
+            "name": "llm_request",
+            "startTimeUnixNano": str(second * 10**9 + 500_000),
+            "durationNanos": "32000000",
+            "attributes": [
+                {"key": key, "value": {"stringValue": value}}
+                for key, value in {
+                    "service.name": f"vllm.{role}",
+                    "gpustack.engine_role": role,
+                    "gpustack.model_id": "42",
+                    "gpustack.engine_instance_id": "7",
+                    "gen_ai.request.id": f"req-{number}",
+                }.items()
+            ],
+        }
+
+    def fragment(trace_id, *spans):
+        return {
+            **_grouped_trace(f"{trace_id:x}", *spans),
+            "startTimeUnixNano": spans[0]["startTimeUnixNano"],
+        }
+
+    prefill = span(1, 91, "prefill")
+    decode = span(14, 108, "decode")
+    ordinary = [fragment(i, span(i, 91 + i, "engine")) for i in range(2, 14)]
+    if cross_block:
+        blocks = [[fragment(1, prefill)], ordinary, [fragment(1, decode)]]
+    else:
+        blocks = [[fragment(1, prefill, decode), *ordinary]]
+    client = _block_client(*blocks)
+
+    seen = []
+    cursor = None
+    for _ in range(5):
+        page = await _page(client, cursor, page_size=page_size, scope="engine")
+        seen.extend((r.request_id, r.engine_phase) for r in page.items)
+        cursor = page.next_cursor
+        if cursor is None:
+            break
+    assert cursor is None
+    assert seen == [
+        ("req-14", "decode"),
+        *((f"req-{i}", None) for i in range(13, 1, -1)),
+        ("req-1", "prefill"),
     ]
-    await trace_search._insert_entries(
-        rows
-        + [
-            dict(rows[0], trace_id="ce", model_id=43),
-            dict(rows[1], trace_id="de", scope="router"),
-        ]
+
+
+@pytest.mark.asyncio
+async def test_batch_search_keeps_new_entries_from_old_traces():
+    early_root = _grouped_trace(
+        "9", _entry(1, start=91 * 10**9), _entry(5, start=108 * 10**9)
     )
-    first = await _index_page(session, "platform")
-    last = await _index_page(session, "platform", cursor=first.next_cursor)
-    assert not last.next_cursor
-    for item in first.items + last.items:
-        assert item.usage_ambiguous == (item.request_id == "shared")
-    filtered = await _index_page(session, "platform", instance_id=second)
-    assert filtered.items[0].usage_ambiguous
+    early_root["startTimeUnixNano"] = str(91 * 10**9)
+    client = _sliced_client(
+        early_root,
+        _timed_trace(2, 96 * 10**9),
+        _timed_trace(3, 100 * 10**9),
+        _timed_trace(4, 101 * 10**9),
+    )
+
+    cursor = None
+    for expected in ([5, 4], [3, 2], [1]):
+        page = await _page(client, cursor, page_size=2)
+        assert [int(row.entry_span_id, 16) for row in page.items] == expected
+        cursor = page.next_cursor
+    assert cursor is None
+    assert any(call.args[1]["start"] > 90 for call in client.get_json.await_args_list)
 
 
-@pytest.mark.parametrize("value", ["", "12GiB", "0", "-1", "1000", "1279"])
-def test_invalid_budget_cannot_empty_trace_index(monkeypatch, caplog, value):
-    monkeypatch.setenv("GPUSTACK_TRACE_INDEX_MAX_BYTES", value)
-    assert trace_search.envs._trace_index_max_bytes() == 24 * 1024**3
-    assert "GPUSTACK_TRACE_INDEX_MAX_BYTES" in caplog.text
-    monkeypatch.setenv("GPUSTACK_TRACE_INDEX_MAX_BYTES", "1280")
-    assert trace_search.envs._trace_index_max_bytes() == 1280
+@pytest.mark.asyncio
+async def test_older_traces_can_fill_a_page_with_later_entries():
+    # The first query only sees newer roots, while earlier roots contain
+    # enough later entries to fill the whole page.
+    traces = []
+    for i in range(1, 16):
+        span = _entry(i, start=(107 if i <= 8 else 100) * 10**9 + i)
+        trace = _trace(f"{i:x}", span)
+        trace["startTimeUnixNano"] = str((91 if i <= 8 else 100) * 10**9 + i)
+        traces.append(trace)
+    client = _sliced_client(*traces)
+    cursor = None
+    seen = []
+    for _ in range(5):
+        page = await _page(client, cursor, page_size=3)
+        seen.extend(int(row.entry_span_id, 16) for row in page.items)
+        cursor = page.next_cursor
+    assert seen == [*range(8, 0, -1), *range(15, 8, -1)]
+    assert cursor is None
 
 
-@pytest.mark.parametrize("span_id", [bytes(8), b"x" * 7, b"x" * 9])
-def test_invalid_span_id_only_discards_its_own_entry(span_id):
-    batch = _otlp_batch()
-    batch.resource_spans[0].scope_spans[0].spans[0].span_id = span_id
-    assert [r["scope"] for r in trace_search._project_batch(batch)] == [
-        "router",
-        "engine",
-        "engine",
+@pytest.mark.asyncio
+async def test_entry_cursor_skips_consumed_rows_when_a_newer_trace_arrives():
+    traces = [_timed_trace(i, 100 * 10**9 + i) for i in range(1, 31)]
+    first = await _page(_sliced_client(*traces))
+    client = _sliced_client(*traces, _timed_trace(31, 100 * 10**9 + 31))
+    second = await _page(client, first.next_cursor)
+    assert [int(row.entry_span_id, 16) for row in second.items] == list(
+        range(20, 10, -1)
+    )
+
+
+@pytest.mark.asyncio
+async def test_dense_same_second_keeps_all_entries():
+    client = _sliced_client(*(_trace(str(i), _entry(i)) for i in range(1, 6)))
+
+    page = await _page(client, page_size=2)
+
+    assert [int(row.entry_span_id, 16) for row in page.items] == [5, 4]
+    assert page.next_cursor is not None
+    expanded = [
+        call.args[1]
+        for call in client.get_json.await_args_list
+        if call.args[1]["limit"] > 3
+    ]
+    assert expanded
+    assert all(p["limit"] <= 6 for p in expanded)
+    seen = [5, 4]
+    while page.next_cursor:
+        page = await _page(client, page.next_cursor, page_size=2)
+        seen.extend(int(row.entry_span_id, 16) for row in page.items)
+        assert len(seen) <= 5
+    assert seen == [5, 4, 3, 2, 1]
+
+
+def _timed_trace(number, start, *, duration=None, **kwargs):
+    span = _entry(number, start=start, **kwargs)
+    if duration is not None:
+        span["durationNanos"] = str(duration)
+    return {**_trace(f"{number:x}", span), "startTimeUnixNano": str(start)}
+
+
+@pytest.mark.asyncio
+async def test_long_entries_overlapping_newer_batches_do_not_exhaust_search_budget():
+    client = _sliced_client(
+        *(_timed_trace(i, 90 * 10**9 + i, duration=15 * 10**9) for i in range(1, 41))
+    )
+
+    page = await _page(client)
+
+    assert [int(row.entry_span_id, 16) for row in page.items] == list(range(40, 30, -1))
+    assert page.next_cursor
+    assert client.get_json.await_count < trace_search._MAX_SEARCH_REQUESTS
+
+
+@pytest.mark.asyncio
+async def test_entry_pages_use_ten_candidates_and_one_lookahead():
+    client = _sliced_client(
+        *(_timed_trace(i, (90 + i) * 10**9 + 1) for i in range(1, 41))
+    )
+
+    cursor = TracePagePosition(start=90, end=135, before=135).encode()
+    for newest, limits in ((40, [11, 22]), (30, [12, 23]), (20, [12, 23]), (10, [12])):
+        client.get_json.reset_mock()
+        page = await _page(client, cursor)
+        assert [int(row.entry_span_id, 16) for row in page.items] == list(
+            range(newest, newest - 10, -1)
+        )
+        cursor = page.next_cursor
+        assert bool(cursor) == (newest != 10)
+        calls = client.get_json.await_args_list
+        assert all(call.args[0].endswith("/api/search") for call in calls)
+        assert [call.args[1]["limit"] for call in calls] == limits
+
+
+@pytest.mark.asyncio
+async def test_rejected_candidates_continue_from_the_next_batch():
+    traces = [
+        _timed_trace(i, (90 + i) * 10**9 + 1, model=420 if i in (17, 19) else 42)
+        for i in range(1, 20)
+    ]
+    client = _sliced_client(*traces)
+
+    first = await _page(client)
+    assert first.next_cursor
+    expected = [18, *range(16, 7, -1)]
+    assert [int(row.entry_span_id, 16) for row in first.items] == expected
+    calls = [c.args[1] for c in client.get_json.await_args_list]
+    assert calls[0]["limit"] == 11
+    assert any(c["end"] == 100 and c["limit"] == 11 for c in calls[1:])
+    second = await _page(client, first.next_cursor)
+    assert [int(row.entry_span_id, 16) for row in second.items] == list(range(7, 0, -1))
+    assert second.next_cursor is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [False, True])
+@pytest.mark.parametrize("keep", [0, 2])
+async def test_batch_budget_resumes_after_completed_candidates(
+    monkeypatch, timeout, keep
+):
+    traces = [
+        _timed_trace(
+            i, (90 + i) * 10**9 + 1, model=42 if i <= 9 or i > 19 - keep else 420
+        )
+        for i in range(1, 20)
+    ]
+    client = _sliced_client(*traces)
+    if timeout:
+        search = client.get_json.side_effect
+
+        def delayed(url, params):
+            if params["end"] < 110:
+                raise TimeoutError
+            return search(url, params)
+
+        client.get_json.side_effect = delayed
+    else:
+        monkeypatch.setattr(trace_search, "_MAX_SEARCH_REQUESTS", 2)
+
+    first = await _page(client)
+    assert [int(row.entry_span_id, 16) for row in first.items] == list(
+        range(19, 19 - keep, -1)
+    )
+    assert first.next_cursor and first.next_cursor != first.cursor
+    second = await _page(_sliced_client(*traces), first.next_cursor)
+    assert [int(row.entry_span_id, 16) for row in second.items] == list(range(9, 0, -1))
+    assert second.next_cursor is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dense_count", [1024, 1025])
+async def test_saturated_opening_second_keeps_newer_entries_within_search_budget(
+    dense_count,
+):
+    start = 90
+    end = start + 24 * 60 * 60
+    opening = [
+        {
+            **_trace(f"{i:x}", _entry(i, start=start * 10**9 + 1)),
+            "startTimeUnixNano": str(start * 10**9),
+        }
+        for i in range(1, dense_count + 1)
+    ]
+    # These entries are newer, but Tempo caps the result by trace start time.
+    newer = [
+        {
+            **_trace(f"{i:x}", _entry(i, start=(start + 1) * 10**9)),
+            "startTimeUnixNano": str((start - 1) * 10**9),
+        }
+        for i in range(dense_count + 1, dense_count + 4)
+    ]
+    client = _sliced_client(*opening, *newer)
+    cursor = TracePagePosition(start=start, end=end, before=end).encode()
+
+    page = await _page(client, cursor, page_size=2)
+
+    assert [int(row.entry_span_id, 16) for row in page.items] == [
+        dense_count + 3,
+        dense_count + 2,
+    ]
+    assert page.next_cursor is not None
+    assert client.get_json.await_count < trace_search._MAX_SEARCH_REQUESTS
+
+    second = await _page(client, page.next_cursor, page_size=2)
+    # All opening traces have identical timestamps, so compare normalized IDs.
+    newest_opening = max(range(1, dense_count + 1), key=lambda i: f"{i:x}")
+    assert [int(row.entry_span_id, 16) for row in second.items] == [
+        dense_count + 1,
+        newest_opening,
     ]
 
 
-def test_project_normalizes_attributes_without_truncating_ids():
-    batch = _otlp_batch()
-    gateway = batch.resource_spans[0].scope_spans[0].spans[0]
-    attrs = {a.key: a.value for a in gateway.attributes}
-    attrs["gpustack.request_id"].string_value = "a" * 256
-    attrs["response_flags"].string_value = "UC," * 100 + "DC"
-    attrs["http.status_code"].string_value = "0"
-    engine = batch.resource_spans[2]
-    engine.resource.attributes[0].value.string_value = "b" * 300
-    attrs = {a.key: a.value for a in engine.scope_spans[0].spans[0].attributes}
-    attrs["rid"].string_value = "x" * 255
-    platform, router, prefill, decode = trace_search._project_batch(batch)
-    assert platform["request_id"] is None
-    assert platform["status_code"] == 0 and platform["status_class"] is None
-    assert len(platform["response_flags"]) <= 255 and platform["disconnected"]
-    assert len(prefill["observed_by"]) == 255
-    assert prefill["request_id"] == "x" * 255
-    assert router["request_id"] == "router" and decode["request_id"] == "native"
-    assert "alternate_id" not in prefill
+@pytest.mark.asyncio
+async def test_distinct_nanoseconds_use_the_skipped_count_within_a_second():
+    client = _sliced_client(*(_timed_trace(i, 100 * 10**9 + i) for i in range(1, 1101)))
+    cursor = None
+    for i in range(6):
+        client.get_json.reset_mock()
+        page = await _page(client, cursor)
+        ids = [int(row.entry_span_id, 16) for row in page.items]
+        assert ids == list(range(1100 - 10 * i, 1090 - 10 * i, -1))
+        cursor = page.next_cursor
+        assert cursor
+        calls = [call.args[1] for call in client.get_json.await_args_list]
+        assert calls[0]["limit"] == (i + 1) * 10 + 1
+        overlap = calls[1:]
+        assert all(call["start"] == 100 for call in overlap)
+        limits = [call["limit"] for call in overlap]
+        assert limits[0] == calls[0]["limit"] + 11
+        assert limits[1:] == [limit * 2 for limit in limits[:-1]]
+        assert limits[-2] <= 1100 < limits[-1]
 
 
-def test_invalid_service_does_not_discard_sibling_groups():
-    batch = _otlp_batch()
-    batch.resource_spans[2].resource.attributes[0].value.int_value = 123
-    assert [r["scope"] for r in trace_search._project_batch(batch)] == [
-        "platform",
-        "router",
-        "engine",
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget", ["traces", "requests"])
+async def test_exhausted_search_budget_returns_search_limit_error(monkeypatch, budget):
+    if budget == "traces":
+        monkeypatch.setattr(request_traces, "_MAX_SEARCH_LIMIT", 4)
+    else:
+        monkeypatch.setattr(trace_search, "_MAX_SEARCH_REQUESTS", 1)
+    client = _sliced_client(*(_trace(str(i), _entry(i)) for i in range(1, 6)))
+
+    with pytest.raises(ServiceUnavailableException) as exc:
+        await _page(client, page_size=2)
+
+    assert exc.value.details == {"code": "trace_search_limit"}
+
+
+@pytest.mark.asyncio
+async def test_incomplete_tempo_jobs_do_not_produce_a_partial_page():
+    client = _client()
+    client.get_json.return_value = {
+        "traces": [_trace("1", _entry(1))],
+        "metrics": {"totalJobs": 2, "completedJobs": 1},
+    }
+
+    with pytest.raises(ServiceUnavailableException, match="incomplete") as exc:
+        await _page(client)
+
+    assert exc.value.details is None
+
+
+@pytest.mark.asyncio
+async def test_truncated_spanset_retries_metadata_or_fails_explicitly():
+    truncated = {"traces": [_trace("1", _entry(1), matched=5)]}
+    client = _client()
+    client.get_json.side_effect = [
+        truncated,
+        {"traces": [_trace("1", *(_entry(i) for i in range(1, 6)))]},
     ]
+    assert len((await _page(client)).items) == 5
+    first, retry = client.get_json.await_args_list
+    assert first.args[1]["spss"] < retry.args[1]["spss"]
+    client.get_json.side_effect = [truncated, truncated]
+    with pytest.raises(ServiceUnavailableException, match="narrow"):
+        await _page(client)
 
 
 @pytest.mark.asyncio
-async def test_overflow_preserves_queued_records(monkeypatch, caplog):
-    monkeypatch.setattr(trace_search, "_MAX_PENDING", 4)
-    sink = trace_search.TraceIndex()
-    await sink.accept(_otlp_batch(), ExportTraceServiceResponse())
-    batch = _otlp_batch()
-    for group in batch.resource_spans:
-        group.scope_spans[0].spans[0].start_time_unix_nano += 10**9
-    await sink.accept(batch, ExportTraceServiceResponse())
-    assert len(sink.pending) == 4
-    assert {row["started_ns"] for row in sink.pending} == {_START}
-    assert "Trace index queue full, dropping 4 entries" in caplog.text
+async def test_grouped_spans_resume_a_trace_across_many_pages():
+    trace = _grouped_trace("ab", *(_entry(i) for i in range(1, 258)), _entry(1))
+    client = _client(trace)
+    cursor = None
+    seen = []
+    for _ in range(26):
+        page = await _page(client, cursor)
+        seen.extend(int(row.entry_span_id, 16) for row in page.items)
+        cursor = page.next_cursor
+        if not cursor:
+            break
+    assert cursor is None
+    assert seen == list(range(257, 0, -1))
+    assert all(
+        call.args[0].endswith("/api/search") for call in client.get_json.await_args_list
+    )
+
+
+@pytest.mark.parametrize("instance", [None, 1234])
+@pytest.mark.parametrize("status", ["2xx", "disconnected"])
+def test_long_platform_id_keeps_disconnect_instance_and_tempo_filters(instance, status):
+    identifier = "z" * 255
+    search = trace_search._EntrySearch("platform", 42, instance, status, identifier)
+    query = search.query()
+    predicate, projection = query.split(" | by(span:id) | select(")
+    assert f'span.gpustack.request_id="{identifier}"' in predicate
+    assert "span.gpustack.model_id=42" in predicate
+    if status == "2xx":
+        assert "span.http.response.status_code>=200" in predicate
+        assert "span.gpustack.cancelled" in projection
+    else:
+        assert "span.gpustack.cancelled=true" in predicate
+    if instance is None:
+        assert "span.gpustack.model_instance_id" in projection
+    else:
+        assert f"span.gpustack.model_instance_id={instance}" in predicate
+    assert len(query.encode()) <= 1024
+
+
+@pytest.mark.parametrize("scope", ["router", "engine"])
+@pytest.mark.parametrize("size", [200, 255])
+def test_long_native_ids_keep_an_exact_tempo_predicate(scope, size):
+    identifier = "z" * size
+    query = trace_search._EntrySearch(scope, 2**63 - 1, None, None, identifier).query()
+    assert 'resource.gpustack.model_id=' in query
+    assert f'span.gen_ai.request.id="{identifier}"' in query
+    other = "rid" if scope == "engine" else "request_id"
+    assert f'span.{other}="{identifier}"' in query
+    assert len(query.encode()) <= 1024
 
 
 @pytest.mark.asyncio
-async def test_write_failure_is_logged_after_retry(monkeypatch, caplog):
-    sink = trace_search.TraceIndex()
-    insert = AsyncMock(side_effect=RuntimeError)
-    monkeypatch.setattr(trace_search, "_insert_entries", insert)
-    monkeypatch.setattr(trace_search.asyncio, "sleep", AsyncMock())
-    await sink.accept(_otlp_batch(), ExportTraceServiceResponse())
-    sink.stopped.set()
-    await sink.run()
-    assert insert.await_count == 2
-    assert "Failed to store 4 trace entries" in caplog.text
+async def test_scoped_identifier_matches_trace_and_request_with_row_filters():
+    client = _client(
+        _trace("ab", _entry(1), _entry(2, instance=8)),
+        _trace("cd", _entry(3, request_id="00AB"), _entry(4)),
+        _trace("ef", _entry(5, status="404", request_id="00AB")),
+    )
+    page = await _page(client, q="00AB", status="2xx", instance=7)
+    assert {r.trace_id for r in page.items} == {"ab", "cd"}
+    query = client.get_json.await_args.args[1]["q"]
+    assert 'span.gpustack.request_id="00AB"' in query and "trace:id=" in query
+    assert "model-42-" in query
 
 
 @pytest.mark.asyncio
-async def test_cleanup_runs_at_startup_and_every_thirty_minutes(monkeypatch):
-    prune = AsyncMock()
-    sleep = AsyncMock(side_effect=asyncio.CancelledError)
-    monkeypatch.setattr(trace_search, "prune_entries", prune)
-    monkeypatch.setattr(trace_search.asyncio, "sleep", sleep)
-    with pytest.raises(asyncio.CancelledError):
-        await trace_search.TraceIndex().cleanup()
-    prune.assert_awaited_once()
-    sleep.assert_awaited_once_with(1800)
+async def test_scoped_identifier_escapes_literals_and_remains_bounded():
+    identifier = '"\\\n你好' * 50
+    client = _client(_trace("ab", _entry(1, request_id=identifier), _entry(2)))
+    page = await _page(client, q=identifier)
+    assert [r.request_id for r in page.items] == [identifier]
+    query = client.get_json.await_args.args[1]["q"]
+    assert query.isascii() and len(query) <= 1024
 
 
 @pytest.mark.asyncio
-async def test_gen_ai_request_id_remains_searchable_when_it_is_the_primary_id(session):
-    batch = _otlp_batch()
-    engine = batch.resource_spans[2]
-    engine.resource.attributes[0].value.string_value = "vllm.prefill"
-    span = engine.scope_spans[0].spans[0]
-    span.name = "llm_request"
-    del span.attributes[:]
-    _attrs(span.attributes, **{"gen_ai.request.id": "vllm-primary"})
-    await trace_search._insert_entries(trace_search._project_batch(batch))
-    page = await _index_page(session, "engine", identifier="vllm-primary")
-    assert [item.request_id for item in page.items] == ["vllm-primary"]
-    assert not (await _index_page(session, "engine", identifier="other")).items
+@pytest.mark.parametrize("scope", ["platform", "router", "engine"])
+@pytest.mark.parametrize(
+    "identifier", [None, "f" * 32, '"\\\n你好' * 50], ids=["none", "hex", "fallback"]
+)
+async def test_scoped_search_preserves_grouping_within_the_tempo_scanner_limit(
+    scope, identifier
+):
+    client = _client()
+    model_id = 2**63 - 1
+    await search_trace_entries(
+        client,
+        "http://tempo",
+        model_id,
+        position=TracePagePosition(start=90, end=110, before=110),
+        page_size=10,
+        identifier=identifier,
+        instance_id=model_id,
+        scope=scope,
+        http_status={"platform": "disconnected", "router": "2xx", "engine": None}[
+            scope
+        ],
+    )
+    query = client.get_json.await_args.args[1]["q"]
+    assert len(query.encode()) <= 1024
+    assert " | by(span:id) | select(" in query
+    if identifier == "f" * 32:
+        assert f'trace:id="{identifier}"' in query
+    else:
+        assert "trace:id=" not in query
+
+
+@pytest.mark.asyncio
+async def test_span_time_and_identity_are_independent_of_the_trace_root():
+    trace = _trace("aaa", _entry(1), _entry(2))
+    trace["startTimeUnixNano"] = "89000000000"
+    trace["spanSet"] = trace.pop("spanSets")[0]
+    trace["spanSet"]["spans"][1]["startTimeUnixNano"] = "110000000000"
+    page = await _page(_client(trace))
+    assert [row.entry_span_id for row in page.items] == ["0000000000000001"]
+    assert not page.items[0].usage_ambiguous

@@ -1,11 +1,12 @@
 """Resource accounting for one scheduling view, independent of workload storage."""
 
 import logging
+from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from gpustack.policies.base import Allocated, Allocatable
 from gpustack.schemas.models import ModelInstance, RoleNameEnum
-from gpustack.schemas.workers import Worker
+from gpustack.schemas.workers import SystemReserved, Worker
 
 logger = logging.getLogger(__name__)
 
@@ -62,9 +63,11 @@ def compute_workers_allocated(
     """
     allocated = {worker_id: Allocated(ram=0, vram={}) for worker_id in worker_ids}
 
-    def add_vram(worker: Allocated, claim):
+    def add_vram(worker: Allocated, claim, claim_type: Optional[str]):
+        typed = worker.vram_by_type.setdefault(claim_type, {})
         for gpu_index, vram in (claim.vram or {}).items():
             worker.vram[gpu_index] = worker.vram.get(gpu_index, 0) + vram
+            typed[gpu_index] = typed.get(gpu_index, 0) + vram
 
     for mi in all_model_instances:
         primary = allocated.get(mi.worker_id)
@@ -76,7 +79,7 @@ def compute_workers_allocated(
                 if mi.gpu_indexes and (
                     gpu_type is None or mi.gpu_type is None or mi.gpu_type == gpu_type
                 ):
-                    add_vram(primary, claim)
+                    add_vram(primary, claim, mi.gpu_type)
 
         if mi.distributed_servers and mi.distributed_servers.subordinate_workers:
             for sw in mi.distributed_servers.subordinate_workers:
@@ -89,9 +92,88 @@ def compute_workers_allocated(
                         or sw_gpu_type is None
                         or sw_gpu_type == gpu_type
                     ):
-                        add_vram(follower, sw.computed_resource_claim)
+                        add_vram(follower, sw.computed_resource_claim, sw_gpu_type)
 
     return allocated
+
+
+def compute_allocatable(
+    worker: Worker, allocated: Allocated, gpu_type: Optional[str] = None
+) -> Allocatable:
+    """Subtract claims and system reservations from the capacity of a Worker.
+
+    Args:
+        worker: The Worker, with its reported status.
+        allocated: Everything claimed on the Worker, on GPUs of every type.
+        gpu_type: Limit the VRAM to GPUs of this type.
+
+    Returns:
+        What the scheduler may still place on the Worker.
+    """
+    memory = worker.status.memory
+    reserved = worker.system_reserved or SystemReserved()
+    reserved_ram, reserved_vram = reserved.ram or 0, reserved.vram or 0
+
+    allocatable = Allocatable(ram=0, vram={})
+    cpu = worker_cpu_millicores(worker)
+    if cpu is not None:
+        allocatable.cpu_millicores = max(cpu - allocated.cpu_millicores, 0)
+
+    claimed = allocated.vram_for(gpu_type)
+    for gpu in worker.status.gpu_devices or []:
+        if (
+            gpu.memory is None
+            or gpu.memory.total is None
+            or (gpu_type is not None and gpu.type != gpu_type)
+        ):
+            continue
+        allocatable.vram[gpu.index] = max(
+            gpu.memory.total - claimed.get(gpu.index, 0) - reserved_vram, 0
+        )
+
+    total_ram = (memory.total if memory else None) or 0
+    allocatable.ram = max(total_ram - allocated.ram - reserved_ram, 0)
+
+    if memory and memory.is_unified_memory:
+        # Per-GPU capacity above counts only claims of the requested type,
+        # but VRAM committed on every GPU type draws from the shared memory.
+        allocatable.ram = max(
+            allocatable.ram - reserved_vram - sum(allocated.vram.values()), 0
+        )
+
+        # UMA GPU memory comes out of shared host memory, so every reported
+        # GPU is capped by what remains of it.
+        for gpu_index, vram in allocatable.vram.items():
+            allocatable.vram[gpu_index] = min(allocatable.ram, vram)
+
+    return allocatable
+
+
+@dataclass(frozen=True)
+class GPUVram:
+    """The claimed and remaining VRAM of one GPU, in bytes."""
+
+    allocated: int = 0
+    # None when the capacity of the GPU is unknown.
+    allocatable: Optional[int] = None
+
+
+def gpu_vram_usage(
+    worker: Optional[Worker], allocated: Allocated
+) -> Dict[Tuple[str, Optional[int]], GPUVram]:
+    """Map the type and index of each GPU on a Worker to its VRAM accounting."""
+    devices = (worker and worker.status and worker.status.gpu_devices) or []
+    usage = {}
+    for gpu_type in {gpu.type or None for gpu in devices}:
+        claimed = allocated.vram_for(gpu_type)
+        free = compute_allocatable(worker, allocated, gpu_type).vram
+        for gpu in devices:
+            if (gpu.type or None) == gpu_type:
+                usage[(gpu.type or "", gpu.index)] = GPUVram(
+                    allocated=claimed.get(gpu.index, 0),
+                    allocatable=free.get(gpu.index),
+                )
+    return usage
 
 
 # TODO: With unified workloads, adapt every workload to a common claim input.
@@ -158,8 +240,10 @@ class ResourceView:
         if reservation:
             allocated.ram += reservation.ram
             allocated.cpu_millicores += reservation.cpu_millicores
+            untyped = allocated.vram_by_type.setdefault(None, {})
             for index, vram in reservation.vram.items():
                 allocated.vram[index] = allocated.vram.get(index, 0) + vram
+                untyped[index] = untyped.get(index, 0) + vram
         return allocated
 
     def vram_holders(
@@ -182,52 +266,7 @@ class ResourceView:
         self, worker: Worker, gpu_type: Optional[str] = None
     ) -> Allocatable:
         """Subtract reservations and system memory, including shared UMA capacity."""
-        is_unified_memory = worker.status.memory.is_unified_memory
-        allocated = self.allocated(worker.id, gpu_type)
-
-        allocatable = Allocatable(ram=0, vram={})
-        cpu = worker_cpu_millicores(worker)
-        if cpu is not None:
-            allocatable.cpu_millicores = max(cpu - allocated.cpu_millicores, 0)
-        if worker.status.gpu_devices:
-            for _, gpu in enumerate(worker.status.gpu_devices):
-                gpu_index = gpu.index
-
-                if (
-                    gpu.memory is None
-                    or gpu.memory.total is None
-                    or (gpu_type is not None and gpu.type != gpu_type)
-                ):
-                    continue
-                allocatable_vram = max(
-                    (
-                        gpu.memory.total
-                        - allocated.vram.get(gpu_index, 0)
-                        - worker.system_reserved.vram
-                    ),
-                    0,
-                )
-                allocatable.vram[gpu_index] = allocatable_vram
-
-        allocatable.ram = max(
-            (worker.status.memory.total - allocated.ram - worker.system_reserved.ram), 0
-        )
-
-        if is_unified_memory:
-            # Per-GPU capacity above counts only claims of the requested type,
-            # but VRAM committed on every GPU type draws from the shared memory.
-            committed = allocated if gpu_type is None else self.allocated(worker.id)
-            allocatable.ram = max(
-                allocatable.ram
-                - worker.system_reserved.vram
-                - sum(committed.vram.values()),
-                0,
-            )
-
-            # UMA GPU memory comes out of shared host memory, so every reported
-            # GPU is capped by what remains of it.
-            for gpu_index, vram in allocatable.vram.items():
-                allocatable.vram[gpu_index] = min(allocatable.ram, vram)
+        allocatable = compute_allocatable(worker, self.allocated(worker.id), gpu_type)
 
         logger.debug(
             f"Worker {worker.name} gpu_type {gpu_type}, "

@@ -55,7 +55,8 @@ class WorkloadCleaner:
 
         names = set()
         model_instances_page = self._clientset.model_instances.list(
-            params={"page": -1}, use_cache=False
+            params={"assigned_worker_id": self._worker_id, "page": -1},
+            use_cache=False,
         )
         for model_instance in model_instances_page.items or []:
             managed = get_model_instance_workloads(model_instance, self._worker_id)

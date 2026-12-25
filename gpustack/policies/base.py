@@ -36,6 +36,9 @@ class ModelInstanceScheduleCandidate:
     # cache budget without re-fetching metadata or model weight sizes.
     estimated_vram_claim: Optional[int] = field(default=None, compare=False, repr=False)
     pretrained_config: Optional[Any] = field(default=None, compare=False, repr=False)
+    # The VRAM the engine can use on each GPU, where it is less than the claim
+    # reserves because other instances share the GPU.
+    usable_vram_per_gpu: Optional[int] = field(default=None, compare=False, repr=False)
     # Pool-matching GPU indexes observed per worker when scheduling without
     # explicit gpu_indexes (gpu_type_selector). Used by locked admission to
     # verify the requested card count still exists in the same pool.
@@ -101,6 +104,20 @@ class Allocatable(AllocationResource):
 @dataclass
 class Allocated(AllocationResource):
     cpu_millicores: int = 0
+    vram_by_type: Dict[Optional[str], Dict[int, int]] = field(
+        default_factory=dict, compare=False
+    )
+    """``vram`` split by GPU type, since GPUs of different types on one worker can
+    share an index. Claims under ``None`` have no type and count against all."""
+
+    def vram_for(self, gpu_type: Optional[str] = None) -> Dict[int, int]:
+        """Sum the claims per index on GPUs of one type, or of any type."""
+        if not gpu_type or not self.vram_by_type:
+            return dict(self.vram)
+        vram = dict(self.vram_by_type.get(None, {}))
+        for index, claim in self.vram_by_type.get(gpu_type, {}).items():
+            vram[index] = vram.get(index, 0) + claim
+        return vram
 
 
 @dataclass

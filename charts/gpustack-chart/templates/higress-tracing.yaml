@@ -1,8 +1,4 @@
 {{- $endpoint := include "gpustack.tracingEndpoint" . }}
-{{- $indexed := include "gpustack.traceIndexEnabled" . }}
-{{- if $indexed }}
-{{- $endpoint = printf "%s:14317" (include "gpustack.traceReceiverHost" .) }}
-{{- end }}
 {{- if and .Values.server.enabled (index .Values "higress-core" "enabled") (index .Values "higress-core" "global" "enableIstioAPI") }}
 {{- $gateway := index .Subcharts "higress-core" }}
 {{- $selector := include "gateway.selectorLabels" $gateway | fromYaml }}
@@ -47,7 +43,7 @@ spec:
                         socket_address:
                           address: {{ $host | quote }}
                           port_value: {{ atoi $port }}
-          {{- if $indexed }}
+          {{- if include "gpustack.builtinTempoEnabled" . }}
           transport_socket:
             name: envoy.transport_sockets.tls
             typed_config:
@@ -55,7 +51,7 @@ spec:
               sni: {{ $host | quote }}
               common_tls_context:
                 tls_certificate_sds_secret_configs:
-                  - name: {{ printf "kubernetes://%s" (include "gpustack.traceReceiverSecret" .) | quote }}
+                  - name: {{ printf "kubernetes://%s" (include "gpustack.tempoQueryTLSSecretName" .) | quote }}
                     sds_config:
                       ads: {}
                       resource_api_version: V3
@@ -66,7 +62,7 @@ spec:
                         matcher:
                           exact: {{ $host | quote }}
                   validation_context_sds_secret_config:
-                    name: {{ printf "kubernetes://%s-cacert" (include "gpustack.traceReceiverSecret" .) | quote }}
+                    name: {{ printf "kubernetes://%s-cacert" (include "gpustack.tempoQueryTLSSecretName" .) | quote }}
                     sds_config:
                       ads: {}
                       resource_api_version: V3

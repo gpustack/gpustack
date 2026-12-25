@@ -43,11 +43,11 @@ GPUStack, çıkarım arka uçları olarak çeşitli Genel Amaçlı Hızlandırı
 - [x] AMD GPU
 - [x] NPU'ya yüksel
 - [x] Hygon DCU
+- [x] T-Head PPU
 - [x] MetaX GPU
 - [x] MThreads GPU (Deneysel)
 - [x] Iluvatar GPU (Deneysel)
 - [x] Cambricon MLU (Deneysel)
-- [x] T-Head PPU (Deneysel)
 - [x] Intel GPU (Deneysel)
 - [x] Denglin GPU (Deneysel)
 
@@ -167,6 +167,25 @@ sudo hy-smi
 - [x] [vLLM](https://github.com/vllm-project/vllm)
 - [x] Özel
 
+### T-Head PPU { #t-head-ppu }
+
+#### Gereksinimler { #requirements_8 }
+
+- T-Head PPU Sürücüsü
+- T-Head PPU SDK'sı
+
+Doğrulamak için aşağıdaki komutları çalıştırın:
+
+```bash
+sudo ppu-smi
+```
+
+#### Desteklenen Çıkarım Arka Uçları { #supported-inference-backends_8 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm)
+- [x] [SGLang](https://github.com/sgl-project/sglang)
+- [x] Özel
+
 ### MetaX GPU { #metax-gpu }
 
 #### Gereksinimler { #requirements_4 }
@@ -260,25 +279,6 @@ sudo cnmon
 
 #### Desteklenen Çıkarım Arka Uçları { #supported-inference-backends_7 }
 
-- [x] Özel
-
-### T-Head PPU { #t-head-ppu }
-
-#### Gereksinimler { #requirements_8 }
-
-- T-Head PPU Sürücüsü
-- T-Head PPU SDK'sı
-
-Doğrulamak için aşağıdaki komutları çalıştırın:
-
-```bash
-sudo ppu-smi
-```
-
-#### Desteklenen Çıkarım Arka Uçları { #supported-inference-backends_8 }
-
-- [x] [vLLM](https://github.com/vllm-project/vllm)
-- [x] [SGLang](https://github.com/sgl-project/sglang)
 - [x] Özel
 
 ### Intel GPU { #intel-gpu }

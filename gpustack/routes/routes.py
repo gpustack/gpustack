@@ -632,11 +632,11 @@ inference_router.include_router(
 async def mark_internal_inference(request: Request):
     """Marks a request as coming from the benchmark proxy, not from a client.
 
-    The OpenAI handler gates on the caller's accessible model names, which a
-    load generator has none of: it authenticates with the worker token, which
-    is a cluster credential rather than anyone's account. The exemption lives
-    on this prefix rather than inside the check so it cannot be reached from
-    `/v1` -- a request that did not come through here never has the flag.
+    The OpenAI handler keeps the trace context of a marked request when it
+    forwards it to the worker. It does not relax model access: the caller is
+    still checked against the models it may call, and a worker may call only
+    the routes of its own live route-mode benchmarks. The marker lives on
+    this prefix, so a request to `/v1` never has it.
 
     This inference router has its own worker authentication and is outside
     the management endpoint allowlist. The marker does not grant access to

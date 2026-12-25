@@ -164,9 +164,9 @@ async def test_gpu_allocation_never_reads_cache_reservations(monkeypatch):
     monkeypatch.setattr(CacheServiceInstance, "all_by_fields", rows)
     monkeypatch.setattr(worker_allocated_cache, "async_session", rows)
     for _ in range(8):
-        vram = await worker_allocated_cache.get_worker_vram_allocated(1)
-        assert vram == {0: 20}
-        vram[0] = 99
+        allocated = await worker_allocated_cache.get_worker_model_allocated(1)
+        assert allocated == models
+        allocated.vram[0] = 99
     assert models.vram == {0: 20}
     rows.assert_not_called()
 

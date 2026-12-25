@@ -129,9 +129,8 @@ See [diagnostic and source tools](references/api.md#diagnostic-and-source-tools)
    [Model metrics](references/api.md#resource-monitoring)
 5. For a specific `X-GPUStack-Request-Id`, `trace_id` or Request Tracing URL
    (`/v2/models/{id}/request-traces/{trace_id}?entry_span_id=...`), use `inspect_request_trace`.
-   Use `lookup_request_traces` for an exact ID or a page filtered by `http_status` such as `5xx`.
-   Check details for the final outcome. A stream can fail after HTTP 200.
-   Check the spans and timings available for the gateway, proxy, PD router, queue, prefill
+   Use `lookup_request_traces` for an exact ID lookup or one bounded page of errors in the incident
+   window. Check the spans and timings available for the gateway, proxy, PD router, queue, prefill
    and decode. Cross-check implicated instances with `get_model_instance_logs` using
    `keyword=<request_id>`. In REST mode, search the bounded log response for that ID.
    [Request tracing](references/api.md#request-tracing)

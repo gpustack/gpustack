@@ -15,6 +15,7 @@ from prometheus_client.core import (
     GaugeMetricFamily,
     InfoMetricFamily,
 )
+from gpustack import envs
 from gpustack.api.exceptions import ServiceUnavailableException
 from gpustack.client.generated_clientset import ClientSet
 from gpustack.config.config import Config
@@ -34,6 +35,7 @@ from fastapi import FastAPI, Response
 
 logger = logging.getLogger(__name__)
 HARDWARE_IDENTITY_TTL_SECONDS = 30.0
+MAX_PIGGYBACKED_IDENTITY_TTL_SECONDS = 60.0
 
 unified_registry = CollectorRegistry()
 raw_registry = CollectorRegistry()
@@ -141,6 +143,7 @@ class MetricExporter(Collector):
         self._clientset_getter = clientset_getter
         self._worker_uuid_getter = worker_uuid_getter
         self._hardware_identity = None
+        self._hardware_identity_version = 0
         self._hardware_identity_lock = Lock()
         self._hardware_identity_refresh_lock = Lock()
         self._collectors_registered = False
@@ -475,18 +478,11 @@ class MetricExporter(Collector):
             return None
         return worker_id, worker_uuid
 
-    def _load_worker_identity(self, registration):
-        if registration is None or self._clientset_getter is None:
+    @staticmethod
+    def _parse_worker_identity(registration, worker):
+        if registration is None or not isinstance(worker, dict):
             return None
         worker_id, worker_uuid = registration
-        clientset = self._clientset_getter()
-        if clientset is None:
-            return None
-        response = clientset.http_client.get_httpx_client().get(
-            f'/workers/{worker_id}', timeout=2.0
-        )
-        response.raise_for_status()
-        worker = response.json()
         if (
             worker.get('id') != worker_id
             or worker.get('me') is not True
@@ -498,10 +494,60 @@ class MetricExporter(Collector):
             return None
         return worker_id, worker_uuid, owner
 
+    def _load_worker_identity(self, registration):
+        if registration is None or self._clientset_getter is None:
+            return None
+        worker_id, _ = registration
+        clientset = self._clientset_getter()
+        if clientset is None:
+            return None
+        response = clientset.http_client.get_httpx_client().get(
+            f'/workers/{worker_id}', timeout=2.0
+        )
+        response.raise_for_status()
+        return self._parse_worker_identity(registration, response.json())
+
+    def update_worker_identity(self, worker: dict) -> bool:
+        """Apply a server-verified identity snapshot piggybacked on status sync."""
+        registration = self._worker_registration()
+        identity = self._parse_worker_identity(registration, worker)
+        if identity is None:
+            return False
+        ttl = min(
+            MAX_PIGGYBACKED_IDENTITY_TTL_SECONDS,
+            max(
+                HARDWARE_IDENTITY_TTL_SECONDS,
+                float(envs.WORKER_STATUS_SYNC_INTERVAL) + 20.0,
+            ),
+        )
+        snapshot = (*identity, time.monotonic() + ttl)
+        with self._hardware_identity_lock:
+            if self._worker_registration() != registration:
+                return False
+            self._hardware_identity = snapshot
+            self._hardware_identity_version += 1
+        return True
+
+    def refresh_worker_identity_if_needed(self) -> None:
+        """Skip polling GET /workers/{id} when a recent snapshot still has margin."""
+        registration = self._worker_registration()
+        if registration is not None:
+            with self._hardware_identity_lock:
+                snapshot = self._hardware_identity
+                if (
+                    snapshot is not None
+                    and snapshot[:2] == registration
+                    and (snapshot[3] - time.monotonic()) > 15.0
+                ):
+                    return
+        self.refresh_worker_identity()
+
     def refresh_worker_identity(self) -> None:
         """Refresh the server-verified owner outside the Prometheus scrape path."""
         with self._hardware_identity_refresh_lock:
             registration = self._worker_registration()
+            with self._hardware_identity_lock:
+                started_version = self._hardware_identity_version
             snapshot = None
             transient = False
             try:
@@ -529,12 +575,15 @@ class MetricExporter(Collector):
                     and exc.response.is_server_error
                 )
             with self._hardware_identity_lock:
+                if self._hardware_identity_version != started_version:
+                    return
                 cached = self._hardware_identity
                 if self._worker_registration() != registration:
                     snapshot = None
                 elif transient and self._identity_is_current(cached, registration):
                     return
                 self._hardware_identity = snapshot
+                self._hardware_identity_version += 1
             if cached is not None and snapshot is None:
                 logger.warning('Stable hardware identity became unavailable')
 

@@ -307,3 +307,47 @@ async def test_list_cache_providers_reuses_and_invalidates_serialized_json(reade
     resp3 = await route.list_cache_providers(params=params, search=None)
     data3 = json.loads(resp3.body)
     assert data3["items"][0]["default_version"] == "v2"
+
+
+@pytest.mark.asyncio
+async def test_list_cache_providers_etag_and_not_modified(reader):
+    from gpustack.routes import cache_providers as route
+    from gpustack.schemas.common import ListParams
+
+    route._full_catalog_json_cache = None
+    params = ListParams(page=0, perPage=100)
+
+    resp1 = await route.list_cache_providers(params=params, search=None)
+    assert resp1.status_code == 200
+    etag1 = resp1.headers["etag"]
+    assert etag1.startswith('"') and etag1.endswith('"')
+
+    resp_304 = await route.list_cache_providers(
+        params=params, search=None, if_none_match=etag1
+    )
+    assert resp_304.status_code == 304
+    assert resp_304.headers["etag"] == etag1
+    assert resp_304.body == b""
+
+    resp_weak = await route.list_cache_providers(
+        params=params, search=None, if_none_match=f'"other", W/{etag1}'
+    )
+    assert resp_weak.status_code == 304
+
+    # Content-based ETag stays identical across independent revision UUIDs
+    # (such as separate HA server replicas serving the same catalog).
+    await catalog.invalidate_cache_provider_catalog()
+    route._full_catalog_json_cache = None
+    resp_same_content = await route.list_cache_providers(
+        params=params, search=None, if_none_match=etag1
+    )
+    assert resp_same_content.status_code == 304
+    assert resp_same_content.headers["etag"] == etag1
+
+    reader.query.return_value = [_entry(version="v2")]
+    await catalog.invalidate_cache_provider_catalog()
+    resp2 = await route.list_cache_providers(
+        params=params, search=None, if_none_match=etag1
+    )
+    assert resp2.status_code == 200
+    assert resp2.headers["etag"] != etag1

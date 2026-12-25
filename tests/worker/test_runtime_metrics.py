@@ -656,6 +656,7 @@ async def test_worker_shares_backend_watch_with_runtime_metrics(monkeypatch):
         worker_id_getter=runtime.worker_id,
         clientset=runtime._clientset,
         inference_backend_manager=manager,
+        worker_identity_getter=runtime._shared_worker_identity_snapshot,
     )
     assert runtime._serve_manager._inference_backend_manager is manager
     manager.start_listener.assert_called_once_with()
@@ -831,7 +832,7 @@ def test_managed_metrics_discovery_uses_cluster_all_rows_and_real_local_owner():
     assert endpoints == {'10.0.0.2:40001'}
     assert sources['10.0.0.2:40001'].source.dp_rank == 1
     client.model_instances.list.assert_called_once_with(
-        params={'cluster_id': 4}, use_cache=True
+        params={'cluster_id': 4, 'assigned_worker_id': 2}, use_cache=True
     )
     client.models.list.assert_called_once_with(use_cache=True)
 
@@ -1802,3 +1803,60 @@ def test_worker_identity_forced_refresh_works_when_monotonic_is_below_ttl(monkey
     aggregator._worker_fetched_at = None
     aggregator._list_worker_models(1)
     assert client.workers.get.call_count == 2
+
+
+def test_worker_identity_reuses_shared_snapshot_and_forces_post_scrape_get(monkeypatch):
+    import gpustack.worker.runtime_metrics_aggregator as rma
+
+    now = [100.0]
+    monkeypatch.setattr(rma, "monotonic", lambda: now[0])
+    instance = _managed_instance(_hybrid_tasks())
+    shared = [
+        (
+            SimpleNamespace(
+                id=1,
+                name="worker-1",
+                ip="10.0.0.1",
+                cluster_id=4,
+                system_principal_id=10,
+                me=True,
+            ),
+            now[0],
+        )
+    ]
+    aggregator, client = _source_aggregator(instance, worker_id=1)
+    aggregator._worker_identity_getter = lambda: shared[0]
+
+    # Steady-state listing uses the piggybacked identity without calling GET.
+    aggregator._list_worker_models(1)
+    assert client.workers.get.call_count == 0
+
+    # Advancing the shared snapshot keeps refreshing without GET.
+    now[0] += 30.0
+    shared[0] = (shared[0][0], now[0])
+    aggregator._list_worker_models(1)
+    assert client.workers.get.call_count == 0
+
+    # Post-scrape ownership re-check in aggregate() must bypass the shared snapshot.
+    metrics = _families(
+        "# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running 2\n", None
+    )
+    aggregator._metrics_client.fetch_metrics_from_endpoints = lambda endpoints: {
+        ep: metrics for ep in endpoints
+    }
+    aggregator.aggregate()
+    assert client.workers.get.call_count == 1
+
+    # Once the shared snapshot expires without updates, steady-state falls back to GET.
+    now[0] += 60.0
+    aggregator._list_worker_models(1)
+    assert client.workers.get.call_count == 2
+
+    # Shared identity TTL is capped even when status sync interval is large.
+    monkeypatch.setattr(rma.envs, "WORKER_STATUS_SYNC_INTERVAL", 600)
+    shared[0] = (shared[0][0], now[0])
+    aggregator._list_worker_models(1)
+    assert client.workers.get.call_count == 2
+    now[0] += rma._MAX_SHARED_WORKER_IDENTITY_TTL_SECONDS
+    aggregator._list_worker_models(1)
+    assert client.workers.get.call_count == 3

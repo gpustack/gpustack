@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy.dialects import postgresql
 
+from gpustack.policies.base import Allocated
 from gpustack.api.tenant import TenantContext
 from gpustack.routes import clusters, workers
 from gpustack.schemas.clusters import (
@@ -23,6 +24,8 @@ from gpustack.schemas.workers import (
     WorkerUpdate,
 )
 from gpustack.server.services import WorkerService
+
+NO_CLAIMS = Allocated(ram=0, vram={})
 
 
 def _worker(**fields):
@@ -195,7 +198,7 @@ async def test_worker_get_reads_cluster_default_for_its_own_identity(monkeypatch
     monkeypatch.setattr(WorkerService, "get_by_id", AsyncMock(return_value=worker))
     lookup_cluster = AsyncMock(return_value=cluster)
     monkeypatch.setattr(ClusterService, "get_by_id", lookup_cluster)
-    monkeypatch.setattr(workers, "_lookup_allocated", AsyncMock(return_value=(0, {})))
+    monkeypatch.setattr(workers, "_lookup_allocated", AsyncMock(return_value=NO_CLAIMS))
     user = SimpleNamespace(kind=PrincipalType.SYSTEM, worker=worker)
     ctx = TenantContext(
         user=user,
@@ -242,7 +245,7 @@ async def test_worker_get_wire_format_matches_jsonable_encoder(monkeypatch):
         }
     )
     monkeypatch.setattr(WorkerService, "get_by_id", AsyncMock(return_value=worker))
-    monkeypatch.setattr(workers, "_lookup_allocated", AsyncMock(return_value=(0, {})))
+    monkeypatch.setattr(workers, "_lookup_allocated", AsyncMock(return_value=NO_CLAIMS))
     user = SimpleNamespace(kind=PrincipalType.USER, worker=None)
     ctx = TenantContext(
         user=user,
@@ -253,7 +256,7 @@ async def test_worker_get_wire_format_matches_jsonable_encoder(monkeypatch):
 
     resp = await workers.get_worker(user, ctx, worker.id)
     actual = json.loads(resp.body)
-    expected = jsonable_encoder(workers.to_worker_public(worker, False, (0, {})))
+    expected = jsonable_encoder(workers.to_worker_public(worker, False, NO_CLAIMS))
     assert actual == expected
     assert "me" in actual
     assert "provision_progress" in actual

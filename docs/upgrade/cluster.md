@@ -36,10 +36,7 @@ docker run -d --name gpustack-worker \
 
 With built-in Tempo enabled on the Server, upgraded Docker Workers automatically forward traces through the authenticated Server API without exposing port `4317`. Built-in Tempo requires mutual TLS between the Server and Tempo.
 
-To switch to an external receiver, recreate the Server container with `GPUSTACK_TRACE_OTLP_ENDPOINT=<server-reachable-host>:<port>`. Then recreate each Worker container, keeping its name and data volume.
-
-- **With trace queries**, also set `GPUSTACK_TRACE_QUERY_URL` on the Server to the HTTP(S) base URL of the same Tempo instance or tenant. Remove `GPUSTACK_TRACE_OTLP_ENDPOINT` from the Workers. They forward traces through the authenticated Server API so requests appear in the list.
-- **For export only**, leave `GPUSTACK_TRACE_QUERY_URL` and `GPUSTACK_TRACE_INGEST_URL` unset on the Server. Set `GPUSTACK_TRACE_OTLP_ENDPOINT=<worker-reachable-host>:<port>` on each Worker. Direct exports bypass the request list.
+To switch to an external receiver, first recreate the Server container with `GPUSTACK_TRACE_OTLP_ENDPOINT=<server-reachable-host>:<port>` and leave `GPUSTACK_TRACE_INGEST_URL` unset. Then recreate each Worker container with `-e GPUSTACK_TRACE_OTLP_ENDPOINT=<worker-reachable-host>:<port>`, keeping its existing Worker name and data volume to preserve its identity.
 
 Restart existing model instances after upgrading so they receive instance-scoped trace credentials.
 

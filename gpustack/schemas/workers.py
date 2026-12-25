@@ -67,6 +67,13 @@ class MemoryInfo(UtilizationInfo):
             "should not be read directly."
         ),
     ] = Field(default=None)
+    allocatable: Optional[int] = Field(
+        default=None,
+        description=(
+            "Bytes the scheduler may still place here, after current claims and "
+            "system reservations. Computed by the server for responses."
+        ),
+    )
 
 
 class CPUInfo(UtilizationInfo):

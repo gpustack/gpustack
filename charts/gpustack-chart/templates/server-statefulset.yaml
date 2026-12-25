@@ -8,7 +8,6 @@ the same first-login retrieval guide regardless of round-robin routing.
 */ -}}
 {{- $bootstrapPinned := and .Values.server.bootstrapPasswordSecret.enabled .Values.server.bootstrapPasswordSecret.password -}}
 {{- $bootstrapFile := and .Values.server.bootstrapPasswordSecret.enabled (not .Values.server.bootstrapPasswordSecret.password) -}}
-{{- $indexed := include "gpustack.traceIndexEnabled" . -}}
 {{- $builtinTempo := include "gpustack.builtinTempoEnabled" . -}}
 {{- $builtinTempoQuery := and (include "gpustack.builtinTempoEnabled" .) (not .Values.tracing.queryURL) -}}
 {{- $tempoTLSDir := "/etc/gpustack/tempo-query-tls" -}}
@@ -103,12 +102,6 @@ spec:
             {{- with (include "gpustack.observabilityEnv" . | trim) }}
             {{- . | nindent 12 }}
             {{- end }}
-            {{- if $indexed }}
-            - name: GPUSTACK_TRACE_RECEIVER_TLS_DIR
-              value: /etc/gpustack/trace-receiver-tls
-            - name: GPUSTACK_BUILTIN_TEMPO_RETENTION
-              value: {{ .Values.tracing.tempo.retention | quote }}
-            {{- end }}
             {{- if $builtinTempo }}
             - name: GPUSTACK_TRACE_INGEST_URL
               value: {{ printf "https://%s:4318/v1/traces" (include "gpustack.tempoHost" .) | quote }}
@@ -143,11 +136,6 @@ spec:
                 name: server-config
                 optional: true
           ports:
-            {{- if $indexed }}
-            - containerPort: 14317
-              name: trace-grpc
-              protocol: TCP
-            {{- end }}
             - containerPort: {{ .Values.server.apiPort }}
               name: http
               protocol: TCP
@@ -180,11 +168,6 @@ spec:
           volumeMounts:
             - mountPath: /var/lib/gpustack
               name: gpustack-data-dir
-            {{- if $indexed }}
-            - name: trace-receiver-tls
-              mountPath: /etc/gpustack/trace-receiver-tls
-              readOnly: true
-            {{- end }}
             {{- if $builtinTempo }}
             - name: tempo-query-tls
               mountPath: {{ $tempoTLSDir | quote }}
@@ -226,14 +209,8 @@ spec:
                   app: {{ .Release.Name }}-server
       {{- end }}
       {{- end }}
-      {{- if or $bootstrapFile $indexed .Values.server.dataVolume.hostPath .Values.server.extraVolumes }}
+      {{- if or $bootstrapFile $builtinTempo .Values.server.dataVolume.hostPath .Values.server.extraVolumes }}
       volumes:
-        {{- if $indexed }}
-        - name: trace-receiver-tls
-          secret:
-            secretName: {{ include "gpustack.traceReceiverSecret" . | quote }}
-            defaultMode: 0400
-        {{- end }}
         {{- if $builtinTempo }}
         - name: tempo-query-tls
           secret:

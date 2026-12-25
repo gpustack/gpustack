@@ -9,6 +9,8 @@ import pytest
 
 from gpustack.api.exceptions import BadRequestException, register_handlers
 from gpustack.api.tenant import TenantContext, get_tenant_context
+from gpustack.policies.base import Allocated
+from gpustack.policies.resource_view import GPUVram
 from gpustack.routes import gpu_devices, models as model_routes
 from gpustack.schemas.common import Pagination, PaginatedList
 from gpustack.schemas.gpu_devices import GPUDevice, GPUDevicePublic
@@ -88,6 +90,17 @@ def _worker(
         status=WorkerStatus(gpu_devices=devices),
         gpu_device_configs=configs,
     )
+
+
+def _mock_idle_workers(monkeypatch, workers):
+    async def _batch_vram(worker_ids):
+        return {wid: Allocated(ram=0, vram={}) for wid in worker_ids}
+
+    async def _load_capacity(_session, worker_ids):
+        return {w.id: w for w in workers if w.id in set(worker_ids)}
+
+    monkeypatch.setattr(gpu_devices, "get_workers_model_allocated", _batch_vram)
+    monkeypatch.setattr(gpu_devices, "_load_worker_capacity", _load_capacity)
 
 
 @pytest.fixture
@@ -177,13 +190,10 @@ def gpu_api(monkeypatch):
     monkeypatch.setattr(Worker, "one_by_id", classmethod(_one_by_id))
     monkeypatch.setattr(gpu_devices, "_load_worker_gpu_configs", _load_configs)
     monkeypatch.setattr(
-        gpu_devices, "_lookup_vram_allocated", AsyncMock(return_value={})
+        gpu_devices, "_lookup_device_vram", AsyncMock(return_value=GPUVram())
     )
 
-    async def _batch_vram(worker_ids):
-        return {wid: {} for wid in worker_ids}
-
-    monkeypatch.setattr(gpu_devices, "get_workers_vram_allocated", _batch_vram)
+    _mock_idle_workers(monkeypatch, workers_list)
     monkeypatch.setattr(gpu_devices, "_publish_gpu_device_update", AsyncMock())
     monkeypatch.setattr(WorkerService, "update", _update_worker)
     monkeypatch.setattr(WorkerService, "batch_update", _batch_update)
@@ -458,7 +468,7 @@ async def test_gpu_control_watch_suppresses_never_matched_deletes(monkeypatch):
 
     monkeypatch.setattr(gpu_devices, "_get_cached_worker_gpu_configs", _fake_get_cached)
     monkeypatch.setattr(
-        gpu_devices, "_lookup_vram_allocated", AsyncMock(return_value={})
+        gpu_devices, "_lookup_device_vram", AsyncMock(return_value=GPUVram())
     )
 
     label_groups = gpu_devices._parse_label_filter_groups(["tier=prod"])
@@ -530,7 +540,7 @@ async def test_enrich_device_event_uses_worker_gpu_configs_cache(monkeypatch):
     monkeypatch.setattr(gpu_devices, "async_session", _fake_async_session)
     monkeypatch.setattr(gpu_devices, "_load_worker_gpu_configs", _fake_load)
     monkeypatch.setattr(
-        gpu_devices, "_lookup_vram_allocated", AsyncMock(return_value={})
+        gpu_devices, "_lookup_device_vram", AsyncMock(return_value=GPUVram())
     )
     await invalidate_worker_gpu_configs([901], sync_coordinator=False)
 
@@ -617,7 +627,9 @@ async def test_enrich_device_event_clones_device_for_subscriber_isolation(monkey
         ),
     )
     monkeypatch.setattr(
-        gpu_devices, "_lookup_vram_allocated", AsyncMock(return_value={0: 2048})
+        gpu_devices,
+        "_lookup_device_vram",
+        AsyncMock(return_value=GPUVram(allocated=2048)),
     )
 
     ev1 = Event(type=EventType.UPDATED, id=device.id, data=shared_public)
@@ -654,9 +666,9 @@ def test_list_gpus_filtered_only_loads_vram_for_returned_page_workers(
     async def _recording_lookup(worker_ids):
         ids = set(worker_ids)
         requested_worker_sets.append(ids)
-        return {wid: {} for wid in ids}
+        return {wid: Allocated(ram=0, vram={}) for wid in ids}
 
-    monkeypatch.setattr(gpu_devices, "get_workers_vram_allocated", _recording_lookup)
+    monkeypatch.setattr(gpu_devices, "get_workers_model_allocated", _recording_lookup)
 
     # Zero-match filter must not query allocated VRAM for any worker.
     empty_resp = gpu_api.client.get("/v2/gpu-devices?label=tier=does-not-exist")

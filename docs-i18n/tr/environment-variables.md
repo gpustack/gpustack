@@ -147,8 +147,7 @@ Bir ağ geçidi eklentisinin **inside** yapılandırmasıyla sonuçlanan ayarlar
 | Değişken | Açıklama | Varsayılan | Kapsam |
 | --- | --- | --- | --- |
 | `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` | Docker'daki yerleşik Tempo OTLP/gRPC alıcısının dinlediği IP adresi (varsayılan bağlantı noktası `4317`). Uzak Worker'lar için varsayılan loopback adresini koruyun. Worker'ın yerel iz proxy'si span'leri kimlik doğrulamalı Sunucu API'si üzerinden gönderir. Tempo istemci sertifikaları Sunucuda kalır. | `127.0.0.1` | Sunucu |
-| `GPUSTACK_BUILTIN_TEMPO_RETENTION` | İstek listesinin ve Docker'daki yerleşik Tempo bloklarının saklama süresi. `72h` gibi pozitif bir Go süresi girin. Geçersiz değer bir uyarı kaydeder ve `168h` değerine döner. Bkz. [Çıkarım Günlükleri ve İzleri](user-guide/observability.md#inference-logs-and-traces). | `168h` | Sunucu |
-| `GPUSTACK_TRACE_INDEX_MAX_BYTES` | GPUStack veritabanındaki iz listesi için bayt cinsinden tahmini sınır. Sunucu her 30 dakikada bir kontrol eder ve sınır aşılırsa en eski kayıtları kullanım %90’a inene kadar siler. Değer boşsa, tam sayı değilse veya 1280 bayttan küçükse sunucu bir uyarı kaydeder ve varsayılan 24 GiB değerini kullanır. | `25769803776` | Sunucu |
+| `GPUSTACK_BUILTIN_TEMPO_RETENTION` | Docker'daki yerleşik Tempo için blok saklama süresi. `72h` gibi pozitif bir Go süresi girin. Geçersiz değer bir uyarı kaydeder ve `168h` değerine döner. Bkz. [Çıkarım Günlükleri ve İzleri](user-guide/observability.md#inference-logs-and-traces). | `168h` | Sunucu |
 
 ### Kullanım Takibi Yapılandırması { #usage-tracking-configuration }
 

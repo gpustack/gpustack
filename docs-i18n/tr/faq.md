@@ -8,7 +8,7 @@ translation_status: translated
 
 ### Hibrit Küme Desteği { #hybrid-cluster-support }
 
-GPUStack, NVIDIA, AMD, Ascend NPU'lar, Hygon DCU'lar, Moore Threads, Iluvatar, MetaX, Cambricon, T-Head PPU'lar, Intel GPU'lar ve Denglin GPU'ları kapsayan heterojen kümeleri destekler ve hem AMD64 hem de ARM64 mimarilerinde çalışır.
+GPUStack, NVIDIA, AMD, Ascend NPU'lar, Hygon DCU'lar, T-Head PPU'lar, MetaX, Moore Threads, Iluvatar, Cambricon, Intel GPU'lar ve Denglin GPU'ları kapsayan heterojen kümeleri destekler ve hem AMD64 hem de ARM64 mimarilerinde çalışır.
 
 ### Dağıtılmış Çıkarım Desteği { #distributed-inference-support }
 

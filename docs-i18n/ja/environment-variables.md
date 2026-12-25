@@ -160,8 +160,7 @@ TLS バージョンの設定は `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` で
 | 変数 | 説明 | デフォルト | 対象 |
 | --- | --- | --- | --- |
 | `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` | Docker 組み込み Tempo の OTLP/gRPC レシーバーが待ち受ける IP アドレスです（デフォルトのポートは `4317`）。リモートワーカーを使用する場合は、デフォルトのループバックアドレスを使用します。ワーカーのローカルトレースプロキシは認証が必要なサーバー API を経由してスパンを送信し、Tempo のクライアント証明書はサーバーに保持されます。 | `127.0.0.1` | サーバー |
-| `GPUSTACK_BUILTIN_TEMPO_RETENTION` | リクエスト一覧と Docker 組み込み Tempo のブロックの保持期間です。`72h` のように正の Go の期間を指定します。無効な値の場合は警告が記録され、`168h` が使われます。[推論ログとトレース](user-guide/observability.md#inference-logs-and-traces)を参照してください。 | `168h` | サーバー |
-| `GPUSTACK_TRACE_INDEX_MAX_BYTES` | トレース一覧の推定容量（バイト）。サーバーは 30 分ごとに確認し、超過時は容量の 90% まで古い記録から削除します。空欄、整数以外、または 1280 バイト未満の値を指定すると、警告を記録し、既定値の 24 GiB を使用します。 | `25769803776` | サーバー |
+| `GPUSTACK_BUILTIN_TEMPO_RETENTION` | Docker に組み込まれた Tempo のブロック保持期間です。`72h` のように正の Go の期間を指定します。無効な値の場合は警告が記録され、`168h` が使われます。[推論ログとトレース](user-guide/observability.md#inference-logs-and-traces)を参照してください。 | `168h` | サーバー |
 
 ### 使用量追跡の設定 { #usage-tracking-configuration }
 

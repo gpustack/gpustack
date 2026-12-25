@@ -43,11 +43,11 @@ GPUStack поддерживает различные ускорители общ
 - [x] Графический процессор AMD
 - [x] Ascend NPU
 - [x] Хайгон DCU
+- [x] T-Head PPU
 - [x] Графический процессор MetaX
 - [x] Графический процессор MThreads (экспериментальный)
 - [x] Графический процессор Илуватара (экспериментальный)
 - [x] Cambricon MLU (экспериментальный)
-- [x] T-Head PPU (экспериментальный)
 - [x] Intel GPU (экспериментальный)
 - [x] Denglin GPU (экспериментальный)
 
@@ -167,6 +167,25 @@ sudo hy-smi
 - [x] [vLLM](https://github.com/vllm-project/vllm)
 - [x] Пользовательский
 
+### T-Head PPU { #t-head-ppu }
+
+#### Требования { #requirements_8 }
+
+- Драйвер T-Head PPU
+- SDK T-Head PPU
+
+Для проверки выполните следующие команды:
+
+```bash
+sudo ppu-smi
+```
+
+#### Поддерживаемые серверы вывода { #supported-inference-backends_8 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm)
+- [x] [SGLang](https://github.com/sgl-project/sglang)
+- [x] Пользовательский
+
 ### Графический процессор MetaX { #metax-gpu }
 
 #### Требования { #requirements_4 }
@@ -260,25 +279,6 @@ sudo cnmon
 
 #### Поддерживаемые серверы вывода { #supported-inference-backends_7 }
 
-- [x] Пользовательский
-
-### T-Head PPU { #t-head-ppu }
-
-#### Требования { #requirements_8 }
-
-- Драйвер T-Head PPU
-- SDK T-Head PPU
-
-Для проверки выполните следующие команды:
-
-```bash
-sudo ppu-smi
-```
-
-#### Поддерживаемые серверы вывода { #supported-inference-backends_8 }
-
-- [x] [vLLM](https://github.com/vllm-project/vllm)
-- [x] [SGLang](https://github.com/sgl-project/sglang)
 - [x] Пользовательский
 
 ### Intel GPU { #intel-gpu }

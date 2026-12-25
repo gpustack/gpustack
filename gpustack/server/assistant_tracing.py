@@ -9,8 +9,6 @@ import httpx
 from gpustack.observability.request_traces import (
     SPAN_ID,
     TRACE_ID,
-    HttpStatusFilter,
-    ObservationSource,
     _GATEWAY_ROUTE,
     _PD_ENGINE_SERVICE,
     _VLLM_ROUTER,
@@ -23,17 +21,13 @@ _REFERENCE_FIELDS = ('trace_id', 'entry_span_id', 'request_id')
 _LIST_FIELDS = (
     *_REFERENCE_FIELDS,
     *(
-        'started_at_ms duration_ms status_code response_flags instance_id instance_name '
-        'observation_source engine_phase request_metrics'
+        'started_at_ms duration_ms status_code outcome instance_id instance_name '
+        'has_engine request_metrics engine engine_by_phase'
     ).split(),
 )
-_REQUEST_FIELDS = _LIST_FIELDS + (
-    'outcome',
-    'has_engine',
-    'observed_by',
-    'path',
-    'stream',
-)
+_REQUEST_FIELDS = tuple(
+    field for field in _LIST_FIELDS if field not in ('engine', 'engine_by_phase')
+) + ('observed_by', 'observation_source', 'engine_phase', 'path', 'stream')
 _SPAN_FIELDS = (
     'id parent_id name service role phase start_offset_ms duration_ms status'
 ).split()
@@ -82,6 +76,11 @@ def _parse_trace_path(value: str) -> dict:
         strict_parsing=True,
         max_num_fields=len(_TRACE_QUERY_FIELDS),
     )
+    if 'scope' in params and (
+        params['scope'][0] not in ('platform', 'router', 'engine')
+        or 'entry_span_id' not in params
+    ):
+        raise ValueError('Invalid request trace scope.')
     if any(
         key not in _TRACE_QUERY_FIELDS or len(values) != 1
         for key, values in params.items()
@@ -101,7 +100,6 @@ def parse_trace_reference(
     trace_id: Optional[str] = None,
     entry_span_id: Optional[str] = None,
     request_id: Optional[str] = None,
-    scope: Optional[ObservationSource] = None,
 ) -> dict:
     """Extract identifiers from explicit fields or a request trace reference.
 
@@ -111,7 +109,6 @@ def parse_trace_reference(
         trace_id: Explicit trace identifier.
         entry_span_id: Explicit entry span identifier.
         request_id: Explicit inference request identifier.
-        scope: Entry source selected in the trace list.
 
     Returns:
         Identifiers suitable for requests through the local platform API reader.
@@ -139,8 +136,9 @@ def parse_trace_reference(
         not isinstance(request_id, str) or not request_id.strip()
     ):
         raise ValueError('Invalid request_id.')
-    reference = {
+    return {
         'model_id': model_id,
+        **_select_fields(parsed, ('scope',)),
         'trace_id': _merge_reference(
             'trace_id',
             _reference_id('trace_id', trace_id, TRACE_ID),
@@ -153,14 +151,6 @@ def parse_trace_reference(
         ),
         'request_id': request_id,
     }
-    scope = _merge_reference('scope', scope, parsed.get('scope'))
-    if scope is not None:
-        if scope not in ('platform', 'router', 'engine'):
-            raise ValueError('Invalid request trace scope.')
-        if reference['trace_id'] and not reference['entry_span_id']:
-            raise ValueError('A scoped trace ID requires entry_span_id.')
-        reference['scope'] = scope
-    return reference
 
 
 def _select_fields(values: dict, fields) -> dict:
@@ -434,35 +424,13 @@ def _trace_query_unavailable(model_id: int) -> dict:
     }
 
 
-async def _lookup_page(
-    read_json: ReadJSON,
-    path: str,
-    params: dict,
-    scope: Optional[ObservationSource] = None,
-    *,
-    request_id: Optional[str] = None,
-    entry_span_id: Optional[str] = None,
-) -> dict:
-    """Prefer the platform entry, then try native IDs only on an exact lookup."""
-    scopes = (scope or 'platform',)
-    if not scope and params.get('q') and not params.get('http_status'):
-        scopes = ('platform', 'router', 'engine')
-    for source in scopes:
-        page = await read_json(path, params={**params, 'scope': source})
-        if request_id is not None:
-            # A hexadecimal request ID can also match an unrelated trace ID.
-            matches = [
-                item
-                for item in page['items']
-                if item.get('request_id') == request_id
-                and (
-                    entry_span_id is None or item.get('entry_span_id') == entry_span_id
-                )
-            ]
-            page = {**page, 'items': matches}
-        if page['items']:
-            return page
-    return page
+def _request_matches(
+    items: List[dict], request_id: str, entry_span_id: Optional[str]
+) -> List[dict]:
+    if entry_span_id is not None:
+        items = [item for item in items if item.get('entry_span_id') == entry_span_id]
+    exact = [item for item in items if item.get('request_id') == request_id]
+    return exact or items
 
 
 async def _fetch_trace_detail(read_json: ReadJSON, path: str, reference: dict) -> dict:
@@ -470,18 +438,12 @@ async def _fetch_trace_detail(read_json: ReadJSON, path: str, reference: dict) -
     trace_id = reference['trace_id']
     entry_span_id = reference['entry_span_id']
     request_id = reference['request_id']
-    scope = reference.get('scope')
     not_found = {'available': True, 'found': False, **reference}
     if trace_id is None:
-        page = await _lookup_page(
-            read_json,
-            path,
-            {'q': request_id, 'window': '7d', 'page_size': 5},
-            scope=scope,
-            request_id=request_id,
-            entry_span_id=entry_span_id,
+        page = await read_json(
+            path, params={'q': request_id, 'window': '7d', 'page_size': 5}
         )
-        matches = page['items']
+        matches = _request_matches(page['items'], request_id, entry_span_id)
         if len(matches) != 1:
             if matches:
                 not_found['matches'] = [
@@ -492,12 +454,15 @@ async def _fetch_trace_detail(read_json: ReadJSON, path: str, reference: dict) -
         trace_id = _reference_id('trace_id', match['trace_id'], TRACE_ID)
         entry_span_id = entry_span_id or match.get('entry_span_id')
         not_found.update(trace_id=trace_id, entry_span_id=entry_span_id)
-        scope = match['observation_source']
+        if entry_span_id is not None:
+            # The list can match a native request ID. Detail filters by the
+            # platform request ID, and the resolved entry selects the branch.
+            request_id = match.get('request_id')
 
     params = {
         'entry_span_id': entry_span_id,
         'request_id': request_id,
-        'scope': scope,
+        'scope': reference.get('scope'),
     }
     try:
         detail = await read_json(
@@ -524,7 +489,6 @@ async def fetch_request_trace(
     entry_span_id: Optional[str] = None,
     request_id: Optional[str] = None,
     trace_url: Optional[str] = None,
-    scope: Optional[ObservationSource] = None,
 ) -> dict:
     """Read a model's trace detail after checking tracing capability.
 
@@ -535,7 +499,6 @@ async def fetch_request_trace(
         entry_span_id: Entry span identifier for a request within the trace.
         request_id: Inference request identifier or selector.
         trace_url: Optional detail URL, path, or bare trace ID.
-        scope: Select the entry's observation_source when inspecting a list row.
 
     Returns:
         Trace summary, bounded lookup candidates, or an availability result.
@@ -546,7 +509,6 @@ async def fetch_request_trace(
         trace_id=trace_id,
         entry_span_id=entry_span_id,
         request_id=request_id,
-        scope=scope,
     )
     model_id = reference['model_id']
     if model_id is None or not (reference['trace_id'] or reference['request_id']):
@@ -570,8 +532,7 @@ async def lookup_request_traces(
     read_json: ReadJSON,
     model_id: int,
     query: Optional[str] = None,
-    scope: Optional[ObservationSource] = None,
-    http_status: Optional[HttpStatusFilter] = None,
+    outcome: Optional[str] = None,
     instance_id: Optional[int] = None,
     window: str = '24h',
     start: Optional[int] = None,
@@ -584,8 +545,7 @@ async def lookup_request_traces(
         read_json: Authorized platform API reader.
         model_id: Deployment identifier.
         query: Optional exact trace or request identifier.
-        scope: Optional entry source. Exact IDs can fall back to native sources.
-        http_status: HTTP response class or disconnect flag for platform or Router.
+        outcome: Optional request outcome filter.
         instance_id: Optional model instance identifier filter.
         window: Relative lookback when no absolute range is specified.
         start: Optional range start as Unix seconds.
@@ -600,7 +560,7 @@ async def lookup_request_traces(
     page_size = min(max(limit, 1), 10)
     filters = {
         'q': query,
-        'http_status': http_status,
+        'outcome': outcome,
         'instance_id': instance_id,
         'start': start,
         'end': end,
@@ -613,7 +573,7 @@ async def lookup_request_traces(
     try:
         if failure := await _trace_capability_failure(read_json, path, model_id):
             return failure
-        page = await _lookup_page(read_json, path, params, scope)
+        page = await read_json(path, params=params)
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code not in _UNAVAILABLE_STATUSES:
             raise
@@ -629,7 +589,6 @@ async def lookup_request_traces(
         'has_more': bool(page.get('next_cursor')),
         'note': (
             'This is a bounded single-page lookup. Use get_model_metrics for aggregate '
-            'latency trends. To inspect a row, call inspect_request_trace with its '
-            'trace_id and entry_span_id, and set scope to its observation_source.'
+            'latency trends or inspect_request_trace for a specific trace_id or request_id.'
         ),
     }
