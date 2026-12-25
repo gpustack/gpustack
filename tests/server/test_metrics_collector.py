@@ -157,9 +157,15 @@ def clear_buffer():
     _BUFFER_DUPLICATE_REPORT_THROTTLE.reset()
     _oversized_reported_id_warned_at.clear()
     _oversized_reported_id_suppressed.clear()
+    from gpustack.server import metrics_collector as mc
+
+    mc._writing_by_id.clear()
+    mc._gateway_flush_owner = None
     yield
     gateway_details_buffer.clear()
     gateway_details_by_id.clear()
+    mc._writing_by_id.clear()
+    mc._gateway_flush_owner = None
 
 
 def _capture_flush(monkeypatch):
@@ -709,13 +715,17 @@ async def test_failed_flush_retries_all_usage_and_newest_details(
             for key in ids
         ]
 
+    arrivals = ""
+
     async def fail_during_ingest(rollups, details):
         await accumulate_gateway_metrics(reports(arrivals))
         raise RuntimeError("write failed")
 
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", cap)
-    await accumulate_gateway_metrics(reports(pending))
+    # Over-cap accumulate flushes immediately, so the failing store has to
+    # be in place before the first reports land.
     monkeypatch.setattr(mc, "store_usage_metrics", fail_during_ingest)
+    await accumulate_gateway_metrics(reports(pending))
     received = pending
     for arrivals in arrivals_by_flush:
         await mc.flush_gateway_metrics()
@@ -927,11 +937,16 @@ def test_estimate_partial_usage_clamps_input_token_to_at_least_one(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_accumulate_caps_details_buffer_and_drops_oldest(monkeypatch, caplog):
-    # Cap to 3 so the test is fast; push 5 distinct metrics and assert the
-    # oldest two are evicted FIFO with a WARNING log.
+def test_failed_flush_caps_details_buffer_and_drops_oldest(monkeypatch, caplog):
+    # After a failed write the restored backlog is trimmed FIFO to the cap.
     monkeypatch.setattr("gpustack.envs.USAGE_DETAILS_BUFFER_MAX_SIZE", 3)
 
+    async def fail_store(rollups, details):
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(
+        "gpustack.server.metrics_collector.store_usage_metrics", fail_store
+    )
     metrics = [
         ModelUsageMetrics(model="m", model_id=1, user_id=i, input_token=i)
         for i in range(1, 6)

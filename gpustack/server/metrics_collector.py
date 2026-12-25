@@ -66,6 +66,12 @@ _has_superseded_details = False
 gateway_details_by_id: Dict[str, "ModelUsageMetrics"] = {}
 _writing_by_id: Dict[str, "ModelUsageMetrics"] = {}
 gateway_buffers_lock = asyncio.Lock()
+# Serializes flushes so an over-cap accumulate and the periodic loop cannot
+# drain the same buffer twice. The task that owns the in-flight write is
+# recorded so ingest arriving during that write can buffer without waiting
+# on itself.
+_gateway_flush_lock = asyncio.Lock()
+_gateway_flush_owner: Optional[asyncio.Task] = None
 
 # Throttle state for the "missing model_route_id" warning. A regressed
 # gateway can emit many such rows per second; collapse to one warning per
@@ -675,9 +681,15 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
 
     async with gateway_buffers_lock:
         buffer_duplicate_count = _buffer_reports_locked(prepared)
-        _trim_details_buffer_locked()
+        over_cap = len(gateway_details_buffer) > envs.USAGE_DETAILS_BUFFER_MAX_SIZE
         _maybe_warn_missing_route_id(missing_route_id_count, missing_route_id_sample)
         _maybe_warn_duplicate_reports(batch_duplicate_count, buffer_duplicate_count)
+
+    # A healthy burst can exceed the cap inside one flush interval. Write
+    # those rows now rather than dropping them; the cap is applied only
+    # after a failed flush restore.
+    if over_cap:
+        await flush_gateway_metrics()
 
 
 def _merge_rollup(rollup: ModelUsageMetrics, incoming: ModelUsageMetrics) -> None:
@@ -718,18 +730,18 @@ def _rollups_from_details(
 
 
 def _trim_details_buffer_locked() -> int:
-    """Cap ``gateway_details_buffer`` to bound memory under persistent flush
-    failure.
+    """Cap ``gateway_details_buffer`` after a failed flush restore.
 
-    The flush failure path restores pending details so transient errors
-    don't lose the audit trail, but persistent failures (DB down, schema
-    drift, constraint violation) would let the buffer grow unbounded as new
-    ingest piles on. Eviction is a drop, not a spill: the audit row and its
-    usage contribution go together, and its request id leaves the dedup
-    window so a later retry can be accepted again. A retry that raced its own
-    eviction in the same batch was dropped while the id was still registered,
-    so that report is lost outright rather than counted twice -- the
-    deliberate side of trading durability for a bounded buffer.
+    A healthy burst that exceeds the cap is flushed immediately rather than
+    trimmed. Persistent failures (DB down, schema drift, constraint
+    violation) restore the drained batch and then accept new ingest, which
+    would otherwise grow without bound. Eviction is a drop, not a spill:
+    the audit row and its usage contribution go together, and its request
+    id leaves the dedup window so a later retry can be accepted again. A
+    retry that raced its own eviction in the same batch was dropped while
+    the id was still registered, so that report is lost outright rather
+    than counted twice -- the deliberate side of trading durability for a
+    bounded buffer.
 
     Drop oldest entries past the cap and log once per interval so operators
     notice. Returns the number of rows dropped. Caller must hold
@@ -833,6 +845,37 @@ def _maybe_warn_missing_route_id(
 
 
 async def flush_gateway_metrics():
+    """Drain buffered usage reports and write them to the database.
+
+    Concurrent callers wait for the in-flight write and then drain whatever
+    remains. A nested call from the same task -- ingest that arrives while
+    this flush is storing -- returns immediately so the write cannot wait
+    on itself. After a successful write, a buffer still over the cap is
+    flushed again so arrivals during the write are not left to wait for
+    the next interval.
+    """
+    global _gateway_flush_owner
+    task = asyncio.current_task()
+    if task is not None and _gateway_flush_owner is task:
+        return
+    async with _gateway_flush_lock:
+        _gateway_flush_owner = task
+        wrote = False
+        try:
+            wrote = await _flush_gateway_metrics_once()
+        finally:
+            _gateway_flush_owner = None
+    if wrote and await _details_buffer_over_cap():
+        await flush_gateway_metrics()
+
+
+async def _details_buffer_over_cap() -> bool:
+    async with gateway_buffers_lock:
+        return len(gateway_details_buffer) > envs.USAGE_DETAILS_BUFFER_MAX_SIZE
+
+
+async def _flush_gateway_metrics_once() -> bool:
+    """Drain and persist one batch. Returns True when the write succeeded."""
     async with gateway_buffers_lock:
         _compact_details_buffer_locked()
         pending_details = gateway_details_buffer.copy()
@@ -841,7 +884,7 @@ async def flush_gateway_metrics():
         gateway_details_by_id.clear()
 
     if not pending_details:
-        return
+        return False
 
     try:
         # The rollup is derived from the drained audit rows, so the two writes
@@ -885,13 +928,14 @@ async def flush_gateway_metrics():
             _trim_details_buffer_locked()
         if not isinstance(e, Exception):
             raise
-        return
+        return False
 
     async with gateway_buffers_lock:
         for row in pending_details:
             request_id = _dedup_request_id(row)
             if request_id is not None and _writing_by_id.get(request_id) is row:
                 del _writing_by_id[request_id]
+    return True
 
 
 GATEWAY_METRICS_SHUTDOWN_BUDGET_SECONDS = 2.5

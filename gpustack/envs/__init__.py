@@ -623,10 +623,12 @@ USAGE_DETAILS_ARCHIVE_BATCH_SIZE = int(
 )
 
 # Hard cap on the in-memory ``gateway_details_buffer`` (per-request audit
-# rows held between flushes). Bounds memory growth when flushes fail
-# persistently (DB down, schema drift) and the failure-path re-buffer keeps
-# piling up alongside new ingest. Oldest entries are dropped on overflow,
-# audit row and usage contribution together, with a throttled warning log.
+# rows held between flushes). A healthy burst that exceeds the cap is
+# flushed immediately so accepted rows are not dropped. The cap bounds
+# memory growth when flushes fail persistently (DB down, schema drift)
+# and the failure-path re-buffer keeps piling up alongside new ingest.
+# Oldest entries are dropped on that failure-path overflow, audit row
+# and usage contribution together, with a throttled warning log.
 USAGE_DETAILS_BUFFER_MAX_SIZE = int(
     os.getenv("GPUSTACK_USAGE_DETAILS_BUFFER_MAX_SIZE", 100000)
 )
