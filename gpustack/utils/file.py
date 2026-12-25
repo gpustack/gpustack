@@ -5,10 +5,11 @@ import re
 import shutil
 import asyncio
 from pathlib import Path
-from typing import Callable, List
+from typing import Callable, List, Optional
 from tenacity import retry, stop_after_attempt, wait_fixed
 
 from gpustack.utils import platform
+from gpustack.utils.path_security import PathSecurityError, resolve_safe_path
 
 logger = logging.getLogger(__name__)
 
@@ -143,10 +144,60 @@ async def check_with_retries(checker: Callable, timeout: int = 30, interval: int
             await asyncio.sleep(interval)
 
 
-def delete_path(path: str):
+def _is_deletable_entry_within_base(path: str, resolved_base: Path) -> bool:
+    """Return whether ``path`` refers to an entry strictly inside ``resolved_base``.
+
+    For symlinks, this validates the link's own parent directory rather than
+    following the link target so an in-tree symlink can still be unlinked
+    without traversing outside ``resolved_base``.
     """
-    Delete a file or directory. If the path is a symbolic link, it will delete the target path.
+    if not path or "\x00" in path:
+        return False
+    try:
+        if os.path.islink(path):
+            stripped = path.rstrip("/\\")
+            if not stripped:
+                return False
+            link_path = Path(stripped)
+            if link_path.name in ("", ".", ".."):
+                return False
+            resolved_parent = resolve_safe_path(
+                link_path.parent,
+                base_dir=resolved_base,
+                allow_base_itself=True,
+            )
+            entry = resolved_parent / link_path.name
+            return entry.is_relative_to(resolved_base) and entry != resolved_base
+        resolve_safe_path(path, base_dir=resolved_base, allow_base_itself=False)
+        return True
+    except PathSecurityError:
+        return False
+
+
+def delete_path(path: str, allowed_base_dir: Optional[str] = None):
     """
+    Delete a file or directory. If the path is a symbolic link, it will delete the target path
+    when that target is permitted by ``allowed_base_dir`` (if provided).
+    """
+    resolved_base: Optional[Path] = None
+    if allowed_base_dir is not None:
+        try:
+            resolved_base = resolve_safe_path(allowed_base_dir)
+        except PathSecurityError:
+            logger.warning(
+                "Skipping deletion of %s: invalid allowed base directory %s",
+                path,
+                allowed_base_dir,
+            )
+            return
+        if not _is_deletable_entry_within_base(path, resolved_base):
+            logger.warning(
+                "Skipping deletion of path outside allowed directory %s: %s",
+                resolved_base,
+                path,
+            )
+            return
+
     if not os.path.lexists(path):
         return
 
@@ -154,12 +205,27 @@ def delete_path(path: str):
         target_path = os.path.realpath(path)
         os.unlink(path)
         if os.path.lexists(target_path):
-            delete_path(target_path)
+            if resolved_base is not None:
+                try:
+                    resolve_safe_path(
+                        target_path,
+                        base_dir=resolved_base,
+                        allow_base_itself=False,
+                    )
+                except PathSecurityError:
+                    logger.warning(
+                        "Unlinked symlink %s without deleting target outside %s: %s",
+                        path,
+                        resolved_base,
+                        target_path,
+                    )
+                    return
+            delete_path(target_path, allowed_base_dir=allowed_base_dir)
     elif os.path.isfile(path):
         os.remove(path)
     elif os.path.isdir(path):
         for item in os.scandir(path):
-            delete_path(item.path)
+            delete_path(item.path, allowed_base_dir=allowed_base_dir)
         shutil.rmtree(path)
 
 

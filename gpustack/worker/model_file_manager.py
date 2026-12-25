@@ -32,6 +32,7 @@ from gpustack.schemas.models import SourceEnum
 from gpustack.server.bus import Event, EventType
 from gpustack.utils import hub
 from gpustack.utils.file import delete_path, get_local_file_size_in_byte
+from gpustack.utils.path_security import PathSecurityError, resolve_safe_path
 from gpustack.worker import downloaders
 from gpustack.config.registration import read_worker_token
 from gpustack.utils.locks import read_lock_info, get_lock_path
@@ -39,6 +40,23 @@ from gpustack.utils.locks import read_lock_info, get_lock_path
 logger = logging.getLogger(__name__)
 
 max_concurrent_downloads = 5
+
+
+def _glob_base_within_dir(pattern: str, base_dir: str) -> bool:
+    """Return whether the non-wildcard prefix of ``pattern`` resolves within ``base_dir``."""
+    if not pattern or "\x00" in pattern:
+        return False
+    candidate = Path(pattern)
+    while any(glob.has_magic(part) for part in candidate.parts):
+        parent = candidate.parent
+        if parent == candidate:
+            return False
+        candidate = parent
+    try:
+        resolve_safe_path(candidate, base_dir=base_dir, allow_base_itself=True)
+        return True
+    except PathSecurityError:
+        return False
 
 
 def _cleanup_download_log(config_log_dir, model_file_id):
@@ -200,9 +218,10 @@ class ModelFileManager:
                     filename = ""
 
                     # Get actual filename by pattern
-                    for cache_file in await asyncio.to_thread(
-                        glob.glob, str(cache_dir / filename_pattern) + "*"
-                    ):
+                    cache_pattern = str(cache_dir / filename_pattern) + "*"
+                    if not _glob_base_within_dir(cache_pattern, self._config.cache_dir):
+                        continue
+                    for cache_file in await asyncio.to_thread(glob.glob, cache_pattern):
                         # cut off the path and useless extension
                         filename = cache_file.rsplit("/", 1)[-1]
                         filename = filename.rsplit(".", 1)[0]
@@ -213,10 +232,16 @@ class ModelFileManager:
                     # Collect lock files and incomplete files
                     paths_to_delete.add(str(cache_dir / (filename + ".lock")))
                     paths_to_delete.add(str(cache_dir / (filename + ".metadata")))
-                    for item_path_str in await asyncio.to_thread(
-                        glob.glob, str(cache_dir / f"*.{metadata.etag}.incomplete")
+                    incomplete_pattern = str(
+                        cache_dir / f"*.{metadata.etag}.incomplete"
+                    )
+                    if _glob_base_within_dir(
+                        incomplete_pattern, self._config.cache_dir
                     ):
-                        paths_to_delete.add(item_path_str)
+                        for item_path_str in await asyncio.to_thread(
+                            glob.glob, incomplete_pattern
+                        ):
+                            paths_to_delete.add(item_path_str)
 
             elif model_file.source == SourceEnum.MODEL_SCOPE:
                 if not model_file.model_scope_file_path:
@@ -228,10 +253,12 @@ class ModelFileManager:
                     path_obj = Path(str(path))
                     filename_pattern = path_obj.name
                     local_dir = path_obj.parent
-                    for delete_file in await asyncio.to_thread(
-                        glob.glob,
-                        str(local_dir / f"{TEMPORARY_FOLDER_NAME}/{filename_pattern}"),
-                    ):
+                    temp_pattern = str(
+                        local_dir / f"{TEMPORARY_FOLDER_NAME}/{filename_pattern}"
+                    )
+                    if not _glob_base_within_dir(temp_pattern, self._config.cache_dir):
+                        continue
+                    for delete_file in await asyncio.to_thread(glob.glob, temp_pattern):
                         paths_to_delete.add(delete_file)
                     paths_to_delete.update(
                         await asyncio.to_thread(
@@ -263,11 +290,15 @@ class ModelFileManager:
         }
 
     async def _delete_incomplete_model_files(self, model_file: ModelFile):
+        if model_file.source == SourceEnum.LOCAL_PATH:
+            return
         paths_to_delete = await self._get_incomplete_model_files(model_file)
 
         for delete_file in paths_to_delete:
             logger.info(f"Attempting to delete incomplete file: {delete_file}")
-            await asyncio.to_thread(delete_path, delete_file)
+            await asyncio.to_thread(
+                delete_path, delete_file, allowed_base_dir=self._config.cache_dir
+            )
 
     async def _delete_model_file(self, model_file: ModelFile):
         try:
@@ -299,14 +330,28 @@ class ModelFileManager:
             )
 
     async def _delete_model_file_paths(self, model_file: ModelFile):
-        for resolved_path in model_file.resolved_paths or []:
-            paths = (
-                await asyncio.to_thread(glob.glob, resolved_path)
-                if '*' in resolved_path
-                else [resolved_path]
+        if model_file.source == SourceEnum.LOCAL_PATH:
+            logger.info(
+                "Skipping disk cleanup for local_path model file %s(id: %s)",
+                model_file.readable_source,
+                model_file.id,
             )
+            return
+        cache_dir = self._config.cache_dir
+        for resolved_path in model_file.resolved_paths or []:
+            if '*' in resolved_path:
+                if not _glob_base_within_dir(resolved_path, cache_dir):
+                    logger.warning(
+                        "Skipping cleanup glob outside cache directory %s: %s",
+                        cache_dir,
+                        resolved_path,
+                    )
+                    continue
+                paths = await asyncio.to_thread(glob.glob, resolved_path)
+            else:
+                paths = [resolved_path]
             for path in paths:
-                await asyncio.to_thread(delete_path, path)
+                await asyncio.to_thread(delete_path, path, allowed_base_dir=cache_dir)
         await self._delete_incomplete_model_files(model_file)
 
     def _create_download_task(self, model_file: ModelFile):

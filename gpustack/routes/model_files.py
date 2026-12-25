@@ -24,7 +24,7 @@ from gpustack.api.tenant import (
 )
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.common import DatabaseId
-from gpustack.schemas.models import ModelSource
+from gpustack.schemas.models import ModelSource, SourceEnum
 from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.workers import Worker
 from gpustack.server.db import async_session
@@ -45,6 +45,22 @@ _TOKENIZER_FILE_IDENTITY_FIELDS = frozenset(ModelSource.model_fields) | {
     "is_lora",
     "base_model",
 }
+_WORKER_MANAGED_FIELDS = frozenset(
+    {
+        "size",
+        "download_progress",
+        "resolved_paths",
+        "state",
+        "state_message",
+    }
+)
+_LOCAL_PATH_CLEANUP_UNSUPPORTED_MESSAGE = (
+    "Disk cleanup on delete is not supported for local_path model files."
+)
+
+
+def _is_system_principal(ctx: TenantContext) -> bool:
+    return getattr(ctx.user, "kind", None) == PrincipalType.SYSTEM
 
 
 async def _authorize_model_file_worker(
@@ -191,6 +207,11 @@ async def create_model_file(
     session: SessionDep, ctx: TenantContextDep, model_file_in: ModelFileCreate
 ):
     cluster = await _authorize_model_file_worker(session, ctx, model_file_in.worker_id)
+    if (
+        model_file_in.source == SourceEnum.LOCAL_PATH
+        and model_file_in.cleanup_on_delete
+    ):
+        raise InvalidException(message=_LOCAL_PATH_CLEANUP_UNSUPPORTED_MESSAGE)
     fields = {
         "worker_id": model_file_in.worker_id,
         "source_index": model_file_in.model_source_index,
@@ -223,8 +244,10 @@ async def create_model_file(
                         message=f"The local directory {model_file_in.local_dir} is already occupied by {file.readable_source} on this worker."
                     )
     try:
+        create_data = model_file_in.model_dump(exclude=_WORKER_MANAGED_FIELDS)
         model_file = ModelFile(
-            **model_file_in.model_dump(),
+            **create_data,
+            resolved_paths=[],
             source_index=model_file_in.model_source_index,
             cluster_id=cluster.id,
             owner_principal_id=cluster.owner_principal_id,
@@ -262,6 +285,28 @@ async def update_model_file(
         for name in _TOKENIZER_FILE_IDENTITY_FIELDS & model_file_in.model_fields_set
     ):
         raise InvalidException(message="Tokenizer file identity cannot be changed")
+    if not _is_system_principal(ctx) and any(
+        getattr(model_file_in, name) != getattr(model_file, name, None)
+        for name in _WORKER_MANAGED_FIELDS & model_file_in.model_fields_set
+    ):
+        raise InvalidException(
+            message="Runtime model file fields can only be updated by workers"
+        )
+    existing_source = getattr(model_file, "source", None)
+    existing_cleanup = getattr(model_file, "cleanup_on_delete", None)
+    effective_source = (
+        model_file_in.source
+        if "source" in model_file_in.model_fields_set
+        else existing_source
+    )
+    effective_cleanup = (
+        model_file_in.cleanup_on_delete
+        if "cleanup_on_delete" in model_file_in.model_fields_set
+        else existing_cleanup
+    )
+    if effective_source == SourceEnum.LOCAL_PATH and effective_cleanup:
+        if not _is_system_principal(ctx) or not existing_cleanup:
+            raise InvalidException(message=_LOCAL_PATH_CLEANUP_UNSUPPORTED_MESSAGE)
 
     try:
         await model_file.update(session, model_file_in)
@@ -296,9 +341,17 @@ async def delete_model_file(
             message=f"Cannot delete the model file. It's being used by model instances: {model_instance_names}.",
         )
 
+    model_source = getattr(model_file, "source", None)
+    if model_source == SourceEnum.LOCAL_PATH and cleanup is True:
+        raise InvalidException(message=_LOCAL_PATH_CLEANUP_UNSUPPORTED_MESSAGE)
+
     try:
-        if cleanup is not None and model_file.cleanup_on_delete != cleanup:
-            model_file.cleanup_on_delete = cleanup
+        effective_cleanup = False if model_source == SourceEnum.LOCAL_PATH else cleanup
+        if (
+            effective_cleanup is not None
+            and model_file.cleanup_on_delete != effective_cleanup
+        ):
+            model_file.cleanup_on_delete = effective_cleanup
             await model_file.update(session)
 
         await model_file.delete(session)

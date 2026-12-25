@@ -209,7 +209,9 @@ async def test_model_file_deletion_keeps_event_loop_responsive(
     (log_dir / 'serve').mkdir(parents=True)
     download_log = log_dir / 'serve' / 'model_file_1.download.log'
     download_log.write_text('download complete')
-    manager_config = config.model_copy(update={'log_dir': str(log_dir)})
+    manager_config = config.model_copy(
+        update={'cache_dir': str(tmp_path), 'log_dir': str(log_dir)}
+    )
     clientset = MagicMock()
     manager = model_file_manager.ModelFileManager(1, clientset, manager_config)
     model_file = ModelFile(
@@ -411,7 +413,8 @@ async def test_delete_modelscope_file_removes_partial_download(
     for other in others:
         other.parent.mkdir(exist_ok=True)
         other.write_bytes(b'other')
-    manager = model_file_manager.ModelFileManager(1, MagicMock(), config)
+    manager_config = config.model_copy(update={'cache_dir': str(tmp_path)})
+    manager = model_file_manager.ModelFileManager(1, MagicMock(), manager_config)
 
     await manager._handle_deletion(
         ModelFile(
@@ -428,3 +431,88 @@ async def test_delete_modelscope_file_removes_partial_download(
 
     assert not partial.exists()
     assert all(other.exists() for other in others)
+
+
+@pytest.mark.asyncio
+async def test_handle_deletion_never_deletes_local_path_files(tmp_path, config):
+    cache_dir = tmp_path / 'cache'
+    cache_dir.mkdir()
+    outside_file = tmp_path / 'external.gguf'
+    outside_file.write_bytes(b'external')
+    in_cache_file = cache_dir / 'local.gguf'
+    in_cache_file.write_bytes(b'in-cache')
+    log_dir = tmp_path / 'logs'
+    (log_dir / 'serve').mkdir(parents=True)
+    download_log = log_dir / 'serve' / 'model_file_7.download.log'
+    download_log.write_text('log')
+
+    manager_config = config.model_copy(
+        update={'cache_dir': str(cache_dir), 'log_dir': str(log_dir)}
+    )
+    manager = model_file_manager.ModelFileManager(1, MagicMock(), manager_config)
+    model_file = ModelFile(
+        id=7,
+        worker_id=1,
+        source=SourceEnum.LOCAL_PATH,
+        local_path=str(outside_file),
+        state=ModelFileStateEnum.READY,
+        cleanup_on_delete=True,
+        resolved_paths=[str(outside_file), str(in_cache_file)],
+    )
+
+    await manager._handle_deletion(model_file)
+
+    assert outside_file.exists()
+    assert in_cache_file.exists()
+    assert not download_log.exists()
+
+
+@pytest.mark.asyncio
+async def test_handle_deletion_confines_cleanup_to_cache_dir(tmp_path, config):
+    cache_dir = tmp_path / 'cache'
+    cache_dir.mkdir()
+    outside_dir = tmp_path / 'outside'
+    outside_dir.mkdir()
+    outside_file = outside_dir / 'canary.txt'
+    outside_file.write_text('keep')
+    outside_glob_file = outside_dir / 'other.bin'
+    outside_glob_file.write_text('keep')
+
+    in_cache_dir = cache_dir / 'huggingface' / 'repo'
+    in_cache_dir.mkdir(parents=True)
+    in_cache_blob = cache_dir / 'huggingface' / 'blob.bin'
+    in_cache_blob.write_bytes(b'blob')
+    in_cache_link = in_cache_dir / 'weights.bin'
+    in_cache_link.symlink_to(in_cache_blob)
+    escaping_link = in_cache_dir / 'escape.bin'
+    escaping_link.symlink_to(outside_file)
+
+    log_dir = tmp_path / 'logs'
+    (log_dir / 'serve').mkdir(parents=True)
+    manager_config = config.model_copy(
+        update={'cache_dir': str(cache_dir), 'log_dir': str(log_dir)}
+    )
+    manager = model_file_manager.ModelFileManager(1, MagicMock(), manager_config)
+    model_file = ModelFile(
+        id=8,
+        worker_id=1,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='test/model',
+        state=ModelFileStateEnum.READY,
+        cleanup_on_delete=True,
+        resolved_paths=[
+            str(outside_file),
+            str(outside_dir / '*'),
+            str(cache_dir),
+            str(cache_dir / '..' / 'outside' / 'canary.txt'),
+            str(in_cache_dir),
+        ],
+    )
+
+    await manager._handle_deletion(model_file)
+
+    assert outside_file.exists()
+    assert outside_glob_file.exists()
+    assert cache_dir.exists()
+    assert not in_cache_dir.exists()
+    assert not in_cache_blob.exists()
