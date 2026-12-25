@@ -62,6 +62,7 @@ from gpustack.policies.utils import (
     sort_selected_workers_by_gpu_type_and_resource,
 )
 from gpustack.utils.context_length import (
+    CandidateParallelism,
     candidate_per_gpu_reserved_vram,
     placement_parallelism,
 )
@@ -649,23 +650,49 @@ class ScheduleCandidatesSelector(ABC):
             return False
         if not self._fits_tp(candidate, layout.tp):
             return False
-        # DP and prefill-CP duplicate dense weights. Expert placement can
-        # shard the weights differently, so the dense bound does not apply.
-        if layout.dp * layout.pcp > 1 and not self._model_params.is_moe:
-            reserved = candidate_per_gpu_reserved_vram(candidate)
-            if reserved and min(reserved) * layout.weight_shards < self._vram_claim:
-                self._add_message(
-                    f"Each model copy needs approximately {byte_to_gib(self._vram_claim)} GiB "
-                    f"across {layout.weight_shards} GPUs (TP={layout.tp}, PP={layout.pp}, "
-                    f"DP={layout.dp}, PCP={layout.pcp})."
-                )
-                return False
+        # A user may overcommit GPUs on purpose, so those count as if idle.
+        message = self._copy_vram_shortage(
+            layout,
+            (
+                candidate_per_gpu_reserved_vram(candidate)
+                if candidate.overcommit
+                else self._usable_vram_per_gpu(candidate)
+            ),
+        )
+        if message:
+            self._add_message(message)
+            return False
         candidate.parallelism = {"tp": layout.tp, "pp": layout.pp, "dp": layout.dp}
         if layout.pcp > 1:
             candidate.parallelism["pcp"] = layout.pcp
         if layout.attention_dp > 1:
             candidate.parallelism["attention_dp"] = layout.attention_dp
         return True
+
+    def _copy_vram_shortage(
+        self, layout: CandidateParallelism, vram_per_gpu: List[int]
+    ) -> Optional[str]:
+        """Explain why a model copy does not fit its share of the GPUs, if so."""
+        # DP and prefill-CP duplicate dense weights. Expert placement can
+        # shard the weights differently, so the dense bound does not apply.
+        if layout.dp * layout.pcp <= 1 or self._model_params.is_moe:
+            return None
+        if (
+            not vram_per_gpu
+            or min(vram_per_gpu) * layout.weight_shards >= self._vram_claim
+        ):
+            return None
+        return (
+            f"Each model copy needs approximately {byte_to_gib(self._vram_claim)} GiB "
+            f"across {layout.weight_shards} GPUs (TP={layout.tp}, PP={layout.pp}, "
+            f"DP={layout.dp}, PCP={layout.pcp})."
+        )
+
+    def _manual_copy_vram_shortage(
+        self, candidate: ModelInstanceScheduleCandidate
+    ) -> Optional[str]:
+        """Explain why a model copy overcommits manually selected GPUs, if so."""
+        return None
 
     def get_worker_allocatable_resource(
         self, worker: Worker, gpu_type: Optional[str] = None
@@ -722,6 +749,26 @@ class ScheduleCandidatesSelector(ABC):
             worker.name
         ] = vram_by_idxs
         return vram_by_idxs
+
+    def _usable_vram(
+        self, total_vram: int, allocatable_vram: int, gpu_memory_utilization: float
+    ) -> int:
+        """The VRAM an engine can use on one GPU at the given utilization.
+
+        Most engines take the fraction of the whole card. One that takes it of
+        the VRAM free at startup overrides this.
+        """
+        return int(total_vram * gpu_memory_utilization)
+
+    def _usable_vram_per_gpu(
+        self, candidate: ModelInstanceScheduleCandidate
+    ) -> List[int]:
+        """The VRAM an engine can use on each GPU of a candidate.
+
+        This decides whether the model fits. It can be less than the candidate
+        reserves, for an engine that sizes itself by the VRAM free at startup.
+        """
+        return candidate_per_gpu_reserved_vram(candidate)
 
     def _get_worker_resource_claim(
         self,
@@ -859,7 +906,7 @@ class ScheduleCandidatesSelector(ABC):
         selected_gpu_count = len(self._model.gpu_selector.gpu_ids)
         satisfied_gpus_by_worker = {}
         satisfied_gpus_count = 0
-        satisfied_gpus_reservable_vram = 0
+        satisfied_gpus_usable_vram = 0
         satisfied_gpus_total_allocatable_vram_for_non_llms = 0
         selected_gpus_total_allocatable_vram_for_non_llms = 0
         for (
@@ -897,19 +944,20 @@ class ScheduleCandidatesSelector(ABC):
                             allocatable_vram / total_vram
                         )
                         if allocatable_gpu_memory_utilization >= gpu_memory_utilization:
-                            reservable_vram = int(total_vram * gpu_memory_utilization)
+                            usable_vram = self._usable_vram(
+                                total_vram, allocatable_vram, gpu_memory_utilization
+                            )
                             satisfied_gpus_count += 1
-                            satisfied_gpus_reservable_vram += reservable_vram
+                            satisfied_gpus_usable_vram += usable_vram
                             satisfied_gpus_by_worker.setdefault(
                                 gpu_type, {}
-                            ).setdefault(wn, {})[gpu_index] = reservable_vram
+                            ).setdefault(wn, {})[gpu_index] = usable_vram
 
         # 3. Summarize the total VRAM and the number that meets the utilization for used GPUs.
         used_gpu_count = 0
         used_satisfied_count = 0
-        used_satisfied_reservable_vram = 0
+        used_satisfied_usable_vram = 0
         used_gpus_total_allocatable_vram_for_non_llms = 0
-        used_vram_claim_total = 0
         used_ram_claim_total = 0
         ram_messages = []
 
@@ -935,9 +983,6 @@ class ScheduleCandidatesSelector(ABC):
         for wn, gpu_type, indexes, claim in pairs:
             w = worker_set.get(wn)
             wa = self.get_worker_allocatable_resource(w, gpu_type)
-            used_vram_claim_total += (
-                sum(v for k, v in claim.vram.items() if claim.vram is not None) or 0
-            )
             used_ram_claim_total += claim.ram or 0
             if msg := self._worker_ram_overcommit_message(w, claim.ram, gpu_type):
                 ram_messages.append(msg)
@@ -947,19 +992,21 @@ class ScheduleCandidatesSelector(ABC):
                 allocatable_vram = wa.vram.get(idx)
                 used_gpus_total_allocatable_vram_for_non_llms += allocatable_vram or 0
 
-                reservable_vram = (
+                usable_vram = (
                     satisfied_gpus_by_worker.get(gpu_type, {}).get(wn, {}).get(idx)
                 )
-                if reservable_vram is not None:
+                if usable_vram is not None:
                     used_satisfied_count += 1
-                    used_satisfied_reservable_vram += reservable_vram
+                    used_satisfied_usable_vram += usable_vram
 
         # 4. Determine if overcommit occurred.
+        copy_shortage = self._manual_copy_vram_shortage(candidate)
         overcommit = (
-            used_vram_claim_total < request.vram
+            sum(self._usable_vram_per_gpu(candidate)) < request.vram
             or (request.ram > 0 and used_ram_claim_total < request.ram)
             or used_satisfied_count < used_gpu_count
             or bool(ram_messages)
+            or bool(copy_shortage)
         )
 
         if not overcommit:
@@ -1006,7 +1053,7 @@ class ScheduleCandidatesSelector(ABC):
                         f"Using {used_devices_msg} out of {selected_gpu_count} selected devices.",
                         f"Used GPUs provide {byte_to_gib(used_gpus_total_allocatable_vram_for_non_llms):.2f} GiB allocatable VRAM, "
                         f"{used_satisfied_count}/{used_gpu_count} of GPUs meet the VRAM utilization ratio, "
-                        f"providing {byte_to_gib(used_satisfied_reservable_vram):.2f} GiB of allocatable VRAM.",
+                        f"providing {byte_to_gib(used_satisfied_usable_vram):.2f} GiB of allocatable VRAM.",
                     ]
                 )
             else:
@@ -1018,10 +1065,12 @@ class ScheduleCandidatesSelector(ABC):
                     [
                         f"Selected GPUs have {byte_to_gib(selected_gpus_total_allocatable_vram_for_non_llms):.2f} GiB allocatable VRAM, "
                         f"{satisfied_gpus_count}/{selected_gpu_count} of GPUs meet the VRAM utilization ratio, "
-                        f"providing {byte_to_gib(satisfied_gpus_reservable_vram):.2f} GiB of allocatable VRAM."
+                        f"providing {byte_to_gib(satisfied_gpus_usable_vram):.2f} GiB of allocatable VRAM."
                     ]
                 )
 
+        if copy_shortage:
+            scheduling_msg.append(copy_shortage)
         scheduling_msg.extend(ram_messages)
         return (True, str(scheduling_msg), effective_vram)
 
