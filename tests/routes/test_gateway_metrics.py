@@ -217,3 +217,108 @@ async def test_accumulate_gateway_metrics_clones_each_report(monkeypatch):
         assert detail is not rollup
         assert detail.request_count == 1
         assert detail.attributes == {"app": f"client-{i}"}
+
+
+def test_report_gateway_metrics_preserves_captured_key_and_consumer_fields(
+    config, monkeypatch
+):
+    accumulate = AsyncMock()
+    monkeypatch.setattr(gateway_metrics, "accumulate_gateway_metrics", accumulate)
+
+    app = FastAPI()
+    app.state.server_config = config
+    exceptions.register_handlers(app)
+    app.include_router(gateway_metrics.router, prefix="/v2/usage")
+    client = TestClient(app)
+
+    response = client.post(
+        "/v2/usage/gateway-metrics",
+        json={
+            "model": "qwen3-4b",
+            "input_token": 14,
+            "output_token": 12,
+            "user_id": 5,
+            "access_key": "ak_org",
+            "api_key_id": 31,
+            "api_key_name": "org-a-key",
+            "api_key_is_custom": False,
+            "consumer_principal_id": 42,
+        },
+        headers={GATEWAY_AUTH_TOKEN_HEADER: config.get_derived_gateway_token()},
+    )
+
+    assert response.status_code == 200
+    accumulate.assert_awaited_once()
+    (items,) = accumulate.await_args.args
+    assert len(items) == 1
+    assert items[0].api_key_id == 31
+    assert items[0].api_key_name == "org-a-key"
+    assert items[0].api_key_is_custom is False
+    assert items[0].consumer_principal_id == 42
+
+
+@pytest.mark.asyncio
+async def test_enrich_api_key_metrics_captures_org_and_personal_before_delete(
+    monkeypatch,
+):
+    from gpustack.schemas.principals import PrincipalType
+    from gpustack.server import db as server_db
+    from gpustack.server import metrics_collector as mc
+    from gpustack.server import services
+
+    monkeypatch.setattr(server_db, "engine", object())
+
+    org_key = SimpleNamespace(
+        id=31,
+        name="org-a-key",
+        access_key="ak_org",
+        is_custom=False,
+        owner_principal_id=42,
+    )
+    all_key = SimpleNamespace(
+        id=32,
+        name="admin-all-key",
+        access_key="ak_all",
+        is_custom=True,
+        owner_principal_id=None,
+    )
+    admin_user = SimpleNamespace(id=7, name="admin", kind=PrincipalType.USER)
+
+    class FakeAPIKeyService:
+        async def get_by_access_key(self, access_key):
+            return {"ak_org": org_key, "ak_all": all_key}.get(access_key)
+
+    class FakeUserService:
+        async def get_by_id(self, user_id):
+            return admin_user if user_id == 7 else None
+
+    monkeypatch.setattr(services, "APIKeyService", FakeAPIKeyService)
+    monkeypatch.setattr(services, "UserService", FakeUserService)
+
+    m_org = mc.ModelUsageMetrics(model="qwen3-4b", user_id=5, access_key="ak_org")
+    m_all = mc.ModelUsageMetrics(model="qwen3-4b", user_id=7, access_key="ak_all")
+    m_replaced = mc.ModelUsageMetrics(
+        model="qwen3-4b",
+        user_id=5,
+        access_key="ak_org",
+        api_key_id=11,
+        api_key_name="old-key",
+        consumer_principal_id=19,
+    )
+
+    await mc.enrich_api_key_metrics([m_org, m_all, m_replaced])
+
+    assert m_org.api_key_id == 31
+    assert m_org.api_key_name == "org-a-key"
+    assert m_org.api_key_is_custom is False
+    assert m_org.consumer_principal_id == 42
+
+    assert m_all.api_key_id == 32
+    assert m_all.api_key_name == "admin-all-key"
+    assert m_all.api_key_is_custom is True
+    assert m_all.consumer_principal_id == 7
+
+    # Pre-captured identity for a replaced key must not be overwritten.
+    assert m_replaced.api_key_id == 11
+    assert m_replaced.api_key_name == "old-key"
+    assert m_replaced.consumer_principal_id == 19

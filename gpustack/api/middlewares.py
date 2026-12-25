@@ -43,6 +43,7 @@ from gpustack.schemas.images import (
 from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.models import Model
+from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.users import User
 from gpustack.security import JWTManager
 from gpustack.api.auth import (
@@ -667,6 +668,20 @@ async def record_model_usage(
         # live model row.
         cluster_id=getattr(model, "cluster_id", None),
         access_key=api_key.access_key if api_key is not None else None,
+        api_key_id=api_key.id if api_key is not None else None,
+        api_key_name=api_key.name if api_key is not None else None,
+        api_key_is_custom=api_key.is_custom if api_key is not None else None,
+        consumer_principal_id=(
+            api_key.owner_principal_id
+            if api_key is not None and api_key.owner_principal_id is not None
+            else (
+                user.id
+                if api_key is not None
+                and user is not None
+                and getattr(user, "kind", None) == PrincipalType.USER
+                else None
+            )
+        ),
         operation=operation,
         organization_id=organization_id,
     )

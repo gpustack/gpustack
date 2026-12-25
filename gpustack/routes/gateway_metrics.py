@@ -8,6 +8,7 @@ from gpustack.api.auth import gateway_token_auth
 from gpustack.server.metrics_collector import (
     ModelUsageMetrics,
     accumulate_gateway_metrics,
+    enrich_api_key_metrics,
 )
 
 logger = logging.getLogger(__name__)
@@ -59,4 +60,5 @@ async def report_gateway_metrics(
                     item.total_token,
                     item.ttft_ms,
                 )
+        await enrich_api_key_metrics(items)
         await accumulate_gateway_metrics(items)
