@@ -351,6 +351,25 @@ def migrated_token_key_pair(token: str) -> Tuple[str, str]:
 
 AUTH_CACHE_HEADER = "x-gpustack-auth-cache"
 DEFAULT_JWT_TOKEN_EXPIRE_MINUTES = 120
+SESSION_ID_MAX_LENGTH = 64
+_LEGACY_SESSION_PREFIX = "legacy:"
+_LEGACY_SESSION_HASH_LENGTH = 48
+
+
+def session_revocation_key(payload: dict, raw_token: str) -> str:
+    """Derive a bounded revocation identifier for a decoded session token.
+
+    Tokens carrying a valid ``sid`` claim use that session identifier directly
+    so sliding renewals share the same revocation record. Tokens issued without
+    a ``sid`` fall back to a truncated SHA-256 digest of the raw token string.
+    """
+    sid = payload.get("sid")
+    if isinstance(sid, str) and sid and len(sid) <= SESSION_ID_MAX_LENGTH:
+        return sid
+    digest = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()[
+        :_LEGACY_SESSION_HASH_LENGTH
+    ]
+    return f"{_LEGACY_SESSION_PREFIX}{digest}"
 
 
 class JWTManager:
@@ -370,10 +389,18 @@ class JWTManager:
     def expires_in_seconds(self) -> int:
         return int(self.expires_delta.total_seconds())
 
-    def create_jwt_token(self, username: str):
-        to_encode = {"sub": username}
-        expire = datetime.now(timezone.utc) + self.expires_delta
-        to_encode.update({"exp": expire})
+    def create_jwt_token(
+        self,
+        username: str,
+        expires_delta: Optional[timedelta] = None,
+        sid: Optional[str] = None,
+    ):
+        delta = expires_delta if expires_delta is not None else self.expires_delta
+        to_encode = {
+            "sub": username,
+            "sid": sid or uuid.uuid4().hex,
+            "exp": datetime.now(timezone.utc) + delta,
+        }
         encoded_jwt = jwt.encode(to_encode, self.secret_key, algorithm=self.algorithm)
         return encoded_jwt
 

@@ -7,6 +7,7 @@ import os
 import secrets
 import shlex
 import zlib
+from datetime import datetime, timezone
 from pathlib import Path
 import httpx
 import logging
@@ -25,7 +26,7 @@ from gpustack.schemas.users import UpdatePassword
 from gpustack.schemas.principals import PrincipalType
 from gpustack.schemas.request_priority_classes import default_request_priority_class
 from gpustack.schemas.users import User, AuthProviderEnum
-from gpustack.security import JWTManager
+from gpustack.security import JWTManager, session_revocation_key
 from gpustack.api.auth import (
     SESSION_COOKIE_NAME,
     OIDC_ID_TOKEN_COOKIE_NAME,
@@ -38,6 +39,7 @@ from gpustack.api.auth import (
 from gpustack.server.deps import CurrentUserDep, SessionDep
 from gpustack.server.passwords import change_password, is_password_change_required
 from gpustack.server.services import (
+    RevokedSessionService,
     delete_accessible_model_cache,
     sync_user_group_memberships,
 )
@@ -975,6 +977,7 @@ async def saml_callback(request: Request, session: SessionDep):
 
 @saml_router.api_route("/saml/logout/callback", methods=["GET", "POST"])
 async def saml_logout_callback(request: Request):
+    await _revoke_session_cookie(request)
     try:
         _check_saml_slo_message_size(request.query_params)
         auth = await init_saml_auth(request)
@@ -982,8 +985,7 @@ async def saml_logout_callback(request: Request):
     except Exception:
         pass
     response = RedirectResponse(url="/")
-    response.delete_cookie(key=SESSION_COOKIE_NAME)
-    response.delete_cookie(key=SSO_LOGIN_COOKIE_NAME)
+    _delete_session_cookies(response, request, include_oidc=False)
     return response
 
 
@@ -1580,8 +1582,59 @@ async def login(
     )
 
 
+async def _revoke_session_cookie(request: Request) -> None:
+    """Record a valid, non-expired session cookie in the revocation table.
+
+    Invalid, malformed, or already-expired cookies are ignored without writing
+    to the database. Retention extends to at least ``now + expires_delta`` so
+    any concurrently refreshed token sharing the same ``sid`` remains revoked
+    until it expires.
+    """
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if not isinstance(token, str) or not token:
+        return
+    app = getattr(request, "app", None)
+    jwt_manager = getattr(getattr(app, "state", None), "jwt_manager", None)
+    if not isinstance(jwt_manager, JWTManager):
+        return
+    try:
+        payload = jwt_manager.decode_jwt_token(token)
+    except Exception:
+        return
+    if not isinstance(payload, dict):
+        return
+
+    now = datetime.now(timezone.utc)
+    exp = payload.get("exp")
+    if isinstance(exp, (int, float)):
+        token_exp = datetime.fromtimestamp(exp, tz=timezone.utc)
+    else:
+        token_exp = now
+    revoke_until = max(token_exp, now + jwt_manager.expires_delta)
+    revocation_key = session_revocation_key(payload, token)
+    await RevokedSessionService().revoke(revocation_key, revoke_until)
+
+
+def _delete_session_cookies(
+    response: Response, request: Request, *, include_oidc: bool = True
+) -> None:
+    secure = getattr(getattr(request, "url", None), "scheme", None) == "https"
+    cookie_names = [SESSION_COOKIE_NAME]
+    if include_oidc:
+        cookie_names.append(OIDC_ID_TOKEN_COOKIE_NAME)
+    cookie_names.append(SSO_LOGIN_COOKIE_NAME)
+    for name in cookie_names:
+        response.delete_cookie(
+            key=name,
+            httponly=True,
+            samesite="lax",
+            secure=secure,
+        )
+
+
 @router.post("/logout")
 async def logout(request: Request):
+    await _revoke_session_cookie(request)
     config: Config = request.app.state.server_config
     external_logout_url = None
     if (
@@ -1625,9 +1678,7 @@ async def logout(request: Request):
     sso_login = request.cookies.get(SSO_LOGIN_COOKIE_NAME)
     content = json.dumps({"logout_url": external_logout_url}) if sso_login else ""
     resp = Response(content=content, media_type="application/json")
-    resp.delete_cookie(key=SESSION_COOKIE_NAME)
-    resp.delete_cookie(key=OIDC_ID_TOKEN_COOKIE_NAME)
-    resp.delete_cookie(key=SSO_LOGIN_COOKIE_NAME)
+    _delete_session_cookies(resp, request, include_oidc=True)
     return resp
 
 

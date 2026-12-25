@@ -65,6 +65,7 @@ from gpustack.schemas.principals import (
     platform_principal_id,
 )
 from gpustack.schemas.users import AuthProviderEnum, User
+from gpustack.schemas.revoked_sessions import RevokedSession
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack import envs
@@ -73,6 +74,7 @@ from gpustack.utils.name import router_recovery_workload_name
 from gpustack.server.cache import (
     delete_cache_by_key,
     invalidate_cache_by_key_sync,
+    is_distributed_cache_enabled,
     locked_cached,
 )
 from gpustack.mixins.active_record import register_post_commit_hook
@@ -2651,6 +2653,91 @@ class ModelFileService:
 
     async def create(self, model_file: ModelFile):
         return await ModelFile.create(self.session, model_file)
+
+
+_HA_REVOKED_SESSION_CACHE_TTL_SECONDS = 15
+
+
+def _revoked_session_cache_ttl() -> int:
+    if is_distributed_cache_enabled():
+        return _HA_REVOKED_SESSION_CACHE_TTL_SECONDS
+    return envs.SERVER_CACHE_TTL_SECONDS
+
+
+def _normalize_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+async def _upsert_revoked_session(
+    session: AsyncSession, sid: str, expires_at: datetime
+) -> None:
+    existing = await session.get(RevokedSession, sid)
+    if existing is not None:
+        if expires_at > _normalize_utc(existing.expires_at):
+            existing.expires_at = expires_at
+            session.add(existing)
+            await session.commit()
+        return
+
+    session.add(RevokedSession(sid=sid, expires_at=expires_at))
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        existing = await session.get(RevokedSession, sid)
+        if existing is not None and expires_at > _normalize_utc(existing.expires_at):
+            existing.expires_at = expires_at
+            session.add(existing)
+            await session.commit()
+
+
+class RevokedSessionService:
+    """Manage server-side session revocation records and cache invalidation."""
+
+    def __init__(self, session: Optional[AsyncSession] = None):
+        """Initialize with an optional session; ``session=None`` opens a short-lived
+        session only on cache misses or writes."""
+        self.session = session
+
+    @locked_cached(ttl=_revoked_session_cache_ttl)
+    async def is_revoked(self, sid: str) -> bool:
+        if self.session is not None:
+            row = (
+                await self.session.exec(
+                    select(RevokedSession.sid).where(RevokedSession.sid == sid)
+                )
+            ).first()
+            return row is not None
+        async with async_session() as session:
+            row = (
+                await session.exec(
+                    select(RevokedSession.sid).where(RevokedSession.sid == sid)
+                )
+            ).first()
+            return row is not None
+
+    async def revoke(self, sid: str, expires_at: datetime) -> None:
+        normalized = _normalize_utc(expires_at)
+        if self.session is not None:
+            await _upsert_revoked_session(self.session, sid, normalized)
+        else:
+            async with async_session() as session:
+                await _upsert_revoked_session(session, sid, normalized)
+        await delete_cache_by_key(self.is_revoked, sid, sync_coordinator=True)
+
+    async def cleanup_expired(self, now: Optional[datetime] = None) -> int:
+        cutoff = _normalize_utc(now) if now is not None else datetime.now(timezone.utc)
+        stmt = delete(RevokedSession).where(RevokedSession.expires_at < cutoff)
+        if self.session is not None:
+            result = await self.session.exec(stmt)
+            await self.session.commit()
+            return result.rowcount or 0
+        async with async_session() as session:
+            result = await session.exec(stmt)
+            await session.commit()
+            return result.rowcount or 0
 
 
 def intersection_nullable_set(set1: Set[str], set2: Optional[Set[str]]) -> Set[str]:
