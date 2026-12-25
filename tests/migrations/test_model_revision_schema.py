@@ -268,11 +268,13 @@ def v24_migration_config(url=None):
     return config
 
 
-def test_v24_and_mcp_usage_use_one_revision():
+def test_the_revision_graph_has_a_single_head():
     from alembic.script import ScriptDirectory
 
     scripts = ScriptDirectory.from_config(v24_migration_config())
-    assert scripts.get_heads() == ["abe1410b08e2"]
+    assert scripts.get_heads() == ["c3d4e5f6a7b8"]
+    assert scripts.get_revision("c3d4e5f6a7b8").down_revision == "b1f2c3d4e5f6"
+    assert scripts.get_revision("b1f2c3d4e5f6").down_revision == "abe1410b08e2"
     assert scripts.get_revision("abe1410b08e2").down_revision == "b6e37a509d24"
     assert scripts.get_revision("b6e37a509d24").down_revision == "f8c4a291bd65"
 
@@ -448,7 +450,7 @@ def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path
                 connection.execute(
                     sa.text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-                == "abe1410b08e2"
+                == "c3d4e5f6a7b8"
             )
             inspector = sa.inspect(connection)
             assert "router_image_sources" in inspector.get_table_names()

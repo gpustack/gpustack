@@ -114,14 +114,12 @@ def _tool(
     name: str,
     *,
     enabled: bool = True,
-    published: bool = True,
     access_policy: Optional[AccessPolicyEnum] = None,
 ) -> McpTool:
     return McpTool(
         mcp_server_id=server_id,
         name=name,
         enabled=enabled,
-        published=published,
         access_policy=access_policy,
     )
 
@@ -246,7 +244,7 @@ async def test_sync_dry_run_writes_nothing_then_apply_seeds_disabled(
     assert applied.applied is True
     rows = await _tools_of(session, server.id)
     assert len(rows) == 1
-    assert rows[0].enabled is False and rows[0].published is False
+    assert rows[0].enabled is False
 
 
 @pytest.mark.asyncio
@@ -256,7 +254,6 @@ async def test_sync_detects_schema_change_and_keeps_governance(session, monkeypa
     await service.sync_mcp_tools(session, server, dry_run=False)
     row = (await _tools_of(session, server.id))[0]
     row.enabled = True
-    row.published = True
     await _add(session, row)
 
     # Upstream changes the schema; governance state must survive the refresh.
@@ -265,7 +262,7 @@ async def test_sync_detects_schema_change_and_keeps_governance(session, monkeypa
     assert result.schema_changed == ["resolve"]
     assert result.added == [] and result.removed == []
     refreshed = (await _tools_of(session, server.id))[0]
-    assert refreshed.enabled is True and refreshed.published is True
+    assert refreshed.enabled is True
     assert refreshed.input_schema == {"a": 2}
 
 
@@ -310,7 +307,6 @@ async def test_sync_marks_vanished_tools_disabled_not_deleted(session, monkeypat
     await service.sync_mcp_tools(session, server, dry_run=False)
     rows = {t.name: t for t in await _tools_of(session, server.id)}
     rows["gone"].enabled = True
-    rows["gone"].published = True
     await _add(session, rows["gone"])
 
     _mock_discover(monkeypatch, [DiscoveredTool(name="keep")])
@@ -318,7 +314,7 @@ async def test_sync_marks_vanished_tools_disabled_not_deleted(session, monkeypat
     assert result.removed == ["gone"]
     refreshed = {t.name: t for t in await _tools_of(session, server.id)}["gone"]
     assert refreshed.deleted_at is None
-    assert refreshed.enabled is False and refreshed.published is False
+    assert refreshed.enabled is False
 
 
 @pytest.mark.asyncio
@@ -416,12 +412,12 @@ async def test_tool_allowed_layers_provider_gate_and_tool_policy(
 async def test_management_catalog_is_scoped_to_the_provider_org(app, session):
     server_a = await _add(session, _server("a", owner_principal_id=ORG_A_ID))
     server_b = await _add(session, _server("b", owner_principal_id=ORG_B_ID))
-    await _add(session, _tool(server_a.id, "ta", published=False))
+    await _add(session, _tool(server_a.id, "ta", enabled=False))
     await _add(session, _tool(server_b.id, "tb"))
 
     async with _client(app, session, _owner_ctx()) as c:
         names = {t["name"] for t in (await c.get("/mcp-tools")).json()["items"]}
-    assert names == {"ta"}  # unpublished still visible to the manager
+    assert names == {"ta"}  # a disabled tool is still visible to the manager
 
     async with _client(app, session, _outsider_ctx()) as c:
         names = {t["name"] for t in (await c.get("/mcp-tools")).json()["items"]}
@@ -457,20 +453,19 @@ async def test_consumption_catalog_applies_the_layered_rule(app, session):
 @pytest.mark.asyncio
 async def test_patch_governs_and_null_policy_inherits(app, session):
     server = await _add(session, _server("srv"))
-    tool = await _add(session, _tool(server.id, "t", enabled=False, published=False))
+    tool = await _add(session, _tool(server.id, "t", enabled=False))
 
     async with _client(app, session, _owner_ctx()) as c:
         r = await c.patch(
             f"/mcp-tools/{tool.id}",
             json={
                 "enabled": True,
-                "published": True,
                 "access_policy": "allowed_principals",
             },
         )
         assert r.status_code == 200
         body = r.json()
-        assert body["enabled"] is True and body["published"] is True
+        assert body["enabled"] is True
         assert body["access_policy"] == "allowed_principals"
         assert body["effective_access_policy"] == "allowed_principals"
 
@@ -610,8 +605,8 @@ def _patch_auto_sync_session(monkeypatch, session):
 @pytest.mark.asyncio
 async def test_create_seeds_the_catalog_disabled(session, monkeypatch):
     """A freshly added server shows its tools at once: create auto-syncs the
-    catalog, but every tool lands disabled and unpublished so nothing reaches
-    the hub until an admin approves it."""
+    catalog, but every tool lands disabled so nothing reaches the hub until an
+    admin enables it."""
     _mock_discover(
         monkeypatch,
         [DiscoveredTool(name="resolve", description="d", input_schema={"a": 1})],
@@ -631,9 +626,54 @@ async def test_create_seeds_the_catalog_disabled(session, monkeypatch):
 
     rows = await _tools_of(session, created.id)
     assert len(rows) == 1
-    assert rows[0].enabled is False and rows[0].published is False
+    assert rows[0].enabled is False
     fresh = await McpServer.one_by_id(session, created.id)
     assert fresh.state == McpServerStateEnum.READY
+
+
+@pytest.mark.asyncio
+async def test_server_create_and_update_expose_hub_enabled(app, session, monkeypatch):
+    """``hub_enabled`` is part of the server's create, update and public shape."""
+    _mock_discover(monkeypatch, [])
+    _patch_auto_sync_session(monkeypatch, session)
+
+    async with _client(app, session, _owner_ctx()) as c:
+        created = await c.post(
+            "/mcp-servers",
+            json={
+                "name": "context7",
+                "slug": "context7",
+                "endpoint_url": "https://mcp.example.com/mcp",
+                "hub_enabled": True,
+            },
+        )
+        assert created.status_code == 200
+        assert created.json()["hub_enabled"] is True
+
+        updated = await c.put(
+            f"/mcp-servers/{created.json()['id']}",
+            json={
+                "name": "context7",
+                "endpoint_url": "https://mcp.example.com/mcp",
+                "hub_enabled": False,
+            },
+        )
+        assert updated.status_code == 200
+        assert updated.json()["hub_enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_hub_lists_only_tools_of_hub_enabled_servers(session):
+    hub_server = await _add(session, _server("hub"))
+    hub_server.hub_enabled = True
+    await _add(session, hub_server)
+    private_server = await _add(session, _server("private"))
+    await _add(session, _tool(hub_server.id, "listed"))
+    await _add(session, _tool(private_server.id, "hidden"))
+
+    pairs = await service.hub_listed_tools(session, _member_ctx())
+
+    assert [(tool.name, server.slug) for tool, server in pairs] == [("listed", "hub")]
 
 
 @pytest.mark.asyncio

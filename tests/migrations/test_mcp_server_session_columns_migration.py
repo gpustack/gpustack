@@ -133,8 +133,8 @@ def test_a_database_at_the_mcp_usage_revision_reaches_the_new_head(tmp_path):
         columns = {
             column["name"] for column in sa.inspect(conn).get_columns("mcp_servers")
         }
-    assert version == "b1f2c3d4e5f6"
-    assert {"session_required", "protocol_version"} <= columns
+    assert version == "c3d4e5f6a7b8"
+    assert {"session_required", "protocol_version", "hub_enabled"} <= columns
 
 
 def test_the_migration_graph_has_one_head():
@@ -143,4 +143,4 @@ def test_the_migration_graph_has_one_head():
         "script_location",
         str(Path(__file__).resolve().parents[2] / "gpustack/migrations"),
     )
-    assert ScriptDirectory.from_config(config).get_heads() == ["b1f2c3d4e5f6"]
+    assert ScriptDirectory.from_config(config).get_heads() == ["c3d4e5f6a7b8"]

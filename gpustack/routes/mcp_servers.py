@@ -147,9 +147,9 @@ async def _auto_sync_tools(server_id: int) -> None:
     """Seed a freshly created server's governed catalog, best-effort.
 
     Runs in its own session so an unreachable upstream or a sync error can
-    never fail the create. Tools land disabled and unpublished — nothing
-    reaches the hub until an admin approves — so this only makes the catalog
-    visible right away; it grants no access.
+    never fail the create. Tools land disabled — nothing reaches the hub until
+    an admin enables them — so this only makes the catalog visible right away;
+    it grants no access.
     """
     from gpustack.server.mcp_tool_service import sync_mcp_tools
 
@@ -905,9 +905,9 @@ async def get_mcp_server_tools(
     """The governed tool catalog of one server, from the database.
 
     Unlike ``tools/discover`` (a live upstream pull), this returns the stored
-    rows with their governance state — enabled, published, policy override — so
-    the detail page can manage them. The built-in assistant keeps its tools in
-    code and has no rows here.
+    rows with their governance state — enabled, policy override — so the detail
+    page can manage them. The built-in assistant keeps its tools in code and
+    has no rows here.
     """
     from gpustack.server.mcp_tool_service import tool_public
 
@@ -940,8 +940,8 @@ async def sync_mcp_server_tools(
 ):
     """Reconcile the catalog with the upstream: dry-run previews, apply writes.
 
-    New tools land disabled and unpublished; vanished tools are marked disabled
-    rather than deleted. Audited because an apply changes what the hub serves.
+    New tools land disabled; vanished tools are marked disabled rather than
+    deleted. Audited because an apply changes what the hub serves.
     """
     from gpustack.server.mcp_tool_service import sync_mcp_tools
 

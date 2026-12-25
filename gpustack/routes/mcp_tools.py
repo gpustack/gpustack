@@ -4,7 +4,7 @@ Tools are scoped through their provider: a tool carries no Org of its own, so
 visibility and write rights ride the parent server. The consumption catalog
 (``/my-mcp-tools``) applies the layered rule — provider gate AND tool enabled
 AND tool policy — while the management catalog shows an Org's tools regardless
-of their published state.
+of their enabled state.
 """
 
 import logging
@@ -102,16 +102,13 @@ async def get_mcp_tools(
     search: Optional[str] = None,
     mcp_server_id: Optional[DatabaseId] = None,
     enabled: Optional[bool] = None,
-    published: Optional[bool] = None,
 ):
-    """The management catalog: an Org's tools, published or not."""
+    """The management catalog: an Org's tools, enabled or not."""
     fields: Dict[str, Any] = {}
     if mcp_server_id is not None:
         fields["mcp_server_id"] = mcp_server_id
     if enabled is not None:
         fields["enabled"] = enabled
-    if published is not None:
-        fields["published"] = published
     fuzzy_fields: Dict[str, Any] = {"name": search} if search else {}
     conditions = await management_tool_conditions(session, ctx)
     result = await McpTool.paginated_by_query(
@@ -141,7 +138,7 @@ async def update_mcp_tool(
     input: McpToolUpdate,
     request: Request = None,
 ):
-    """Enable, alias, publish or set a tool's policy override.
+    """Enable, alias or set a tool's policy override.
 
     ``access_policy`` is applied only when present in the request body; an
     explicit ``null`` clears the override back to inheriting the provider.

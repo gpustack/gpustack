@@ -685,5 +685,6 @@ async def test_sync_builtin_mcp_server_seeds_once_and_is_idempotent(session):
     ).all()
     assert len(rows) == 1
     assert rows[0].builtin is True
+    assert rows[0].hub_enabled is True
     assert rows[0].state == McpServerStateEnum.READY
     assert rows[0].endpoint_url == "https://gpustack.example.com/mcp"

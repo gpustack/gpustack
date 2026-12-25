@@ -203,6 +203,10 @@ class McpServerUpdate(SQLModel):
     upstream_path: Optional[str] = Field(default=None, nullable=True, max_length=255)
     auth: Optional[McpServerAuth] = None
     enabled: bool = Field(default=True, nullable=False)
+    # Whether the aggregate hub advertises this server's tools. Off by
+    # default: a server is callable on its own path as soon as it is enabled,
+    # while the hub is an explicit opt-in.
+    hub_enabled: bool = Field(default=False, nullable=False)
     access_policy: AccessPolicyEnum = Field(
         default=AccessPolicyEnum.AUTHED,
         nullable=False,
@@ -352,6 +356,7 @@ class McpServerListParams(ListParams):
         "state",
         "access_policy",
         "enabled",
+        "hub_enabled",
     ]
 
 
@@ -534,8 +539,14 @@ async def sync_builtin_mcp_server(
         )
     ).first()
     if existing is not None:
+        changed = False
         if not existing.builtin:
             existing.builtin = True
+            changed = True
+        if not existing.hub_enabled:
+            existing.hub_enabled = True
+            changed = True
+        if changed:
             session.add(existing)
             await session.commit()
         return
@@ -553,6 +564,7 @@ async def sync_builtin_mcp_server(
         access_policy=AccessPolicyEnum.AUTHED,
         state=McpServerStateEnum.READY,
         builtin=True,
+        hub_enabled=True,
     )
     session.add(server)
     try:
@@ -606,10 +618,9 @@ class McpToolBase(SQLModel):
     annotations: Optional[Dict[str, Any]] = Field(
         default=None, sa_column=Column(JSON, nullable=True)
     )
-    # New tools wait for an admin: discovered tools land disabled and unpublished
-    # so nothing reaches the hub until it is explicitly approved.
+    # New tools wait for an admin: discovered tools land disabled so nothing
+    # reaches the hub until the tool is explicitly enabled.
     enabled: bool = Field(default=False, nullable=False, index=True)
-    published: bool = Field(default=False, nullable=False, index=True)
     # NULL inherits the provider's policy; a set value overrides it. The override
     # only narrows access: the provider gate runs first, so a tool can never be
     # reachable by someone the provider itself denies.
@@ -666,7 +677,6 @@ class McpToolListParams(ListParams):
         "name",
         "mcp_server_id",
         "enabled",
-        "published",
     ]
 
 
@@ -713,7 +723,6 @@ class McpToolUpdate(BaseModel):
 
     display_name: Optional[str] = PydanticField(default=None, max_length=255)
     enabled: Optional[bool] = None
-    published: Optional[bool] = None
     access_policy: Optional[AccessPolicyEnum] = None
 
 

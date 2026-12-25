@@ -18,12 +18,13 @@ from gpustack.server import mcp_hub
 from gpustack.server.mcp_client import McpClientError
 
 
-def _server(slug, builtin=False, session_required=False):
+def _server(slug, builtin=False, session_required=False, hub_enabled=True):
     return SimpleNamespace(
         id=1,
         slug=slug,
         builtin=builtin,
         session_required=session_required,
+        hub_enabled=hub_enabled,
         endpoint_url="https://mcp.example.com/mcp",
         transport=SimpleNamespace(value="streamable_http"),
         upstream_path=None,
@@ -69,7 +70,7 @@ async def test_list_tools_namespaces_builtin_and_catalog(monkeypatch, no_db):
             ]
         ),
     )
-    # The governed catalog contributes the external provider's published tools.
+    # The governed catalog contributes the hub-enabled provider's tools.
     tool = SimpleNamespace(name="resolve-library-id", description="d", input_schema={})
     monkeypatch.setattr(
         "gpustack.server.mcp_tool_service.hub_listed_tools",
@@ -82,6 +83,35 @@ async def test_list_tools_namespaces_builtin_and_catalog(monkeypatch, no_db):
         mcp_hub._caller.reset(token)
     names = {t.name for t in result.tools}
     assert names == {"context7___resolve-library-id", "gpustack_helper___search_docs"}
+
+
+@pytest.mark.asyncio
+async def test_list_tools_omits_a_builtin_server_that_is_not_hub_enabled(
+    monkeypatch, no_db
+):
+    """The built-in assistant follows the same server-level opt-in as an
+    external provider: its code-defined tools are not listed while the row
+    says the hub is off."""
+    builtin = _server("gpustack_helper", True, hub_enabled=False)
+    monkeypatch.setattr(mcp_hub, "_callable_servers", AsyncMock(return_value=[builtin]))
+    monkeypatch.setattr(
+        "gpustack.routes.mcp_servers._builtin_discover",
+        AsyncMock(
+            return_value=[
+                SimpleNamespace(name="search_docs", description="d", input_schema={})
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        "gpustack.server.mcp_tool_service.hub_listed_tools",
+        AsyncMock(return_value=[]),
+    )
+    token = mcp_hub._caller.set((SimpleNamespace(), SimpleNamespace()))
+    try:
+        result = await mcp_hub._list_tools(None, None)
+    finally:
+        mcp_hub._caller.reset(token)
+    assert result.tools == []
 
 
 @pytest.mark.asyncio

@@ -183,9 +183,9 @@ async def sync_mcp_tools(
     """Reconcile the catalog against a live ``tools/list``.
 
     A dry_run only reports the diff and writes nothing. An apply adds new tools
-    disabled and unpublished, refreshes the snapshot of changed tools while
-    keeping their governance state, and marks vanished tools disabled and
-    unpublished rather than deleting them, so the row survives for audit.
+    disabled, refreshes the snapshot of changed tools while keeping their
+    governance state, and marks vanished tools disabled rather than deleting
+    them, so the row survives for audit.
     """
     if server.builtin:
         raise BadRequestException(
@@ -253,7 +253,6 @@ async def sync_mcp_tools(
                         description=tool.description,
                         input_schema=tool.input_schema,
                         enabled=False,
-                        published=False,
                         schema_hash=schema_hash,
                         last_seen_at=now,
                     )
@@ -279,7 +278,6 @@ async def sync_mcp_tools(
             removed.append(name)
             if not dry_run:
                 row.enabled = False
-                row.published = False
                 session.add(row)
 
     if not dry_run:
@@ -308,21 +306,26 @@ async def sync_mcp_tools(
 
 
 async def hub_listed_tools(session: AsyncSession, ctx: TenantContext) -> List[Any]:
-    """The governed tools the aggregate hub advertises: callable AND published.
+    """The governed tools the aggregate hub advertises.
 
-    ``published`` is the hub-specific visibility gate on top of the consumption
-    rule; a tool can be enabled (callable on its provider's own path) without
-    being aggregated into the hub. Returns ``(tool, server)`` pairs so the hub
-    can namespace each tool under its provider slug.
+    A server opts into the hub with ``hub_enabled``; its tools must still pass
+    the consumption rule and be enabled. A tool can therefore be callable on
+    its provider's own path without being aggregated into the hub. Returns
+    ``(tool, server)`` pairs so the hub can namespace each tool under its
+    provider slug.
     """
     conditions = await callable_tool_conditions(session, ctx)
-    conditions.append(col(McpTool.published).is_(True))
     tools = list((await session.exec(select(McpTool).where(*conditions))).all())
     server_ids = {tool.mcp_server_id for tool in tools}
     if not server_ids:
         return []
     servers = (
-        await session.exec(select(McpServer).where(col(McpServer.id).in_(server_ids)))
+        await session.exec(
+            select(McpServer).where(
+                col(McpServer.id).in_(server_ids),
+                col(McpServer.hub_enabled).is_(True),
+            )
+        )
     ).all()
     by_id = {server.id: server for server in servers}
     return [

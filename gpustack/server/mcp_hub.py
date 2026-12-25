@@ -93,11 +93,12 @@ async def _list_tools(
 ) -> types.ListToolsResult:
     """Discover the caller's tools: built-in in-process, external from the catalog.
 
-    External providers advertise their governed, published tools from the
-    database rather than a live upstream pull, so discovery reflects what an
-    admin approved and never dials a provider that may be down. The built-in
-    assistant keeps its tools in code and lists them in-process. A session-bound
-    upstream is omitted: the stateless hub cannot join its session.
+    External providers advertise their governed tools from the database rather
+    than a live upstream pull, so discovery reflects what an admin approved and
+    never dials a provider that may be down. Only a server that opted into the
+    hub is listed; the built-in assistant keeps its tools in code and lists them
+    in-process under the same rule. A session-bound upstream is omitted: the
+    stateless hub cannot join its session.
     """
     from gpustack.routes.mcp_servers import _builtin_discover
     from gpustack.server.db import async_session
@@ -108,7 +109,7 @@ async def _list_tools(
     tools: List[types.Tool] = []
 
     for server in servers:
-        if not server.builtin:
+        if not server.builtin or not server.hub_enabled:
             continue
         try:
             infos = await _builtin_discover(ctx)
@@ -127,7 +128,7 @@ async def _list_tools(
     async with async_session() as session:
         pairs = await hub_listed_tools(session, ctx)
     for tool, server in pairs:
-        if getattr(server, "session_required", False):
+        if not server.hub_enabled or getattr(server, "session_required", False):
             continue
         tools.append(
             types.Tool(
