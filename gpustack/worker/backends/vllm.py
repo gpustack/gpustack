@@ -1138,6 +1138,9 @@ class VLLMServer(InferenceServer):
                 ):
                     index += 1
             else:
+                # The managed builders do not re-emit PCP, so keep its value in place.
+                if key == "--pcp":
+                    token = f"--prefill-context-parallel-size{sep}{value}"
                 base.append(token)
                 index += 1
         return base

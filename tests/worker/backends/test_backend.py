@@ -1052,6 +1052,31 @@ def test_external_ambiguous_command_is_rejected(argv):
 
 
 @pytest.mark.parametrize(
+    'option,expected',
+    [
+        (['--pcp=2'], ['--prefill-context-parallel-size=2']),
+        (['--pcp', '2'], ['--prefill-context-parallel-size', '2']),
+        (['-pcp=2'], ['-pcp=2']),
+    ],
+)
+def test_managed_command_preserves_prefill_context_parallelism(option, expected):
+    template = '--chat-template=text --pcp=4'
+    argv = VLLMServer._external_command(
+        ['vllm', 'serve'],
+        ['/models/moe', '-dp=2', '-pcp=1', *option, template, '--pcp-extra=3'],
+    )
+    assert argv == [
+        'vllm',
+        'serve',
+        '/models/moe',
+        '-pcp=1',
+        *expected,
+        template,
+        '--pcp-extra=3',
+    ]
+
+
+@pytest.mark.parametrize(
     'flag',
     [
         '--headless',
