@@ -2,6 +2,7 @@ import asyncio
 from functools import partial
 from multiprocessing import Process
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -122,7 +123,10 @@ from gpustack.server.worker_instance_cleaner import WorkerInstanceCleaner
 from gpustack.server.worker_syncer import WorkerSyncer
 from gpustack.server.scaling_scheduler import ScalingScheduler
 from gpustack.utils.platform import is_inside_kubernetes
-from gpustack.utils.process import add_signal_handlers_in_loop
+from gpustack.utils.process import (
+    add_signal_handlers_in_loop,
+    create_managed_uvicorn_server,
+)
 from gpustack.utils.task import run_supervised
 from gpustack.config.registration import write_registration_token
 from gpustack.exporter.exporter import MetricExporter
@@ -270,6 +274,20 @@ class _ExternalSubprocess:
         return self._popen.returncode
 
 
+# Bounded graceful shutdown timings for the API Server process. Together with
+# the 2.0s DB flush budget inside lifespan, the drain fits inside gpustack-stop's
+# bounded wait before bundled PostgreSQL stops.
+_UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 2
+_UVICORN_SHUTDOWN_WAIT_MARGIN_SECONDS = 2.5
+_SERVER_GATEWAY_METRICS_SHUTDOWN_BUDGET_SECONDS = 2.0
+_SERVER_TASK_CANCEL_TIMEOUT_SECONDS = 1.0
+
+
+def _server_pid_file() -> Path:
+    run_dir = os.getenv("GPUSTACK_RUN_DIR", "/run/gpustack")
+    return Path(run_dir) / "server.pid"
+
+
 class Server:
     def __init__(self, config: Config, worker_process: Process):
         self._config: Config = config
@@ -285,6 +303,9 @@ class Server:
         self._gateway_metrics_stop: Optional[asyncio.Event] = None
         self._gateway_metrics_flusher_task: Optional[asyncio.Task] = None
         self._gateway_metrics_drain_task: Optional[asyncio.Task] = None
+        self._uvicorn_server: Optional[uvicorn.Server] = None
+        self._uvicorn_serve_task: Optional[asyncio.Task] = None
+        self._pid_file: Optional[Path] = None
 
     @property
     def all_processes(self):
@@ -325,7 +346,12 @@ class Server:
                 "verification is DISABLED for the external-auth IdP handshake."
             )
 
-        add_signal_handlers_in_loop(on_shutdown=self._drain_gateway_metrics)
+        add_signal_handlers_in_loop(
+            on_shutdown=self._graceful_shutdown,
+            graceful_exit=True,
+            gather_timeout=_SERVER_TASK_CANCEL_TIMEOUT_SECONDS,
+        )
+        self._write_server_pid_file()
 
         self._run_migrations()
         await self._prepare_data()
@@ -397,6 +423,7 @@ class Server:
             log_level="error",
             log_config=uvicorn_log_config(),
             backlog=envs.SERVER_UVICORN_BACKLOG,
+            timeout_graceful_shutdown=_UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
         )
 
         setup_logging()
@@ -414,11 +441,15 @@ class Server:
         else:
             logger.info(serving_api_message)
 
-        server = uvicorn.Server(config)
-        self._create_async_task(server.serve())
+        server = create_managed_uvicorn_server(config)
+        self._uvicorn_server = server
+        self._uvicorn_serve_task = self._create_async_task(server.serve())
         self._create_async_task(self._check_gateway_startup(server))
 
-        await asyncio.gather(*self._async_tasks)
+        try:
+            await asyncio.gather(*self._async_tasks)
+        finally:
+            self._remove_server_pid_file()
 
     async def _check_gateway_startup(self, server: uvicorn.Server):
         """Confirm the gateway can load its modules and did come up.
@@ -617,6 +648,54 @@ class Server:
 
         logger.debug("Gateway metrics flusher started.")
 
+    def _write_server_pid_file(self) -> None:
+        pid_file = _server_pid_file()
+        try:
+            pid_file.parent.mkdir(parents=True, exist_ok=True)
+            pid_file.write_text(f"{os.getpid()}\n", encoding="utf-8")
+            self._pid_file = pid_file
+        except OSError as e:
+            logger.debug("Skipping server PID file write at %s: %s", pid_file, e)
+
+    def _remove_server_pid_file(self) -> None:
+        if self._pid_file is None:
+            return
+        try:
+            self._pid_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        self._pid_file = None
+
+    async def _graceful_shutdown(self) -> None:
+        """Stop accepting HTTP requests, wait for in-flight requests, then flush usage."""
+        try:
+            if (
+                self._uvicorn_server is not None
+                and self._uvicorn_serve_task is not None
+                and not self._uvicorn_serve_task.done()
+            ):
+                self._uvicorn_server.should_exit = True
+                wait_timeout = (
+                    _UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS
+                    + _UVICORN_SHUTDOWN_WAIT_MARGIN_SECONDS
+                )
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(self._uvicorn_serve_task),
+                        timeout=wait_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "Timed out after %.1fs waiting for API server requests "
+                        "to drain during shutdown.",
+                        wait_timeout,
+                    )
+                except Exception:
+                    logger.exception("API server exited with error during shutdown")
+            await self._drain_gateway_metrics()
+        finally:
+            self._remove_server_pid_file()
+
     async def _drain_gateway_metrics(self) -> None:
         """Stop the periodic metrics flusher once and drain buffered rows."""
         if self._gateway_metrics_drain_task is None:
@@ -624,6 +703,7 @@ class Server:
                 drain_gateway_metrics_flusher(
                     self._gateway_metrics_stop,
                     self._gateway_metrics_flusher_task,
+                    budget_seconds=_SERVER_GATEWAY_METRICS_SHUTDOWN_BUDGET_SECONDS,
                 )
             )
         await asyncio.shield(self._gateway_metrics_drain_task)

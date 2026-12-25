@@ -68,10 +68,13 @@ echo "[INFO] Starting Envoy $(($(date +%s) - GATEWAY_WAIT_START))s after the wai
 
 cd /
 
-exec /usr/local/bin/pilot-agent proxy router \
+set +e
+runGatewayWithDrain "${GATEWAY_ENVOY_ADMIN_PORT}" \
+    /usr/local/bin/pilot-agent proxy router \
     --concurrency="${GATEWAY_CONCURRENCY}" \
     --domain=higress-system.svc.cluster.local \
     --proxyLogLevel=warning \
     --proxyComponentLogLevel=misc:error \
     --log_output_level=all:info \
     --serviceCluster=higress-gateway
+exit $?

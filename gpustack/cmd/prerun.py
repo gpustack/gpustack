@@ -32,6 +32,7 @@ from gpustack.utils.s6_services import (
     log_collection_services,
     trace_storage_services,
     usage_ingest_services,
+    gpustack_stop_services,
     all_services,
     gpustack_service_name,
 )
@@ -413,6 +414,7 @@ def determine_enabled_services(
         Config.ServerRole.BOTH,
     ]:
         services.extend(postgres_services.all_services())
+        services.extend(gpustack_stop_services.all_services())
 
     # gateway services
     if cfg.gateway_mode == GatewayModeEnum.embedded:
@@ -500,6 +502,7 @@ def prepare_s6_overlay(
     )
     set_usage_ingest_postgres_dependency(s6_base_path, enabled_services)
     set_gateway_usage_ingest_dependency(s6_base_path, enabled_services)
+    set_gpustack_stop_dependencies(s6_base_path, enabled_services)
 
 
 def set_usage_ingest_postgres_dependency(
@@ -537,6 +540,29 @@ def set_gateway_usage_ingest_dependency(
         marker.touch()
     else:
         marker.unlink(missing_ok=True)
+
+
+def set_gpustack_stop_dependencies(s6_base_path: Path, enabled_services: List[str]):
+    """Order gpustack-stop between gateway and the bundled PostgreSQL.
+
+    In s6-rc teardown, gpustack-stop stops the gpustack start CMD process after
+    gateway drains (in parallel with usage-ingest) and before PostgreSQL stops,
+    so in-process usage buffers can flush cleanly to the bundled database.
+    """
+    enabled = set(enabled_services)
+    postgres_marker = s6_base_path / "gpustack-stop" / "dependencies.d" / "postgres"
+    if {"gpustack-stop", "postgres"} <= enabled:
+        postgres_marker.parent.mkdir(parents=True, exist_ok=True)
+        postgres_marker.touch()
+    else:
+        postgres_marker.unlink(missing_ok=True)
+
+    gateway_marker = s6_base_path / "gateway" / "dependencies.d" / "gpustack-stop"
+    if {"gateway", "gpustack-stop"} <= enabled:
+        gateway_marker.parent.mkdir(parents=True, exist_ok=True)
+        gateway_marker.touch()
+    else:
+        gateway_marker.unlink(missing_ok=True)
 
 
 def prepare_env(env_name: str, scope: str, env_file_name: str = ".env") -> Path:

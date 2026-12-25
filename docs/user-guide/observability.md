@@ -105,9 +105,9 @@ If you already have an external Prometheus/Grafana stack, you can configure it m
 
 ## Inference Logs and Traces
 
-Use the `X-GPUStack-Request-Id` response header to look up inference logs and traces. The bundled gateway adds this header when logging or tracing is configured. Docker servers export traces to embedded Tempo by default. Helm Server releases deploy a dedicated Tempo workload by default. Log export is independent and requires a log endpoint.
+Use the `X-GPUStack-Request-Id` response header to look up inference logs, traces, and usage records. The bundled gateway always adds this header. Docker servers export traces to embedded Tempo by default. Helm Server releases deploy a dedicated Tempo workload by default. Log export is independent and requires a log endpoint.
 
-In native mode (gateway disabled), enabling trace or log export makes GPUStack generate a platform UUID for each inference request. It replaces any client-supplied `X-Request-Id` in the request forwarded downstream and returns the same UUID in the `X-GPUStack-Request-Id` response header. This ID links Worker and engine logs, traces, and usage records. Associate the returned platform ID with your own business request ID on the client. When both exports are disabled, GPUStack preserves the client-supplied `X-Request-Id` and does not generate this platform response header.
+In native mode (gateway disabled), GPUStack always generates a platform UUID for each inference request, returns it in the `X-GPUStack-Request-Id` response header, and records it on usage records. When trace or log export is enabled, it also replaces any client-supplied `X-Request-Id` in the request forwarded downstream so Worker and engine logs, traces, and usage records share the same ID. Associate the returned platform ID with your own business request ID on the client. When both exports are disabled, GPUStack preserves the client-supplied `X-Request-Id` forwarded downstream while still returning `X-GPUStack-Request-Id`.
 
 | Trace destination or setting | Docker | Helm |
 | --- | --- | --- |

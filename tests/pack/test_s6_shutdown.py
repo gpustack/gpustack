@@ -118,16 +118,35 @@ def test_every_s6_longrun_defines_bounded_timeout_kill():
     gateway_kill = _read_positive_int(S6_RC_DIR / "gateway" / "timeout-kill")
     usage_ingest_kill = _read_positive_int(S6_RC_DIR / "usage-ingest" / "timeout-kill")
     postgres_kill = _read_positive_int(S6_RC_DIR / "postgres" / "timeout-kill")
+    gpustack_stop_dir = S6_RC_DIR / "gpustack-stop"
+    assert (gpustack_stop_dir / "type").read_text(encoding="utf-8").strip() == "oneshot"
+    assert (gpustack_stop_dir / "up").read_text(encoding="utf-8").strip() == "/bin/true"
+    assert (gpustack_stop_dir / "down").read_text(
+        encoding="utf-8"
+    ).strip() == "/etc/s6-overlay/scripts/gpustack-stop.sh"
+    gpustack_stop_script = (
+        REPO_ROOT
+        / "pack"
+        / "rootfs"
+        / "etc"
+        / "s6-overlay"
+        / "scripts"
+        / "gpustack-stop.sh"
+    )
+    assert gpustack_stop_script.is_file()
+    if sys.platform != "win32":
+        assert bool(gpustack_stop_script.stat().st_mode & stat.S_IXUSR)
+    gpustack_stop_down = _read_positive_int(gpustack_stop_dir / "timeout-down")
     assert isinstance(_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS, int)
     assert (
         _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS + _SHUTDOWN_BUDGET_SECONDS
     ) * 1000 < usage_ingest_kill
-    # Sequential teardown chain: supercronic -> gateway -> usage-ingest -> postgres
-    # plus final S6_KILL_GRACETIME must fit inside the documented 60s stop grace.
+    # Sequential teardown chain: supercronic -> gateway -> (usage-ingest || gpustack-stop)
+    # -> postgres plus final S6_KILL_GRACETIME must fit inside the documented 60s stop grace.
     assert (
         supercronic_kill
         + gateway_kill
-        + usage_ingest_kill
+        + max(usage_ingest_kill, gpustack_stop_down)
         + postgres_kill
         + S6_KILL_GRACETIME_MS
         < DOCUMENTED_DOCKER_STOP_GRACE_MS
@@ -147,11 +166,11 @@ def _parse_duration_seconds(raw: str) -> float:
 
 
 def test_istio_mesh_drain_stops_listeners_before_envoy_termination():
-    """Envoy must stop accepting new connections before pilot-agent terminates
-    it so in-flight requests finish and the token-usage plugin's 500ms tick
-    flushes queued reports while usage-ingest is still running. Both the
-    bundled mesh file and the defaultConfig ConfigMap that apiserver/run
-    renders over it must carry matching drain bounds."""
+    """Mesh config keeps Istio's default drainDuration (45s) so live LDS
+    reloads do not cut long-running SSE streams, while setting
+    terminationDrainDuration (5s) below gateway/timeout-kill so shutdown
+    leaves a bounded window for in-flight requests and the Wasm 500ms flush
+    tick after gateway/run stops listeners via Envoy admin."""
     mesh = yaml.safe_load(ISTIO_MESH_CONFIG.read_text(encoding="utf-8"))
     configmap = yaml.safe_load(HIGRESS_DEFAULT_CONFIGMAP.read_text(encoding="utf-8"))
     cm_mesh = yaml.safe_load(configmap["data"]["mesh"])
@@ -159,22 +178,176 @@ def test_istio_mesh_drain_stops_listeners_before_envoy_termination():
 
     for source in (mesh, cm_mesh):
         default_config = source["defaultConfig"]
-        drain_s = _parse_duration_seconds(default_config["drainDuration"])
+        assert "drainDuration" not in default_config
         termination_s = _parse_duration_seconds(
             default_config["terminationDrainDuration"]
         )
-        assert 0 < drain_s < termination_s
-        assert termination_s - drain_s >= 1.0
-        assert termination_s < gateway_kill_s
+        assert 1.0 <= termination_s < gateway_kill_s
 
-    assert (
-        mesh["defaultConfig"]["drainDuration"]
-        == cm_mesh["defaultConfig"]["drainDuration"]
-    )
     assert (
         mesh["defaultConfig"]["terminationDrainDuration"]
         == cm_mesh["defaultConfig"]["terminationDrainDuration"]
     )
+
+
+@_UNIX_ONLY
+def test_drain_gateway_listeners_posts_graceful_then_stop(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log_file = tmp_path / "curl.log"
+    curl_stub = bin_dir / "curl"
+    curl_stub.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log_file}'\n",
+        encoding="utf-8",
+    )
+    curl_stub.chmod(curl_stub.stat().st_mode | stat.S_IXUSR)
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "GPUSTACK_RUN_DIR": str(tmp_path / "run"),
+    }
+
+    result = subprocess.run(
+        ["bash", "-c", f'source "{BASE_SH}" && drainGatewayListeners 15000'],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    calls = log_file.read_text(encoding="utf-8").splitlines()
+    assert len(calls) == 2
+    assert "--noproxy *" in calls[0]
+    assert "-X POST http://127.0.0.1:15000/drain_listeners?graceful" in calls[0]
+    assert "--noproxy *" in calls[1]
+    assert "-X POST http://127.0.0.1:15000/drain_listeners" in calls[1]
+    assert "?graceful" not in calls[1]
+
+
+@_UNIX_ONLY
+def test_run_gateway_with_drain_drains_then_forwards_term_and_waits(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    events_file = tmp_path / "events.log"
+    ready_file = tmp_path / "ready"
+
+    curl_stub = bin_dir / "curl"
+    curl_stub.write_text(
+        f"#!/bin/sh\nfor arg in \"$@\"; do last=\"$arg\"; done\n"
+        f"echo \"curl:$last\" >> '{events_file}'\n",
+        encoding="utf-8",
+    )
+    curl_stub.chmod(curl_stub.stat().st_mode | stat.S_IXUSR)
+
+    pilot_stub = bin_dir / "fake-pilot-agent"
+    pilot_stub.write_text(
+        "#!/bin/bash\n"
+        f"trap 'echo pilot:term >> \"{events_file}\"; sleep 0.2; "
+        f"echo pilot:exit >> \"{events_file}\"; exit 0' TERM\n"
+        f"touch '{ready_file}'\n"
+        "while true; do sleep 0.05; done\n",
+        encoding="utf-8",
+    )
+    pilot_stub.chmod(pilot_stub.stat().st_mode | stat.S_IXUSR)
+
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+        "GPUSTACK_RUN_DIR": str(tmp_path / "run"),
+    }
+    proc = subprocess.Popen(
+        [
+            "bash",
+            "-c",
+            f'set -e; source "{BASE_SH}"; set +e; '
+            f'runGatewayWithDrain 15000 "{pilot_stub}"; exit $?',
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        for _ in range(100):
+            if ready_file.exists():
+                break
+            subprocess.run(["sleep", "0.05"], check=False)
+        assert ready_file.exists(), "fake pilot-agent did not start"
+        proc.terminate()
+        stdout, stderr = proc.communicate(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+    assert proc.returncode == 0, f"stdout={stdout!r} stderr={stderr!r}"
+    events = events_file.read_text(encoding="utf-8").splitlines()
+    assert events == [
+        "curl:http://127.0.0.1:15000/drain_listeners?graceful",
+        "curl:http://127.0.0.1:15000/drain_listeners",
+        "pilot:term",
+        "pilot:exit",
+    ]
+
+
+@_UNIX_ONLY
+def test_stop_gpustack_server_signals_and_waits_for_exit(tmp_path):
+    ready_file = tmp_path / "ready"
+    term_file = tmp_path / "term"
+    pid_file = tmp_path / "server.pid"
+
+    child = subprocess.Popen(
+        [
+            "bash",
+            "-c",
+            f"trap 'touch \"{term_file}\"; sleep 0.1; exit 0' TERM; "
+            f"touch '{ready_file}'; while true; do sleep 0.05; done",
+        ]
+    )
+    try:
+        for _ in range(100):
+            if ready_file.exists():
+                break
+            subprocess.run(["sleep", "0.05"], check=False)
+        assert ready_file.exists()
+        pid_file.write_text(f"{child.pid}\n", encoding="utf-8")
+        env = {**os.environ, "GPUSTACK_RUN_DIR": str(tmp_path / "run")}
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'source "{BASE_SH}" && stopGPUStackServer "{pid_file}" 3',
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert child.wait(timeout=3) == 0
+        # On Linux /proc/<pid>/cmdline filters out non-gpustack commands; on
+        # macOS (no /proc) the child receives SIGTERM directly.
+        if Path(f"/proc/{os.getpid()}/cmdline").is_file():
+            assert "unexpected command line" in result.stderr
+        else:
+            assert term_file.exists()
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+    # Missing or non-numeric PID file is a clean no-op.
+    pid_file.write_text("not-a-pid\n", encoding="utf-8")
+    env = {**os.environ, "GPUSTACK_RUN_DIR": str(tmp_path / "run")}
+    noop = subprocess.run(
+        ["bash", "-c", f'source "{BASE_SH}" && stopGPUStackServer "{pid_file}" 1'],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert noop.returncode == 0
 
 
 @_UNIX_ONLY

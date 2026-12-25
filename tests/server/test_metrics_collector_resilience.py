@@ -1,9 +1,14 @@
 import asyncio
 import logging
 import signal
+import socket
 from unittest.mock import AsyncMock
 
+import aiohttp
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 import pytest
+import uvicorn
 
 import gpustack.server.metrics_collector as mc
 from gpustack.server import app as server_app
@@ -128,7 +133,7 @@ async def test_server_drain_gateway_metrics_is_single_flight(config, monkeypatch
     completed = []
     calls = 0
 
-    async def _slow_drain(stop, flusher):
+    async def _slow_drain(stop, flusher, **_kwargs):
         nonlocal calls
         calls += 1
         started.set()
@@ -160,11 +165,111 @@ async def test_server_drain_gateway_metrics_is_single_flight(config, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_add_signal_handlers_in_loop_ignores_duplicate_signals_during_drain(
-    monkeypatch,
+async def test_server_graceful_shutdown_waits_for_in_flight_request_before_flushing(
+    config, monkeypatch, tmp_path
 ):
-    """Duplicate signals delivered while on_shutdown is running must not spawn
-    a second shutdown_event_loop task that cancels the first mid-flush."""
+    """Graceful shutdown must let an in-flight HTTP request finish and buffer
+    its usage row before the final metrics flush runs."""
+    monkeypatch.setenv("GPUSTACK_RUN_DIR", str(tmp_path / "run"))
+    request_entered = asyncio.Event()
+    release_request = asyncio.Event()
+    flushed = []
+
+    async def _fake_flush():
+        async with mc.gateway_buffers_lock:
+            flushed.extend(mc.gateway_details_buffer)
+            mc.gateway_details_buffer.clear()
+
+    monkeypatch.setattr(mc, "flush_gateway_metrics", _fake_flush)
+    monkeypatch.setattr(mc, "FLUSH_INTERVAL_SECONDS", 60.0)
+
+    server = Server(config=config, worker_process=None)
+    server._write_server_pid_file()
+    assert server._pid_file is not None and server._pid_file.exists()
+
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        yield
+        await server._drain_gateway_metrics()
+
+    app = FastAPI(lifespan=_lifespan)
+
+    @app.post("/v1/chat/completions")
+    async def _slow_chat():
+        request_entered.set()
+        await release_request.wait()
+        await mc.accumulate_gateway_metrics(
+            [mc.ModelUsageMetrics(model="lab-qwen", request_id="inflight-req-1")]
+        )
+        return JSONResponse({"ok": True})
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    uv_config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=port,
+        access_log=False,
+        log_level="error",
+        timeout_graceful_shutdown=2,
+    )
+    uv_server = process_utils.create_managed_uvicorn_server(uv_config)
+    server._uvicorn_server = uv_server
+    server._gateway_metrics_stop = asyncio.Event()
+    server._gateway_metrics_flusher_task = asyncio.create_task(
+        mc.flush_gateway_metrics_to_db(server._gateway_metrics_stop)
+    )
+    server._uvicorn_serve_task = asyncio.create_task(uv_server.serve())
+
+    try:
+        for _ in range(100):
+            if uv_server.started:
+                break
+            await asyncio.sleep(0.02)
+        assert uv_server.started
+
+        async with aiohttp.ClientSession() as session:
+            req_task = asyncio.create_task(
+                session.post(f"http://127.0.0.1:{port}/v1/chat/completions")
+            )
+            await asyncio.wait_for(request_entered.wait(), timeout=2.0)
+
+            shutdown_task = asyncio.create_task(server._graceful_shutdown())
+            await asyncio.sleep(0.05)
+            # Final flush must not have run while the request is still in-flight.
+            assert server._gateway_metrics_drain_task is None
+            assert flushed == []
+
+            release_request.set()
+            resp = await asyncio.wait_for(req_task, timeout=2.0)
+            assert resp.status == 200
+            await resp.release()
+            await asyncio.wait_for(shutdown_task, timeout=3.0)
+    finally:
+        if not server._uvicorn_serve_task.done():
+            uv_server.should_exit = True
+            await asyncio.gather(server._uvicorn_serve_task, return_exceptions=True)
+        if not server._gateway_metrics_flusher_task.done():
+            server._gateway_metrics_flusher_task.cancel()
+            await asyncio.gather(
+                server._gateway_metrics_flusher_task, return_exceptions=True
+            )
+        async with mc.gateway_buffers_lock:
+            mc.gateway_details_buffer.clear()
+
+    assert [m.request_id for m in flushed] == ["inflight-req-1"]
+    assert not (tmp_path / "run" / "server.pid").exists()
+
+
+@pytest.mark.asyncio
+async def test_add_signal_handlers_in_loop_second_signal_forces_exit(monkeypatch):
+    """A second signal delivered while graceful shutdown is in progress must
+    immediately force-exit instead of hanging behind a stuck drain hook."""
     registered = {}
     loop = asyncio.get_running_loop()
     monkeypatch.setattr(
@@ -182,22 +287,10 @@ async def test_add_signal_handlers_in_loop_ignores_duplicate_signals_during_drai
 
     hook_started = asyncio.Event()
     release_hook = asyncio.Event()
-    worker_ready = asyncio.Event()
-    hook_events = []
-
-    async def _worker():
-        worker_ready.set()
-        try:
-            await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            hook_events.append("worker_cancelled")
-            raise
 
     async def _on_shutdown():
-        hook_events.append("start")
         hook_started.set()
         await release_hook.wait()
-        hook_events.append("done")
 
     real_all_tasks = asyncio.all_tasks
     test_task = asyncio.current_task()
@@ -208,34 +301,28 @@ async def test_add_signal_handlers_in_loop_ignores_duplicate_signals_during_drai
     )
 
     original_set = process_utils.threading_stop_event.is_set()
-    worker_task = asyncio.create_task(_worker())
-    await worker_ready.wait()
     process_utils.add_signal_handlers_in_loop(on_shutdown=_on_shutdown)
 
-    cb, args = registered[signal.SIGTERM]
+    term_cb, term_args = registered[signal.SIGTERM]
+    int_cb, int_args = registered[signal.SIGINT]
     try:
-        cb(*args)
+        term_cb(*term_args)
         await hook_started.wait()
-        # Deliver duplicate SIGTERM and SIGINT while the drain hook is in flight.
-        cb(*args)
-        sigint_cb, sigint_args = registered[signal.SIGINT]
-        sigint_cb(*sigint_args)
-        await asyncio.sleep(0)
+        assert terminated == []
 
-        assert not worker_task.cancelled()
+        # Second signal forces immediate termination while hook is still blocked.
+        int_cb(*int_args)
+        assert terminated == [signal.SIGINT]
+
         release_hook.set()
         for task in list(real_all_tasks(loop)):
-            if task is not test_task and task is not worker_task:
+            if task is not test_task:
                 await task
     finally:
-        if not worker_task.done():
-            worker_task.cancel()
-            await asyncio.gather(worker_task, return_exceptions=True)
         if not original_set:
             process_utils.threading_stop_event.clear()
 
-    assert hook_events == ["start", "done", "worker_cancelled"]
-    assert terminated == [signal.SIGTERM]
+    assert terminated == [signal.SIGINT, signal.SIGTERM]
 
 
 @pytest.mark.asyncio
@@ -278,3 +365,83 @@ async def test_shutdown_event_loop_runs_hook_before_cancelling_tasks(monkeypatch
     assert events == ["hook", "cancelled"]
     assert terminated == [15]
     assert task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_event_loop_bounds_uncancellable_task_and_graceful_exit(
+    monkeypatch, caplog
+):
+    """A task that ignores cancellation must not hang shutdown past
+    gather_timeout, and graceful_exit=True must terminate child processes and
+    exit with status 0 instead of re-raising SIGTERM."""
+    ready = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _stubborn():
+        ready.set()
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                pass
+
+    child_term = []
+    exit_codes = []
+    monkeypatch.setattr(
+        process_utils,
+        "terminate_child_processes",
+        lambda pid: child_term.append(pid),
+    )
+    monkeypatch.setattr(
+        process_utils.os,
+        "_exit",
+        lambda code: exit_codes.append(code),
+    )
+    monkeypatch.setattr(
+        process_utils,
+        "handle_termination_signal",
+        lambda sig=None: pytest.fail("graceful_exit should not re-signal"),
+    )
+
+    real_all_tasks = asyncio.all_tasks
+    test_task = asyncio.current_task()
+    monkeypatch.setattr(
+        asyncio,
+        "all_tasks",
+        lambda _loop=None: [t for t in real_all_tasks(_loop) if t is not test_task],
+    )
+
+    original_set = process_utils.threading_stop_event.is_set()
+    stubborn = asyncio.create_task(_stubborn())
+    await ready.wait()
+    try:
+        with caplog.at_level(logging.WARNING, logger=process_utils.__name__):
+            await process_utils.shutdown_event_loop(
+                sig=signal.SIGTERM,
+                loop=asyncio.get_running_loop(),
+                graceful_exit=True,
+                gather_timeout=0.05,
+            )
+    finally:
+        release.set()
+        await asyncio.gather(stubborn, return_exceptions=True)
+        if not original_set:
+            process_utils.threading_stop_event.clear()
+
+    assert "Timed out after 0.1s waiting for 1 task(s) to cancel" in caplog.text
+    assert len(child_term) == 1
+    assert exit_codes == [0]
+
+
+def test_create_managed_uvicorn_server_disables_capture_signals():
+    """create_managed_uvicorn_server leaves signal handling exclusively to
+    add_signal_handlers_in_loop so uvicorn never overrides or re-raises SIGTERM."""
+    from gpustack.worker import worker as worker_module
+
+    assert (
+        worker_module.create_managed_uvicorn_server
+        is process_utils.create_managed_uvicorn_server
+    )
+    srv = process_utils.create_managed_uvicorn_server(uvicorn.Config(FastAPI()))
+    with srv.capture_signals():
+        assert srv._captured_signals == []

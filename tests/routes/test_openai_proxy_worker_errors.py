@@ -338,11 +338,12 @@ def test_public_worker_proxy_context_and_model_usage(
     assert request_id is not None
     assert request_id != "client-id"
     assert metric.request_id == request_id
-    assert outbound["x-request-id"] == request_id
     if not trace_enabled:
+        assert outbound["x-request-id"] == "client-id"
         assert "traceparent" not in outbound
         assert not exporter.get_finished_spans()
         return
+    assert outbound["x-request-id"] == request_id
 
     spans = {span.kind: span for span in exporter.get_finished_spans()}
     entry, upstream = spans[SpanKind.SERVER], spans[SpanKind.CLIENT]

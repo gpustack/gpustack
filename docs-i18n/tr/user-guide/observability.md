@@ -109,9 +109,9 @@ Zaten harici bir Prometheus/Grafana yığınınız varsa, bunu manuel olarak yap
 
 ## Çıkarım Günlükleri ve İzleri { #inference-logs-and-traces }
 
-Çıkarım günlüklerini ve izlerini bulmak için `X-GPUStack-Request-Id` yanıt başlığını kullanın. Günlük veya izleme yapılandırıldığında paketle gelen ağ geçidi bu başlığı ekler. Docker sunucuları varsayılan olarak izleri gömülü Tempo'ya aktarır. Helm sunucu sürümleri varsayılan olarak ayrı bir Tempo iş yükü dağıtır. Günlük aktarımı ayrı yapılandırılır ve bir günlük uç noktası gerektirir.
+Çıkarım günlüklerini, izlerini ve kullanım kayıtlarını bulmak için `X-GPUStack-Request-Id` yanıt başlığını kullanın. Paketle gelen ağ geçidi bu başlığı her zaman ekler. Docker sunucuları varsayılan olarak izleri gömülü Tempo'ya aktarır. Helm sunucu sürümleri varsayılan olarak ayrı bir Tempo iş yükü dağıtır. Günlük aktarımı ayrı yapılandırılır ve bir günlük uç noktası gerektirir.
 
-Yerel modda (ağ geçidi devre dışıyken) iz veya günlük aktarımı etkinleştirildiğinde GPUStack her çıkarım isteği için bir platform UUID değeri üretir. Alt bileşenlere iletilen istekte istemcinin gönderdiği `X-Request-Id` değerini değiştirir ve aynı UUID değerini `X-GPUStack-Request-Id` yanıt başlığında döndürür. Bu kimlik Worker ve motor günlüklerini, izleri ve kullanım kayıtlarını ilişkilendirir. İstemci tarafında döndürülen platform kimliğini kendi iş isteği kimliğinizle eşleştirin. Her iki aktarım da devre dışıysa GPUStack istemcinin `X-Request-Id` değerini korur ve bu platform yanıt başlığını üretmez.
+Yerel modda (ağ geçidi devre dışıyken) GPUStack her çıkarım isteği için her zaman bir platform UUID değeri üretir, bunu `X-GPUStack-Request-Id` yanıt başlığında döndürür ve kullanım kayıtlarına işler. İz veya günlük aktarımı etkinleştirildiğinde, Worker ve motor günlükleri, izler ve kullanım kayıtlarının aynı kimliği paylaşması için alt bileşenlere iletilen istekte istemcinin gönderdiği `X-Request-Id` değerini de değiştirir. İstemci tarafında döndürülen platform kimliğini kendi iş isteği kimliğinizle eşleştirin. Her iki aktarım da devre dışıysa GPUStack alt bileşenlere iletilen istemci `X-Request-Id` değerini korur ancak `X-GPUStack-Request-Id` yanıt başlığını döndürmeye devam eder.
 
 | İz hedefi veya ayarı | Docker | Helm |
 | --- | --- | --- |

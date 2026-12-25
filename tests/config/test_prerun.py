@@ -528,7 +528,7 @@ def test_embedded_otel_filter_address_and_request_id(
 
 
 @pytest.mark.parametrize("log_endpoint", [None, "http://collector:4318"])
-def test_disabled_tracing_leaves_fresh_higress_data_alone(
+def test_disabled_tracing_writes_edge_request_id_filter_without_configmap(
     embedded_gateway, log_endpoint
 ):
     cfg, apiserver, _, prepare = embedded_gateway
@@ -537,7 +537,13 @@ def test_disabled_tracing_leaves_fresh_higress_data_alone(
             update={"disable_tracing": True, "log_otlp_endpoint": log_endpoint}
         )
     )
-    assert not apiserver.exists()
+    assert not (apiserver / HIGRESS_CONFIGMAP_PATH).exists()
+    config = yaml.safe_load((apiserver / HIGRESS_FILTER_PATH).read_text())
+    manager_patch, route_patch = config["spec"]["configPatches"]
+    manager = manager_patch["patch"]["value"]["typed_config"]
+    assert manager["internal_address_config"] == {"cidr_ranges": []}
+    assert "tracing" not in manager
+    assert "internal_only_headers" not in route_patch["patch"]["value"]
 
 
 def test_embedded_logs_only_keeps_request_id_after_disabling_tracing(embedded_gateway):
@@ -568,7 +574,9 @@ def test_embedded_logs_only_keeps_request_id_after_disabling_tracing(embedded_ga
     assert yaml.safe_load(configmap["data"]["mesh"])["accessLogEncoding"] == "TEXT"
 
 
-def test_disabling_tracing_removes_filter_even_without_configmap(embedded_gateway):
+def test_disabling_tracing_rewrites_filter_without_tracing_even_without_configmap(
+    embedded_gateway,
+):
     cfg, apiserver, _, prepare = embedded_gateway
     filter_path = apiserver / HIGRESS_FILTER_PATH
     filter_path.parent.mkdir(parents=True)
@@ -576,7 +584,12 @@ def test_disabling_tracing_removes_filter_even_without_configmap(embedded_gatewa
 
     prepare(cfg.model_copy(update={"disable_tracing": True}))
 
-    assert not filter_path.exists()
+    assert filter_path.exists()
+    config = yaml.safe_load(filter_path.read_text())
+    manager_patch, _ = config["spec"]["configPatches"]
+    manager = manager_patch["patch"]["value"]["typed_config"]
+    assert manager["internal_address_config"] == {"cidr_ranges": []}
+    assert "tracing" not in manager
     assert not (apiserver / HIGRESS_CONFIGMAP_PATH).exists()
 
 
@@ -596,7 +609,11 @@ def test_embedded_tracing_preserves_operator_access_log_format(embedded_gateway)
     assert configmap_path.read_text() == current_config
 
     prepare(cfg.model_copy(update={"disable_tracing": True}))
-    assert not (apiserver / HIGRESS_FILTER_PATH).exists()
+    config = yaml.safe_load((apiserver / HIGRESS_FILTER_PATH).read_text())
+    assert [p["applyTo"] for p in config["spec"]["configPatches"]] == [
+        "NETWORK_FILTER",
+        "ROUTE_CONFIGURATION",
+    ]
     assert configmap_path.read_text() == current_config
 
 
@@ -654,7 +671,11 @@ def test_embedded_gateway_reconfigures_tracing_without_replacing_existing_settin
     assert "%REQ(TRACEPARENT):55%" in updated_mesh["accessLogFormat"]
 
     prepare(cfg.model_copy(update={"disable_tracing": True}))
-    assert not envoy_path.exists()
+    disabled_filter = yaml.safe_load(envoy_path.read_text())
+    assert [p["applyTo"] for p in disabled_filter["spec"]["configPatches"]] == [
+        "NETWORK_FILTER",
+        "ROUTE_CONFIGURATION",
+    ]
     restored = yaml.safe_load(cm_path.read_text())
     assert yaml.safe_load(restored["data"]["mesh"]) == mesh
 
@@ -1200,13 +1221,59 @@ def test_prepare_gateway_config_exports_local_usage_ingest_settings(
     assert values["GPUSTACK_USAGE_INGEST_PORT"] == str(usage_ingest_port)
 
 
+@pytest.mark.parametrize(
+    ("services", "expect_postgres_dep", "expect_gateway_dep"),
+    [
+        (["gateway", "gpustack-stop", "postgres"], True, True),
+        (["gpustack-stop", "postgres"], True, False),
+        (["gateway", "postgres"], False, False),
+        (["gateway", "gpustack-stop"], False, True),
+        (["gateway"], False, False),
+    ],
+)
+def test_gpustack_stop_dependencies_order_between_gateway_and_postgres(
+    tmp_path, services, expect_postgres_dep, expect_gateway_dep
+):
+    s6_base = tmp_path / "s6-rc.d"
+    pg_marker = s6_base / "gpustack-stop" / "dependencies.d" / "postgres"
+    gw_marker = s6_base / "gateway" / "dependencies.d" / "gpustack-stop"
+    pg_marker.parent.mkdir(parents=True)
+    gw_marker.parent.mkdir(parents=True)
+    pg_marker.touch()
+    gw_marker.touch()
+
+    prerun.prepare_s6_overlay(services, [], s6_base)
+
+    assert pg_marker.exists() is expect_postgres_dep
+    assert gw_marker.exists() is expect_gateway_dep
+
+
+@pytest.mark.parametrize(
+    ("database_url", "expected"),
+    [
+        (None, True),
+        ("postgresql://user:pass@database.example/db", False),
+    ],
+)
+def test_gpustack_stop_enabled_only_with_bundled_postgres(
+    tmp_path, database_url, expected
+):
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        database_url=database_url,
+        disable_builtin_observability=True,
+    )
+    services = prerun.determine_enabled_services(cfg)
+    assert ("gpustack-stop" in services) is expected
+
+
 @pytest.mark.parametrize("disable_tracing", [False, True])
 def test_prepare_gateway_config_backfills_missing_mesh_drain_defaults(
     embedded_gateway, disable_tracing
 ):
     """Upgrading a persistent DATA_DIR whose higress-config.yaml lacks
-    drainDuration/terminationDrainDuration must backfill both defaults whether
-    tracing is enabled or disabled, while preserving custom overrides."""
+    terminationDrainDuration must backfill it without overriding Istio's
+    default drainDuration (45s), while preserving custom operator overrides."""
     cfg, apiserver, templates, prepare = embedded_gateway
     configmap_path = apiserver / HIGRESS_CONFIGMAP_PATH
     configmap_path.parent.mkdir(parents=True)
@@ -1224,11 +1291,11 @@ def test_prepare_gateway_config_backfills_missing_mesh_drain_defaults(
 
     updated_cm = yaml.safe_load(configmap_path.read_text())
     updated_mesh = yaml.safe_load(updated_cm["data"]["mesh"])
-    assert updated_mesh["defaultConfig"]["drainDuration"] == "1s"
+    assert "drainDuration" not in updated_mesh["defaultConfig"]
     assert updated_mesh["defaultConfig"]["terminationDrainDuration"] == "5s"
 
     # Custom operator overrides must be preserved on subsequent starts.
-    updated_mesh["defaultConfig"]["drainDuration"] = "2s"
+    updated_mesh["defaultConfig"]["drainDuration"] = "15s"
     updated_mesh["defaultConfig"]["terminationDrainDuration"] = "7s"
     updated_cm["data"]["mesh"] = yaml.safe_dump(updated_mesh, sort_keys=False)
     configmap_path.write_text(yaml.safe_dump(updated_cm, sort_keys=False))
@@ -1237,5 +1304,5 @@ def test_prepare_gateway_config_backfills_missing_mesh_drain_defaults(
 
     preserved_cm = yaml.safe_load(configmap_path.read_text())
     preserved_mesh = yaml.safe_load(preserved_cm["data"]["mesh"])
-    assert preserved_mesh["defaultConfig"]["drainDuration"] == "2s"
+    assert preserved_mesh["defaultConfig"]["drainDuration"] == "15s"
     assert preserved_mesh["defaultConfig"]["terminationDrainDuration"] == "7s"

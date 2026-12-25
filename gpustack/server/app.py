@@ -164,6 +164,10 @@ def create_app(cfg: Config) -> FastAPI:
         },
         log_access=log_access if native_inference else False,
         gateway_downstream=not native_inference,
+        rewrite_request_headers=(
+            not native_inference
+            or bool(cfg.effective_trace_otlp_endpoint or log_access)
+        ),
     )
     app.include_router(api_router)
     _load_extension_plugins(app, cfg)

@@ -237,9 +237,22 @@ def test_observability_endpoints_reach_server_and_workers(logs, trace_mode):
     for kind in ("Deployment", "ConfigMap"):
         assert ("gpustack-alloy" in names(docs, kind)) is logs
     assert "gpustack-higress-log-collector" not in names(docs, "DaemonSet")
-    assert ("gpustack-otel-tracing" in names(docs, "EnvoyFilter")) is (
-        logs or trace_mode != "disabled"
-    )
+    assert "gpustack-otel-tracing" in names(docs, "EnvoyFilter")
+    if trace_mode == "disabled" and not logs:
+        tracing_ef = next(
+            doc
+            for doc in docs
+            if doc["kind"] == "EnvoyFilter"
+            and doc["metadata"]["name"] == "gpustack-otel-tracing"
+        )
+        patches = tracing_ef["spec"]["configPatches"]
+        assert [p["applyTo"] for p in patches] == [
+            "NETWORK_FILTER",
+            "ROUTE_CONFIGURATION",
+        ]
+        hcm = patches[0]["patch"]["value"]["typed_config"]
+        assert hcm["internal_address_config"] == {"cidr_ranges": []}
+        assert "tracing" not in hcm
 
 
 @pytest.mark.parametrize("replicas", [1, 2])

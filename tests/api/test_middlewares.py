@@ -514,6 +514,88 @@ def test_gateway_fallthrough_records_request_id_without_tracing(
     assert captured[0].upstream_response_id == "chatcmpl-test-123"
 
 
+def test_native_mode_preserves_client_request_id_when_observability_disabled(
+    config, monkeypatch
+):
+    """In native mode with tracing and log export disabled, client X-Request-Id
+    passes downstream untouched while each request still receives a unique
+    server UUID in X-GPUStack-Request-Id and on its usage record."""
+    monkeypatch.delenv("GPUSTACK_RUN_DIR", raising=False)
+    cfg = config.model_copy(
+        update={
+            "gateway_mode": GatewayModeEnum.disabled,
+            "disable_tracing": True,
+            "trace_otlp_endpoint": None,
+            "log_otlp_endpoint": None,
+        }
+    )
+    app = create_app(cfg)
+    app.state.server_config = cfg
+    captured = []
+    seen_headers = []
+
+    async def fake_accumulate(metrics):
+        captured.extend(metrics)
+
+    monkeypatch.setattr(middlewares, "accumulate_gateway_metrics", fake_accumulate)
+
+    async def fake_proxy(request: Request):
+        seen_headers.append(
+            (
+                request.headers.get("x-request-id"),
+                request.headers.get("x-gpustack-request-id"),
+            )
+        )
+        request.state.user = SimpleNamespace(id=7)
+        request.state.model = SimpleNamespace(id=11, name="lab-qwen", cluster_id=1)
+        request.state.model_route_id = 3
+        request.state.stream = False
+        return JSONResponse(
+            {
+                "id": "chatcmpl-native",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "lab-qwen",
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 2,
+                    "total_tokens": 7,
+                },
+            }
+        )
+
+    for route in app.router.routes:
+        if getattr(route, "path", None) == "/v1/chat/completions":
+            route.app = request_response(fake_proxy)
+            break
+
+    client = TestClient(app)
+    first = client.post(
+        "/v1/chat/completions",
+        json={"model": "lab-qwen", "messages": [{"role": "user", "content": "a"}]},
+        headers={
+            "X-Request-Id": "reused-client-id",
+            "X-GPUStack-Request-Id": "spoofed-id",
+        },
+    )
+    second = client.post(
+        "/v1/chat/completions",
+        json={"model": "lab-qwen", "messages": [{"role": "user", "content": "b"}]},
+        headers={"X-Request-Id": "reused-client-id"},
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert seen_headers == [("reused-client-id", None), ("reused-client-id", None)]
+    first_id = first.headers["X-GPUStack-Request-Id"]
+    second_id = second.headers["X-GPUStack-Request-Id"]
+    assert UUID(first_id).version == 4
+    assert UUID(second_id).version == 4
+    assert first_id != second_id
+    assert [m.request_id for m in captured] == [first_id, second_id]
+
+
 @pytest.mark.parametrize(
     ("values", "expected"),
     [

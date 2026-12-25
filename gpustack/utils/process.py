@@ -1,12 +1,14 @@
-import psutil
 import asyncio
+from contextlib import contextmanager
 import logging
-import signal
 import os
+import signal
 import threading
 from multiprocessing.process import BaseProcess
-from typing import Awaitable, Callable, Optional
+from typing import Awaitable, Callable, Iterator, Optional
 
+import psutil
+import uvicorn
 
 from gpustack.utils import platform
 
@@ -16,6 +18,32 @@ threading_stop_event = threading.Event()
 
 termination_signal_handled = False
 
+DEFAULT_SHUTDOWN_GATHER_TIMEOUT_SECONDS = 5.0
+
+
+_UVICORN_SERVER_CLS = uvicorn.Server
+
+
+@contextmanager
+def _noop_capture_signals() -> Iterator[None]:
+    yield
+
+
+def create_managed_uvicorn_server(config: uvicorn.Config) -> uvicorn.Server:
+    """Build a ``uvicorn.Server`` whose signals are owned by ``add_signal_handlers_in_loop``.
+
+    Stock ``uvicorn.Server.capture_signals`` replaces the Python signal handler
+    while leaving ``signal.set_wakeup_fd`` active, causing both uvicorn and the
+    event-loop handler to fire concurrently on the same signal and re-raising
+    the captured signal on exit. Disabling uvicorn's signal capture gives the
+    event-loop handler sole control over shutdown ordering and force-exit while
+    preserving ``uvicorn.Server`` patch points used in tests.
+    """
+    server = uvicorn.Server(config)
+    if isinstance(server, _UVICORN_SERVER_CLS):
+        server.capture_signals = _noop_capture_signals
+    return server
+
 
 def add_signal_handlers():
     signal.signal(signal.SIGTERM, handle_termination_signal)
@@ -23,6 +51,9 @@ def add_signal_handlers():
 
 def add_signal_handlers_in_loop(
     on_shutdown: Optional[Callable[[], Awaitable[None]]] = None,
+    *,
+    graceful_exit: bool = False,
+    gather_timeout: float = DEFAULT_SHUTDOWN_GATHER_TIMEOUT_SECONDS,
 ):
     if platform.system() == "windows":
         # Windows does not support asyncio signal handlers.
@@ -35,12 +66,21 @@ def add_signal_handlers_in_loop(
     def _schedule_shutdown(sig: signal.Signals) -> None:
         nonlocal shutdown_task
         if shutdown_task is not None and not shutdown_task.done():
-            logger.debug(
-                "Shutdown already in progress; ignoring duplicate signal %s.", sig
+            logger.warning(
+                "Received second signal %s while shutdown is in progress; "
+                "forcing exit.",
+                sig,
             )
+            handle_termination_signal(sig=sig)
             return
         shutdown_task = asyncio.create_task(
-            shutdown_event_loop(sig, loop, on_shutdown=on_shutdown)
+            shutdown_event_loop(
+                sig,
+                loop,
+                on_shutdown=on_shutdown,
+                graceful_exit=graceful_exit,
+                gather_timeout=gather_timeout,
+            )
         )
 
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -52,6 +92,9 @@ async def shutdown_event_loop(
     sig=None,
     loop=None,
     on_shutdown: Optional[Callable[[], Awaitable[None]]] = None,
+    *,
+    graceful_exit: bool = False,
+    gather_timeout: float = DEFAULT_SHUTDOWN_GATHER_TIMEOUT_SECONDS,
 ):
     logger.debug(f"Received signal: {sig}. Shutting down gracefully...")
 
@@ -70,12 +113,26 @@ async def shutdown_event_loop(
         for task in tasks:
             task.cancel()
 
-        # Wait for all tasks to complete
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if tasks:
+            done, pending = await asyncio.wait(tasks, timeout=gather_timeout)
+            for task in done:
+                if not task.cancelled():
+                    task.exception()
+            if pending:
+                logger.warning(
+                    "Timed out after %.1fs waiting for %d task(s) to cancel "
+                    "during shutdown.",
+                    gather_timeout,
+                    len(pending),
+                )
     except asyncio.CancelledError:
         pass
 
-    handle_termination_signal(sig=sig)
+    if graceful_exit:
+        terminate_child_processes(os.getpid())
+        os._exit(0)
+    else:
+        handle_termination_signal(sig=sig)
 
 
 def handle_termination_signal(sig=None, frame=None):
@@ -91,6 +148,18 @@ def handle_termination_signal(sig=None, frame=None):
 
     pid = os.getpid()
     terminate_process_tree(pid)
+
+
+def terminate_child_processes(pid: int):
+    """Terminate all descendant processes of ``pid`` without signaling ``pid``."""
+    try:
+        process = psutil.Process(pid)
+        children = process.children(recursive=True)
+        terminate_processes(children)
+    except psutil.NoSuchProcess:
+        pass
+    except Exception as e:
+        logger.error(f"Error while terminating child processes: {e}")
 
 
 def terminate_process_tree(pid: int):

@@ -83,7 +83,7 @@ def _backfill_mesh_drain_defaults(mesh: dict, defaults: dict) -> bool:
     elif not isinstance(proxy_cfg, dict):
         return False
     changed = False
-    for key in ("drainDuration", "terminationDrainDuration"):
+    for key in ("terminationDrainDuration",):
         if key not in proxy_cfg and key in default_proxy:
             proxy_cfg[key] = default_proxy[key]
             changed = True
@@ -138,26 +138,24 @@ def _prepare_higress_observability(
     """Configure the embedded gateway before the file-backed API server starts."""
     configmap_path = apiserver_dir / HIGRESS_CONFIGMAP
     filter_path = apiserver_dir / "envoyfilters" / f"{_HIGRESS_TRACING_FILTER}.yaml"
-    enabled = bool(endpoint) or log_enabled
-    if not enabled:
-        filter_path.unlink(missing_ok=True)
-        if not configmap_path.exists():
-            return
-
     template = yaml.safe_load((HIGRESS_DEFAULT_CONFIG / HIGRESS_CONFIGMAP).read_text())
-    if enabled:
-        resource = get_ingress_tracing_envoyfilter(
-            _HIGRESS_TRACING_FILTER,
-            template["metadata"]["namespace"],
-            endpoint,
-            tls_dir=tls_dir,
-        )
-        write_text_atomically(
-            filter_path,
-            yaml.safe_dump(
-                resource.model_dump(mode="json", exclude_none=True), sort_keys=False
-            ),
-        )
-    _set_higress_access_log_context(
-        configmap_path, template, trace_enabled=bool(endpoint), log_enabled=log_enabled
+    resource = get_ingress_tracing_envoyfilter(
+        _HIGRESS_TRACING_FILTER,
+        template["metadata"]["namespace"],
+        endpoint,
+        tls_dir=tls_dir,
     )
+    write_text_atomically(
+        filter_path,
+        yaml.safe_dump(
+            resource.model_dump(mode="json", exclude_none=True), sort_keys=False
+        ),
+    )
+    enabled = bool(endpoint) or log_enabled
+    if enabled or configmap_path.exists():
+        _set_higress_access_log_context(
+            configmap_path,
+            template,
+            trace_enabled=bool(endpoint),
+            log_enabled=log_enabled,
+        )
