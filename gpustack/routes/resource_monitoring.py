@@ -30,7 +30,7 @@ from gpustack.schemas.resource_metrics import (
     ResourceDetail,
     ResourceMetrics,
 )
-from gpustack.schemas.workers import Worker
+from gpustack.schemas.workers import RDMAPortStatus, Worker, WorkerTopology
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.monitoring.clusters import collect_cluster_metrics
 from gpustack.monitoring.prometheus import parse_window
@@ -97,6 +97,31 @@ def _interval(window, start, end):
         raise InvalidException(message=str(exc)) from exc
 
 
+def _project_node_interconnect(worker: Worker):
+    """Copy full single-node topology and RDMA port inventory for detail views."""
+    if worker.status is None:
+        return [], None
+    raw_topology = worker.status.topology
+    topology = (
+        raw_topology.model_copy(deep=True)
+        if isinstance(raw_topology, WorkerTopology)
+        else (
+            WorkerTopology.model_validate(raw_topology)
+            if raw_topology is not None
+            else None
+        )
+    )
+    rdma_ports = [
+        (
+            port.model_copy(deep=True)
+            if isinstance(port, RDMAPortStatus)
+            else RDMAPortStatus.model_validate(port)
+        )
+        for port in (worker.status.rdma_ports or [])
+    ]
+    return rdma_ports, topology
+
+
 async def _detail(session, ctx, id, gpu, device_id=None):
     worker, devices, selected = await _resolve(session, ctx, id, gpu)
     selected = select_device(devices, selected if gpu else device_id)
@@ -116,6 +141,11 @@ async def _detail(session, ctx, id, gpu, device_id=None):
             cluster_name = cluster.name
         except NotFoundException:
             pass
+    rdma_ports, topology = (
+        _project_node_interconnect(worker)
+        if not gpu and selected is None
+        else ([], None)
+    )
     return ResourceDetail(
         worker=current,
         can_edit=can_edit_worker(ctx, worker),
@@ -123,6 +153,8 @@ async def _detail(session, ctx, id, gpu, device_id=None):
         selected_device_id=selected.public.id if selected else None,
         devices=[d.public for d in devices],
         instances=instances,
+        rdma_ports=rdma_ports,
+        topology=topology,
     )
 
 

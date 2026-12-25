@@ -110,6 +110,22 @@ logger = logging.getLogger(__name__)
 create_worker_semaphore = asyncio.Semaphore(10)
 
 
+def _strip_topology_from_status_dict(status: Optional[dict]) -> None:
+    """Drop the heavy single-node topology matrix from public worker status."""
+    if isinstance(status, dict):
+        status['topology'] = None
+
+
+def _strip_topology_from_worker_public(worker: Any) -> None:
+    """Clear status.topology on a WorkerPublic copy without mutating ORM state."""
+    if (
+        isinstance(worker, WorkerPublic)
+        and worker.status is not None
+        and worker.status.topology is not None
+    ):
+        worker.status = worker.status.model_copy(update={'topology': None})
+
+
 def to_worker_public(
     input: Worker,
     me: bool,
@@ -119,6 +135,7 @@ def to_worker_public(
     if me:
         data['me'] = me
 
+    _strip_topology_from_status_dict(data.get('status'))
     public = WorkerPublic.model_validate(data)
     _inject_allocated(public, allocated or Allocated(ram=0, vram={}))
     return public
@@ -160,12 +177,13 @@ async def _lookup_allocated(worker_id: int) -> Allocated:
 
 
 async def _inject_allocated_into_event(event: Event):
-    """Mutate a Worker watch event so its WorkerPublic carries the same
-    server-computed allocated as the REST response. The persisted
-    worker.status.*.allocated is None (workers don't report it anymore),
-    so without this the UI would receive the watch event and flash to 0
-    right after the REST fetch showed the correct value.
+    """Mutate a Worker watch event so its WorkerPublic omits heavy topology
+    and carries the same server-computed allocated as the REST response.
+    The persisted worker.status.*.allocated is None (workers don't report it
+    anymore), so without this the UI would receive the watch event and flash
+    to 0 right after the REST fetch showed the correct value.
     """
+    _strip_topology_from_worker_public(event.data)
     # DELETED events arrive with data={"id": N} (ID-only) — nothing to mutate.
     if event.type == EventType.DELETED:
         return
@@ -236,6 +254,7 @@ def _worker_label_watch(label_filter_groups, fields, fuzzy_fields):
             return
         if event.type == EventType.DELETED:
             matched_ids.discard(worker_id)
+            _strip_topology_from_worker_public(event.data)
             return
         if worker_id not in matched_ids:
             event.type = EventType.CREATED
@@ -1125,6 +1144,7 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
                     cluster=cluster,
                 )
                 worker_dump = worker.model_dump()
+                _strip_topology_from_status_dict(worker_dump.get("status"))
                 worker_dump["token"] = worker.token
                 worker_dump["worker_config"] = (
                     PredefinedConfigNoDefaults.model_validate(worker_config)
@@ -1166,6 +1186,12 @@ async def update_worker(
         await WorkerService(session).update(worker, patch)
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to update worker: {e}")
+
+    status = getattr(worker, "status", None)
+    if getattr(status, "topology", None) is not None:
+        data = worker.model_dump()
+        _strip_topology_from_status_dict(data.get("status"))
+        return data
 
     return worker
 
