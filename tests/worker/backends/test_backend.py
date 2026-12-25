@@ -767,7 +767,12 @@ def test_managed_launch_removes_overridden_negative_lb_flags(mode):
         'hybrid': backend._configure_hybrid_workload,
         'multi_port_external': backend._configure_multi_port_external_workload,
     }[mode]
-    configure(plan, ['vllm', 'serve'], ['/models/moe', *parameters])
+    template = 'User says "--dph --tp=8"'
+    configure(
+        plan,
+        ['vllm', 'serve'],
+        ['/models/moe', *parameters, '--chat-template', template],
+    )
     if mode == 'external':
         tasks = json.loads(
             next(
@@ -780,10 +785,57 @@ def test_managed_launch_removes_overridden_negative_lb_flags(mode):
     else:
         execution = plan.containers[0].execution
         commands = [(execution.command or []) + (execution.args or [])]
+    ranks = []
     for argv in commands:
         assert '--no-data-parallel-external-lb' not in argv
         assert '--no-data-parallel-hybrid-lb' not in argv
         assert vllm_lb_mode(argv, tokenized=True) == mode
+        ranks.append(_assert_managed_serve_args(argv, mode, template))
+    assert ranks == ([0, 1] if mode == 'external' else [0])
+
+
+def _assert_managed_serve_args(argv, mode, template):
+    # Parse just this fixture's CLI independently of GPUStack's permissive aliases.
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument('model')
+    parser.add_argument('--chat-template', action='append')
+    parser.add_argument(
+        f'--data-parallel-{mode.replace("_", "-")}-lb', dest='lb', action='count'
+    )
+    rank_option = (
+        '--data-parallel-rank' if mode == 'external' else '--data-parallel-start-rank'
+    )
+    parser.add_argument(rank_option, dest='rank', type=int, action='append')
+    for option in (
+        '--data-parallel-size',
+        '--data-parallel-size-local',
+        '--tensor-parallel-size',
+        '--pipeline-parallel-size',
+    ):
+        parser.add_argument(option, type=int, action='append')
+    for option in (
+        '--data-parallel-address',
+        '--data-parallel-rpc-port',
+        '--data-parallel-supervisor-port',
+        '--api-server-count',
+        '--host',
+        '--port',
+    ):
+        parser.add_argument(option, action='append')
+
+    args = parser.parse_args(argv[argv.index('serve') + 1 :])
+    assert args.model == '/models/moe'
+    assert args.chat_template == [template]
+    assert args.lb == 1
+    assert args.rank is not None
+    assert args.data_parallel_size == [2]
+    assert args.data_parallel_size_local == ([1] if mode == 'external' else [2])
+    assert args.tensor_parallel_size == [2]
+    assert args.pipeline_parallel_size == [1]
+    for name, values in vars(args).items():
+        if isinstance(values, list):
+            assert len(values) == 1, name
+    return args.rank[0]
 
 
 @pytest.mark.parametrize("dp", [1, 2, 4])
