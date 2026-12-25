@@ -18,9 +18,11 @@ empty or incomplete report while both are buffered.
 """
 
 import asyncio
+import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -81,10 +83,16 @@ def clear_buffers():
     mc._DETAILS_OVERFLOW_THROTTLE.reset()
     mc._oversized_reported_id_warned_at.clear()
     mc._oversized_reported_id_suppressed.clear()
+    mc._writing_by_id.clear()
+    mc._gateway_flush_owner = None
+    mc._gateway_flush_failed_at = None
     yield
     for buffers in (gateway_details_buffer, gateway_details_by_id):
         buffers.clear()
     mc._has_superseded_details = False
+    mc._writing_by_id.clear()
+    mc._gateway_flush_owner = None
+    mc._gateway_flush_failed_at = None
 
 
 @pytest.fixture(autouse=True)
@@ -318,8 +326,11 @@ async def test_fallback_keeps_its_arrival_order_at_the_buffer_cap(
         await accumulate_gateway_metrics([failed, other, success])
     await flush_gateway_metrics()
 
-    (row,) = await _details(db)
-    assert row.upstream_response_id == "winner"
+    rows = await _details(db)
+    winners = [row for row in rows if row.request_id == REQUEST_ID]
+    assert len(winners) == 1
+    assert winners[0].upstream_response_id == "winner"
+    assert OTHER_REQUEST_ID in {row.request_id for row in rows}
 
 
 @pytest.mark.asyncio
@@ -346,9 +357,22 @@ async def test_evicted_fallback_does_not_release_a_write_in_flight(
         await flush_gateway_metrics()
     await flush_gateway_metrics()
 
-    ids = [r.request_id for r in await _details(db)]
+    rows = await _details(db)
+    ids = [row.request_id for row in rows]
     assert ids.count(OTHER_REQUEST_ID) == 1
-    assert ids.count(REQUEST_ID) == (0 if write_fails else 1)
+    if write_fails:
+        # The in-flight id stayed reserved, so the late incomplete report
+        # was dropped and nothing for that request was written.
+        assert ids.count(REQUEST_ID) == 0
+    else:
+        # The first write stored the in-flight incomplete report. The
+        # fallback that arrived during the write is stored on the follow-up
+        # flush after that write resolves.
+        assert ids.count(REQUEST_ID) == 2
+        assert any(
+            row.request_id == REQUEST_ID and row.upstream_response_id == "winner"
+            for row in rows
+        )
 
 
 @pytest.mark.asyncio
@@ -568,10 +592,18 @@ async def test_an_evicted_report_can_be_accepted_again_and_counted_once(
     # the id has to stop answering for it: a retry is accepted again, and the
     # next flush counts it once.
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+    store = mc.store_usage_metrics
+
+    async def fail_store(rollups, details):
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(mc, "store_usage_metrics", fail_store)
     await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
+    await flush_gateway_metrics()
 
     with caplog.at_level("WARNING"):
         await accumulate_gateway_metrics([_metric(request_id=OTHER_REQUEST_ID)])
+        await flush_gateway_metrics()
 
     assert [metric.request_id for metric in gateway_details_buffer] == [
         OTHER_REQUEST_ID
@@ -579,14 +611,18 @@ async def test_an_evicted_report_can_be_accepted_again_and_counted_once(
     assert gateway_details_by_id.keys() == {OTHER_REQUEST_ID}
     assert "gateway_details_buffer exceeded cap" in caplog.text
 
+    monkeypatch.setattr(mc, "store_usage_metrics", store)
+    await flush_gateway_metrics()
     await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
     await flush_gateway_metrics()
 
     rows = await _details(db)
-    assert [row.request_id for row in rows] == [REQUEST_ID]
+    assert sorted(row.request_id for row in rows) == sorted(
+        [OTHER_REQUEST_ID, REQUEST_ID]
+    )
     (rollup,) = await _rollups(db)
-    assert rollup.request_count == 1
-    assert rollup.prompt_token_count == 10
+    assert rollup.request_count == 2
+    assert rollup.prompt_token_count == 20
 
 
 @pytest.mark.asyncio
@@ -598,31 +634,41 @@ async def test_a_retry_that_races_its_own_eviction_is_lost_not_double_counted(
     # then evicts X and releases its id. X is lost outright: no audit row, no
     # usage. That is accepted over counting it twice.
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+
+    async def fail_store(rollups, details):
+        await accumulate_gateway_metrics(
+            [
+                _metric(request_id=REQUEST_ID),
+                _metric(request_id=OTHER_REQUEST_ID),
+            ]
+        )
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(mc, "store_usage_metrics", fail_store)
     await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
-    await accumulate_gateway_metrics(
-        [
-            _metric(request_id=REQUEST_ID),
-            _metric(request_id=OTHER_REQUEST_ID),
-        ]
-    )
     await flush_gateway_metrics()
 
-    rows = await _details(db)
-    assert [row.request_id for row in rows] == [OTHER_REQUEST_ID]
-    (rollup,) = await _rollups(db)
-    assert rollup.request_count == 1
+    retry = AsyncMock()
+    monkeypatch.setattr(mc, "store_usage_metrics", retry)
+    await flush_gateway_metrics()
+
+    retry.assert_awaited_once()
+    (_rollup,), details = retry.await_args.args
+    assert [row.request_id for row in details] == [OTHER_REQUEST_ID]
+    assert _rollup.request_count == 1
 
 
 @pytest.mark.asyncio
 async def test_overflow_skips_retained_rows_without_superseded_details(monkeypatch):
-    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 3)
     await accumulate_gateway_metrics(
         [
             _metric(request_id=REQUEST_ID),
             _metric(),
             _metric(request_id=OTHER_REQUEST_ID),
+            _metric(request_id=THIRD_REQUEST_ID),
         ]
     )
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 3)
     retained = gateway_details_buffer[1:]
     dedup_id = mc._dedup_request_id
 
@@ -631,7 +677,8 @@ async def test_overflow_skips_retained_rows_without_superseded_details(monkeypat
         return dedup_id(row)
 
     monkeypatch.setattr(mc, "_dedup_request_id", checked_id)
-    await accumulate_gateway_metrics([_metric(request_id=THIRD_REQUEST_ID)])
+    async with mc.gateway_buffers_lock:
+        mc._trim_details_buffer_locked()
 
     assert [r.request_id for r in gateway_details_buffer] == [
         None,
@@ -683,6 +730,11 @@ async def test_failed_flush_preserves_buffered_and_in_flight_fallbacks(monkeypat
 async def test_trim_keeps_the_newest_rows_at_the_cap(monkeypatch, caplog):
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 3)
     ids = [REQUEST_ID, OTHER_REQUEST_ID, THIRD_REQUEST_ID, "d", "e"]
+
+    async def fail_store(rollups, details):
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(mc, "store_usage_metrics", fail_store)
     with caplog.at_level("WARNING"):
         await accumulate_gateway_metrics(
             [_metric(request_id=request_id) for request_id in ids]
@@ -695,9 +747,15 @@ async def test_trim_keeps_the_newest_rows_at_the_cap(monkeypatch, caplog):
 @pytest.mark.asyncio
 async def test_overflow_is_reported_once_per_interval(monkeypatch, caplog):
     monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+
+    async def fail_store(rollups, details):
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(mc, "store_usage_metrics", fail_store)
     with caplog.at_level("WARNING"):
         for request_id in (REQUEST_ID, OTHER_REQUEST_ID, THIRD_REQUEST_ID):
             await accumulate_gateway_metrics([_metric(request_id=request_id)])
+            await flush_gateway_metrics()
 
     warnings = [
         record
@@ -720,6 +778,141 @@ async def test_batch_and_buffer_duplicates_are_reported_separately(caplog):
     assert "repeated a request_id already seen in the same batch" in caplog.text
     assert "Dropped 1 gateway usage report(s)" in caplog.text
     assert "already buffered or being written" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_healthy_burst_larger_than_the_cap_persists_every_row(
+    db, monkeypatch, caplog
+):
+    # A burst that exceeds the cap inside one flush window is written in
+    # full while the database is reachable. The cap bounds failed-flush
+    # backlog; it does not drop accepted rows on the healthy path.
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 10)
+    reports = [_metric(request_id=f"req-{index:02d}") for index in range(30)]
+    with caplog.at_level("WARNING"):
+        await accumulate_gateway_metrics(reports)
+
+    rows = await _details(db)
+    assert sorted(row.request_id for row in rows) == [
+        f"req-{index:02d}" for index in range(30)
+    ]
+    (rollup,) = await _rollups(db)
+    assert rollup.request_count == 30
+    assert "gateway_details_buffer exceeded cap" not in caplog.text
+    assert not gateway_details_buffer
+    assert not gateway_details_by_id
+
+
+@pytest.mark.asyncio
+async def test_failed_flush_trims_backlog_larger_than_the_cap(db, monkeypatch, caplog):
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 10)
+    reports = [_metric(request_id=f"req-{index:02d}") for index in range(30)]
+
+    async def fail_store(rollups, details):
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(mc, "store_usage_metrics", fail_store)
+    with caplog.at_level("WARNING"):
+        await accumulate_gateway_metrics(reports)
+
+    assert [metric.request_id for metric in gateway_details_buffer] == [
+        f"req-{index:02d}" for index in range(20, 30)
+    ]
+    assert "gateway_details_buffer exceeded cap" in caplog.text
+
+    retry = AsyncMock()
+    monkeypatch.setattr(mc, "store_usage_metrics", retry)
+    await flush_gateway_metrics()
+    retry.assert_awaited_once()
+    (_rollup,), details = retry.await_args.args
+    assert [row.request_id for row in details] == [
+        f"req-{index:02d}" for index in range(20, 30)
+    ]
+    assert _rollup.request_count == 10
+
+
+@pytest.mark.asyncio
+async def test_nested_accumulate_during_flush_does_not_start_a_second_write(
+    db, monkeypatch
+):
+    writes = []
+    store = mc.store_usage_metrics
+
+    async def tracking_store(rollups, details):
+        writes.append([row.request_id for row in details])
+        if len(writes) == 1:
+            monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+            await accumulate_gateway_metrics([_metric(request_id=OTHER_REQUEST_ID)])
+            await accumulate_gateway_metrics([_metric(request_id=THIRD_REQUEST_ID)])
+        await store(rollups, details)
+
+    await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
+    monkeypatch.setattr(mc, "store_usage_metrics", tracking_store)
+    await asyncio.wait_for(flush_gateway_metrics(), timeout=2)
+
+    assert writes[0] == [REQUEST_ID]
+    assert writes[1] == [OTHER_REQUEST_ID, THIRD_REQUEST_ID]
+    ids = [row.request_id for row in await _details(db)]
+    assert ids.count(REQUEST_ID) == 1
+    assert ids.count(OTHER_REQUEST_ID) == 1
+    assert ids.count(THIRD_REQUEST_ID) == 1
+    assert not gateway_details_buffer
+
+
+@pytest.mark.asyncio
+async def test_over_cap_flush_keeps_draining_while_writes_stay_behind(db, monkeypatch):
+    writes = []
+    store = mc.store_usage_metrics
+    extra_ids = [f"extra-{index}" for index in range(4)]
+
+    async def tracking_store(rollups, details):
+        writes.append([row.request_id for row in details])
+        if len(writes) <= 2:
+            monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+            start = (len(writes) - 1) * 2
+            await accumulate_gateway_metrics([_metric(request_id=extra_ids[start])])
+            await accumulate_gateway_metrics([_metric(request_id=extra_ids[start + 1])])
+        await store(rollups, details)
+
+    await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
+    monkeypatch.setattr(mc, "store_usage_metrics", tracking_store)
+    await asyncio.wait_for(flush_gateway_metrics(), timeout=2)
+
+    assert writes[0] == [REQUEST_ID]
+    assert writes[1] == extra_ids[:2]
+    assert writes[2] == extra_ids[2:]
+    ids = [row.request_id for row in await _details(db)]
+    assert ids.count(REQUEST_ID) == 1
+    for request_id in extra_ids:
+        assert ids.count(request_id) == 1
+    assert not gateway_details_buffer
+
+
+@pytest.mark.asyncio
+async def test_failed_flush_does_not_retry_on_every_over_cap_ingest(monkeypatch):
+    # After a failed write, further over-cap ingest trims to the cap and
+    # leaves the next store attempt to the periodic flush interval.
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+    calls = {"count": 0}
+
+    async def fail_store(rollups, details):
+        calls["count"] += 1
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(mc, "store_usage_metrics", fail_store)
+    await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
+    await flush_gateway_metrics()
+    await accumulate_gateway_metrics([_metric(request_id=OTHER_REQUEST_ID)])
+    await accumulate_gateway_metrics([_metric(request_id=THIRD_REQUEST_ID)])
+
+    assert calls["count"] == 1
+    assert [metric.request_id for metric in gateway_details_buffer] == [
+        THIRD_REQUEST_ID
+    ]
+
+    mc._gateway_flush_failed_at = time.monotonic() - mc.FLUSH_INTERVAL_SECONDS
+    await accumulate_gateway_metrics([_metric(request_id="req-after-cooldown")])
+    assert calls["count"] == 2
 
 
 @pytest.mark.asyncio
