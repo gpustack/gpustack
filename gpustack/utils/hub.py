@@ -134,8 +134,10 @@ def match_file_and_calculate_size(
             extra_files.append(rfilename)
             match_files.append(sibling)
 
+    # Only add the mmproj file next to matched main files; on its own it
+    # would be reported as the model file.
     best_extra = select_most_suitable_extra_file(extra_files)
-    if best_extra:
+    if best_extra and selected_files:
         selected_files.append(best_extra)
 
     sum_size = sum(
@@ -190,7 +192,9 @@ def match_hugging_face_files(
     matching_files = [file for file in file_list if fnmatch.fnmatch(file, filename)]  # type: ignore
     matching_files = sorted(matching_files)
 
-    if extra_filename is None:
+    # An mmproj file on its own is not a model: without a main-file match the
+    # caller must see no match, as match_model_scope_file_paths reports.
+    if extra_filename is None or not matching_files:
         return matching_files
 
     extra_matching_files = [
