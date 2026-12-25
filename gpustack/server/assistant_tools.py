@@ -30,6 +30,7 @@ from gpustack.api.auth import (
     SSO_LOGIN_COOKIE_NAME,
 )
 from gpustack.api.tenant import TenantContext
+from gpustack.observability.request_traces import HttpStatusFilter, ObservationSource
 from gpustack.schemas.assistant import (
     AssistantAction,
     AssistantBenchmarkAction,
@@ -378,6 +379,7 @@ class _RequestTraceInspect(_Arguments):
     model_id: Optional[int] = Field(default=None, gt=0)
     trace_id: Optional[str] = Field(default=None, max_length=64)
     entry_span_id: Optional[str] = Field(default=None, max_length=32)
+    scope: Optional[ObservationSource] = None
     request_id: Optional[str] = Field(default=None, max_length=255)
     trace_url: Optional[str] = Field(
         default=None, max_length=512, validation_alias=AliasChoices("trace_url", "url")
@@ -389,7 +391,8 @@ class _RequestTraceLookup(_Arguments):
     query: Optional[str] = Field(
         default=None, max_length=255, validation_alias=AliasChoices("query", "q")
     )
-    outcome: Optional[Literal["success", "error", "cancelled", "unknown"]] = None
+    scope: Optional[ObservationSource] = None
+    http_status: Optional[HttpStatusFilter] = None
     instance_id: Optional[int] = Field(default=None, gt=0)
     window: str = "24h"
     start: Optional[int] = Field(default=None, ge=0)
@@ -592,13 +595,14 @@ _TOOLS = {
         _ResourceMetricsQuery,
     ),
     "inspect_request_trace": (
-        "Inspect one request trace by trace_id, request_id, or Request Tracing URL "
-        "to break down gateway, proxy, router, queue, prefill, and decode latency.",
+        "Inspect latency and outcome by trace_id, request_id or trace_url. "
+        "For a list row, pass trace_id, entry_span_id and scope=observation_source.",
         _RequestTraceInspect,
     ),
     "lookup_request_traces": (
-        "Look up a model's request traces by exact request_id/trace_id or inspect "
-        "one bounded recent page (max 10) optionally filtered by outcome or instance_id.",
+        "List up to 10 traces by instance_id or http_status (platform/router only). "
+        "Exact request or trace IDs try platform, router, then engine unless "
+        "scope or http_status is set.",
         _RequestTraceLookup,
     ),
     "get_model_metrics": (

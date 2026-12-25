@@ -4,6 +4,8 @@ from pathlib import Path
 import json
 import logging
 import re
+import subprocess
+import sys
 from unittest.mock import Mock
 
 import pytest
@@ -96,7 +98,6 @@ def test_builtin_tempo_config_and_service(tmp_path, monkeypatch):
     }
     receiver = config["distributor"]["receivers"]["otlp"]["protocols"]
     assert receiver == {
-        "grpc": {"endpoint": "127.0.0.1:13417", "tls": receiver_tls},
         "http": {"endpoint": "127.0.0.1:4318", "tls": receiver_tls},
     }
     assert config["storage"]["trace"] == {
@@ -121,9 +122,14 @@ def test_builtin_tempo_config_and_service(tmp_path, monkeypatch):
     assert tempo.prepare_builtin_tempo(remote)
     remote_config = yaml.safe_load((run_dir / "tempo" / "config.yaml").read_text())
     assert remote_config["distributor"]["receivers"]["otlp"]["protocols"] == {
-        "grpc": {"endpoint": "10.0.0.5:13417", "tls": receiver_tls},
         "http": {"endpoint": "127.0.0.1:4318", "tls": receiver_tls},
     }
+
+    override = cfg.model_copy(update={"trace_query_url": "https://tempo.example"})
+    assert tempo.prepare_builtin_tempo(override)
+    direct = yaml.safe_load((run_dir / "tempo" / "config.yaml").read_text())
+    assert "grpc" not in direct["distributor"]["receivers"]["otlp"]["protocols"]
+    assert override.use_trace_index()
 
     external = cfg.model_copy(update={"trace_otlp_endpoint": "collector:4317"})
     active = tempo.prepare_builtin_tempo(external)
@@ -674,6 +680,28 @@ def test_embedded_gateway_defaults_to_builtin_tempo(embedded_gateway):
     }
 
 
+def test_embedded_gateway_uses_local_receiver_for_external_tempo(embedded_gateway):
+    cfg, root, _, prepare = embedded_gateway
+    cfg = cfg.model_copy(
+        update={
+            "trace_otlp_endpoint": "collector.example:4317",
+            "trace_query_url": "https://tempo.example",
+        }
+    )
+    prepare(cfg)
+    config = yaml.safe_load((root / HIGRESS_FILTER_PATH).read_text())
+    cluster = config["spec"]["configPatches"][0]["patch"]["value"]
+    endpoints = cluster["load_assignment"]["endpoints"][0]["lb_endpoints"]
+    assert endpoints[0]["endpoint"]["address"]["socket_address"] == {
+        "address": "127.0.0.1",
+        "port_value": 14317,
+    }
+    tls = Path(cfg.get_trace_receiver_tls_dir())
+    assert (tls / "client.key").is_file()
+    assert str(tls / "client.crt") in str(cluster["transport_socket"])
+    assert cfg.get_trace_tls_dir() is None
+
+
 def test_disabled_collector_removes_stale_config_and_service(tmp_path, collector_path):
     collector_path.parent.mkdir(parents=True)
     collector_path.write_text("stale")
@@ -1138,3 +1166,76 @@ def test_usage_ingest_stops_before_bundled_postgres_only_when_both_run(
     prerun.prepare_s6_overlay(services, [], s6_base)
 
     assert marker.exists() is expected
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_trace_ingest_lifecycle_is_independent_of_usage(
+    tmp_path, monkeypatch, external
+):
+    monkeypatch.setenv("GPUSTACK_RUN_DIR", str(tmp_path / "run"))
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    cfg = Config(
+        data_dir=str(tmp_path / "data"),
+        gateway_mode="embedded",
+        disable_usage_ingest=True,
+        trace_otlp_endpoint="collector:4317" if external else None,
+        trace_query_url="https://tempo" if external else None,
+    )
+    services = prerun.determine_enabled_services(cfg, tempo_active=not external)
+    assert "trace-ingest" in services and "usage-ingest" not in services
+    prepare_s6_overlay(services, [], tmp_path)
+    marker = tmp_path / "trace-ingest/dependencies.d/postgres"
+    assert marker.exists()
+    cfg.disable_tracing = True
+    services = prerun.determine_enabled_services(cfg)
+    assert "trace-ingest" not in services
+    prepare_s6_overlay(services, [], tmp_path)
+    assert not marker.exists()
+
+
+def test_trace_ingest_cli_starts_without_loading_other_services(tmp_path):
+    # A fresh interpreter avoids modules already cached by the test suite.
+    script = """
+import sys
+from unittest.mock import patch
+
+sys.argv = ["gpustack", "serve-traces", "--disable-usage-ingest",
+            "--api-port", "30180", "--data-dir", sys.argv[1]]
+from gpustack.main import main
+with patch("gpustack.observability.trace_proxy.serve_trace_ingest") as serve:
+    main()
+    serve.assert_awaited_once()
+    cfg = serve.await_args.args[0]
+    assert cfg.api_port == 30180 and cfg.disable_usage_ingest
+for module in ("gpustack.worker.worker", "gpustack.server.server",
+               "gpustack.routes.routes", "gpustack.usage_ingest"):
+    assert module not in sys.modules, module
+"""
+    subprocess.run([sys.executable, "-c", script, str(tmp_path)], check=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="s6 services run under bash")
+def test_trace_ingest_skips_blank_lines_in_server_args(tmp_path):
+    overlay = Path(__file__).resolve().parents[2] / "pack/rootfs/etc/s6-overlay"
+    script = (overlay / "s6-rc.d/trace-ingest/run").read_text()
+    script = script.replace("/etc/s6-overlay/scripts/base.sh", "./base.sh")
+    script = script.replace("/run/gpustack/args", "./args")
+    (tmp_path / "base.sh").write_text("readinessCheck() { :; }\n")
+    (tmp_path / "args").write_text("\n--data-dir\n/data/with spaces\n\n--debug")
+    cli = tmp_path / "gpustack"
+    cli.write_text('#!/bin/bash\nprintf "%s\\n" "$@"\n')
+    cli.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", script],
+        cwd=tmp_path,
+        env={"PATH": ".:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.splitlines() == [
+        "serve-traces",
+        "--data-dir",
+        "/data/with spaces",
+        "--debug",
+    ]

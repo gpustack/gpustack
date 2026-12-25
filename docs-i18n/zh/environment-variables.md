@@ -150,7 +150,8 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | 变量 | 描述 | 默认值 | 作用范围 |
 | --- | --- | --- | --- |
 | `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` | Docker 内置 Tempo 的 OTLP/gRPC 接收端监听的 IP 地址（默认端口为 `4317`）。使用远程 Worker 时保留默认回环地址。Worker 的本地追踪代理通过需要认证的 Server API 转发 Span，Tempo 客户端证书保留在 Server 上。 | `127.0.0.1` | Server |
-| `GPUSTACK_BUILTIN_TEMPO_RETENTION` | Docker 内置 Tempo 的块保留时间。请使用正数的 Go 时长，例如 `72h`。值无效时会记录警告并采用 `168h`。参见[推理日志和追踪](user-guide/observability.md#inference-logs-and-traces)。 | `168h` | Server |
+| `GPUSTACK_BUILTIN_TEMPO_RETENTION` | 请求列表的保留时间，同时控制 Docker 内置 Tempo 的块保留时间。请使用正数的 Go 时长，例如 `72h`。值无效时会记录警告并采用 `168h`。参见[推理日志和追踪](user-guide/observability.md#inference-logs-and-traces)。 | `168h` | Server |
+| `GPUSTACK_TRACE_INDEX_MAX_BYTES` | GPUStack 数据库中追踪列表的容量预算，单位为字节。Server 每 30 分钟检查一次，估算占用超限时，从最早的记录开始清理至预算的 90%。留空、填写非整数或小于 1280 字节的值时，系统会记录警告并使用默认值 24 GiB。 | `25769803776` | Server |
 
 ### 用量跟踪配置 { #usage-tracking-configuration }
 

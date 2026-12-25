@@ -100,6 +100,7 @@ from gpustack.schemas.revoked_sessions import (  # noqa: F401  table registratio
 from gpustack.schemas.api_keys import ApiKey, ApiKeyCreate, ApiKeyPublic, ApiKeysPublic
 from gpustack.schemas.system_load import SystemLoad
 from gpustack.schemas.model_usage import ModelUsage
+from gpustack.schemas.request_trace_entry import RequestTraceEntry  # noqa: F401
 from gpustack.schemas.model_usage_details import (
     ModelUsageDetails,
     ModelUsageDetailsArchive,

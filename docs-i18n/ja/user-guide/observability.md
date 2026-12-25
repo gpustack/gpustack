@@ -141,16 +141,18 @@ Worker が登録時に新しい API キーを受け取った場合は、その W
 ### Docker の設定 { #configure-docker }
 
 1. ログのエクスポートを有効にするには、サーバーとログをエクスポートする各ワーカーに `GPUSTACK_LOG_OTLP_ENDPOINT=http://<collector-host>:4318/v1/logs` を設定します。`/var/run/docker.sock:/var/run/docker.sock` をマウントし、`docker logs` に対応するロギングドライバーを使用します。
-2. 外部レシーバーにトレースを送る場合は、サーバーと個別に起動する各ワーカーに `GPUSTACK_TRACE_OTLP_ENDPOINT=<collector-host>:4317` を設定します。リモートワーカーで組み込み Tempo を使う場合は、[既存の Docker ワーカーでトレースを有効にする](../upgrade/cluster.md#enable-tracing-on-existing-docker-workers)を参照してください。
+2. サーバーに `GPUSTACK_TRACE_OTLP_ENDPOINT=<collector-host>:4317` を設定します。外部 Tempo を使う場合はサーバーに `GPUSTACK_TRACE_QUERY_URL` も設定します。個別のワーカーでエンドポイントを指定するのは、検索を使わずにエクスポートする場合のみです。リモートワーカーで組み込み Tempo を使う場合は、[既存の Docker ワーカーでトレースを有効にする](../upgrade/cluster.md#enable-tracing-on-existing-docker-workers)を参照してください。
 3. `<collector-host>` をコンテナーから到達できる名前またはアドレスに置き換えます。`docker run -e` または Compose ファイルの `environment` で変数を渡し、コンテナーを再作成します。
 
 Docker は GPUStack コンテナー内で Tempo と Alloy を実行します。Tempo は WAL とブロックを `<data_dir>/tempo` 配下に保存し、クエリーと OTLP 取り込みの両方をデフォルトでループバック（`127.0.0.1`）のみで待ち受けます。個別に実行する Docker ワーカーは、ポート `4317` を公開せずに、認証済みのサーバーのトレース取り込み API を経由してワーカーとエンジンのスパンを自動転送します。トレースファイルは、サーバーのデータボリュームのライフサイクルに従います。ブロックの保持期間を変更するには、サーバーに `GPUSTACK_BUILTIN_TEMPO_RETENTION` を設定し、コンテナーを再作成します。
+
+単一の GPUStack 環境で Docker の複数のサーバーレプリカに負荷を分散する場合は、各レプリカの `GPUSTACK_TRACE_OTLP_ENDPOINT` と `GPUSTACK_TRACE_QUERY_URL` に同じ外部 Tempo インスタンスまたはテナントのエンドポイントを設定してください。各レプリカが個別の組み込み Tempo を使うと、レプリカによってトレース一覧が異なったり、一覧に表示されたトレースの詳細を取得できなかったりする場合があります。
 
 `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` を変更しても相互 TLS は無効になりません。Worker は Server API を使用し、Tempo のクライアント証明書は受け取りません。Tempo の設定準備に失敗した場合、コンテナーの起動はエラーで停止します。
 
 ### Helm の設定 { #configure-helm }
 
-1. 各 GPUStack リリースの Helm values にエンドポイントを設定します。`logging.endpoint` はログのエクスポートを有効にし、`tracing.endpoint` は外部のトレースレシーバーを指定します。ワーカー専用リリースでは、`tracing.endpoint` にサーバーのレシーバーを指定できます。
+1. ログには `logging.endpoint` を設定します。外部 Tempo を使う場合はサーバーのリリースに `tracing.endpoint` と `tracing.queryURL` を設定します。ワーカーは自動的にサーバー API を使用します。
 
    ```yaml
    logging:
@@ -167,9 +169,9 @@ Tempo と Alloy のイメージは `global.hub` を使用します。デフォ�
 
 チャートはサーバー Pod から独立して Tempo を実行し、デフォルトで `/var/tempo` に `emptyDir` をマウントします。Tempo Pod を置き換えると、このボリュームに保存したトレースは失われます。Pod の置き換え後もトレースを保持するには、リリースと同じ名前空間にある既存の PVC を `tracing.tempo.existingClaim` に指定します。ボリュームへの書き込みを UID またはグループ `10001` に許可してください。ブロックの保持期間を変更するには、`tracing.tempo.retention` を設定してリリースをアップグレードします。 保持期間が空または無効な場合は `168h` が使われます。
 
-Worker とエンジンは認証済み Server 取り込み API を使用します。Server と組み込み Higress は相互 TLS で Tempo に書き込み、推論コンテナーには Tempo のクライアント認証情報を渡しません。
+検索を有効にすると、組み込み Higress は相互 TLS で、ワーカーは認証済み API でサーバーに送信します。外部レシーバーに直接送ったトレースは一覧に表示されません。
 
-GitOps デプロイでは、サーバーリリースの名前空間に Secret を作成し、その名前を `tracing.tempo.queryTLSSecretName` に設定します。Secret には `ca.crt`、`server.crt`、`server.key`、`client.crt`、`client.key` を含めます。サーバー証明書は `<release>-tempo.<namespace>.svc.<cluster-domain>` をカバーする必要があります。サーバー証明書とクライアント証明書の更新には同じ CA を使います。新しい Secret を作成して Helm values の名前を更新すると、Tempo とサーバーの Pod が新しい証明書で更新されます。 SDS 経由で Higress が取得できるよう、`client.crt` と `client.key` と同じ内容をそれぞれ `tls.crt` と `tls.key` にも設定してください。アップグレード後は既存のモデルインスタンスを再起動してトレース認証情報を設定してください。
+GitOps では受信用に `tracing.receiverTLSSecretName`、組み込み Tempo 用に `tracing.tempo.queryTLSSecretName` を設定します。各 Secret に `ca.crt`、`server.crt`、`server.key`、`client.crt`、`client.key` が必要です。受信側の証明書は `127.0.0.1` と `<release>-server-cluster-ip.<namespace>.svc.<cluster-domain>` をカバーし、Higress 用にクライアント証明書と鍵のコピーを `tls.crt` と `tls.key` として追加します。Tempo の証明書は `<release>-tempo.<namespace>.svc.<cluster-domain>` をカバーします。
 
 トレースのエクスポート先を変更した後は、稼働中のモデルインスタンスを再起動するか、再デプロイします。
 
