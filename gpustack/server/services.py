@@ -2660,8 +2660,12 @@ _HA_REVOKED_SESSION_CACHE_TTL_SECONDS = 15
 
 def _revoked_session_cache_ttl() -> int:
     ttl = envs.SERVER_CACHE_TTL_SECONDS
-    if is_distributed_cache_enabled() and ttl > 0:
-        return min(_HA_REVOKED_SESSION_CACHE_TTL_SECONDS, ttl)
+    if is_distributed_cache_enabled():
+        return (
+            min(_HA_REVOKED_SESSION_CACHE_TTL_SECONDS, ttl)
+            if ttl > 0
+            else _HA_REVOKED_SESSION_CACHE_TTL_SECONDS
+        )
     return ttl
 
 

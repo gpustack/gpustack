@@ -786,7 +786,8 @@ async def test_external_session_rolls_back_on_non_integrity_commit_failure():
     [
         (5, 5),
         (600, _HA_REVOKED_SESSION_CACHE_TTL_SECONDS),
-        (0, 0),
+        (0, _HA_REVOKED_SESSION_CACHE_TTL_SECONDS),
+        (-1, _HA_REVOKED_SESSION_CACHE_TTL_SECONDS),
     ],
 )
 def test_revoked_session_ha_cache_ttl_caps_to_configured_ttl(
