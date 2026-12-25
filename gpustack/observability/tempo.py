@@ -34,26 +34,19 @@ _TEMPO_DURATION_UNITS = {
 }
 
 
-def _parse_retention(retention: str) -> int:
+def _valid_tempo_retention(retention: str) -> bool:
     # Go durations support compound units and truncate each part to nanoseconds.
     duration = retention.removeprefix("+")
     parts = list(_TEMPO_DURATION_PART.finditer(duration))
     if "".join(part[0] for part in parts) != duration:
-        return 0
+        return False
     nanoseconds = sum(
         (Decimal(part[1]) * _TEMPO_DURATION_UNITS[part[2]]).to_integral_value(
             rounding=ROUND_DOWN
         )
         for part in parts
     )
-    return int(nanoseconds) if 0 < nanoseconds < 2**63 else 0
-
-
-def tempo_retention_ns() -> int:
-    """Use the same time horizon for the trace list and Tempo blocks."""
-    return _parse_retention(envs.BUILTIN_TEMPO_RETENTION) or _parse_retention(
-        envs.BUILTIN_TEMPO_RETENTION_DEFAULT
-    )
+    return 0 < nanoseconds < 2**63
 
 
 def prepare_builtin_tempo(cfg: Config) -> bool:
@@ -66,7 +59,7 @@ def prepare_builtin_tempo(cfg: Config) -> bool:
     retention_env = "GPUSTACK_BUILTIN_TEMPO_RETENTION"
     default_retention = envs.BUILTIN_TEMPO_RETENTION_DEFAULT
     retention = envs.BUILTIN_TEMPO_RETENTION
-    if not _parse_retention(retention):
+    if not _valid_tempo_retention(retention):
         retention = default_retention
         logger.warning(
             "Invalid %s. Using %s for embedded Tempo retention.",
@@ -75,18 +68,13 @@ def prepare_builtin_tempo(cfg: Config) -> bool:
         )
     loopback = "127.0.0.1"
     listen_address = cfg.builtin_tempo_otlp_listen_address
+    otlp_host = f"[{listen_address}]" if ":" in listen_address else listen_address
     tls = Path(cfg.get_trace_tls_dir())
     prepare_tempo_credentials(tls, listen_address)
     receiver_tls = {
         "cert_file": str(tls / "server.crt"),
         "key_file": str(tls / "server.key"),
         "client_ca_file": str(tls / "ca.crt"),
-    }
-    protocols = {
-        "http": {
-            "endpoint": f"{loopback}:{cfg.builtin_tempo_otlp_http_port}",
-            "tls": receiver_tls,
-        },
     }
     server = {
         "http_listen_address": loopback,
@@ -114,7 +102,22 @@ def prepare_builtin_tempo(cfg: Config) -> bool:
         "server": server,
         "ingester_client": {"grpc_client_config": internal_client},
         "querier": {"frontend_worker": {"grpc_client_config": internal_client}},
-        "distributor": {"receivers": {"otlp": {"protocols": protocols}}},
+        "distributor": {
+            "receivers": {
+                "otlp": {
+                    "protocols": {
+                        "grpc": {
+                            "endpoint": f"{otlp_host}:{cfg.builtin_tempo_otlp_port}",
+                            "tls": receiver_tls,
+                        },
+                        "http": {
+                            "endpoint": f"{loopback}:{cfg.builtin_tempo_otlp_http_port}",
+                            "tls": receiver_tls,
+                        },
+                    },
+                },
+            },
+        },
         "ingester": {
             "lifecycler": {"address": loopback},
             "flush_all_on_shutdown": True,

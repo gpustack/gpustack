@@ -31,7 +31,6 @@ from gpustack.utils.s6_services import (
     observability_services,
     log_collection_services,
     trace_storage_services,
-    trace_ingest_services,
     usage_ingest_services,
     all_services,
     gpustack_service_name,
@@ -431,8 +430,6 @@ def determine_enabled_services(
         services.extend(log_collection_services.all_services())
     if tempo_active:
         services.extend(trace_storage_services.all_services())
-    if cfg.use_trace_ingest_service():
-        services.extend(trace_ingest_services.all_services())
 
     return services
 
@@ -501,11 +498,13 @@ def prepare_s6_overlay(
     create_s6_services(
         s6_overlay_path, *(set(enabled_services) | set(dependency_services))
     )
-    set_ingest_postgres_dependency(s6_base_path, enabled_services)
+    set_usage_ingest_postgres_dependency(s6_base_path, enabled_services)
 
 
-def set_ingest_postgres_dependency(s6_base_path: Path, enabled_services: List[str]):
-    """Make ingest services start after, and stop before, the bundled PostgreSQL.
+def set_usage_ingest_postgres_dependency(
+    s6_base_path: Path, enabled_services: List[str]
+):
+    """Make usage-ingest start after, and stop before, the bundled PostgreSQL.
 
     s6 stops a service before its dependencies, so the dependency keeps the
     database up while the ingest service drains its last flush. A dependency
@@ -513,13 +512,12 @@ def set_ingest_postgres_dependency(s6_base_path: Path, enabled_services: List[st
     and removed here rather than shipped in the image: with an external
     database there is no PostgreSQL service to depend on.
     """
-    for name in ("usage-ingest", "trace-ingest"):
-        marker = s6_base_path / name / "dependencies.d" / "postgres"
-        if {name, "postgres"} <= set(enabled_services):
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.touch()
-        else:
-            marker.unlink(missing_ok=True)
+    marker = s6_base_path / "usage-ingest" / "dependencies.d" / "postgres"
+    if {"usage-ingest", "postgres"} <= set(enabled_services):
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    else:
+        marker.unlink(missing_ok=True)
 
 
 def prepare_env(env_name: str, scope: str, env_file_name: str = ".env") -> Path:

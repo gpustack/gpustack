@@ -122,67 +122,16 @@ async def test_inspect_request_trace_resolves_url_to_local_api(url_argument):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scope", ["router", "engine"])
-async def test_inspect_native_entry_from_lookup(scope):
-    owner = _tools()
-    ids = {
-        "trace_id": _TRACE_ID,
-        "entry_span_id": _ENTRY_SPAN_ID,
-        "request_id": "native",
-    }
-    row = {**ids, "observation_source": scope, "duration_ms": 20}
-    scopes = (
-        ["platform", "router"]
-        if scope == "router"
-        else ["platform", "router", "engine"]
-    )
-    api, _ = _api(
-        (f"{_TRACE_PATH}/capabilities", {}, _CAPABILITIES),
-        *[
-            (
-                _TRACE_PATH,
-                {"scope": source, "q": "native", "window": "24h", "page_size": "10"},
-                {"items": [row] if source == scope else []},
-            )
-            for source in scopes
-        ],
-        (f"{_TRACE_PATH}/capabilities", {}, _CAPABILITIES),
-        (
-            _DETAIL_PATH,
-            {"scope": scope, "entry_span_id": _ENTRY_SPAN_ID, "request_id": "native"},
-            {"request": {**row, "has_engine": True}, "spans": [], "span_count": 0},
-        ),
-    )
-    async with api:
-        page = await owner.call_stateless_tool(
-            api, "lookup_request_traces", {"model_id": 4, "query": "native"}
-        )
-        item = page["items"][0]
-        result = await owner.call_stateless_tool(
-            api,
-            "inspect_request_trace",
-            {
-                "model_id": 4,
-                "scope": item["observation_source"],
-                **{k: item[k] for k in ids},
-            },
-        )
-    assert result["request"]["observation_source"] == scope
-    assert result["request"]["entry_span_id"] == _ENTRY_SPAN_ID
-
-
-@pytest.mark.asyncio
 async def test_lookup_request_traces_forwards_one_bounded_page():
     owner = _tools()
-    item = {"trace_id": _TRACE_ID, "request_id": "request-4", "status_code": 503}
+    item = {"trace_id": _TRACE_ID, "request_id": "request-4", "outcome": "error"}
     api, requested = _api(
         (f"{_TRACE_PATH}/capabilities", {}, _CAPABILITIES),
         (
             _TRACE_PATH,
             {
                 "q": "request-4",
-                "scope": "router",
-                "http_status": "5xx",
+                "outcome": "error",
                 "instance_id": "7",
                 "window": "24h",
                 "start": "100",
@@ -199,8 +148,7 @@ async def test_lookup_request_traces_forwards_one_bounded_page():
             {
                 "model_id": 4,
                 "q": "request-4",
-                "scope": "router",
-                "http_status": "5xx",
+                "outcome": "error",
                 "instance_id": 7,
                 "start": 100,
                 "end": 200,
@@ -329,10 +277,7 @@ async def test_observability_permissions_apply_to_both_dispatch_paths(
     ("name", "arguments"),
     [
         ("inspect_request_trace", {"trace_url": "too long" * 65}),
-        ("inspect_request_trace", {"trace_url": _TRACE_URL, "scope": "invalid"}),
         ("lookup_request_traces", {"model_id": 4, "limit": 11}),
-        ("lookup_request_traces", {"model_id": 4, "outcome": "error"}),
-        ("lookup_request_traces", {"model_id": 4, "http_status": "error"}),
         ("get_model_metrics", {"model_id": 4, "role": "worker"}),
         ("inspect_system_health", {"extra": True}),
         ("query_system_logs", {"limit": 101}),

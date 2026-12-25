@@ -1138,7 +1138,7 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
                 )
                 global_config = get_global_config()
                 worker_dump["trace_proxy_enabled"] = bool(
-                    global_config and global_config.use_server_trace_ingest()
+                    global_config and global_config.get_trace_ingest_url()
                 )
                 return WorkerRegistrationPublic.model_validate(worker_dump)
             except Exception as e:

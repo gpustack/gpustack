@@ -40,10 +40,7 @@ docker run -d --name gpustack-worker \
 
 Sunucuda yerleşik Tempo etkinleştirildiğinde, yükseltilen Docker Worker'ları `4317` portunu açmadan kimlik doğrulamalı Sunucu API'si üzerinden izleri otomatik olarak iletir. Sunucu ile yerleşik Tempo arasındaki bağlantı karşılıklı TLS gerektirir.
 
-Harici bir alıcıya geçmek için önce Sunucu kapsayıcısını `GPUSTACK_TRACE_OTLP_ENDPOINT=<server-reachable-host>:<port>` ile yeniden oluşturun. Ardından her Worker kapsayıcısını mevcut adı ve veri birimini koruyarak yeniden oluşturun.
-
-- **İzleri sorgulamak için** Sunucuda ayrıca `GPUSTACK_TRACE_QUERY_URL` değerini aynı Tempo örneğinin veya kiracısının HTTP(S) temel URL'sine ayarlayın. Worker'lardan `GPUSTACK_TRACE_OTLP_ENDPOINT` ayarını kaldırın. Worker'lar izleri kimlik doğrulamalı Sunucu API'si üzerinden iletir ve istekler listede görünür.
-- **Yalnızca dışa aktarmak için** Sunucuda `GPUSTACK_TRACE_QUERY_URL` ve `GPUSTACK_TRACE_INGEST_URL` ayarlarını boş bırakın. Her Worker'da `GPUSTACK_TRACE_OTLP_ENDPOINT=<worker-reachable-host>:<port>` ayarını yapın. Doğrudan dışa aktarılan istekler listede görünmez.
+Harici bir alıcıya geçmek için önce Sunucu kapsayıcısını `GPUSTACK_TRACE_OTLP_ENDPOINT=<server-reachable-host>:<port>` ile yeniden oluşturun ve `GPUSTACK_TRACE_INGEST_URL` değişkenini ayarlamayın. Ardından her Worker kapsayıcısını `-e GPUSTACK_TRACE_OTLP_ENDPOINT=<worker-reachable-host>:<port>` ile yeniden oluşturun. Worker kimliğini korumak için mevcut Worker adını ve veri birimini kullanın.
 
 Yükseltmeden sonra örneğe özel iz kimlik bilgilerini almak için mevcut model örneklerini yeniden başlatın.
 

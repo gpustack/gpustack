@@ -170,23 +170,15 @@ spec:
     - name: https
       port: 3200
       targetPort: https
-{{- end }}
-{{- $secrets := list }}
-{{- if and (include "gpustack.builtinTempoEnabled" .) (not .Values.tracing.tempo.queryTLSSecretName) }}
-{{- $secrets = append $secrets (dict "name" (include "gpustack.tempoQueryTLSSecretName" .) "host" (include "gpustack.tempoHost" .) "ips" (list)) }}
-{{- end }}
-{{- if and (include "gpustack.traceIndexEnabled" .) (not .Values.tracing.receiverTLSSecretName) }}
-{{- $secrets = append $secrets (dict "name" (include "gpustack.traceReceiverSecret" .) "host" (include "gpustack.traceReceiverHost" .) "ips" (list "127.0.0.1")) }}
-{{- end }}
-{{- range $secret := $secrets }}
+{{- if not .Values.tracing.tempo.queryTLSSecretName }}
 ---
-{{- $secretName := $secret.name }}
-{{- $existing := lookup "v1" "Secret" $.Release.Namespace $secretName }}
+{{- $secretName := include "gpustack.tempoQueryTLSSecretName" . }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $secretName }}
 apiVersion: v1
 kind: Secret
 metadata:
   name: {{ $secretName }}
-  namespace: {{ $.Release.Namespace }}
+  namespace: {{ .Release.Namespace }}
 type: Opaque
 data:
   {{- if $existing }}
@@ -200,10 +192,10 @@ data:
   {{- $_ := set $data "tls.key" (index $data "client.key") }}
   {{- toYaml $data | nindent 2 }}
   {{- else }}
-  {{- $host := $secret.host }}
+  {{- $host := include "gpustack.tempoHost" . }}
   {{- $ca := genCA $secretName 3650 }}
-  {{- $server := genSignedCert $host $secret.ips (list $host) 3650 $ca }}
-  {{- $client := genSignedCert (printf "%s-server" $.Release.Name) nil nil 3650 $ca }}
+  {{- $server := genSignedCert $host nil (list $host) 3650 $ca }}
+  {{- $client := genSignedCert (printf "%s-server" .Release.Name) nil nil 3650 $ca }}
   ca.crt: {{ $ca.Cert | b64enc }}
   server.crt: {{ $server.Cert | b64enc }}
   server.key: {{ $server.Key | b64enc }}
@@ -212,4 +204,5 @@ data:
   tls.crt: {{ $client.Cert | b64enc }}
   tls.key: {{ $client.Key | b64enc }}
   {{- end }}
+{{- end }}
 {{- end }}

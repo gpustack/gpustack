@@ -109,10 +109,8 @@ tracing:
   endpoint: ""
   # Tempo HTTP base URL for the request trace UI when using an external receiver.
   queryURL: ""
-  # Optional mTLS Secret for managed trace ingestion. The server certificate
-  # must cover 127.0.0.1 and <release>-server-cluster-ip.<namespace>.svc.<clusterDomain>.
-  receiverTLSSecretName: ""
-  # Optional Worker endpoint for export-only configurations without queryURL.
+  # Optional OTLP/gRPC address handed out by the server in Worker registration
+  # commands for external receivers. Built-in Tempo always uses the Server API.
   advertiseEndpoint: ""
   tempo:
     retention: 168h

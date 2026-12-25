@@ -28,9 +28,7 @@ Kubernetes ベースの GPUStack は、`helm upgrade` でアップグレード�
 
 ## リリースのアップグレード { #upgrade-the-release }
 
-トレースのクエリを有効にすると、Higress は mTLS で GPUStack のトレース受信側にスパンを送信します。受信側には `tracing.receiverTLSSecretName` を使用します。GPUStack から組み込み Tempo への接続には引き続き `tracing.tempo.queryTLSSecretName` を使用してください。
-
-GitOps またはオフラインでのレンダリングでは、アップグレード前に受信側の Secret を固定してください。組み込み Tempo を使用する場合は両方の Secret を指定します。指定しないと、レンダリングのたびに新しい CA が生成されることがあります。受信側の Secret で、Higress 用に `client.crt` と `client.key` の内容をそれぞれ `tls.crt` と `tls.key` にコピーします。証明書の名前と必須キーは [Helm の設定](../user-guide/observability.md#configure-helm) を参照してください。受信側の証明書を更新したら Server Pod を再起動します。
+組み込み Tempo に `tracing.tempo.queryTLSSecretName` を設定している場合は、アップグレード前にその Secret を更新してください。`tls.crt` と `tls.key` に、それぞれ `client.crt` と `client.key` と同じ値を設定します。組み込み Higress は、Tempo への認証にこれらのキーを使用します。
 
 既知の再現可能なリリースにアップグレードするため、必ず `--version <chart-version>` で対象バージョンを固定します（チャートのバージョンは GPUStack のリリースに対応し、例として `2.2.0` があります）。また、インストール時と同じ `-f values.yaml` や `--set` フラグを指定するか、`--reuse-values` で以前の設定値を再利用します。リリース名はインストール時に従ったドキュメントによって異なります（旧ドキュメントでは `gpustack`、現在のドキュメントでは `gpustack-server`）。そのため、下記のコマンドは名前空間内の StatefulSet の `meta.helm.sh/release-name` アノテーションから自動的に導出し（GPUStack クラスター経由で登録されたワーカー専用リリースは StatefulSet を所有しないためパターンで除外されます）、一致するリリースがちょうど 1 つである場合にのみアップグレードを実行します。
 
