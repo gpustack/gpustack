@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import logging
 import math
 import re
 from collections import defaultdict
@@ -10,8 +11,10 @@ from dataclasses import dataclass, field
 from typing import (
     Annotated,
     Any,
+    AsyncIterator,
     Callable,
     Dict,
+    Iterator,
     List,
     Literal,
     Optional,
@@ -33,12 +36,13 @@ from pydantic import (
 from gpustack.api.exceptions import ServiceUnavailableException
 from gpustack.observability.tracing import PUBLIC_INFERENCE_PATHS
 
+logger = logging.getLogger(__name__)
+
 TRACE_ID = r"[0-9a-fA-F]{1,32}"
 SPAN_ID = r"[0-9a-fA-F]{16}"
 RequestOutcome = Literal["success", "error", "cancelled", "unknown"]
 EnginePhase = Literal["prefill", "decode"]
 ObservationSource = Literal["platform", "router", "engine"]
-HttpStatusFilter = Literal["2xx", "3xx", "4xx", "5xx", "disconnected"]
 
 _GATEWAY = "gpustack.higress"
 _SERVER = "gpustack.server"
@@ -74,11 +78,17 @@ _ENGINE_FIELDS = {**_ENGINE_TIMES, **_ENGINE_TOKENS}
 _SGLANG_REQUEST_MODULE = "sglang::request"
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _MAX_DETAIL_SPANS = 256
-_TRACE_READ_CONCURRENCY = 10
+_SEARCH_BATCH_SIZE = 100
+_IDENTIFIER_SEARCH_BATCH_SIZE = 10
+_TRACE_DETAIL_BATCH_SIZE = 10
 _TEMPO_QUERY_TIMEOUT = 8
 _TRACE_CACHE_TTL = 2
 _TRACE_CACHE_BYTES = 16 * 1024 * 1024
 _QUERY_CPU_CONCURRENCY = 4
+# Bound metadata overfetch independently of the per-page trace detail budget.
+_MAX_SEARCH_LIMIT = 10_000
+_MAX_SPANS_PER_SET = 100
+_MAX_TRACEQL_BYTES = 4096
 _NANOSECONDS_PER_SECOND = 1_000_000_000
 _T = TypeVar("_T")
 
@@ -144,6 +154,11 @@ class TracePagePosition(BaseModel):
 
     start: int = Field(ge=0)
     end: int
+    before: int
+    boundary: Optional[Tuple[int, _TraceId]] = None
+    skipped: int = Field(default=0, ge=0)
+    partial: Optional[_TraceId] = None
+    after_request: Optional[Tuple[int, _SpanId]] = None
     after_entry: Optional[Tuple[int, _TraceId, _SpanId]] = None
     query_hash: Optional[str] = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
@@ -211,6 +226,16 @@ class _Span:
             return value or None
         return None
 
+    def matches_request_id(self, identifier: str) -> bool:
+        if self.request_id == identifier:
+            return True
+        if not self.native_source:
+            return False
+        return identifier == self.attrs.get("gen_ai.request.id") or (
+            self.attrs.get("module") == _SGLANG_REQUEST_MODULE
+            and identifier == self.attrs.get("rid")
+        )
+
     @property
     def native_target(self) -> Tuple[Optional[int], Optional[int]]:
         if self.service in _PLATFORM:
@@ -243,7 +268,7 @@ class _Span:
         return None
 
     def matches_entry(self, scope: ObservationSource, model_id: int) -> bool:
-        """Check the same entry identity at ingestion and in full trace responses."""
+        """Check the same entry identity in Search and full trace responses."""
         if not self.id or not self.service:
             return False
         if scope == "platform":
@@ -802,19 +827,81 @@ def _summarize(
     )
 
 
-async def _run_trace_thread(function: Callable[..., _T], /, *args, **kwargs) -> _T:
-    """Drain the thread before cancellation releases the caller's CPU slot."""
-    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        drain = asyncio.gather(task, return_exceptions=True)
-        while not drain.done():
-            try:
-                await asyncio.shield(drain)
-            except asyncio.CancelledError:
-                continue
-        raise
+def _identifier_literal(identifier: str) -> str:
+    # Tempo's lexer copies Go's scanner during lookahead. Keep literals
+    # ASCII so a scanner buffer boundary cannot split a UTF-8 code point.
+    return re.sub(
+        r"[^\x00-\x7f]",
+        lambda char: f"\\U{ord(char[0]):08x}",
+        json.dumps(identifier, ensure_ascii=False),
+    )
+
+
+def _search_query(
+    model_id: int,
+    identifier: Optional[str],
+    *,
+    outcome: Optional[RequestOutcome] = None,
+    instance_id: Optional[int] = None,
+) -> str:
+    direct = f"router outbound.*[|][|]model-{model_id}-.* egress"
+    scope = f'{{span.gpustack.model_id={model_id}||name=~"{direct}"}}'
+    native_scope = (
+        f'resource.gpustack.model_id="{model_id}"'
+        '&&resource.gpustack.engine_instance_id!=nil'
+    )
+    if identifier:
+        value = _identifier_literal(identifier)
+        match = (
+            f"{{span.gpustack.request_id={value}||span.gen_ai.request.id={value}"
+            f'||(span.module="{_SGLANG_REQUEST_MODULE}"&&span.rid={value})}}'
+        )
+        query = f"({scope}||{{{native_scope}}})&&{match}"
+    else:
+        paths = "|".join(sorted(PUBLIC_INFERENCE_PATHS))
+        native = (
+            f'{{{native_scope}'
+            f'&&(name="llm_request"||(span.module="{_SGLANG_REQUEST_MODULE}"&&span.rid!=nil)'
+            f'||(resource.gpustack.engine_role="router"&&(span:kind=server||span:kind=client)'
+            f'&&span.http.request.method="POST"'
+            f'&&(span.http.route=~"{paths}"||span.url.path=~"{paths}")))}}'
+        )
+        query = f"({scope}||{native})"
+    # These are trace-wide necessary conditions, not request-row predicates.
+    # Retries and other requests can match; _RowFilter still checks each branch.
+    base_query = query
+    if instance_id is not None:
+        route = (
+            f"router outbound.*[|][|]model-{model_id}-0*{instance_id}"
+            "(-dp[0-9]+|-w[0-9]+)?[.](static|dns) egress"
+        )
+        query = (
+            f"({query})&&{{span.gpustack.model_instance_id={instance_id}"
+            f'||resource.gpustack.engine_instance_id="{instance_id}"'
+            f"||resource.gpustack.engine_instance_id={instance_id}"
+            f'||name=~"{route}"}}'
+        )
+    if outcome in ("error", "cancelled"):
+        conditions = [
+            "status=error" if outcome == "error" else "span.gpustack.cancelled=true"
+        ]
+        code = ">=400" if outcome == "error" else "=499"
+        pattern = "0*[45][0-9][0-9]" if outcome == "error" else "0*499"
+        for name in ("http.response.status_code", "http.status_code"):
+            conditions.extend((f"span.{name}{code}", f'span.{name}=~"{pattern}"'))
+        query = f"({query})&&{{{'||'.join(conditions)}}}"
+    hint = " with (most_recent=true)"
+    if identifier and len((query + hint).encode()) > _MAX_TRACEQL_BYTES:
+        query = base_query
+        if len((query + hint).encode()) > _MAX_TRACEQL_BYTES:
+            # Escaping an identifier three times can exceed Tempo's query limit.
+            # Full trace details still supply the exact ID match in _RowFilter.
+            query = f"({scope}||{{{native_scope}}})"
+    return query + hint
+
+
+class _TraceResponseTooLarge(ServiceUnavailableException):
+    """The response exceeded the bounded Tempo read."""
 
 
 class TempoQueryClient:
@@ -824,7 +911,7 @@ class TempoQueryClient:
         self.http = http
         self._fill_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._cpu_slots = asyncio.Semaphore(_QUERY_CPU_CONCURRENCY)
-        self._read_slots = asyncio.Semaphore(_TRACE_READ_CONCURRENCY)
+        self._read_slots = asyncio.Semaphore(_TRACE_DETAIL_BATCH_SIZE)
         # Cache bytes, not mutable parsed trees or authorization-dependent rows.
         # Charge metadata too, so many tiny responses cannot grow without bound.
         self._responses = TTLCache(
@@ -836,11 +923,23 @@ class TempoQueryClient:
     async def run(self, function: Callable[..., _T], *args, **kwargs) -> _T:
         """Keep a CPU slot until the thread finishes, including after cancellation."""
         async with self._cpu_slots:
-            return await _run_trace_thread(function, *args, **kwargs)
+            task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                drain = asyncio.gather(task, return_exceptions=True)
+                while not drain.done():
+                    try:
+                        await asyncio.shield(drain)
+                    except asyncio.CancelledError:
+                        continue
+                raise
 
-    async def get_json(self, url: str) -> Optional[dict]:
+    async def get_json(self, url: str, params: Optional[dict] = None) -> Optional[dict]:
         try:
             async with asyncio.timeout(_TEMPO_QUERY_TIMEOUT):
+                if params is not None:
+                    return await self._load_json(url, params)
                 data = self._responses.get(url)
                 if data is None:
                     # Only one reader fills this URL. Cancellation or a failed
@@ -848,33 +947,38 @@ class TempoQueryClient:
                     async with self._fill_locks.setdefault(url, asyncio.Lock()):
                         data = self._responses.get(url)
                         if data is None:
-                            return await self._load_json(url)
+                            return await self._load_json(url, None)
                 return await self.run(json.loads, data)
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
             raise ServiceUnavailableException(
                 "Trace query service is unavailable"
             ) from None
 
-    async def _load_json(self, url: str) -> Optional[dict]:
-        data = await self._read_response(url)
+    async def _load_json(self, url: str, params: Optional[dict]) -> Optional[dict]:
+        data = await self._read_response(url, params)
         if data is None:
             return None
         payload = await self.run(json.loads, data)
         if not isinstance(payload, dict):
             raise ValueError("Invalid trace query response")
-        if self._responses.getsizeof(data) <= self._responses.maxsize:
+        if (
+            params is None
+            and self._responses.getsizeof(data) <= self._responses.maxsize
+        ):
             self._responses[url] = data
         return payload
 
-    async def _read_response(self, url: str) -> Optional[bytes]:
+    async def _read_response(self, url: str, params: Optional[dict]) -> Optional[bytes]:
+        # Share the read limit across lists; release it before queued CPU work.
         async with self._read_slots:
             async with self.http.get(
                 url,
+                params=params,
                 allow_redirects=False,
                 timeout=aiohttp.ClientTimeout(total=_TEMPO_QUERY_TIMEOUT),
                 headers={"Accept": "application/json"},
             ) as response:
-                if response.status == 404:
+                if response.status == 404 and params is None:
                     return None
                 if response.status != 200:
                     raise ServiceUnavailableException(
@@ -884,8 +988,13 @@ class TempoQueryClient:
                 async for chunk in response.content.iter_chunked(65536):
                     data.extend(chunk)
                     if len(data) > _MAX_RESPONSE_BYTES:
-                        raise ServiceUnavailableException(
-                            "Trace query response is too large"
+                        raise _TraceResponseTooLarge(
+                            "Trace query response is too large",
+                            details=(
+                                {"code": "trace_search_limit"}
+                                if params is not None
+                                else None
+                            ),
                         )
                 return bytes(data)
 
@@ -894,9 +1003,418 @@ class TempoQueryClient:
         await self.http.close()
 
 
+async def _tempo_get(
+    client: TempoQueryClient,
+    url: str,
+    params: Optional[dict] = None,
+) -> Optional[dict]:
+    return await client.get_json(url, params)
+
+
+async def _search_batch(
+    client: TempoQueryClient,
+    base_url: str,
+    query: str,
+    start: int,
+    end: int,
+    limit: int,
+    spss: int,
+) -> Tuple[dict, Optional[int]]:
+    payload = await _tempo_get(
+        client,
+        f"{base_url}/api/search",
+        {"q": query, "start": start, "end": end, "limit": limit, "spss": spss},
+    )
+    traces = payload.get("traces") or []
+    # The lookahead can share a timestamp with other traces beyond the limit.
+    cutoff = (
+        min(int(trace["startTimeUnixNano"]) for trace in traces)
+        if len(traces) >= limit
+        else None
+    )
+    return payload, cutoff
+
+
+def _span_sets(trace: dict) -> List[dict]:
+    # Tempo also returns the first set as spanSet for older clients.
+    return trace.get("spanSets") or [trace["spanSet"]]
+
+
+def _search_limit_error() -> ServiceUnavailableException:
+    return ServiceUnavailableException(
+        "Trace query reached the search limit, narrow the search filters",
+        details={"code": "trace_search_limit"},
+    )
+
+
+class _SearchBudgetExceeded(Exception):
+    """No requests left to verify the next batch."""
+
+
+def _projection_complete(
+    payload: dict, traces: List[dict], cutoff: Optional[int]
+) -> bool:
+    metrics = payload.get("metrics") or {}
+    if cutoff is None and metrics.get("completedJobs", 0) < metrics.get("totalJobs", 0):
+        raise ServiceUnavailableException("Trace query returned incomplete data")
+    return all(
+        group["matched"] <= len(group["spans"])
+        for trace in traces
+        for group in _span_sets(trace)
+    )
+
+
+async def _search_metadata(
+    client: TempoQueryClient,
+    base_url: str,
+    query: str,
+    position: TracePagePosition,
+    limit: int,
+    *,
+    projection: Optional[Literal["entries", "overlap"]] = None,
+    budget: Optional[Iterator[int]] = None,
+) -> Tuple[Dict[str, dict], Optional[int]]:
+    # The extra result establishes whether the oldest timestamp group is complete.
+    search_limit = min(position.skipped + limit + 1, _MAX_SEARCH_LIMIT)
+    spss = 1
+    while True:
+        if budget is not None and next(budget, None) is None:
+            raise _SearchBudgetExceeded
+        payload, cutoff = await _search_batch(
+            client, base_url, query, position.start, position.before, search_limit, spss
+        )
+        traces = payload.get("traces") or []
+        if projection and not _projection_complete(payload, traces, cutoff):
+            if spss >= _MAX_SPANS_PER_SET:
+                raise _search_limit_error()
+            spss = _MAX_SPANS_PER_SET
+            continue
+        if projection and cutoff is None:
+            # A complete projection only needs the individual span timestamps.
+            break
+        candidates = {}
+        skipped = 0
+        for trace in traces:
+            started, trace_id = key = _candidate_key(trace)
+            if not trace_id:
+                continue
+            consumed = position.boundary is not None and key >= position.boundary
+            skipped += consumed
+            if trace_id == position.partial or (
+                not consumed and (cutoff is None or started > cutoff)
+            ):
+                candidates[trace_id] = {**trace, "traceID": trace_id}
+        if cutoff is None or (candidates and projection != "overlap"):
+            position.skipped = skipped
+            if projection:
+                break
+            return candidates, cutoff
+        # Late arrivals can fill the prefix ahead of the cursor. Only metadata
+        # is fetched again, and the query remains bounded even for forged cursors.
+        if search_limit == _MAX_SEARCH_LIMIT:
+            raise _search_limit_error()
+        # Overlap needs an unsaturated result: even the oldest trace in the
+        # window can contribute a newer entry.
+        search_limit = min(search_limit * 2, _MAX_SEARCH_LIMIT)
+    # Preserve the lookahead for duplicate IDs and later entries of older traces.
+    return {_tempo_trace_id(t["traceID"]): t for t in traces}, cutoff
+
+
+async def _search_candidates(
+    client: TempoQueryClient,
+    base_url: str,
+    model_id: int,
+    position: TracePagePosition,
+    identifier: Optional[str],
+    *,
+    limit: int,
+    outcome: Optional[RequestOutcome] = None,
+    instance_id: Optional[int] = None,
+) -> Tuple[List[dict], bool]:
+    query = _search_query(
+        model_id, identifier, outcome=outcome, instance_id=instance_id
+    )
+    search = _search_metadata(client, base_url, query, position, limit)
+    trace_id = _tempo_trace_id(identifier or "")
+    exact = None
+    if trace_id:
+        (candidates, cutoff), exact = await asyncio.gather(
+            search,
+            _exact_trace_candidate(client, base_url, trace_id, model_id=model_id),
+        )
+        if trace_id in candidates:
+            candidates[trace_id].update(
+                detail_spans=exact["detail_spans"] if exact else [],
+                requests=exact.get("requests") if exact else None,
+            )
+        elif exact is not None:
+            started, _ = key = _candidate_key(exact)
+            # An exact lookup must respect both the cursor and any
+            # candidates still beyond the search limit.
+            if (
+                started < position.before * _NANOSECONDS_PER_SECOND
+                and (cutoff is None or started > cutoff)
+                and (position.boundary is None or key < position.boundary)
+            ):
+                candidates[trace_id] = exact
+    else:
+        candidates, cutoff = await search
+    partial = position.partial
+    if partial and partial not in candidates:
+        resumed = (
+            exact
+            if partial == trace_id
+            else await _exact_trace_candidate(
+                client, base_url, partial, model_id=model_id
+            )
+        )
+        if resumed:
+            candidates[partial] = resumed
+    ordered = sorted(
+        candidates.values(),
+        key=lambda trace: (trace["traceID"] == partial, _candidate_key(trace)),
+        reverse=True,
+    )
+    return ordered[:limit], cutoff is not None or len(ordered) > limit
+
+
+async def _detail_batches(
+    client: TempoQueryClient, base_url: str, candidates: List[dict]
+) -> AsyncIterator[Tuple[List[dict], bool]]:
+    if not candidates:
+        yield [], False
+        return
+    for index in range(0, len(candidates), _TRACE_DETAIL_BATCH_SIZE):
+        end = index + _TRACE_DETAIL_BATCH_SIZE
+        batch = candidates[index:end]
+        lookups = [trace for trace in batch if "detail_spans" not in trace]
+        details = await asyncio.gather(
+            *(_exact_trace_candidate(client, base_url, t["traceID"]) for t in lookups)
+        )
+        for trace, detail in zip(lookups, details):
+            # Keep the search timestamp even if the trace has since expired.
+            trace["detail_spans"] = detail["detail_spans"] if detail else []
+        yield batch, end < len(candidates)
+
+
+async def _exact_trace_candidate(
+    client: TempoQueryClient,
+    base_url: str,
+    trace_id: str,
+    *,
+    model_id: Optional[int] = None,
+) -> Optional[dict]:
+    try:
+        detail = await _tempo_get(client, f"{base_url}/api/traces/{trace_id}")
+    except _TraceResponseTooLarge:
+        logger.warning(
+            "Skipping trace %s in request list: detail exceeds %d bytes",
+            trace_id,
+            _MAX_RESPONSE_BYTES,
+        )
+        return None
+    if detail is None:
+        return None
+    return await client.run(_trace_candidate, detail, trace_id, model_id)
+
+
+def _trace_candidate(
+    detail: dict, trace_id: str, model_id: Optional[int]
+) -> Optional[dict]:
+    try:
+        spans = _detail_spans(detail)
+        if not spans:
+            return None
+        candidate = {
+            "traceID": trace_id,
+            "startTimeUnixNano": min(span.start for span in spans),
+            "detail_spans": spans,
+        }
+        # Direct lookups from a query or cursor bypass the model-scoped Tempo
+        # search. Require a visible branch before admitting the trace to a page.
+        if model_id is not None:
+            requests = _requests(spans, model_id)
+            if not requests:
+                return None
+            candidate["requests"] = requests
+        return candidate
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise ServiceUnavailableException("Trace query returned invalid data") from None
+
+
+def _request_key(row: RequestTraceRecord) -> Tuple[int, str]:
+    return row.started_at_ms, row.entry_span_id or ""
+
+
+@dataclass
+class _RowFilter:
+    model_id: int
+    start: int
+    end: int
+    identifier: Optional[str]
+    outcome: Optional[RequestOutcome]
+    instance_id: Optional[int]
+    no_engine: bool
+
+    def rows(self, trace: dict) -> List[RequestTraceRecord]:
+        trace_id = _tempo_trace_id(trace["traceID"])
+        if not trace_id:
+            return []
+        identifier = self.identifier
+        exact_trace = identifier and _tempo_trace_id(identifier) == trace_id
+        requests = trace.get("requests")
+        if requests is None:
+            requests = _requests(trace["detail_spans"], self.model_id)
+        rows = (
+            _summarize(trace_id, entry, anchors, spans)
+            for entry, anchors, spans in requests
+            if not identifier
+            or exact_trace
+            or any(span.matches_request_id(identifier) for span in spans)
+        )
+        return sorted(
+            (
+                row
+                for row in rows
+                if self.start * 1000 <= row.started_at_ms < self.end * 1000
+                and (self.outcome is None or row.outcome == self.outcome)
+                and (self.instance_id is None or row.instance_id == self.instance_id)
+                and (not self.no_engine or not row.has_engine)
+            ),
+            key=_request_key,
+            reverse=True,
+        )
+
+
 def _tempo_trace_id(value: str) -> str:
-    # Keep one canonical ID across OTLP, database pagination and detail lookup.
+    # Match Tempo's search metadata so the same trace has one pagination key.
     return value.lower().lstrip("0") if re.fullmatch(TRACE_ID, value) else ""
+
+
+def _candidate_key(trace: dict) -> Tuple[int, str]:
+    return int(trace["startTimeUnixNano"]), _tempo_trace_id(trace["traceID"])
+
+
+def _page_from_candidates(
+    candidates: List[dict],
+    position: TracePagePosition,
+    rows_for_trace: Callable[[dict], List[RequestTraceRecord]],
+    page_size: int,
+    more: bool,
+) -> RequestTracePage:
+    cursor = position.encode()
+    items: List[RequestTraceRecord] = []
+    partial = position.partial
+    for trace in candidates:
+        started, trace_id = key = _candidate_key(trace)
+        rows = rows_for_trace(trace)
+        if trace_id == partial and position.after_request is not None:
+            rows = [row for row in rows if _request_key(row) < position.after_request]
+        if trace_id != partial or position.boundary is None:
+            before = max(
+                position.start + 1,
+                min(position.before, started // _NANOSECONDS_PER_SECOND + 1),
+            )
+            if before != position.before:
+                position.before = before
+                position.skipped = 0
+            position.boundary = key
+            position.skipped += 1
+        remaining = page_size - len(items)
+        items.extend(rows[:remaining])
+        if len(rows) > remaining:
+            position.partial = trace_id
+            position.after_request = _request_key(items[-1]) if remaining else None
+            return RequestTracePage(
+                items=items, cursor=cursor, next_cursor=position.encode()
+            )
+    position.partial = None
+    position.after_request = None
+    return RequestTracePage(
+        items=items,
+        cursor=cursor,
+        next_cursor=position.encode() if more else None,
+    )
+
+
+async def search_request_trace_page(
+    client: TempoQueryClient,
+    base_url: str,
+    model_id: int,
+    *,
+    position: TracePagePosition,
+    page_size: int,
+    identifier: Optional[str],
+    outcome: Optional[RequestOutcome],
+    instance_id: Optional[int],
+    no_engine: bool,
+) -> RequestTracePage:
+    position.partial = _tempo_trace_id(position.partial or "") or None
+    if position.boundary is not None:
+        boundary_id = _tempo_trace_id(position.boundary[1])
+        position.boundary = (position.boundary[0], boundary_id) if boundary_id else None
+    filters = _RowFilter(
+        model_id,
+        position.start,
+        position.end,
+        identifier,
+        outcome,
+        instance_id,
+        no_engine,
+    )
+    cursor = position.encode()
+    items: List[RequestTraceRecord] = []
+    next_cursor = None
+    scanned = 0
+    try:
+        async with asyncio.timeout(_TEMPO_QUERY_TIMEOUT):
+            while scanned < _SEARCH_BATCH_SIZE:
+                fetch_size = (
+                    _IDENTIFIER_SEARCH_BATCH_SIZE
+                    if identifier
+                    else max(_TRACE_DETAIL_BATCH_SIZE, page_size - len(items))
+                )
+                limit = min(fetch_size, _SEARCH_BATCH_SIZE - scanned)
+                candidates, more = await _search_candidates(
+                    client,
+                    base_url,
+                    model_id,
+                    position,
+                    identifier,
+                    limit=limit,
+                    outcome=outcome,
+                    instance_id=instance_id,
+                )
+                scanned += len(candidates)
+                async for batch, remaining in _detail_batches(
+                    client, base_url, candidates
+                ):
+                    # A cancelled CPU batch must not consume cursor positions.
+                    next_position = position.model_copy(deep=True)
+                    page = await client.run(
+                        _page_from_candidates,
+                        batch,
+                        next_position,
+                        filters.rows,
+                        page_size - len(items),
+                        more or remaining,
+                    )
+                    for name in TracePagePosition.model_fields:
+                        setattr(position, name, getattr(next_position, name))
+                    items.extend(page.items)
+                    next_cursor = page.next_cursor
+                    if len(items) == page_size:
+                        break
+                if next_cursor is None or len(items) == page_size:
+                    break
+    except TimeoutError:
+        # Resume from the last materialized batch, without consuming pending IDs.
+        if next_cursor is None or next_cursor == cursor:
+            raise ServiceUnavailableException("Trace query timed out") from None
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise ServiceUnavailableException("Trace query returned invalid data") from None
+    items.sort(key=lambda row: row.started_at_ms, reverse=True)
+    return RequestTracePage(items=items, cursor=cursor, next_cursor=next_cursor)
 
 
 def _display_span(span: _Span, start: int, parent: Optional[_Span]) -> RequestTraceSpan:
@@ -948,7 +1466,7 @@ async def get_request_trace(
     trace_id = _tempo_trace_id(trace_id)
     if not trace_id or (scope is not None and not entry_span_id):
         return None
-    payload = await client.get_json(f"{base_url}/api/traces/{trace_id}")
+    payload = await _tempo_get(client, f"{base_url}/api/traces/{trace_id}")
     if payload is None:
         return None
     return await client.run(

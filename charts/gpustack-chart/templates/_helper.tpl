@@ -389,20 +389,6 @@ true
 {{- .Values.tracing.tempo.queryTLSSecretName | default (printf "%s-tempo-query-tls" .Release.Name) -}}
 {{- end -}}
 
-{{- define "gpustack.traceIndexEnabled" -}}
-{{- if and .Values.server.enabled .Values.tracing.enabled (or (not .Values.tracing.endpoint) .Values.tracing.queryURL) -}}
-true
-{{- end -}}
-{{- end -}}
-
-{{- define "gpustack.traceReceiverHost" -}}
-{{- printf "%s-server-cluster-ip.%s.svc.%s" .Release.Name .Release.Namespace .Values.clusterDomain -}}
-{{- end -}}
-
-{{- define "gpustack.traceReceiverSecret" -}}
-{{- .Values.tracing.receiverTLSSecretName | default (printf "%s-trace-receiver-tls" .Release.Name) -}}
-{{- end -}}
-
 {{- define "gpustack.tracingEndpoint" -}}
 {{- if .Values.tracing.enabled -}}
 {{- if .Values.tracing.endpoint -}}
@@ -424,7 +410,7 @@ true
 - name: GPUSTACK_DISABLE_TRACING
   value: "true"
 {{- else }}
-{{- if or (and .Values.server.enabled (not .isWorker)) (and .Values.tracing.endpoint (not (include "gpustack.traceIndexEnabled" .))) }}
+{{- if or (and .Values.server.enabled (not .isWorker)) .Values.tracing.endpoint }}
 {{- with (include "gpustack.tracingEndpoint" .) }}
 - name: GPUSTACK_TRACE_OTLP_ENDPOINT
   value: {{ . | quote }}

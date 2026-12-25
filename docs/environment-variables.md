@@ -156,8 +156,7 @@ warning.
 | Variable | Description | Default | Scope |
 | --- | --- | --- | --- |
 | `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` | Bind IP for the embedded Docker Tempo OTLP/gRPC receiver (default port `4317`). Keep the loopback default for remote Workers. Their local trace proxy sends spans through the authenticated Server API, and Tempo client certificates stay on the Server. | `127.0.0.1` | Server |
-| `GPUSTACK_BUILTIN_TEMPO_RETENTION` | Retention for the request list and for blocks in embedded Docker Tempo. Use a positive Go duration such as `72h`. An invalid value logs a warning and falls back to `168h`. See [Inference Logs and Traces](user-guide/observability.md#inference-logs-and-traces). | `168h` | Server |
-| `GPUSTACK_TRACE_INDEX_MAX_BYTES` | Estimated byte budget for the request trace list in the GPUStack database. The Server checks every 30 minutes and removes the oldest entries down to 90% of the budget when exceeded. If the value is empty, is not an integer, or is less than 1280 bytes, the Server logs a warning and uses the default of 24 GiB. | `25769803776` | Server |
+| `GPUSTACK_BUILTIN_TEMPO_RETENTION` | Block retention for embedded Docker Tempo. Use a positive Go duration such as `72h`. An invalid value logs a warning and falls back to `168h`. See [Inference Logs and Traces](user-guide/observability.md#inference-logs-and-traces). | `168h` | Server |
 
 ### Usage Tracking Configuration
 

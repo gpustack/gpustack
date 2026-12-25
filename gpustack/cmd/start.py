@@ -19,14 +19,10 @@ from gpustack.extension import Plugin, iter_plugin_classes, resolve_version_info
 from gpustack.logging import setup_application_logging
 from gpustack.utils.envs import get_gpustack_env, get_gpustack_env_bool
 from gpustack.utils.task import run_asyncio
+from gpustack.worker.worker import Worker
 from gpustack.config import Config
-
-# The trace receiver reuses the server's argument parser and configuration
-# without running any of the services that those arguments configure.
-if sys.argv[1:2] != ["serve-traces"]:
-    from gpustack.worker.worker import Worker
-    from gpustack.server.server import Server
-    from gpustack.gateway import initialize_gateway
+from gpustack.server.server import Server
+from gpustack.gateway import initialize_gateway
 
 logger = logging.getLogger(__name__)
 
@@ -51,22 +47,6 @@ def setup_start_cmd(subparsers: argparse._SubParsersAction):
         description="Run GPUStack server or worker.",
     )
     start_cmd_options(parser_server)
-
-
-def setup_trace_ingest_cmd(subparsers: argparse._SubParsersAction) -> None:
-    parser = subparsers.add_parser(
-        "serve-traces", help="Run the OTLP trace ingest service."
-    )
-    start_cmd_options(parser)
-    parser.set_defaults(func=run_traces)
-
-
-def run_traces(args: argparse.Namespace) -> None:
-    from gpustack.observability.trace_proxy import serve_trace_ingest
-
-    cfg = parse_args(args, for_usage_ingest=True)
-    setup_application_logging(cfg, "trace-ingest")
-    run_asyncio(serve_trace_ingest(cfg))
 
 
 def start_cmd_options(parser_server: argparse.ArgumentParser):

@@ -40,10 +40,7 @@ docker run -d --name gpustack-worker \
 
 サーバーで組み込み Tempo が有効な場合、アップグレード後の Docker ワーカーはポート `4317` を公開せずに、認証が必要なサーバー API 経由でトレースを自動転送します。サーバーと組み込み Tempo の間の通信には相互 TLS が必要です。
 
-外部レシーバーに切り替えるには、まず `GPUSTACK_TRACE_OTLP_ENDPOINT=<server-reachable-host>:<port>` を設定して Server コンテナーを再作成します。次に、名前とデータボリュームを維持したまま各 Worker コンテナーを再作成します。
-
-- **トレースを検索する場合**、Server の `GPUSTACK_TRACE_QUERY_URL` に同じ Tempo インスタンスまたはテナントの HTTP(S) ベース URL も設定します。Worker の `GPUSTACK_TRACE_OTLP_ENDPOINT` は削除します。Worker が認証付き Server API を経由してトレースを転送し、リクエストが一覧に表示されます。
-- **エクスポートのみの場合**、Server の `GPUSTACK_TRACE_QUERY_URL` と `GPUSTACK_TRACE_INGEST_URL` は未設定にします。各 Worker に `GPUSTACK_TRACE_OTLP_ENDPOINT=<worker-reachable-host>:<port>` を設定します。直接エクスポートしたリクエストは一覧に表示されません。
+外部レシーバーに切り替えるには、まず `GPUSTACK_TRACE_OTLP_ENDPOINT=<server-reachable-host>:<port>` を設定し、`GPUSTACK_TRACE_INGEST_URL` を未設定のままにして、サーバーコンテナーを再作成します。次に、`-e GPUSTACK_TRACE_OTLP_ENDPOINT=<worker-reachable-host>:<port>` を指定して各ワーカーコンテナーを再作成します。ワーカーの識別情報を維持するため、既存のワーカー名とデータボリュームをそのまま使用してください。
 
 アップグレード後に既存のモデルインスタンスを再起動し、インスタンス専用のトレース認証情報を取得してください。
 

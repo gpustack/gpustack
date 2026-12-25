@@ -24,9 +24,7 @@ By default, the new Tempo Pod uses an `emptyDir` and starts with empty trace sto
 
 ## Upgrade the Release
 
-When trace queries are enabled, Higress sends spans to the GPUStack trace receiver over mTLS. The receiver uses `tracing.receiverTLSSecretName`. Keep `tracing.tempo.queryTLSSecretName` for the connection between GPUStack and built-in Tempo.
-
-For GitOps or offline rendering, provision a stable receiver Secret before upgrading. With built-in Tempo, provide both Secrets. Otherwise repeated renders can generate new CAs. In the receiver Secret, copy `client.crt` and `client.key` to `tls.crt` and `tls.key` for Higress. See [Configure Helm](../user-guide/observability.md#configure-helm) for certificate names and required keys. Restart the Server Pods after rotating receiver credentials.
+If you set `tracing.tempo.queryTLSSecretName` for built-in Tempo, update that Secret before upgrading. Set `tls.crt` and `tls.key` to the same values as `client.crt` and `client.key`, respectively. The bundled Higress uses these aliases to authenticate to Tempo.
 
 Always pin the target version with `--version <chart-version>` so the upgrade lands on a known, reproducible release (the chart version matches the GPUStack release, e.g. `2.2.0`), and reuse the values you supplied at install time by passing the same `-f values.yaml` (and/or `--set`) flags you used originally, or `--reuse-values` to keep the previously applied values. The release name depends on the documentation you followed at install time — older instructions used `gpustack`, current ones use `gpustack-server` — so the snippet below derives it from the `meta.helm.sh/release-name` annotations on the namespace's StatefulSets (worker-only releases registered through GPUStack clusters own no StatefulSet and are excluded by the pattern) and only runs the upgrade when exactly one matching release is found:
 
