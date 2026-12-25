@@ -352,101 +352,102 @@ class Server:
             gather_timeout=_SERVER_TASK_CANCEL_TIMEOUT_SECONDS,
         )
         self._write_server_pid_file()
-
-        self._run_migrations()
-        await self._prepare_data()
-
-        # Migrations and data preparation can take longer than the heartbeat
-        # grace on a large database. Refresh the window once they are done so a
-        # standby node, which never runs the leader tasks below, still gets the
-        # full grace period before stored heartbeats count as silence.
-        mark_observation_start()
-
-        self._validate_configured_model_catalog()
-        # Validate the PD-mode catalog here rather than on first lookup: a
-        # mode name or engine set that disagrees with the schema would
-        # otherwise surface as a table miss at deploy time, injecting
-        # nothing and coming up looking healthy.
-        load_pd_modes()
-
-        # it's safe to determine server_role after migration
-        if self._config.server_role() == Config.ServerRole.BOTH:
-            self._after_healthy_sub_processes.append(self._worker_process)
-
-        self._enqueue_operator_process()
-
-        # Create FastAPI app. Plugin ``__init__(app, cfg)`` runs here and
-        # may attach a distributed-mode coordinator to the plugin instance.
-        app = create_app(self._config)
-        app.state.drain_gateway_metrics = self._drain_gateway_metrics
-        self._app = app
-
-        # Initialize coordinator from plugin instances (LocalCoordinator if
-        # none supplied). Must run before the event bus goes online so any
-        # early publishes are routed correctly.
-        await self._init_coordinator(app)
-
-        # Preload change-detection cache after the coordinator is up.
-        # Required in distributed mode so the first cross-instance event
-        # on each topic carries accurate ``changed_fields``.
-        await self._preload_change_detector_cache()
-
-        self._start_sub_processes()
-
-        # Start Leader-Only tasks (includes scheduler and controllers)
-        # In single-node mode, they start immediately.
-        # In distributed mode, they start only when this node becomes leader.
-        await self._start_leader_only_tasks()
-
-        # These tasks can run on all instances
-        self._start_benchmark_monitoring_archiver()
-        self._start_worker_status_flusher()
-        self._start_gateway_metrics_flusher()
-        self._start_metrics_exporter()
-        self._start_query_count_logger()
-        self._start_default_registry_checker()
-        self._start_proxy_servers(app)
-        self._start_extension_plugins(app)
-        self._start_gpustack_operator_subscription()
-
-        serving_host = (
-            "127.0.0.1"
-            if self._config.gateway_mode == GatewayModeEnum.embedded
-            else "0.0.0.0"
-        )
-
-        config = uvicorn.Config(
-            app,
-            host=serving_host,
-            port=self._config.get_api_port(),
-            access_log=False,
-            log_level="error",
-            log_config=uvicorn_log_config(),
-            backlog=envs.SERVER_UVICORN_BACKLOG,
-            timeout_graceful_shutdown=_UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
-        )
-
-        setup_logging()
-        logger.info(f"Gateway mode: {self._config.gateway_mode.value}.")
-        serving_api_message = f"Serving GPUStack API on {config.host}:{config.port}."
-        if self._config.gateway_mode == GatewayModeEnum.embedded:
-            logger.debug(serving_api_message)
-            logger.info(
-                f"GPUStack Server will serve on 0.0.0.0:{self._config.get_gateway_port()}."
-            )
-            if self._config.get_tls_secret_name() is not None:
-                logger.info(
-                    f"GPUStack Server will serve TLS on 0.0.0.0:{self._config.tls_port}."
-                )
-        else:
-            logger.info(serving_api_message)
-
-        server = create_managed_uvicorn_server(config)
-        self._uvicorn_server = server
-        self._uvicorn_serve_task = self._create_async_task(server.serve())
-        self._create_async_task(self._check_gateway_startup(server))
-
         try:
+            self._run_migrations()
+            await self._prepare_data()
+
+            # Migrations and data preparation can take longer than the heartbeat
+            # grace on a large database. Refresh the window once they are done so a
+            # standby node, which never runs the leader tasks below, still gets the
+            # full grace period before stored heartbeats count as silence.
+            mark_observation_start()
+
+            self._validate_configured_model_catalog()
+            # Validate the PD-mode catalog here rather than on first lookup: a
+            # mode name or engine set that disagrees with the schema would
+            # otherwise surface as a table miss at deploy time, injecting
+            # nothing and coming up looking healthy.
+            load_pd_modes()
+
+            # it's safe to determine server_role after migration
+            if self._config.server_role() == Config.ServerRole.BOTH:
+                self._after_healthy_sub_processes.append(self._worker_process)
+
+            self._enqueue_operator_process()
+
+            # Create FastAPI app. Plugin ``__init__(app, cfg)`` runs here and
+            # may attach a distributed-mode coordinator to the plugin instance.
+            app = create_app(self._config)
+            app.state.drain_gateway_metrics = self._drain_gateway_metrics
+            self._app = app
+
+            # Initialize coordinator from plugin instances (LocalCoordinator if
+            # none supplied). Must run before the event bus goes online so any
+            # early publishes are routed correctly.
+            await self._init_coordinator(app)
+
+            # Preload change-detection cache after the coordinator is up.
+            # Required in distributed mode so the first cross-instance event
+            # on each topic carries accurate ``changed_fields``.
+            await self._preload_change_detector_cache()
+
+            self._start_sub_processes()
+
+            # Start Leader-Only tasks (includes scheduler and controllers)
+            # In single-node mode, they start immediately.
+            # In distributed mode, they start only when this node becomes leader.
+            await self._start_leader_only_tasks()
+
+            # These tasks can run on all instances
+            self._start_benchmark_monitoring_archiver()
+            self._start_worker_status_flusher()
+            self._start_gateway_metrics_flusher()
+            self._start_metrics_exporter()
+            self._start_query_count_logger()
+            self._start_default_registry_checker()
+            self._start_proxy_servers(app)
+            self._start_extension_plugins(app)
+            self._start_gpustack_operator_subscription()
+
+            serving_host = (
+                "127.0.0.1"
+                if self._config.gateway_mode == GatewayModeEnum.embedded
+                else "0.0.0.0"
+            )
+
+            config = uvicorn.Config(
+                app,
+                host=serving_host,
+                port=self._config.get_api_port(),
+                access_log=False,
+                log_level="error",
+                log_config=uvicorn_log_config(),
+                backlog=envs.SERVER_UVICORN_BACKLOG,
+                timeout_graceful_shutdown=_UVICORN_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+            )
+
+            setup_logging()
+            logger.info(f"Gateway mode: {self._config.gateway_mode.value}.")
+            serving_api_message = (
+                f"Serving GPUStack API on {config.host}:{config.port}."
+            )
+            if self._config.gateway_mode == GatewayModeEnum.embedded:
+                logger.debug(serving_api_message)
+                logger.info(
+                    f"GPUStack Server will serve on 0.0.0.0:{self._config.get_gateway_port()}."
+                )
+                if self._config.get_tls_secret_name() is not None:
+                    logger.info(
+                        f"GPUStack Server will serve TLS on 0.0.0.0:{self._config.tls_port}."
+                    )
+            else:
+                logger.info(serving_api_message)
+
+            server = create_managed_uvicorn_server(config)
+            self._uvicorn_server = server
+            self._uvicorn_serve_task = self._create_async_task(server.serve())
+            self._create_async_task(self._check_gateway_startup(server))
+
             await asyncio.gather(*self._async_tasks)
         finally:
             self._remove_server_pid_file()

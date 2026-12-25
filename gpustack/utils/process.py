@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import logging
 import os
 import signal
+import sys
 import threading
 from multiprocessing.process import BaseProcess
 from typing import Awaitable, Callable, Iterator, Optional
@@ -40,7 +41,7 @@ def create_managed_uvicorn_server(config: uvicorn.Config) -> uvicorn.Server:
     preserving ``uvicorn.Server`` patch points used in tests.
     """
     server = uvicorn.Server(config)
-    if isinstance(server, _UVICORN_SERVER_CLS):
+    if type(server) is _UVICORN_SERVER_CLS:
         server.capture_signals = _noop_capture_signals
     return server
 
@@ -88,6 +89,27 @@ def add_signal_handlers_in_loop(
         loop.add_signal_handler(sig, _schedule_shutdown, sig)
 
 
+def _log_task_shutdown_errors(done) -> None:
+    for task in done:
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                logger.warning(
+                    "Task %s failed during shutdown: %r",
+                    task.get_name(),
+                    exc,
+                )
+
+
+def _flush_stdio_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                stream.flush()
+            except Exception:
+                pass
+
+
 async def shutdown_event_loop(
     sig=None,
     loop=None,
@@ -115,9 +137,7 @@ async def shutdown_event_loop(
 
         if tasks:
             done, pending = await asyncio.wait(tasks, timeout=gather_timeout)
-            for task in done:
-                if not task.cancelled():
-                    task.exception()
+            _log_task_shutdown_errors(done)
             if pending:
                 logger.warning(
                     "Timed out after %.1fs waiting for %d task(s) to cancel "
@@ -130,6 +150,7 @@ async def shutdown_event_loop(
 
     if graceful_exit:
         terminate_child_processes(os.getpid())
+        _flush_stdio_streams()
         os._exit(0)
     else:
         handle_termination_signal(sig=sig)

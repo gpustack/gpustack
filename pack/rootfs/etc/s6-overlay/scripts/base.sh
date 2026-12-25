@@ -65,9 +65,11 @@ function runGatewayWithDrain() {
     shift
     local child_pid=""
     local stopping=0
+    local signaled=0
 
     # shellcheck disable=SC2317,SC2329
     _on_gateway_signal() {
+        signaled=1
         if [ "$stopping" -eq 1 ]; then
             return 0
         fi
@@ -87,11 +89,13 @@ function runGatewayWithDrain() {
     fi
 
     local exit_status=0
-    # `wait` returns >128 when interrupted by a trapped signal; keep waiting
-    # until pilot-agent exits so s6-rc waits for the full termination drain.
+    # `wait` returns >128 when interrupted by a trapped signal; retry whenever
+    # the trap ran so we collect pilot-agent's actual exit status even if it
+    # exited before `wait` returned.
     while true; do
+        signaled=0
         wait "$child_pid" && exit_status=0 || exit_status=$?
-        if ! kill -0 "$child_pid" 2>/dev/null; then
+        if [ "$signaled" -eq 0 ] || [ "$exit_status" -le 128 ]; then
             break
         fi
     done

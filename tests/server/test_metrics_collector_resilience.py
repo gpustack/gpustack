@@ -376,6 +376,7 @@ async def test_shutdown_event_loop_bounds_uncancellable_task_and_graceful_exit(
     exit with status 0 instead of re-raising SIGTERM."""
     ready = asyncio.Event()
     release = asyncio.Event()
+    failing_ready = asyncio.Event()
 
     async def _stubborn():
         ready.set()
@@ -384,6 +385,13 @@ async def test_shutdown_event_loop_bounds_uncancellable_task_and_graceful_exit(
                 await release.wait()
             except asyncio.CancelledError:
                 pass
+
+    async def _failing_on_cancel():
+        failing_ready.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError("cleanup boom")
 
     child_term = []
     exit_codes = []
@@ -413,7 +421,8 @@ async def test_shutdown_event_loop_bounds_uncancellable_task_and_graceful_exit(
 
     original_set = process_utils.threading_stop_event.is_set()
     stubborn = asyncio.create_task(_stubborn())
-    await ready.wait()
+    failing = asyncio.create_task(_failing_on_cancel(), name="failing-cleanup")
+    await asyncio.gather(ready.wait(), failing_ready.wait())
     try:
         with caplog.at_level(logging.WARNING, logger=process_utils.__name__):
             await process_utils.shutdown_event_loop(
@@ -424,18 +433,23 @@ async def test_shutdown_event_loop_bounds_uncancellable_task_and_graceful_exit(
             )
     finally:
         release.set()
-        await asyncio.gather(stubborn, return_exceptions=True)
+        await asyncio.gather(stubborn, failing, return_exceptions=True)
         if not original_set:
             process_utils.threading_stop_event.clear()
 
+    assert (
+        "Task failing-cleanup failed during shutdown: RuntimeError('cleanup boom')"
+        in caplog.text
+    )
     assert "Timed out after 0.1s waiting for 1 task(s) to cancel" in caplog.text
     assert len(child_term) == 1
     assert exit_codes == [0]
 
 
-def test_create_managed_uvicorn_server_disables_capture_signals():
+def test_create_managed_uvicorn_server_disables_capture_signals(monkeypatch):
     """create_managed_uvicorn_server leaves signal handling exclusively to
-    add_signal_handlers_in_loop so uvicorn never overrides or re-raises SIGTERM."""
+    add_signal_handlers_in_loop so uvicorn never overrides or re-raises SIGTERM,
+    without rewriting custom uvicorn.Server subclasses."""
     from gpustack.worker import worker as worker_module
 
     assert (
@@ -445,3 +459,11 @@ def test_create_managed_uvicorn_server_disables_capture_signals():
     srv = process_utils.create_managed_uvicorn_server(uvicorn.Config(FastAPI()))
     with srv.capture_signals():
         assert srv._captured_signals == []
+
+    class _CustomServer(uvicorn.Server):
+        pass
+
+    monkeypatch.setattr(process_utils.uvicorn, "Server", _CustomServer)
+    custom = process_utils.create_managed_uvicorn_server(uvicorn.Config(FastAPI()))
+    assert isinstance(custom, _CustomServer)
+    assert custom.capture_signals != process_utils._noop_capture_signals

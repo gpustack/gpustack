@@ -226,7 +226,10 @@ def test_drain_gateway_listeners_posts_graceful_then_stop(tmp_path):
 
 
 @_UNIX_ONLY
-def test_run_gateway_with_drain_drains_then_forwards_term_and_waits(tmp_path):
+@pytest.mark.parametrize("drain_delay", [0.2, 0.0])
+def test_run_gateway_with_drain_drains_then_forwards_term_and_waits(
+    tmp_path, drain_delay
+):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     events_file = tmp_path / "events.log"
@@ -240,10 +243,11 @@ def test_run_gateway_with_drain_drains_then_forwards_term_and_waits(tmp_path):
     )
     curl_stub.chmod(curl_stub.stat().st_mode | stat.S_IXUSR)
 
+    delay_cmd = f"sleep {drain_delay}; " if drain_delay > 0 else ""
     pilot_stub = bin_dir / "fake-pilot-agent"
     pilot_stub.write_text(
         "#!/bin/bash\n"
-        f"trap 'echo pilot:term >> \"{events_file}\"; sleep 0.2; "
+        f"trap 'echo pilot:term >> \"{events_file}\"; {delay_cmd}"
         f"echo pilot:exit >> \"{events_file}\"; exit 0' TERM\n"
         f"touch '{ready_file}'\n"
         "while true; do sleep 0.05; done\n",
@@ -303,6 +307,8 @@ def test_stop_gpustack_server_signals_and_waits_for_exit(tmp_path):
             "-c",
             f"trap 'touch \"{term_file}\"; sleep 0.1; exit 0' TERM; "
             f"touch '{ready_file}'; while true; do sleep 0.05; done",
+            "gpustack",
+            "start",
         ]
     )
     try:
@@ -326,12 +332,7 @@ def test_stop_gpustack_server_signals_and_waits_for_exit(tmp_path):
         )
         assert result.returncode == 0, result.stderr
         assert child.wait(timeout=3) == 0
-        # On Linux /proc/<pid>/cmdline filters out non-gpustack commands; on
-        # macOS (no /proc) the child receives SIGTERM directly.
-        if Path(f"/proc/{os.getpid()}/cmdline").is_file():
-            assert "unexpected command line" in result.stderr
-        else:
-            assert term_file.exists()
+        assert term_file.exists()
     finally:
         if child.poll() is None:
             child.kill()
@@ -348,6 +349,58 @@ def test_stop_gpustack_server_signals_and_waits_for_exit(tmp_path):
         check=False,
     )
     assert noop.returncode == 0
+
+
+@_UNIX_ONLY
+@pytest.mark.skipif(
+    not Path(f"/proc/{os.getpid()}/cmdline").is_file(),
+    reason="/proc/<pid>/cmdline guard only applies on Linux",
+)
+@pytest.mark.parametrize(
+    "argv_suffix",
+    [
+        ["other", "proc"],
+        ["gpustack", "serve-usage"],
+    ],
+)
+def test_stop_gpustack_server_skips_unexpected_cmdline(tmp_path, argv_suffix):
+    ready_file = tmp_path / "ready"
+    pid_file = tmp_path / "server.pid"
+
+    child = subprocess.Popen(
+        [
+            "bash",
+            "-c",
+            f"touch '{ready_file}'; while true; do sleep 0.05; done",
+            *argv_suffix,
+        ]
+    )
+    try:
+        for _ in range(100):
+            if ready_file.exists():
+                break
+            subprocess.run(["sleep", "0.05"], check=False)
+        assert ready_file.exists()
+        pid_file.write_text(f"{child.pid}\n", encoding="utf-8")
+        env = {**os.environ, "GPUSTACK_RUN_DIR": str(tmp_path / "run")}
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'source "{BASE_SH}" && stopGPUStackServer "{pid_file}" 1',
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 0
+        assert "unexpected command line" in result.stderr
+        assert child.poll() is None
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
 
 
 @_UNIX_ONLY
