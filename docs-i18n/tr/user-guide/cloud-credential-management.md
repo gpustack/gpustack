@@ -8,7 +8,7 @@ GPUStack, bulut kimlik bilgisi yönetimini destekleyerek harici bulut sağlayıc
 
 ## Desteklenen Sağlayıcılar { #supported-providers }
 
-`DigitalOcean` ve `SHUIHUA FUTURE` desteklenmektedir.
+`DigitalOcean`, `SHUIHUA FUTURE` ve `Fluence` desteklenmektedir.
 
 ## Bulut Kimlik Bilgisi Oluşturun { #create-cloud-credential }
 
@@ -17,9 +17,10 @@ GPUStack, bulut kimlik bilgisi yönetimini destekleyerek harici bulut sağlayıc
 3. Aşağıdaki bilgileri girin:
 
    - `Name`: Benzersiz kimlik bilgisi adı.
-   - Her ikisinin de ihtiyaç duyduğu tek kimlik bilgisi alanı olan sağlayıcının sırrı:
+   - Her birinin ihtiyaç duyduğu tek kimlik bilgisi alanı olan sağlayıcının sırrı:
      - `DigitalOcean` — `Access Token`, DigitalOcean `Applications & API` sayfasında oluşturulan API belirteci. Belirteç kapsamı `Full Access` olmalıdır.
      - `SHUIHUA FUTURE` — `API Key`, [Shuihua konsolunda](https://hub.do.top/cn/signin) oluşturuldu ve önüne `amp_live_` eklendi.
+     - `Fluence` - `gpu:read` ve `gpu:write` kapsamlarına sahip `API Key`.
    - `Description`: Bulut kimlik bilgileri için ek bilgiler.
 
 4. `Save` düğmesine tıklayın.

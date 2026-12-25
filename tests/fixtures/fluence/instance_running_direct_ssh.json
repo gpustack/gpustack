@@ -1,0 +1,29 @@
+{
+  "id": "0b6c4f4e-2f0a-4d0e-9c7e-6f3b1c1d2a10",
+  "name": "pool-3-abc",
+  "createdVia": "v3",
+  "status": "running",
+  "statusDetail": "ready",
+  "isTerminal": false,
+  "workload": "vm",
+  "labels": {
+    "cluster_id": "3",
+    "worker_id": "17"
+  },
+  "connection": {
+    "kind": "ssh",
+    "host": "203.0.113.10",
+    "port": 22,
+    "user": "ubuntu",
+    "sshCommand": "ssh ubuntu@203.0.113.10",
+    "ports": []
+  },
+  "failure": null,
+  "vm": {
+    "osImage": "ubuntu-24.04-cuda12.8-docker",
+    "sshKey": "ssh-ed25519 AAAA",
+    "ports": [],
+    "startupScript": true
+  },
+  "createdAt": "2026-12-17T10:00:00Z"
+}

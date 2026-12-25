@@ -1,0 +1,110 @@
+{
+  "id": "86528561-3d38-521e-b294-66a01c706acb",
+  "offerKind": "provider_sku",
+  "workload": "vm",
+  "rentalType": "on_demand",
+  "preemption": null,
+  "hostTier": "unknown",
+  "provider": "fluence",
+  "region": {
+    "provider": "fluence",
+    "label": "IN-1",
+    "country": "IN"
+  },
+  "area": null,
+  "dataCenter": null,
+  "origin": {
+    "provider": "fluence",
+    "regionLabel": "IN-1",
+    "dataCenter": null,
+    "upstream": null
+  },
+  "certifications": [
+    {
+      "name": "tier_3_data_center",
+      "scope": "data_center"
+    }
+  ],
+  "hardware": {
+    "gpu": {
+      "vendor": "nvidia",
+      "model": "l4",
+      "vramGib": 24,
+      "interface": "pcie",
+      "count": 1,
+      "displayName": "L4",
+      "computeCapability": "8.9"
+    },
+    "vcpu": 28,
+    "memoryGib": 115,
+    "storage": {
+      "localGib": 186,
+      "kind": "unknown",
+      "included": true
+    },
+    "cpuArchitecture": "unknown"
+  },
+  "topology": {
+    "nvlink": false,
+    "interconnect": null,
+    "nodes": 1
+  },
+  "price": {
+    "currency": "USD",
+    "unit": "instance",
+    "perHour": "0.6178",
+    "gpuHour": "0.6178",
+    "stepSeconds": 60,
+    "perStep": "0.010296",
+    "minimumPeriodSeconds": 1200,
+    "minimumCharge": "0.2060",
+    "components": [
+      {
+        "kind": "gpu",
+        "perHour": "0.6178"
+      }
+    ]
+  },
+  "priceRaise": null,
+  "provisioning": {
+    "typicalSeconds": 59,
+    "upperSeconds": 120,
+    "basis": "measured"
+  },
+  "reliability": {
+    "launchSuccessRate": 0.5,
+    "basis": "measured"
+  },
+  "available": 1,
+  "availability": {
+    "status": "available",
+    "capacity": 1,
+    "capacityKind": "estimate",
+    "observedAt": "2026-12-17T10:45:20.611102Z",
+    "lastOutOfStockAt": null
+  },
+  "osImages": [
+    "ubuntu-22.04-cuda13.0-docker"
+  ],
+  "capabilities": {
+    "reboot": null,
+    "logs": false,
+    "events": true,
+    "update": false,
+    "portProtocols": [
+      "tcp",
+      "http"
+    ],
+    "privateRegistry": false,
+    "environment": false,
+    "portRequired": false,
+    "machinePorts": "all",
+    "udpReplies": null,
+    "ports": false,
+    "startupScript": false,
+    "startupScriptMaxBytes": null,
+    "volumes": 10,
+    "disk": null
+  },
+  "groupKey": "vm:nvidia:l4:24:pcie:1"
+}

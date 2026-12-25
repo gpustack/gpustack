@@ -4,7 +4,7 @@ GPUStack はクラウド認証情報を管理し、外部クラウドプロバ�
 
 ## 対応プロバイダー { #supported-providers }
 
-`DigitalOcean` と `SHUIHUA FUTURE` に対応しています。
+`DigitalOcean`、`SHUIHUA FUTURE`、`Fluence` に対応しています。
 
 ## クラウド認証情報の作成 { #create-cloud-credential }
 
@@ -13,9 +13,10 @@ GPUStack はクラウド認証情報を管理し、外部クラウドプロバ�
 3. 次の情報を入力します。
 
    - `Name`：一意の認証情報名。
-   - プロバイダーのシークレット。どちらのプロバイダーでも、必要な認証情報フィールドはこれだけです。
+   - プロバイダーのシークレット。どのプロバイダーでも、必要な認証情報フィールドはこれだけです。
      - `DigitalOcean` — `Access Token`：DigitalOcean の `Applications & API` ページで生成した API トークン。トークンのスコープは `Full Access` にする必要があります。
      - `SHUIHUA FUTURE` — `API Key`：[Shuihua コンソール](https://hub.do.top/cn/signin)で作成する、`amp_live_` で始まるキー。
+     - `Fluence` - `API Key`：`gpu:read` と `gpu:write` のスコープを持つキー。
    - `Description`：クラウド認証情報の補足説明。
 
 4. `Save` ボタンをクリックします。

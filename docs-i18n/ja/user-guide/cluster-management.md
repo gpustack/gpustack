@@ -262,6 +262,17 @@ kubectl patch <kind>/<name> -n gpustack-default \
 
 Shuihua インスタンスは NAT 配下にあり、ポート 22 と 80 だけがマッピングされています。そのため、クラスターはデフォルトで `tunnel` プロキシモードを使用し、ワーカーはサーバーの WebSocket トンネルを通じて推論を提供します。表示される IP はインスタンスのプライベートアドレスです。実際にアクセスできる接続先は、ワーカーの `View SSH Access` で確認してください。手順全体は [Shuihua を使用した GPU クラスターの追加](../tutorials/adding-gpucluster-using-shuihua.md)を参照してください。
 
+### Fluence クラスターの作成 { #creating-fluence-cluster }
+
+1. `Basic Configuration` ステップでは、`Name` は必須、`Description` は任意です。Fluence API との通信に使用するクラウド認証情報を作成または選択します。Fluence にはリージョンがなく、場所はオファーに含まれているため、選択は不要です。新しく作成するインスタンスからアクセス可能な `GPUStack Server URL` も設定する必要があります。
+2. `Next` をクリックします。
+3. 1 つ以上の `Worker Pools` を追加します。プールごとに `Name`、`Instance Type`、`OS Image`、`Replicas`、`Batch Size`、`Labels` を指定できます。`Instance Type` は公開カタログにある Fluence のオファー ID です。ボリュームはまだサポートされていません。
+4. ワーカープールの設定後に `Save` をクリックします。
+
+クラスター作成後も、DigitalOcean クラスターと同じ方法でワーカープールを追加できます。
+
+クラスターはデフォルトで `tunnel` プロキシモードを使用します。手順全体は [Fluence を使用した GPU クラスターの追加](../tutorials/adding-gpucluster-using-fluence.md)を参照してください。
+
 ### ワーカープールの操作 { #operating-worker-pools }
 
 クラウドプロバイダーのクラスターでは、`Clusters` ページでワーカープールを管理できます。

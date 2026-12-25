@@ -491,6 +491,21 @@ def apply_shuihua_defaults(
         input.worker_config.proxy_mode = fallback
 
 
+def apply_fluence_defaults(
+    input: Union[ClusterCreate, ClusterUpdate], existing: Optional[Cluster] = None
+):
+    """
+    Default the Fluence settings the caller left empty.
+
+    The only one is ``proxy_mode``, defaulted to tunnel like
+    :func:`apply_shuihua_defaults` does: a Fluence VM's host and ports are only
+    known once it runs, so the server cannot assume the gateway reaches the
+    worker directly. Tunnel works whether or not it can, and an explicit choice
+    is left alone.
+    """
+    apply_shuihua_defaults(input, existing)
+
+
 def _post_update_worker_config(
     input: Union[ClusterCreate, ClusterUpdate],
     existing: Optional[Cluster] = None,
@@ -667,6 +682,8 @@ def create_update_check(
     if provider == ClusterProvider.Shuihua:
         apply_shuihua_defaults(input, existing)
         check_shuihua_requirements(input, existing)
+    if provider == ClusterProvider.Fluence:
+        apply_fluence_defaults(input, existing)
     # The Kubernetes data-dir volume mount is checked by
     # ``enforce_data_dir_mounts``, after it has normalized the value — see the
     # note there on why it can't be validated off the request body.
@@ -946,6 +963,8 @@ async def create_cluster(
         target_state = ClusterStateEnum.PENDING
         state_message = "No workers have been provisioned for this cluster yet."
     pools = input.worker_pools or []
+    for pool in pools:
+        _reject_unsupported_pool_volumes(input.provider, pool.cloud_options)
     to_create_cluster = Cluster.model_validate(
         {
             **input.model_dump(exclude={"worker_pools"}),
@@ -1210,6 +1229,20 @@ async def set_default_cluster(session: SessionDep, ctx: TenantContextDep, id: in
         )
 
 
+def _reject_unsupported_pool_volumes(
+    provider: ClusterProvider, cloud_options: Optional[CloudOptions]
+) -> None:
+    """Refuse volumes on a provider that cannot attach them, at the request.
+
+    Fluence only finds out after it has rented the VM, which would leave a
+    running, billed machine behind a worker in ERROR.
+    """
+    if provider == ClusterProvider.Fluence and cloud_options and cloud_options.volumes:
+        raise InvalidException(
+            message="Fluence worker pools do not support volumes yet; remove them from the pool"
+        )
+
+
 @router.post("/{id}/worker-pools", response_model=WorkerPoolPublic)
 async def create_worker_pool(
     session: SessionDep, ctx: TenantContextDep, id: int, input: WorkerPoolCreate
@@ -1222,6 +1255,7 @@ async def create_worker_pool(
         raise InvalidException(
             message=f"Cannot create worker pool for cluster {cluster.name}(id: {id}) with provider {cluster.provider}"
         )
+    _reject_unsupported_pool_volumes(cluster.provider, input.cloud_options)
     try:
         cloud_options = input.cloud_options or CloudOptions()
         worker_pool = WorkerPool.model_validate(

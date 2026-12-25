@@ -266,6 +266,17 @@ Küme oluşturulduktan sonra DigitalOcean kümesinde olduğu gibi ek çalışan 
 
 Shuihua örnekleri, yalnızca 22 ve 80 numaralı bağlantı noktalarının eşlendiği NAT'ın arkasında yer alır; bu nedenle küme, varsayılan olarak `tunnel` proxy modunu kullanır ve çalışanları, sunucunun WebSocket tüneli aracılığıyla çıkarım sunar. Listelenen IP'leri, örneğin özel adresidir; Gerçekten ulaşılabilir olan uç noktayı elde etmek için çalışan üzerinde `View SSH Access` kullanın. Tam açıklama için [Shuihua Kullanarak GPU Kümesi Ekleme](../tutorials/adding-gpucluster-using-shuihua.md) konusuna bakın.
 
+### Fluence Kümesi Oluşturma { #creating-fluence-cluster }
+
+1. `Basic Configuration` adımında `Name` alanı zorunludur, `Description` ise isteğe bağlıdır. Fluence API ile iletişim kurmak için bir bulut kimlik bilgisi oluşturun veya seçin. Konum teklifle birlikte geldiği için Fluence'ta seçilecek bölge yoktur. Ayrıca yeni oluşturulan örneklerden erişilebilecek `GPUStack Server URL` değerini de yapılandırmanız gerekir.
+2. `Next` düğmesine tıklayın.
+3. Bir veya daha fazla `Worker Pools` ekleyin. Her havuz için `Name`, `Instance Type`, `OS Image`, `Replicas`, `Batch Size` ve `Labels` belirtilebilir. `Instance Type`, herkese açık kataloğundaki bir Fluence teklif kimliğidir. Birimler henüz desteklenmiyor.
+4. Çalışan havuzları yapılandırıldıktan sonra `Save` düğmesine tıklayın.
+
+Küme oluşturulduktan sonra ek çalışan havuzları, DigitalOcean kümesiyle aynı şekilde eklenebilir.
+
+Küme varsayılan olarak `tunnel` proxy modunu kullanır. Tam açıklama için [Fluence Kullanarak GPU Kümesi Ekleme](../tutorials/adding-gpucluster-using-fluence.md) konusuna bakın.
+
 ### Çalışan Havuzlarının İşletilmesi { #operating-worker-pools }
 
 Bulut sağlayıcı kümeleri için çalışan havuzlarını `Clusters` sayfasından yönetebilirsiniz:

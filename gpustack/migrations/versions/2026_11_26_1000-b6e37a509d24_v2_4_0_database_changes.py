@@ -114,6 +114,9 @@ Bundles the pre-release schema changes for v2.4.0:
     deployment it targets again.
 12. Nullable scheduler validation preference on models and the placement
     decision on instances. Role preferences live in the roles JSON.
+13. The ``Fluence`` value of the ``clusterprovider`` enum, so cloud
+    credentials, clusters and workers can be created against the Fluence GPU
+    cloud API.
 
 13. ``revoked_sessions``: server-side denylist of session identifiers recorded
     on logout until their expiration time.
@@ -124,7 +127,7 @@ Create Date: 2026-11-26 10:00:00.000000
 
 """
 
-from typing import Sequence, Union
+from typing import Optional, Sequence, Union
 import logging
 
 from alembic import op
@@ -140,6 +143,7 @@ from gpustack.migrations.utils import (
     table_exists,
 )
 from gpustack.schemas.stmt import worker_after_drop_view_stmt_postgres
+import gpustack.utils.sql_enum as sql_enum
 
 revision: str = 'b6e37a509d24'
 down_revision: Union[str, None] = 'f8c4a291bd65'
@@ -215,6 +219,20 @@ _RUNNER_LEGACY_COLUMNS = (
     ('bundles', 'router_entrypoints', _JSON),
 )
 _ROUTER_NULLABLE_STRING_COLUMNS = ('variant',)
+
+# The cluster provider enum as the revision before this one left it. Only its
+# name matters to ``add_enum_values``; the labels are what the downgrade
+# narrows the type back to.
+_CLUSTER_PROVIDER_TYPE = 'clusterprovider'
+_CLUSTER_PROVIDER_LABELS_BEFORE = ('Docker', 'Kubernetes', 'DigitalOcean', 'Shuihua')
+_CLUSTER_PROVIDER_ADDED = 'Fluence'
+# Every table carrying the enum. PostgreSQL alters the shared type once and
+# ignores this; MySQL inlines the enum per column, so each one is rewritten.
+_CLUSTER_PROVIDER_TABLE_COLUMNS = {
+    'cloud_credentials': 'provider',
+    'clusters': 'provider',
+    'workers': 'provider',
+}
 
 # Rows are carried over in batches, so a large table does not have to be
 # read into memory at once.
@@ -453,6 +471,7 @@ def upgrade() -> None:
         )
 
     _upgrade_revoked_sessions()
+    _upgrade_fluence_cluster_provider()
 
 
 def _upgrade_request_priority_classes_on_callers() -> None:
@@ -696,6 +715,7 @@ def _downgrade_request_priority_mode() -> None:
 
 
 def downgrade() -> None:
+    _downgrade_fluence_cluster_provider()
     _downgrade_revoked_sessions()
 
     if table_exists(CATALOG_MODEL_ENTRIES) and column_exists(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH):
@@ -1316,3 +1336,105 @@ def _downgrade_revoked_sessions() -> None:
             with op.batch_alter_table(table, schema=None) as batch_op:
                 batch_op.drop_index(index)
         op.drop_table(table)
+
+
+def _postgres_enum_has_label(conn, type_name: str, label: str) -> Optional[bool]:
+    """Whether the enum type carries the label; None when there is no such type."""
+    if not conn.execute(
+        sa.text("SELECT 1 FROM pg_type WHERE typname = :type_name"),
+        {"type_name": type_name},
+    ).first():
+        return None
+    return (
+        conn.execute(
+            sa.text(
+                "SELECT 1 FROM pg_enum e JOIN pg_type t ON e.enumtypid = t.oid "
+                "WHERE t.typname = :type_name AND e.enumlabel = :label"
+            ),
+            {"type_name": type_name, "label": label},
+        ).first()
+        is not None
+    )
+
+
+def _upgrade_fluence_cluster_provider() -> None:
+    conn = op.get_bind()
+    if conn.dialect.name not in ('postgresql', 'mysql'):
+        # Elsewhere the enum is a plain string column with nothing to extend.
+        return
+    if conn.dialect.name == 'postgresql':
+        # ADD VALUE errors on a label that is already there, which would make the
+        # step unrunnable a second time. Without the type there is nothing to add to.
+        if _postgres_enum_has_label(
+            conn, _CLUSTER_PROVIDER_TYPE, _CLUSTER_PROVIDER_ADDED
+        ) is not False:
+            return
+    sql_enum.add_enum_values(
+        _CLUSTER_PROVIDER_TABLE_COLUMNS,
+        sa.Enum(*_CLUSTER_PROVIDER_LABELS_BEFORE, name=_CLUSTER_PROVIDER_TYPE),
+        _CLUSTER_PROVIDER_ADDED,
+    )
+
+
+def _downgrade_fluence_cluster_provider() -> None:
+    conn = op.get_bind()
+    is_postgres = conn.dialect.name == 'postgresql'
+    if is_postgres and not _postgres_enum_has_label(
+        conn, _CLUSTER_PROVIDER_TYPE, _CLUSTER_PROVIDER_ADDED
+    ):
+        return
+
+    # Move the data off Fluence first. This is the load-bearing half: the older
+    # code's ClusterProvider has no Fluence member, so any row still carrying it
+    # raises LookupError on load, while an unused label left in the DB type
+    # would be harmless.
+    #
+    # The cloud instances behind these workers are NOT reclaimed: a migration
+    # cannot call the Fluence API, so the VMs leak and keep billing either way.
+    # Relabelling keeps the rows (and their external_id) around so they can
+    # still be found.
+    if table_exists('clusters'):
+        conn.execute(
+            sa.text(
+                "UPDATE clusters SET provider = 'Docker', credential_id = NULL "
+                "WHERE provider = 'Fluence'"
+            )
+        )
+    if table_exists('workers'):
+        conn.execute(
+            sa.text("UPDATE workers SET provider = 'Docker' WHERE provider = 'Fluence'")
+        )
+    # A cloud credential has no meaning under Docker, so these are deleted rather
+    # than relabelled. The UPDATE above cleared clusters.credential_id, the only
+    # FK pointing at them.
+    if table_exists('cloud_credentials'):
+        conn.execute(
+            sa.text("DELETE FROM cloud_credentials WHERE provider = 'Fluence'")
+        )
+
+    if is_postgres:
+        # Recreate the type and convert every column in one pass: a per-column
+        # recreate would fail its DROP TYPE while the other columns still use it.
+        labels = ", ".join(f"'{label}'" for label in _CLUSTER_PROVIDER_LABELS_BEFORE)
+        conn.execute(sa.text(f"CREATE TYPE {_CLUSTER_PROVIDER_TYPE}tmp AS ENUM ({labels})"))
+        for table, column in _CLUSTER_PROVIDER_TABLE_COLUMNS.items():
+            if table_exists(table):
+                conn.execute(
+                    sa.text(
+                        f"ALTER TABLE {table} ALTER COLUMN {column} TYPE "
+                        f"{_CLUSTER_PROVIDER_TYPE}tmp USING "
+                        f"{column}::text::{_CLUSTER_PROVIDER_TYPE}tmp"
+                    )
+                )
+        conn.execute(sa.text(f"DROP TYPE {_CLUSTER_PROVIDER_TYPE}"))
+        conn.execute(
+            sa.text(
+                f"ALTER TYPE {_CLUSTER_PROVIDER_TYPE}tmp RENAME TO {_CLUSTER_PROVIDER_TYPE}"
+            )
+        )
+    elif conn.dialect.name == 'mysql':
+        for table, column in _CLUSTER_PROVIDER_TABLE_COLUMNS.items():
+            if table_exists(table):
+                sql_enum.modify_mysql_table_column_enum(
+                    conn, table, column, [], [_CLUSTER_PROVIDER_ADDED]
+                )
