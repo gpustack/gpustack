@@ -18,6 +18,7 @@ from typing import Annotated, Callable, Dict, List, Optional, Tuple
 from fastapi import APIRouter, Depends, Form, Request, Response
 from gpustack.api.exceptions import (
     ConflictException,
+    ErrorResponse,
     InvalidException,
     UnauthorizedException,
     BadRequestException,
@@ -44,7 +45,7 @@ from gpustack.server.services import (
     sync_user_group_memberships,
 )
 from onelogin.saml2.auth import OneLogin_Saml2_Auth
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from lxml import etree
 from gpustack.utils.convert import safe_b64decode, inflate_data
 from urllib.parse import quote, urlencode, urlparse
@@ -977,7 +978,10 @@ async def saml_callback(request: Request, session: SessionDep):
 
 @saml_router.api_route("/saml/logout/callback", methods=["GET", "POST"])
 async def saml_logout_callback(request: Request):
-    await _revoke_session_cookie(request)
+    try:
+        await _revoke_session_cookie(request)
+    except Exception:
+        logger.exception("Failed to revoke session during SAML logout callback")
     try:
         _check_saml_slo_message_size(request.query_params)
         auth = await init_saml_auth(request)
@@ -1637,7 +1641,20 @@ def _delete_session_cookies(
 
 @router.post("/logout")
 async def logout(request: Request):
-    await _revoke_session_cookie(request)
+    try:
+        await _revoke_session_cookie(request)
+    except Exception:
+        logger.exception("Failed to revoke session on logout")
+        resp = JSONResponse(
+            status_code=500,
+            content=ErrorResponse(
+                code=500,
+                reason="InternalServerError",
+                message="Failed to terminate session",
+            ).model_dump(),
+        )
+        _delete_session_cookies(resp, request, include_oidc=True)
+        return resp
     config: Config = request.app.state.server_config
     external_logout_url = None
     if (

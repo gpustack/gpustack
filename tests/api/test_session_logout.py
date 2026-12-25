@@ -1,6 +1,7 @@
 """Tests for session logout invalidation, cookie refresh gating, and cleanup."""
 
 from datetime import datetime, timedelta, timezone
+import logging
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -563,3 +564,92 @@ async def test_upsert_revoked_session_rolls_back_on_retry_commit_failure():
         await _upsert_revoked_session(session, "fail-sid", now + timedelta(minutes=10))
 
     assert session.rollback.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_logout_clears_cookies_and_returns_500_on_revocation_failure(
+    monkeypatch, tmp_path, revoked_session_db, caplog
+):
+    app = _make_test_app(monkeypatch, tmp_path, revoked_session_db)
+    token = app.state.jwt_manager.create_jwt_token("admin", sid="logout-err-sid")
+    monkeypatch.setattr(
+        RevokedSessionService,
+        "revoke",
+        AsyncMock(side_effect=RuntimeError("database unavailable")),
+    )
+
+    with (
+        caplog.at_level(logging.ERROR, logger="gpustack.routes.auth"),
+        TestClient(app, base_url="https://localhost") as client,
+    ):
+        resp = client.post(
+            "/auth/logout",
+            headers={
+                "Cookie": (
+                    f"{SESSION_COOKIE_NAME}={token}; "
+                    f"{OIDC_ID_TOKEN_COOKIE_NAME}=id-tok; "
+                    f"{SSO_LOGIN_COOKIE_NAME}=true"
+                )
+            },
+        )
+
+    assert resp.status_code == 500
+    body = resp.json()
+    assert body["code"] == 500
+    assert body["reason"] == "InternalServerError"
+    set_cookies = resp.headers.get_list("set-cookie")
+    for name in (
+        SESSION_COOKIE_NAME,
+        OIDC_ID_TOKEN_COOKIE_NAME,
+        SSO_LOGIN_COOKIE_NAME,
+    ):
+        matching = [h for h in set_cookies if h.lstrip().startswith(f"{name}=")]
+        assert len(matching) == 1
+        assert "Max-Age=0" in matching[0]
+        assert "HttpOnly" in matching[0]
+        assert "SameSite=lax" in matching[0]
+        assert "Secure" in matching[0]
+    assert "Failed to revoke session on logout" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_saml_logout_callback_clears_cookies_and_redirects_on_revocation_failure(
+    monkeypatch, tmp_path, revoked_session_db, caplog, method
+):
+    app = _make_test_app(monkeypatch, tmp_path, revoked_session_db)
+    app.state.server_config.external_auth_type = "SAML"
+    saml_auth = MagicMock()
+    monkeypatch.setattr(auth_route, "init_saml_auth", AsyncMock(return_value=saml_auth))
+    monkeypatch.setattr(
+        RevokedSessionService,
+        "revoke",
+        AsyncMock(side_effect=RuntimeError("database unavailable")),
+    )
+    token = app.state.jwt_manager.create_jwt_token("admin", sid=f"saml-err-{method}")
+
+    with (
+        caplog.at_level(logging.ERROR, logger="gpustack.routes.auth"),
+        TestClient(app, base_url="https://localhost", follow_redirects=False) as client,
+    ):
+        resp = client.request(
+            method,
+            "/auth/saml/logout/callback",
+            headers={
+                "Cookie": (
+                    f"{SESSION_COOKIE_NAME}={token}; {SSO_LOGIN_COOKIE_NAME}=true"
+                )
+            },
+        )
+
+    assert resp.status_code == 307
+    assert resp.headers["location"] == "/"
+    set_cookies = resp.headers.get_list("set-cookie")
+    for name in (SESSION_COOKIE_NAME, SSO_LOGIN_COOKIE_NAME):
+        matching = [h for h in set_cookies if h.lstrip().startswith(f"{name}=")]
+        assert len(matching) == 1
+        assert "Max-Age=0" in matching[0]
+        assert "HttpOnly" in matching[0]
+        assert "SameSite=lax" in matching[0]
+        assert "Secure" in matching[0]
+    assert "Failed to revoke session during SAML logout callback" in caplog.text
