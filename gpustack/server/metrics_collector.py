@@ -308,6 +308,19 @@ def _bounded_tags(tags: Optional[Dict[str, Any]]) -> Optional[Dict[str, str]]:
         # JSON allows a number or a nested object where a string was meant;
         # the column is text, so the value is taken in its printed form.
         value = None if raw is None else str(raw)
+        if value is not None and "\ufffd" in value:
+            # A non-ASCII header value whose latin-1 bytes were decoded
+            # as UTF-8 upstream arrives with U+FFFD where the original
+            # characters were; they are unrecoverable here. Storing the
+            # corrupted value would list a tag no filter can match, so
+            # drop it (the row itself is kept) instead of mojibake.
+            logger.warning(
+                "Gateway usage report carried tag %r with U+FFFD "
+                "replacement characters (non-ASCII header value decoded "
+                "as UTF-8 upstream); storing it as absent.",
+                key,
+            )
+            continue
         if value is None or len(value) > _MAX_TAG_VALUE_CHARS:
             logger.warning(
                 "Gateway usage report carried tag %r of %s characters, over the "
