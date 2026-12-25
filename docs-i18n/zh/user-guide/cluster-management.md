@@ -368,3 +368,7 @@ GPUStack Server 内嵌 Worker 默认为 `direct`，独立 Worker 默认为 `work
 ```yaml
 proxy_mode: tunnel
 ```
+
+如果 Worker 必须通过 HTTP 正向代理访问 GPUStack Server，请将 `--server-url` 保持为 GPUStack Server 的地址（例如 `https://gpustack.example.com`），并在 Worker 的环境变量中设置 `HTTPS_PROXY=http://proxy.example.com:3128`。代理需允许通过 `CONNECT` 访问 Server 的 HTTPS 端口。
+
+选择 HTTP 代理时，`wss://` 隧道依次检查 `WSS_PROXY`、`HTTPS_PROXY`，`ws://` 隧道依次检查 `WS_PROXY`、`HTTPS_PROXY`、`HTTP_PROXY`。如果仅下载时需要代理，请将 Server 的主机名或 IP 地址加入 `NO_PROXY`。IPv4 CIDR 网段（例如 `10.0.0.0/8`）仅在 `--server-url` 中直接填写 IP 地址时生效。

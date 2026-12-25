@@ -10,9 +10,10 @@ import random
 import time
 import uuid
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, InvalidProxy
 from typing import List, Optional
 from gpustack.ssl_context import make_ssl_context
+from gpustack.utils.network import use_proxy_env_for_url
 from .connection_manager import ClientConnectionManager
 from .message import (
     BaseClientInfo,
@@ -115,7 +116,8 @@ class MessageClient:
             try:
                 self._websocket = await connect(
                     self.server_uri,
-                    proxy=None,
+                    # websockets handles host exclusions but not NO_PROXY CIDRs.
+                    proxy=True if use_proxy_env_for_url(self.server_uri) else None,
                     additional_headers=headers,
                     ssl=(
                         make_ssl_context()
@@ -167,7 +169,16 @@ class MessageClient:
                 return
 
             except Exception as e:
-                logger.error(f"[Client] Unexpected error: {e}, reconnecting...")
+                # Both websockets and urllib can include proxy credentials in
+                # malformed URL errors. Keep diagnostics for message processing.
+                if connection_manager is None and isinstance(
+                    e, (InvalidProxy, ValueError)
+                ):
+                    logger.error(
+                        "[Client] Invalid tunnel or proxy configuration, reconnecting..."
+                    )
+                else:
+                    logger.error(f"[Client] Unexpected error: {e}, reconnecting...")
 
             finally:
                 if connection_manager is not None:

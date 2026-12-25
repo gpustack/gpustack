@@ -368,3 +368,7 @@ insecure_tls: false
 ```yaml
 proxy_mode: tunnel
 ```
+
+Если воркеру нужен прямой HTTP-прокси, оставьте в `--server-url` адрес сервера GPUStack (например, `https://gpustack.example.com`) и задайте в окружении воркера `HTTPS_PROXY=http://proxy.example.com:3128`. Прокси должен разрешать `CONNECT` к HTTPS-порту сервера.
+
+При выборе HTTP-прокси для туннеля `wss://` сначала проверяется `WSS_PROXY`, затем `HTTPS_PROXY`. Для `ws://` по порядку проверяются `WS_PROXY`, `HTTPS_PROXY` и `HTTP_PROXY`. Если прокси нужен только для загрузок, добавьте имя хоста или IP-адрес сервера в `NO_PROXY`. Диапазоны IPv4 в формате CIDR, например `10.0.0.0/8`, применяются только при указании IP-адреса в `--server-url`.
