@@ -5,10 +5,7 @@ from typing import Dict, List, Optional, Tuple
 
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.validation.scheduler import EngineCompatibilityError
-from gpustack.policies.base import (
-    MemberResourceClaim,
-    ModelInstanceScheduleCandidate,
-)
+from gpustack.policies.base import ModelInstanceScheduleCandidate
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.lookup_table import (
     LookupTableEstimate,
@@ -150,19 +147,17 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self._largest_single_gpu_vram_utilization = 0
         # What one member would actually reserve on a card it lands on, as
         # opposed to what the model's weights need. For an engine that takes a
-        # fraction of the card's VRAM (`--mem-fraction-static`) the two differ by an
-        # order of magnitude: a 0.6B model whose weights want 3.68 GiB still books
-        # 86% of an idle 48 GiB card.
+        # fraction of the whole card (vLLM's `--gpu-memory-utilization`, SGLang's
+        # `--mem-fraction-static`) the two differ by an order of magnitude: a
+        # 0.6B model whose weights want 3.68 GiB still books 86% of a 48 GiB card.
         # Reporting the weights figure as "what this member costs" told an
         # operator their group needed 7 GiB on a cluster of 48 GiB cards, which
         # reads as room to spare.
         #
-        # Stays 0 when no GPU can take the instance.
+        # Recorded while scanning cards rather than taken off a candidate,
+        # because the refusal path has no candidate -- that is the whole reason
+        # it needs this.
         self._reserved_vram: int = 0
-        # What one instance would reserve on the largest GPU if it were idle.
-        # Recorded while scanning GPUs, because a refusal has no candidate to
-        # read it from.
-        self._idle_gpu_reservation: int = 0
         self._unsatisfied_gpu_messages: Dict[str, List[int]] = {}
         self._is_diffusion = is_image_or_video_model(self._model)
 
@@ -344,11 +339,41 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             return self._vram_claim
         return self._vram_claim / self._mem_fraction_static_by_gpu_type.get(gpu_type)
 
-    def _reservable_vram(
+    def _usable_vram(
         self, total_vram: int, allocatable_vram: int, gpu_memory_utilization: float
     ) -> int:
-        """SGLang takes the fraction of the VRAM that is free when it starts."""
+        """SGLang takes the fraction of the VRAM that is free when it starts.
+
+        Placements still reserve the fraction of the whole card. That is the most
+        SGLang takes after a restart, when other instances may have left the GPU.
+        """
         return int(allocatable_vram * gpu_memory_utilization)
+
+    def _usable_vram_per_gpu(
+        self, candidate: ModelInstanceScheduleCandidate
+    ) -> List[int]:
+        """Ranks that work together all take the budget of the one with least VRAM."""
+        fractions = self._mem_fraction_static_by_gpu_type
+        fraction = fractions.get(candidate.gpu_type) or fractions.get("*")
+        if self._is_diffusion or not fraction:
+            return super()._usable_vram_per_gpu(candidate)
+
+        workers = {worker.id: worker for worker in self._evaluated_workers}
+        members = [(candidate.worker, candidate.gpu_type, candidate.gpu_indexes)] + [
+            (workers[member.worker_id], member.gpu_type, member.gpu_indexes)
+            for member in candidate.subordinate_workers or []
+        ]
+        usable = []
+        for worker, gpu_type, gpu_indexes in members:
+            totals = self._get_worker_vram_totals(worker, gpu_type)
+            allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
+            usable.extend(
+                self._usable_vram(
+                    totals.get(index, 0), allocatable.vram.get(index, 0), fraction
+                )
+                for index in gpu_indexes or []
+            )
+        return [min(usable)] * len(usable) if usable else []
 
     def _set_messages(self):
         """Set scheduling messages for SGLang."""
@@ -388,24 +413,15 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self._messages.append(messages)
 
     def _add_message(self, message: str):
-        self._messages.append(message)
+        # Several GPU sets can be rejected for the same reason.
+        if message not in self._messages:
+            self._messages.append(message)
 
     def get_messages(self) -> List[str]:
         return self._with_blocked_gpus(self._messages)
 
     def get_notes(self) -> List[str]:
         return self._messages
-
-    def get_resource_claim(self) -> Optional[MemberResourceClaim]:
-        """What one instance reserves where it fits, or on an idle GPU if nowhere.
-
-        A share of the VRAM left on a busy GPU says nothing about what the instance
-        needs, so it is not quoted when no GPU can take the instance.
-        """
-        claim = super().get_resource_claim()
-        if claim is None or self._reserved_vram:
-            return claim
-        return replace(claim, vram=max(claim.vram, self._idle_gpu_reservation))
 
     async def select_candidates(
         self, workers: List[Worker]
@@ -515,6 +531,10 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 for candidate in candidates:
                     self._attach_validation(candidate)
                     candidate.estimated_vram_claim = self._vram_claim
+                    if not candidate.overcommit:
+                        candidate.usable_vram_per_gpu = min(
+                            self._usable_vram_per_gpu(candidate), default=None
+                        )
                     candidate.pretrained_config = self._pretrained_config
                 return candidates
 
@@ -674,16 +694,14 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 self._largest_single_gpu_vram_utilization = allocatable_gpu_utilization
             fraction = self._mem_fraction_static_by_gpu_type.get(gpu_type)
             if fraction and not self._is_diffusion:
-                self._idle_gpu_reservation = max(
-                    self._idle_gpu_reservation, int(gpu.memory.total * fraction)
+                self._reserved_vram = max(
+                    self._reserved_vram, int(gpu.memory.total * fraction)
                 )
 
             exceeds_vram = self._vram_claim > (
                 gpu.memory.total
                 if self._is_diffusion
-                else self._reservable_vram(
-                    gpu.memory.total, allocatable_vram, fraction or 0
-                )
+                else self._usable_vram(gpu.memory.total, allocatable_vram, fraction)
             )
             exceeds_memory_utilization = (
                 not self._is_diffusion
@@ -711,8 +729,6 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             )
             if not self._worker_ram_fits(worker, vram_claim, gpu_type):
                 continue
-            if not self._is_diffusion:
-                self._reserved_vram = max(self._reserved_vram, sum(vram_claim.values()))
             candidates.append(
                 ModelInstanceScheduleCandidate(
                     worker=worker,
@@ -807,7 +823,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         fraction = self._mem_fraction_static_by_gpu_type.get(gpu_type) or 0
         allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
         usable = {
-            gpu.index: self._reservable_vram(
+            gpu.index: self._usable_vram(
                 gpu.memory.total, allocatable.vram.get(gpu.index, 0), fraction
             )
             for gpu in worker.status.gpu_devices
@@ -839,6 +855,36 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self._largest_multi_gpu_usable_vram = sum(usable.values())
         self._largest_multi_gpu_group_vram = sum(best_group)
 
+    def _single_worker_candidate(
+        self,
+        worker: Worker,
+        gpu_type: Optional[str],
+        gpu_indexes: List[int],
+        vram_claim: Dict[int, int],
+        fraction: Optional[float],
+    ) -> Optional[ModelInstanceScheduleCandidate]:
+        """Build a multi-GPU candidate, or None if RAM or a model copy does not fit."""
+        if not self._worker_ram_fits(worker, vram_claim, gpu_type):
+            return None
+        candidate = ModelInstanceScheduleCandidate(
+            worker=worker,
+            gpu_type=gpu_type,
+            gpu_indexes=gpu_indexes,
+            computed_resource_claim=ComputedResourceClaim(
+                vram=vram_claim,
+                ram=self._compute_ram_claim(vram_claim),
+                vram_utilization=fraction,
+            ),
+        )
+        if not self._is_diffusion and not self._fits_parallelism(candidate):
+            return None
+        # Same reason as the single-GPU scan above: `get_resource_claim`
+        # quotes this in a group's refusal, and a multi-GPU member
+        # without it falls back to the weights estimate — smaller than
+        # what the engine seizes, by a factor of the card count.
+        self._reserved_vram = max(self._reserved_vram, sum(vram_claim.values()))
+        return candidate
+
     def _find_single_worker_multi_gpu_full_offloading_candidates(  # noqa: C901
         self, worker: Worker, gpu_type: Optional[str] = None
     ) -> List[ModelInstanceScheduleCandidate]:
@@ -860,6 +906,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         if not self._is_diffusion:
             self._record_multi_gpu_capacity(worker, gpu_type, gpu_group)
 
+        fraction = self._mem_fraction_static_by_gpu_type.get(gpu_type)
         for info in gpu_group:
             gpu_list = info
             if self._is_diffusion and any(
@@ -889,61 +936,37 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 reverse=True,
             )
 
-            gpu_sum = 0
             gpu_indexes = []
             vram_claim: Dict[int, int] = {}
-            found_candidate = False
-            for _, gpu_device in enumerate(sorted_gpu_devices):
+            for gpu_device in sorted_gpu_devices:
                 gpu = gpu_device.gpu_device
                 gpu_indexes.append(gpu.index)
-                gpu_sum += 1
+                gpu_sum = len(gpu_indexes)
                 if self._is_diffusion:
                     vram_claim[gpu.index] = int(gpu_device.allocatable_vram)
+                    usable_vram = sum(vram_claim.values())
                 else:
-                    # Ranks that work together all take the budget of the one with
-                    # least VRAM, which is this one: the GPUs are in descending order.
-                    vram_claim = dict.fromkeys(
-                        gpu_indexes,
-                        self._reservable_vram(
-                            gpu.memory.total,
-                            gpu_device.allocatable_vram,
-                            self._mem_fraction_static_by_gpu_type.get(gpu_type),
-                        ),
+                    vram_claim[gpu.index] = int(gpu.memory.total * fraction)
+                    # GPUs are in descending order, so this one has least VRAM and
+                    # sets the budget of all.
+                    usable_vram = gpu_sum * self._usable_vram(
+                        gpu.memory.total, gpu_device.allocatable_vram, fraction
                     )
-                vram_sum = sum(vram_claim.values())
 
                 if self._gpu_count and gpu_sum < self._gpu_count:
                     continue
-                if vram_sum >= self._vram_claim and self._allows_tp_width(
+                if usable_vram >= self._vram_claim and self._allows_tp_width(
                     self._tp_size if self._explicit_parallelism else gpu_sum
                 ):
-                    found_candidate = True
+                    candidate = self._single_worker_candidate(
+                        worker, gpu_type, gpu_indexes, vram_claim, fraction
+                    )
+                    if candidate:
+                        return [candidate]
                     break
                 if self._gpu_count:
                     break
 
-            if found_candidate:
-                if not self._worker_ram_fits(worker, vram_claim, gpu_type):
-                    continue
-                # Same reason as the single-GPU scan above: `get_resource_claim`
-                # quotes this in a group's refusal, and a multi-GPU member
-                # without it falls back to the weights estimate — smaller than
-                # what the engine seizes, by a factor of the card count.
-                self._reserved_vram = max(self._reserved_vram, vram_sum)
-                return [
-                    ModelInstanceScheduleCandidate(
-                        worker=worker,
-                        gpu_type=gpu_type,
-                        gpu_indexes=gpu_indexes,
-                        computed_resource_claim=ComputedResourceClaim(
-                            vram=vram_claim,
-                            ram=self._compute_ram_claim(vram_claim),
-                            vram_utilization=self._mem_fraction_static_by_gpu_type.get(
-                                gpu_type
-                            ),
-                        ),
-                    )
-                ]
         event_msg_list = []
         if message := self._single_worker_tp_error(self._best_multi_gpu_group_size):
             event_msg_list.append(message)
@@ -1058,6 +1081,45 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
         return candidates
 
+    def _worker_gpu_budget(self, worker: Worker, gpu_type: Optional[str]) -> int:
+        """The VRAM SGLang can use on each GPU when it takes the whole worker."""
+        fraction = self._mem_fraction_static_by_gpu_type.get(gpu_type) or 0
+        allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
+        return min(
+            self._usable_vram(
+                gpu.memory.total, allocatable.vram.get(gpu.index, 0), fraction
+            )
+            for gpu in worker.status.gpu_devices
+        )
+
+    def _workers_by_gpu_budget(
+        self, workers: List[Worker], gpu_type: Optional[str]
+    ) -> List[Worker]:
+        """The workers that can join a placement, those with most VRAM first.
+
+        The worker with least VRAM sets the budget of all, so taking them in this
+        order gives the largest budget for any number of workers.
+        """
+        fraction = self._mem_fraction_static_by_gpu_type.get(gpu_type) or 0
+        usable_workers = [
+            worker
+            for worker in workers
+            if self._all_gpus_meet_ratio(worker, gpu_type)
+            and self._worker_ram_fits(
+                worker,
+                {
+                    gpu.index: int(gpu.memory.total * fraction)
+                    for gpu in worker.status.gpu_devices
+                },
+                gpu_type,
+            )
+        ]
+        return sorted(
+            usable_workers,
+            key=lambda worker: self._worker_gpu_budget(worker, gpu_type),
+            reverse=True,
+        )
+
     def auto_select_multi_worker_multi_gpu_candidates(
         self, workers: List[Worker], gpu_type: Optional[str] = None
     ) -> List[ModelInstanceScheduleCandidate]:
@@ -1079,7 +1141,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         # Store the optimal combination info to show
         workers_combination: List[Worker] = []
         largest_vram = 0
-        worker_count = 0
+        unusable_count = 0
         device_count_per_worker = 0
 
         # Loop through worker groups with the same number of GPUs.
@@ -1089,41 +1151,16 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
             selected_workers: List[Worker] = []
             gpu_sum = 0
-            vram_sum = 0
-            gpu_budget = 0
-            for worker in worker_group:
-                allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
-
-                vram_claim = {
-                    gpu.index: self._reservable_vram(
-                        gpu.memory.total if gpu.memory else 0,
-                        allocatable.vram.get(gpu.index, 0),
-                        self._mem_fraction_static_by_gpu_type.get(gpu_type),
-                    )
-                    for gpu in worker.status.gpu_devices
-                }
-                if not self._worker_ram_fits(worker, vram_claim, gpu_type):
-                    continue
-
-                if not self._is_diffusion and any(
-                    not gpu.memory
-                    or not gpu.memory.total
-                    or allocatable.vram.get(gpu.index, 0) / gpu.memory.total
-                    < self._mem_fraction_static_by_gpu_type.get(gpu_type)
-                    for gpu in worker.status.gpu_devices
-                ):
-                    continue
-                # Ranks that work together all take the budget of the one with least
-                # VRAM, on whichever worker it is.
-                worker_budget = min(vram_claim.values())
-                gpu_budget = (
-                    min(gpu_budget, worker_budget)
-                    if selected_workers
-                    else worker_budget
-                )
+            usable_workers = self._workers_by_gpu_budget(worker_group, gpu_type)
+            for worker in usable_workers:
                 selected_workers.append(worker)
                 gpu_sum += gpu_count
-                vram_sum = gpu_sum * gpu_budget
+                vram_sum = gpu_sum * self._worker_gpu_budget(worker, gpu_type)
+                if vram_sum > largest_vram:
+                    workers_combination = list(selected_workers)
+                    largest_vram = vram_sum
+                    unusable_count = len(worker_group) - len(usable_workers)
+                    device_count_per_worker = gpu_count
 
                 if len(selected_workers) < 2 or gpu_sum < self._gpu_count:
                     continue
@@ -1131,20 +1168,14 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                     break
 
                 if vram_sum >= self._vram_claim:
-                    return [
-                        _create_candidate(
-                            self._model,
-                            selected_workers,
-                            self._mem_fraction_static_by_gpu_type.get(gpu_type),
-                            gpu_vram_claim=gpu_budget,
-                            offloaded_ram=self._offloaded_ram,
-                        )
-                    ]
-            if vram_sum > largest_vram:
-                workers_combination = selected_workers
-                largest_vram = vram_sum
-                worker_count = len(worker_group)
-                device_count_per_worker = gpu_count
+                    candidate = _create_candidate(
+                        self._model,
+                        selected_workers,
+                        self._mem_fraction_static_by_gpu_type.get(gpu_type),
+                        offloaded_ram=self._offloaded_ram,
+                    )
+                    if self._fits_parallelism(candidate):
+                        return [candidate]
 
         # Nothing can be return, construct scheduling message
         event_message = ListMessageBuilder([])
@@ -1157,8 +1188,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 else str(worker_names)
             )
             message = f"The optimal combination {worker_names_msg} provides {byte_to_gib(largest_vram)} GiB of allocatable VRAM."
-            if worker_count - len(workers_combination) > 0:
-                message += f" There are {worker_count - len(workers_combination)} {'workers' if worker_count - len(workers_combination) > 1 else 'worker'} that can provide {device_count_per_worker} {'GPUs' if device_count_per_worker > 1 else 'GPU'}, as the workers in the combination, but some GPUs among them fail to meet requirements."
+            if unusable_count > 0:
+                message += f" There are {unusable_count} {'workers' if unusable_count > 1 else 'worker'} that can provide {device_count_per_worker} {'GPUs' if device_count_per_worker > 1 else 'GPU'}, as the workers in the combination, but some GPUs among them fail to meet requirements."
             event_message.append(message)
 
         event_message.append(
@@ -1179,7 +1210,6 @@ def _create_candidate(
     selected_workers: List[Worker],
     mem_fraction_static: float = 0.9,
     *,
-    gpu_vram_claim: int,
     offloaded_ram: int = 0,
 ) -> ModelInstanceScheduleCandidate:
     """Create a candidate with SGLang-specific parameters and primary node confirmation."""
@@ -1197,7 +1227,7 @@ def _create_candidate(
 
     for gpu in primary_worker.status.gpu_devices:
         primary_gpu_indexes.append(gpu.index)
-        primary_vram_claim[gpu.index] = gpu_vram_claim
+        primary_vram_claim[gpu.index] = int(gpu.memory.total * mem_fraction_static)
         gpu_type = gpu.type
 
     # Process subordinate workers if any
@@ -1209,7 +1239,7 @@ def _create_candidate(
             if worker.status.gpu_devices:
                 for gpu in worker.status.gpu_devices:
                     gpu_indexes.append(gpu.index)
-                    vram_claim[gpu.index] = gpu_vram_claim
+                    vram_claim[gpu.index] = int(gpu.memory.total * mem_fraction_static)
 
             subordinate_worker = ModelInstanceSubordinateWorker(
                 worker_id=worker.id,

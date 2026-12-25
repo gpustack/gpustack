@@ -1,4 +1,8 @@
-"""SGLang takes --mem-fraction-static of the VRAM free at startup, not of the card."""
+"""SGLang takes --mem-fraction-static of the VRAM free at startup, not of the card.
+
+Free VRAM decides whether a model fits. A placement reserves the fraction of the
+whole card, the most SGLang can take after the other instances have left.
+"""
 
 import pytest
 
@@ -6,17 +10,23 @@ from gpustack.policies.candidate_selectors import (
     SGLangResourceFitSelector,
     VLLMResourceFitSelector,
 )
+from gpustack.policies.candidate_selectors.base_candidate_selector import (
+    ModelParameters,
+)
 from gpustack.policies.resource_view import ResourceView
+from gpustack.policies.scorers.placement_scorer import PlacementScorer
 from gpustack.schemas.models import (
     BackendEnum,
     ComputedResourceClaim,
     GPUSelector,
     ModelInstance,
+    PlacementStrategyEnum,
 )
 from tests.fixtures.workers.fixtures import (
     linux_nvidia_1_4090_24gx1,
     linux_nvidia_4_4080_16gx4,
 )
+from gpustack.utils.context_length import estimate_available_kv_bytes_per_gpu
 from tests.utils.model import new_model
 
 GIB = 1024**3
@@ -31,9 +41,19 @@ def _worker(worker_id=1, name="a", load=linux_nvidia_4_4080_16gx4, total=None):
     return worker
 
 
-def _free(worker, index, used):
-    total = worker.status.gpu_devices[index].memory.total
-    return total - int(total * used)
+def _reserved(worker, fraction, indexes=range(4)):
+    return {
+        index: int(worker.status.gpu_devices[index].memory.total * fraction)
+        for index in indexes
+    }
+
+
+def _placement(candidate):
+    """Map each worker of a candidate to the VRAM it reserves."""
+    placement = {candidate.worker.name: candidate.computed_resource_claim.vram}
+    for member in candidate.subordinate_workers or []:
+        placement[member.worker_name] = member.computed_resource_claim.vram
+    return placement
 
 
 def _selector(
@@ -43,6 +63,7 @@ def _selector(
     vram_claim,
     fraction,
     backend=BackendEnum.SGLANG,
+    parameters=(),
     **kwargs,
 ):
     """Size a model for GPUs of which ``used[worker name][index]`` is taken."""
@@ -74,7 +95,7 @@ def _selector(
         "model",
         huggingface_repo_id="deepseek-ai/DeepSeek-R1",
         backend=backend,
-        backend_parameters=[f"{parameter}={fraction}"],
+        backend_parameters=[f"{parameter}={fraction}", *parameters],
         env={"GPUSTACK_MODEL_VRAM_CLAIM": str(vram_claim)},
         **kwargs,
     )
@@ -111,15 +132,59 @@ async def test_single_gpu(config, backend, used, budget):
 
 
 @pytest.mark.asyncio
-async def test_single_gpu_books_the_share_of_free_vram(config):
+async def test_single_gpu_reserves_what_sglang_can_take_after_a_restart(config):
     worker = _worker(load=linux_nvidia_1_4090_24gx1, total=H100_VRAM)
 
     candidates = await _select(config, [worker], {"a": [0.4]}, 20 * GIB, 0.5)
 
     assert len(candidates) == 1
     claim = candidates[0].computed_resource_claim
-    assert claim.vram == {0: int(_free(worker, 0, 0.4) * 0.5)}
+    assert claim.vram == _reserved(worker, 0.5, [0])
     assert claim.vram_utilization == 0.5
+
+
+@pytest.mark.asyncio
+async def test_kv_cache_is_estimated_from_the_free_vram(config):
+    worker = _worker(load=linux_nvidia_1_4090_24gx1, total=H100_VRAM)
+    parameters = ["--mem-fraction-static=0.5"]
+    kv_cache = []
+    for used in (0, 0.4):
+        candidates = await _select(config, [worker], {"a": [used]}, 20 * GIB, 0.5)
+        kv_cache.append(
+            estimate_available_kv_bytes_per_gpu(
+                candidates[0],
+                parameters,
+                BackendEnum.SGLANG.value,
+                env={"GPUSTACK_MODEL_VRAM_CLAIM": str(20 * GIB)},
+                workers=[worker],
+            )[0]
+        )
+
+    lost = int(H100_VRAM * 0.5) - int((H100_VRAM - int(H100_VRAM * 0.4)) * 0.5)
+    assert kv_cache[0] - kv_cache[1] == lost
+
+
+@pytest.mark.asyncio
+async def test_binpack_prefers_the_fuller_gpu(config):
+    worker = _worker(total=H100_VRAM)
+    used = {"a": [0, 0.4, 0.2]}
+    selector = _selector(
+        config,
+        [worker],
+        used,
+        20 * GIB,
+        0.5,
+        placement_strategy=PlacementStrategyEnum.BINPACK,
+    )
+    candidates = await selector.select_candidates([worker])
+
+    scored = await PlacementScorer(
+        selector._model, [], resource_view=selector._resource_view
+    ).score(candidates)
+
+    ranking = sorted(scored, key=lambda c: c.score, reverse=True)
+    assert [c.gpu_indexes for c in ranking[:2]] == [[1], [2]]
+    assert ranking[1].score > ranking[2].score
 
 
 @pytest.mark.asyncio
@@ -129,23 +194,64 @@ async def test_multi_gpu_takes_enough_gpus_for_the_free_vram(config):
 
     candidates = await _select(config, [worker], {"a": [0.18] * 4}, 24 * GIB, 0.8)
 
-    assert len(candidates) == 1
-    vram = candidates[0].computed_resource_claim.vram
-    assert vram == dict.fromkeys(range(4), int(_free(worker, 0, 0.18) * 0.8))
-    assert sum(vram.values()) >= 24 * GIB
+    assert [_placement(c) for c in candidates] == [{"a": _reserved(worker, 0.8)}]
+
+
+@pytest.mark.parametrize("claim_gib, placed", [(41, True), (43, False)])
+@pytest.mark.asyncio
+async def test_multi_gpu_budget_follows_the_gpu_with_least_free_vram(
+    config, claim_gib, placed
+):
+    """Four GPUs with 10.5 GiB each, although three of them could give 11.5 GiB."""
+    worker = _worker()
+    used = {"a": [0.1, 0.18, 0.1, 0.1]}
+
+    candidates = await _select(config, [worker], used, claim_gib * GIB, 0.8)
+
+    assert [_placement(c) for c in candidates] == (
+        [{"a": _reserved(worker, 0.8)}] if placed else []
+    )
+
+
+@pytest.fixture
+def dense_model(monkeypatch):
+    """Data parallel ranks each hold a full copy of a dense model."""
+    monkeypatch.setattr(ModelParameters, "is_moe", False)
 
 
 @pytest.mark.asyncio
-async def test_multi_gpu_budget_follows_the_gpu_with_least_free_vram(config):
-    worker = _worker()
-    used = [0.1, 0.18, 0.1, 0.1]
+async def test_data_parallel_skips_gpus_too_small_for_one_copy(config, dense_model):
+    """Two copies fit in the total of the shared GPUs, but one copy fits in neither."""
+    worker = _worker(total=80 * GIB)
+    used = {"a": [0.4, 0.4, 0, 0]}
 
-    candidates = await _select(config, [worker], {"a": used}, 40 * GIB, 0.8)
+    candidates = await _select(
+        config, [worker], used, 30 * GIB, 0.5, parameters=["--dp-size=2"]
+    )
+
+    assert [_placement(c) for c in candidates] == [
+        {"a": _reserved(worker, 0.5, [2, 3])}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_data_parallel_skips_workers_too_small_for_one_copy(config, dense_model):
+    workers = [_worker(i, name, total=80 * GIB) for i, name in enumerate("abcd", 1)]
+    for worker in workers:
+        worker.status.gpu_devices = worker.status.gpu_devices[:2]
+    used = {"a": [0.4] * 2, "b": [0.4] * 2, "c": [], "d": []}
+
+    candidates = await _select(
+        config,
+        workers,
+        used,
+        60 * GIB,
+        0.5,
+        parameters=["--tp-size=2", "--dp-size=2"],
+    )
 
     assert len(candidates) == 1
-    assert candidates[0].computed_resource_claim.vram == dict.fromkeys(
-        [0, 2, 3, 1], int(_free(worker, 1, 0.18) * 0.8)
-    )
+    assert set(_placement(candidates[0])) == {"c", "d"}
 
 
 @pytest.mark.parametrize("claim_gib, placed", [(80, True), (90, False)])
@@ -159,13 +265,45 @@ async def test_multi_worker_budget_follows_the_gpu_with_least_free_vram(
 
     candidates = await _select(config, workers, used, claim_gib * GIB, 0.8)
 
-    assert len(candidates) == placed
-    if placed:
-        candidate = candidates[0]
-        budget = dict.fromkeys(range(4), int(_free(workers[1], 0, 0.18) * 0.8))
-        assert candidate.computed_resource_claim.vram == budget
-        subordinate = candidate.subordinate_workers[0].computed_resource_claim
-        assert subordinate.vram == budget
+    reserved = _reserved(workers[0], 0.8)
+    assert [_placement(c) for c in candidates] == (
+        [{"a": reserved, "b": reserved}] if placed else []
+    )
+
+
+@pytest.mark.parametrize("gpus_per_replica", [None, 8])
+@pytest.mark.parametrize("names", ["abc", "acb", "bac"])
+@pytest.mark.asyncio
+async def test_multi_worker_combines_the_workers_with_most_free_vram(
+    config, names, gpus_per_replica
+):
+    """Any pair with "b" is just too small, whatever the order of the workers."""
+    workers = [_worker(i, name) for i, name in enumerate(names, 1)]
+    used = {"a": [], "b": [0.06] * 4, "c": []}
+    selection = {}
+    if gpus_per_replica:
+        selection["gpu_selector"] = GPUSelector(
+            label_selector={"pool": "test"}, gpus_per_replica=gpus_per_replica
+        )
+
+    candidates = await _select(config, workers, used, 101 * GIB, 0.8, **selection)
+
+    assert len(candidates) == 1
+    assert set(_placement(candidates[0])) == {"a", "c"}
+
+
+@pytest.mark.asyncio
+async def test_refusal_names_the_largest_combination(config):
+    """Adding "c" would give three workers, but less VRAM than "a" and "b" alone."""
+    workers = [_worker(i, name) for i, name in enumerate("cabd", 1)]
+    used = {"a": [], "b": [], "c": [0.5] * 4, "d": [0.6] * 4}
+    selector = _selector(config, workers, used, 200 * GIB, 0.5)
+
+    assert await selector.select_candidates(workers) == []
+
+    message = "".join(selector.get_messages())
+    assert "The optimal combination ['a', 'b'] provides" in message
+    assert "There are 1 worker that can provide 4 GPUs" in message
 
 
 @pytest.mark.parametrize("claim_gib, overcommit", [(20, False), (35, True)])
@@ -185,32 +323,4 @@ async def test_manual_selection(config, claim_gib, overcommit):
 
     assert len(candidates) == 1
     assert candidates[0].overcommit is overcommit
-    assert candidates[0].computed_resource_claim.vram == {
-        0: int(_free(worker, 0, 0.4) * 0.5)
-    }
-
-
-@pytest.mark.parametrize(
-    "used, claim_gib, fraction, placed, quoted",
-    [
-        (0.4, 20, 0.5, True, (H100_VRAM - int(H100_VRAM * 0.4)) * 0.5),
-        # A small model on a busy GPU must not look as if it needed little VRAM.
-        (0.4, 4, 0.8, False, H100_VRAM * 0.8),
-        (0.4, 60, 0.5, False, 60 * GIB),
-    ],
-    ids=["fits", "gpu-too-busy", "model-too-large"],
-)
-@pytest.mark.asyncio
-async def test_quoted_claim_is_the_vram_an_instance_reserves(
-    config, used, claim_gib, fraction, placed, quoted
-):
-    worker = _worker(load=linux_nvidia_1_4090_24gx1, total=H100_VRAM)
-    selector = _selector(config, [worker], {"a": [used]}, claim_gib * GIB, fraction)
-
-    candidates = await selector.select_candidates([worker])
-
-    assert len(candidates) == placed
-    assert selector.get_resource_claim().vram == int(quoted)
-    if placed:
-        booked = candidates[0].computed_resource_claim.vram
-        assert sum(booked.values()) == int(quoted)
+    assert _placement(candidates[0]) == {"a": _reserved(worker, 0.5, [0])}

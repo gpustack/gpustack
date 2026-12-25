@@ -516,7 +516,7 @@ async def test_manual_schedule_to_2_worker_2_gpu(config):
                         gpu_indexes=[0],
                         computed_resource_claim=ComputedResourceClaim(
                             is_unified_memory=False,
-                            vram={0: 20783489351},
+                            vram={0: 21687579967},
                             vram_utilization=0.842,
                         ),
                     )
@@ -948,7 +948,7 @@ async def test_auto_schedule_to_2_worker_2_gpu(config):
                 "gpu_indexes": [0],
                 "is_unified_memory": False,
                 "vram": {
-                    0: 20906906746,
+                    0: 22034849464,
                 },
                 "subordinate_workers": [
                     ModelInstanceSubordinateWorker(
@@ -957,7 +957,7 @@ async def test_auto_schedule_to_2_worker_2_gpu(config):
                         total_gpus=1,
                         gpu_indexes=[0],
                         computed_resource_claim=ComputedResourceClaim(
-                            vram={0: 20906906746},
+                            vram={0: 21816366071},
                             vram_utilization=0.847,
                         ),
                     )

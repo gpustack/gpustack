@@ -36,6 +36,9 @@ class ModelInstanceScheduleCandidate:
     # cache budget without re-fetching metadata or model weight sizes.
     estimated_vram_claim: Optional[int] = field(default=None, compare=False, repr=False)
     pretrained_config: Optional[Any] = field(default=None, compare=False, repr=False)
+    # The VRAM the engine can use on each GPU, where it is less than the claim
+    # reserves because other instances share the GPU.
+    usable_vram_per_gpu: Optional[int] = field(default=None, compare=False, repr=False)
     # Pool-matching GPU indexes observed per worker when scheduling without
     # explicit gpu_indexes (gpu_type_selector). Used by locked admission to
     # verify the requested card count still exists in the same pool.
