@@ -72,6 +72,10 @@ gateway_buffers_lock = asyncio.Lock()
 # on itself.
 _gateway_flush_lock = asyncio.Lock()
 _gateway_flush_owner: Optional[asyncio.Task] = None
+# Monotonic timestamp of the last failed usage write. Over-cap ingest uses
+# this to avoid retrying a dead database on every batch; the periodic loop
+# still retries on FLUSH_INTERVAL_SECONDS.
+_gateway_flush_failed_at: Optional[float] = None
 
 # Throttle state for the "missing model_route_id" warning. A regressed
 # gateway can emit many such rows per second; collapse to one warning per
@@ -686,10 +690,15 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
         _maybe_warn_duplicate_reports(batch_duplicate_count, buffer_duplicate_count)
 
     # A healthy burst can exceed the cap inside one flush interval. Write
-    # those rows now rather than dropping them; the cap is applied only
-    # after a failed flush restore.
+    # those rows now rather than dropping them. After a failed write, keep
+    # the cap by trimming until the next periodic retry so a dead database
+    # is not hit once per ingest batch.
     if over_cap:
-        await flush_gateway_metrics()
+        if _over_cap_flush_in_cooldown():
+            async with gateway_buffers_lock:
+                _trim_details_buffer_locked()
+        else:
+            await flush_gateway_metrics()
 
 
 def _merge_rollup(rollup: ModelUsageMetrics, incoming: ModelUsageMetrics) -> None:
@@ -844,29 +853,37 @@ def _maybe_warn_missing_route_id(
         )
 
 
+def _over_cap_flush_in_cooldown() -> bool:
+    """Return True when a recent failed write should suppress over-cap flush."""
+    if _gateway_flush_failed_at is None:
+        return False
+    return time.monotonic() - _gateway_flush_failed_at < FLUSH_INTERVAL_SECONDS
+
+
 async def flush_gateway_metrics():
     """Drain buffered usage reports and write them to the database.
 
     Concurrent callers wait for the in-flight write and then drain whatever
     remains. A nested call from the same task -- ingest that arrives while
     this flush is storing -- returns immediately so the write cannot wait
-    on itself. After a successful write, a buffer still over the cap is
-    flushed again so arrivals during the write are not left to wait for
-    the next interval.
+    on itself. After a successful write, keep draining while the buffer
+    remains over the cap so arrivals during the write are not left to wait
+    for the next interval.
     """
     global _gateway_flush_owner
     task = asyncio.current_task()
     if task is not None and _gateway_flush_owner is task:
         return
-    async with _gateway_flush_lock:
-        _gateway_flush_owner = task
-        wrote = False
-        try:
-            wrote = await _flush_gateway_metrics_once()
-        finally:
-            _gateway_flush_owner = None
-    if wrote and await _details_buffer_over_cap():
-        await flush_gateway_metrics()
+    while True:
+        async with _gateway_flush_lock:
+            _gateway_flush_owner = task
+            wrote = False
+            try:
+                wrote = await _flush_gateway_metrics_once()
+            finally:
+                _gateway_flush_owner = None
+        if not (wrote and await _details_buffer_over_cap()):
+            break
 
 
 async def _details_buffer_over_cap() -> bool:
@@ -876,6 +893,7 @@ async def _details_buffer_over_cap() -> bool:
 
 async def _flush_gateway_metrics_once() -> bool:
     """Drain and persist one batch. Returns True when the write succeeded."""
+    global _gateway_flush_failed_at
     async with gateway_buffers_lock:
         _compact_details_buffer_locked()
         pending_details = gateway_details_buffer.copy()
@@ -903,6 +921,7 @@ async def _flush_gateway_metrics_once() -> bool:
         # the batch back or it is lost -- including a cancellation at shutdown,
         # which does not go through ``except Exception``.
         if isinstance(e, Exception):
+            _gateway_flush_failed_at = time.monotonic()
             logger.error(f"Error flushing gateway metrics to DB: {e}")
         else:
             logger.warning(
@@ -935,6 +954,7 @@ async def _flush_gateway_metrics_once() -> bool:
             request_id = _dedup_request_id(row)
             if request_id is not None and _writing_by_id.get(request_id) is row:
                 del _writing_by_id[request_id]
+    _gateway_flush_failed_at = None
     return True
 
 

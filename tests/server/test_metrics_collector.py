@@ -161,11 +161,13 @@ def clear_buffer():
 
     mc._writing_by_id.clear()
     mc._gateway_flush_owner = None
+    mc._gateway_flush_failed_at = None
     yield
     gateway_details_buffer.clear()
     gateway_details_by_id.clear()
     mc._writing_by_id.clear()
     mc._gateway_flush_owner = None
+    mc._gateway_flush_failed_at = None
 
 
 def _capture_flush(monkeypatch):

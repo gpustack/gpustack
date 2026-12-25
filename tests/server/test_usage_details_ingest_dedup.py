@@ -18,6 +18,7 @@ empty or incomplete report while both are buffered.
 """
 
 import asyncio
+import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime
 from types import SimpleNamespace
@@ -84,12 +85,14 @@ def clear_buffers():
     mc._oversized_reported_id_suppressed.clear()
     mc._writing_by_id.clear()
     mc._gateway_flush_owner = None
+    mc._gateway_flush_failed_at = None
     yield
     for buffers in (gateway_details_buffer, gateway_details_by_id):
         buffers.clear()
     mc._has_superseded_details = False
     mc._writing_by_id.clear()
     mc._gateway_flush_owner = None
+    mc._gateway_flush_failed_at = None
 
 
 @pytest.fixture(autouse=True)
@@ -609,6 +612,7 @@ async def test_an_evicted_report_can_be_accepted_again_and_counted_once(
     assert "gateway_details_buffer exceeded cap" in caplog.text
 
     monkeypatch.setattr(mc, "store_usage_metrics", store)
+    await flush_gateway_metrics()
     await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
     await flush_gateway_metrics()
 
@@ -853,6 +857,62 @@ async def test_nested_accumulate_during_flush_does_not_start_a_second_write(
     assert ids.count(OTHER_REQUEST_ID) == 1
     assert ids.count(THIRD_REQUEST_ID) == 1
     assert not gateway_details_buffer
+
+
+@pytest.mark.asyncio
+async def test_over_cap_flush_keeps_draining_while_writes_stay_behind(db, monkeypatch):
+    writes = []
+    store = mc.store_usage_metrics
+    extra_ids = [f"extra-{index}" for index in range(4)]
+
+    async def tracking_store(rollups, details):
+        writes.append([row.request_id for row in details])
+        if len(writes) <= 2:
+            monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+            start = (len(writes) - 1) * 2
+            await accumulate_gateway_metrics([_metric(request_id=extra_ids[start])])
+            await accumulate_gateway_metrics([_metric(request_id=extra_ids[start + 1])])
+        await store(rollups, details)
+
+    await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
+    monkeypatch.setattr(mc, "store_usage_metrics", tracking_store)
+    await asyncio.wait_for(flush_gateway_metrics(), timeout=2)
+
+    assert writes[0] == [REQUEST_ID]
+    assert writes[1] == extra_ids[:2]
+    assert writes[2] == extra_ids[2:]
+    ids = [row.request_id for row in await _details(db)]
+    assert ids.count(REQUEST_ID) == 1
+    for request_id in extra_ids:
+        assert ids.count(request_id) == 1
+    assert not gateway_details_buffer
+
+
+@pytest.mark.asyncio
+async def test_failed_flush_does_not_retry_on_every_over_cap_ingest(monkeypatch):
+    # After a failed write, further over-cap ingest trims to the cap and
+    # leaves the next store attempt to the periodic flush interval.
+    monkeypatch.setattr(mc.envs, "USAGE_DETAILS_BUFFER_MAX_SIZE", 1)
+    calls = {"count": 0}
+
+    async def fail_store(rollups, details):
+        calls["count"] += 1
+        raise RuntimeError("write failed")
+
+    monkeypatch.setattr(mc, "store_usage_metrics", fail_store)
+    await accumulate_gateway_metrics([_metric(request_id=REQUEST_ID)])
+    await flush_gateway_metrics()
+    await accumulate_gateway_metrics([_metric(request_id=OTHER_REQUEST_ID)])
+    await accumulate_gateway_metrics([_metric(request_id=THIRD_REQUEST_ID)])
+
+    assert calls["count"] == 1
+    assert [metric.request_id for metric in gateway_details_buffer] == [
+        THIRD_REQUEST_ID
+    ]
+
+    mc._gateway_flush_failed_at = time.monotonic() - mc.FLUSH_INTERVAL_SECONDS
+    await accumulate_gateway_metrics([_metric(request_id="req-after-cooldown")])
+    assert calls["count"] == 2
 
 
 @pytest.mark.asyncio
