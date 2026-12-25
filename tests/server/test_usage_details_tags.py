@@ -71,10 +71,11 @@ def test_a_row_keeps_at_most_the_cap():
 
 
 def test_a_mojibake_value_is_dropped_not_stored():
-    # Non-ASCII header bytes decoded as UTF-8 upstream arrive with
-    # U+FFFD; the original characters are gone, so the tag is dropped
-    # rather than stored as a value no filter can match. A correctly
-    # decoded non-ASCII value is kept verbatim.
+    # U+FFFD is introduced when the gateway plugin JSON-encodes header
+    # bytes that are not valid UTF-8 (or sent literally in valid UTF-8);
+    # the original characters are gone by ingest, so as a defensive
+    # guard the tag is dropped rather than stored corrupted. A
+    # correctly decoded non-ASCII value is kept verbatim.
     tags = {
         "user-agent": "audit-ua/caf\ufffd-\ufffd-\ufffdmlaut",
         "app_id": "café-ñ-ümlaut",
