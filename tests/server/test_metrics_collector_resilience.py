@@ -507,6 +507,7 @@ async def test_server_and_metric_exporter_share_loop_without_spurious_second_sig
     release_request = asyncio.Event()
     flushed = []
     exit_codes = []
+    forced = []
     child_term = []
 
     async def _fake_flush():
@@ -519,7 +520,7 @@ async def test_server_and_metric_exporter_share_loop_without_spurious_second_sig
     monkeypatch.setattr(
         process_utils,
         "handle_termination_signal",
-        lambda sig=None: pytest.fail(f"spurious force-exit on signal {sig}"),
+        lambda sig=None: forced.append(sig),
     )
     monkeypatch.setattr(
         process_utils,
@@ -578,6 +579,11 @@ async def test_server_and_metric_exporter_share_loop_without_spurious_second_sig
         mc.flush_gateway_metrics_to_db(server._gateway_metrics_stop)
     )
     server._uvicorn_serve_task = asyncio.create_task(uv_server.serve())
+    process_utils.add_signal_handlers_in_loop(
+        on_shutdown=server._graceful_shutdown,
+        graceful_exit=True,
+        gather_timeout=1.0,
+    )
     exporter = exporter_module.MetricExporter(cfg=server._config)
     exporter_task = asyncio.create_task(exporter.start())
 
@@ -610,12 +616,6 @@ async def test_server_and_metric_exporter_share_loop_without_spurious_second_sig
                             break
                 except aiohttp.ClientError:
                     await asyncio.sleep(0.02)
-
-        process_utils.add_signal_handlers_in_loop(
-            on_shutdown=server._graceful_shutdown,
-            graceful_exit=True,
-            gather_timeout=1.0,
-        )
 
         async with aiohttp.ClientSession() as session:
             req_task = asyncio.create_task(
@@ -666,5 +666,6 @@ async def test_server_and_metric_exporter_share_loop_without_spurious_second_sig
             process_utils.threading_stop_event.clear()
 
     assert [m.request_id for m in flushed] == ["exporter-sigterm-1"]
+    assert forced == []
     assert len(child_term) == 1
     assert exit_codes == [0]
