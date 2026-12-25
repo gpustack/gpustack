@@ -5,7 +5,10 @@ from typing import Dict, List, Optional, Tuple
 
 from gpustack.utils.inference_backend import ScopedBackendFamilies
 from gpustack.validation.scheduler import EngineCompatibilityError
-from gpustack.policies.base import ModelInstanceScheduleCandidate
+from gpustack.policies.base import (
+    MemberResourceClaim,
+    ModelInstanceScheduleCandidate,
+)
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.lookup_table import (
     LookupTableEstimate,
@@ -147,17 +150,19 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         self._largest_single_gpu_vram_utilization = 0
         # What one member would actually reserve on a card it lands on, as
         # opposed to what the model's weights need. For an engine that takes a
-        # fraction of the whole card (vLLM's `--gpu-memory-utilization`, SGLang's
-        # `--mem-fraction-static`) the two differ by an order of magnitude: a
-        # 0.6B model whose weights want 3.68 GiB still books 86% of a 48 GiB card.
+        # fraction of the card's VRAM (`--mem-fraction-static`) the two differ by an
+        # order of magnitude: a 0.6B model whose weights want 3.68 GiB still books
+        # 86% of an idle 48 GiB card.
         # Reporting the weights figure as "what this member costs" told an
         # operator their group needed 7 GiB on a cluster of 48 GiB cards, which
         # reads as room to spare.
         #
-        # Recorded while scanning cards rather than taken off a candidate,
-        # because the refusal path has no candidate -- that is the whole reason
-        # it needs this.
+        # Stays 0 when no GPU can take the instance.
         self._reserved_vram: int = 0
+        # What one instance would reserve on the largest GPU if it were idle.
+        # Recorded while scanning GPUs, because a refusal has no candidate to
+        # read it from.
+        self._idle_gpu_reservation: int = 0
         self._unsatisfied_gpu_messages: Dict[str, List[int]] = {}
         self._is_diffusion = is_image_or_video_model(self._model)
 
@@ -390,6 +395,17 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
 
     def get_notes(self) -> List[str]:
         return self._messages
+
+    def get_resource_claim(self) -> Optional[MemberResourceClaim]:
+        """What one instance reserves where it fits, or on an idle GPU if nowhere.
+
+        A share of the VRAM left on a busy GPU says nothing about what the instance
+        needs, so it is not quoted when no GPU can take the instance.
+        """
+        claim = super().get_resource_claim()
+        if claim is None or self._reserved_vram:
+            return claim
+        return replace(claim, vram=max(claim.vram, self._idle_gpu_reservation))
 
     async def select_candidates(
         self, workers: List[Worker]
@@ -658,8 +674,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 self._largest_single_gpu_vram_utilization = allocatable_gpu_utilization
             fraction = self._mem_fraction_static_by_gpu_type.get(gpu_type)
             if fraction and not self._is_diffusion:
-                self._reserved_vram = max(
-                    self._reserved_vram, int(gpu.memory.total * fraction)
+                self._idle_gpu_reservation = max(
+                    self._idle_gpu_reservation, int(gpu.memory.total * fraction)
                 )
 
             exceeds_vram = self._vram_claim > (
@@ -695,6 +711,8 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             )
             if not self._worker_ram_fits(worker, vram_claim, gpu_type):
                 continue
+            if not self._is_diffusion:
+                self._reserved_vram = max(self._reserved_vram, sum(vram_claim.values()))
             candidates.append(
                 ModelInstanceScheduleCandidate(
                     worker=worker,

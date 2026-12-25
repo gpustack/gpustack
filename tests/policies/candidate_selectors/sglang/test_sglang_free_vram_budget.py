@@ -36,7 +36,7 @@ def _free(worker, index, used):
     return total - int(total * used)
 
 
-async def _select(
+def _selector(
     config,
     workers,
     used,
@@ -45,7 +45,7 @@ async def _select(
     backend=BackendEnum.SGLANG,
     **kwargs,
 ):
-    """Place a model on GPUs of which ``used[worker name][index]`` is taken."""
+    """Size a model for GPUs of which ``used[worker name][index]`` is taken."""
     instances = [
         ModelInstance(
             id=worker.id * 100 + index,
@@ -78,10 +78,13 @@ async def _select(
         env={"GPUSTACK_MODEL_VRAM_CLAIM": str(vram_claim)},
         **kwargs,
     )
-    selector = selector_type(
+    return selector_type(
         config, model, instances, resource_view=ResourceView(instances)
     )
-    return await selector.select_candidates(workers)
+
+
+async def _select(config, workers, *args, **kwargs):
+    return await _selector(config, workers, *args, **kwargs).select_candidates(workers)
 
 
 @pytest.mark.parametrize(
@@ -185,3 +188,29 @@ async def test_manual_selection(config, claim_gib, overcommit):
     assert candidates[0].computed_resource_claim.vram == {
         0: int(_free(worker, 0, 0.4) * 0.5)
     }
+
+
+@pytest.mark.parametrize(
+    "used, claim_gib, fraction, placed, quoted",
+    [
+        (0.4, 20, 0.5, True, (H100_VRAM - int(H100_VRAM * 0.4)) * 0.5),
+        # A small model on a busy GPU must not look as if it needed little VRAM.
+        (0.4, 4, 0.8, False, H100_VRAM * 0.8),
+        (0.4, 60, 0.5, False, 60 * GIB),
+    ],
+    ids=["fits", "gpu-too-busy", "model-too-large"],
+)
+@pytest.mark.asyncio
+async def test_quoted_claim_is_the_vram_an_instance_reserves(
+    config, used, claim_gib, fraction, placed, quoted
+):
+    worker = _worker(load=linux_nvidia_1_4090_24gx1, total=H100_VRAM)
+    selector = _selector(config, [worker], {"a": [used]}, claim_gib * GIB, fraction)
+
+    candidates = await selector.select_candidates([worker])
+
+    assert len(candidates) == placed
+    assert selector.get_resource_claim().vram == int(quoted)
+    if placed:
+        booked = candidates[0].computed_resource_claim.vram
+        assert sum(booked.values()) == int(quoted)
