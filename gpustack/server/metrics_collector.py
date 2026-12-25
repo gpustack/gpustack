@@ -622,6 +622,74 @@ def _buffer_reports_locked(
     return duplicates
 
 
+def _is_api_key_request(metric: ModelUsageMetrics) -> bool:
+    """Return True when the metric represents an API-key authenticated call."""
+    access_key = getattr(metric, "access_key", None)
+    return (access_key is not None and access_key != "") or (
+        getattr(metric, "api_key_id", None) is not None
+    )
+
+
+def _needs_api_key_enrichment(metric: ModelUsageMetrics) -> bool:
+    return bool(metric.access_key) and (
+        metric.api_key_id is None
+        or metric.api_key_name is None
+        or metric.api_key_is_custom is None
+        or metric.consumer_principal_id is None
+    )
+
+
+async def _lookup_live_api_keys(
+    access_keys: Set[str],
+) -> Dict[str, Optional[ApiKey]]:
+    from gpustack.server.services import APIKeyService
+
+    api_key_service = APIKeyService()
+    key_by_ak: Dict[str, Optional[ApiKey]] = {}
+    for ak in access_keys:
+        try:
+            key_by_ak[ak] = await api_key_service.get_by_access_key(ak)
+        except Exception as e:
+            logger.debug("Skipping ingest-time API key enrichment for %r: %s", ak, e)
+            key_by_ak[ak] = None
+    return key_by_ak
+
+
+async def _lookup_caller_for_enrichment(
+    user_id: int,
+    user_cache: Dict[int, Optional[Principal]],
+) -> Optional[Principal]:
+    if user_id in user_cache:
+        return user_cache[user_id]
+    from gpustack.server.services import UserService
+
+    try:
+        user_cache[user_id] = await UserService().get_by_id(user_id)
+    except Exception as e:
+        logger.debug("Skipping ingest-time user lookup for %s: %s", user_id, e)
+        user_cache[user_id] = None
+    return user_cache[user_id]
+
+
+def _apply_enriched_api_key(
+    metric: ModelUsageMetrics,
+    api_key: ApiKey,
+    caller: Optional[Principal],
+) -> None:
+    if metric.api_key_id is None:
+        metric.api_key_id = api_key.id
+    if metric.api_key_name is None:
+        metric.api_key_name = api_key.name
+    if metric.api_key_is_custom is None:
+        metric.api_key_is_custom = api_key.is_custom
+    if metric.consumer_principal_id is not None:
+        return
+    if api_key.owner_principal_id is not None:
+        metric.consumer_principal_id = api_key.owner_principal_id
+    elif caller is not None and caller.kind == PrincipalType.USER:
+        metric.consumer_principal_id = caller.id
+
+
 async def enrich_api_key_metrics(metrics: List[ModelUsageMetrics]) -> None:
     """Capture API-key and consumer identity at ingest time before buffering.
 
@@ -636,68 +704,26 @@ async def enrich_api_key_metrics(metrics: List[ModelUsageMetrics]) -> None:
     if not metrics or db.engine is None:
         return
 
-    access_keys = {
-        m.access_key
-        for m in metrics
-        if m.access_key
-        and (
-            m.api_key_id is None
-            or m.api_key_name is None
-            or m.api_key_is_custom is None
-            or m.consumer_principal_id is None
-        )
-    }
+    access_keys = {m.access_key for m in metrics if _needs_api_key_enrichment(m)}
     if not access_keys:
         return
 
-    from gpustack.server.services import APIKeyService, UserService
-
-    api_key_service = APIKeyService()
-    user_service = UserService()
-    key_by_ak: Dict[str, Optional[ApiKey]] = {}
-    for ak in access_keys:
-        try:
-            key_by_ak[ak] = await api_key_service.get_by_access_key(ak)
-        except Exception as e:
-            logger.debug("Skipping ingest-time API key enrichment for %r: %s", ak, e)
-            key_by_ak[ak] = None
-
-    user_by_id: Dict[int, Optional[Principal]] = {}
+    key_by_ak = await _lookup_live_api_keys(access_keys)
+    user_cache: Dict[int, Optional[Principal]] = {}
     for metric in metrics:
-        if not metric.access_key:
+        api_key = key_by_ak.get(metric.access_key) if metric.access_key else None
+        if api_key is None or (
+            metric.api_key_id is not None and api_key.id != metric.api_key_id
+        ):
             continue
-        api_key = key_by_ak.get(metric.access_key)
-        if api_key is None:
-            continue
-        if metric.api_key_id is not None and api_key.id != metric.api_key_id:
-            # A different key row now holds this access_key; keep the original
-            # captured identity rather than adopting the replacement key.
-            continue
-        if metric.api_key_id is None:
-            metric.api_key_id = api_key.id
-        if metric.api_key_name is None:
-            metric.api_key_name = api_key.name
-        if metric.api_key_is_custom is None:
-            metric.api_key_is_custom = api_key.is_custom
-        if metric.consumer_principal_id is None:
-            if api_key.owner_principal_id is not None:
-                metric.consumer_principal_id = api_key.owner_principal_id
-            elif metric.user_id is not None:
-                if metric.user_id not in user_by_id:
-                    try:
-                        user_by_id[metric.user_id] = await user_service.get_by_id(
-                            metric.user_id
-                        )
-                    except Exception as e:
-                        logger.debug(
-                            "Skipping ingest-time user lookup for %s: %s",
-                            metric.user_id,
-                            e,
-                        )
-                        user_by_id[metric.user_id] = None
-                caller = user_by_id[metric.user_id]
-                if caller is not None and caller.kind == PrincipalType.USER:
-                    metric.consumer_principal_id = caller.id
+        caller = None
+        if (
+            metric.consumer_principal_id is None
+            and api_key.owner_principal_id is None
+            and metric.user_id is not None
+        ):
+            caller = await _lookup_caller_for_enrichment(metric.user_id, user_cache)
+        _apply_enriched_api_key(metric, api_key, caller)
 
 
 async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
@@ -1262,6 +1288,61 @@ def _validate_usage_metric(
     return True
 
 
+def _matching_live_api_key(
+    metric: ModelUsageMetrics,
+    api_key_by_access_key: Dict[str, ApiKey],
+) -> Optional[ApiKey]:
+    api_key = api_key_by_access_key.get(metric.access_key)
+    if (
+        api_key is not None
+        and metric.api_key_id is not None
+        and api_key.id != metric.api_key_id
+    ):
+        # The access_key now resolves to a replacement key row; do not
+        # attribute this historical request to the replacement key.
+        return None
+    return api_key
+
+
+def _apply_captured_api_key_snapshot(snapshot: dict, metric: ModelUsageMetrics) -> None:
+    """Prefer verified API-key and consumer metadata captured at auth/ingest time."""
+    if metric.api_key_id is not None:
+        snapshot["api_key_id"] = metric.api_key_id
+    if metric.api_key_name is not None:
+        snapshot["api_key_name"] = metric.api_key_name
+    if metric.api_key_is_custom is not None:
+        snapshot["api_key_is_custom"] = metric.api_key_is_custom
+    if metric.consumer_principal_id is not None:
+        snapshot["consumer_principal_id"] = metric.consumer_principal_id
+
+
+def _apply_consumer_principal_fallback(
+    snapshot: dict,
+    metric: ModelUsageMetrics,
+    user: Optional[Principal],
+    api_key: Optional[ApiKey],
+    is_api_key_request: bool,
+) -> None:
+    """Fill ``consumer_principal_id`` for cookie traffic and live no-Org keys."""
+    if "consumer_principal_id" in snapshot:
+        return
+    if not is_api_key_request and metric.organization_id:
+        try:
+            snapshot["consumer_principal_id"] = int(metric.organization_id)
+            return
+        except (TypeError, ValueError):
+            pass
+    can_fallback_to_personal = not is_api_key_request or (
+        api_key is not None and api_key.owner_principal_id is None
+    )
+    if (
+        can_fallback_to_personal
+        and user is not None
+        and user.kind == PrincipalType.USER
+    ):
+        snapshot["consumer_principal_id"] = user.id
+
+
 def _build_metric_snapshot(
     metric: ModelUsageMetrics,
     model_by_id: Dict[int, Model],
@@ -1273,16 +1354,8 @@ def _build_metric_snapshot(
     route_owner_by_id: Dict[int, int],
 ) -> dict:
     user = user_by_id.get(metric.user_id)
-    is_api_key_request = bool(metric.access_key) or metric.api_key_id is not None
-    api_key = api_key_by_access_key.get(metric.access_key)
-    if (
-        api_key is not None
-        and metric.api_key_id is not None
-        and api_key.id != metric.api_key_id
-    ):
-        # The access_key now resolves to a replacement key row; do not
-        # attribute this historical request to the replacement key.
-        api_key = None
+    is_api_key_request = _is_api_key_request(metric)
+    api_key = _matching_live_api_key(metric, api_key_by_access_key)
     model = model_by_id.get(metric.model_id)
     provider = provider_by_id.get(metric.provider_id)
     # Route name is resolved from the live table; falls back to None when
@@ -1366,55 +1439,16 @@ def _build_metric_snapshot(
             model_route_id=model_route_id,
             model_route_name=model_route_name,
         )
-    # Prefer the verified API-key and consumer identity captured at auth or
-    # ingest time so a key that is deleted, renamed, or replaced before flush
-    # still preserves its original attribution.
-    if metric.api_key_id is not None:
-        snapshot["api_key_id"] = metric.api_key_id
-    if metric.api_key_name is not None:
-        snapshot["api_key_name"] = metric.api_key_name
-    if metric.api_key_is_custom is not None:
-        snapshot["api_key_is_custom"] = metric.api_key_is_custom
-    if metric.consumer_principal_id is not None:
-        snapshot["consumer_principal_id"] = metric.consumer_principal_id
+    _apply_captured_api_key_snapshot(snapshot, metric)
     snapshot.setdefault("user_id", metric.user_id)
     snapshot.setdefault("provider_id", metric.provider_id)
     snapshot.setdefault("provider_name", metric.provider_name)
     snapshot.setdefault("provider_type", metric.provider_type)
     snapshot.setdefault("access_key", metric.access_key)
     snapshot.setdefault("api_key_is_custom", None)
-    # For cookie-authed traffic (not an API-key request) the direct middleware
-    # validates the ``X-Organization-Id`` header via ``get_tenant_context``
-    # before stamping ``organization_id``. API-key requests — including ones
-    # whose key row was already deleted before flush — never trust this header.
-    if (
-        "consumer_principal_id" not in snapshot
-        and not is_api_key_request
-        and metric.organization_id
-    ):
-        try:
-            snapshot["consumer_principal_id"] = int(metric.organization_id)
-        except (TypeError, ValueError):
-            pass
-    # Fallback for no-Org traffic — attribute the usage to the caller's
-    # personal domain (their own USER-principal). This covers:
-    #   * OSS regular users / cookie-authed Playground traffic with no Org,
-    #   * admin / "All"-scope callers whose resolved api_key has
-    #     ``owner_principal_id is None``.
-    # An API-key request whose key row is already gone and that carries no
-    # captured ``consumer_principal_id`` MUST stay explicitly unattributed
-    # rather than silently billing the user's personal account for what may
-    # have been an organization key.
-    can_fallback_to_personal = not is_api_key_request or (
-        api_key is not None and api_key.owner_principal_id is None
+    _apply_consumer_principal_fallback(
+        snapshot, metric, user, api_key, is_api_key_request
     )
-    if (
-        "consumer_principal_id" not in snapshot
-        and can_fallback_to_personal
-        and user is not None
-        and user.kind == PrincipalType.USER
-    ):
-        snapshot["consumer_principal_id"] = user.id
     return snapshot
 
 
@@ -1441,7 +1475,7 @@ async def _resolve_consumer_info_by_id(
         captured_consumer = getattr(m, "consumer_principal_id", None)
         if captured_consumer is not None:
             consumer_ids.add(captured_consumer)
-        if getattr(m, "access_key", None) or getattr(m, "api_key_id", None) is not None:
+        if _is_api_key_request(m):
             continue
         org = getattr(m, "organization_id", None)
         if not org:
