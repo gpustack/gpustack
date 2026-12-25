@@ -831,6 +831,10 @@ def backend_version_in_range(
 
 # How vLLM spells its scheduling policy flag, both ways round.
 VLLM_SCHEDULING_POLICY_FLAGS = ["scheduling-policy", "scheduling_policy"]
+VLLM_DISTRIBUTED_EXECUTOR_BACKEND_FLAGS = (
+    "distributed-executor-backend",
+    "distributed_executor_backend",
+)
 
 # How SGLang spells the flag that turns priority scheduling on.
 SGLANG_PRIORITY_SCHEDULING_FLAGS = [
@@ -1045,10 +1049,16 @@ def should_default_to_ray(
     """
     if image_name:
         return False
-    if not backend_version or "-custom" not in backend_version:
+    version = (backend_version or "").lower()
+    if not version.endswith("-custom"):
         return True
+    version = version.removesuffix("-custom")
+    if not version:
+        return True
+    if "+" not in version:
+        version = re.sub(r"-(cu[0-9]+)$", r"+\1", version)
     try:
-        return compare_versions(backend_version, _VLLM_RAY_DROPPED_FROM_DEFAULTS) < 0
+        return compare_versions(version, _VLLM_RAY_DROPPED_FROM_DEFAULTS) < 0
     except Exception:
         return True
 
@@ -1073,8 +1083,10 @@ def resolve_executor_backend(
     2. Otherwise the default depends on whether the runtime is user-supplied,
        via :func:`should_default_to_ray`.
     """
-    user_value = find_parameter(
-        backend_parameters, ["distributed-executor-backend"], tokenized=tokenized
+    user_value = find_last_parameter(
+        backend_parameters,
+        VLLM_DISTRIBUTED_EXECUTOR_BACKEND_FLAGS,
+        tokenized=tokenized,
     )
     if user_value is not None:
         return "mp" if user_value == "mp" else "ray"
