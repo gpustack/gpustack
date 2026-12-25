@@ -1129,12 +1129,16 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         fraction = self._mem_fraction_static_by_gpu_type.get(gpu_type) or 0
         allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
         return min(
-            self._usable_vram(
-                gpu.memory.total if gpu.memory else 0,
-                allocatable.vram.get(gpu.index, 0),
-                fraction,
-            )
-            for gpu in worker.status.gpu_devices
+            (
+                self._usable_vram(
+                    gpu.memory.total if gpu.memory else 0,
+                    allocatable.vram.get(gpu.index, 0),
+                    fraction,
+                )
+                for gpu in worker.status.gpu_devices
+            ),
+            # None of the GPUs selected on this worker may be schedulable.
+            default=0,
         )
 
     def _workers_by_gpu_budget(

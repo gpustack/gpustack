@@ -15,6 +15,9 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
 )
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.scorers.placement_scorer import PlacementScorer
+from gpustack.policies.worker_filters.gpu_schedulability_filter import (
+    GPUSchedulabilityFilter,
+)
 from gpustack.schemas.models import (
     BackendEnum,
     ComputedResourceClaim,
@@ -26,6 +29,7 @@ from tests.fixtures.workers.fixtures import (
     linux_nvidia_1_4090_24gx1,
     linux_nvidia_4_4080_16gx4,
 )
+from gpustack.schemas.workers import GPUDeviceConfig, GPUMaintenance
 from gpustack.utils.context_length import estimate_available_kv_bytes_per_gpu
 from tests.utils.model import new_model
 
@@ -83,7 +87,7 @@ def _selector(
             ),
         )
         for worker in workers
-        for index, share in enumerate(used[worker.name])
+        for index, share in enumerate(used.get(worker.name, []))
         if share
     ]
     selector_type, parameter = {
@@ -435,3 +439,40 @@ async def test_manual_data_parallel_refuses_gpus_too_small_when_idle(
     )
 
     assert candidates == []
+
+
+@pytest.mark.parametrize("cause", ["missing", "maintenance"])
+@pytest.mark.parametrize("names, placed", [("abc", True), ("bac", True), ("ab", False)])
+@pytest.mark.asyncio
+async def test_manual_multi_worker_skips_a_worker_without_usable_gpus(
+    config, names, placed, cause
+):
+    """Worker "b" keeps other GPUs, but none of those selected on it."""
+    workers = [_worker(i, name, total=80 * GIB) for i, name in enumerate(names, 1)]
+    selector = GPUSelector(
+        gpu_ids=[
+            f"{worker.name}:{gpu.type}:{gpu.index}"
+            for worker in workers
+            for gpu in worker.status.gpu_devices[:2]
+        ],
+        gpus_per_replica=4,
+    )
+    blocked = next(worker for worker in workers if worker.name == "b")
+    if cause == "missing":
+        blocked.status.gpu_devices = blocked.status.gpu_devices[2:]
+    else:
+        blocked.gpu_device_configs = {
+            f"uuid:{gpu.uuid}": GPUDeviceConfig(
+                uuid=gpu.uuid, maintenance=GPUMaintenance(enabled=True)
+            )
+            for gpu in blocked.status.gpu_devices[:2]
+        }
+    model = _selector(config, workers, {}, 130 * GIB, 0.5, gpu_selector=selector)._model
+    workers, _ = await GPUSchedulabilityFilter(model).filter(workers)
+    assert {worker.name for worker in workers} == set(names)
+
+    candidates = await _select(
+        config, workers, {}, 130 * GIB, 0.5, gpu_selector=selector
+    )
+
+    assert [set(_placement(c)) for c in candidates] == ([{"a", "c"}] if placed else [])
