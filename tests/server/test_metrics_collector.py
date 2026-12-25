@@ -213,13 +213,14 @@ def test_make_buffer_key():
         completed_at=_FIXED_COMPLETED_AT_MS,
     )
     # Segment order: model_id, provider_id, model, user_id, access_key,
-    # organization_id, model_route_id, cluster_id, operation, date.
-    assert _make_buffer_key(m) == f"1..qwen3-0.6b.2.abc..9...{_FIXED_DATE_ISO}"
+    # api_key_id, consumer_principal_id, organization_id, model_route_id,
+    # cluster_id, operation, date.
+    assert _make_buffer_key(m) == f"1..qwen3-0.6b.2.abc....9...{_FIXED_DATE_ISO}"
 
 
 def test_make_buffer_key_none_fields():
     m = ModelUsageMetrics(model="qwen3-0.6b", completed_at=_FIXED_COMPLETED_AT_MS)
-    assert _make_buffer_key(m) == f"..qwen3-0.6b.......{_FIXED_DATE_ISO}"
+    assert _make_buffer_key(m) == f"..qwen3-0.6b.........{_FIXED_DATE_ISO}"
 
 
 def test_make_buffer_key_route_separates_otherwise_identical_metrics():
@@ -1307,3 +1308,284 @@ def test_store_usage_metrics_loads_lora_base_model_by_id(monkeypatch):
     assert "name in" in sql
     assert "id in" in sql
     assert "1" in sql
+
+
+def test_make_buffer_key_separates_api_key_id_and_consumer_principal():
+    base = dict(
+        model="qwen3-0.6b",
+        model_id=1,
+        user_id=2,
+        access_key="abc",
+        model_route_id=9,
+        completed_at=_FIXED_COMPLETED_AT_MS,
+    )
+    assert _make_buffer_key(
+        ModelUsageMetrics(**base, api_key_id=10, consumer_principal_id=42)
+    ) != _make_buffer_key(
+        ModelUsageMetrics(**base, api_key_id=11, consumer_principal_id=42)
+    )
+    assert _make_buffer_key(
+        ModelUsageMetrics(**base, api_key_id=10, consumer_principal_id=42)
+    ) != _make_buffer_key(
+        ModelUsageMetrics(**base, api_key_id=10, consumer_principal_id=99)
+    )
+
+
+def test_deleted_org_api_key_preserves_captured_identity_and_consumer():
+    """Deleting an org API key before flush must retain captured key metadata
+    and organization consumer attribution instead of falling back to personal."""
+    user = SimpleNamespace(id=5, name="carol", kind=PrincipalType.USER, is_admin=False)
+    model = SimpleNamespace(
+        id=10, name="qwen3-0.6b", cluster_id=1, owner_principal_id=42
+    )
+    metric = ModelUsageMetrics(
+        model="qwen3-0.6b",
+        model_id=10,
+        user_id=user.id,
+        access_key="ak_deleted_org",
+        api_key_id=31,
+        api_key_name="org-a-key",
+        api_key_is_custom=False,
+        consumer_principal_id=42,
+    )
+    for model_map in ({}, {10: model}):
+        snapshot = _build_metric_snapshot(
+            metric,
+            model_map,
+            {},
+            {user.id: user},
+            {},  # deleted before flush
+            {1: "cluster-a"},
+            {},
+            {},
+        )
+        assert snapshot["api_key_id"] == 31
+        assert snapshot["api_key_name"] == "org-a-key"
+        assert snapshot["api_key_is_custom"] is False
+        assert snapshot["access_key"] == "ak_deleted_org"
+        assert snapshot["consumer_principal_id"] == 42
+
+
+def test_deleted_personal_all_scope_api_key_preserves_captured_identity():
+    user = SimpleNamespace(id=7, name="admin", kind=PrincipalType.USER, is_admin=True)
+    metric = ModelUsageMetrics(
+        model="qwen3-0.6b",
+        user_id=user.id,
+        access_key="ak_deleted_all",
+        api_key_id=44,
+        api_key_name="admin-all-key",
+        api_key_is_custom=True,
+        consumer_principal_id=user.id,
+    )
+    snapshot = _build_metric_snapshot(metric, {}, {}, {user.id: user}, {}, {}, {}, {})
+    assert snapshot["api_key_id"] == 44
+    assert snapshot["api_key_name"] == "admin-all-key"
+    assert snapshot["api_key_is_custom"] is True
+    assert snapshot["consumer_principal_id"] == 7
+
+
+def test_deleted_api_key_without_captured_metadata_stays_unattributed():
+    """An API-key request whose key row was already deleted before flush and
+    lacks captured consumer metadata must stay unattributed — never fall back
+    to the user's personal account and never trust client organization_id."""
+    user = SimpleNamespace(id=5, name="carol", kind=PrincipalType.USER, is_admin=False)
+    metric = ModelUsageMetrics(
+        model="qwen3-0.6b",
+        user_id=user.id,
+        access_key="ak_deleted_legacy",
+        organization_id="999",
+    )
+    snapshot = _build_metric_snapshot(metric, {}, {}, {user.id: user}, {}, {}, {}, {})
+    assert "consumer_principal_id" not in snapshot
+    assert snapshot["access_key"] == "ak_deleted_legacy"
+    assert "api_key_id" not in snapshot
+    assert "api_key_name" not in snapshot
+
+
+def test_replaced_api_key_prefers_original_captured_identity():
+    """If an access_key is deleted and recreated for another org before flush,
+    the original captured key ID, name, and consumer must win."""
+    user = SimpleNamespace(id=5, name="carol", kind=PrincipalType.USER, is_admin=False)
+    replacement_key = SimpleNamespace(
+        id=99,
+        name="replacement-org-b-key",
+        access_key="ak_reused",
+        is_custom=True,
+        owner_principal_id=88,
+    )
+    metric = ModelUsageMetrics(
+        model="qwen3-0.6b",
+        user_id=user.id,
+        access_key="ak_reused",
+        api_key_id=31,
+        api_key_name="original-org-a-key",
+        api_key_is_custom=False,
+        consumer_principal_id=42,
+    )
+    snapshot = _build_metric_snapshot(
+        metric,
+        {},
+        {},
+        {user.id: user},
+        {"ak_reused": replacement_key},
+        {},
+        {},
+        {},
+    )
+    assert snapshot["api_key_id"] == 31
+    assert snapshot["api_key_name"] == "original-org-a-key"
+    assert snapshot["api_key_is_custom"] is False
+    assert snapshot["consumer_principal_id"] == 42
+
+
+@pytest.mark.asyncio
+async def test_middleware_record_model_usage_captures_key_and_consumer(monkeypatch):
+    from gpustack.api.middlewares import record_model_usage
+
+    recorded = []
+
+    async def fake_accumulate(items):
+        recorded.extend(items)
+
+    monkeypatch.setattr(
+        "gpustack.api.middlewares.accumulate_gateway_metrics", fake_accumulate
+    )
+
+    user = SimpleNamespace(id=5, name="carol", kind=PrincipalType.USER, is_admin=False)
+    model = SimpleNamespace(id=10, name="qwen3-0.6b", cluster_id=1)
+    org_key = SimpleNamespace(
+        id=31,
+        name="org-key",
+        access_key="ak_org",
+        is_custom=False,
+        owner_principal_id=42,
+    )
+    all_key = SimpleNamespace(
+        id=32,
+        name="all-key",
+        access_key="ak_all",
+        is_custom=True,
+        owner_principal_id=None,
+    )
+    usage = SimpleNamespace(prompt_tokens=14, completion_tokens=12, total_tokens=26)
+
+    for key, completed, expected_consumer in (
+        (org_key, True, 42),
+        (org_key, False, 42),
+        (all_key, True, 5),
+    ):
+        req = SimpleNamespace(
+            state=SimpleNamespace(
+                user=user,
+                model=model,
+                api_key=key,
+                model_route_id=7,
+                inference_request_id="req-1",
+            ),
+            headers={"x-organization-id": "999"},
+            url=SimpleNamespace(path="/v1/chat/completions"),
+            method="POST",
+        )
+        await record_model_usage(
+            req, usage, OperationEnum.CHAT_COMPLETION, completed=completed
+        )
+        m = recorded[-1]
+        assert m.api_key_id == key.id
+        assert m.api_key_name == key.name
+        assert m.api_key_is_custom == key.is_custom
+        assert m.consumer_principal_id == expected_consumer
+        assert m.organization_id is None
+
+
+@pytest.mark.asyncio
+async def test_store_usage_metrics_deleted_org_key_preserves_consumer_info(monkeypatch):
+    """End-to-end flush check: a buffered org-key metric whose ApiKey row is
+    deleted before flush still writes api_key_id, api_key_name,
+    consumer_principal_id, consumer_name, and consumer_principal_kind on both
+    ModelUsage rollups and ModelUsageDetails rows."""
+    from contextlib import asynccontextmanager
+    from gpustack.server import metrics_collector as mc
+
+    user = SimpleNamespace(id=5, name="carol", kind=PrincipalType.USER, is_admin=False)
+    org = SimpleNamespace(id=42, name="org-alpha", kind=PrincipalType.ORG)
+    model = SimpleNamespace(
+        id=10,
+        name="qwen3-0.6b",
+        cluster_id=1,
+        owner_principal_id=42,
+        categories=[],
+    )
+
+    fake_session = MagicMock()
+    fake_session.exec = AsyncMock()
+    fake_session.commit = AsyncMock()
+    fake_session.rollback = AsyncMock()
+
+    @asynccontextmanager
+    async def fake_flush_session(_lock):
+        yield fake_session
+
+    monkeypatch.setattr(mc, "acquire_mysql_rollup_lock", AsyncMock(return_value=None))
+    monkeypatch.setattr(mc, "acquire_session_rollup_lock", AsyncMock())
+    monkeypatch.setattr(mc, "release_rollup_lock", AsyncMock())
+    monkeypatch.setattr(mc, "_flush_session", fake_flush_session)
+
+    monkeypatch.setattr(mc.Model, "all_by_fields", AsyncMock(return_value=[model]))
+    monkeypatch.setattr(mc.ModelProvider, "all_by_fields", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        mc.ApiKey, "all_by_fields", AsyncMock(return_value=[])
+    )  # deleted!
+    monkeypatch.setattr(mc.ModelRoute, "all_by_fields", AsyncMock(return_value=[]))
+    monkeypatch.setattr(mc.Cluster, "all_by_fields", AsyncMock(return_value=[]))
+
+    principal_calls = []
+
+    async def fake_principals(**kwargs):
+        principal_calls.append(kwargs)
+        # First call loads users; second call in _resolve_consumer_info_by_id loads consumers.
+        return [user] if len(principal_calls) == 1 else [user, org]
+
+    monkeypatch.setattr(mc.Principal, "all_by_fields", fake_principals)
+
+    written_rollups = []
+
+    async def fake_upsert(_session, usage_row, auto_commit=True):
+        written_rollups.append(usage_row)
+
+    monkeypatch.setattr(mc, "create_or_update_model_usage", fake_upsert)
+
+    metric = ModelUsageMetrics(
+        model="qwen3-0.6b",
+        model_id=10,
+        user_id=5,
+        access_key="ak_deleted_org",
+        api_key_id=31,
+        api_key_name="org-alpha-key",
+        api_key_is_custom=False,
+        consumer_principal_id=42,
+        input_token=14,
+        output_token=12,
+        total_token=26,
+        completed=True,
+        completed_at=_FIXED_COMPLETED_AT_MS,
+        operation=OperationEnum.CHAT_COMPLETION,
+    )
+    await store_usage_metrics([metric], [metric])
+
+    assert len(written_rollups) == 1
+    rollup = written_rollups[0]
+    assert rollup.api_key_id == 31
+    assert rollup.api_key_name == "org-alpha-key"
+    assert rollup.consumer_principal_id == 42
+    assert rollup.consumer_name == "org-alpha"
+    assert rollup.consumer_principal_kind == "org"
+
+    fake_session.exec.assert_awaited_once()
+    detail_params = fake_session.exec.await_args.kwargs["params"]
+    assert len(detail_params) == 1
+    detail = detail_params[0]
+    assert detail["api_key_id"] == 31
+    assert detail["api_key_name"] == "org-alpha-key"
+    assert detail["consumer_principal_id"] == 42
+    assert detail["consumer_name"] == "org-alpha"
+    assert detail["consumer_principal_kind"] == "org"
