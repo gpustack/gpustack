@@ -108,20 +108,20 @@ GPUStack supports a wide range of accelerators for AI inference:
     <div class="logo-tile" data-tooltip="Hygon DCU">
         <img src="../assets/logos/hygon.png" alt="Hygon" class="off-glb">
     </div>
+    <div class="logo-tile" data-tooltip="T-Head PPU">
+        <img src="../assets/logos/thead.png" alt="T-Head" class="off-glb">
+    </div>
+    <div class="logo-tile" data-tooltip="MetaX GPU">
+        <img src="../assets/logos/metax.png" alt="MetaX" class="off-glb">
+    </div>
     <div class="logo-tile" data-tooltip="MThreads GPU">
         <img src="../assets/logos/mthreads.png" alt="MThreads" class="off-glb">
     </div>
     <div class="logo-tile" data-tooltip="Iluvatar GPU">
         <img src="../assets/logos/iluvatar.png" alt="Iluvatar" class="off-glb">
     </div>
-    <div class="logo-tile" data-tooltip="MetaX GPU">
-        <img src="../assets/logos/metax.png" alt="MetaX" class="off-glb">
-    </div>
     <div class="logo-tile" data-tooltip="Cambricon MLU">
         <img src="../assets/logos/cambricon.png" alt="Cambricon" class="off-glb">
-    </div>
-    <div class="logo-tile" data-tooltip="T-Head PPU">
-        <img src="../assets/logos/thead.png" alt="T-Head" class="off-glb">
     </div>
     <div class="logo-tile" data-tooltip="Intel GPU">
         <img src="../assets/logos/intel.png" alt="Intel" class="off-glb">

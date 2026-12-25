@@ -257,6 +257,10 @@ assert.ok(
     )
 );
 standalone.renderCardSelector();
+const vendors = standalone.nodes['card-selector'].children.map(node => node.dataset.value);
+const thead = vendors.indexOf('t-head');
+assert.ok(thead >= 0);
+assert.equal(vendors[thead + 1], 'maca', 'T-Head precedes MetaX as in Add Worker');
 const cambricon = standalone.nodes['card-selector'].children.find(
     node => node.dataset.value === 'cambricon'
 );

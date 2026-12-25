@@ -1086,11 +1086,11 @@ function renderCardSelector() {
         { id: 'amd', name: cardDict.amd, framework: 'ROCm' },
         { id: 'ascend', name: cardDict.ascend, framework: 'CANN' },
         { id: 'hygon', name: cardDict.hygon, framework: 'DTK' },
+        { id: 't-head', name: cardDict.t_head || cardDict['t-head'], framework: 'HGGC' },
+        { id: 'maca', name: cardDict.maca, framework: 'MACA' },
         { id: 'mthreads', name: cardDict.mthreads, framework: 'MUSA' },
         { id: 'iluvatar', name: cardDict.iluvatar, framework: 'CoreX' },
-        { id: 'cambricon', name: cardDict.cambricon, framework: 'Neuware' },
-        { id: 'maca', name: cardDict.maca, framework: 'MACA' },
-        { id: 't-head', name: cardDict.t_head || cardDict['t-head'], framework: 'HGGC' }
+        { id: 'cambricon', name: cardDict.cambricon, framework: 'Neuware' }
     ];
     allCards.forEach(card => {
         const framework = card.framework.toLowerCase();
