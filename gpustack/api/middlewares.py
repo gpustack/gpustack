@@ -44,7 +44,7 @@ from gpustack.schemas.model_usage import OperationEnum
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.models import Model
 from gpustack.schemas.users import User
-from gpustack.security import JWTManager
+from gpustack.security import JWTManager, session_revocation_key
 from gpustack.api.auth import (
     GATEWAY_HOP_HEADER,
     OIDC_ID_TOKEN_COOKIE_NAME,
@@ -943,7 +943,7 @@ def _maybe_refresh_session_cookies(
             secure = scope.get("scheme") == "https"
             new_token = jwt_manager.create_jwt_token(
                 username=payload['sub'],
-                sid=payload.get('sid'),
+                sid=session_revocation_key(payload, token),
             )
             refreshed = [
                 (

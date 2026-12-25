@@ -10,6 +10,7 @@ import pytest
 import pytest_asyncio
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -36,6 +37,7 @@ from gpustack.server.services import (
     UserService,
     _HA_REVOKED_SESSION_CACHE_TTL_SECONDS,
     _revoked_session_cache_ttl,
+    _upsert_revoked_session,
 )
 
 
@@ -132,7 +134,7 @@ def _session_set_cookies(response):
 
 
 @pytest.mark.asyncio
-async def test_logout_invalidates_session_cookie_replay(
+async def test_logout_invalidates_session_cookie_after_logout(
     monkeypatch, tmp_path, revoked_session_db
 ):
     app = _make_test_app(monkeypatch, tmp_path, revoked_session_db)
@@ -159,13 +161,13 @@ async def test_logout_invalidates_session_cookie_replay(
         assert "SameSite=lax" in session_cookies[0]
         assert "Secure" in session_cookies[0]
 
-        replay_resp = client.get("/v2/users/me", headers=_cookie_header(cookie_value))
-        assert replay_resp.status_code == 401
-        assert _session_set_cookies(replay_resp) == []
+        reused_resp = client.get("/v2/users/me", headers=_cookie_header(cookie_value))
+        assert reused_resp.status_code == 401
+        assert _session_set_cookies(reused_resp) == []
 
 
 @pytest.mark.asyncio
-async def test_logout_near_expiry_does_not_reissue_cookie_and_rejects_replay(
+async def test_logout_near_expiry_does_not_reissue_cookie_and_rejects_reuse(
     monkeypatch, tmp_path, revoked_session_db
 ):
     app = _make_test_app(monkeypatch, tmp_path, revoked_session_db, expire_minutes=120)
@@ -189,9 +191,9 @@ async def test_logout_near_expiry_does_not_reissue_cookie_and_rejects_replay(
         assert len(session_cookies) == 1
         assert "Max-Age=0" in session_cookies[0]
 
-        replay_resp = client.get("/v2/users/me", headers=_cookie_header(expiring_token))
-        assert replay_resp.status_code == 401
-        assert _session_set_cookies(replay_resp) == []
+        reused_resp = client.get("/v2/users/me", headers=_cookie_header(expiring_token))
+        assert reused_resp.status_code == 401
+        assert _session_set_cookies(reused_resp) == []
 
 
 @pytest.mark.asyncio
@@ -322,7 +324,53 @@ async def test_legacy_token_without_sid_revoked_on_logout_and_cli_jwt_works(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cookie_case", ["missing", "invalid", "expired"])
+@pytest.mark.parametrize("logout_with", ["legacy", "refreshed"])
+async def test_legacy_token_refresh_shares_revocation_key_both_directions(
+    monkeypatch, tmp_path, revoked_session_db, logout_with
+):
+    app = _make_test_app(monkeypatch, tmp_path, revoked_session_db, expire_minutes=120)
+    jwt_manager = app.state.jwt_manager
+
+    legacy_token = pyjwt.encode(
+        {"sub": "admin", "exp": int(time.time()) + 5 * 60},
+        jwt_manager.secret_key,
+        algorithm=jwt_manager.algorithm,
+    )
+    expected_key = session_revocation_key({"sub": "admin"}, legacy_token)
+
+    with TestClient(app, base_url="https://localhost") as client:
+        refreshed_resp = client.get(
+            "/v2/users/me", headers=_cookie_header(legacy_token)
+        )
+        assert refreshed_resp.status_code == 200
+        refreshed_token = refreshed_resp.cookies[SESSION_COOKIE_NAME]
+        refreshed_payload = jwt_manager.decode_jwt_token(refreshed_token)
+        assert refreshed_payload["sid"] == expected_key
+
+        logout_token = legacy_token if logout_with == "legacy" else refreshed_token
+        assert (
+            client.post(
+                "/auth/logout", headers=_cookie_header(logout_token)
+            ).status_code
+            == 200
+        )
+
+        assert (
+            client.get("/v2/users/me", headers=_cookie_header(legacy_token)).status_code
+            == 401
+        )
+        assert (
+            client.get(
+                "/v2/users/me", headers=_cookie_header(refreshed_token)
+            ).status_code
+            == 401
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cookie_case", ["missing", "invalid", "expired", "missing_sub"]
+)
 async def test_logout_ignores_unusable_cookies_without_db_writes(
     monkeypatch, tmp_path, revoked_session_db, cookie_case
 ):
@@ -337,6 +385,9 @@ async def test_logout_ignores_unusable_cookies_without_db_writes(
             "admin", expires_delta=timedelta(seconds=-30)
         )
         headers = _cookie_header(expired)
+    elif cookie_case == "missing_sub":
+        non_session = jwt_manager.create_token({"consumer": "gpustack-1"})
+        headers = _cookie_header(non_session)
 
     with TestClient(app, base_url="https://localhost") as client:
         resp = client.post("/auth/logout", headers=headers)
@@ -453,3 +504,62 @@ async def test_revoked_session_cleanup_prunes_only_expired_rows(revoked_session_
         assert remaining == ["active-sid-1"]
     assert await service.is_revoked("active-sid-1") is True
     assert session_revocation_key({"sid": "active-sid-1"}, "tok") == "active-sid-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing_after_rollback", [True, False])
+async def test_upsert_revoked_session_recovers_from_integrity_error(
+    existing_after_rollback,
+):
+    now = datetime.now(timezone.utc)
+    earlier = now + timedelta(minutes=5)
+    later = now + timedelta(minutes=30)
+    existing_row = (
+        RevokedSession(sid="race-sid", expires_at=earlier)
+        if existing_after_rollback
+        else None
+    )
+
+    session = MagicMock()
+    session.get = AsyncMock(side_effect=[None, existing_row])
+    session.add = MagicMock()
+    session.rollback = AsyncMock()
+    session.commit = AsyncMock(
+        side_effect=[
+            IntegrityError("INSERT", {}, Exception("duplicate key")),
+            None,
+        ]
+    )
+
+    await _upsert_revoked_session(session, "race-sid", later)
+
+    session.rollback.assert_awaited_once()
+    assert session.commit.await_count == 2
+    if existing_after_rollback:
+        assert existing_row.expires_at == later
+    else:
+        assert session.add.call_count == 2
+        reinserted = session.add.call_args_list[-1].args[0]
+        assert isinstance(reinserted, RevokedSession)
+        assert reinserted.sid == "race-sid"
+        assert reinserted.expires_at == later
+
+
+@pytest.mark.asyncio
+async def test_upsert_revoked_session_rolls_back_on_retry_commit_failure():
+    now = datetime.now(timezone.utc)
+    session = MagicMock()
+    session.get = AsyncMock(side_effect=[None, None])
+    session.add = MagicMock()
+    session.rollback = AsyncMock()
+    session.commit = AsyncMock(
+        side_effect=[
+            IntegrityError("INSERT", {}, Exception("duplicate key")),
+            RuntimeError("database unavailable"),
+        ]
+    )
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        await _upsert_revoked_session(session, "fail-sid", now + timedelta(minutes=10))
+
+    assert session.rollback.await_count == 2

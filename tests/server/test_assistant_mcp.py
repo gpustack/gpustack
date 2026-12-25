@@ -132,6 +132,11 @@ def app_factory(config, monkeypatch):
         "get_by_username",
         AsyncMock(side_effect={user.name: user for user in users.values()}.get),
     )
+    monkeypatch.setattr(
+        auth.RevokedSessionService,
+        "is_revoked",
+        AsyncMock(return_value=False),
+    )
     monkeypatch.setattr(tenant, "_resolve_effective_org_role", role)
     monkeypatch.setattr(tenant, "_user_group_principal_ids", AsyncMock(return_value=[]))
     monkeypatch.setattr(

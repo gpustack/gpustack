@@ -1603,6 +1603,9 @@ async def _revoke_session_cookie(request: Request) -> None:
         return
     if not isinstance(payload, dict):
         return
+    subject = payload.get("sub")
+    if not isinstance(subject, str) or not subject:
+        return
 
     now = datetime.now(timezone.utc)
     exp = payload.get("exp")

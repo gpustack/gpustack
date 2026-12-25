@@ -2670,6 +2670,14 @@ def _normalize_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+async def _commit_or_rollback(session: AsyncSession) -> None:
+    try:
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
+
+
 async def _upsert_revoked_session(
     session: AsyncSession, sid: str, expires_at: datetime
 ) -> None:
@@ -2678,7 +2686,7 @@ async def _upsert_revoked_session(
         if expires_at > _normalize_utc(existing.expires_at):
             existing.expires_at = expires_at
             session.add(existing)
-            await session.commit()
+            await _commit_or_rollback(session)
         return
 
     session.add(RevokedSession(sid=sid, expires_at=expires_at))
@@ -2687,10 +2695,13 @@ async def _upsert_revoked_session(
     except IntegrityError:
         await session.rollback()
         existing = await session.get(RevokedSession, sid)
-        if existing is not None and expires_at > _normalize_utc(existing.expires_at):
+        if existing is None:
+            session.add(RevokedSession(sid=sid, expires_at=expires_at))
+            await _commit_or_rollback(session)
+        elif expires_at > _normalize_utc(existing.expires_at):
             existing.expires_at = expires_at
             session.add(existing)
-            await session.commit()
+            await _commit_or_rollback(session)
 
 
 class RevokedSessionService:
