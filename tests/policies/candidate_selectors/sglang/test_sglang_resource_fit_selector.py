@@ -697,6 +697,80 @@ async def test_sglang_native_dp_checks_allocated_workers(
 
 
 @pytest.mark.asyncio
+async def test_manual_tp16_replica_uses_available_worker_pair(config, monkeypatch):
+    from gpustack.policies.candidate_selectors import base_candidate_selector
+
+    monkeypatch.setattr(
+        base_candidate_selector,
+        "get_pretrained_config_with_workers",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                num_attention_heads=32, max_position_embeddings=32768
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        "gpustack.policies.utils.get_model_weight_size", lambda *args: 14 << 30
+    )
+    workers = [
+        linux_nvidia_22_H100_80gx8(),
+        linux_nvidia_23_H100_80gx8(),
+        linux_nvidia_24_H100_80gx8(),
+        linux_nvidia_25_H100_80gx8(),
+    ]
+    model = new_model(
+        1,
+        "tp16",
+        replicas=2,
+        huggingface_repo_id="org/model",
+        backend=BackendEnum.SGLANG,
+        backend_parameters=["--tp=16", "--mem-fraction-static=0.8"],
+        gpu_selector=GPUSelector(
+            gpus_per_replica=16,
+            gpu_ids=[
+                f"{worker.name}:cuda:{index}"
+                for worker in workers
+                for index in range(8)
+            ],
+        ),
+    )
+    selector = SGLangResourceFitSelector(
+        config, model, [], resource_view=ResourceView([])
+    )
+    candidates = await selector.select_candidates(workers)
+    assert len(candidates) == 1, selector.get_messages()
+    [first] = candidates
+    assert {first.worker.id, first.subordinate_workers[0].worker_id} == {
+        worker.id for worker in workers[:2]
+    }
+
+    instance = new_model_instance(
+        1,
+        "tp16-1",
+        model.id,
+        worker_id=first.worker.id,
+        state=ModelInstanceStateEnum.SCHEDULED,
+        gpu_indexes=first.gpu_indexes,
+        computed_resource_claim=first.computed_resource_claim,
+    )
+    instance.distributed_servers = DistributedServers(
+        subordinate_workers=first.subordinate_workers
+    )
+    selector = SGLangResourceFitSelector(
+        config, model, [instance], resource_view=ResourceView([instance])
+    )
+
+    candidates = await selector.select_candidates(workers)
+    assert len(candidates) == 1, selector.get_messages()
+    [second] = candidates
+    [subordinate] = second.subordinate_workers
+    assert {second.worker.id, subordinate.worker_id} == {
+        worker.id for worker in workers[2:]
+    }
+    assert second.gpu_indexes == subordinate.gpu_indexes == list(range(8))
+
+
+@pytest.mark.asyncio
 async def test_manual_schedule_to_2_worker_4_gpu_select_main_with_most_gpus(
     config,
     manual_sglang_metadata,
