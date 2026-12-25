@@ -75,8 +75,10 @@ def test_a_mojibake_value_is_dropped_not_stored():
     # U+FFFD; the original characters are gone, so the tag is dropped
     # rather than stored as a value no filter can match. A correctly
     # decoded non-ASCII value is kept verbatim.
-    tags = {"user-agent": "audit-ua/caf\ufffd-\ufffd-\ufffdmlaut",
-            "app_id": "café-ñ-ümlaut"}
+    tags = {
+        "user-agent": "audit-ua/caf\ufffd-\ufffd-\ufffdmlaut",
+        "app_id": "café-ñ-ümlaut",
+    }
 
     assert _bounded_tags(tags) == {"app_id": "café-ñ-ümlaut"}
 
