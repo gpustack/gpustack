@@ -59,15 +59,6 @@ _cache_ram_revision: Optional[str] = None
 _cache_ram: Dict[int, int] = {}
 
 
-def vram_allocated_for_index(vram: Dict[int, int], index: Optional[int]) -> int:
-    """Allocated VRAM for one GPU of a worker, given the worker's
-    {gpu_index: vram} aggregation. 0 when the device index is unknown or no
-    instance is assigned to it — shared fallback semantics for every place
-    that injects allocated into a device payload (/v2/workers and
-    /v1/gpu-devices, REST and watch)."""
-    return vram.get(index, 0) if index is not None else 0
-
-
 def _cache_key_for(worker_id: int) -> str:
     return f"WorkerAllocated.worker.{worker_id}"
 
@@ -100,10 +91,16 @@ async def _allocation_entries(worker_ids: Iterable[int]) -> Dict[int, _Allocatio
         return entries
 
 
-async def _query_model_allocations(worker_ids: List[int]) -> Dict[int, Allocated]:
+def model_bindings_statement(worker_ids: List[int], *columns):
+    """Select every instance that may hold resources on the given workers.
+
+    Args:
+        worker_ids: The workers of interest.
+        columns: ModelInstance columns to load besides those used for accounting.
+    """
     # A subordinate can be on this page even if its primary is not. Its binding
     # lives in JSON, so match it in the portable aggregation step.
-    statement = (
+    return (
         select(ModelInstance)
         .where(
             or_(
@@ -120,11 +117,15 @@ async def _query_model_allocations(worker_ids: List[int]) -> Dict[int, Allocated
                 ModelInstance.role,
                 ModelInstance.deleted_at,
                 ModelInstance.distributed_servers,
+                *columns,
             )
         )
     )
+
+
+async def _query_model_allocations(worker_ids: List[int]) -> Dict[int, Allocated]:
     async with async_session() as session:
-        rows = (await session.exec(statement)).all()
+        rows = (await session.exec(model_bindings_statement(worker_ids))).all()
     return compute_workers_allocated(rows, worker_ids)
 
 
@@ -207,28 +208,36 @@ async def invalidate_cache_workers_ram() -> None:
     await delete_cache_by_key(_key=CACHE_RAM_KEY)
 
 
-async def get_worker_vram_allocated(worker_id: int) -> Dict[int, int]:
-    """Read model VRAM allocations without loading cache-service RAM claims."""
-    return dict((await _get_model_worker_allocated(worker_id)).vram)
+def _with_ram(allocated: Allocated, ram: int = 0) -> Allocated:
+    """Copy a shared cache entry, adding RAM held outside of model instances."""
+    return Allocated(
+        ram=allocated.ram + ram,
+        vram=dict(allocated.vram),
+        cpu_millicores=allocated.cpu_millicores,
+        vram_by_type={
+            gpu_type: dict(vram) for gpu_type, vram in allocated.vram_by_type.items()
+        },
+    )
 
 
-async def get_workers_vram_allocated(
+async def get_worker_model_allocated(worker_id: int) -> Allocated:
+    """Read model allocations without loading cache-service RAM claims."""
+    return _with_ram(await _get_model_worker_allocated(worker_id))
+
+
+async def get_workers_model_allocated(
     worker_ids: Iterable[int],
-) -> Dict[int, Dict[int, int]]:
-    """Return VRAM by worker and device without reading cache-service RAM."""
+) -> Dict[int, Allocated]:
+    """Read model allocations by worker without loading cache-service RAM claims."""
     models = await _get_model_workers_allocated(worker_ids)
-    return {wid: dict(model.vram) for wid, model in models.items()}
+    return {wid: _with_ram(model) for wid, model in models.items()}
 
 
 async def get_worker_allocated(worker_id: int) -> Allocated:
     """Combine cached model allocations with committed cache reservations."""
     model_allocated = await _get_model_worker_allocated(worker_id)
     cache_ram = await _get_cache_workers_ram()
-    return Allocated(
-        ram=model_allocated.ram + cache_ram.get(worker_id, 0),
-        vram=dict(model_allocated.vram),
-        cpu_millicores=model_allocated.cpu_millicores,
-    )
+    return _with_ram(model_allocated, cache_ram.get(worker_id, 0))
 
 
 async def get_workers_allocated(worker_ids: Iterable[int]) -> Dict[int, Allocated]:
@@ -242,12 +251,7 @@ async def get_workers_allocated(worker_ids: Iterable[int]) -> Dict[int, Allocate
         return {}
     cache_ram = await _get_cache_workers_ram()
     return {
-        wid: Allocated(
-            ram=model.ram + cache_ram.get(wid, 0),
-            vram=dict(model.vram),
-            cpu_millicores=model.cpu_millicores,
-        )
-        for wid, model in models.items()
+        wid: _with_ram(model, cache_ram.get(wid, 0)) for wid, model in models.items()
     }
 
 

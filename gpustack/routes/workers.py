@@ -4,7 +4,7 @@ import base64
 import uuid
 import logging
 import asyncio
-from typing import Annotated, Optional, List, Dict, Any, Set, Tuple
+from typing import Annotated, Optional, List, Dict, Any, Set
 from sqlalchemy import and_, or_
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -63,11 +63,12 @@ from gpustack.schemas.workers import (
     WorkerStatusStored,
     WorkerStateEnum,
 )
+from gpustack.policies.base import Allocated
+from gpustack.policies.resource_view import compute_allocatable, gpu_vram_usage
 from gpustack.server.bus import Event, EventType, event_field
 from gpustack.server.worker_allocated_cache import (
     get_worker_allocated,
     get_workers_allocated,
-    vram_allocated_for_index,
 )
 from gpustack.schemas.clusters import (
     Cluster,
@@ -112,48 +113,50 @@ create_worker_semaphore = asyncio.Semaphore(10)
 def to_worker_public(
     input: Worker,
     me: bool,
-    allocated: Tuple[int, Dict[int, int]] = (0, {}),
+    allocated: Optional[Allocated] = None,
 ) -> WorkerPublic:
     data = input.model_dump()
     if me:
         data['me'] = me
 
-    _inject_allocated_into_status(data.get('status'), allocated)
+    public = WorkerPublic.model_validate(data)
+    _inject_allocated(public, allocated or Allocated(ram=0, vram={}))
+    return public
 
-    return WorkerPublic.model_validate(data)
 
-
-def _inject_allocated_into_status(
-    status: Optional[dict],
-    allocated: Tuple[int, Dict[int, int]],
-):
-    """Override status.memory.allocated and gpu_devices[*].memory.allocated
-    with values aggregated server-side from current ModelInstance assignments.
+def _inject_allocated(worker: WorkerPublic, allocated: Allocated):
+    """Override the allocated and allocatable memory of the worker and its GPUs
+    with values computed server-side from current ModelInstance assignments.
 
     The worker's self-reported values are ignored: they can lag arbitrarily
     when the worker is offline or its cache is stale. Following the K8s
     Node.Allocated pattern, the orchestrator's view of "what's scheduled
     here" is what the UI shows.
     """
+    status = worker.status
     if status is None:
         return
-    ram, vram = allocated
-    memory = status.get('memory')
-    if memory is not None:
-        memory['allocated'] = ram
-    for device in status.get('gpu_devices') or []:
-        device_memory = device.get('memory')
-        if device_memory is None:
+    if status.memory is not None:
+        status.memory.allocated = allocated.ram
+        status.memory.allocatable = (
+            compute_allocatable(worker, allocated).ram
+            if status.memory.total is not None
+            else None
+        )
+    usage = gpu_vram_usage(worker, allocated)
+    for device in status.gpu_devices or []:
+        if device.memory is None:
             continue
-        device_memory['allocated'] = vram_allocated_for_index(vram, device.get('index'))
+        vram = usage[(device.type or "", device.index)]
+        device.memory.allocated = vram.allocated
+        device.memory.allocatable = vram.allocatable
 
 
-async def _lookup_allocated(worker_id: int) -> Tuple[int, Dict[int, int]]:
-    """Cache-backed (ram, vram) lookup for a worker. Per-worker cache key
+async def _lookup_allocated(worker_id: int) -> Allocated:
+    """Cache-backed lookup for a worker. Per-worker cache key
     invalidated by ModelInstanceService on writes that touch this worker
     (see server.worker_allocated_cache)."""
-    allocated = await get_worker_allocated(worker_id)
-    return (allocated.ram, allocated.vram)
+    return await get_worker_allocated(worker_id)
 
 
 async def _inject_allocated_into_event(event: Event):
@@ -174,13 +177,7 @@ async def _inject_allocated_into_event(event: Event):
     ):
         return
 
-    ram, vram = await _lookup_allocated(worker.id)
-    if worker.status.memory is not None:
-        worker.status.memory.allocated = ram
-    for device in worker.status.gpu_devices or []:
-        if device.memory is None:
-            continue
-        device.memory.allocated = vram_allocated_for_index(vram, device.index)
+    _inject_allocated(worker, await _lookup_allocated(worker.id))
 
 
 def _build_worker_list_filters(name, uuid, cluster_id, search):
@@ -340,11 +337,7 @@ async def get_workers(
             worker.id for worker in worker_list.items
         )
         public_list = [
-            to_worker_public(
-                worker,
-                me_id == worker.id,
-                (allocations[worker.id].ram, allocations[worker.id].vram),
-            )
+            to_worker_public(worker, me_id == worker.id, allocations[worker.id])
             for worker in worker_list.items
         ]
         return WorkersPublic(items=public_list, pagination=worker_list.pagination)
@@ -417,21 +410,27 @@ async def update_worker_labels(
     return Response(status_code=204)
 
 
+def _allocated_key(allocated: Allocated) -> tuple:
+    """Identify the allocations that show in a projected ``WorkerPublic``."""
+    return (
+        allocated.ram,
+        frozenset(allocated.vram.items()),
+        frozenset(
+            (gpu_type, frozenset(vram.items()))
+            for gpu_type, vram in allocated.vram_by_type.items()
+        ),
+    )
+
+
 def _cached_worker_public(
     worker: Worker,
     me: bool,
-    allocated: Tuple[int, Dict[int, int]],
+    allocated: Allocated,
     cluster_kv_transfer_ifname: Optional[str] = None,
 ) -> WorkerPublic:
     """Reuse projected ``WorkerPublic`` on a detached cached ``Worker`` when
     the caller scope, allocated view, and cluster KV-transfer default match."""
-    ram, vram = allocated
-    cache_key = (
-        me,
-        ram,
-        tuple(sorted(vram.items())) if vram else (),
-        cluster_kv_transfer_ifname,
-    )
+    cache_key = (me, _allocated_key(allocated), cluster_kv_transfer_ifname)
     pub_cache = getattr(worker, "_public_view_cache", None)
     if pub_cache is not None and cache_key in pub_cache:
         return pub_cache[cache_key]
@@ -450,19 +449,13 @@ def _cached_worker_public(
 def _cached_worker_public_json(
     worker: Worker,
     me: bool,
-    allocated: Tuple[int, Dict[int, int]],
+    allocated: Allocated,
     cluster_kv_transfer_ifname: Optional[str] = None,
 ) -> bytes:
     """Reuse pre-serialized ``WorkerPublic`` JSON bytes on a detached cached
     ``Worker`` so frequent worker identity polls avoid repeated Pydantic
     projection and FastAPI ``jsonable_encoder`` work."""
-    ram, vram = allocated
-    cache_key = (
-        me,
-        ram,
-        tuple(sorted(vram.items())) if vram else (),
-        cluster_kv_transfer_ifname,
-    )
+    cache_key = (me, _allocated_key(allocated), cluster_kv_transfer_ifname)
     json_cache = getattr(worker, "_public_json_cache", None)
     if json_cache is not None and cache_key in json_cache:
         return json_cache[cache_key]

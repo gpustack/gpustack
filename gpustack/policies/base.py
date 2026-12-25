@@ -104,6 +104,20 @@ class Allocatable(AllocationResource):
 @dataclass
 class Allocated(AllocationResource):
     cpu_millicores: int = 0
+    vram_by_type: Dict[Optional[str], Dict[int, int]] = field(
+        default_factory=dict, compare=False
+    )
+    """``vram`` split by GPU type, since GPUs of different types on one worker can
+    share an index. Claims under ``None`` have no type and count against all."""
+
+    def vram_for(self, gpu_type: Optional[str] = None) -> Dict[int, int]:
+        """Sum the claims per index on GPUs of one type, or of any type."""
+        if not gpu_type or not self.vram_by_type:
+            return dict(self.vram)
+        vram = dict(self.vram_by_type.get(None, {}))
+        for index, claim in self.vram_by_type.get(gpu_type, {}).items():
+            vram[index] = vram.get(index, 0) + claim
+        return vram
 
 
 @dataclass
