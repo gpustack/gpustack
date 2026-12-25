@@ -1,5 +1,5 @@
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import replace
 from typing import Dict, List, Optional, Tuple
 
@@ -914,6 +914,12 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         event_msg_list = []
         if message := self._single_worker_tp_error(self._best_multi_gpu_group_size):
             event_msg_list.append(message)
+        # Changing the tensor parallel size does not help when VRAM is short, so the
+        # shortage is reported next to the parallelism error.
+        vram_is_short = (
+            not self._is_diffusion
+            and self._best_multi_gpu_group_vram < self._vram_claim
+        )
 
         # Nothing was measured: no worker offered a GPU set this branch could
         # size, so the counters are still at their initial zero. Printing them
@@ -932,7 +938,7 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
             event_msg_list.append(
                 "No worker offered a GPU set that could be sized for this model."
             )
-        elif len(event_msg_list) == 0:
+        elif len(event_msg_list) == 0 or vram_is_short:
             fraction = self._mem_fraction_static_by_gpu_type.get(gpu_type)
             if self._is_diffusion:
                 event_msg = f"SGLang Diffusion requires each GPU to provide {byte_to_gib(int(self._cal_effective_vram(gpu_type)))} GiB of allocatable VRAM when running in parallel."
@@ -985,27 +991,17 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 resource_view=self._resource_view,
             )
 
+            workers_candidates = []
+            may_mix_groups = False
             for gpu_list in gpu_group:
                 if len(gpu_list) <= 1:
                     continue
-                worker_gpu_cnt = {}
-                for gpu_info in gpu_list:
-                    if not worker_gpu_cnt.get(gpu_info.worker_id):
-                        worker_gpu_cnt[gpu_info.worker_id] = 0
-                    worker_gpu_cnt[gpu_info.worker_id] += 1
-                first_cnt = 0
-                # workers must with the same number of GPUs
-                for gpu_cnt in worker_gpu_cnt.values():
-                    if not first_cnt:
-                        first_cnt = gpu_cnt
-                    if first_cnt != gpu_cnt:
-                        first_cnt = 0
-                        break
-                if not first_cnt:
-                    continue
+                worker_gpu_cnt = Counter(gpu_info.worker_id for gpu_info in gpu_list)
+                if len(set(worker_gpu_cnt.values())) == 1:
+                    may_mix_groups = True
 
                 # SGLang refuses to start when free VRAM differs too much between
-                # GPUs, so prefer workers whose GPUs are all in this group.
+                # GPUs, so look for workers whose GPUs are all in one group first.
                 balanced_workers = [
                     worker
                     for worker in usable_workers
@@ -1013,12 +1009,19 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 ]
                 workers_candidates = self.auto_select_multi_worker_multi_gpu_candidates(
                     balanced_workers, gpu_type
-                ) or self.auto_select_multi_worker_multi_gpu_candidates(
-                    workers_of_type, gpu_type
                 )
                 if workers_candidates:
-                    candidates.extend(workers_candidates)
-                    break  # only need one group since gpu_list is sorted by vram in ascending order
+                    # Groups are in ascending order of VRAM, so this is the smallest
+                    # one that fits.
+                    break
+
+            # Mixing groups is a last resort, and only when some group has the same
+            # number of GPUs from each of its workers.
+            if not workers_candidates and may_mix_groups:
+                workers_candidates = self.auto_select_multi_worker_multi_gpu_candidates(
+                    workers_of_type, gpu_type
+                )
+            candidates.extend(workers_candidates)
 
         return candidates
 

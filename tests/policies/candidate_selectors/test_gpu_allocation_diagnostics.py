@@ -271,6 +271,22 @@ def _named_workers(*names):
     return workers
 
 
+def _sized_workers(sizes):
+    """Build workers from ``{name: (GPU count, GiB per GPU)}``."""
+    workers = _named_workers(*sizes)
+    for worker, (count, gib) in zip(workers, sizes.values()):
+        worker.status.gpu_devices = worker.status.gpu_devices[:count]
+        for gpu in worker.status.gpu_devices:
+            gpu.memory.total = gib * GIB
+    return workers
+
+
+def _placed_workers(candidate):
+    return {candidate.worker.name} | {
+        worker.worker_name for worker in candidate.subordinate_workers or []
+    }
+
+
 @pytest.mark.asyncio
 async def test_sglang_gpu_below_the_ratio_does_not_rule_out_similar_ones(config):
     workers = _named_workers("a")
@@ -302,10 +318,50 @@ async def test_sglang_spans_the_workers_with_similar_vram(config, names, other_u
     )
 
     assert len(candidates) == 1
-    placed = {candidates[0].worker.name} | {
-        worker.worker_name for worker in candidates[0].subordinate_workers
-    }
-    assert placed == {"a", "b"}
+    assert _placed_workers(candidates[0]) == {"a", "b"}
+
+
+@pytest.mark.parametrize("names", [("other", "a", "b"), ("a", "b", "other")])
+@pytest.mark.asyncio
+async def test_sglang_prefers_similar_workers_over_one_with_less_vram(config, names):
+    candidates = await _sglang_candidates(
+        config, 75 * GIB, _named_workers(*names), {"other": [0.18] * 4}
+    )
+
+    assert len(candidates) == 1
+    assert _placed_workers(candidates[0]) == {"a", "b"}
+
+
+@pytest.mark.parametrize(
+    "extra, used",
+    [({}, {}), ({"x": (4, 24)}, {"x": [0.5]})],
+    ids=["alone", "with-a-blocked-worker"],
+)
+@pytest.mark.asyncio
+async def test_sglang_similar_worker_with_fewer_gpus_does_not_block_a_pair(
+    config, extra, used
+):
+    workers = _sized_workers({"a": (4, 16), "b": (4, 16), "c": (2, 16), **extra})
+
+    candidates = await _sglang_candidates(config, 90 * GIB, workers, used)
+
+    assert len(candidates) == 1
+    assert _placed_workers(candidates[0]) == {"a", "b"}
+
+
+@pytest.mark.parametrize(
+    "sizes, vram_claim",
+    [
+        ({"a": (1, 16), "b": (1, 24)}, 28 * GIB),
+        ({"a": (4, 16), "b": (2, 16), "c": (4, 24), "d": (2, 24)}, 120 * GIB),
+    ],
+    ids=["one-gpu-per-group", "uneven-gpu-counts-in-every-group"],
+)
+@pytest.mark.asyncio
+async def test_sglang_does_not_mix_groups_without_an_even_one(
+    config, sizes, vram_claim
+):
+    assert await _sglang_candidates(config, vram_claim, _sized_workers(sizes), {}) == []
 
 
 @pytest.mark.parametrize("gpu_devices", [None, []])
@@ -358,6 +414,29 @@ async def test_sglang_blocked_worker_does_not_hide_the_parallelism_error(
     assert "attention heads (25) must be divisible by tensor parallel size (4)" in (
         message
     )
+
+
+@pytest.mark.asyncio
+async def test_sglang_reports_a_vram_shortage_with_the_parallelism_error(config):
+    """Three usable GPUs suit neither the attention heads nor the model's size."""
+    worker = _worker()
+    total = worker.status.gpu_devices[0].memory.total
+    instances = [
+        _holder(i, worker, int(total * used))
+        for i, used in enumerate([0.25, 0.18, 0.18, 0.18])
+    ]
+    model = _model(BackendEnum.SGLANG)
+
+    message = await _refusal(config, BackendEnum.SGLANG, model, [worker], instances)
+
+    assert "attention heads (128) must be divisible by tensor parallel size (3)" in (
+        message
+    )
+    provided = byte_to_gib(int((total - int(total * 0.18)) * 0.8) * 3)
+    assert (
+        "3/4 of GPUs meet the VRAM utilization ratio, "
+        f"providing {provided:.2f} GiB of allocatable VRAM."
+    ) in message
 
 
 @pytest.mark.asyncio
