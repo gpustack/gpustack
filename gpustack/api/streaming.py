@@ -122,4 +122,5 @@ def tenant_streaming(
         send_delete_for_previously_delivered=send_delete_for_previously_delivered,
         send_delete_on_unmatch=send_delete_on_unmatch,
         route_key=route_key,
+        mark_replay_end=getattr(ctx, "mark_replay_end", False),
     )

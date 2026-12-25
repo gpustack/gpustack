@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from gpustack.api.streaming import tenant_streaming
-from gpustack.api.tenant import TenantContext
+from gpustack.api.tenant import TenantContext, _wants_replay_end_marker
 from gpustack.schemas.clusters import CloudCredential
 from gpustack.schemas.model_routes import ModelRouteTarget
 from gpustack.schemas.principals import PrincipalType
@@ -194,3 +194,30 @@ async def test_replay_failure_cleans_up(monkeypatch, ctx, cancelled):
         assert [frame async for frame in stream] == []
     cached.assert_awaited_once()
     assert not bus.subscribers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mark", [False, True])
+async def test_tenant_streaming_forwards_the_replay_end_opt_in(monkeypatch, ctx, mark):
+    ctx.mark_replay_end = mark
+    captured = {}
+
+    async def streaming(**kwargs):
+        captured.update(kwargs)
+        yield '{"type": "REPLAY_END"}'
+
+    monkeypatch.setattr(CloudCredential, "streaming", streaming)
+    frames = [frame async for frame in tenant_streaming(CloudCredential, ctx)]
+
+    assert captured.get("mark_replay_end", False) is mark
+    assert frames == ['{"type": "REPLAY_END"}']
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [("1", True), ("true", True), ("TRUE", True), ("0", False), ("", False)],
+)
+def test_replay_end_header_is_opt_in(value, expected):
+    request = Mock()
+    request.headers = {"X-GPUStack-Watch-Replay-End": value}
+    assert _wants_replay_end_marker(request) is expected

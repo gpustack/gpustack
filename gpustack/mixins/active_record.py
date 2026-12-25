@@ -473,6 +473,21 @@ _HEARTBEAT_TICK_SECONDS = 1.0
 # Shared read-only sentinel pushed to idle subscribers; consumers must not
 # mutate this Event instance.
 _HEARTBEAT_EVENT = Event(type=EventType.HEARTBEAT, data=None)
+
+
+class _ReplayEnd:
+    """Internal marker for the end of a replay snapshot.
+
+    ``subscribe()`` yields it only when the caller opts in, and ``streaming()``
+    turns it into the wire marker ``{"type": "REPLAY_END"}``. It is deliberately
+    not an ``EventType``: it is a stream-framing signal, not a row change, and
+    no subscriber that did not ask for it may ever see it.
+    """
+
+    __slots__ = ()
+
+
+_REPLAY_END = _ReplayEnd()
 _HEARTBEAT_WHEELS: (
     "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _HeartbeatWheel]"
 ) = weakref.WeakKeyDictionary()
@@ -605,6 +620,13 @@ def _get_heartbeat_wheel() -> _HeartbeatWheel:
         wheel = _HeartbeatWheel(loop)
         _HEARTBEAT_WHEELS[loop] = wheel
     return wheel
+
+
+async def _await_event_bus_subscription(topic: str) -> None:
+    """Wait for a pending coordinator subscription, tolerating fake buses."""
+    subscription = event_bus.wait_subscribed(topic)
+    if isawaitable(subscription):
+        await subscription
 
 
 class ActiveRecordMixin(ImmutableFieldsMixin):
@@ -1427,6 +1449,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         replay_existing: bool = True,
         event_filter: Optional[Callable[[Event], bool]] = None,
         route_key: Optional[Tuple[str, Any]] = None,
+        mark_replay_end: bool = False,
     ) -> AsyncGenerator[Event, None]:
         """Subscribe to bus events for this model.
 
@@ -1434,7 +1457,10 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         whitelists pre-enqueue, so filtered events don't take queue slots.
         ``event_filter`` can further narrow live events before enqueueing.
         ``replay_existing=False`` skips the initial CREATED snapshot for
-        consumers that bootstrap themselves.
+        consumers that bootstrap themselves. ``mark_replay_end=True`` yields
+        the internal :data:`_REPLAY_END` sentinel once the replay snapshot is
+        done, before the first live event; only ``streaming()`` opts in, and it
+        converts the sentinel to a wire marker instead of forwarding it.
         """
         topic = cls.__name__.lower()
         subscribe_kwargs: dict = {
@@ -1451,9 +1477,16 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             topic,
             id(subscriber),
         )
-
         wheel: Optional[_HeartbeatWheel] = None
         try:
+            # The coordinator subscription is what routes cross-instance events
+            # to this subscriber. A snapshot taken before it is active can miss
+            # a write served by another replica in that window, and the
+            # subscriber would never learn about it. Local mode has nothing to
+            # wait for. Kept inside the try so a cancelled wait still
+            # unsubscribes.
+            await _await_event_bus_subscription(topic)
+
             if replay_existing:
                 include_created = (
                     event_types is None or EventType.CREATED in event_types
@@ -1467,6 +1500,8 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                     )
                     for item in replay_items:
                         yield Event(type=EventType.CREATED, data=item)
+                    if mark_replay_end:
+                        yield _REPLAY_END
 
             if isinstance(getattr(subscriber, "queue", None), asyncio.Queue):
                 wheel = _get_heartbeat_wheel()
@@ -1507,6 +1542,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         send_delete_for_previously_delivered: bool = False,
         send_delete_on_unmatch: bool = False,
         route_key: Optional[Tuple[str, Any]] = None,
+        mark_replay_end: bool = False,
     ) -> AsyncGenerator[str, None]:
         """Stream events matching the given criteria as JSON strings.
 
@@ -1534,6 +1570,10 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             route_key: Optional ``(field_name, value)`` routing key for O(1)
                 EventBus dispatch when events are scoped to a single immutable
                 partition (e.g. ``cluster_id`` or ``owner_principal_id``).
+            mark_replay_end: Emit ``{"type": "REPLAY_END"}`` after the last
+                replayed CREATED event and before the first live event. Only
+                rotating watch clients ask for this; the default keeps the
+                stream byte-for-byte unchanged for every other caller.
         """
         delivered_ids = set() if send_delete_for_previously_delivered else None
         effective_route_key = _select_route_key(
@@ -1542,6 +1582,8 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         subscribe_kwargs: dict = {"source": "streaming", "options": options}
         if effective_route_key is not None:
             subscribe_kwargs["route_key"] = effective_route_key
+        if mark_replay_end:
+            subscribe_kwargs["mark_replay_end"] = True
         events = cls.subscribe(**subscribe_kwargs)
 
         # Share public projection and JSON encoding across concurrent
@@ -1558,6 +1600,10 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                 event = await _next_stream_event(events, mark_frame_delivered)
                 if event is None:
                     break
+
+                if event is _REPLAY_END:
+                    yield '{"type": "REPLAY_END"}\n\n'
+                    continue
 
                 if event.type == EventType.HEARTBEAT:
                     yield "\n\n"

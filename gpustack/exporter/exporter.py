@@ -29,6 +29,7 @@ from gpustack.schemas.models import (
     Model,
     shared_cache_service_ids_by_role,
 )
+from gpustack.utils.watch_metrics import register_watch_rotation_metrics
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack.server.cache_provider_catalog import get_cache_providers
 from gpustack.server.db import async_session
@@ -554,6 +555,7 @@ class MetricExporter(Collector):
         try:
             REGISTRY.register(self)
             REGISTRY.register(BusMetricsCollector())
+            register_watch_rotation_metrics(REGISTRY)
 
             # Start FastAPI server
             app = FastAPI(

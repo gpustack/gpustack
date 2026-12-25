@@ -12,13 +12,16 @@ mixin, so ``clusters``, ``cloud_credentials``, ``model_provider`` and
 ``organizations`` inherit it.
 """
 
+import asyncio
 import json
 from datetime import datetime
+from unittest.mock import AsyncMock
 
 import pytest
 
+from gpustack.mixins.active_record import _REPLAY_END
 from gpustack.schemas.gpu_instance_types import GPUInstanceType, GPUInstanceTypeSpec
-from gpustack.server.bus import Event, EventType
+from gpustack.server.bus import Event, EventBus, EventType
 
 RETIRED_AT = datetime(2020, 1, 1)
 
@@ -851,3 +854,79 @@ async def test_tenant_streaming_honors_explicit_route_key_with_delete_tracking(
         )
     ]
     assert captured[-1]["route_key"] == ("worker_id", 42)
+
+
+@pytest.mark.asyncio
+async def test_subscribe_yields_the_replay_end_marker_after_the_snapshot(
+    monkeypatch,
+):
+    bus = EventBus()
+    monkeypatch.setattr("gpustack.mixins.active_record.event_bus", bus)
+    monkeypatch.setattr(GPUInstanceType, "cached_all", AsyncMock(return_value=[_row()]))
+
+    events = GPUInstanceType.subscribe(source="test", mark_replay_end=True)
+    try:
+        replay = await asyncio.wait_for(anext(events), timeout=1)
+        marker = await asyncio.wait_for(anext(events), timeout=1)
+    finally:
+        await events.aclose()
+
+    assert replay.type is EventType.CREATED
+    assert marker is _REPLAY_END
+
+
+@pytest.mark.asyncio
+async def test_subscribe_omits_the_marker_by_default(monkeypatch):
+    bus = EventBus()
+    monkeypatch.setattr("gpustack.mixins.active_record.event_bus", bus)
+    monkeypatch.setattr(GPUInstanceType, "cached_all", AsyncMock(return_value=[_row()]))
+
+    events = GPUInstanceType.subscribe(source="test")
+    try:
+        assert (await asyncio.wait_for(anext(events), timeout=1)).type is (
+            EventType.CREATED
+        )
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(anext(events), timeout=0.05)
+    finally:
+        await events.aclose()
+
+
+@pytest.mark.asyncio
+async def test_streaming_emits_the_wire_marker_between_replay_and_live_events(
+    monkeypatch,
+):
+    async def subscribe(**kwargs):
+        assert kwargs["mark_replay_end"] is True
+        yield _event(EventType.CREATED, _row())
+        yield _REPLAY_END
+        yield _event(EventType.UPDATED, _row())
+
+    monkeypatch.setattr(GPUInstanceType, "subscribe", subscribe)
+    raw_frames = [
+        frame async for frame in GPUInstanceType.streaming(mark_replay_end=True)
+    ]
+    frames = [json.loads(frame) for frame in raw_frames]
+
+    assert [frame["type"] for frame in frames] == [
+        EventType.CREATED.value,
+        "REPLAY_END",
+        EventType.UPDATED.value,
+    ]
+    assert frames[1] == {"type": "REPLAY_END"}
+    assert raw_frames[1] == '{"type": "REPLAY_END"}\n\n'
+
+
+@pytest.mark.asyncio
+async def test_streaming_does_not_ask_for_the_marker_by_default(monkeypatch):
+    captured = {}
+
+    async def subscribe(**kwargs):
+        captured.update(kwargs)
+        yield _event(EventType.CREATED, _row())
+
+    monkeypatch.setattr(GPUInstanceType, "subscribe", subscribe)
+    frames = [json.loads(frame) async for frame in GPUInstanceType.streaming()]
+
+    assert "mark_replay_end" not in captured
+    assert [frame["type"] for frame in frames] == [EventType.CREATED.value]
