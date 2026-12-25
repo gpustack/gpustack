@@ -8,7 +8,14 @@ import pytest
 from pydantic import ValidationError
 
 from gpustack.monitoring import config
-from gpustack.monitoring.catalog import model_metric_definitions, HARDWARE_KEYS
+from gpustack.monitoring.catalog import (
+    HARDWARE_KEYS,
+    HARDWARE_KINDS,
+    RDMA_COUNTER_SUPPORT_KEY,
+    RDMA_HARDWARE_KEYS,
+    model_metric_definitions,
+)
+from gpustack.schemas.model_metrics import MetricDimensions
 from gpustack.monitoring.queries import (
     MetricQueryScope,
     build_gauge_query,
@@ -80,9 +87,29 @@ def test_metric_profiles_and_chart_sources_are_resolved_from_yaml():
     assert definitions['pd_kv_transfer'].measurement_scope == 'bootstrap_handshake'
     assert definitions['pd_kv_transfer'].section == 'pd'
     assert 'filesystem_usage' not in HARDWARE_KEYS
+    assert all(key not in HARDWARE_KEYS for key in RDMA_HARDWARE_KEYS)
+    assert len(RDMA_HARDWARE_KEYS) == 14
+    assert len(RDMA_COUNTER_SUPPORT_KEY) == 13
     declaration = config.get_query_config()
     assert declaration.charts['model.ttft'].metrics == ('ttft',)
-    assert all(m.kind == 'gauge' for m in declaration.hardware_metrics.values())
+    assert declaration.hardware_metrics['rdma_port_state'].kind == 'gauge'
+    assert declaration.hardware_metrics['rdma_port_state'].maximum == 6
+    for key in RDMA_COUNTER_SUPPORT_KEY:
+        metric = declaration.hardware_metrics[key]
+        assert metric.kind == 'counter'
+        assert metric.query_profile == 'hardware_counter'
+        assert metric.family.endswith('_total')
+        assert metric.model_resource is False
+        assert HARDWARE_KINDS[key] == 'counter'
+    for chart_key in (
+        'worker.rdma_link_health',
+        'worker.rdma_errors',
+        'worker.rdma_congestion',
+        'worker.rdma_throughput',
+    ):
+        assert declaration.charts[chart_key].apis == ('worker_resource',)
+    assert declaration.profiles['hardware_counter'].scope == 'hardware'
+    assert declaration.profiles['hardware_counter'].kind == 'counter'
     assert declaration.metrics['ttft'].query_profile == 'histogram'
     ingress = declaration.metrics['ingress_ttft']
     assert ingress.query_profile == 'gateway_average'
@@ -132,7 +159,9 @@ def test_profile_native_labels_cannot_override_authorized_scope(label):
         config.MonitoringQueries.model_validate(document)
 
 
-@pytest.mark.parametrize('profile', ['counter', 'histogram', 'hardware_gauge'])
+@pytest.mark.parametrize(
+    'profile', ['counter', 'histogram', 'hardware_gauge', 'hardware_counter']
+)
 def test_native_sample_labels_do_not_change_non_engine_gauge_profiles(profile):
     document = _document()
     document['profiles'][profile]['sample_labels'] = {'priority': ''}
@@ -304,7 +333,7 @@ def test_invalid_declarations_fail_closed(mutation):
     elif mutation == 'hardware_missing_kind':
         del document['hardware_metrics']['gpu_utilization']['kind']
     elif mutation == 'hardware_invalid_kind':
-        document['hardware_metrics']['gpu_utilization']['kind'] = 'counter'
+        document['hardware_metrics']['gpu_utilization']['kind'] = 'histogram'
     elif mutation == 'hardware_profile_mismatch':
         document['hardware_metrics']['gpu_utilization']['query_profile'] = 'counter'
     elif mutation == 'unknown_chart_metric':
@@ -434,3 +463,107 @@ def test_gateway_query_declarations_cannot_alias_engine_histograms(mutation):
         document['metrics']['ingress_ttft']['query_profile'] = 'histogram'
     with pytest.raises(ValidationError):
         config.MonitoringQueries.model_validate(document)
+
+
+@pytest.mark.parametrize(
+    'mutation',
+    [
+        'missing_total',
+        'profile_mismatch',
+        'gauge_using_counter_profile',
+        'invalid_var',
+        'rdma_chart_api',
+        'engine_counter_profile',
+    ],
+)
+def test_invalid_hardware_counter_and_rdma_declarations_fail_closed(mutation):
+    document = _document()
+    if mutation == 'missing_total':
+        document['hardware_metrics']['rdma_link_down'][
+            'family'
+        ] = 'worker_rdma_link_down'
+    elif mutation == 'profile_mismatch':
+        document['hardware_metrics']['rdma_link_down'][
+            'query_profile'
+        ] = 'hardware_gauge'
+    elif mutation == 'gauge_using_counter_profile':
+        document['hardware_metrics']['rdma_port_state'][
+            'query_profile'
+        ] = 'hardware_counter'
+    elif mutation == 'invalid_var':
+        document['profiles']['hardware_counter']['expressions'][
+            'increase'
+        ] = 'increase(${family}${selector}[${window_seconds}s])'
+    elif mutation == 'rdma_chart_api':
+        document['charts']['worker.rdma_link_health']['apis'] = ['gpu_resource']
+    elif mutation == 'engine_counter_profile':
+        document['hardware_metrics']['rdma_link_down']['query_profile'] = 'counter'
+    with pytest.raises(ValidationError):
+        config.MonitoringQueries.model_validate(document)
+
+
+def test_hardware_counter_default_profile_cannot_disappear():
+    document = _document()
+    document['profiles']['renamed_counter'] = document['profiles'].pop(
+        'hardware_counter'
+    )
+    for metric in document['hardware_metrics'].values():
+        if metric['kind'] == 'counter':
+            metric['query_profile'] = 'renamed_counter'
+    with pytest.raises(ValidationError, match='hardware_counter'):
+        config.MonitoringQueries.model_validate(document)
+
+
+def test_hardware_counter_profile_renders_rate_increase_and_window_rate():
+    declaration = config.get_query_config()
+    selector = 'gpustack:worker_rdma_link_down_total{worker_id="7"}'
+    inc = declaration.query(
+        'hardware_counter',
+        'counter',
+        'increase',
+        scope='hardware',
+        selector=selector,
+        window_seconds=3600,
+    )
+    assert inc == f'increase({selector}[3600s])'
+    assert (
+        declaration.query(
+            'hardware_counter',
+            'counter',
+            'rate',
+            scope='hardware',
+            selector=selector,
+            window_seconds=75,
+        )
+        == f'rate({selector}[75s])'
+    )
+    assert (
+        declaration.query(
+            'hardware_counter',
+            'counter',
+            'window_rate',
+            scope='hardware',
+            expression=inc,
+            window_seconds=3600,
+        )
+        == f'({inc}) / 3600'
+    )
+
+
+def test_metric_dimensions_accepts_rdma_labels_omits_none_and_forbids_extras():
+    dims = MetricDimensions(
+        worker_id=7,
+        adapter='mlx5_0',
+        port='1',
+        link_layer='InfiniBand',
+    )
+    assert dims.model_dump() == {
+        'worker_id': 7,
+        'adapter': 'mlx5_0',
+        'port': '1',
+        'link_layer': 'InfiniBand',
+    }
+    partial = MetricDimensions(worker_id=7, adapter='mlx5_0')
+    assert partial.model_dump() == {'worker_id': 7, 'adapter': 'mlx5_0'}
+    with pytest.raises(ValidationError):
+        MetricDimensions(worker_id=7, unknown_label='bad')
