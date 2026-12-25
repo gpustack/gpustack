@@ -638,7 +638,10 @@ class RuntimeMetricsAggregator:
             self._worker_fetched_at = None
             raise ValueError("Runtime metrics require the current cluster-bound Worker")
         model_instances = self._clientset.model_instances.list(
-            params={"cluster_id": self._worker.cluster_id},
+            params={
+                "cluster_id": self._worker.cluster_id,
+                "assigned_worker_id": worker_id,
+            },
             use_cache=True,
         )
         models = self._clientset.models.list(use_cache=True)

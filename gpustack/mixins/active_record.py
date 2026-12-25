@@ -40,8 +40,19 @@ from sqlalchemy.orm.state import InstanceState
 from gpustack.schemas.common import PaginatedList, Pagination
 from gpustack.mixins.immutable import ImmutableFieldsMixin
 from gpustack.server.coordinator.base import encode_watch_event
-from gpustack.server.bus import Event, EventType, event_bus, is_id_only
-from gpustack.server.cache import locked_cached, delete_cache_by_key, class_key
+from gpustack.server.bus import (
+    Event,
+    EventType,
+    _extract_route_values,
+    event_bus,
+    is_id_only,
+)
+from gpustack.server.cache import (
+    class_key,
+    delete_cache_by_key,
+    invalidate_cache_by_key_sync,
+    locked_cached,
+)
 from gpustack.server.db import async_session
 
 logger = logging.getLogger(__name__)
@@ -285,6 +296,16 @@ def send_post_commit_events(session: Session):
         session.info.get("pending_event_savepoints", {}).pop(nested, None)
         return
     events: List[CommitEvent] = session.info.pop("pending_events", [])
+    invalidated_classes = set()
+    for event in events:
+        model_cls = type(event.data) if event.data is not None else None
+        if model_cls is not None and model_cls not in invalidated_classes:
+            invalidated_classes.add(model_cls)
+            _clear_replay_index_for_class(model_cls)
+            invalidate_cache_by_key_sync(
+                _key=class_key("cached_all")(None, model_cls),
+                sync_coordinator=False,
+            )
     for event in events:
         try:
             # Capture final loaded values if the row changed after its last
@@ -382,6 +403,47 @@ def _contains_orm_or_model(value: Any) -> bool:
 # from exact-match ``fields`` filters when deletions do not need to escape
 # the filter scope.
 _ROUTABLE_FIELD_PRIORITY = ("worker_id", "model_id", "cluster_id", "owner_principal_id")
+
+
+# Single-entry replay index per (model_cls, field_name) keyed by identity of
+# the list returned by ``cached_all()``. Turns O(W * N) reconnect replay into
+# O(N) once per snapshot + O(1) lookup per reconnecting worker.
+_REPLAY_INDEX_CACHE: dict[Tuple[type, str], Tuple[List[Any], dict[Any, List[Any]]]] = {}
+
+
+def _replay_items_for_route_key(
+    cls: type, initial_items: List[Any], route_key: Tuple[str, Any]
+) -> Iterable[Any]:
+    field_name, field_value = route_key
+    cache_key = (cls, field_name)
+    cached = _REPLAY_INDEX_CACHE.get(cache_key)
+    if cached is not None and cached[0] is initial_items:
+        return cached[1].get(field_value, ())
+
+    index: dict[Any, List[Any]] = {}
+    for item in initial_items:
+        values = _extract_route_values(
+            Event(type=EventType.CREATED, data=item), field_name
+        )
+        if values is None:
+            return initial_items
+        for val in values:
+            try:
+                bucket = index.get(val)
+            except TypeError:
+                return initial_items
+            if bucket is None:
+                index[val] = [item]
+            else:
+                bucket.append(item)
+    _REPLAY_INDEX_CACHE[cache_key] = (initial_items, index)
+    return index.get(field_value, ())
+
+
+def _clear_replay_index_for_class(cls: type) -> None:
+    stale_keys = [key for key in _REPLAY_INDEX_CACHE if key[0] is cls]
+    for key in stale_keys:
+        _REPLAY_INDEX_CACHE.pop(key, None)
 
 
 def _select_route_key(
@@ -1315,6 +1377,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
     @classmethod
     async def _invalidate_cached_all(cls):
         """Invalidate cached_all cache for this model class."""
+        _clear_replay_index_for_class(cls)
         cache_key = class_key("cached_all")(None, cls)
         await delete_cache_by_key(_key=cache_key)
 
@@ -1397,7 +1460,12 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                 )
                 if include_created:
                     initial_items = await cls.cached_all(options=options)
-                    for item in initial_items:
+                    replay_items = (
+                        _replay_items_for_route_key(cls, initial_items, route_key)
+                        if route_key is not None
+                        else initial_items
+                    )
+                    for item in replay_items:
                         yield Event(type=EventType.CREATED, data=item)
 
             if isinstance(getattr(subscriber, "queue", None), asyncio.Queue):
@@ -1437,6 +1505,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         event_transform: Optional[Callable[[Event], Awaitable[None]]] = None,
         *,
         send_delete_for_previously_delivered: bool = False,
+        send_delete_on_unmatch: bool = False,
         route_key: Optional[Tuple[str, Any]] = None,
     ) -> AsyncGenerator[str, None]:
         """Stream events matching the given criteria as JSON strings.
@@ -1502,6 +1571,7 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                     delivered_ids,
                     event_transform,
                     cache_key,
+                    send_delete_on_unmatch=send_delete_on_unmatch,
                 )
                 if formatted is None:
                     continue
@@ -1531,13 +1601,12 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
         delivered_ids: Optional[AbstractSet[Any]],
         event_transform: Optional[Callable[[Event], Awaitable[None]]],
         cache_key: Optional[Tuple[Any, Any]],
+        *,
+        send_delete_on_unmatch: bool = False,
     ) -> Tuple[Optional[str], Optional[EventType], Optional[Any]]:
         """Filter, project, and encode one event for a watch stream."""
-        known_delete = (
-            delivered_ids is not None
-            and event.type == EventType.DELETED
-            and event.id in delivered_ids
-        )
+        previously_delivered = delivered_ids is not None and event.id in delivered_ids
+        known_delete = previously_delivered and event.type == EventType.DELETED
         if known_delete and is_id_only(event.data):
             tombstone = Event(type=EventType.DELETED, data={"id": event.id})
             return await cls._transform_and_format(tombstone, event_transform)
@@ -1577,7 +1646,11 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
                 frame_cache[cache_key] = result
             return result
 
-        if known_delete:
+        if known_delete or (
+            send_delete_on_unmatch
+            and previously_delivered
+            and event.type == EventType.UPDATED
+        ):
             tombstone = Event(type=EventType.DELETED, data={"id": event.id})
             return await cls._transform_and_format(tombstone, event_transform)
 

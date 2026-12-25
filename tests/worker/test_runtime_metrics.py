@@ -832,7 +832,7 @@ def test_managed_metrics_discovery_uses_cluster_all_rows_and_real_local_owner():
     assert endpoints == {'10.0.0.2:40001'}
     assert sources['10.0.0.2:40001'].source.dp_rank == 1
     client.model_instances.list.assert_called_once_with(
-        params={'cluster_id': 4}, use_cache=True
+        params={'cluster_id': 4, 'assigned_worker_id': 2}, use_cache=True
     )
     client.models.list.assert_called_once_with(use_cache=True)
 
