@@ -324,3 +324,114 @@ async def test_manual_selection(config, claim_gib, overcommit):
     assert len(candidates) == 1
     assert candidates[0].overcommit is overcommit
     assert _placement(candidates[0]) == {"a": _reserved(worker, 0.5, [0])}
+
+
+def _gpu_ids(workers):
+    return [
+        f"{worker.name}:{gpu.type}:{gpu.index}"
+        for worker in workers
+        for gpu in worker.status.gpu_devices
+    ]
+
+
+def _two_gpu_workers(names):
+    workers = [_worker(i, name, total=80 * GIB) for i, name in enumerate(names, 1)]
+    for worker in workers:
+        worker.status.gpu_devices = worker.status.gpu_devices[:2]
+    return workers
+
+
+@pytest.mark.parametrize("replicas", [1, 2])
+@pytest.mark.parametrize("used_share", [0.4, 0.6], ids=["shared", "below-the-ratio"])
+@pytest.mark.parametrize("names", ["abc", "acb", "bac"])
+@pytest.mark.asyncio
+async def test_manual_multi_worker_combines_the_workers_with_most_free_vram(
+    config, names, used_share, replicas
+):
+    """Only "a" and "c" fit together, whatever the order of the workers."""
+    workers = _two_gpu_workers(names)
+
+    candidates = await _select(
+        config,
+        workers,
+        {"a": [], "b": [used_share] * 2, "c": []},
+        130 * GIB,
+        0.5,
+        replicas=replicas,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=4),
+    )
+
+    assert len(candidates) == 1
+    assert set(_placement(candidates[0])) == {"a", "c"}
+    assert not candidates[0].overcommit
+
+
+@pytest.mark.parametrize("replicas", [1, 2])
+@pytest.mark.parametrize(
+    "used_share, overcommit",
+    [(0, False), (0.2, False), (0.3, True), (0.5, True), (0.6, True), (0.9, True)],
+)
+@pytest.mark.asyncio
+async def test_manual_data_parallel_overcommits_when_a_copy_does_not_fit(
+    config, dense_model, used_share, overcommit, replicas
+):
+    """A fuller GPU must never be accepted where a freer one is refused."""
+    workers = _two_gpu_workers("a")
+
+    candidates = await _select(
+        config,
+        workers,
+        {"a": [used_share] * 2},
+        30 * GIB,
+        0.5,
+        parameters=["--dp-size=2"],
+        replicas=replicas,
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=2),
+    )
+
+    if overcommit and replicas > 1:
+        assert candidates == []
+    else:
+        assert [c.overcommit for c in candidates] == [overcommit]
+
+
+@pytest.mark.asyncio
+async def test_manual_data_parallel_explains_the_overcommitted_copy(
+    config, dense_model
+):
+    workers = _two_gpu_workers("a")
+    selector = _selector(
+        config,
+        workers,
+        {"a": [0.4] * 2},
+        30 * GIB,
+        0.5,
+        parameters=["--dp-size=2"],
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids(workers), gpus_per_replica=2),
+    )
+
+    assert len(await selector.select_candidates(workers)) == 1
+
+    message = "".join(selector.get_messages())
+    assert "Manual GPU selection resulted in resource overcommit." in message
+    assert "Each model copy needs approximately 30.0 GiB across 1 GPUs" in message
+
+
+@pytest.mark.asyncio
+async def test_manual_data_parallel_refuses_gpus_too_small_when_idle(
+    config, dense_model
+):
+    worker = _worker(total=40 * GIB)
+    worker.status.gpu_devices = worker.status.gpu_devices[:2]
+
+    candidates = await _select(
+        config,
+        [worker],
+        {"a": []},
+        30 * GIB,
+        0.5,
+        parameters=["--dp-size=2"],
+        gpu_selector=GPUSelector(gpu_ids=_gpu_ids([worker]), gpus_per_replica=2),
+    )
+
+    assert candidates == []

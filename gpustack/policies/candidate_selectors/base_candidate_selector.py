@@ -62,6 +62,7 @@ from gpustack.policies.utils import (
     sort_selected_workers_by_gpu_type_and_resource,
 )
 from gpustack.utils.context_length import (
+    CandidateParallelism,
     candidate_per_gpu_reserved_vram,
     placement_parallelism,
 )
@@ -649,28 +650,49 @@ class ScheduleCandidatesSelector(ABC):
             return False
         if not self._fits_tp(candidate, layout.tp):
             return False
-        # DP and prefill-CP duplicate dense weights. Expert placement can
-        # shard the weights differently, so the dense bound does not apply.
-        if layout.dp * layout.pcp > 1 and not self._model_params.is_moe:
-            # A user may overcommit GPUs on purpose, so those count as if idle.
-            usable = (
+        # A user may overcommit GPUs on purpose, so those count as if idle.
+        message = self._copy_vram_shortage(
+            layout,
+            (
                 candidate_per_gpu_reserved_vram(candidate)
                 if candidate.overcommit
                 else self._usable_vram_per_gpu(candidate)
-            )
-            if usable and min(usable) * layout.weight_shards < self._vram_claim:
-                self._add_message(
-                    f"Each model copy needs approximately {byte_to_gib(self._vram_claim)} GiB "
-                    f"across {layout.weight_shards} GPUs (TP={layout.tp}, PP={layout.pp}, "
-                    f"DP={layout.dp}, PCP={layout.pcp})."
-                )
-                return False
+            ),
+        )
+        if message:
+            self._add_message(message)
+            return False
         candidate.parallelism = {"tp": layout.tp, "pp": layout.pp, "dp": layout.dp}
         if layout.pcp > 1:
             candidate.parallelism["pcp"] = layout.pcp
         if layout.attention_dp > 1:
             candidate.parallelism["attention_dp"] = layout.attention_dp
         return True
+
+    def _copy_vram_shortage(
+        self, layout: CandidateParallelism, vram_per_gpu: List[int]
+    ) -> Optional[str]:
+        """Explain why a model copy does not fit its share of the GPUs, if so."""
+        # DP and prefill-CP duplicate dense weights. Expert placement can
+        # shard the weights differently, so the dense bound does not apply.
+        if layout.dp * layout.pcp <= 1 or self._model_params.is_moe:
+            return None
+        if (
+            not vram_per_gpu
+            or min(vram_per_gpu) * layout.weight_shards >= self._vram_claim
+        ):
+            return None
+        return (
+            f"Each model copy needs approximately {byte_to_gib(self._vram_claim)} GiB "
+            f"across {layout.weight_shards} GPUs (TP={layout.tp}, PP={layout.pp}, "
+            f"DP={layout.dp}, PCP={layout.pcp})."
+        )
+
+    def _manual_copy_vram_shortage(
+        self, candidate: ModelInstanceScheduleCandidate
+    ) -> Optional[str]:
+        """Explain why a model copy overcommits manually selected GPUs, if so."""
+        return None
 
     def get_worker_allocatable_resource(
         self, worker: Worker, gpu_type: Optional[str] = None
@@ -978,11 +1000,13 @@ class ScheduleCandidatesSelector(ABC):
                     used_satisfied_usable_vram += usable_vram
 
         # 4. Determine if overcommit occurred.
+        copy_shortage = self._manual_copy_vram_shortage(candidate)
         overcommit = (
             sum(self._usable_vram_per_gpu(candidate)) < request.vram
             or (request.ram > 0 and used_ram_claim_total < request.ram)
             or used_satisfied_count < used_gpu_count
             or bool(ram_messages)
+            or bool(copy_shortage)
         )
 
         if not overcommit:
@@ -1045,6 +1069,8 @@ class ScheduleCandidatesSelector(ABC):
                     ]
                 )
 
+        if copy_shortage:
+            scheduling_msg.append(copy_shortage)
         scheduling_msg.extend(ram_messages)
         return (True, str(scheduling_msg), effective_vram)
 

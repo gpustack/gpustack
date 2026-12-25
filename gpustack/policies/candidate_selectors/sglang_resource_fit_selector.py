@@ -31,6 +31,7 @@ from gpustack.policies.event_recorder.recorder import (
 from gpustack.policies.utils import (
     get_computed_ram_claim,
     ListMessageBuilder,
+    should_skip_gpu_count_check,
     group_worker_gpu_by_memory,
     WorkerGPUInfo,
     estimate_model_vram,
@@ -374,6 +375,48 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
                 for index in gpu_indexes or []
             )
         return [min(usable)] * len(usable) if usable else []
+
+    def _manual_copy_vram_shortage(
+        self, candidate: ModelInstanceScheduleCandidate
+    ) -> Optional[str]:
+        """A copy may fit an idle GPU but not the VRAM that is free now."""
+        if self._is_diffusion or should_skip_gpu_count_check(
+            self._model, backend_family=self._backend_family
+        ):
+            return None
+        counts = [len(candidate.gpu_indexes or [])] + [
+            len(member.gpu_indexes or [])
+            for member in candidate.subordinate_workers or []
+        ]
+        try:
+            layout = placement_parallelism(self._model, self._backend_family, counts)
+        except ValueError:
+            # The layout itself is reported when the candidate is validated.
+            return None
+        return self._copy_vram_shortage(layout, self._usable_vram_per_gpu(candidate))
+
+    def _manual_select_multi_worker_multi_gpu_candidates(
+        self,
+        workers: List[Worker],
+        gpu_memory_utilization: float,
+        request: RequestEstimateUsage,
+        gpu_type: Optional[str] = None,
+    ) -> List[ModelInstanceScheduleCandidate]:
+        """Combine the workers with most usable VRAM among those with equal GPU counts."""
+        return super()._manual_select_multi_worker_multi_gpu_candidates(
+            sorted(
+                workers,
+                key=lambda worker: (
+                    len(worker.status.gpu_devices),
+                    self._all_gpus_meet_ratio(worker, gpu_type),
+                    self._worker_gpu_budget(worker, gpu_type),
+                ),
+                reverse=True,
+            ),
+            gpu_memory_utilization,
+            request,
+            gpu_type,
+        )
 
     def _set_messages(self):
         """Set scheduling messages for SGLang."""
@@ -1087,7 +1130,9 @@ class SGLangResourceFitSelector(ScheduleCandidatesSelector):
         allocatable = self.get_worker_allocatable_resource(worker, gpu_type)
         return min(
             self._usable_vram(
-                gpu.memory.total, allocatable.vram.get(gpu.index, 0), fraction
+                gpu.memory.total if gpu.memory else 0,
+                allocatable.vram.get(gpu.index, 0),
+                fraction,
             )
             for gpu in worker.status.gpu_devices
         )
