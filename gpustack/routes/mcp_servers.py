@@ -36,6 +36,7 @@ from gpustack.schemas.mcp_servers import (
     McpPrincipalAccess,
     McpProbeRequest,
     McpProbeResult,
+    McpPrincipalRef,
     McpServer,
     McpServerCreate,
     McpServerListParams,
@@ -374,29 +375,33 @@ async def create_mcp_server(
                 message=f"MCP server with slug '{input.slug}' already exists."
             )
 
-        source = input.model_dump(exclude={"auth"})
+        source = input.model_dump(exclude={"auth", "principals"})
         source["auth"] = merge_mcp_server_auth(None, input.auth)
         source["owner_principal_id"] = target_org_id
 
-        # Same default as a model route: the platform Org keeps AUTHED, any
-        # other Org gets ALLOWED_PRINCIPALS with itself granted. An explicit
-        # policy always wins.
-        is_platform_org = target_org_id == platform_principal_id()
-        org_scoped_default = (
-            not is_platform_org and "access_policy" not in input.model_fields_set
-        )
-        if org_scoped_default:
-            source["access_policy"] = AccessPolicyEnum.ALLOWED_PRINCIPALS
+        # An explicit grant list is stored exactly as sent and the policy
+        # decides whether it is evaluated. Without one, only a USER creating
+        # under ALLOWED_PRINCIPALS is granted, and never the Org itself.
+        grant_ids: List[int] = []
+        if input.principals is not None:
+            await _validate_principals(session, input.principals)
+            grant_ids = list(
+                dict.fromkeys(ref.principal_id for ref in input.principals)
+            )
+        elif (
+            source["access_policy"] == AccessPolicyEnum.ALLOWED_PRINCIPALS
+            and ctx.user.kind == PrincipalType.USER
+        ):
+            grant_ids = [ctx.user.id]
 
         try:
             server = await McpServer.create(
                 session=session, source=source, auto_commit=False
             )
-            if org_scoped_default:
+            for principal_id in grant_ids:
                 session.add(
                     McpServerPrincipalLink(
-                        mcp_server_id=server.id,
-                        principal_id=target_org_id,
+                        mcp_server_id=server.id, principal_id=principal_id
                     )
                 )
             await session.commit()
@@ -406,7 +411,14 @@ async def create_mcp_server(
             await _auto_sync_tools(server.id)
             await session.refresh(server)
             owner_names = await _owner_names(session, {server.owner_principal_id})
-            return _to_public(server, owner_names)
+            public = _to_public(server, owner_names)
+            public.principals = [
+                McpPrincipalRef(
+                    principal_type=row.principal_type, principal_id=row.principal_id
+                )
+                for row in await _list_server_principals(session, server.id)
+            ]
+            return public
         except IntegrityError:
             # Two creates with the same (owner, slug) can both miss the lookup
             # above; the database's constraint is the last word.

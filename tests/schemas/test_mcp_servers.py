@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 from gpustack.schemas.mcp_servers import (
     SECRET_MASK,
+    McpPrincipalRef,
     McpProbeRequest,
     McpServerAuth,
     McpServerCreate,
@@ -14,6 +15,8 @@ from gpustack.schemas.mcp_servers import (
     merge_mcp_server_auth,
     validate_mcp_server_slug,
 )
+from gpustack.schemas.model_routes import AccessPolicyEnum
+from gpustack.schemas.principals import PrincipalType
 
 
 @pytest.mark.parametrize(
@@ -237,3 +240,27 @@ def test_the_transport_defaults_to_streamable_http():
     )
 
     assert server.transport == McpTransportEnum.STREAMABLE_HTTP
+
+
+def test_the_default_access_policy_is_allowed_principals():
+    server = McpServerCreate(
+        name="docs",
+        slug="docs",
+        endpoint_url="https://mcp.example.com/mcp",
+    )
+
+    assert server.access_policy == AccessPolicyEnum.ALLOWED_PRINCIPALS
+    assert server.principals is None
+
+
+def test_create_accepts_an_initial_grant_set():
+    server = McpServerCreate(
+        name="docs",
+        slug="docs",
+        endpoint_url="https://mcp.example.com/mcp",
+        principals=[McpPrincipalRef(principal_type=PrincipalType.USER, principal_id=7)],
+    )
+
+    assert server.principals == [
+        McpPrincipalRef(principal_type=PrincipalType.USER, principal_id=7)
+    ]

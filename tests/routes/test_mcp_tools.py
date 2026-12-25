@@ -26,6 +26,7 @@ from gpustack.api.streaming import tenant_streaming
 from gpustack.api.tenant import TenantContext, get_tenant_context
 from gpustack.routes import mcp_servers, mcp_tools
 from gpustack.schemas.mcp_servers import (
+    McpPrincipalRef,
     McpServer,
     McpServerCreate,
     McpServerPrincipalLink,
@@ -222,6 +223,16 @@ def _mock_discover(monkeypatch, tools):
 async def _tools_of(session: AsyncSession, server_id: int):
     return (
         await session.exec(select(McpTool).where(McpTool.mcp_server_id == server_id))
+    ).all()
+
+
+async def _grants_of(session: AsyncSession, server_id: int):
+    return (
+        await session.exec(
+            select(McpServerPrincipalLink).where(
+                McpServerPrincipalLink.mcp_server_id == server_id
+            )
+        )
     ).all()
 
 
@@ -671,6 +682,204 @@ async def test_server_create_and_update_expose_hub_enabled(app, session, monkeyp
         )
         assert updated.status_code == 200
         assert updated.json()["hub_enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_create_defaults_to_allowed_principals_and_grants_the_creator(
+    session, monkeypatch
+):
+    """Without an explicit policy or grant list, the creator is the only
+    grant: the owning Org is never granted implicitly."""
+    _mock_discover(monkeypatch, [])
+    _patch_auto_sync_session(monkeypatch, session)
+
+    created = await mcp_servers.create_mcp_server(
+        session=session,
+        ctx=_owner_ctx(),
+        input=McpServerCreate(
+            name="docs",
+            slug="docs",
+            endpoint_url="https://mcp.example.com/mcp",
+        ),
+        request=None,
+    )
+
+    assert created.access_policy == AccessPolicyEnum.ALLOWED_PRINCIPALS
+    assert [p.principal_id for p in created.principals] == [OWNER_ID]
+    grants = [row.principal_id for row in await _grants_of(session, created.id)]
+    assert grants == [OWNER_ID]
+    assert ORG_A_ID not in grants
+
+
+@pytest.mark.asyncio
+async def test_create_response_echoes_access_policy_and_principals(
+    app, session, monkeypatch
+):
+    _mock_discover(monkeypatch, [])
+    _patch_auto_sync_session(monkeypatch, session)
+
+    async with _client(app, session, _owner_ctx()) as c:
+        response = await c.post(
+            "/mcp-servers",
+            json={
+                "name": "docs",
+                "slug": "docs",
+                "endpoint_url": "https://mcp.example.com/mcp",
+            },
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["access_policy"] == "allowed_principals"
+    assert body["principals"] == [{"principal_type": "user", "principal_id": OWNER_ID}]
+
+
+@pytest.mark.asyncio
+async def test_create_with_principals_uses_exactly_the_requested_set(
+    session, monkeypatch
+):
+    """An explicit grant list replaces the implicit creator grant."""
+    _mock_discover(monkeypatch, [])
+    _patch_auto_sync_session(monkeypatch, session)
+
+    created = await mcp_servers.create_mcp_server(
+        session=session,
+        ctx=_owner_ctx(),
+        input=McpServerCreate(
+            name="docs",
+            slug="docs",
+            endpoint_url="https://mcp.example.com/mcp",
+            principals=[
+                McpPrincipalRef(
+                    principal_type=PrincipalType.USER, principal_id=MEMBER_ID
+                )
+            ],
+        ),
+        request=None,
+    )
+
+    assert [p.principal_id for p in created.principals] == [MEMBER_ID]
+    grants = [row.principal_id for row in await _grants_of(session, created.id)]
+    assert grants == [MEMBER_ID]
+    assert OWNER_ID not in grants
+    assert ORG_A_ID not in grants
+
+
+@pytest.mark.asyncio
+async def test_create_with_authed_policy_writes_no_grant(session, monkeypatch):
+    _mock_discover(monkeypatch, [])
+    _patch_auto_sync_session(monkeypatch, session)
+
+    created = await mcp_servers.create_mcp_server(
+        session=session,
+        ctx=_owner_ctx(),
+        input=McpServerCreate(
+            name="docs",
+            slug="docs",
+            endpoint_url="https://mcp.example.com/mcp",
+            access_policy=AccessPolicyEnum.AUTHED,
+        ),
+        request=None,
+    )
+
+    assert created.access_policy == AccessPolicyEnum.AUTHED
+    assert created.principals == []
+    assert await _grants_of(session, created.id) == []
+
+
+@pytest.mark.asyncio
+async def test_create_stores_explicit_principals_under_authed(session, monkeypatch):
+    """The access endpoint stores grants regardless of policy; create does
+    the same so a later policy change can evaluate them."""
+    _mock_discover(monkeypatch, [])
+    _patch_auto_sync_session(monkeypatch, session)
+
+    created = await mcp_servers.create_mcp_server(
+        session=session,
+        ctx=_owner_ctx(),
+        input=McpServerCreate(
+            name="docs",
+            slug="docs",
+            endpoint_url="https://mcp.example.com/mcp",
+            access_policy=AccessPolicyEnum.AUTHED,
+            principals=[
+                McpPrincipalRef(
+                    principal_type=PrincipalType.USER, principal_id=MEMBER_ID
+                )
+            ],
+        ),
+        request=None,
+    )
+
+    assert created.access_policy == AccessPolicyEnum.AUTHED
+    assert [p.principal_id for p in created.principals] == [MEMBER_ID]
+    assert [row.principal_id for row in await _grants_of(session, created.id)] == [
+        MEMBER_ID
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ctx_factory,owner_id,creator_id",
+    [
+        (_owner_ctx, ORG_A_ID, OWNER_ID),
+        (_admin_all_ctx, platform_principal_id(), ADMIN_ID),
+    ],
+    ids=["org", "platform"],
+)
+async def test_create_default_is_the_same_in_the_platform_org(
+    session, monkeypatch, ctx_factory, owner_id, creator_id
+):
+    """The platform Org follows the same default as any other Org: the policy
+    is ALLOWED_PRINCIPALS and the creating user, not the Org, is granted."""
+    _mock_discover(monkeypatch, [])
+    _patch_auto_sync_session(monkeypatch, session)
+
+    created = await mcp_servers.create_mcp_server(
+        session=session,
+        ctx=ctx_factory(),
+        input=McpServerCreate(
+            name="docs",
+            slug="docs",
+            endpoint_url="https://mcp.example.com/mcp",
+        ),
+        request=None,
+    )
+
+    assert created.owner_principal_id == owner_id
+    assert created.access_policy == AccessPolicyEnum.ALLOWED_PRINCIPALS
+    assert [p.principal_id for p in created.principals] == [creator_id]
+    grants = [row.principal_id for row in await _grants_of(session, created.id)]
+    assert grants == [creator_id]
+    assert owner_id not in grants
+
+
+@pytest.mark.asyncio
+async def test_create_does_not_grant_a_non_user_actor(session, monkeypatch):
+    """A SYSTEM caller has no user id for the gateway to match, so a default
+    ALLOWED_PRINCIPALS server is created without an implicit grant."""
+    _mock_discover(monkeypatch, [])
+    _patch_auto_sync_session(monkeypatch, session)
+    ctx = TenantContext(
+        user=SimpleNamespace(id=7777, is_admin=False, kind=PrincipalType.SYSTEM),
+        is_platform_admin=False,
+        current_principal_id=ORG_A_ID,
+        org_role=OrgRole.OWNER,
+    )
+
+    created = await mcp_servers.create_mcp_server(
+        session=session,
+        ctx=ctx,
+        input=McpServerCreate(
+            name="docs",
+            slug="docs",
+            endpoint_url="https://mcp.example.com/mcp",
+        ),
+        request=None,
+    )
+
+    assert created.access_policy == AccessPolicyEnum.ALLOWED_PRINCIPALS
+    assert await _grants_of(session, created.id) == []
 
 
 @pytest.mark.asyncio

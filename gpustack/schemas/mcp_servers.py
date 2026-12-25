@@ -208,7 +208,7 @@ class McpServerUpdate(SQLModel):
     # while the hub is an explicit opt-in.
     hub_enabled: bool = Field(default=False, nullable=False)
     access_policy: AccessPolicyEnum = Field(
-        default=AccessPolicyEnum.AUTHED,
+        default=AccessPolicyEnum.ALLOWED_PRINCIPALS,
         nullable=False,
         sa_type=SQLEnum(
             AccessPolicyEnum,
@@ -245,8 +245,22 @@ class McpServerUpdate(SQLModel):
         return value
 
 
+class McpPrincipalRef(BaseModel):
+    principal_type: PrincipalType
+    principal_id: int
+
+
+class McpPrincipalAccess(McpPrincipalRef):
+    principal_name: Optional[str] = None
+    principal_display_name: Optional[str] = None
+
+
 class McpServerCreate(McpServerUpdate):
     slug: str = Field(nullable=False, max_length=63)
+    # The initial grant set. Omitting it leaves the policy to decide whether
+    # the creator is granted; an explicit list is stored exactly as sent, even
+    # when the policy does not evaluate grants.
+    principals: Optional[List[McpPrincipalRef]] = None
 
     @field_validator("slug", mode="before")
     @classmethod
@@ -341,6 +355,9 @@ class McpServerPublic(McpServerBase, PublicFields):
     # ``/mcp/{owner_name}/{slug}`` for a registered server. Derived on read
     # from the owning Org's name, so the client never has to assemble it.
     path: Optional[str] = None
+    # The grant set the create request produced, so the form can echo it back
+    # without a second round trip. Only the create response sets it.
+    principals: Optional[List[McpPrincipalRef]] = None
 
 
 McpServersPublic = PaginatedList[McpServerPublic]
@@ -397,16 +414,6 @@ class McpServerPrincipalLink(McpServerPrincipalLinkBase, BaseModelMixin, table=T
         back_populates="principals",
         sa_relationship_kwargs={"lazy": "noload"},
     )
-
-
-class McpPrincipalRef(BaseModel):
-    principal_type: PrincipalType
-    principal_id: int
-
-
-class McpPrincipalAccess(McpPrincipalRef):
-    principal_name: Optional[str] = None
-    principal_display_name: Optional[str] = None
 
 
 class McpAuthorizationUpdate(BaseModel):
