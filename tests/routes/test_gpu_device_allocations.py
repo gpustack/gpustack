@@ -35,10 +35,13 @@ GIB = 1024**3
 ORG, OTHER_ORG = 10, 20
 
 
-def _worker(id=1, owner=ORG, types=("cuda", "cuda"), unified=False, **kwargs):
+def _worker(
+    id=1, owner=ORG, types=("cuda", "cuda"), unified=False, discrete=(), **kwargs
+):
+    """``discrete`` lists the positions of GPUs with their own memory."""
     counts = {}
     devices = []
-    for gpu_type in types:
+    for position, gpu_type in enumerate(types):
         index = counts.get(gpu_type, 0)
         counts[gpu_type] = index + 1
         devices.append(
@@ -48,7 +51,10 @@ def _worker(id=1, owner=ORG, types=("cuda", "cuda"), unified=False, **kwargs):
                 "type": gpu_type,
                 "index": index,
                 "uuid": f"{id}-{gpu_type}-{index}",
-                "memory": {"total": 80 * GIB, "is_unified_memory": unified},
+                "memory": {
+                    "total": 80 * GIB,
+                    "is_unified_memory": unified and position not in discrete,
+                },
             }
         )
     return Worker.model_validate(
@@ -283,8 +289,23 @@ def _cache_instance(ram):
             [_instance(1, "a", {0: 30}, ram=10), _cache_instance(15)],
             {"cuda:0": 43, "cuda:1": 43},
         ),
+        # The Worker's memory mode caps all of its GPUs, including one that has
+        # its own memory: 100 - 40 - 2 = 58.
+        (
+            _worker(unified=True, discrete=(1,)),
+            [_cache_instance(40)],
+            {"cuda:0": 58, "cuda:1": 58},
+        ),
     ],
-    ids=["idle", "shared", "overcommitted", "mixed-types", "untyped", "unified"],
+    ids=[
+        "idle",
+        "shared",
+        "overcommitted",
+        "mixed-types",
+        "untyped",
+        "unified",
+        "partly-unified",
+    ],
 )
 @pytest.mark.asyncio
 async def test_every_response_reports_what_the_scheduler_may_allocate(
@@ -317,6 +338,11 @@ async def test_every_response_reports_what_the_scheduler_may_allocate(
 
     listed = by_gpu((await api.get("/gpu-devices")).json()["items"])
     filtered = await api.get("/gpu-devices?maintenance=false")
+    # The accounting of a GPU must not depend on which others share its page.
+    paged = []
+    for page in range(1, len(rows) + 1):
+        response = await api.get(f"/gpu-devices?page={page}&perPage=1")
+        paged.extend(response.json()["items"])
     single, watched, details = [], [], {}
     for row in rows:
         single.append((await api.get(f"/gpu-devices/{row.id}")).json())
@@ -341,6 +367,7 @@ async def test_every_response_reports_what_the_scheduler_may_allocate(
     assert {gpu: free for gpu, (_, free) in listed.items()} == scheduler
     assert listed == details
     assert listed == by_gpu(filtered.json()["items"])
+    assert listed == by_gpu(paged)
     assert listed == by_gpu(single)
     assert listed == by_gpu(watched)
     for response in (public, event.data):

@@ -63,8 +63,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-def _has_unified_memory(device: GPUDevice) -> bool:
-    return bool(device.memory and device.memory.is_unified_memory)
+def _has_unified_memory(worker: Optional[Worker]) -> bool:
+    """Whether host RAM claims limit the GPUs of a Worker (see
+    compute_allocatable), whatever memory each GPU reports for itself."""
+    memory = worker and worker.status and worker.status.memory
+    return bool(memory and memory.is_unified_memory)
 
 
 def _device_vram(
@@ -80,13 +83,13 @@ def _device_vram(
 async def _lookup_device_vram(device: GPUDevice) -> GPUVram:
     """Cache-backed VRAM accounting of one device (see
     server.worker_allocated_cache)."""
+    worker = await WorkerService().get_by_id(device.worker_id)
     # Only unified memory shares its capacity with host RAM claims.
     lookup = (
         get_worker_allocated
-        if _has_unified_memory(device)
+        if _has_unified_memory(worker)
         else get_worker_model_allocated
     )
-    worker = await WorkerService().get_by_id(device.worker_id)
     return _device_vram(device, worker, await lookup(device.worker_id))
 
 
@@ -97,12 +100,12 @@ async def _load_devices_vram(
     worker_ids = {device.worker_id for device in devices}
     if not worker_ids:
         return {}
+    workers = await _load_worker_capacity(session, worker_ids)
     # Only unified memory shares its capacity with host RAM claims.
-    unified = {d.worker_id for d in devices if _has_unified_memory(d)}
+    unified = {wid for wid, worker in workers.items() if _has_unified_memory(worker)}
     allocations = await get_workers_model_allocated(worker_ids - unified)
     if unified:
         allocations.update(await get_workers_allocated(unified))
-    workers = await _load_worker_capacity(session, worker_ids)
     usage = {
         worker_id: gpu_vram_usage(workers.get(worker_id), allocated)
         for worker_id, allocated in allocations.items()
