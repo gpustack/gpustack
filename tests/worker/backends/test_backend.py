@@ -823,15 +823,18 @@ def _assert_managed_serve_args(argv, mode, template):
         '--pipeline-parallel-size',
     ):
         parser.add_argument(option, type=int, action='append')
-    for option in (
+    required_options = [
         '--data-parallel-address',
         '--data-parallel-rpc-port',
-        '--data-parallel-supervisor-port',
-        '--api-server-count',
         '--host',
         '--port',
-    ):
-        parser.add_argument(option, action='append')
+    ]
+    if mode != 'hybrid':
+        required_options.append('--api-server-count')
+    if mode == 'multi_port_external':
+        required_options.append('--data-parallel-supervisor-port')
+    for option in required_options:
+        parser.add_argument(option, action='append', required=True)
 
     args = parser.parse_args(argv[argv.index('serve') + 1 :])
     assert args.model == '/models/moe'
@@ -5269,10 +5272,13 @@ def test_managed_launch_preserves_template_argv(mode, form, value):
         commands = [task['argv'] for task in tasks]
     else:
         commands = [container.execution.command + (container.execution.args or [])]
+    ranks = []
     for argv in commands:
         assert template[0] in argv
         if form == 'space':
             assert argv[argv.index('--chat-template') + 1] == value
+        ranks.append(_assert_managed_serve_args(argv, mode, value))
+    assert ranks == ([0, 1] if mode == 'external' else [0])
 
 
 @pytest.mark.parametrize('parameter', ['-dpm', '--data-parallel-start-rank=0'])
