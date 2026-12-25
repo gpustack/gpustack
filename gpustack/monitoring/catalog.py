@@ -39,3 +39,20 @@ HARDWARE_KEYS = tuple(key for key, metric in _HARDWARE.items() if metric.model_r
 HARDWARE_QUERY_PROFILES = {
     key: metric.query_profile for key, metric in _HARDWARE.items()
 }
+HARDWARE_KINDS = {key: metric.kind for key, metric in _HARDWARE.items()}
+RDMA_HARDWARE_KEYS = tuple(key for key in _HARDWARE if key.startswith('rdma_'))
+RDMA_COUNTER_SUPPORT_KEY = {
+    'rdma_link_down': 'link_down',
+    'rdma_pcs_symbol_errors': 'pcs_symbol_errors',
+    'rdma_fec_corrected_bits': 'fec_corrected_bits',
+    'rdma_fec_corrected_blocks': 'fec_corrected_blocks',
+    'rdma_fec_uncorrectable_blocks': 'fec_uncorrectable_blocks',
+    'rdma_port_rcv_errors': 'port_rcv_errors',
+    'rdma_port_xmit_discards': 'port_xmit_discards',
+    'rdma_excessive_buffer_overrun_errors': 'excessive_buffer_overrun_errors',
+    'rdma_np_cnp_sent': 'np_cnp_sent',
+    'rdma_rp_cnp_handled': 'rp_cnp_handled',
+    'rdma_out_of_buffer': 'out_of_buffer',
+    'rdma_rx_bytes': 'rx_bytes',
+    'rdma_tx_bytes': 'tx_bytes',
+}
