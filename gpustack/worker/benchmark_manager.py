@@ -31,6 +31,7 @@ from gpustack.utils.process import (
     terminate_multiprocessing_process,
     add_signal_handlers,
 )
+from gpustack.utils.task import watch_reconnect_delay
 from gpustack.worker.benchmark import analysis, artifacts
 from gpustack.worker.benchmark.runner import BenchmarkRunner
 from gpustack.worker.benchmark.request_stats import (
@@ -239,7 +240,7 @@ class BenchmarkManager:
                 break
             except Exception as e:
                 logger.error(f"Error watching benchmarks: {e}")
-                await asyncio.sleep(5)
+                await asyncio.sleep(watch_reconnect_delay())
 
     async def _recover_active_benchmark(self):
         """Reserve the queue for an existing run before processing replay."""

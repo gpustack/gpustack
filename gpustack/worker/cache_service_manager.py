@@ -33,6 +33,7 @@ from gpustack.api.exceptions import NotFoundException
 from gpustack.client import ClientSet
 from gpustack.config import registration
 from gpustack.config.config import Config
+from gpustack.utils.task import watch_reconnect_delay
 from gpustack.schemas.cache_providers import (
     ASCEND_DEFAULT_VARIANT,
     CPU_BACKEND,
@@ -196,7 +197,7 @@ class CacheServiceManager:
                 break
             except Exception as e:
                 logger.error(f"Error watching cache service instances: {e}")
-                await asyncio.sleep(5)
+                await asyncio.sleep(watch_reconnect_delay())
 
     def _handle_cache_service_instance_event(self, event: Event):
         """

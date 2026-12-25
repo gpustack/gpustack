@@ -34,6 +34,7 @@ from gpustack.server.bus import Event, EventType
 from gpustack.utils import hub
 from gpustack.utils.file import delete_path, get_local_file_size_in_byte
 from gpustack.utils.path_security import PathSecurityError, resolve_safe_path
+from gpustack.utils.task import watch_reconnect_delay
 from gpustack.worker import downloaders
 from gpustack.config.registration import read_worker_token
 from gpustack.utils.locks import read_lock_info, get_lock_path
@@ -149,7 +150,7 @@ class ModelFileManager:
                 break
             except Exception as e:
                 logger.error(f"Failed to watch model files: {e}")
-                await asyncio.sleep(5)
+                await asyncio.sleep(watch_reconnect_delay())
 
     def _prerun(self):
         # Download-related children (the shared manager and the pool workers)
