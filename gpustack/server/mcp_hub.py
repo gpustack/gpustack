@@ -66,6 +66,12 @@ _system_route_access = require_system_route_access(())
 # on the first occurrence is unambiguous.
 NAMESPACE_SEP = "___"
 
+# How long a client may reuse a hub tools/list answer. Discovery is already
+# per caller and answered from the governed catalog, so the list changes only
+# when an admin publishes a change; 30 seconds keeps a client from listing on
+# every turn without serving a stale catalog for long.
+HUB_TOOLS_CACHE_TTL_MS = 30_000
+
 
 def _split_tool_name(name: str) -> Tuple[Optional[str], str]:
     slug, sep, tool = name.partition(NAMESPACE_SEP)
@@ -143,7 +149,13 @@ async def _list_tools(
                 input_schema=tool.input_schema or {},
             )
         )
-    return types.ListToolsResult(tools=tools)
+    # The SDK serializes with exclude_unset=True, so the defaults alone would
+    # leave both keys off the wire; set them explicitly.
+    return types.ListToolsResult(
+        tools=tools,
+        cache_scope="private",
+        ttl_ms=HUB_TOOLS_CACHE_TTL_MS,
+    )
 
 
 async def _call_tool(

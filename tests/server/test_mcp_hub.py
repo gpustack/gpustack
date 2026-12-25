@@ -154,6 +154,27 @@ async def test_list_tools_excludes_a_session_bound_provider(monkeypatch, no_db):
 
 
 @pytest.mark.asyncio
+async def test_list_tools_carries_a_private_cache_hint(monkeypatch, no_db):
+    """The transport serializes with exclude_unset=True, so the hint must be
+    set on the model explicitly to reach the wire."""
+    monkeypatch.setattr(mcp_hub, "_callable_servers", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        "gpustack.server.mcp_tool_service.hub_listed_tools",
+        AsyncMock(return_value=[]),
+    )
+    token = mcp_hub._caller.set((SimpleNamespace(), SimpleNamespace()))
+    try:
+        result = await mcp_hub._list_tools(None, None)
+    finally:
+        mcp_hub._caller.reset(token)
+
+    wire = result.model_dump(mode="json", by_alias=True, exclude_unset=True)
+    assert wire["cacheScope"] == "private"
+    assert wire["ttlMs"] == mcp_hub.HUB_TOOLS_CACHE_TTL_MS
+    assert wire["ttlMs"] > 0
+
+
+@pytest.mark.asyncio
 async def test_call_tool_routes_builtin_in_process(monkeypatch):
     server = _server("gpustack_helper", builtin=True)
     monkeypatch.setattr(mcp_hub, "_callable_servers", AsyncMock(return_value=[server]))
