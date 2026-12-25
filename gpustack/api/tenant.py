@@ -98,6 +98,10 @@ class TenantContext:
     # secret), which keeps the full bypass.
     scoped_cluster_id: Optional[int] = None
     scoped_cluster_owner_id: Optional[int] = None
+    # Opt-in for the ``REPLAY_END`` marker at the end of a watch replay.
+    # Rotating clients ask for it so they can tell a fresh stream's snapshot
+    # from its live events; every other caller keeps the unmarked wire format.
+    mark_replay_end: bool = False
 
     @property
     def has_org_context(self) -> bool:
@@ -285,6 +289,20 @@ def _resolve_requested_principal_id(
     return user.id
 
 
+def _wants_replay_end_marker(request: Request) -> bool:
+    """Whether the caller asked for the watch replay-end marker.
+
+    The marker is a client-facing contract extension, so it stays opt-in per
+    request. ``1`` and ``true`` are accepted case-insensitively; anything else
+    keeps the stream byte-for-byte identical to what older clients expect.
+    """
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return False
+    value = headers.get("X-GPUStack-Watch-Replay-End", "")
+    return value.strip().lower() in ("1", "true")
+
+
 async def get_tenant_context(
     request: Request,
     user: Annotated[User, Depends(get_current_user)],
@@ -417,6 +435,7 @@ async def resolve_tenant_context(
         current_is_personal_scope=current_is_personal_scope,
         scoped_cluster_id=scoped_cluster_id,
         scoped_cluster_owner_id=scoped_cluster_owner_id,
+        mark_replay_end=_wants_replay_end_marker(request),
     )
     request.state.tenant_context = ctx
     return ctx
