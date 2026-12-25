@@ -39,10 +39,13 @@ docker stop -t 60 gpustack
 docker rm gpustack
 
 docker run -d --name gpustack \
+  --stop-timeout 60 \
   ... \
   gpustack/gpustack:latest
   ...
 ```
+
+Существующие контейнеры, созданные без `--stop-timeout 60`, не наследуют 60-секундный таймаут остановки автоматически; используйте `docker stop -t 60` при их остановке и добавляйте `--stop-timeout 60` при пересоздании контейнера.
 
 ## Обновление воркеров { #upgrade-the-workers }
 
@@ -72,4 +75,4 @@ sudo docker compose -f docker-compose.server.yaml up -d
 
 !!! note
 
-    В поставляемом `docker-compose.server.yaml` для сервиса сервера GPUStack задано `stop_grace_period: 60s`, чтобы встроенные сервисы успевали корректно завершить работу; в собственных файлах Docker Compose также следует задать `stop_grace_period: 60s`. Для более крупных развёртываний с тяжёлыми контрольными точками встроенной PostgreSQL может потребоваться большее время ожидания (как для `stop_grace_period`, так и для `docker stop -t`).
+    В поставляемом `docker-compose.server.yaml` для сервиса сервера GPUStack задано `stop_grace_period: 60s`, чтобы встроенные сервисы успевали корректно завершить работу; в собственных файлах Docker Compose также следует задать `stop_grace_period: 60s`, а при запуске через `docker run` — указывать `--stop-timeout 60`. Внутри контейнера для встроенного сервиса PostgreSQL действует ограничение s6 `timeout-kill` в `40s`, поэтому увеличение только `--stop-timeout`, `docker stop -t` или `stop_grace_period` не продлевает этот 40-секундный лимит завершения PostgreSQL.

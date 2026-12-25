@@ -109,9 +109,9 @@ sudo docker compose -f docker-compose.external-observability.yaml up -d
 
 ## 推理日志和追踪 { #inference-logs-and-traces }
 
-通过响应头 `X-GPUStack-Request-Id` 可以查询推理日志和 Trace。配置日志或追踪后，内置网关会添加此响应头。Docker Server 默认将 Trace 上报到内置 Tempo。Helm Server release 默认部署独立的 Tempo 工作负载。日志上报独立配置，需要指定日志端点。
+通过响应头 `X-GPUStack-Request-Id` 可以查询推理日志、Trace 和用量记录。内置网关始终会添加此响应头。Docker Server 默认将 Trace 上报到内置 Tempo。Helm Server release 默认部署独立的 Tempo 工作负载。日志上报独立配置，需要指定日志端点。
 
-在原生模式（禁用网关）下，启用 trace 或日志导出后，GPUStack 会为每个推理请求生成平台 UUID，覆盖转发给下游的请求中的客户端 `X-Request-Id`，并通过响应头 `X-GPUStack-Request-Id` 返回同一个 UUID。这个 ID 用于关联 Worker 和引擎日志、trace 以及用量记录。客户端应将返回的平台 ID 与自己的业务请求 ID 建立对应关系。两种导出均关闭时，GPUStack 保留客户端传入的 `X-Request-Id`，不生成这个平台响应头。
+在原生模式（禁用网关）下，GPUStack 始终会为每个推理请求生成平台 UUID，通过响应头 `X-GPUStack-Request-Id` 返回，并记录到用量明细中。启用 trace 或日志导出后，还会覆盖转发给下游的请求中的客户端 `X-Request-Id`，使 Worker 和引擎日志、trace 以及用量记录共享同一个 ID。客户端应将返回的平台 ID 与自己的业务请求 ID 建立对应关系。两种导出均关闭时，GPUStack 保留向下游转发的客户端 `X-Request-Id`，但仍会返回 `X-GPUStack-Request-Id` 响应头。
 
 | 追踪目标或配置 | Docker | Helm |
 | --- | --- | --- |

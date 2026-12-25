@@ -97,6 +97,7 @@ GPUStack は AI 推論用の幅広いアクセラレータをサポートして�
 ```bash
 sudo docker run -d --name gpustack \
     --restart unless-stopped \
+    --stop-timeout 60 \
     -p 80:80 \
     --volume gpustack-data:/var/lib/gpustack \
     gpustack/gpustack
@@ -110,6 +111,7 @@ sudo docker run -d --name gpustack \
 ```bash
 sudo docker run -d --name gpustack \
     --restart unless-stopped \
+    --stop-timeout 60 \
     -p 80:80 \
     --volume gpustack-data:/var/lib/gpustack \
     quay.io/gpustack/gpustack \

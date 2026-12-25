@@ -54,7 +54,10 @@ from gpustack.observability.trace_proxy import (
     trace_token,
 )
 from gpustack.observability.tracing import inference_tracing
-from gpustack.utils.process import add_signal_handlers_in_loop
+from gpustack.utils.process import (
+    add_signal_handlers_in_loop,
+    create_managed_uvicorn_server,
+)
 from gpustack.utils.system_check import check_glibc_version
 from gpustack.utils.task import run_asyncio, run_periodically_in_thread
 from gpustack.worker.benchmark_manager import BenchmarkManager
@@ -629,7 +632,7 @@ class Worker:
                 logger.info(f"Serving worker on {self._config.get_gateway_port()}.")
         else:
             logger.info(worker_api_message)
-        server = uvicorn.Server(config)
+        server = create_managed_uvicorn_server(config)
 
         await server.serve()
 

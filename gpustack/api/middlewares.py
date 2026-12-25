@@ -93,11 +93,19 @@ class GatewayHopMiddleware:
         await self.app(scope, receive, send)
 
 
-def _prepare_inference_headers(scope: Scope, gateway_downstream: bool) -> str:
+def _prepare_inference_headers(
+    scope: Scope,
+    gateway_downstream: bool,
+    *,
+    rewrite_request_headers: bool = True,
+) -> str:
+    headers = MutableHeaders(scope=scope)
+    if not rewrite_request_headers:
+        del headers[GPUSTACK_REQUEST_ID_HEADER]
+        return str(uuid4())
     trusted_gateway = gateway_downstream and bool(
         scope.get("state", {}).get(GATEWAY_HOP_TRUSTED_STATE, False)
     )
-    headers = MutableHeaders(scope=scope)
     request_id = headers.get("X-Request-Id") if trusted_gateway else None
     request_id = request_id or str(uuid4())
     # Only a marked gateway hop may choose the trace parent and request ID.
@@ -123,11 +131,13 @@ class InferenceAccessMiddleware:
         *,
         log_access: bool = False,
         gateway_downstream: bool = False,
+        rewrite_request_headers: bool = True,
     ):
         self.app = app
         self.paths = paths
         self.log_access = log_access
         self.gateway_downstream = gateway_downstream
+        self.rewrite_request_headers = rewrite_request_headers
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or scope["method"] != "POST":
@@ -138,7 +148,11 @@ class InferenceAccessMiddleware:
             await self.app(scope, receive, send)
             return
 
-        request_id = _prepare_inference_headers(scope, self.gateway_downstream)
+        request_id = _prepare_inference_headers(
+            scope,
+            self.gateway_downstream,
+            rewrite_request_headers=self.rewrite_request_headers,
+        )
         access = {"request_id": request_id, "method": "POST", "path": path}
         state = scope.setdefault("state", {})
         state["inference_request_id"] = request_id
@@ -149,10 +163,7 @@ class InferenceAccessMiddleware:
         async def send_with_request_id(message: Message) -> None:
             if message["type"] == "http.response.start":
                 access["response_code"] = message["status"]
-                if not self.gateway_downstream:
-                    MutableHeaders(scope=message)[GPUSTACK_REQUEST_ID_HEADER] = (
-                        request_id
-                    )
+                MutableHeaders(scope=message)[GPUSTACK_REQUEST_ID_HEADER] = request_id
             await send(message)
 
         async def record_access(scope: Scope, receive: Receive, send: Send) -> None:

@@ -32,6 +32,7 @@ from gpustack.utils.s6_services import (
     log_collection_services,
     trace_storage_services,
     usage_ingest_services,
+    gpustack_stop_services,
     all_services,
     gpustack_service_name,
 )
@@ -407,12 +408,15 @@ def determine_enabled_services(
     cfg: Config, logs_active: bool = False, tempo_active: bool = False
 ) -> List[str]:
     services = []
-    # embedded database
-    if cfg.database_url is None and cfg.server_role() in [
+    is_server = cfg.server_role() in [
         Config.ServerRole.SERVER,
         Config.ServerRole.BOTH,
-    ]:
+    ]
+    # embedded database
+    if cfg.database_url is None and is_server:
         services.extend(postgres_services.all_services())
+    if is_server:
+        services.extend(gpustack_stop_services.all_services())
 
     # gateway services
     if cfg.gateway_mode == GatewayModeEnum.embedded:
@@ -499,6 +503,8 @@ def prepare_s6_overlay(
         s6_overlay_path, *(set(enabled_services) | set(dependency_services))
     )
     set_usage_ingest_postgres_dependency(s6_base_path, enabled_services)
+    set_gateway_usage_ingest_dependency(s6_base_path, enabled_services)
+    set_gpustack_stop_dependencies(s6_base_path, enabled_services)
 
 
 def set_usage_ingest_postgres_dependency(
@@ -518,6 +524,48 @@ def set_usage_ingest_postgres_dependency(
         marker.touch()
     else:
         marker.unlink(missing_ok=True)
+
+
+def set_gateway_usage_ingest_dependency(
+    s6_base_path: Path, enabled_services: List[str]
+):
+    """Make gateway stop before usage-ingest when both run in this container.
+
+    s6 stops a service before its dependencies, so the dependency keeps
+    usage-ingest (and transitively the bundled PostgreSQL) running while Envoy
+    drains and flushes its final usage reports. A dependency on a disabled
+    service would start it, so the marker is added and removed dynamically.
+    """
+    marker = s6_base_path / "gateway" / "dependencies.d" / "usage-ingest"
+    if {"gateway", "usage-ingest"} <= set(enabled_services):
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    else:
+        marker.unlink(missing_ok=True)
+
+
+def set_gpustack_stop_dependencies(s6_base_path: Path, enabled_services: List[str]):
+    """Order gpustack-stop after gateway and before bundled PostgreSQL.
+
+    In s6-rc teardown, gpustack-stop stops the gpustack start CMD process after
+    gateway drains (in parallel with usage-ingest) and before bundled
+    PostgreSQL stops when enabled, so in-process usage buffers flush cleanly
+    against both bundled and external databases.
+    """
+    enabled = set(enabled_services)
+    postgres_marker = s6_base_path / "gpustack-stop" / "dependencies.d" / "postgres"
+    if {"gpustack-stop", "postgres"} <= enabled:
+        postgres_marker.parent.mkdir(parents=True, exist_ok=True)
+        postgres_marker.touch()
+    else:
+        postgres_marker.unlink(missing_ok=True)
+
+    gateway_marker = s6_base_path / "gateway" / "dependencies.d" / "gpustack-stop"
+    if {"gateway", "gpustack-stop"} <= enabled:
+        gateway_marker.parent.mkdir(parents=True, exist_ok=True)
+        gateway_marker.touch()
+    else:
+        gateway_marker.unlink(missing_ok=True)
 
 
 def prepare_env(env_name: str, scope: str, env_file_name: str = ".env") -> Path:
