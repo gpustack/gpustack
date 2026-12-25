@@ -52,6 +52,7 @@ from gpustack.schemas.clusters import GatherStrategyEnum
 from gpustack.schemas.models import (
     BackendEnum,
     DisaggregationSpec,
+    GPUSelector,
     GatherSpec,
     Model,
     ModelInstance,
@@ -67,6 +68,8 @@ from gpustack.scheduler.group_capacity import GroupCapacity
 from gpustack.topology.tree import NODE_LAYER
 from gpustack.scheduler.group_schedule import schedule_group
 from tests.fixtures.workers.fixtures import (
+    linux_ascend_1_910b_64gx8,
+    linux_ascend_2_910b_64gx8,
     linux_nvidia_22_H100_80gx8,
     linux_nvidia_23_H100_80gx8,
     linux_nvidia_24_H100_80gx8,
@@ -163,6 +166,7 @@ def _offline(weight_size=None):
 # Real worker fixtures, grouped by what one machine is. The ids come from the
 # JSON and are kept, so an assertion names the host the fixture describes.
 FLEETS = {
+    "910Bx8": (linux_ascend_1_910b_64gx8, linux_ascend_2_910b_64gx8),
     # 8 x H100 80G, ids 22..25.
     "H100x8": (
         linux_nvidia_22_H100_80gx8,
@@ -328,6 +332,53 @@ def _cards(placed: Placement) -> List[Tuple[int, int]]:
 
 
 # --- A. basic placement ----------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hosts,cards,pins,decode",
+    [
+        (1, 8, (None, None), 1),
+        (1, 1, (None, None), 1),
+        (1, 8, (0, 0), 1),
+        (1, 8, (0, 1), 1),
+        (1, 8, (0, None), 1),
+        (1, 8, (None, 0), 1),
+        (2, 1, (None, None), 1),
+        (1, 2, (None, None), 2),
+    ],
+)
+async def test_ascend_mooncake_separates_prefill_and_decode(
+    config, monkeypatch, hosts, cards, pins, decode
+):
+    """KV transfers need distinct endpoints even if the memory fits."""
+    model = _pd_model(decode=decode, params=["--gpu-memory-utilization=0.2"])
+    model.disaggregation = DisaggregationSpec(mode="vllm-ascend-mooncake")
+    workers = _fleet("910Bx8", hosts, cards=cards)
+    snapshots = {
+        w.id: WorkerPortAvailability(
+            worker_id=w.id, generation=uuid4(), port_range="40000-40100"
+        )
+        for w in workers
+    }
+    monkeypatch.setattr(
+        group_schedule, "worker_port_snapshots", AsyncMock(return_value=snapshots)
+    )
+    for spec, index in zip(model.roles[:2], pins):
+        if index is not None:
+            spec.gpu_selector = GPUSelector(gpu_ids=[f"{workers[0].name}:cann:{index}"])
+    placed, messages = await _place(config, model, workers, weight_size=lambda *_: GIB)
+    if hosts * cards == 1 or pins == (0, 0):
+        assert placed is None
+        assert "Mooncake" in str(messages)
+    else:
+        assert placed is not None, messages
+        assert len(placed["decode"]) == decode
+        assert len(set(_cards(placed))) == 2
+        assert placed["prefill"][0] not in placed["decode"]
+        for role, index in zip(("prefill", "decode"), pins):
+            if index is not None:
+                assert placed[role] == [(workers[0].id, [index])]
 
 
 @pytest.mark.asyncio

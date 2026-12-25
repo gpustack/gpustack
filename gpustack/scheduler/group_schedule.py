@@ -326,6 +326,7 @@ async def schedule_group(
                 stand_in(
                     candidate,
                     role_effective_model(model, role),
+                    role=role,
                     backend_family=get_backend_family(
                         model, backend_families, find_role(model, role)
                     ),
@@ -380,9 +381,13 @@ async def cache_instances_in(
 
 
 def stand_in(
-    candidate, model: Optional[Model] = None, *, backend_family: Optional[str] = None
+    candidate,
+    model: Optional[Model] = None,
+    *,
+    backend_family: Optional[str] = None,
+    role: Optional[str] = None,
 ) -> object:
     """Share the capacity counter's resource and backend policy projection."""
     from gpustack.scheduler.offer_slot import _stand_in_for
 
-    return _stand_in_for(candidate, model, backend_family=backend_family)
+    return _stand_in_for(candidate, model, backend_family=backend_family, role=role)

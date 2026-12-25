@@ -57,6 +57,8 @@ class _PlacedStandIn:
     distributed_servers: Any = None
     model: Any = field(default=None, repr=False)
     backend_family: Optional[str] = None
+    # ResourceView treats a missing role as a simulated CPU reservation.
+    placement_role: Optional[str] = None
 
 
 @dataclass
@@ -243,7 +245,11 @@ def _usable(candidates) -> Optional[Any]:
 
 
 def _stand_in_for(
-    candidate, model=None, *, backend_family: Optional[str] = None
+    candidate,
+    model=None,
+    *,
+    backend_family: Optional[str] = None,
+    role: Optional[str] = None,
 ) -> _PlacedStandIn:
     """The candidate as the allocation accounting reads it.
 
@@ -262,6 +268,7 @@ def _stand_in_for(
         ),
         model=model,
         backend_family=backend_family,
+        placement_role=role,
     )
 
 

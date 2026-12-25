@@ -1477,3 +1477,29 @@ async def test_duplicate_bound_retry_skipped_after_same_worker_commit(
 
     find.assert_not_awaited()
     update.assert_not_awaited()
+
+
+@pytest.mark.parametrize("worker_id,conflict", [(3, True), (4, False)])
+def test_mooncake_admission_rechecks_concurrent_subordinate(worker_id, conflict):
+    model = _model()
+    model.disaggregation = DisaggregationSpec(mode=PDModeEnum.VLLM_ASCEND_MOONCAKE)
+    peer = SimpleNamespace(
+        group_id="g1",
+        role="prefill",
+        worker_id=1,
+        gpu_indexes=[0],
+        distributed_servers=SimpleNamespace(
+            subordinate_workers=[SimpleNamespace(worker_id=3, gpu_indexes=[0])]
+        ),
+    )
+    pending = SimpleNamespace(group_id="g1", role="decode")
+    candidate = SimpleNamespace(
+        worker=SimpleNamespace(id=worker_id),
+        gpu_indexes=[0],
+        gpu_type="cann",
+        computed_resource_claim=None,
+    )
+    assert (
+        scheduler.conflicts_after_lock(model, {1: peer, 2: pending}, {2: candidate})
+        is conflict
+    )
