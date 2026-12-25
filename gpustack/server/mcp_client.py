@@ -293,6 +293,34 @@ def _apply_upstream_path(url: str, upstream_path: Optional[str]) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, upstream_path, parsed.query, ""))
 
 
+def _is_oauth_challenge(value: Optional[str]) -> bool:
+    """Whether a ``WWW-Authenticate`` value names an OAuth flow.
+
+    Protected Resource Metadata and an explicit ``oauth`` parameter are
+    unambiguous. A bare ``Bearer`` only asks for a token the stored auth block
+    can supply; parameters such as ``error`` or ``realm`` make it a flow this
+    control plane cannot perform.
+    """
+    if not value:
+        return False
+    lowered = value.lower()
+    if "resource_metadata" in lowered or "oauth" in lowered:
+        return True
+    scheme, _, parameters = lowered.partition(" ")
+    return scheme == "bearer" and "=" in parameters
+
+
+def _response_error(response: aiohttp.ClientResponse) -> McpClientError:
+    """The error for a non-2xx upstream response, safe to show a caller."""
+    if response.status == 401 and _is_oauth_challenge(
+        response.headers.get("WWW-Authenticate")
+    ):
+        return McpClientError(
+            "the MCP server requires OAuth, which GPUStack does not support yet"
+        )
+    return McpClientError(f"upstream answered {response.status}")
+
+
 def _streamable_url(endpoint_url: str, upstream_path: Optional[str]) -> str:
     return _apply_upstream_path(endpoint_url, upstream_path)
 
@@ -340,7 +368,7 @@ async def _post_json(
         url, json=payload, headers=headers, allow_redirects=False
     ) as response:
         if response.status >= 400:
-            raise McpClientError(f"upstream answered {response.status}")
+            raise _response_error(response)
         session_id = response.headers.get("Mcp-Session-Id")
         content_type = response.headers.get("Content-Type", "")
         body = await _read_limited(response, session._max_bytes)
@@ -524,7 +552,7 @@ async def _streamable_rpc(session: "_Session", url: str, auth: McpUpstreamAuth):
             url, json=payload, headers=headers, allow_redirects=False
         ) as response:
             if response.status >= 400:
-                raise McpClientError(f"upstream answered {response.status}")
+                raise _response_error(response)
             content_type = response.headers.get("Content-Type", "")
             body = await _read_limited(response, session._max_bytes)
             if not body:

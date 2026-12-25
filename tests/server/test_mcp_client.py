@@ -135,6 +135,49 @@ def test_an_rpc_error_is_surfaced():
         _extract_result({"error": {"message": "no such tool"}})
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "challenge,expected",
+    [
+        (
+            'Bearer resource_metadata="https://auth.example.com'
+            '/.well-known/oauth-protected-resource"',
+            "requires OAuth",
+        ),
+        (
+            'Bearer error="invalid_token", error_description="token expired"',
+            "requires OAuth",
+        ),
+        ('Basic realm="mcp"', "upstream answered 401"),
+        ("Bearer", "upstream answered 401"),
+    ],
+    ids=["resource-metadata", "bearer-error", "basic", "bare-bearer"],
+)
+async def test_a_401_names_oauth_only_when_the_upstream_asks_for_it(
+    challenge, expected
+):
+    """An OAuth upstream is a configuration dead end, not a connectivity
+    problem: the probe message must say which of the two it is."""
+    session = _fake_session(
+        [_FakeResponse(status=401, headers={"WWW-Authenticate": challenge})]
+    )
+
+    with pytest.raises(McpClientError, match=expected):
+        await mcp_client._post_json(
+            session, "https://mcp.example.com/mcp", {"id": 1}, McpUpstreamAuth()
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_plain_401_still_reports_an_auth_failure():
+    session = _fake_session([_FakeResponse(status=401)])
+
+    with pytest.raises(McpClientError, match="upstream answered 401"):
+        await mcp_client._post_json(
+            session, "https://mcp.example.com/mcp", {"id": 1}, McpUpstreamAuth()
+        )
+
+
 class _FakeContent:
     def __init__(self, body: bytes):
         self._body = body
