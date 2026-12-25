@@ -47,7 +47,7 @@ GPUStack は、推論バックエンド用に次の汎用アクセラレータ�
 - [x] MThreads GPU（実験的）
 - [x] Iluvatar GPU（実験的）
 - [x] Cambricon MLU（実験的）
-- [x] T-Head PPU（実験的）
+- [x] T-Head PPU
 - [x] Intel GPU（実験的）
 - [x] Denglin GPU（実験的）
 

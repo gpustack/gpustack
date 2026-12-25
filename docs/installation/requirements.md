@@ -43,7 +43,7 @@ GPUStack supports a variety of General-Purpose Accelerators as inference backend
 - [x] MThreads GPU (Experimental)
 - [x] Iluvatar GPU (Experimental)
 - [x] Cambricon MLU (Experimental)
-- [x] T-Head PPU (Experimental)
+- [x] T-Head PPU
 - [x] Intel GPU (Experimental)
 - [x] Denglin GPU (Experimental)
 

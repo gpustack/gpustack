@@ -20,7 +20,7 @@ Kubernetes kümesi oluştururken aşağıdaki seçenekleri yapılandırabilirsin
 
 Kümeyi oluşturmak için `Save`'e tıklayın.
 
-`Kubernetes` sağlayıcı kümesi oluşturulduktan sonra ihtiyacınız olan `GPU Vendors`'i seçin. Birden fazla satıcı seçebilir veya hiçbirini seçebilirsiniz.
+`Kubernetes` kümesini oluşturduktan sonra `Select Hardware Type` bölümünde bir veya daha fazla donanım türü seçin. Yalnızca CPU kullanan kümeler için `CPU Node` seçeneğini belirleyin.
 
 ![nvidia-gpu-satıcısı](../assets/tutorials/adding-gpucluster-using-kubernetes/nvidia-gpu-vendor.png)
 

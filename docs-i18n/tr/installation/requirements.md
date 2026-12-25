@@ -47,7 +47,7 @@ GPUStack, çıkarım arka uçları olarak çeşitli Genel Amaçlı Hızlandırı
 - [x] MThreads GPU (Deneysel)
 - [x] Iluvatar GPU (Deneysel)
 - [x] Cambricon MLU (Deneysel)
-- [x] T-Head PPU (Deneysel)
+- [x] T-Head PPU
 - [x] Intel GPU (Deneysel)
 - [x] Denglin GPU (Deneysel)
 
