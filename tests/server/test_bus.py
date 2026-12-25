@@ -1680,3 +1680,52 @@ async def test_coordinator_event_enriches_cluster_and_worker_pool_summary_counts
         bus.unsubscribe("workerpool", pool_sub)
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_subscribe_waits_for_a_slow_coordinator_before_the_snapshot(
+    monkeypatch,
+):
+    """The snapshot must not run before cross-instance delivery is active.
+
+    A replica that restarts while another replica serves a write can miss that
+    write in its replay snapshot. The write is only recoverable if the
+    coordinator subscription is already live when the snapshot is taken, so
+    ``subscribe()`` has to wait for a slow coordinator first.
+    """
+    bus = EventBus()
+    release = asyncio.Event()
+    subscribed = asyncio.Event()
+    snapshot_taken = asyncio.Event()
+
+    class SlowCoordinator:
+        is_distributed = True
+
+        async def subscribe(self, channel, callback):
+            await release.wait()
+            subscribed.set()
+
+    bus.set_coordinator(SlowCoordinator())
+    monkeypatch.setattr("gpustack.mixins.active_record.event_bus", bus)
+
+    async def cached_all(**kwargs):
+        snapshot_taken.set()
+        return []
+
+    monkeypatch.setattr(GPUInstanceType, "cached_all", cached_all)
+
+    events = GPUInstanceType.subscribe(source="test")
+    first = asyncio.create_task(anext(events))
+    try:
+        await asyncio.sleep(0.01)
+        assert not snapshot_taken.is_set()
+        assert not subscribed.is_set()
+
+        release.set()
+        await asyncio.wait_for(snapshot_taken.wait(), timeout=1)
+        assert subscribed.is_set()
+    finally:
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        await events.aclose()

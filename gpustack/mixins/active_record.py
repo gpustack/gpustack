@@ -622,6 +622,13 @@ def _get_heartbeat_wheel() -> _HeartbeatWheel:
     return wheel
 
 
+async def _await_event_bus_subscription(topic: str) -> None:
+    """Wait for a pending coordinator subscription, tolerating fake buses."""
+    subscription = event_bus.wait_subscribed(topic)
+    if isawaitable(subscription):
+        await subscription
+
+
 class ActiveRecordMixin(ImmutableFieldsMixin):
     """ActiveRecordMixin provides a set of methods to interact with the database."""
 
@@ -1470,9 +1477,16 @@ class ActiveRecordMixin(ImmutableFieldsMixin):
             topic,
             id(subscriber),
         )
-
         wheel: Optional[_HeartbeatWheel] = None
         try:
+            # The coordinator subscription is what routes cross-instance events
+            # to this subscriber. A snapshot taken before it is active can miss
+            # a write served by another replica in that window, and the
+            # subscriber would never learn about it. Local mode has nothing to
+            # wait for. Kept inside the try so a cancelled wait still
+            # unsubscribes.
+            await _await_event_bus_subscription(topic)
+
             if replay_existing:
                 include_created = (
                     event_types is None or EventType.CREATED in event_types

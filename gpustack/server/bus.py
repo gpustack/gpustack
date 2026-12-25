@@ -2,6 +2,7 @@ import asyncio
 import logging
 from dataclasses import replace
 from enum import Enum
+from inspect import isawaitable
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from sqlalchemy import inspect
@@ -396,6 +397,11 @@ class EventBus:
         self._coordinator = None
         self._listen_task: Optional[asyncio.Task] = None
         self._subscribed_channels: set = set()
+        # Coordinator subscription task per topic, so a subscriber can wait
+        # for the subscription to become active before taking its snapshot.
+        # Without this, a subscribe-then-snapshot pair races a slow
+        # coordinator and the snapshot can miss a write from another replica.
+        self._coordinator_subscriptions: Dict[str, asyncio.Task] = {}
         # Holds strong references to fire-and-forget tasks so the GC
         # doesn't reap them mid-execution (Python's create_task only
         # holds a weak reference to the task it returns).
@@ -472,7 +478,9 @@ class EventBus:
             self.subscribers[topic] = []
             # Subscribe to coordinator if available
             if self._coordinator:
-                self._spawn(self._subscribe_to_coordinator(topic))
+                self._coordinator_subscriptions[topic] = self._spawn(
+                    self._subscribe_to_coordinator(topic)
+                )
 
         self.subscribers[topic].append(subscriber)
         if route_key is not None:
@@ -495,11 +503,29 @@ class EventBus:
                 self._on_coordinator_event(event, topic)
 
             # Register callback with coordinator
-            self._coordinator.subscribe(topic, on_event)
+            subscription = self._coordinator.subscribe(topic, on_event)
+            if isawaitable(subscription):
+                await subscription
             self._subscribed_channels.add(topic)
             logger.debug(f"Subscribed to coordinator topic: {topic}")
         except Exception as e:
             logger.error(f"Failed to subscribe to coordinator topic {topic}: {e}")
+
+    async def wait_subscribed(self, topic: str) -> None:
+        """Wait until ``topic`` is subscribed to the coordinator.
+
+        A no-op when no coordinator subscription is pending: local mode has no
+        cross-instance delivery, and an already-active subscription needs no
+        wait. The task is shielded so a cancelled waiter (a watch client that
+        disconnected during start-up) cannot tear down the shared subscription
+        other subscribers on the topic are waiting for.
+        """
+        if topic in self._subscribed_channels:
+            return
+        task = self._coordinator_subscriptions.get(topic)
+        if task is None:
+            return
+        await asyncio.shield(task)
 
     def _on_coordinator_event(self, event: Event, topic: str):
         """Handle event received from coordinator.
