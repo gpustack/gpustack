@@ -7,7 +7,7 @@ import os
 import secrets
 import shlex
 import zlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import httpx
 import logging
@@ -1586,13 +1586,16 @@ async def login(
     )
 
 
+_REVOCATION_EXPIRY_MARGIN = timedelta(minutes=5)
+
+
 async def _revoke_session_cookie(request: Request) -> None:
     """Record a valid, non-expired session cookie in the revocation table.
 
     Invalid, malformed, or already-expired cookies are ignored without writing
-    to the database. Retention extends to at least ``now + expires_delta`` so
-    any concurrently refreshed token sharing the same ``sid`` remains revoked
-    until it expires.
+    to the database. Retention extends past ``max(token_exp, now + expires_delta)``
+    with a small margin so in-flight renewals and cross-node clock skew do not
+    outlive the revocation record before cleanup runs.
     """
     token = request.cookies.get(SESSION_COOKIE_NAME)
     if not isinstance(token, str) or not token:
@@ -1617,7 +1620,9 @@ async def _revoke_session_cookie(request: Request) -> None:
         token_exp = datetime.fromtimestamp(exp, tz=timezone.utc)
     else:
         token_exp = now
-    revoke_until = max(token_exp, now + jwt_manager.expires_delta)
+    revoke_until = (
+        max(token_exp, now + jwt_manager.expires_delta) + _REVOCATION_EXPIRY_MARGIN
+    )
     revocation_key = session_revocation_key(payload, token)
     await RevokedSessionService().revoke(revocation_key, revoke_until)
 

@@ -29,6 +29,11 @@ def _build_session_app(monkeypatch, tmp_path, expire_minutes: int = 5):
         "revoke",
         AsyncMock(return_value=None),
     )
+    monkeypatch.setattr(
+        middlewares.RevokedSessionService,
+        "is_revoked",
+        AsyncMock(return_value=False),
+    )
     cfg = Config(
         data_dir=str(tmp_path),
         advertise_address="127.0.0.1",

@@ -57,6 +57,7 @@ from gpustack.server.metrics_collector import (
     ModelUsageMetrics,
     accumulate_gateway_metrics,
 )
+from gpustack.server.services import RevokedSessionService
 from gpustack.api.types.openai_ext import CreateEmbeddingResponseExt, CompletionExt
 from gpustack.utils.asgi import get_route_path
 
@@ -921,7 +922,7 @@ def _response_sets_cookie(set_cookies: list[str], name: str) -> bool:
 _LOGOUT_PATHS = frozenset({"/auth/logout", "/auth/saml/logout/callback"})
 
 
-def _maybe_refresh_session_cookies(
+async def _maybe_refresh_session_cookies(
     scope: Scope, cookies: dict[str, str], token: str
 ) -> Optional[list[tuple[str, bytes]]]:
     app = scope.get("app")
@@ -940,10 +941,21 @@ def _maybe_refresh_session_cookies(
         max_age = jwt_manager.expires_in_seconds
         renewal_window = min(15 * 60, max_age / 2)
         if payload['exp'] - time.time() < renewal_window:
+            revocation_key = session_revocation_key(payload, token)
+            try:
+                if await RevokedSessionService().is_revoked(revocation_key):
+                    return None
+            except Exception:
+                logger.warning(
+                    "Failed to check session revocation state during cookie refresh; "
+                    "skipping renewal",
+                    exc_info=True,
+                )
+                return None
             secure = scope.get("scheme") == "https"
             new_token = jwt_manager.create_jwt_token(
                 username=payload['sub'],
-                sid=session_revocation_key(payload, token),
+                sid=revocation_key,
             )
             refreshed = [
                 (
@@ -1024,7 +1036,7 @@ class RefreshTokenMiddleware:
                     and state.get("session_authenticated") is True
                     and not _response_sets_cookie(set_cookies, SESSION_COOKIE_NAME)
                 ):
-                    refreshed_cookies = _maybe_refresh_session_cookies(
+                    refreshed_cookies = await _maybe_refresh_session_cookies(
                         scope, cookies, token
                     )
                     if refreshed_cookies:

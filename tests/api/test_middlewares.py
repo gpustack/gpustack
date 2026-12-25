@@ -888,9 +888,15 @@ def refresh_jwt_manager():
 
 
 @pytest.fixture
-def refresh_app(refresh_jwt_manager):
+def refresh_app(refresh_jwt_manager, monkeypatch):
     from fastapi import Response
     from gpustack.api.auth import SESSION_COOKIE_NAME
+
+    monkeypatch.setattr(
+        middlewares.RevokedSessionService,
+        "is_revoked",
+        AsyncMock(return_value=False),
+    )
 
     app = FastAPI()
     app.state.jwt_manager = refresh_jwt_manager
@@ -1102,6 +1108,11 @@ async def test_refresh_token_middleware_evaluates_renewal_at_response_time(
     assert real_decode is not None
     monkeypatch.setattr(jwt_manager, "decode_jwt_token", fake_decode)
     monkeypatch.setattr(middlewares.time, "time", lambda: now)
+    monkeypatch.setattr(
+        middlewares.RevokedSessionService,
+        "is_revoked",
+        AsyncMock(return_value=False),
+    )
 
     async def slow_endpoint(scope, receive, send):
         nonlocal now

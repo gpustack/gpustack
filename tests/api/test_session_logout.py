@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from gpustack import envs
 from gpustack.api import exceptions, middlewares
 from gpustack.api.auth import (
     OIDC_ID_TOKEN_COOKIE_NAME,
@@ -653,3 +654,148 @@ async def test_saml_logout_callback_clears_cookies_and_redirects_on_revocation_f
         assert "SameSite=lax" in matching[0]
         assert "Secure" in matching[0]
     assert "Failed to revoke session during SAML logout callback" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_inflight_refresh_skips_cookies_when_session_logged_out_mid_request(
+    monkeypatch, tmp_path, revoked_session_db
+):
+    app = _make_test_app(monkeypatch, tmp_path, revoked_session_db, expire_minutes=120)
+    expiring_token = app.state.jwt_manager.create_jwt_token(
+        "admin", expires_delta=timedelta(minutes=5), sid="inflight-sid-1"
+    )
+
+    @app.get("/v2/slow-auth")
+    async def slow_auth(current_user=Depends(get_current_user)):
+        # Simulate a concurrent logout completing before response headers are sent.
+        await RevokedSessionService().revoke(
+            "inflight-sid-1", datetime.now(timezone.utc) + timedelta(hours=2)
+        )
+        return {"id": current_user.id}
+
+    with TestClient(app, base_url="https://localhost") as client:
+        resp = client.get(
+            "/v2/slow-auth",
+            headers={
+                "Cookie": (
+                    f"{SESSION_COOKIE_NAME}={expiring_token}; "
+                    f"{OIDC_ID_TOKEN_COOKIE_NAME}=id-tok; "
+                    f"{SSO_LOGIN_COOKIE_NAME}=true"
+                )
+            },
+        )
+
+    assert resp.status_code == 200
+    assert resp.headers.get_list("set-cookie") == []
+
+
+@pytest.mark.asyncio
+async def test_refresh_middleware_skips_renewal_on_revocation_lookup_error(
+    monkeypatch, tmp_path, revoked_session_db, caplog
+):
+    app = _make_test_app(monkeypatch, tmp_path, revoked_session_db, expire_minutes=120)
+    expiring_token = app.state.jwt_manager.create_jwt_token(
+        "admin", expires_delta=timedelta(minutes=5), sid="lookup-err-sid"
+    )
+
+    # Allow authentication to succeed, then fail during middleware renewal check.
+    calls = {"n": 0}
+
+    async def flaky_is_revoked(self, sid):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return False
+        raise RuntimeError("transient db error")
+
+    monkeypatch.setattr(RevokedSessionService, "is_revoked", flaky_is_revoked)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="gpustack.api.middlewares"),
+        TestClient(app, base_url="https://localhost") as client,
+    ):
+        resp = client.get(
+            "/v2/users/me",
+            headers={
+                "Cookie": (
+                    f"{SESSION_COOKIE_NAME}={expiring_token}; "
+                    f"{SSO_LOGIN_COOKIE_NAME}=true"
+                )
+            },
+        )
+
+    assert resp.status_code == 200
+    assert resp.headers.get_list("set-cookie") == []
+    assert "skipping renewal" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_logout_records_revocation_expiry_with_margin(
+    monkeypatch, tmp_path, revoked_session_db
+):
+    app = _make_test_app(monkeypatch, tmp_path, revoked_session_db, expire_minutes=10)
+    token = app.state.jwt_manager.create_jwt_token(
+        "admin", expires_delta=timedelta(minutes=5), sid="margin-sid-1"
+    )
+    before = datetime.now(timezone.utc)
+
+    with TestClient(app, base_url="https://localhost") as client:
+        resp = client.post("/auth/logout", headers=_cookie_header(token))
+        assert resp.status_code == 200
+
+    async with AsyncSession(revoked_session_db) as session:
+        row = await session.get(RevokedSession, "margin-sid-1")
+        assert row is not None
+        expected_min = (
+            before
+            + app.state.jwt_manager.expires_delta
+            + auth_route._REVOCATION_EXPIRY_MARGIN
+            - timedelta(seconds=2)
+        )
+        assert row.expires_at >= expected_min
+
+
+@pytest.mark.asyncio
+async def test_external_session_rolls_back_on_non_integrity_commit_failure():
+    now = datetime.now(timezone.utc)
+    session = MagicMock()
+    session.get = AsyncMock(return_value=None)
+    session.add = MagicMock()
+    session.commit = AsyncMock(side_effect=RuntimeError("connection lost"))
+    session.rollback = AsyncMock()
+
+    with pytest.raises(RuntimeError, match="connection lost"):
+        await RevokedSessionService(session).revoke(
+            "ext-err-sid", now + timedelta(minutes=10)
+        )
+
+    session.rollback.assert_awaited_once()
+
+    cleanup_session = MagicMock()
+    cleanup_session.exec = AsyncMock(return_value=SimpleNamespace(rowcount=0))
+    cleanup_session.commit = AsyncMock(side_effect=RuntimeError("connection lost"))
+    cleanup_session.rollback = AsyncMock()
+
+    with pytest.raises(RuntimeError, match="connection lost"):
+        await RevokedSessionService(cleanup_session).cleanup_expired(now=now)
+
+    cleanup_session.rollback.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("configured_ttl", "expected_ha_ttl"),
+    [
+        (5, 5),
+        (600, _HA_REVOKED_SESSION_CACHE_TTL_SECONDS),
+        (0, 0),
+    ],
+)
+def test_revoked_session_ha_cache_ttl_caps_to_configured_ttl(
+    monkeypatch, configured_ttl, expected_ha_ttl
+):
+    class FakeCoordinator:
+        is_distributed = True
+
+    monkeypatch.setattr(cache_module, "_coordinator", FakeCoordinator())
+    monkeypatch.setattr(envs, "SERVER_CACHE_TTL_SECONDS", configured_ttl)
+
+    assert _revoked_session_cache_ttl() == expected_ha_ttl

@@ -2659,9 +2659,10 @@ _HA_REVOKED_SESSION_CACHE_TTL_SECONDS = 15
 
 
 def _revoked_session_cache_ttl() -> int:
-    if is_distributed_cache_enabled():
-        return _HA_REVOKED_SESSION_CACHE_TTL_SECONDS
-    return envs.SERVER_CACHE_TTL_SECONDS
+    ttl = envs.SERVER_CACHE_TTL_SECONDS
+    if is_distributed_cache_enabled() and ttl > 0:
+        return min(_HA_REVOKED_SESSION_CACHE_TTL_SECONDS, ttl)
+    return ttl
 
 
 def _normalize_utc(value: datetime) -> datetime:
@@ -2702,6 +2703,9 @@ async def _upsert_revoked_session(
             existing.expires_at = expires_at
             session.add(existing)
             await _commit_or_rollback(session)
+    except Exception:
+        await session.rollback()
+        raise
 
 
 class RevokedSessionService:
@@ -2743,11 +2747,11 @@ class RevokedSessionService:
         stmt = delete(RevokedSession).where(RevokedSession.expires_at < cutoff)
         if self.session is not None:
             result = await self.session.exec(stmt)
-            await self.session.commit()
+            await _commit_or_rollback(self.session)
             return result.rowcount or 0
         async with async_session() as session:
             result = await session.exec(stmt)
-            await session.commit()
+            await _commit_or_rollback(session)
             return result.rowcount or 0
 
 

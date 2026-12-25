@@ -1349,6 +1349,25 @@ def _create_request_trace_entries() -> None:
                 batch_op.create_index(name, fields, postgresql_where=predicates.get(name))
 
 
+def _revoked_sessions_index_exists(table: str, index: str) -> bool:
+    bind = op.get_bind()
+    if (
+        bind is not None
+        and getattr(getattr(bind, 'dialect', None), 'name', None) == 'mysql'
+    ):
+        # OceanBase appends index options that MySQL reflection can skip.
+        # Read the catalog directly so retries and downgrades see existing indexes.
+        rows = bind.execute(
+            sa.text(
+                "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name"
+            ),
+            {'table_name': table},
+        )
+        return index in set(rows.scalars())
+    return index_exists(table, index)
+
+
 def _upgrade_revoked_sessions() -> None:
     table = 'revoked_sessions'
     index = 'ix_revoked_sessions_expires_at'
@@ -1360,7 +1379,7 @@ def _upgrade_revoked_sessions() -> None:
             sa.Column('expires_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
             sa.PrimaryKeyConstraint('sid'),
         )
-    if not preexisting or not index_exists(table, index):
+    if not preexisting or not _revoked_sessions_index_exists(table, index):
         with op.batch_alter_table(table, schema=None) as batch_op:
             batch_op.create_index(index, ['expires_at'], unique=False)
 
@@ -1369,7 +1388,7 @@ def _downgrade_revoked_sessions() -> None:
     table = 'revoked_sessions'
     index = 'ix_revoked_sessions_expires_at'
     if table_exists(table):
-        if index_exists(table, index):
+        if _revoked_sessions_index_exists(table, index):
             with op.batch_alter_table(table, schema=None) as batch_op:
                 batch_op.drop_index(index)
         op.drop_table(table)
