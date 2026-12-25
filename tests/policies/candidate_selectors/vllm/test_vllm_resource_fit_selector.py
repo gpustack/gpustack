@@ -1613,6 +1613,48 @@ async def test_ray_placement_skips_bound_workers_and_keeps_alternatives(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replicas", [1, 2])
+async def test_manual_mp_uses_disjoint_worker_pairs(
+    distributed_selector, monkeypatch, replicas
+):
+    monkeypatch.setattr(
+        'gpustack.policies.candidate_selectors.base_candidate_selector.get_pretrained_config_with_workers',
+        AsyncMock(
+            return_value=SimpleNamespace(
+                num_attention_heads=32, max_position_embeddings=8192
+            )
+        ),
+    )
+    workers = [
+        linux_nvidia_22_H100_80gx8(),
+        linux_nvidia_23_H100_80gx8(),
+        linux_nvidia_24_H100_80gx8(),
+        linux_nvidia_25_H100_80gx8(),
+    ]
+    model = make_model(
+        16,
+        [f"{worker.name}:cuda:{i}" for worker in workers for i in range(8)],
+        backend=BackendEnum.VLLM,
+        backend_parameters=[
+            "--tp=16",
+            "--distributed-executor-backend=mp",
+            "--gpu-memory-utilization=0.8",
+        ],
+    )
+    model.replicas = replicas
+    offer = await count_offer_slots(
+        lambda instances: distributed_selector(model, instances), workers, [], limit=2
+    )
+
+    assert offer.unavailable is None
+    assert offer.slots == 2, offer.notes
+    for candidate, pair in zip(offer.placements, (workers[:2], workers[2:])):
+        assert set(member_worker_ids(candidate)) == {worker.id for worker in pair}
+        [subordinate] = candidate.subordinate_workers
+        assert candidate.gpu_indexes == subordinate.gpu_indexes == list(range(8))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     'parameters,manual_dp,slots',
     [
