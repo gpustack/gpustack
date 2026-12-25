@@ -15,7 +15,11 @@ from contextlib import asynccontextmanager
 from .patricia_trie import CIDRRegistry
 from fastapi import WebSocket, Depends, APIRouter
 from websockets.asyncio.client import connect as ws_connect
-from .connection_manager import ConnectionManager, RemoteConnectionManager
+from .connection_manager import (
+    BaseConnectionManager,
+    ConnectionManager,
+    RemoteConnectionManager,
+)
 from .message import (
     SessionBaseMessage,
     HeartbeatMessage,
@@ -39,6 +43,7 @@ VERSION = "0.1.0"
 # ==================== Type Aliases ====================
 
 ServerInfoGetter: TypeAlias = Callable[[WebSocket], Optional['ServerInfo']]
+PeerEndpoint: TypeAlias = Tuple[str, int]
 RegisteredClientInfoGetter: TypeAlias = Callable[
     [WebSocket], Optional['RegisteredClientInfo']
 ]
@@ -53,6 +58,21 @@ WSCallback: TypeAlias = Callable[
 
 
 # ==================== Helper Functions ====================
+
+
+def _peer_proxy_host(host: str) -> Optional[str]:
+    """Match equivalent peer hosts without resolving names or folding zone IDs."""
+    bracketed = host.startswith("[") and host.endswith("]")
+    if bracketed:
+        host = host[1:-1]
+    if not host or "[" in host or "]" in host:
+        return None
+    if not bracketed and ":" not in host:
+        return host.lower() if host.isascii() else host
+    try:
+        return str(ipaddress.IPv6Address(host))
+    except ValueError:
+        return None
 
 
 def default_server_info_getter(websocket: WebSocket) -> Optional['ServerInfo']:
@@ -151,7 +171,12 @@ def _invalid_client_claims(client_info: 'RegisteredClientInfo') -> List[str]:
 
 
 class MessageServerHandler:
-    """Simple server that handles message protocol and connect-based proxy"""
+    """Handle the message protocol and CONNECT proxy.
+
+    Set peer_proxy_tokens only on a protected network. Peer CONNECT uses
+    plain TCP. When configured, only the listed (host, proxy port) pairs
+    may receive traffic, each with its own bearer token.
+    """
 
     _server_info: ServerInfo
 
@@ -168,6 +193,7 @@ class MessageServerHandler:
         callback_on_disconnect: Optional[WSCallback] = None,
         client_read_timeout: float = DEFAULT_CLIENT_READ_TIMEOUT,
         registration_guard: Optional[RegistrationGuard] = None,
+        peer_proxy_tokens: Optional[Dict[PeerEndpoint, str]] = None,
     ):
         self._server_info = ServerInfo(
             server_id=server_id or uuid.uuid4(),
@@ -178,6 +204,21 @@ class MessageServerHandler:
         self._callback_on_connect = callback_on_connect
         self._callback_on_disconnect = callback_on_disconnect
         self._registration_guard = registration_guard
+        self._peer_proxies: Optional[Dict[PeerEndpoint, RemoteConnectionManager]] = None
+        if peer_proxy_tokens is not None:
+            self._peer_proxies = {}
+            for (host, port), token in peer_proxy_tokens.items():
+                if not token:
+                    raise ValueError("Missing peer proxy token")
+                normalized = _peer_proxy_host(host)
+                if normalized is None:
+                    raise ValueError("Invalid peer proxy host")
+                endpoint = (normalized, port)
+                if endpoint in self._peer_proxies:
+                    raise ValueError("Duplicate peer proxy endpoint")
+                self._peer_proxies[endpoint] = RemoteConnectionManager(
+                    *endpoint, proxy_token=token
+                )
 
         # Info extractors - can be overridden for customization
         self._client_info_getter = client_info_getter
@@ -310,7 +351,7 @@ class MessageServerHandler:
 
     def get_connection_manager_by_ip_in_cidr(
         self, target_ip: str
-    ) -> Optional[ConnectionManager]:
+    ) -> Optional[BaseConnectionManager]:
         """Find a ConnectionManager by matching IP against registered CIDRs using Patricia Trie.
 
         Returns local ConnectionManager for local clients, or RemoteConnectionManager
@@ -330,12 +371,19 @@ class MessageServerHandler:
 
         # Peer client - find the peer and return RemoteConnectionManager
         peer = self._find_peer_by_server_id(client_info.server_id)
-        if peer and peer.listen_address and peer.proxy_port:
-            return RemoteConnectionManager(peer.listen_address, peer.proxy_port)
+        if not peer or not peer.listen_address or not peer.proxy_port:
+            return None
 
-        return None
+        # The handshake advertises the address and port. A peer ID alone
+        # must never authorize sending a credential to that destination.
+        if self._peer_proxies is not None:
+            host = _peer_proxy_host(peer.listen_address)
+            if host is None:
+                return None
+            return self._peer_proxies.get((host, peer.proxy_port))
+        return RemoteConnectionManager(peer.listen_address, peer.proxy_port)
 
-    def get_connection_manager(self, target_ip: str) -> Optional[ConnectionManager]:
+    def get_connection_manager(self, target_ip: str) -> Optional[BaseConnectionManager]:
         """Get connection manager for target IP (local or remote)."""
         return self.get_connection_manager_by_ip_in_cidr(target_ip)
 
