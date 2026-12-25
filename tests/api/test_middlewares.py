@@ -888,20 +888,42 @@ def refresh_jwt_manager():
 
 
 @pytest.fixture
-def refresh_app(refresh_jwt_manager):
+def refresh_app(refresh_jwt_manager, monkeypatch):
     from fastapi import Response
     from gpustack.api.auth import SESSION_COOKIE_NAME
+
+    monkeypatch.setattr(
+        middlewares.RevokedSessionService,
+        "is_revoked",
+        AsyncMock(return_value=False),
+    )
 
     app = FastAPI()
     app.state.jwt_manager = refresh_jwt_manager
     app.add_middleware(middlewares.RefreshTokenMiddleware)
 
     @app.get("/ping")
-    async def ping():
+    async def ping(request: Request):
+        request.state.session_authenticated = True
+        return {"ok": True}
+
+    @app.get("/public")
+    async def public_ping():
+        return {"ok": True}
+
+    @app.get("/status/{code}")
+    async def status_endpoint(code: int, request: Request):
+        request.state.session_authenticated = True
+        return Response(status_code=code)
+
+    @app.post("/auth/logout")
+    async def auth_logout_without_cookie(request: Request):
+        request.state.session_authenticated = True
         return {"ok": True}
 
     @app.post("/action/{action}")
-    async def do_action(action: str, response: Response):
+    async def do_action(action: str, request: Request, response: Response):
+        request.state.session_authenticated = True
         if action == "logout":
             response.delete_cookie(key=SESSION_COOKIE_NAME)
         elif action == "login_other_user":
@@ -1086,11 +1108,17 @@ async def test_refresh_token_middleware_evaluates_renewal_at_response_time(
     assert real_decode is not None
     monkeypatch.setattr(jwt_manager, "decode_jwt_token", fake_decode)
     monkeypatch.setattr(middlewares.time, "time", lambda: now)
+    monkeypatch.setattr(
+        middlewares.RevokedSessionService,
+        "is_revoked",
+        AsyncMock(return_value=False),
+    )
 
     async def slow_endpoint(scope, receive, send):
         nonlocal now
         # Simulate a 25-second request before emitting response headers.
         now += 25.0
+        scope.setdefault("state", {})["session_authenticated"] = True
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 
@@ -1116,6 +1144,65 @@ async def test_refresh_token_middleware_evaluates_renewal_at_response_time(
         if key == b"set-cookie"
     ]
     assert bool(set_cookies) is expect_refresh
+
+
+def test_refresh_token_middleware_preserves_sid(refresh_app, refresh_jwt_manager):
+    import time as time_mod
+    from gpustack.api.auth import SESSION_COOKIE_NAME
+
+    expiring = _encode_jwt(
+        refresh_jwt_manager,
+        {
+            "sub": "alice",
+            "sid": "session-id-preserve-123",
+            "exp": int(time_mod.time()) + 5 * 60,
+        },
+    )
+    client = TestClient(refresh_app, cookies={SESSION_COOKIE_NAME: expiring})
+    response = client.get("/ping")
+    assert response.status_code == 200
+    refreshed_token = response.cookies[SESSION_COOKIE_NAME]
+    decoded = refresh_jwt_manager.decode_jwt_token(refreshed_token)
+    assert decoded["sub"] == "alice"
+    assert decoded["sid"] == "session-id-preserve-123"
+
+
+@pytest.mark.parametrize("status_code", [401, 403, 500])
+def test_refresh_token_middleware_skips_error_responses(
+    refresh_app, refresh_jwt_manager, status_code
+):
+    import time as time_mod
+    from gpustack.api.auth import SESSION_COOKIE_NAME
+
+    expiring = _encode_jwt(
+        refresh_jwt_manager,
+        {"sub": "alice", "sid": "sid-err", "exp": int(time_mod.time()) + 5 * 60},
+    )
+    client = TestClient(refresh_app, cookies={SESSION_COOKIE_NAME: expiring})
+    response = client.get(f"/status/{status_code}")
+    assert response.status_code == status_code
+    assert response.headers.get("set-cookie", "") == ""
+
+
+def test_refresh_token_middleware_skips_unauthenticated_and_logout_paths(
+    refresh_app, refresh_jwt_manager
+):
+    import time as time_mod
+    from gpustack.api.auth import SESSION_COOKIE_NAME
+
+    expiring = _encode_jwt(
+        refresh_jwt_manager,
+        {"sub": "alice", "sid": "sid-pub", "exp": int(time_mod.time()) + 5 * 60},
+    )
+    client = TestClient(refresh_app, cookies={SESSION_COOKIE_NAME: expiring})
+
+    public_resp = client.get("/public")
+    assert public_resp.status_code == 200
+    assert public_resp.headers.get("set-cookie", "") == ""
+
+    logout_resp = client.post("/auth/logout")
+    assert logout_resp.status_code == 200
+    assert logout_resp.headers.get("set-cookie", "") == ""
 
 
 @pytest.mark.asyncio

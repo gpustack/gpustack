@@ -51,13 +51,14 @@ from gpustack.security import (
     new_secret_key_digest,
     parse_hyphen_uuid,
     secret_key_digest_usable,
+    session_revocation_key,
     verify_hashed_secret,
     verify_secret_key_digest,
     get_key_pair,
 )
 from gpustack.server.cache import delete_cache_by_key
 from gpustack.server.passwords import verify_password
-from gpustack.server.services import APIKeyService, UserService
+from gpustack.server.services import APIKeyService, RevokedSessionService, UserService
 from gpustack.extension import Plugin, PluginContext, plugin_needs_instantiation
 from gpustack.websocket_proxy.authenticator import (
     Authenticator as WebsocketAuthenticator,
@@ -342,6 +343,12 @@ async def authenticate_request(
             )
             return await _settle_authentication(request, None, user, api_key, error)
         elif basic_credentials or cookie_token or bearer_token or x_api_key:
+            used_session_cookie = bool(
+                cookie_token
+                and not basic_credentials
+                and not bearer_token
+                and not x_api_key
+            )
             # Scoped to just the auth lookup (not Depends(get_session)) so the
             # connection/transaction isn't held open for the lifetime of the
             # request -- otherwise a long-lived StreamingResponse (SSE watch,
@@ -357,7 +364,12 @@ async def authenticate_request(
                     x_api_key,
                 )
                 return await _settle_authentication(
-                    request, auth_session, user, api_key, error
+                    request,
+                    auth_session,
+                    user,
+                    api_key,
+                    error,
+                    used_session_cookie=used_session_cookie,
                 )
     except HTTPException:
         raise
@@ -413,6 +425,8 @@ async def _settle_authentication(
     user: Optional[User],
     api_key: Optional[ApiKey],
     error: Optional[HTTPException],
+    *,
+    used_session_cookie: bool = False,
 ) -> User:
     """Finish the auth funnel once an outcome exists.
 
@@ -442,6 +456,8 @@ async def _settle_authentication(
             await _run_authenticated_hooks(request, session, error)
     if error is not None:
         raise error
+    if used_session_cookie:
+        request.state.session_authenticated = True
     return user
 
 
@@ -678,7 +694,7 @@ def get_access_token(
 
 
 async def get_user_from_jwt_token(
-    session: AsyncSession, jwt_manager: JWTManager, access_token: str
+    session: Optional[AsyncSession], jwt_manager: JWTManager, access_token: str
 ) -> Optional[User]:
     try:
         payload = jwt_manager.decode_jwt_token(access_token)
@@ -690,7 +706,10 @@ async def get_user_from_jwt_token(
     if username is None:
         return None
 
+    revocation_key = session_revocation_key(payload, access_token)
     try:
+        if await RevokedSessionService(session).is_revoked(revocation_key):
+            return None
         user = await UserService(session).get_by_username(username)
     except Exception as e:
         raise InternalServerErrorException(message=f"Failed to get user: {e}")

@@ -115,6 +115,7 @@ from gpustack.server.usage_archiver import TableArchiver
 from gpustack.schemas.metered_usage import MeteredUsage, MeteredUsageArchive
 from gpustack.schemas.resource_events import ResourceEvent, ResourceEventArchive
 from gpustack.server.worker_instance_cleaner import WorkerInstanceCleaner
+from gpustack.server.revoked_session_cleaner import RevokedSessionCleaner
 from gpustack.server.worker_syncer import WorkerSyncer
 from gpustack.server.scaling_scheduler import ScalingScheduler
 from gpustack.utils.platform import is_inside_kubernetes
@@ -613,6 +614,14 @@ class Server:
         )
 
         logger.debug("Worker instance cleaner started.")
+
+    def _start_revoked_session_cleaner(self):
+        revoked_session_cleaner = RevokedSessionCleaner()
+        self._create_supervised_task(
+            "RevokedSessionCleaner", revoked_session_cleaner.start
+        )
+
+        logger.debug("Revoked session cleaner started.")
 
     def _start_scaling_scheduler(self):
         scaling_scheduler = ScalingScheduler()
@@ -1790,6 +1799,9 @@ class Server:
 
         # Worker Instance Cleaner
         self._start_worker_instance_cleaner()
+
+        # Revoked Session Cleaner
+        self._start_revoked_session_cleaner()
 
         # Usage Details Archiver (move aged rows to archive table)
         self._start_usage_details_archiver()

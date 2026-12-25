@@ -3,7 +3,7 @@ import asyncio
 from uuid import uuid4
 import logging
 import functools
-from typing import Any, Callable, Optional, TYPE_CHECKING
+from typing import Any, Callable, Optional, TYPE_CHECKING, Union
 from cachetools import LRUCache
 from aiocache import Cache, BaseCache, SimpleMemoryCache
 from aiocache.serializers import NullSerializer
@@ -321,7 +321,7 @@ def class_key(suffix: str):
 class locked_cached:
     def __init__(
         self,
-        ttl: int = envs.SERVER_CACHE_TTL_SECONDS,
+        ttl: Union[int, Callable[[], int]] = envs.SERVER_CACHE_TTL_SECONDS,
         cache: BaseCache = cache,
         key: str = None,
     ):
@@ -345,7 +345,8 @@ class locked_cached:
         return await self.cache.get(key)
 
     async def set_in_cache(self, key: str, value: Any):
-        await self.cache.set(key, value, ttl=self.ttl)
+        ttl = self.ttl() if callable(self.ttl) else self.ttl
+        await self.cache.set(key, value, ttl=ttl)
 
     async def decorator(self, f, *args, **kwargs):
         if self.key is not None:
