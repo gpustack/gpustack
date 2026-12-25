@@ -87,6 +87,49 @@ def test_find_parameter(parameters, param_names, expected):
 
 
 @pytest.mark.parametrize(
+    'reader,expected',
+    [
+        (find_parameter, '9000'),
+        (find_last_parameter, '9001'),
+        (find_int_parameter, 9000),
+        (find_last_int_parameter, 9001),
+    ],
+)
+def test_parameter_readers_match_a_string_name_exactly(reader, expected):
+    assert reader(['--port=8000'], 'master-port') is None
+    argv = [
+        '--port=8000',
+        '--master-port=9000',
+        '--master-port',
+        '9001',
+        '--port=8001',
+    ]
+    assert reader(argv, 'master-port', tokenized=True) == expected
+
+
+def test_bool_parameter_ignores_a_substring_of_a_string_name():
+    assert not find_bool_parameter(['--cache'], 'enable-cache')
+
+
+@pytest.mark.parametrize(
+    'parameters,last_wins,expected',
+    [
+        (['--enable-cache'], False, True),
+        (['--enable-cache', '--no-enable-cache'], True, False),
+        (['--no-enable-cache', '--enable-cache'], True, True),
+    ],
+)
+def test_bool_parameter_matches_string_names_exactly(parameters, last_wins, expected):
+    enabled = find_bool_parameter(
+        parameters,
+        'enable-cache',
+        negative_param_names='no-enable-cache',
+        last_wins=last_wins,
+    )
+    assert enabled is expected
+
+
+@pytest.mark.parametrize(
     'parameters,param_names,expected',
     [
         # Bare flag.
