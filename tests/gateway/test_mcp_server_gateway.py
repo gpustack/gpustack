@@ -1,5 +1,6 @@
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -15,6 +16,9 @@ from gpustack.gateway.ext_auth import (
 )
 from gpustack.gateway.utils import (
     _is_higress_annotation,
+    cleanup_mcp_server_gateway_artifacts,
+    default_mcp_bridge_name,
+    generate_mcp_hub_ingress,
     generate_mcp_server_ingress,
     mcp_server_hub_ingress_name,
     mcp_server_hub_ingress_names_for_plugins,
@@ -233,6 +237,53 @@ def test_the_hub_route_name_is_covered_by_the_provider_gate():
     assert name.startswith(mcp_server_ingress_prefix)
     assert route_name == "default/mcp-server-hub-mcp"
     assert re.match(spec.defaultConfig["route_match_regexes"][0], route_name)
+
+
+def test_the_hub_ingress_routes_mcp_hub_to_the_control_plane():
+    ingress = generate_mcp_hub_ingress(
+        ingress_name=mcp_server_hub_ingress_name(),
+        namespace="default",
+        destination="gpustack.static:80",
+    )
+
+    annotations = ingress.metadata.annotations
+    assert annotations["higress.io/destination"] == "gpustack.static:80"
+    assert annotations["higress.io/ignore-path-case"] == "false"
+    # The server already serves the hub at /mcp-hub; no rewrite is needed.
+    assert "higress.io/rewrite-target" not in annotations
+    path = ingress.spec.rules[0].http.paths[0]
+    assert path.path == "/mcp-hub"
+    assert path.path_type == "Prefix"
+    assert path.backend.resource.kind == "McpBridge"
+    assert path.backend.resource.name == default_mcp_bridge_name
+
+
+@pytest.mark.asyncio
+async def test_startup_cleanup_keeps_the_hub_ingress(monkeypatch):
+    captured = {}
+
+    async def _cleanup(**kwargs):
+        captured.update(kwargs)
+
+    @asynccontextmanager
+    async def _fake_api_client(config):
+        yield SimpleNamespace()
+
+    monkeypatch.setattr("gpustack.gateway.utils.cleanup_ingresses", _cleanup)
+    monkeypatch.setattr(
+        "gpustack.gateway.utils.ensure_mcp_server_registries", AsyncMock()
+    )
+    monkeypatch.setattr("gpustack.gateway.utils.k8s_client.ApiClient", _fake_api_client)
+
+    await cleanup_mcp_server_gateway_artifacts(
+        servers=[],
+        namespace="default",
+        gateway_namespace="higress-system",
+        config=SimpleNamespace(),
+        networking_api=MagicMock(),
+    )
+
+    assert captured["expected_names"] == ["mcp-server-hub-mcp"]
 
 
 def test_a_server_with_no_credential_renders_an_explicit_none_auth():

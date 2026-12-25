@@ -78,6 +78,11 @@ class DiscoveredTool:
 class McpDiscoveryResult:
     tools: List[DiscoveredTool] = field(default_factory=list)
     message: Optional[str] = None
+    # Whether the upstream's initialize response carried ``Mcp-Session-Id``.
+    # The hub is stateless, so a session-bound upstream cannot be aggregated.
+    session_required: bool = False
+    # The protocol version the upstream selected, echoed on later requests.
+    protocol_version: Optional[str] = None
 
 
 def validate_mcp_endpoint_url(url: str) -> str:
@@ -300,6 +305,7 @@ class _Session:
         self._timeout = aiohttp.ClientTimeout(total=timeout)
         self._max_bytes = max_bytes
         self.protocol_version = MCP_PROTOCOL_VERSION
+        self.session_required = False
 
     async def __aenter__(self) -> "_Session":
         # Resolved here rather than in __init__ so it runs on the caller's
@@ -491,6 +497,7 @@ async def _streamable_rpc(session: "_Session", url: str, auth: McpUpstreamAuth):
     negotiated = result.get("protocolVersion") if isinstance(result, dict) else None
     if isinstance(negotiated, str) and negotiated:
         session.protocol_version = negotiated
+    session.session_required = bool(session_id)
     if session_id:
         # ``notifications/initialized`` has no id and no body to act on. It is
         # still bounded and still must not follow a redirect: a 307 here would
@@ -584,6 +591,8 @@ async def _discover(
                     auth,
                     max_tools,
                 )
+                session_required = session.session_required
+                protocol_version = session.protocol_version
     except McpClientError:
         raise
     except asyncio.TimeoutError:
@@ -592,7 +601,11 @@ async def _discover(
         ) from None
     except aiohttp.ClientError as e:
         raise McpClientError(f"could not connect to the MCP server: {e}") from e
-    return McpDiscoveryResult(tools=tools)
+    return McpDiscoveryResult(
+        tools=tools,
+        session_required=session_required,
+        protocol_version=protocol_version,
+    )
 
 
 # One tool call may legitimately take longer than a tools/list, so it gets

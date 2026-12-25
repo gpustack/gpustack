@@ -108,7 +108,9 @@ def _to_public(server: McpServer, owner_names: Dict[int, str]) -> McpServerPubli
     data = server.model_dump()
     data["auth"] = mask_mcp_server_auth(server.auth)
     owner_name = owner_names.get(server.owner_principal_id, "default")
-    data["path"] = f"/mcp/{owner_name}/{server.slug}"
+    # The built-in assistant is served at its own public path; every other
+    # server is addressed by owner and slug.
+    data["path"] = "/mcp" if server.builtin else f"/mcp/{owner_name}/{server.slug}"
     return McpServerPublic.model_validate(data)
 
 
@@ -116,7 +118,8 @@ async def _mcp_server_public_event(event: Event) -> None:
     """Project a watch event to the same public shape as the REST list.
 
     The raw row carries the unmasked upstream credential and no derived path,
-    so mask the auth block and assemble ``/mcp/{owner_name}/{slug}`` here. The
+    so mask the auth block and assemble the public path here (``/mcp`` for the
+    built-in assistant, ``/mcp/{owner_name}/{slug}`` otherwise). The
     projection is caller-independent but redacts a secret, so it is never
     frame-cached. The raw change history can also carry the credential: keep
     only public fields and mask ``auth`` wherever it appears.
@@ -132,7 +135,7 @@ async def _mcp_server_public_event(event: Event) -> None:
         async with async_session() as session:
             names = await _owner_names(session, {server.owner_principal_id})
         owner_name = names.get(server.owner_principal_id, "default")
-    server.path = f"/mcp/{owner_name}/{server.slug}"
+    server.path = "/mcp" if server.builtin else f"/mcp/{owner_name}/{server.slug}"
     event.changed_fields = {
         key: (mask_mcp_server_auth(value) if key == "auth" else value)
         for key, value in (event.changed_fields or {}).items()
@@ -338,6 +341,8 @@ async def _probe(input: McpProbeRequest) -> McpProbeResult:
         reachable=True,
         transport=input.transport,
         tools=[_tool_info(tool) for tool in result.tools],
+        session_required=result.session_required,
+        protocol_version=result.protocol_version,
     )
 
 
@@ -719,7 +724,7 @@ async def _builtin_discover(ctx: TenantContext) -> List[McpToolInfo]:
     """The built-in assistant's tools, in-process.
 
     The assistant runs inside this server, so discovery does not dial an
-    upstream (its endpoint URL is the gateway's own mirror path, which the
+    upstream (its endpoint URL is the server's own public path, which the
     control plane's SSRF guard would refuse). List the tools the caller's
     permission admits, exactly as the assistant's own ``tools/list`` does.
     """
@@ -820,6 +825,8 @@ async def discover_mcp_server_tools(
         return McpToolsDiscoverResult(
             tools=[_tool_info(tool) for tool in result.tools],
             state=McpServerStateEnum.READY,
+            session_required=result.session_required,
+            protocol_version=result.protocol_version,
         )
 
 
@@ -1006,7 +1013,11 @@ async def get_mcp_server_client_config(
 ):
     server = await _readable_server(session, ctx, id)
     owner_names = await _owner_names(session, {server.owner_principal_id})
-    path = f"/mcp/{owner_names.get(server.owner_principal_id, 'default')}/{server.slug}"
+    path = (
+        "/mcp"
+        if server.builtin
+        else f"/mcp/{owner_names.get(server.owner_principal_id, 'default')}/{server.slug}"
+    )
     # Prefer the configured external URL: request.base_url reflects where the
     # API call came from, which behind a reverse proxy or dev port is not the
     # address clients should use.

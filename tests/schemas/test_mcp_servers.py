@@ -174,6 +174,30 @@ def test_public_view_keeps_the_slug():
     assert public.path == "/mcp/default/docs"
 
 
+def test_public_view_keeps_the_builtin_at_its_own_path():
+    """The built-in assistant is served at ``/mcp``; only registered servers
+    get the owner/slug path."""
+    from gpustack.routes.mcp_servers import _to_public
+    from gpustack.schemas.mcp_servers import McpServer, McpServerStateEnum
+
+    now = datetime.now(timezone.utc)
+    server = McpServer(
+        id=8,
+        slug="gpustack_helper",
+        name="GPUStack Helper",
+        endpoint_url="https://gpustack.example.com/mcp",
+        owner_principal_id=1,
+        state=McpServerStateEnum.READY,
+        builtin=True,
+        created_at=now,
+        updated_at=now,
+    )
+
+    public = _to_public(server, {1: "default"})
+
+    assert public.path == "/mcp"
+
+
 @pytest.mark.parametrize(
     "model,kwargs",
     [

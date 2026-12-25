@@ -9,6 +9,7 @@ same reason in reverse: while the route is still landing, the rule is still
 guarding it.
 """
 
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -183,3 +184,73 @@ async def test_a_server_without_a_credential_renders_an_explicit_none(
     await controller._ensure_mcp_provider_rules([_server()])
 
     assert captured["spec"].matchRules[0].config["auth"] == {"type": "none"}
+
+
+@pytest.mark.asyncio
+async def test_the_hub_ingress_is_ensured_with_the_control_plane_destination(
+    monkeypatch,
+):
+    controller = _controller()
+    controller._config.gateway_ingress_class = "higress"
+    captured = {}
+
+    async def _ensure_hub_ingress(**kwargs):
+        captured.update(kwargs)
+
+    registry = SimpleNamespace(get_service_name_with_port=lambda: "gpustack.static:80")
+    monkeypatch.setattr(
+        "gpustack.server.mcp_server_controller.ensure_mcp_hub_ingress",
+        _ensure_hub_ingress,
+    )
+    monkeypatch.setattr(
+        "gpustack.server.mcp_server_controller.get_gpustack_higress_registry",
+        lambda cfg: registry,
+    )
+
+    await controller._ensure_hub_ingress()
+
+    assert captured == {
+        "ingress_name": "mcp-server-hub-mcp",
+        "ingress_class_name": "higress",
+        "namespace": "default",
+        "destination": "gpustack.static:80",
+        "networking_api": controller._networking_api,
+    }
+
+
+@pytest.mark.asyncio
+async def test_orphan_cleanup_keeps_the_hub_ingress(monkeypatch):
+    """The hub ingress shares the ``mcp-server-`` cleanup prefix but has no
+    server row, so it must be named in the expected set or every resync
+    deletes it."""
+    controller = _controller()
+    captured = {}
+
+    async def _cleanup(**kwargs):
+        captured.update(kwargs)
+
+    async def _no_registries():
+        return None
+
+    @asynccontextmanager
+    async def _fake_session():
+        yield SimpleNamespace()
+
+    monkeypatch.setattr(
+        "gpustack.server.mcp_server_controller.async_session",
+        lambda: _fake_session(),
+    )
+    monkeypatch.setattr(
+        "gpustack.server.mcp_server_controller.cleanup_mcp_server_ingresses",
+        _cleanup,
+    )
+    monkeypatch.setattr(
+        "gpustack.server.mcp_server_controller.McpServer.all_by_fields",
+        AsyncMock(return_value=[]),
+    )
+    controller._ensure_registries = _no_registries
+    controller._ensure_mcp_provider_rules = AsyncMock()
+
+    await controller._cleanup_orphan_gateway_artifacts()
+
+    assert captured["expected_names"] == ["mcp-server-hub-mcp"]

@@ -1,26 +1,33 @@
-"""The aggregate MCP hub served at ``/mcp``.
+"""The aggregate MCP hub served at ``/mcp-hub``.
 
-One endpoint discovers and calls every tool the caller may use across the
-registered providers and the built-in assistant. Discovery is answered here
-from a live, cached fan-out over the callable servers; tools are namespaced
-``{slug}___{tool}`` so a single flat list stays unambiguous. A ``tools/call``
-is routed by that prefix: the built-in assistant runs in-process, an external
-provider is forwarded to its gateway data-plane path with the caller's own
-credential, so the call is authenticated, tool-policy checked and metered exactly
-as a direct client call would be.
+One endpoint discovers every tool the caller may use across the registered
+providers and the built-in assistant. Discovery is answered from the governed
+catalog in the database and from the built-in assistant's in-process tools;
+tools are namespaced ``{slug}___{tool}`` so a single flat list stays
+unambiguous.
 
-The gateway's mirror route forwards ``/mcp`` here; the hub authenticates each
-request itself (an API key needs the ``mcp`` scope, a session cookie carries
-all scopes), the same self-authenticating shape the assistant uses.
+The hub does not proxy ``tools/call`` for external providers: the gateway's
+generic-proxy-router rewrites such a call to the provider's own route
+(``/mcp/default/{slug}``), where ext-auth and mcp-provider enforce the
+provider and tool policy. The built-in assistant's slug is not a valid public
+server slug, so the router leaves its calls on the hub and the hub executes
+them in-process.
+
+A stateful upstream (``session_required``) cannot be aggregated: it is
+excluded from ``tools/list`` and a call is refused with an instruction to
+connect directly.
+
+The gateway's hub ingress forwards ``/mcp-hub`` here; the hub authenticates
+each request itself (an API key needs the ``mcp`` scope, a session cookie
+carries all scopes), the same self-authenticating shape the assistant uses.
 """
 
 import json
 import logging
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from typing import AsyncIterator, List, Optional, Tuple
 
-import aiohttp
 from mcp import types
 from mcp.server.lowlevel import Server
 from mcp.server.lowlevel.server import ServerRequestContext
@@ -89,7 +96,8 @@ async def _list_tools(
     External providers advertise their governed, published tools from the
     database rather than a live upstream pull, so discovery reflects what an
     admin approved and never dials a provider that may be down. The built-in
-    assistant keeps its tools in code and lists them in-process.
+    assistant keeps its tools in code and lists them in-process. A session-bound
+    upstream is omitted: the stateless hub cannot join its session.
     """
     from gpustack.routes.mcp_servers import _builtin_discover
     from gpustack.server.db import async_session
@@ -119,6 +127,8 @@ async def _list_tools(
     async with async_session() as session:
         pairs = await hub_listed_tools(session, ctx)
     for tool, server in pairs:
+        if getattr(server, "session_required", False):
+            continue
         tools.append(
             types.Tool(
                 name=f"{server.slug}{NAMESPACE_SEP}{tool.name}",
@@ -129,77 +139,10 @@ async def _list_tools(
     return types.ListToolsResult(tools=tools)
 
 
-def _parse_rpc_payload(text: str, content_type: Optional[str]) -> Dict[str, Any]:
-    """The JSON-RPC payload from a JSON or SSE Streamable HTTP response."""
-    if content_type and "text/event-stream" in content_type:
-        data_lines = [
-            line[5:].strip() for line in text.splitlines() if line.startswith("data:")
-        ]
-        for line in reversed(data_lines):
-            try:
-                parsed = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(parsed, dict) and ("result" in parsed or "error" in parsed):
-                return parsed
-        raise McpClientError("empty MCP response from the provider")
-    return json.loads(text)
-
-
-async def _forward_call(
-    request: Request, server: McpServer, tool: str, arguments: Optional[Dict[str, Any]]
-) -> Dict[str, Any]:
-    """Call an external provider through its gateway data-plane path.
-
-    The caller's own credential is forwarded so the gateway authenticates and
-    meters the call as that caller, not as the platform. The path is the
-    server's public gateway path; the tool name is the un-prefixed upstream one.
-    """
-    base = (request.app.state.server_config.server_external_url or "").rstrip("/")
-    if not base:
-        raise McpClientError("server_external_url is not configured for the hub")
-    url = f"{base}/mcp/default/{server.slug}"
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-    }
-    # Forward whichever credential the caller presented, untouched.
-    for header in ("authorization", "cookie", "x-api-key"):
-        value = request.headers.get(header)
-        if value:
-            headers[header] = value
-    org = request.headers.get("x-organization-id")
-    if org:
-        headers["x-organization-id"] = org
-    body = {
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {"name": tool, "arguments": arguments or {}},
-    }
-    timeout = aiohttp.ClientTimeout(total=35)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(url, headers=headers, json=body) as resp:
-            text = await resp.text()
-            if resp.status != 200:
-                raise McpClientError(
-                    f"provider {server.slug} returned HTTP {resp.status}"
-                )
-            payload = _parse_rpc_payload(text, resp.headers.get("Content-Type"))
-    if "error" in payload:
-        raise McpClientError(payload["error"].get("message", "provider error"))
-    result = payload.get("result")
-    if not isinstance(result, dict):
-        raise McpClientError("malformed tools/call response from the provider")
-    return result
-
-
 async def _call_tool(
     _context: ServerRequestContext, params: types.CallToolRequestParams
 ) -> types.CallToolResult:
     from gpustack.routes.mcp_servers import _builtin_call
-    from gpustack.server.db import async_session
-    from gpustack.server.mcp_tool_service import get_server_tool, tool_allowed_for_user
 
     request, ctx = _caller.get()
     slug, tool = _split_tool_name(params.name)
@@ -211,19 +154,22 @@ async def _call_tool(
     server = next((s for s in servers if s.slug == slug), None)
     if server is None:
         raise McpClientError(f"unknown provider {slug!r} for tool {params.name!r}")
+    if getattr(server, "session_required", False):
+        raise McpClientError(
+            f"upstream requires a session; hub call unsupported, "
+            f"connect directly to /mcp/default/{server.slug}"
+        )
     if server.builtin:
         result = await _builtin_call(request, ctx, tool, params.arguments)
     else:
-        # Enforce the tool-level gate here, before forwarding: the provider gate
-        # already admitted the caller to the server, but the tool must also be
-        # enabled and its policy must allow this caller.
-        async with async_session() as session:
-            row = await get_server_tool(session, server.id, tool)
-            if row is None or not await tool_allowed_for_user(
-                session, row, server, ctx.user
-            ):
-                raise McpClientError(f"tool {params.name!r} is not available")
-        result = await _forward_call(request, server, tool, params.arguments)
+        # The gateway router rewrites an external provider's hub call to its
+        # provider route, where the edge enforces the provider and tool policy.
+        # Reaching this branch means the rewrite did not happen; the hub must
+        # not become a second, unguarded forwarding path.
+        raise McpClientError(
+            "hub tools/call is routed by the gateway to the provider path; "
+            f"connect directly to /mcp/default/{server.slug}"
+        )
     if result.get("content"):
         # Let the SDK parse the content blocks (text / image / resource ...) and
         # the camelCase structuredContent / isError fields by their aliases.

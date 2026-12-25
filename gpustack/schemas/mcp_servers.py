@@ -274,14 +274,26 @@ class McpServerBase(McpServerUpdate):
         default=None, sa_type=UTCDateTime, nullable=True
     )
     # A built-in server is seeded by the platform (the in-process assistant at
-    # ``/mcp/default/gpustack_helper``), served by the gateway's mirror route
-    # rather than an external upstream. It cannot be edited or deleted, and the
-    # consumption view shows it to platform admins only. Not settable on
-    # create/update — it lives on the base, not on ``McpServerUpdate``.
+    # ``/mcp``), served in-process rather than by an external upstream. It
+    # cannot be edited or deleted, and the consumption view shows it to
+    # platform admins only. Not settable on create/update — it lives on the
+    # base, not on ``McpServerUpdate``.
     builtin: bool = Field(
         default=False,
         sa_column=Column(Boolean, nullable=False, server_default="false"),
     )
+    # Whether the upstream's ``initialize`` response requires a session id.
+    # The hub is stateless and cannot join an upstream session, so such a
+    # server is excluded from the hub: its tools are not listed and a hub
+    # ``tools/call`` is refused with an instruction to connect directly.
+    session_required: bool = Field(
+        default=False,
+        sa_column=Column(Boolean, nullable=False, server_default="false"),
+    )
+    # The protocol version the upstream selected during discovery, recorded so
+    # the UI and the hub can tell a modern from a legacy upstream without
+    # another probe.
+    protocol_version: Optional[str] = Field(default=None, nullable=True, max_length=64)
 
 
 class McpServer(McpServerBase, BaseModelMixin, table=True):
@@ -321,7 +333,8 @@ class McpServerPublic(McpServerBase, PublicFields):
     # through :func:`mask_mcp_server_auth` before it is returned, so the
     # annotation is widened here to the masked shape.
     auth: Optional[Dict[str, Any]] = None
-    # The public gateway path, ``/mcp/{owner_name}/{slug}``. Derived on read
+    # The public gateway path: ``/mcp`` for the built-in assistant and
+    # ``/mcp/{owner_name}/{slug}`` for a registered server. Derived on read
     # from the owning Org's name, so the client never has to assemble it.
     path: Optional[str] = None
 
@@ -418,6 +431,9 @@ class McpToolsDiscoverResult(BaseModel):
     state: McpServerStateEnum
     state_message: Optional[str] = None
     last_checked_at: Optional[datetime] = None
+    # Whether the upstream needs an MCP session, and the version it selected.
+    session_required: bool = False
+    protocol_version: Optional[str] = None
 
 
 class McpProbeRequest(BaseModel):
@@ -450,6 +466,10 @@ class McpProbeResult(BaseModel):
     transport: McpTransportEnum
     message: Optional[str] = None
     tools: List[McpToolInfo] = PydanticField(default_factory=list)
+    # Reported from the probe so the create form can warn before a
+    # session-bound upstream is registered.
+    session_required: bool = False
+    protocol_version: Optional[str] = None
 
 
 class McpToolCallRequest(BaseModel):
@@ -483,9 +503,12 @@ class McpClientConfig(BaseModel):
     cursor: str
 
 
-# The built-in assistant's URL segment. The server serves the in-process
-# assistant at ``/mcp/default/gpustack_helper``; this row makes it a catalog
-# entry the hub and playground can list, without an external upstream.
+# The built-in assistant's catalog slug. The server serves the in-process
+# assistant at ``/mcp``; this row makes it a provider entry the hub and
+# playground can list, without an external upstream. The slug deliberately
+# contains an underscore, which the public server slug grammar rejects: the
+# hub's namespace split still resolves it, while the gateway router's slug
+# validation leaves its calls on the hub for in-process execution.
 BUILTIN_MCP_SERVER_SLUG = "gpustack_helper"
 
 
@@ -497,10 +520,10 @@ async def sync_builtin_mcp_server(
     Run at startup rather than in a migration so a database created by
     ``create_all`` and one upgraded revision by revision arrive at the same
     row. The owner defaults to the platform principal, whose name is
-    ``default``, so the derived path is ``/mcp/default/gpustack_helper`` — the
-    path the server mounts the assistant on. A concurrent startup that wins the
-    insert surfaces as an ``IntegrityError`` on the unique (owner, slug); the
-    row is already there, so the race is swallowed.
+    ``default``. The endpoint is the assistant's public path, ``/mcp``; the
+    row's provider slug namespaces its tools in the hub. A concurrent startup
+    that wins the insert surfaces as an ``IntegrityError`` on the unique
+    (owner, slug); the row is already there, so the race is swallowed.
     """
     existing = (
         await session.exec(
@@ -525,7 +548,7 @@ async def sync_builtin_mcp_server(
             "Built-in read-only GPUStack assistant tools: documentation search, "
             "cluster inspection, deployment planning and diagnostics."
         ),
-        endpoint_url=f"{base}/mcp/default/{BUILTIN_MCP_SERVER_SLUG}",
+        endpoint_url=f"{base}/mcp",
         enabled=True,
         access_policy=AccessPolicyEnum.AUTHED,
         state=McpServerStateEnum.READY,
@@ -721,5 +744,9 @@ class McpToolSyncResult(BaseModel):
     removed: List[str] = PydanticField(default_factory=list)
     schema_changed: List[str] = PydanticField(default_factory=list)
     unchanged: List[str] = PydanticField(default_factory=list)
+    # What the successful discovery learned about the upstream. A dry run
+    # reports it without persisting it; an apply also writes it to the row.
+    session_required: bool = False
+    protocol_version: Optional[str] = None
     # True once an apply has written the diff; false for a dry_run preview.
     applied: bool = False

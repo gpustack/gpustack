@@ -32,9 +32,8 @@ from gpustack.server.deps import TenantContextDep
 from gpustack.server.model_revisions import build_rollback_preview
 
 _BASE_URL = "http://testserver"
-# The assistant is served under a provider-style path; bare /mcp is reserved
-# for the aggregate hub.
-_MCP_PATH = "/mcp/default/gpustack_helper"
+# The assistant keeps its public path; the aggregate hub lives at /mcp-hub.
+_MCP_PATH = "/mcp"
 _SECRET = "a" * 32
 _ACCEPT = {"accept": "application/json, text/event-stream"}
 _MODEL = {

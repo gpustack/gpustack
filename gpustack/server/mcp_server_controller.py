@@ -21,6 +21,7 @@ from kubernetes_asyncio import client as k8s_client
 from gpustack import envs
 from gpustack.config.config import Config
 from gpustack.gateway import (
+    get_gpustack_higress_registry,
     mcp_provider_name,
     mcp_provider_plugin,
 )
@@ -35,11 +36,13 @@ from gpustack.gateway.utils import (
     cleanup_mcp_server_ingresses,
     default_mcp_bridge_name,
     ensure_mcp_bridge,
+    ensure_mcp_hub_ingress,
     ensure_mcp_server_registries,
     ensure_mcp_server_ingress,
     ensure_wasm_plugin,
     mcp_server_ingress_name,
     mcp_server_ingress_names_for_plugins,
+    mcp_server_hub_ingress_name,
     mcp_server_public_path,
     mcp_server_registry,
     mcp_server_registry_name,
@@ -92,6 +95,7 @@ class McpServerController:
                 self._extensions_api = ExtensionsHigressIoV1Api(base_client)
                 self._higress_api = NetworkingHigressIoV1Api(base_client)
             self._resync_task = asyncio.create_task(self._resync_loop())
+        await self._ensure_hub_ingress()
 
         try:
             async for event in McpServer.subscribe(source="mcp_server_controller"):
@@ -143,6 +147,7 @@ class McpServerController:
                         e,
                     )
             await self._cleanup_orphan_gateway_artifacts()
+            await self._ensure_hub_ingress()
         except Exception as e:
             # Never fatal: the event-driven path keeps working regardless.
             logger.warning("MCP server gateway resync failed: %s", e)
@@ -160,7 +165,10 @@ class McpServerController:
                 live_ids = {server.id for server in servers}
                 await cleanup_mcp_server_ingresses(
                     namespace=self._config.get_namespace(),
-                    expected_names=[mcp_server_ingress_name(i) for i in live_ids],
+                    expected_names=[
+                        *[mcp_server_ingress_name(i) for i in live_ids],
+                        mcp_server_hub_ingress_name(),
+                    ],
                     networking_api=self._networking_api,
                 )
                 await self._ensure_registries()
@@ -171,6 +179,28 @@ class McpServerController:
                 )
         except Exception as e:
             logger.warning("MCP server orphan cleanup failed: %s", e)
+
+    async def _ensure_hub_ingress(self) -> None:
+        """Keep the singleton ``/mcp-hub`` route pointing at the control plane.
+
+        The hub is not a server row, so it has no per-server reconcile; it is
+        ensured once at startup and repaired on every periodic resync. Its
+        ingress name keeps the ``mcp-server-`` prefix so the gateway plugins'
+        route gates cover it.
+        """
+        if self._disable_gateway:
+            return
+        try:
+            registry = get_gpustack_higress_registry(cfg=self._config)
+            await ensure_mcp_hub_ingress(
+                ingress_name=mcp_server_hub_ingress_name(),
+                ingress_class_name=self._config.gateway_ingress_class,
+                namespace=self._config.get_namespace(),
+                destination=registry.get_service_name_with_port(),
+                networking_api=self._networking_api,
+            )
+        except Exception as e:
+            logger.warning("MCP hub ingress ensure failed: %s", e)
 
     def _qualified_ingress_name(self, server_id: int) -> str:
         return mcp_server_ingress_names_for_plugins(

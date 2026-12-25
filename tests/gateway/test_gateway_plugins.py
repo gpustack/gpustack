@@ -785,6 +785,15 @@ class TestGenericProxyRouterVideo:
             fallback_ingress_name(model_route_ingress_name(12)),
         )
 
+    def test_renders_the_mcp_hub_block_explicitly(self):
+        # The CR, not the plugin's compiled-in default, names the hub and
+        # provider paths. The built-in assistant keeps /mcp.
+        assert self._spec().defaultConfig["mcp"] == {
+            "enabled": True,
+            "hubPath": "/mcp-hub",
+            "providerPathPrefix": "/mcp/default/",
+        }
+
     def test_video_paths_are_body_driven_too(self):
         # The create has no regex: it is an ordinary model request whose
         # body names the route, which is what ``enableOnPathSuffix`` gates.

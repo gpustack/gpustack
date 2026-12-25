@@ -300,7 +300,7 @@ def test_a_database_stamped_at_the_v24_bundle_gets_the_columns(tmp_path):
     config.set_main_option("sqlalchemy.url", str(engine.url))
     config.set_main_option("path_separator", "os")
     command.stamp(config, "b6e37a509d24")
-    command.upgrade(config, "head")
+    command.upgrade(config, "abe1410b08e2")
 
     with engine.connect() as conn:
         version = conn.execute(

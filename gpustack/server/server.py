@@ -932,9 +932,9 @@ class Server:
             await init_data_func(session)
 
     async def _seed_builtin_mcp_server(self, session: AsyncSession):
-        # The in-process assistant is mounted at /mcp/default/gpustack_helper;
-        # this seeds its catalog row (built-in, immutable) so the hub and
-        # playground list it alongside registered providers.
+        # The in-process assistant is mounted at /mcp; this seeds its catalog
+        # row (built-in, immutable) so the hub and playground list it alongside
+        # registered providers.
         from gpustack.schemas.mcp_servers import sync_builtin_mcp_server
 
         await sync_builtin_mcp_server(session, self._config.server_external_url)

@@ -9,6 +9,8 @@ GPUStack exposes a built-in, stateless, **read-only** [Model Context Protocol (M
 - **Safety guarantee**: Every MCP tool is annotated with `readOnlyHint: true`, `destructiveHint: false`, and `openWorldHint: false`. MCP tools never create, modify, restart, scale, or delete resources. To perform approved writes from an external agent, pair `/mcp` with GPUStack's REST API and the bundled [Agent Skills](agent-skills.md).
 - **Dynamic permission filtering**: `tools/list` only exposes tools authorized for the caller's role and active organization.
 
+GPUStack's aggregate MCP hub for registered MCP servers is a separate endpoint at `/mcp-hub`; this page documents the built-in read-only server at `/mcp`.
+
 ## Authentication and Tenant Scope
 
 Every request to `/mcp` is authenticated before entering the MCP transport:

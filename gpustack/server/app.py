@@ -140,19 +140,16 @@ def create_app(cfg: Config) -> FastAPI:
         redoc_url=None if (cfg and cfg.disable_openapi_docs) else "/redoc",
         openapi_url=None if (cfg and cfg.disable_openapi_docs) else "/openapi.json",
     )
-    # The built-in assistant is served under a provider-style path so the bare
-    # /mcp endpoint is free for the aggregate hub. The gateway's mirror route
-    # forwards /mcp/default/gpustack_helper here; the assistant authenticates
-    # each request itself (management scope), so no external upstream or
-    # mcp-provider rule is involved.
-    app.router.routes.append(
-        Route("/mcp/default/gpustack_helper", endpoint=assistant_mcp)
-    )
-    # The aggregate hub: one endpoint discovers and calls every callable
-    # provider's tools (namespaced) plus the built-in assistant. The gateway's
-    # mirror route forwards /mcp here; the hub authenticates each request itself
-    # (mcp scope for API keys) and routes calls by provider prefix.
-    app.router.routes.append(Route("/mcp", endpoint=mcp_hub))
+    # The built-in assistant keeps its public endpoint at /mcp. It
+    # authenticates each request itself (management scope), so no external
+    # upstream or mcp-provider rule is involved.
+    app.router.routes.append(Route("/mcp", endpoint=assistant_mcp))
+    # The aggregate hub is a separate endpoint, /mcp-hub. The gateway's hub
+    # ingress forwards it here; the hub authenticates each request itself
+    # (mcp scope for API keys). Discovery is answered from the database, and a
+    # tools/call for an external provider is rewritten by the gateway router
+    # to that provider's route before it reaches this process.
+    app.router.routes.append(Route("/mcp-hub", endpoint=mcp_hub))
     # Before patch_docs: it auto-mounts its own plain StaticFiles at /static
     # unless that path is already taken, and whichever mount lands first wins
     # every request under it. Registering ours first means the docs assets

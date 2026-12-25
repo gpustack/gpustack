@@ -217,6 +217,64 @@ async def test_the_initialized_notification_is_bounded_and_does_not_redirect():
 
 
 @pytest.mark.asyncio
+async def test_the_initialize_session_and_protocol_are_recorded():
+    session = _fake_session(
+        [
+            _FakeResponse(
+                body=(
+                    b'{"jsonrpc":"2.0","id":1,'
+                    b'"result":{"protocolVersion":"2026-07-28"}}'
+                ),
+                headers={
+                    "Content-Type": "application/json",
+                    "Mcp-Session-Id": "s1",
+                },
+            ),
+            _FakeResponse(body=b"ignored"),
+            _FakeResponse(
+                body=b'{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}',
+                headers={"Content-Type": "application/json"},
+            ),
+        ]
+    )
+
+    async with mcp_client._streamable_rpc(
+        session, "https://mcp.example.com/mcp", McpUpstreamAuth()
+    ) as call:
+        await call({"id": 2, "method": "tools/list"})
+
+    assert session.session_required is True
+    assert session.protocol_version == "2026-07-28"
+
+
+@pytest.mark.asyncio
+async def test_a_stateless_upstream_is_recorded_as_not_requiring_a_session():
+    session = _fake_session(
+        [
+            _FakeResponse(
+                body=(
+                    b'{"jsonrpc":"2.0","id":1,'
+                    b'"result":{"protocolVersion":"2025-03-26"}}'
+                ),
+                headers={"Content-Type": "application/json"},
+            ),
+            _FakeResponse(
+                body=b'{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}',
+                headers={"Content-Type": "application/json"},
+            ),
+        ]
+    )
+
+    async with mcp_client._streamable_rpc(
+        session, "https://mcp.example.com/mcp", McpUpstreamAuth()
+    ) as call:
+        await call({"id": 2, "method": "tools/list"})
+
+    assert session.session_required is False
+    assert session.protocol_version == "2025-03-26"
+
+
+@pytest.mark.asyncio
 async def test_streamable_event_stream_replies_are_matched_by_id_across_pages():
     first_page = (
         b'data: {"jsonrpc":"2.0","id":3,"result":{"tools":[]}}\n\n'

@@ -857,6 +857,12 @@ def generic_proxy_router_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
     ``defaultConfigDisable``, since flipping that rewrites Envoy's filter
     chain and tears down every live connection.
 
+    The ``mcp`` block names the hub and provider paths for MCP method
+    routing. It is rendered explicitly so the server is the contract rather
+    than the plugin's compiled-in default: discovery methods stay on the hub
+    route, while a namespaced ``tools/call`` is rewritten to its provider
+    route.
+
     Runtime shape after two generic routes (id=1 "route-one", id=2 "route-two")
     have been reconciled:
 
@@ -906,6 +912,15 @@ def generic_proxy_router_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
             "videoRegexes": [dict(rule) for rule in async_video_regexes],
             "videoIdRewriteOnRouteNamePrefix": [model_route_ingress_prefix],
             "aliasNameMapping": {},
+            # The MCP hub method router. Rendered explicitly rather than
+            # inherited from the plugin's default so the CR is the contract:
+            # discovery stays on the hub, a tools/call moves to its provider
+            # route under the fixed default Org.
+            "mcp": {
+                "enabled": True,
+                "hubPath": "/mcp-hub",
+                "providerPathPrefix": "/mcp/default/",
+            },
             # The measurement behind the LB plugin's contextTokens / hasImage
             # group conditions; absent when the operator set nothing, which
             # leaves the plugin's defaults (and path-driven requests

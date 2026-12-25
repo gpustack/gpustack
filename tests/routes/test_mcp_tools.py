@@ -270,6 +270,38 @@ async def test_sync_detects_schema_change_and_keeps_governance(session, monkeypa
 
 
 @pytest.mark.asyncio
+async def test_sync_records_the_upstream_session_and_protocol(session, monkeypatch):
+    """A dry run reports what discovery learned without writing it; an apply
+    persists it on the server row."""
+    server = await _add(session, _server("context7"))
+    monkeypatch.setattr(
+        service,
+        "discover_tools",
+        AsyncMock(
+            return_value=McpDiscoveryResult(
+                tools=[],
+                session_required=True,
+                protocol_version="2025-03-26",
+            )
+        ),
+    )
+
+    dry = await service.sync_mcp_tools(session, server, dry_run=True)
+    assert dry.session_required is True
+    assert dry.protocol_version == "2025-03-26"
+    await session.refresh(server)
+    assert server.session_required is False
+    assert server.protocol_version is None
+
+    applied = await service.sync_mcp_tools(session, server, dry_run=False)
+    assert applied.session_required is True
+    assert applied.protocol_version == "2025-03-26"
+    await session.refresh(server)
+    assert server.session_required is True
+    assert server.protocol_version == "2025-03-26"
+
+
+@pytest.mark.asyncio
 async def test_sync_marks_vanished_tools_disabled_not_deleted(session, monkeypatch):
     server = await _add(session, _server("context7"))
     _mock_discover(

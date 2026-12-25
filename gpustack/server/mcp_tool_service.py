@@ -211,6 +211,8 @@ async def sync_mcp_tools(
             dry_run=dry_run,
             state=McpServerStateEnum.UNREACHABLE,
             state_message=str(e),
+            session_required=bool(getattr(server, "session_required", False)),
+            protocol_version=getattr(server, "protocol_version", None),
         )
 
     upstream = {tool.name: tool for tool in result.tools}
@@ -281,6 +283,10 @@ async def sync_mcp_tools(
                 session.add(row)
 
     if not dry_run:
+        # Learned from the initialize response; an apply persists it with the
+        # rest of the reconcile, a dry run only reports it in the result.
+        server.session_required = result.session_required
+        server.protocol_version = result.protocol_version
         server.state = McpServerStateEnum.READY
         server.state_message = None
         server.last_checked_at = now
@@ -295,6 +301,8 @@ async def sync_mcp_tools(
         removed=removed,
         schema_changed=schema_changed,
         unchanged=unchanged,
+        session_required=result.session_required,
+        protocol_version=result.protocol_version,
         applied=not dry_run,
     )
 

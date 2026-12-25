@@ -383,7 +383,11 @@ async def test_management_reads_and_consumption_detail(
     await _grant(session, granted.id, MEMBER_ID)
     server = hidden if slug == "hidden" else granted
 
-    discover = AsyncMock(return_value=SimpleNamespace(tools=[]))
+    discover = AsyncMock(
+        return_value=SimpleNamespace(
+            tools=[], session_required=False, protocol_version=None
+        )
+    )
     monkeypatch.setattr(mcp_servers, "discover_tools", discover)
     monkeypatch.setattr(mcp_servers, "_record_discovery", AsyncMock())
 
@@ -457,7 +461,13 @@ async def test_a_disabled_server_is_hidden_from_members_but_not_managers(
     )
     monkeypatch.setattr(mcp_servers, "_record_discovery", AsyncMock())
     monkeypatch.setattr(
-        mcp_servers, "discover_tools", AsyncMock(return_value=SimpleNamespace(tools=[]))
+        mcp_servers,
+        "discover_tools",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                tools=[], session_required=False, protocol_version=None
+            )
+        ),
     )
 
     async with _client(app, session, _member_ctx()) as client:
@@ -567,7 +577,11 @@ async def test_probe_and_discover_are_audited(app, session, monkeypatch, caplog)
     monkeypatch.setattr(
         mcp_servers,
         "discover_tools",
-        AsyncMock(return_value=SimpleNamespace(tools=[])),
+        AsyncMock(
+            return_value=SimpleNamespace(
+                tools=[], session_required=False, protocol_version=None
+            )
+        ),
     )
     monkeypatch.setattr(mcp_servers, "_record_discovery", AsyncMock())
 
@@ -591,6 +605,31 @@ async def test_probe_and_discover_are_audited(app, session, monkeypatch, caplog)
             event = json.loads(record.getMessage())
             assert event["result"] == "success"
     assert "mcp.example.com" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_probe_reports_the_upstream_session_and_protocol(
+    app, session, monkeypatch
+):
+    monkeypatch.setattr(
+        mcp_servers,
+        "discover_tools",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                tools=[], session_required=True, protocol_version="2025-03-26"
+            )
+        ),
+    )
+
+    async with _client(app, session, _owner_ctx()) as client:
+        response = await client.post(
+            "/mcp-servers/probe",
+            json={"endpoint_url": "https://mcp.example.com/mcp"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["session_required"] is True
+    assert response.json()["protocol_version"] == "2025-03-26"
 
 
 def _builtin_server(slug: str = "gpustack_helper") -> McpServer:
@@ -647,6 +686,4 @@ async def test_sync_builtin_mcp_server_seeds_once_and_is_idempotent(session):
     assert len(rows) == 1
     assert rows[0].builtin is True
     assert rows[0].state == McpServerStateEnum.READY
-    assert rows[0].endpoint_url == (
-        "https://gpustack.example.com/mcp/default/gpustack_helper"
-    )
+    assert rows[0].endpoint_url == "https://gpustack.example.com/mcp"
