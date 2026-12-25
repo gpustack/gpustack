@@ -2247,6 +2247,47 @@ async def test_list_routes_by_target(monkeypatch, field):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "target_class, table",
+    [(MyModel, "non_admin_user_models"), (ModelRoute, "model_routes")],
+)
+@pytest.mark.parametrize("field", ["model_id", "provider_id"])
+async def test_get_model_routes_target_filter_follows_target_class(
+    monkeypatch, target_class, table, field
+):
+    """The target filter constrains the queried table itself instead of
+    always referencing ``model_routes``, which would cross-join the
+    MyModel view with the underlying route table."""
+    captured = {}
+
+    @asynccontextmanager
+    async def fake_async_session():
+        yield object()
+
+    async def fake_paginated_by_query(**kwargs):
+        captured["extra_conditions"] = kwargs["extra_conditions"]
+        return ModelRoutesPublic(
+            items=[],
+            pagination=Pagination(page=1, perPage=24, total=0, totalPage=0),
+        )
+
+    monkeypatch.setattr(model_routes, "async_session", fake_async_session)
+    monkeypatch.setattr(target_class, "paginated_by_query", fake_paginated_by_query)
+
+    await model_routes._get_model_routes(
+        params=ModelRouteListParams(page=1, perPage=24),
+        target_class=target_class,
+        **{field: 7},
+    )
+
+    rendered = " ".join(_compile(c) for c in captured["extra_conditions"])
+    assert f"{table}.id IN (SELECT model_route_targets.route_id" in rendered
+    assert f"model_route_targets.{field} = 7" in rendered
+    other_table = "non_admin_user_models" if table == "model_routes" else "model_routes"
+    assert f"{other_table}.id" not in rendered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "filters,watch",
     [({"model_id": 7, "provider_id": 9}, False), ({"provider_id": 9}, True)],
 )

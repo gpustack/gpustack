@@ -318,7 +318,11 @@ def _state_conditions(
     return []
 
 
-def _target_conditions(model_id: Optional[int], provider_id: Optional[int]) -> list:
+def _target_conditions(
+    target_class: Union[ModelRoute, MyModel],
+    model_id: Optional[int],
+    provider_id: Optional[int],
+) -> list:
     if model_id is None and provider_id is None:
         return []
     target_filter = (
@@ -329,7 +333,7 @@ def _target_conditions(model_id: Optional[int], provider_id: Optional[int]) -> l
     route_ids = select(ModelRouteTarget.route_id).where(
         col(ModelRouteTarget.deleted_at).is_(None), target_filter
     )
-    return [col(ModelRoute.id).in_(route_ids)]
+    return [col(target_class.id).in_(route_ids)]
 
 
 async def _get_model_routes(
@@ -452,7 +456,7 @@ async def _get_model_routes(
             conditions = build_category_conditions(session, target_class, categories)
             extra_conditions.append(or_(*conditions))
 
-        extra_conditions.extend(_target_conditions(model_id, provider_id))
+        extra_conditions.extend(_target_conditions(target_class, model_id, provider_id))
         extra_conditions.extend(_state_conditions(target_class, state))
 
         result = await target_class.paginated_by_query(
