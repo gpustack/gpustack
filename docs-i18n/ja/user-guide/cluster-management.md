@@ -364,3 +364,9 @@ insecure_tls: false
 ```yaml
 proxy_mode: tunnel
 ```
+
+ワーカーが HTTP フォワードプロキシを必要とする場合は、`--server-url` に GPUStack サーバーのアドレス（例：`https://gpustack.example.com`）を指定したまま、ワーカーの環境変数に `HTTPS_PROXY=http://proxy.example.com:3128` を設定します。プロキシでは、サーバーの HTTPS ポートへの `CONNECT` を許可してください。
+
+`wss://` と `ws://` のどちらのトンネルも、ワーカーの環境変数で設定した HTTP または HTTPS プロキシを使用できます。`wss://` では `WSS_PROXY`、`HTTPS_PROXY` の順に、`ws://` では `WS_PROXY`、`HTTPS_PROXY`、`HTTP_PROXY` の順に確認します。システムのプロキシ設定、`SOCKS_PROXY`、SOCKS URL は無視されます。
+
+ダウンロード時にのみプロキシが必要な場合は、トンネルの直接接続を維持するため、**アップグレード前に**サーバーのホスト名または IP アドレスを `NO_PROXY` に追加してください。`10.0.0.0/8` などの IPv4 CIDR は、`--server-url` に IP アドレスを直接指定した場合にのみ適用されます。
