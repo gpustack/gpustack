@@ -45,6 +45,7 @@ from gpustack.schemas.model_routes import (
     effective_route_name,
 )
 from gpustack.schemas.links import ModelRoutePrincipalLink
+from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.principals import platform_principal_id
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.model_provider import ModelProvider
@@ -100,8 +101,8 @@ async def get_model_routes(
     name: str = None,
     search: str = None,
     categories: Optional[List[str]] = Query(None, description="Filter by categories."),
-    model_id: Optional[int] = None,
-    provider_id: Optional[int] = None,
+    model_id: Optional[DatabaseId] = None,
+    provider_id: Optional[DatabaseId] = None,
 ):
     """Filter management routes by a referenced model or provider on list requests."""
     if model_id is not None and provider_id is not None:
