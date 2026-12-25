@@ -735,6 +735,7 @@ async def test_deleting_stalled_huggingface_download_aborts_before_cleanup(
     task_factory, monkeypatch, caplog, tmp_path, blocked_at
 ):
     task = task_factory()
+    task._config = task._config.model_copy(update={'cache_dir': str(tmp_path)})
     task._model_file.cleanup_on_delete = True
     model_dir = tmp_path / 'model'
     model_dir.mkdir()

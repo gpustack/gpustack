@@ -126,6 +126,16 @@ SGLang Diffusion 也支持图像和视频生成。已验证的图像模型包括
 
 ### 支持的功能 { #supported-features_1 }
 
+#### 数据并行路由 { #data-parallel-routing }
+
+非 PD 语言模型的 Engine 有多个 DP rank 时，GPUStack 会在主 Worker 上启动一个使用 CPU 的 Router。所有 rank 共用一个 Engine API。
+
+- 使用 SGLang 1.0+ Runner 时，单个 Worker 可设置 `--dp-size=2`，两个各有一张 GPU 的 Worker 可设置 `--tp-size=2 --attn-dp-size=2`。两种 DP 参数只能选一种。旧版 `--dp-size=N --enable-dp-attention` 应替换为 `--attn-dp-size=N`。
+- 原生 `sgl-router` 默认使用 `least_in_flight`。设置 `--policy=round_robin` 或 `--dp-rank-policy=round_robin` 可在 rank 之间轮询。Router 的 `/metrics` 与 API 共用端口。
+- 如需 `cache_aware`、`random`、`power_of_two` 或 `manual`，请选择包含 `sglang-router` `0.3.2` 的 SGLang `0.5.23`。该版本默认为 `cache_aware`。GPUStack 会拒绝显式指定的不兼容策略。
+
+部署原生 Router 前，请升级服务端和所有参与部署的 Worker。
+
 #### 跨 Worker 分布式推理（实验性） { #distributed-inference-across-workers-experimental_1 }
 
 可以在 GPUStack 中启用跨多个 Worker 的 SGLang 分布式推理。

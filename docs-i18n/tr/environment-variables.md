@@ -337,10 +337,11 @@ Sadece çalışanlar arasında kullanılabilir. Düzgün bir şekilde etkili olm
 
 | Değişken | Açıklama | Varsayılan |
 | -------------------------------------------------- |--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------| --------------------------------------- |
-| `GPUSTACK_RUNTIME_DETECT`                          | Kullanılacak dedektör. Seçenekler: Otomatik, AMD, ASCEND, CAMBRICON, HYGON, ILUVATAR, INTEL, METAX, MTHREADS, NVIDIA. | `Auto`                                  |
+| `GPUSTACK_RUNTIME_DETECT`                          | Kullanılacak dedektör. Seçenekler: Otomatik, AMD, ASCEND, CAMBRICON, DENGLIN, HYGON, ILUVATAR, INTEL, METAX, MTHREADS, NVIDIA. | `Auto`                                  |
 | `GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK`             | Algılama sırasında PCI kontrolünün yapılmamasını etkinleştirin. WSL ortamları için kullanışlıdır. | (boş) |
 | `GPUSTACK_RUNTIME_DETECT_PCI_CLASS_PREFIXES`       | Algılama sırasında kontrol edilecek PCI sınıfı önekleri. `GPUSTACK_RUNTIME_DETECT_NO_PCI_CHECK` yanlış olduğunda dedektör, cihazın PCI sınıfının verilen öneklerden herhangi biriyle başlayıp başlamadığını kontrol edecektir. | 02,03,0b,12                             |
 | `GPUSTACK_RUNTIME_DETECT_BACKEND_MAP_RESOURCE_KEY` | Kaynak anahtarlarıyla algılanan arka uç eşlemesi, örneğin `{"cuda": "nvidia.com/devices", "rocm": "amd.com/devices"}`. Gpustack-runner'ın arka uç adını karşılık gelen kaynak anahtarıyla eşlemek için kullanılır. | Her satıcı tarafından adlandırılan varsayılan değerler |
+| `GPUSTACK_RUNTIME_DETECT_DENGLIN_METRICS`          | DLML aracılığıyla Denglin GPU'lar için isteğe bağlı sıcaklık ve güç ölçümlerini sorgulayın. | `0`                                     |
 | `GPUSTACK_RUNTIME_DETECT_PHYSICAL_INDEX_PRIORITY`  | Cihaz tespitinde fiziksel indeks önceliğini kullanın. | `1`                                     |
 
 #### ROCm Dedektörüne Özel Değişkenler { #rocm-detector-specific-variables }

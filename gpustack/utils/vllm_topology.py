@@ -27,6 +27,9 @@ from gpustack.utils.command import (
 # is set. Both placement budgeting and Worker reservations protect it.
 VLLM_MP_CONNECTING_PORT_COUNT = 10
 
+VLLM_HYBRID_LB_ALIASES = ("data-parallel-hybrid-lb", "dph")
+VLLM_HYBRID_LB_NEGATIVE_ALIASES = ("no-data-parallel-hybrid-lb",)
+
 
 def normalize_vllm_parameters(
     parameters: Optional[List[str]], *, tokenized: bool = False
@@ -148,8 +151,8 @@ def vllm_lb_mode(parameters: Optional[List[str]], *, tokenized: bool = False) ->
     )
     hybrid = find_bool_parameter(
         parameters,
-        ["data-parallel-hybrid-lb", "dph"],
-        negative_param_names=["no-data-parallel-hybrid-lb"],
+        VLLM_HYBRID_LB_ALIASES,
+        negative_param_names=VLLM_HYBRID_LB_NEGATIVE_ALIASES,
         last_wins=True,
         tokenized=True,
     ) or (

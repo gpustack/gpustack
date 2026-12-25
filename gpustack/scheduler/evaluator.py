@@ -518,8 +518,12 @@ def _model_allocations_key(
     worker_ids = [w.id for w in workers]
     allocated = compute_workers_allocated(model_instances, worker_ids)
     vram_by_worker: Dict[int, Dict[str, int]] = {wid: {} for wid in worker_ids}
+    # Refusal messages name the instances that hold VRAM.
+    holders_by_worker: Dict[int, Dict[str, List[Any]]] = {wid: {} for wid in worker_ids}
 
-    def _record_vram(wid: Optional[int], gpu_type: Optional[str], claim: Any) -> None:
+    def _record_vram(
+        mi: ModelInstance, wid: Optional[int], gpu_type: Optional[str], claim: Any
+    ) -> None:
         if wid not in vram_by_worker or claim is None or not claim.vram:
             return
         bucket = vram_by_worker[wid]
@@ -528,15 +532,21 @@ def _model_allocations_key(
             if used:
                 slot = f"{prefix}:{idx}"
                 bucket[slot] = bucket.get(slot, 0) + int(used)
+                holders_by_worker[wid][f"{slot}:{getattr(mi, 'id', None)}"] = [
+                    getattr(mi, "name", None),
+                    getattr(mi, "owner_principal_id", None),
+                    int(used),
+                ]
 
     for mi in model_instances:
         mi_gpu_type = getattr(mi, "gpu_type", None)
         _record_vram(
-            mi.worker_id, mi_gpu_type, getattr(mi, "computed_resource_claim", None)
+            mi, mi.worker_id, mi_gpu_type, getattr(mi, "computed_resource_claim", None)
         )
         dist = getattr(mi, "distributed_servers", None)
         for sw in getattr(dist, "subordinate_workers", None) or []:
             _record_vram(
+                mi,
                 sw.worker_id,
                 getattr(sw, "gpu_type", None) or mi_gpu_type,
                 getattr(sw, "computed_resource_claim", None),
@@ -548,6 +558,7 @@ def _model_allocations_key(
         fields: Dict[str, Any] = {"ram": claim.ram}
         if vram_by_worker[worker.id]:
             fields["vram"] = vram_by_worker[worker.id]
+            fields["vram_holders"] = holders_by_worker[worker.id]
         memory = getattr(getattr(worker, "status", None), "memory", None)
         if getattr(memory, "is_unified_memory", False):
             fields["unified_vram"] = sum(claim.vram.values())

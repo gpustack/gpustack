@@ -18,6 +18,16 @@ from gpustack.utils.version import version_in_range
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on", "t", "y"})
 _FALSY_VALUES = frozenset({"0", "false", "no", "off", "f", "n"})
 
+GGUF_GPU_LAYER_ALIASES = (
+    "ngl",
+    "gpu-layers",
+    "gpu_layers",
+    "n-gpu-layers",
+    "n_gpu_layers",
+    "n-gpu_layers",
+    "n_gpu-layers",
+)
+
 REDACTED = "***"
 
 # Flags whose value is a credential GPUStack injects itself, rather than
@@ -109,8 +119,13 @@ def _iter_param_pairs(parameters, *, tokenized=False):
             i += 1
 
 
+def _as_param_names(names: Sequence[str]) -> Sequence[str]:
+    """Treat a single string as one name so membership tests match whole keys."""
+    return (names,) if isinstance(names, str) else names
+
+
 def find_parameter(
-    parameters: List[str], param_names: List[str], *, tokenized: bool = False
+    parameters: List[str], param_names: Sequence[str], *, tokenized: bool = False
 ) -> Optional[str]:
     """
     Return the value of the first parameter whose key (without leading dashes)
@@ -120,6 +135,7 @@ def find_parameter(
     """
     if parameters is None:
         return None
+    param_names = _as_param_names(param_names)
     for key, value in _iter_param_pairs(parameters, tokenized=tokenized):
         if key in param_names and value is not None:
             return value
@@ -127,7 +143,7 @@ def find_parameter(
 
 
 def find_last_parameter(
-    parameters: List[str], param_names: List[str], *, tokenized: bool = False
+    parameters: List[str], param_names: Sequence[str], *, tokenized: bool = False
 ) -> Optional[str]:
     """
     Return the value of the *last* parameter whose key is in ``param_names`` --
@@ -146,6 +162,7 @@ def find_last_parameter(
     """
     if parameters is None:
         return None
+    param_names = _as_param_names(param_names)
     found = None
     for key, value in _iter_param_pairs(parameters, tokenized=tokenized):
         if key in param_names and value is not None:
@@ -154,7 +171,7 @@ def find_last_parameter(
 
 
 def find_int_parameter(
-    parameters: List[str], param_names: List[str], *, tokenized: bool = False
+    parameters: List[str], param_names: Sequence[str], *, tokenized: bool = False
 ) -> Optional[int]:
     """
     Find specified integer parameter by name from the parameters.
@@ -170,7 +187,7 @@ def find_int_parameter(
 
 
 def find_last_int_parameter(
-    parameters: List[str], param_names: List[str], *, tokenized: bool = False
+    parameters: List[str], param_names: Sequence[str], *, tokenized: bool = False
 ) -> Optional[int]:
     """
     :func:`find_last_parameter` for an integer-valued key. ``None`` when the
@@ -189,11 +206,11 @@ def find_last_int_parameter(
 
 def find_bool_parameter(
     parameters: List[str],
-    param_names: List[str],
+    param_names: Sequence[str],
     *,
     last_wins: bool = False,
     tokenized: bool = False,
-    negative_param_names: Optional[List[str]] = None,
+    negative_param_names: Optional[Sequence[str]] = None,
 ) -> bool:
     """
     Return whether any parameter whose key is in ``param_names`` is "enabled".
@@ -211,9 +228,11 @@ def find_bool_parameter(
     Explicit ``negative_param_names`` disable the flag in the same order;
     negative spellings are only recognized when the caller declares them.
     """
+    param_names = _as_param_names(param_names)
+    negative_param_names = _as_param_names(negative_param_names or ())
     enabled = False
     for key, value in _iter_param_pairs(parameters, tokenized=tokenized):
-        if key in (negative_param_names or []):
+        if key in negative_param_names:
             enabled = False
         elif key in param_names:
             enabled = value is None or value.lower() not in _FALSY_VALUES
@@ -878,7 +897,7 @@ def engine_version_schedules_by_priority(
 def _bool_flag_on(
     parameters: Optional[List[str]],
     argv: Optional[List[str]],
-    flags: List[str],
+    flags: Sequence[str],
 ) -> Optional[bool]:
     """The state of a boolean flag, or ``None`` where neither source has it.
 
@@ -889,6 +908,7 @@ def _bool_flag_on(
     value wins: a bare flag turns it on, one set to a false value turns it
     off.
     """
+    flags = _as_param_names(flags)
     for source, tokenized in ((parameters, False), (argv, True)):
         # The last mention is the one the engine runs with. A value that is
         # a template placeholder is not a value yet -- the worker substitutes

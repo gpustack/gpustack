@@ -24,6 +24,7 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
     EVENT_ACTION_MANUAL_MULTI,
     RequestEstimateUsage,
     ScheduleCandidatesSelector,
+    gpu_utilization_requirement,
 )
 from gpustack.policies.event_recorder.recorder import (
     EventCollector,
@@ -124,6 +125,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         self._largest_multi_gpu_vram = 0
         self._largest_multi_gpu_total = 0
         self._largest_multi_gpu_utilization_satisfied_count = 0
+        self._largest_multi_gpu_reservable_vram = 0
         # What one member would actually reserve on a card it lands on, as
         # opposed to what the model's weights need. For an engine that takes a
         # fraction of the whole card (vLLM's `--gpu-memory-utilization`, SGLang's
@@ -270,16 +272,6 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
 
         self._num_attention_heads = self._model_params.num_attention_heads
 
-    def _cal_effective_vram(self) -> float:
-        if self._largest_multi_gpu_total == 0:
-            return 0.0
-        return (
-            byte_to_gib(self._largest_multi_gpu_vram)
-            * self._gpu_memory_utilization
-            * self._largest_multi_gpu_utilization_satisfied_count
-            / self._largest_multi_gpu_total
-        )
-
     def _set_messages(self):
         if self._messages:
             return
@@ -312,6 +304,8 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 messages += event_messages[action]
                 break
 
+        self._find_blocked_gpus({"*": self._gpu_memory_utilization})
+
         if search_limit := event_messages.get(_EVENT_ACTION_GPU_SUBSET_SEARCH_LIMIT):
             messages += "\n" + search_limit
         if ray_busy := event_messages.get(_EVENT_ACTION_RAY_BUSY):
@@ -323,6 +317,9 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         self._messages.append(message)
 
     def get_messages(self) -> List[str]:
+        return self._with_blocked_gpus(self._messages)
+
+    def get_notes(self) -> List[str]:
         return self._messages
 
     def _get_worker_vram(self, worker: Worker) -> Dict[int, int]:
@@ -346,6 +343,8 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         """
         Get schedule candidates that fit the GPU resources requirement.
         """
+
+        self._evaluated_workers = workers
 
         # Initialize model parameters.
         await self._init_model_parameters(workers)
@@ -387,7 +386,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             default_msg_list.append(
                 f"With --{self._gpu_memory_utilization_parameter_name}={self._gpu_memory_utilization}, "
                 f"all GPUs combined need to provide at least {byte_to_gib(int(self._vram_claim / self._gpu_memory_utilization))} GiB of total VRAM "
-                f"and each GPU needs {int(self._gpu_memory_utilization * 100)}% of allocatable VRAM."
+                f"and {gpu_utilization_requirement(self._gpu_memory_utilization)}."
             )
         self._event_collector.add(
             EventLevelEnum.INFO,
@@ -914,6 +913,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         gpu_list = []
         total_allocatable_vram = 0
         satisfied_gpu_count = 0
+        reservable_vram = 0
 
         for gpu in worker.status.gpu_devices:
             if not gpu.memory or not gpu.memory.total:
@@ -933,11 +933,16 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
                 fits = allocatable_vram > 0
             if fits:
                 satisfied_gpu_count += 1
+                reservable_vram += int(gpu.memory.total * self._gpu_memory_utilization)
                 gpu_list.append(gpu)
 
-        if total_allocatable_vram > self._largest_multi_gpu_vram:
+        if (
+            self._largest_multi_gpu_total == 0
+            or total_allocatable_vram > self._largest_multi_gpu_vram
+        ):
             self._largest_multi_gpu_vram = total_allocatable_vram
             self._largest_multi_gpu_utilization_satisfied_count = satisfied_gpu_count
+            self._largest_multi_gpu_reservable_vram = reservable_vram
             self._largest_multi_gpu_total = len(worker.status.gpu_devices)
 
         # Sort by vram in descending order
@@ -991,7 +996,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             if self._gpu_memory_utilization != 0:
                 event_msg = (
                     event_msg.rstrip(".")
-                    + f", {self._largest_multi_gpu_utilization_satisfied_count}/{self._largest_multi_gpu_total} of GPUs meet the VRAM utilization ratio, providing {self._cal_effective_vram():.2f} GiB of allocatable VRAM."
+                    + f", {self._largest_multi_gpu_utilization_satisfied_count}/{self._largest_multi_gpu_total} of GPUs meet the VRAM utilization ratio, providing {byte_to_gib(self._largest_multi_gpu_reservable_vram):.2f} GiB of allocatable VRAM."
                 )
         event_msg_list.append(event_msg)
 

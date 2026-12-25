@@ -25,6 +25,7 @@ from gpustack.utils.vllm_topology import (
     MultinodeUserParallelism,
     ValidatedTopology,
     validate_multinode_topology,
+    vllm_lb_mode,
 )
 from gpustack.worker.backends.base import cal_distributed_parallelism_arguments
 from gpustack.worker.backends.vllm import (
@@ -38,6 +39,7 @@ from gpustack.worker.backends.vllm import (
 def _model(params):
     m = MagicMock()
     m.backend_parameters = params
+    m.run_command = None
     return m
 
 
@@ -564,11 +566,18 @@ def test_follower_gets_headless_by_default():
         (['-dph', '--no-data-parallel-hybrid-lb'], True),
         (['--no-data-parallel-hybrid-lb', '-dph'], False),
         (['--data_parallel_hybrid_lb', '--no_data_parallel_hybrid_lb'], True),
-        (['--data-parallel-start-rank=8', '--no-data-parallel-hybrid-lb'], True),
+        (['--no_data_parallel_hybrid_lb', '-dph'], False),
     ],
 )
-def test_follower_headless_follows_explicit_hybrid_flag_order(parameters, headless):
+def test_topology_and_follower_follow_explicit_hybrid_flag_order(parameters, headless):
+    assert vllm_lb_mode(parameters) == ('internal' if headless else 'hybrid')
     assert ('--headless' in _dp_only_mp_arguments(parameters)) is headless
+
+
+def test_start_rank_implies_hybrid_topology_but_not_an_explicit_follower_flag():
+    parameters = ['--data-parallel-start-rank=8', '--no-data-parallel-hybrid-lb']
+    assert vllm_lb_mode(parameters) == 'hybrid'
+    assert '--headless' in _dp_only_mp_arguments(parameters)
 
 
 @pytest.mark.parametrize(

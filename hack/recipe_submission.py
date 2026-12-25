@@ -4,15 +4,23 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 import yaml
 
 from gpustack.schemas.custom_recipes import CustomRecipeIn, model_key
 from gpustack.server.custom_recipes import validate_custom_recipe
+from gpustack.server.recipes import _with_features
+from gpustack.utils.recipes import encoder_parameters
 from gpustack.utils.redaction import redact_text
-from hack.recipe_tuning import setting_errors
+from hack.recipe_tuning import explicit_gpu_count, private_text, setting_errors
 
+# Only the original submission can supply YAML, evidence, credit and consent.
+_TRANSLATION_DIVIDER = (
+    "\n<!--This is a translation content dividing line, the content below is generated "
+    "by machine, please do not modify the content below-->\n---\n"
+)
 _CONSENT = "I have reviewed the submission and agree to share it publicly for inclusion in GPUStack."
 _EXPORT = "Paste the complete file from **Recipes → Export YAML**, including `schema_version: 1` and a nonempty `recipes` list."
 _PRIVACY = "Remove credentials, internal addresses, private model references and local paths before sharing."
@@ -156,6 +164,42 @@ def _check_repositories(recipe: CustomRecipeIn) -> None:
         )
 
 
+def _check_parallelism(recipe: CustomRecipeIn) -> None:
+    """A replica spans its own workers. Router and conductor use no GPUs."""
+    for index, variant in enumerate(recipe.variants, 1):
+        shared, _, _ = _with_features(recipe, variant, {})
+        if pd := variant.disaggregation:
+            launches = [
+                (
+                    role.name,
+                    role,
+                    (encoder_parameters(shared) if role.name == "encoder" else shared)
+                    + role.backend_parameters,
+                )
+                for role in pd.members
+            ]
+        else:
+            launches = [("engine", variant.hardware, shared)]
+        for name, layout, params in launches:
+            where = f"Configuration {index} ({name})"
+            try:
+                required = explicit_gpu_count(variant.backend, params)
+            except ValueError as exc:
+                raise SubmissionError(
+                    f"{where} has invalid launch arguments. {exc}"
+                ) from exc
+            if required is None or not layout:
+                continue
+            available = layout.worker_count * layout.gpu_count
+            if required != available:
+                raise SubmissionError(
+                    f"{where} needs {required} GPUs per replica for the specified "
+                    f"parallelism, but the layout provides {available} "
+                    f"({layout.worker_count} × {layout.gpu_count}). "
+                    "Check the parallelism flags, gpu_count and worker_count."
+                )
+
+
 def _validate_recipe(entry: dict) -> str:
     _check_public(entry)
     try:
@@ -167,14 +211,53 @@ def _validate_recipe(entry: dict) -> str:
             "name, backend and valid hardware, feature and role settings."
         ) from exc
     _check_repositories(recipe)
+    _check_parallelism(recipe)
     return model_key(recipe.name)
 
 
+_PLACEHOLDERS = {
+    "noresponse",
+    "na",
+    "none",
+    "nil",
+    "tbd",
+    "todo",
+    "null",
+    "test",
+    "notapplicable",
+    "notavailable",
+    "无",
+    "暂无",
+    "待补充",
+}
+
+
+def _excerpt(section: str) -> str:
+    """Keep bounded public observations, excluding attachments and pasted logs."""
+    section = unicodedata.normalize("NFKC", section)
+    if "PRIVATE KEY" in section.upper():
+        return ""
+    lines = []
+    fenced = False
+    for raw in section.splitlines():
+        line = raw.replace("\t", " ").strip()
+        if line.startswith(('```', '~~~')):
+            fenced = not fenced
+            continue
+        if fenced or not line.isprintable() or private_text(line):
+            continue
+        words = re.sub(r"[\W_]+", "", line.casefold())
+        if words and words not in _PLACEHOLDERS:
+            lines.append(line)
+    return "\n".join(lines)[:1000]
+
+
 def parse_submission(body: str) -> dict:
-    """Keep environment, test results and notes on the issue for human review."""
+    """Separate the export from optional evidence for the AI reviewer."""
     if not body or len(body) > 65536:
         raise SubmissionError("Submit a smaller selection of recipes.")
-    parts = re.split(r"^### (.+?)[ \t]*$", body.replace("\r\n", "\n"), flags=re.M)
+    original = body.replace("\r\n", "\n").partition(_TRANSLATION_DIVIDER)[0]
+    parts = re.split(r"^### (.+?)[ \t]*$", original, flags=re.M)
     sections = {key: value.strip() for key, value in zip(parts[1::2], parts[2::2])}
     if len(sections) != len(parts) // 2:
         raise SubmissionError("Keep each issue form heading only once.")
@@ -197,6 +280,10 @@ def parse_submission(body: str) -> dict:
         names.add(name)
     return {
         "document": document,
+        "evidence": {
+            "results": _excerpt(sections.get("Validation Results", "")),
+            "notes": _excerpt(sections.get("Additional Notes", "")),
+        },
         "credit": sections.get("Credit in GPUStack", "").lower() == "yes",
     }
 
@@ -214,6 +301,7 @@ def main() -> int:
     issue = json.load(sys.stdin)
     try:
         data = parse_submission(issue.get("body") or "")
+        evidence = data.pop("evidence")
         data["issue"] = int(issue["number"])
         if data["credit"]:
             data["contributor"] = issue["user"]["login"]
@@ -226,6 +314,9 @@ def main() -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x", encoding="utf-8") as file:
         file.write(content)
+    # Do not put contributor text in the staged document or Actions step outputs.
+    if temp := os.environ.get("RUNNER_TEMP"):
+        (Path(temp) / "recipe-evidence.json").write_text(json.dumps(evidence))
     return 0
 
 

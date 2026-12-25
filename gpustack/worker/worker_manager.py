@@ -1,9 +1,11 @@
 import os
 import logging
-from typing import Optional, Tuple
+import time
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import httpx
 
+from gpustack.api.exceptions import HTTPException
 from gpustack.client import ClientSet
 from gpustack.client.worker_manager_clients import (
     WorkerStatusClient,
@@ -50,11 +52,14 @@ class WorkerManager:
         cfg: Config,
         is_embedded: bool,
         collector: WorkerStatusCollector,
+        on_identity_update: Optional[Callable[[Optional[Dict[str, Any]]], None]] = None,
     ):
         self._is_embedded = is_embedded
         self._cfg = cfg
         self._collector = collector
+        self._on_identity_update = on_identity_update
         self.trace_proxy_enabled = False
+        self.last_status_sync_monotonic: Optional[float] = None
         worker_token = read_worker_token(self._cfg.data_dir)
         if worker_token:
             self._prepare_clients(worker_token)
@@ -79,9 +84,32 @@ class WorkerManager:
             logger.error(f"Failed to collect status for worker: {e}")
             return
         try:
-            self._status_client.create(workerStatus)
+            identity = self._status_client.create(workerStatus, include_identity=True)
+            self.last_status_sync_monotonic = time.monotonic()
         except Exception as e:
             logger.error(f"Failed to update worker status: {e}")
+            status_code = (
+                getattr(e, "status_code", None)
+                if isinstance(e, HTTPException)
+                else (
+                    e.response.status_code
+                    if isinstance(e, httpx.HTTPStatusError)
+                    else None
+                )
+            )
+            if status_code in (401, 403, 404) and self._on_identity_update is not None:
+                try:
+                    self._on_identity_update(None)
+                except Exception as cb_err:
+                    logger.debug(
+                        f"Failed to refresh worker identity after rejection: {cb_err}"
+                    )
+            return
+        if self._on_identity_update is not None:
+            try:
+                self._on_identity_update(identity)
+            except Exception as e:
+                logger.debug(f"Failed to apply piggybacked worker identity: {e}")
 
     async def register_with_server(
         self,

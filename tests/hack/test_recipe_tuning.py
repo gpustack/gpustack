@@ -1,6 +1,6 @@
 import pytest
 
-from hack.recipe_tuning import setting_errors
+from hack.recipe_tuning import explicit_gpu_count, setting_errors
 
 
 def test_preserves_vendor_tuning_including_new_flags_and_environment_variables():
@@ -119,3 +119,25 @@ def test_multi_value_launch_options(parameters):
 )
 def test_short_options_cannot_be_values_of_a_long_option(parameters):
     assert "unsupported" in setting_errors(parameters, {})
+
+
+@pytest.mark.parametrize(
+    "backend,args,expected",
+    [
+        ("vLLM", ["--tp", "4", "--tensor-parallel-size=2", "--pp=2"], 4),
+        ("vLLM", ["--tp=4", "--enable-expert-parallel"], 4),
+        ("SGLang", ["--tp_size=4", "--dp_size=2", "--enable_dp_attention"], 4),
+        ("SGLang", ["--tp=4", "--dp=2", "--attn-dp-size=2"], 8),
+        ("vLLM", ["--omni", "--deploy-config=glm_image.yaml"], None),
+        ("vLLM", ["--max-model-len=8192"], None),
+        ("custom", ["--tp=2"], None),
+    ],
+)
+def test_export_parallelism(backend, args, expected):
+    assert explicit_gpu_count(backend, args) == expected
+
+
+@pytest.mark.parametrize("args", [["--tp"], ["--tp=0"], ["--pp", "-2"], ["--tp=auto"]])
+def test_invalid_parallelism(args):
+    with pytest.raises(ValueError, match="positive integer"):
+        explicit_gpu_count("vLLM", args)

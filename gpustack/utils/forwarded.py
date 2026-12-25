@@ -80,9 +80,13 @@ class ForwardedHostPortMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
         if scope["type"] == "http":
-            headers = dict((k.lower(), v) for k, v in scope.get("headers", []))
+            forwarded_host = None
+            for k, v in scope.get("headers", ()):
+                if k == b"x-forwarded-host" or (
+                    len(k) == 16 and k.lower() == b"x-forwarded-host"
+                ):
+                    forwarded_host = v
             # X-Forwarded-Host
-            forwarded_host = headers.get(b"x-forwarded-host")
             if forwarded_host:
                 # Only use the first value if multiple hosts are present
                 host = forwarded_host.split(b",")[0].strip()

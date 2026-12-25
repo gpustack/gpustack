@@ -46,7 +46,6 @@ import hashlib
 import io
 import json
 import logging
-import math
 import os
 import re
 import shlex
@@ -110,6 +109,13 @@ from gpustack.utils.recipes import (  # noqa: E402
 from gpustack.validation.recipe_disaggregation import (  # noqa: E402
     validate_recipe_disaggregation,
     validate_recipe_document,
+)
+from hack.recipe_tuning import (  # noqa: E402
+    ENGINE_PARALLEL_FLAGS,
+    PARALLEL_SWITCH,
+    parallel_sizes,
+    parallel_switch_enabled,
+    required_gpus,
 )
 
 logger = logging.getLogger("import_recipes")
@@ -600,73 +606,6 @@ def references_external_repo(params: Iterable[str]) -> bool:
     return bool(external_repos(params))
 
 
-_PARALLEL_FLAGS = {
-    "--tensor-parallel-size": "tp",
-    "--tp": "tp",
-    "--pipeline-parallel-size": "pp",
-    "--data-parallel-size": "dp",
-    "--dp": "dp",
-}
-_ENGINE_PARALLEL_FLAGS = {
-    "vLLM": {
-        **_PARALLEL_FLAGS,
-        "--pp": "pp",
-        "--prefill-context-parallel-size": "pcp",
-        "--pcp": "pcp",
-    },
-    "SGLang": {
-        **_PARALLEL_FLAGS,
-        "--tp-size": "tp",
-        "--pp-size": "pp",
-        "--dp-size": "dp",
-        "--attn-dp-size": "dpa",
-        "--attention-data-parallel-size": "dpa",
-        "--ep-size": "ep",
-        "--ep": "ep",
-        "--expert-parallel-size": "ep",
-    },
-}
-_PARALLEL_SWITCH = {
-    "SGLang": "--enable-dp-attention",
-    "vLLM": "--enable-expert-parallel",
-}
-
-
-def _parallel_switch_enabled(backend: str, params: List[str]) -> bool:
-    switch = _PARALLEL_SWITCH[backend]
-    return any(p.replace("_", "-") == switch for p in params if "=" not in p)
-
-
-def _parallel_sizes(backend: str, params: List[str]) -> Dict[str, int]:
-    # Role arguments follow shared settings. The last spelling of an axis
-    # wins, including when an engine accepts both short and long aliases.
-    flags = _ENGINE_PARALLEL_FLAGS[backend]
-    sizes = dict.fromkeys(flags.values(), 1)
-    explicit_attention = False
-    for param in params:
-        name, _, value = param.partition("=")
-        axis = flags.get(name.replace("_", "-"))
-        if axis and value.isdigit():
-            sizes[axis] = int(value) or 1
-            explicit_attention |= axis == "dpa"
-    # Legacy DP attention reuses the TP group. An explicit attention degree
-    # leaves --dp as the number of independent model replicas.
-    if (
-        backend == "SGLang"
-        and not explicit_attention
-        and _parallel_switch_enabled(backend, params)
-    ):
-        sizes["dpa"] = sizes.pop("dp")
-    return sizes
-
-
-def required_gpus(backend: str, params: List[str]) -> int:
-    """GPUs one replica takes, from the parallelism flags a recipe sets."""
-    # Expert parallelism and DP attention share devices with other axes.
-    sizes = _parallel_sizes(backend, params)
-    return math.prod(n for axis, n in sizes.items() if axis not in ("dpa", "ep"))
-
-
 _PARALLEL_LABELS = {
     "tp": "Tensor Parallel",
     "pp": "Pipeline Parallel",
@@ -681,14 +620,14 @@ def maintained_strategy(
     backend: str, params: List[str], gpu_count: int = 1, worker_count: int = 1
 ) -> Dict[str, str]:
     """Describe the launch layout without assuming a performance objective."""
-    sizes = _parallel_sizes(backend, params)
+    sizes = parallel_sizes(backend, params)
     axes = [axis for axis, size in sizes.items() if size > 1]
     if not axes:
         if "--omni" in params and gpu_count > 1:
             return {"strategy": "multi_stage", "strategy_label": "Multi-stage"}
         return {"strategy": "single_gpu", "strategy_label": "Single GPU"}
     # vLLM enables expert parallelism without specifying a separate degree.
-    if backend == "vLLM" and _parallel_switch_enabled(backend, params):
+    if backend == "vLLM" and parallel_switch_enabled(backend, params):
         axes.append("ep")
     layout = MULTI_NODE if worker_count > 1 else SINGLE_NODE
     label = " + ".join(_PARALLEL_LABELS[axis] for axis in axes)
@@ -2665,11 +2604,11 @@ def _check_launch_settings(
             raise ValueError("use --flag or --flag=value")
         flag = name.replace("_", "-")
         flags.add(flag)
-        if flag in _ENGINE_PARALLEL_FLAGS[backend]:
+        if flag in ENGINE_PARALLEL_FLAGS[backend]:
             if not re.fullmatch(r"[1-9][0-9]*", value):
                 raise ValueError(f"{flag} requires a positive integer")
             name = flag
-        elif flag == _PARALLEL_SWITCH[backend]:
+        elif flag == PARALLEL_SWITCH[backend]:
             if sep:
                 raise ValueError(f"{flag} is a flag without a value")
             name = flag

@@ -127,6 +127,16 @@ SGLang Diffusion ayrıca görüntü ve video üretimini destekler. Doğrulanmı�
 
 ### Desteklenen Özellikler { #supported-features_1 }
 
+#### Veri paralelliğinde yönlendirme { #data-parallel-routing }
+
+PD ayrımı kullanmayan dil modellerinde motor birden fazla DP rank değerine sahipse GPUStack, birincil çalışanın CPU'sunda bir yönlendirici başlatır. Tüm rank'ler aynı motor API'sini paylaşır.
+
+- SGLang 1.0 ve üzeri Runner sürümlerinde tek çalışanda `--dp-size=2`, her birinde bir GPU bulunan iki çalışanda `--tp-size=2 --attn-dp-size=2` kullanın. İki DP seçeneğinden yalnızca birini kullanın. Eski `--dp-size=N --enable-dp-attention` yerine `--attn-dp-size=N` belirtin.
+- Yerel `sgl-router` varsayılan olarak `least_in_flight` kullanır. Rank'leri sırayla seçmek için `--policy=round_robin` veya `--dp-rank-policy=round_robin` ayarlayın. Yönlendirici `/metrics` için API bağlantı noktasını kullanır.
+- `cache_aware`, `random`, `power_of_two` veya `manual` için `sglang-router` `0.3.2` içeren SGLang `0.5.23` sürümünü seçin. Bu sürümde varsayılan ilke `cache_aware` olur. GPUStack açıkça belirtilen uyumsuz ilkeleri reddeder.
+
+Yerel yönlendiriciyi dağıtmadan önce sunucuyu ve dağıtıma katılan tüm çalışanları yükseltin.
+
 #### Çalışanlar Arasında Dağıtılmış Çıkarım (Deneysel) { #distributed-inference-across-workers-experimental_1 }
 
 GPUStack'te birden fazla çalışan arasında dağıtılmış SGLang çıkarımını etkinleştirebilirsiniz.

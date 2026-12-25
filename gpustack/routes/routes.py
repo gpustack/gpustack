@@ -191,6 +191,14 @@ management_router.include_router(
 # authed routes
 
 v1_base_router = APIRouter(dependencies=[Depends(get_current_user)])
+# Mount frequent worker polling routes first so Starlette's linear route scan
+# matches them before traversing user and management routers.
+v1_base_router.include_router(workers.router, prefix="/workers", tags=["Workers"])
+v1_base_router.include_router(
+    cache_providers.router,
+    prefix="/cache-providers",
+    tags=["Cache Providers"],
+)
 v1_base_router.include_router(users.me_router, prefix="/users", tags=["Users"])
 v1_base_router.include_router(users.directory_router, tags=["Users"])
 v1_base_router.include_router(api_keys.router, prefix="/api-keys", tags=["API Keys"])
@@ -258,9 +266,6 @@ v1_base_router.include_router(
 v1_base_router.include_router(
     worker_pools.router, prefix="/worker-pools", tags=["Worker Pools"]
 )
-# Worker reads are tenant-scoped. Mutations, including batch labels, enforce
-# visibility and organization ownership inside their handlers.
-v1_base_router.include_router(workers.router, prefix="/workers", tags=["Workers"])
 
 cluster_client_router = APIRouter(dependencies=[Depends(_system_route_access)])
 cluster_client_router.add_api_route(
@@ -453,11 +458,6 @@ tenant_routers = model_routers + [
         "tags": ["Draft Models"],
     },
     {
-        "router": cache_providers.router,
-        "prefix": "/cache-providers",
-        "tags": ["Cache Providers"],
-    },
-    {
         "router": pd_modes.router,
         "prefix": "/pd-modes",
         "tags": ["PD Modes"],
@@ -632,11 +632,11 @@ inference_router.include_router(
 async def mark_internal_inference(request: Request):
     """Marks a request as coming from the benchmark proxy, not from a client.
 
-    The OpenAI handler gates on the caller's accessible model names, which a
-    load generator has none of: it authenticates with the worker token, which
-    is a cluster credential rather than anyone's account. The exemption lives
-    on this prefix rather than inside the check so it cannot be reached from
-    `/v1` -- a request that did not come through here never has the flag.
+    The OpenAI handler keeps the trace context of a marked request when it
+    forwards it to the worker. It does not relax model access: the caller is
+    still checked against the models it may call, and a worker may call only
+    the routes of its own live route-mode benchmarks. The marker lives on
+    this prefix, so a request to `/v1` never has it.
 
     This inference router has its own worker authentication and is outside
     the management endpoint allowlist. The marker does not grant access to
@@ -696,14 +696,13 @@ api_router.include_router(
     cacerts.router, prefix=versioned_prefix, tags=["TLS"], include_in_schema=False
 )
 api_router.include_router(auth.router, prefix="/auth", tags=["Auth"])
+api_router.include_router(management_router)
 api_router.include_router(
     benchmark_proxy_router,
     prefix=f"{versioned_prefix}/benchmark-proxy",
 )
 # Only bundled public skill documentation is served here, with no cluster or tenant data.
 api_router.include_router(skills.router, include_in_schema=False)
-
-api_router.include_router(management_router)
 api_router.include_router(inference_router)
 api_router.include_router(higress_plugins_router, include_in_schema=False)
 api_router.include_router(

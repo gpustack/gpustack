@@ -2,6 +2,7 @@ import logging
 from datetime import datetime, timezone
 from uuid import uuid4
 from typing import List, NamedTuple, Optional, Tuple, Union, Set
+from cachetools import LRUCache
 from sqlalchemy import delete, func, or_, inspect
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import SQLModel, select
@@ -17,6 +18,11 @@ from gpustack.api.exceptions import (
 )
 
 from gpustack.schemas.api_keys import ApiKey
+from gpustack.schemas.benchmark import (
+    Benchmark,
+    BenchmarkStateEnum,
+    BenchmarkTargetModeEnum,
+)
 from gpustack.schemas.cache_services import (
     CacheService,
     CacheServiceInstance,
@@ -64,6 +70,7 @@ from gpustack.schemas.principals import (
     platform_principal_id,
 )
 from gpustack.schemas.users import AuthProviderEnum, User
+from gpustack.schemas.revoked_sessions import RevokedSession
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.workers import Worker, WorkerStateEnum
 from gpustack import envs
@@ -72,6 +79,7 @@ from gpustack.utils.name import router_recovery_workload_name
 from gpustack.server.cache import (
     delete_cache_by_key,
     invalidate_cache_by_key_sync,
+    is_distributed_cache_enabled,
     locked_cached,
 )
 from gpustack.mixins.active_record import register_post_commit_hook
@@ -110,6 +118,16 @@ from gpustack.utils.model_instance_workers import (
 
 logger = logging.getLogger(__name__)
 
+# States in which a benchmark's load generator may still be sending requests.
+# The terminal states (COMPLETED, STOPPED, ERROR) end its model access.
+# UNREACHABLE is excluded as well: a benchmark in that state cannot return to
+# an active state.
+_LIVE_BENCHMARK_STATES = (
+    BenchmarkStateEnum.PENDING,
+    BenchmarkStateEnum.QUEUED,
+    BenchmarkStateEnum.RUNNING,
+)
+
 
 class RouteTargetResolution(NamedTuple):
     """Routing decision for a single ModelRouteTarget."""
@@ -121,30 +139,40 @@ class RouteTargetResolution(NamedTuple):
 
 class UserService:
 
-    def __init__(self, session: AsyncSession):
+    def __init__(self, session: Optional[AsyncSession] = None):
+        """Initialize with a session; ``session=None`` is only supported for
+        lazy-session cached reads via ``get_by_id``."""
         self.session = session
 
     @locked_cached()
     async def get_by_id(self, user_id: int) -> Optional[User]:
-        result = await User.one_by_id(
-            self.session,
-            user_id,
-            options=[selectinload(User.worker), selectinload(User.cluster)],
-        )
-        if result is None:
-            return None
-        if result.worker is not None:
-            # detach worker to avoid lazy loading
-            self.session.expunge(result.worker)
-        if result.cluster is not None:
-            # detach cluster too — the cached User outlives this session
-            # and tenant-context resolution reads cluster.id /
-            # cluster.owner_principal_id on later requests; an instance
-            # still tied to the closed session risks DetachedInstanceError
-            # if anything expires it.
-            self.session.expunge(result.cluster)
-        self.session.expunge(result)
-        return result
+        options = [selectinload(User.worker), selectinload(User.cluster)]
+        if self.session is not None:
+            result = await User.one_by_id(self.session, user_id, options=options)
+            if result is None:
+                return None
+            if result.worker is not None:
+                # detach worker to avoid lazy loading
+                self.session.expunge(result.worker)
+            if result.cluster is not None:
+                # detach cluster too — the cached User outlives this session
+                # and tenant-context resolution reads cluster.id /
+                # cluster.owner_principal_id on later requests; an instance
+                # still tied to the closed session risks DetachedInstanceError
+                # if anything expires it.
+                self.session.expunge(result.cluster)
+            self.session.expunge(result)
+            return result
+        async with async_session() as session:
+            result = await User.one_by_id(session, user_id, options=options)
+            if result is None:
+                return None
+            if result.worker is not None:
+                session.expunge(result.worker)
+            if result.cluster is not None:
+                session.expunge(result.cluster)
+            session.expunge(result)
+            return result
 
     @locked_cached()
     async def get_by_username(self, username: str) -> Optional[User]:
@@ -238,7 +266,7 @@ class UserService:
         return result
 
     async def model_allowed_for_user(
-        self, model_name: str, user_id: int, api_key: Optional[ApiKey]
+        self, model_name: str, user_id: Optional[int], api_key: Optional[ApiKey]
     ) -> bool:
         limited_model_names: Optional[Set[str]] = (
             set(api_key.allowed_model_names)
@@ -247,21 +275,81 @@ class UserService:
             and len(api_key.allowed_model_names) > 0
             else None
         )
-        accessible_model_names: Set[str] = await self.get_user_accessible_model_names(
-            user_id
+        # The in-memory server-token principal has no id, and no model grants.
+        accessible_model_names: Set[str] = (
+            await self.get_user_accessible_model_names(user_id)
+            if user_id is not None
+            else set()
         )
+        if model_name not in accessible_model_names:
+            # A SYSTEM principal's access is not in the cached set: it follows
+            # benchmark state, so it is read per request and takes effect
+            # when a benchmark starts and ends.
+            accessible_model_names = (
+                accessible_model_names
+                | await self.get_system_principal_model_names(user_id)
+            )
         allowed = model_name in intersection_nullable_set(
             accessible_model_names, limited_model_names
         )
         if not allowed:
             logger.info(
-                "Access denied: model_name=%r user_id=%d " "accessible=%s limited=%s",
+                "Access denied: model_name=%r user_id=%s " "accessible=%s limited=%s",
                 model_name,
                 user_id,
                 sorted(accessible_model_names),
                 sorted(limited_model_names) if limited_model_names else None,
             )
         return allowed
+
+    async def get_system_principal_model_names(
+        self, user_id: Optional[int]
+    ) -> Set[str]:
+        """Model names a SYSTEM principal may call for inference.
+
+        A worker's SYSTEM principal may call the routes driven by its own
+        route-mode benchmarks while they are live. Those benchmarks send
+        their load through the gateway with the worker token. Every other
+        principal gets an empty set here, including a cluster's SYSTEM
+        principal and a USER. Worker and cluster tokens are held by whoever
+        runs the cluster, which can be a non-platform Org, so they must not
+        reach other Orgs' routes.
+
+        Only the effective name recorded on the benchmark snapshot is
+        returned. It is the name the load generator sends, and a bare name
+        resolves to the platform Org's route, not to the benchmarked one.
+
+        Args:
+            user_id: The caller's principal id.
+
+        Returns:
+            The model names the principal may call.
+        """
+        if user_id is None:
+            return set()
+        principal = await self.get_by_id(user_id)
+        if principal is None or principal.kind != PrincipalType.SYSTEM:
+            return set()
+        snapshots = (
+            await self.session.exec(
+                select(Benchmark.snapshot)
+                .join(Worker, Worker.id == Benchmark.worker_id)
+                .where(
+                    Worker.system_principal_id == user_id,
+                    Worker.deleted_at.is_(None),
+                    Benchmark.target_mode == BenchmarkTargetModeEnum.ROUTE,
+                    Benchmark.state.in_(_LIVE_BENCHMARK_STATES),
+                    Benchmark.deleted_at.is_(None),
+                )
+            )
+        ).all()
+        names: Set[str] = set()
+        for snapshot in snapshots:
+            route_name = getattr(snapshot, "route_name", None)
+            if not route_name:
+                continue
+            names.add(route_name)
+        return names
 
     @locked_cached()
     async def get_user_accessible_model_names(self, user_id: int) -> Set[str]:
@@ -274,7 +362,12 @@ class UserService:
         user: User = await self.get_by_id(user_id)
         if user is None:
             return set()
-        if user.is_admin or user.kind == PrincipalType.SYSTEM:
+        if user.kind == PrincipalType.SYSTEM:
+            # SYSTEM principals hold no standing model grants. Their benchmark
+            # access is resolved per request by
+            # `get_system_principal_model_names`.
+            return set()
+        if user.is_admin:
             routes = await ModelRoute.all_by_field(self.session, "deleted_at", None)
         else:
             routes = await MyModel.all_by_fields(
@@ -516,7 +609,9 @@ async def sync_user_group_memberships(
 
 
 class APIKeyService:
-    def __init__(self, session: AsyncSession):
+    def __init__(self, session: Optional[AsyncSession] = None):
+        """Initialize with a session; ``session=None`` is only supported for
+        lazy-session cached reads via ``get_by_access_key``."""
         self.session = session
 
     @locked_cached()
@@ -539,13 +634,19 @@ class APIKeyService:
         the first ``soft=True`` caller must not silently keep the credential
         alive on the one path that still answers when the gateway cannot.
         """
-        result = await ApiKey.one_by_fields(
-            self.session, {"access_key": access_key, "deleted_at": None}
-        )
-        if result is None:
-            return None
-        self.session.expunge(result)
-        return result
+        fields = {"access_key": access_key, "deleted_at": None}
+        if self.session is not None:
+            result = await ApiKey.one_by_fields(self.session, fields)
+            if result is None:
+                return None
+            self.session.expunge(result)
+            return result
+        async with async_session() as session:
+            result = await ApiKey.one_by_fields(session, fields)
+            if result is None:
+                return None
+            session.expunge(result)
+            return result
 
     async def get_by_user_id(self, user_id: int) -> List[ApiKey]:
         results = await ApiKey.all_by_field(self.session, "user_id", user_id)
@@ -660,9 +761,8 @@ class WorkerService:
         result = await self.session.exec(statement)
         return list(result.all())
 
-    # Short TTL bounds cross-instance staleness for high-frequency status and
-    # heartbeat writes that skip coordinator broadcast, while single-node hit
-    # rates remain unchanged because status flushes invalidate every 5s.
+    # Short TTL bounds cross-instance staleness for high-frequency worker status
+    # and syncer batch writes that skip coordinator broadcast.
     @locked_cached(ttl=15)
     async def get_by_id(self, worker_id: int) -> Optional[Worker]:
         if self.session is not None:
@@ -843,11 +943,23 @@ class WorkerService:
         return result
 
 
+_worker_commit_gen: LRUCache[int, int] = LRUCache(
+    maxsize=envs.SERVER_CACHE_LOCKS_MAX_SIZE
+)
+
+
+def get_worker_commit_gen(worker_id: int) -> int:
+    """Return the monotonic count of local ORM commits observed for ``worker_id``."""
+    return _worker_commit_gen.get(worker_id, 0)
+
+
 def _invalidate_worker_cache_on_commit(event: Event) -> None:
-    if event.id is not None:
-        invalidate_cache_by_key_sync(
-            WorkerService.get_by_id, event.id, sync_coordinator=False
-        )
+    if event.id is None:
+        return
+    _worker_commit_gen[event.id] = _worker_commit_gen.get(event.id, 0) + 1
+    invalidate_cache_by_key_sync(
+        WorkerService.get_by_id, event.id, sync_coordinator=False
+    )
 
 
 register_post_commit_hook("worker", _invalidate_worker_cache_on_commit)
@@ -2621,6 +2733,110 @@ class ModelFileService:
 
     async def create(self, model_file: ModelFile):
         return await ModelFile.create(self.session, model_file)
+
+
+_HA_REVOKED_SESSION_CACHE_TTL_SECONDS = 15
+
+
+def _revoked_session_cache_ttl() -> int:
+    ttl = envs.SERVER_CACHE_TTL_SECONDS
+    if is_distributed_cache_enabled():
+        return (
+            min(_HA_REVOKED_SESSION_CACHE_TTL_SECONDS, ttl)
+            if ttl > 0
+            else _HA_REVOKED_SESSION_CACHE_TTL_SECONDS
+        )
+    return ttl
+
+
+def _normalize_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+async def _commit_or_rollback(session: AsyncSession) -> None:
+    try:
+        await session.commit()
+    except Exception:
+        await session.rollback()
+        raise
+
+
+async def _upsert_revoked_session(
+    session: AsyncSession, sid: str, expires_at: datetime
+) -> None:
+    existing = await session.get(RevokedSession, sid)
+    if existing is not None:
+        if expires_at > _normalize_utc(existing.expires_at):
+            existing.expires_at = expires_at
+            session.add(existing)
+            await _commit_or_rollback(session)
+        return
+
+    session.add(RevokedSession(sid=sid, expires_at=expires_at))
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        existing = await session.get(RevokedSession, sid)
+        if existing is None:
+            session.add(RevokedSession(sid=sid, expires_at=expires_at))
+            await _commit_or_rollback(session)
+        elif expires_at > _normalize_utc(existing.expires_at):
+            existing.expires_at = expires_at
+            session.add(existing)
+            await _commit_or_rollback(session)
+    except Exception:
+        await session.rollback()
+        raise
+
+
+class RevokedSessionService:
+    """Manage server-side session revocation records and cache invalidation."""
+
+    def __init__(self, session: Optional[AsyncSession] = None):
+        """Initialize with an optional session; ``session=None`` opens a short-lived
+        session only on cache misses or writes."""
+        self.session = session
+
+    @locked_cached(ttl=_revoked_session_cache_ttl)
+    async def is_revoked(self, sid: str) -> bool:
+        if self.session is not None:
+            row = (
+                await self.session.exec(
+                    select(RevokedSession.sid).where(RevokedSession.sid == sid)
+                )
+            ).first()
+            return row is not None
+        async with async_session() as session:
+            row = (
+                await session.exec(
+                    select(RevokedSession.sid).where(RevokedSession.sid == sid)
+                )
+            ).first()
+            return row is not None
+
+    async def revoke(self, sid: str, expires_at: datetime) -> None:
+        normalized = _normalize_utc(expires_at)
+        if self.session is not None:
+            await _upsert_revoked_session(self.session, sid, normalized)
+        else:
+            async with async_session() as session:
+                await _upsert_revoked_session(session, sid, normalized)
+        await delete_cache_by_key(self.is_revoked, sid, sync_coordinator=True)
+
+    async def cleanup_expired(self, now: Optional[datetime] = None) -> int:
+        cutoff = _normalize_utc(now) if now is not None else datetime.now(timezone.utc)
+        stmt = delete(RevokedSession).where(RevokedSession.expires_at < cutoff)
+        if self.session is not None:
+            result = await self.session.exec(stmt)
+            await _commit_or_rollback(self.session)
+            return result.rowcount or 0
+        async with async_session() as session:
+            result = await session.exec(stmt)
+            await _commit_or_rollback(session)
+            return result.rowcount or 0
 
 
 def intersection_nullable_set(set1: Set[str], set2: Optional[Set[str]]) -> Set[str]:

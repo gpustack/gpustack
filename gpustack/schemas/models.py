@@ -2276,6 +2276,10 @@ class DPRankPlacement(BaseModel):
         return self
 
 
+SGLangRouterVersion = Literal["0.3.2", "0.1.0"]
+SGLANG_NATIVE_ROUTER_VERSION: SGLangRouterVersion = "0.1.0"
+
+
 class ModelInstanceComponent(BaseModel):
     """A managed task sharing the instance's existing device allocation."""
 
@@ -2287,7 +2291,7 @@ class ModelInstanceComponent(BaseModel):
     ready: Optional[bool] = None
     dp_size: Optional[int] = PydanticField(default=None, ge=1)
     image: Optional[str] = PydanticField(default=None, min_length=1)
-    router_version: Optional[Literal["0.3.2"]] = None
+    router_version: Optional[SGLangRouterVersion] = None
     attempt: int = PydanticField(default=0, ge=0)
     stop_requested: bool = False
     last_restart_time: Optional[datetime] = None
@@ -2317,13 +2321,14 @@ class ModelInstanceComponent(BaseModel):
                 raise ValueError("A serving component requires its API and DP size")
         elif (
             self.api_port is None
-            or self.metrics_port is None
             or self.api_port == self.metrics_port
             or self.dp_size is not None
             or self.image is not None
             or self.router_version is not None
         ):
-            raise ValueError("SMG requires separate API/metrics ports and no DP size")
+            raise ValueError(
+                "SMG requires an API, a distinct optional metrics port and no Engine fields"
+            )
         if self.api_port is None:
             if self.ready is not None:
                 raise ValueError("A headless component cannot report API readiness")
@@ -2368,14 +2373,14 @@ def validate_workload_manifest(workloads: List[ModelInstanceWorkload]) -> None:
         raise ValueError(
             "Component families and rank workloads cannot share a manifest"
         )
-    components = set()
+    components = {}
     for workload in workloads:
         if workload.component is not None:
             component = workload.component
             identity = (workload.worker_id, component.kind)
             if identity in components:
                 raise ValueError("A Worker can own only one component of each kind")
-            components.add(identity)
+            components[identity] = component
             for number in (component.api_port, component.metrics_port):
                 if number is None:
                     continue
@@ -2401,6 +2406,22 @@ def validate_workload_manifest(workloads: List[ModelInstanceWorkload]) -> None:
                 if port in ports:
                     raise ValueError("Rank API ports must be unique on a Worker")
                 ports.add(port)
+    _validate_smg_metrics_ports(components)
+
+
+def _validate_smg_metrics_ports(components) -> None:
+    """Only native sgl-router exposes metrics on its API listener."""
+    for (worker_id, kind), component in components.items():
+        if kind != "sglang_smg":
+            continue
+        engine = components.get((worker_id, "sglang_engine"))
+        native = (
+            engine is not None
+            and engine.api_port is not None
+            and engine.router_version == SGLANG_NATIVE_ROUTER_VERSION
+        )
+        if native != (component.metrics_port is None):
+            raise ValueError("SMG metrics port must match the local Engine's Router")
 
 
 class ModelInstancePreparation(BaseModel):
@@ -2440,7 +2461,7 @@ class ModelInstanceComponentRegistration(BaseModel):
     ready: Optional[bool] = None
     dp_size: Optional[int] = PydanticField(default=None, ge=1)
     image: Optional[str] = None
-    router_version: Optional[Literal["0.3.2"]] = None
+    router_version: Optional[SGLangRouterVersion] = None
     attempt: int = PydanticField(default=0, ge=0, description="Current attempt fence")
 
     @model_validator(mode="after")
@@ -3345,7 +3366,7 @@ def get_backend_family(
     role: Optional[RoleSpec] = None,
 ) -> str:
     """Read the effective engine from the operation's resolved definitions."""
-    backend = get_backend(model, role)
+    backend = canonical_builtin_backend_name(get_backend(model, role))
     if backend.lower() in _RESERVED_BACKEND_NAMES or (
         role is not None
         and role.name in (RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value)

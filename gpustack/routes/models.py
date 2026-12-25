@@ -214,7 +214,12 @@ from gpustack.server.lora_model_routes import (
 from gpustack.validation.pd import validate_pd_config
 from gpustack.validation.pd.placement import roles_that_must_span
 from gpustack.validation.pd.roles import validate_pd_cache_provider
-from gpustack.utils.command import find_parameter
+from gpustack.utils.command import (
+    GGUF_GPU_LAYER_ALIASES,
+    BackendSeed,
+    find_last_parameter,
+    find_parameter,
+)
 from gpustack.utils.export_limits import attachment_headers, sanitize_filename
 from gpustack.utils.convert import safe_int
 from gpustack.utils.gpu import parse_gpu_id
@@ -223,7 +228,6 @@ from gpustack.utils.inference_backend import (
     load_model_backend_families,
     load_model_backend_seeds,
 )
-from gpustack.utils.command import BackendSeed
 from gpustack.routes.model_common import (
     ModelStateFilterEnum,
     build_category_conditions,
@@ -961,9 +965,9 @@ def _validate_sglang_smg_policy(
     from gpustack.validation.pd.common import validation_role_model
 
     try:
-        validate_sglang_smg_policy(model, backend_family=backend_family)
         if stopping_only:
             return
+        validate_sglang_smg_policy(model, backend_family=backend_family)
         for role in model.roles or [None]:
             if role and role_takes_no_accelerator(model, role.name):
                 continue
@@ -1212,15 +1216,17 @@ async def validate_model_in(
 
 def _validate_platform_backend_parameters(model_in: ModelSpecBase) -> None:
     if model_in.backend_parameters:
-        param_gpu_layers = find_parameter(
-            model_in.backend_parameters, ["ngl", "gpu-layers", "n-gpu-layers"]
+        param_gpu_layers = find_last_parameter(
+            model_in.backend_parameters, GGUF_GPU_LAYER_ALIASES
         )
 
         if param_gpu_layers:
             int_param_gpu_layers = safe_int(param_gpu_layers, None)
             # llama.cpp reads -1 as "auto" and -2 as "all".
             if param_gpu_layers not in ("-1", "-2") and (
-                not param_gpu_layers.isdigit() or int_param_gpu_layers > 999
+                not param_gpu_layers.isdigit()
+                or int_param_gpu_layers is None
+                or int_param_gpu_layers > 999
             ):
                 raise BadRequestException(
                     message="Invalid backend parameter --gpu-layers. Please provide -1 (auto), -2 (all), or an integer in the range 0-999 (inclusive)."
@@ -2982,6 +2988,24 @@ async def _prepare_import_pd_plan(
     return deployment.model_copy(deep=True, update={"pd_plan_commit": commit})
 
 
+def _prepare_pd_overwrite(
+    request: DeploymentImportRequest,
+    plan: DeploymentPlanEntry,
+    deployment: ModelCreate,
+    cluster_name: Optional[str],
+) -> ModelCreate:
+    """Use canonical engine names only after detecting a real PD overwrite."""
+    if not deployment.disaggregation or (
+        not request.versioned_pd and deployment.name not in request.pd_plan_commits
+    ):
+        return deployment
+    canonical = canonicalize_model_backend_names(deployment)
+    if canonical is not deployment:
+        plan.desired = entry_document_form(canonical, cluster_name)
+        plan.changes = diff_entries(plan.current, plan.desired)
+    return canonical
+
+
 async def _plan_import(
     session: AsyncSession,
     loaded: List[LoadedEntry],
@@ -3046,7 +3070,6 @@ async def _plan_import(
             raw_role_backends=entry.raw_role_backends,
             stored=existing,
         )
-        _canonicalize_new_pd_inheritance(existing, model_in, partial=False)
 
         # Before the snapshot, so an adjusted count shows up in the diff and
         # is what gets written -- the preview and the write read the same
@@ -3095,6 +3118,12 @@ async def _plan_import(
             # disagrees is never unchanged: ``cluster`` is a document field,
             # so it lands in ``changes`` like any other.
             if plan.action is DeploymentActionEnum.UPDATE:
+                model_in = _prepare_pd_overwrite(
+                    import_in,
+                    plan,
+                    model_in,
+                    clusters.names_by_id.get(model_in.cluster_id),
+                )
                 plan.errors.extend(
                     await _overwrite_blockers(
                         session,
@@ -4108,39 +4137,6 @@ def _validate_scaling_schedule_update(model_in: ModelUpdate, stored: Model) -> N
         raise BadRequestException(message=str(e))
 
 
-def _canonicalize_new_pd_inheritance(
-    model: Optional[Model], model_in: ModelSpecBase, *, partial: bool
-) -> bool:
-    """Use the preview's engine spelling when a PD role drops its override."""
-    if model is None or model.disaggregation is None:
-        return False
-    # An import replaces the spec. Only a sparse update inherits omitted fields.
-    if not partial and (model_in.backend is None or model_in.disaggregation is None):
-        return False
-    fields = model_in.model_fields_set
-    if (
-        ("disaggregation" in fields and model_in.disaggregation is None)
-        or "roles" not in fields
-        or ("backend" in fields and model_in.backend != model.backend)
-    ):
-        return False
-    backend = canonical_builtin_backend_name(model.backend)
-    if backend == model.backend:
-        return False
-    overrides = {
-        role.name
-        for role in model.roles or []
-        if role.backend is not None
-        and role.name not in (RoleNameEnum.ROUTER, RoleNameEnum.KV_CONDUCTOR)
-    }
-    if not any(
-        role.name in overrides and role.backend is None for role in model_in.roles or []
-    ):
-        return False
-    model_in.backend = backend
-    return True
-
-
 def _canonicalize_update_backends(model: Model, model_in: ModelUpdate) -> bool:
     """Report whether PD normalization alone rewrote the deployment backend."""
     fields_set = model_in.model_fields_set
@@ -4153,9 +4149,12 @@ def _canonicalize_update_backends(model: Model, model_in: ModelUpdate) -> bool:
     if "roles" in fields_set:
         model_in.roles = canonicalize_changed_role_backends(model_in.roles, model.roles)
 
+    # A replica-only edit can reuse a frozen plan. Rewriting stored engine
+    # names then would incorrectly turn scaling into an execution change.
     if model.disaggregation is not None:
-        return _canonicalize_new_pd_inheritance(model, model_in, partial=True)
-    if "disaggregation" not in fields_set or model_in.disaggregation is None:
+        if model_in.pd_plan_commit is None:
+            return False
+    elif "disaggregation" not in fields_set or model_in.disaggregation is None:
         return False
     caller_set_backend = "backend" in fields_set
     source_backend = model_in.backend if caller_set_backend else model.backend

@@ -455,14 +455,15 @@ def test_router_projection_does_not_inherit_engine_family(backend):
     [
         (None, BackendEnum.VLLM),
         ("vLLM", BackendEnum.VLLM),
-        ("vllm", "vllm"),
+        ("vllm", BackendEnum.VLLM),
+        (" vLlM ", BackendEnum.VLLM),
         ("SGLang", BackendEnum.SGLANG),
         ("MindIE", BackendEnum.ASCEND_MINDIE),
         ("Custom", BackendEnum.CUSTOM),
         ("standalone", "standalone"),
     ],
 )
-def test_backend_family_falls_back_to_backend_identity(backend, family):
+def test_backend_family_normalizes_builtins_without_mutating_identity(backend, family):
     from gpustack.schemas.models import get_backend_family
 
     model = _model(backend=backend)

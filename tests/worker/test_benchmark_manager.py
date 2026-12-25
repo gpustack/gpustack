@@ -3242,8 +3242,8 @@ class TestTargetGoneDetection:
         mgr = _bare_manager()
         calls = []
 
-        def _list():
-            calls.append(1)
+        def _list(params=None, use_cache=True):
+            calls.append((params, use_cache))
             if isinstance(instances, Exception):
                 raise instances
             return SimpleNamespace(items=list(instances))
@@ -3318,17 +3318,19 @@ class TestTargetGoneDetection:
         assert mgr._is_target_gone(benchmark) is False
         assert benchmark.id not in mgr._target_missing_since
 
-    def test_an_empty_instance_list_is_unknown_not_gone(self):
-        """A reconnecting watch clears its cache before replaying it. Reading
-        that window as "gone" would fail every running benchmark in the cluster
-        at once, on nothing but a dropped stream."""
+    def test_an_empty_server_search_marks_target_missing(self):
+        """With a direct uncached server search, an empty result means no
+        instance matches the pinned name (network errors still return unknown)."""
         mgr = self._manager([])
         benchmark = self._benchmark()
         mgr._target_missing_since[benchmark.id] = (
             time.time() - bm.BENCHMARK_TARGET_GONE_GRACE_SECONDS - 1
         )
 
-        assert mgr._is_target_gone(benchmark) is False
+        assert mgr._is_target_gone(benchmark) is True
+        assert mgr._list_calls == [
+            ({"search": "router-yj3i1", "page": -1}, False),
+        ]
 
     def test_a_failed_lookup_is_unknown_not_gone(self):
         mgr = self._manager(RuntimeError("connection refused"))
@@ -3367,7 +3369,7 @@ class TestTargetGoneDetection:
         mgr._is_target_gone(benchmark)
         mgr._is_target_gone(benchmark)
 
-        assert mgr._list_calls == [1], "throttle window allows exactly one lookup"
+        assert len(mgr._list_calls) == 1, "throttle window allows exactly one lookup"
 
         mgr._last_target_check_at[benchmark.id] = (
             time.time() - bm.BENCHMARK_TARGET_CHECK_INTERVAL_SECONDS - 1

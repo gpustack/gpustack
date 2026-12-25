@@ -118,6 +118,9 @@ Bundles the pre-release schema changes for v2.4.0:
     credentials, clusters and workers can be created against the Fluence GPU
     cloud API.
 
+13. ``revoked_sessions``: server-side denylist of session identifiers recorded
+    on logout until their expiration time.
+
 Revision ID: b6e37a509d24
 Revises: f8c4a291bd65
 Create Date: 2026-11-26 10:00:00.000000
@@ -467,6 +470,7 @@ def upgrade() -> None:
             sa.Column(PAYLOAD_HASH, sqlmodel.sql.sqltypes.AutoString(), nullable=True),
         )
 
+    _upgrade_revoked_sessions()
     _upgrade_fluence_cluster_provider()
 
 
@@ -712,6 +716,7 @@ def _downgrade_request_priority_mode() -> None:
 
 def downgrade() -> None:
     _downgrade_fluence_cluster_provider()
+    _downgrade_revoked_sessions()
 
     if table_exists(CATALOG_MODEL_ENTRIES) and column_exists(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH):
         op.drop_column(CATALOG_MODEL_ENTRIES, PAYLOAD_HASH)
@@ -1286,6 +1291,51 @@ def _upgrade_router_override_nullable_strings() -> None:
                 existing_type=sqlmodel.sql.sqltypes.AutoString(),
                 nullable=True,
             )
+
+
+def _revoked_sessions_index_exists(table: str, index: str) -> bool:
+    bind = op.get_bind()
+    if (
+        bind is not None
+        and getattr(getattr(bind, 'dialect', None), 'name', None) == 'mysql'
+    ):
+        # OceanBase appends index options that MySQL reflection can skip.
+        # Read the catalog directly so retries and downgrades see existing indexes.
+        rows = bind.execute(
+            sa.text(
+                "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS "
+                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table_name"
+            ),
+            {'table_name': table},
+        )
+        return index in set(rows.scalars())
+    return index_exists(table, index)
+
+
+def _upgrade_revoked_sessions() -> None:
+    table = 'revoked_sessions'
+    index = 'ix_revoked_sessions_expires_at'
+    preexisting = table_exists(table)
+    if not preexisting:
+        op.create_table(
+            table,
+            sa.Column('sid', sa.String(length=64), nullable=False),
+            sa.Column('expires_at', gpustack.schemas.common.UTCDateTime(), nullable=False),
+            sa.PrimaryKeyConstraint('sid'),
+        )
+    if not preexisting or not _revoked_sessions_index_exists(table, index):
+        with op.batch_alter_table(table, schema=None) as batch_op:
+            batch_op.create_index(index, ['expires_at'], unique=False)
+
+
+def _downgrade_revoked_sessions() -> None:
+    table = 'revoked_sessions'
+    index = 'ix_revoked_sessions_expires_at'
+    if table_exists(table):
+        if _revoked_sessions_index_exists(table, index):
+            with op.batch_alter_table(table, schema=None) as batch_op:
+                batch_op.drop_index(index)
+        op.drop_table(table)
 
 
 def _postgres_enum_has_label(conn, type_name: str, label: str) -> Optional[bool]:

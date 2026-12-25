@@ -650,12 +650,12 @@ class VLLMOmniResourceFitSelector(CustomBackendResourceFitSelector):
                     else ""
                 )
                 default_msg_list.append(
-                    f"vLLM-Omni requires at least {pct}% of allocatable VRAM per GPU "
+                    f"vLLM-Omni requires at least {pct}% of each GPU's total VRAM to be allocatable "
                     f"(at least {byte_to_gib(min_total)} GiB of total VRAM{scope})."
                 )
             else:
                 default_msg_list.append(
-                    f"vLLM-Omni requires at least {pct}% of allocatable VRAM per GPU."
+                    f"vLLM-Omni requires at least {pct}% of each GPU's total VRAM to be allocatable."
                 )
         if self._has_unmodeled_config:
             default_msg_list.append(

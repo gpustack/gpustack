@@ -92,10 +92,18 @@ class DisconnectLoggingMiddleware:
         await self.app(scope, logged_receive, send)
 
 
-# One budget for the whole drain at shutdown, shared by the wait for an
-# in-flight periodic flush and the final flush after it. It has to fit
-# inside s6's S6_SERVICES_GRACETIME (3s in the container image), or the
-# supervisor kills the process mid-flush and the drain buys nothing.
+# Upper bound on uvicorn draining in-flight HTTP requests before running
+# lifespan teardown. Together with ``_SHUTDOWN_BUDGET_SECONDS`` (1s + 2.5s =
+# 3.5s), the combined shutdown path fits inside the usage-ingest s6-rc
+# service's 5s timeout-kill.
+_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 1
+
+# Drain budget for lifespan teardown only, shared by the wait for an
+# in-flight periodic flush and the final flush after it (not uvicorn's
+# request-draining wait, which is bounded by
+# ``_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS``). The combined 1s + 2.5s = 3.5s
+# shutdown budget fits inside usage-ingest's 5s timeout-kill so s6-supervise
+# does not kill the process mid-flush.
 _SHUTDOWN_BUDGET_SECONDS = 2.5
 
 
@@ -247,6 +255,7 @@ async def serve_usage_ingest(cfg: Config) -> None:
         # handler and come out in the same format as every other line here.
         log_config=None,
         log_level="info",
+        timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
     )
     access_logger = logging.getLogger("uvicorn.access")
     if not any(isinstance(f, FailedRequestAccessFilter) for f in access_logger.filters):
