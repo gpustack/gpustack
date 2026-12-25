@@ -4,6 +4,7 @@ import pytest
 
 from gpustack.utils.command import (
     REDACTED,
+    _bool_flag_on,
     backend_version_in_range,
     build_pypi_packages_install_script,
     is_command_available,
@@ -1002,6 +1003,23 @@ def test_build_pypi_packages_install_script_preserves_caller_overrides_and_disab
     assert "TIMEOUT=600\n" in recorded
     assert "NOCACHE=0\n" in recorded
     assert "ARGS=pip install --system pkg[a] *\n" in recorded
+
+
+@pytest.mark.parametrize(
+    'parameters,argv,expected',
+    [
+        (['--priority'], [], None),
+        ([], ['--priority'], None),
+        (['--priority=false'], ['--enable-priority-scheduling'], True),
+        (
+            ['--enable-priority-scheduling=false'],
+            ['--enable-priority-scheduling'],
+            False,
+        ),
+    ],
+)
+def test_priority_flag_matches_a_string_name_exactly(parameters, argv, expected):
+    assert _bool_flag_on(parameters, argv, 'enable-priority-scheduling') is expected
 
 
 # SGLang's two priority flags are read alike: from the deployment's own
