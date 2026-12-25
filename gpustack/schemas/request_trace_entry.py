@@ -2,7 +2,7 @@
 
 from typing import Optional
 
-from sqlalchemy import BigInteger, Index, String, text
+from sqlalchemy import BigInteger, Index, SmallInteger, String, text
 from sqlalchemy.dialects.mysql import VARCHAR
 from sqlmodel import Field, SQLModel
 
@@ -27,9 +27,9 @@ class RequestTraceEntry(SQLModel, table=True):
         Index(
             "ix_trace_disconnect", "model_id", "scope", "disconnected", *_ORDER
         ).ddl_if(dialect=("mysql", "sqlite")),
-        # Avoid backward time-index scans for selective or empty MySQL filters.
+        # Equality on the HTTP class keeps all matching codes in time order.
         Index(
-            "ix_trace_status", "model_id", "scope", "status_code", "started_ns"
+            "ix_trace_status", "model_id", "scope", "status_class", "started_ns"
         ).ddl_if(dialect="mysql"),
         Index(
             "ix_trace_instance", "model_id", "scope", "instance_id", "started_ns"
@@ -51,6 +51,7 @@ class RequestTraceEntry(SQLModel, table=True):
     observed_by: str = Field(max_length=255)
     path: Optional[str] = Field(default=None, max_length=255)
     status_code: Optional[int] = None
+    status_class: Optional[int] = Field(default=None, sa_type=SmallInteger)
     response_flags: Optional[str] = Field(default=None, max_length=255)
     disconnected: bool
     stream: Optional[bool] = None

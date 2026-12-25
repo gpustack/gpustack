@@ -111,6 +111,7 @@ def _project(
         duration_ns=span.duration,
         request_id=_request_id(row.request_id),
         status_code=row.status_code,
+        status_class=row.status_code // 100 if row.status_code else None,
         response_flags=row.response_flags[:255] if row.response_flags else None,
         disconnected=has_disconnect_flag(row.response_flags),
         observed_by=row.observed_by[:255],
@@ -248,13 +249,18 @@ async def search_index(
     if http_status == "disconnected":
         stmt = stmt.where(Entry.disconnected)
     elif http_status:
-        first_code = _HTTP_CLASSES[http_status] * 100
-        stmt = stmt.where(Entry.status_code.between(first_code, first_code + 99))
+        stmt = stmt.where(Entry.status_class == _HTTP_CLASSES[http_status])
     if identifier:
         matches = [Entry.request_id == identifier]
         if trace_id := _tempo_trace_id(identifier):
             matches.append(Entry.trace_id == trace_id)
         stmt = stmt.where(or_(*matches))
+    if instance_id is None and not identifier and http_status != "disconnected":
+        # A backward scan of the global expiry index can read every newer
+        # entry from other models before reaching an idle model's first page.
+        stmt = stmt.with_hint(
+            Entry, "IGNORE INDEX (ix_trace_expiry)", dialect_name="mysql"
+        )
     stmt = stmt.order_by(*(column.desc() for column in order)).limit(page_size + 1)
     entries = (await session.exec(stmt)).all()
     items = [_record(entry) for entry in entries[:page_size]]

@@ -54,7 +54,7 @@ def test_trace_indexes_follow_page_order(migration, monkeypatch, dialect, expect
 
     prefix = "CREATE INDEX ix_trace_disconnect ON request_trace_entries "
     for sql in ("\n".join(statements), output.getvalue()):
-        for index, key in (("instance", "instance_id"), ("status", "status_code")):
+        for index, key in (("instance", "instance_id"), ("status", "status_class")):
             name = f"ix_trace_{index}"
             if dialect == "mysql":
                 assert (
@@ -63,7 +63,7 @@ def test_trace_indexes_follow_page_order(migration, monkeypatch, dialect, expect
                 )
             else:
                 assert name not in sql
-        assert "status_class" not in sql
+        assert "status_class SMALLINT" in sql
         assert "alternate_id" not in sql
         assert "ix_trace_alternate" not in sql
         assert (

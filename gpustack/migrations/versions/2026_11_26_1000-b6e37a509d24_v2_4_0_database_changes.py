@@ -1293,6 +1293,7 @@ def _create_request_trace_entries() -> None:
             sa.Column('observed_by', sa.String(255), nullable=False),
             sa.Column('path', sa.String(255)),
             sa.Column('status_code', sa.Integer()),
+            sa.Column('status_class', sa.SmallInteger()),
             sa.Column('response_flags', sa.String(255)),
             sa.Column('disconnected', sa.Boolean(), nullable=False),
             sa.Column('stream', sa.Boolean()),
@@ -1310,7 +1311,7 @@ def _create_request_trace_entries() -> None:
     ]
     if dialect == 'mysql':
         indexes.extend([
-            ('ix_trace_status', ['model_id', 'scope', 'status_code', 'started_ns']),
+            ('ix_trace_status', ['model_id', 'scope', 'status_class', 'started_ns']),
             ('ix_trace_instance', ['model_id', 'scope', 'instance_id', 'started_ns']),
         ])
     existing = set()

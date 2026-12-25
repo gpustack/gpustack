@@ -2,7 +2,7 @@ import asyncio
 import base64
 import threading
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -10,6 +10,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
     ExportTraceServiceResponse,
 )
+from sqlalchemy.dialects import mysql, postgresql
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -437,9 +438,40 @@ async def _index_page(session, scope, *, size=10, cursor=None, model=42, **filte
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "filters,ignore_expiry",
+    [
+        ({}, True),
+        ({"http_status": "2xx"}, True),
+        ({"http_status": "5xx"}, True),
+        ({"http_status": "disconnected"}, False),
+        ({"instance_id": 7}, False),
+        ({"instance_id": 7, "http_status": "4xx"}, False),
+        ({"identifier": TRACE_ID}, False),
+    ],
+)
+async def test_plain_and_http_class_pages_ignore_mysql_expiry_index(
+    filters, ignore_expiry
+):
+    session = Mock(spec=AsyncSession)
+    session.exec.return_value = Mock()
+    session.exec.return_value.all.return_value = []
+    await _index_page(session, "platform", **filters)
+
+    stmt = session.exec.await_args.args[0]
+    hint = "IGNORE INDEX (ix_trace_expiry)"
+    for dialect in (mysql.dialect(), postgresql.dialect()):
+        sql = str(stmt.compile(dialect=dialect, compile_kwargs={"literal_binds": True}))
+        assert (hint in sql) == (dialect.name == "mysql" and ignore_expiry)
+        if filters.get("http_status") == "5xx":
+            assert "request_trace_entries.status_class = 5" in sql
+
+
+@pytest.mark.asyncio
 async def test_accepted_entries_deduplicate_and_keep_scope_filters(session):
     rows = trace_search._project_batch(_otlp_batch())
     assert [r["scope"] for r in rows] == ["platform", "router", "engine", "engine"]
+    assert [r["status_class"] for r in rows] == [2, 4, None, None]
     await trace_search._insert_entries(rows[:2])
     await trace_search._insert_entries(rows + rows)
     entry = (await _index_page(session, "platform", http_status="disconnected")).items[
@@ -463,15 +495,22 @@ async def test_accepted_entries_deduplicate_and_keep_scope_filters(session):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["2xx", "3xx", "4xx", "5xx"])
 async def test_instance_and_status_filters_keep_page_boundaries(session, status):
-    row = trace_search._project_batch(_otlp_batch())[0]
+    batch = _otlp_batch()
+    del batch.resource_spans[1:]
+    gateway = batch.resource_spans[0].scope_spans[0].spans[0]
+    attrs = {a.key: a.value for a in gateway.attributes}
+
+    def entry(i, code, instance=8):
+        attrs["http.status_code"].string_value = str(code)
+        (row,) = trace_search._project_batch(batch)
+        return dict(row, trace_id=f"{i:x}", instance_id=instance)
+
     start = int(status[0]) * 100
-    codes = [None, 0, start - 1, start, start + 99, start + 100]
+    codes = [0, start - 1, start, start + 99]
+    if start < 500:
+        codes.append(start + 100)
     await trace_search._insert_entries(
-        [
-            dict(row, trace_id=f"{i:x}", instance_id=8, status_code=code)
-            for i, code in enumerate(codes, 1)
-        ]
-        + [dict(row, trace_id="a", instance_id=9, status_code=start)]
+        [entry(i, code) for i, code in enumerate(codes, 1)] + [entry(10, start, 9)]
     )
     filters = dict(size=1, instance_id=8, http_status=status)
     first = await _index_page(session, "platform", **filters)
@@ -764,7 +803,7 @@ def test_project_normalizes_attributes_without_truncating_ids():
     attrs["rid"].string_value = "x" * 255
     platform, router, prefill, decode = trace_search._project_batch(batch)
     assert platform["request_id"] is None
-    assert platform["status_code"] == 0
+    assert platform["status_code"] == 0 and platform["status_class"] is None
     assert len(platform["response_flags"]) <= 255 and platform["disconnected"]
     assert len(prefill["observed_by"]) == 255
     assert prefill["request_id"] == "x" * 255
