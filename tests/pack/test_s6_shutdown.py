@@ -141,13 +141,20 @@ def test_every_s6_longrun_defines_bounded_timeout_kill():
     assert (
         _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS + _SHUTDOWN_BUDGET_SECONDS
     ) * 1000 < usage_ingest_kill
-    # Sequential teardown chain: supercronic -> gateway -> (usage-ingest || gpustack-stop)
-    # -> postgres plus final S6_KILL_GRACETIME must fit inside the documented 60s stop grace.
+    # Sequential teardown chain fits inside the documented 60s stop grace for
+    # both bundled PostgreSQL and external PostgreSQL deployments.
     assert (
         supercronic_kill
         + gateway_kill
         + max(usage_ingest_kill, gpustack_stop_down)
         + postgres_kill
+        + S6_KILL_GRACETIME_MS
+        < DOCUMENTED_DOCKER_STOP_GRACE_MS
+    )
+    assert (
+        supercronic_kill
+        + gateway_kill
+        + max(usage_ingest_kill, gpustack_stop_down)
         + S6_KILL_GRACETIME_MS
         < DOCUMENTED_DOCKER_STOP_GRACE_MS
     )
@@ -293,6 +300,26 @@ def test_run_gateway_with_drain_drains_then_forwards_term_and_waits(
         "pilot:term",
         "pilot:exit",
     ]
+
+
+@_UNIX_ONLY
+def test_run_gateway_with_drain_preserves_first_wait_exit_127(tmp_path):
+    """A genuine exit code 127 on the initial wait (e.g. missing binary) must
+    still be returned to s6-supervise rather than suppressed."""
+    env = {**os.environ, "GPUSTACK_RUN_DIR": str(tmp_path / "run")}
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{BASE_SH}" && runGatewayWithDrain 15000 '
+            f'"{tmp_path / "nonexistent-pilot-agent"}"',
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 127
 
 
 @_UNIX_ONLY

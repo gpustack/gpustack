@@ -91,7 +91,14 @@ def create_app(cfg: Config) -> FastAPI:
                     ) as tracer,
                 ):
                     app.state.inference_tracer = tracer
-                    yield
+                    try:
+                        yield
+                    finally:
+                        drain_gateway_metrics = getattr(
+                            app.state, "drain_gateway_metrics", None
+                        )
+                        if drain_gateway_metrics is not None:
+                            await drain_gateway_metrics()
             finally:
                 # Joined, not just cancelled: unsubscribing from the event
                 # bus happens in the watcher's own cleanup, and a subscriber
@@ -101,9 +108,6 @@ def create_app(cfg: Config) -> FastAPI:
                     await tunnel_release
         finally:
             app.state.inference_tracer = None
-            drain_gateway_metrics = getattr(app.state, "drain_gateway_metrics", None)
-            if drain_gateway_metrics is not None:
-                await drain_gateway_metrics()
             if tempo_client is not None:
                 await tempo_client.close()
             await app.state.http_client.close()

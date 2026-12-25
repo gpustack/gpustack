@@ -1277,22 +1277,34 @@ def test_gpustack_stop_dependencies_order_between_gateway_and_postgres(
 
 
 @pytest.mark.parametrize(
-    ("database_url", "expected"),
+    ("database_url", "server_url", "expect_stop", "expect_postgres"),
     [
-        (None, True),
-        ("postgresql://user:pass@database.example/db", False),
+        (None, None, True, True),
+        ("postgresql://user:pass@database.example/db", None, True, False),
+        (None, "http://server:80", False, False),
     ],
 )
-def test_gpustack_stop_enabled_only_with_bundled_postgres(
-    tmp_path, database_url, expected
+def test_gpustack_stop_enabled_for_all_server_roles_only(
+    tmp_path, database_url, server_url, expect_stop, expect_postgres
 ):
     cfg = Config(
         data_dir=str(tmp_path / "data"),
         database_url=database_url,
+        server_url=server_url,
+        token="test-token" if server_url else None,
+        gateway_mode="disabled" if server_url else "embedded",
         disable_builtin_observability=True,
     )
     services = prerun.determine_enabled_services(cfg)
-    assert ("gpustack-stop" in services) is expected
+    assert ("gpustack-stop" in services) is expect_stop
+    assert ("postgres" in services) is expect_postgres
+
+    s6_base = tmp_path / "s6-rc.d"
+    prerun.prepare_s6_overlay(services, [], s6_base)
+    pg_marker = s6_base / "gpustack-stop" / "dependencies.d" / "postgres"
+    gw_marker = s6_base / "gateway" / "dependencies.d" / "gpustack-stop"
+    assert pg_marker.exists() is (expect_stop and expect_postgres)
+    assert gw_marker.exists() is (expect_stop and "gateway" in services)
 
 
 @pytest.mark.parametrize("disable_tracing", [False, True])

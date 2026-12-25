@@ -2,7 +2,6 @@ import asyncio
 import logging
 import signal
 import socket
-from unittest.mock import AsyncMock
 
 import aiohttp
 from fastapi import FastAPI
@@ -108,20 +107,39 @@ async def test_drain_gateway_metrics_flusher_bounds_wedged_flush(monkeypatch, ca
 
 
 @pytest.mark.asyncio
-async def test_app_lifespan_drains_gateway_metrics_on_shutdown(config, monkeypatch):
-    """Exiting FastAPI lifespan must invoke the registered metrics drain hook."""
+async def test_app_lifespan_drains_gateway_metrics_before_tracing_teardown(
+    config, monkeypatch
+):
+    """Exiting FastAPI lifespan must drain buffered gateway metrics before
+    inference_tracing teardown so slow/unreachable OTLP export cannot starve
+    the database flush budget."""
+    from contextlib import asynccontextmanager
+
     monkeypatch.delenv("GPUSTACK_RUN_DIR", raising=False)
     monkeypatch.setattr(server_app.ui, "register", lambda app: None)
     monkeypatch.setattr(server_app, "patch_docs", lambda *args: None)
+    events = []
+
+    @asynccontextmanager
+    async def _fake_tracing(*_args, **_kwargs):
+        try:
+            yield None
+        finally:
+            events.append("tracing_exit")
+
+    monkeypatch.setattr(server_app, "inference_tracing", _fake_tracing)
     cfg = config.model_copy(update={"disable_tracing": True})
     app = create_app(cfg)
-    drain = AsyncMock()
-    app.state.drain_gateway_metrics = drain
+
+    async def _drain():
+        events.append("drain_gateway_metrics")
+
+    app.state.drain_gateway_metrics = _drain
 
     async with app.router.lifespan_context(app):
-        drain.assert_not_awaited()
+        assert events == []
 
-    drain.assert_awaited_once()
+    assert events == ["drain_gateway_metrics", "tracing_exit"]
 
 
 @pytest.mark.asyncio
@@ -450,10 +468,15 @@ def test_create_managed_uvicorn_server_disables_capture_signals(monkeypatch):
     """create_managed_uvicorn_server leaves signal handling exclusively to
     add_signal_handlers_in_loop so uvicorn never overrides or re-raises SIGTERM,
     without rewriting custom uvicorn.Server subclasses."""
+    from gpustack.exporter import exporter as exporter_module
     from gpustack.worker import worker as worker_module
 
     assert (
         worker_module.create_managed_uvicorn_server
+        is process_utils.create_managed_uvicorn_server
+    )
+    assert (
+        exporter_module.create_managed_uvicorn_server
         is process_utils.create_managed_uvicorn_server
     )
     srv = process_utils.create_managed_uvicorn_server(uvicorn.Config(FastAPI()))
@@ -467,3 +490,181 @@ def test_create_managed_uvicorn_server_disables_capture_signals(monkeypatch):
     custom = process_utils.create_managed_uvicorn_server(uvicorn.Config(FastAPI()))
     assert isinstance(custom, _CustomServer)
     assert custom.capture_signals != process_utils._noop_capture_signals
+
+
+@pytest.mark.asyncio
+async def test_server_and_metric_exporter_share_loop_without_spurious_second_signal(
+    config, monkeypatch, tmp_path
+):
+    """Running MetricExporter in the Server's main-thread event loop alongside
+    add_signal_handlers_in_loop must not install a competing uvicorn signal
+    handler or re-raise SIGTERM while an in-flight request drains and flushes."""
+    from contextlib import asynccontextmanager
+    from gpustack.exporter import exporter as exporter_module
+
+    monkeypatch.setenv("GPUSTACK_RUN_DIR", str(tmp_path / "run"))
+    request_entered = asyncio.Event()
+    release_request = asyncio.Event()
+    flushed = []
+    exit_codes = []
+    child_term = []
+
+    async def _fake_flush():
+        async with mc.gateway_buffers_lock:
+            flushed.extend(mc.gateway_details_buffer)
+            mc.gateway_details_buffer.clear()
+
+    monkeypatch.setattr(mc, "flush_gateway_metrics", _fake_flush)
+    monkeypatch.setattr(mc, "FLUSH_INTERVAL_SECONDS", 60.0)
+    monkeypatch.setattr(
+        process_utils,
+        "handle_termination_signal",
+        lambda sig=None: pytest.fail(f"spurious force-exit on signal {sig}"),
+    )
+    monkeypatch.setattr(
+        process_utils,
+        "terminate_child_processes",
+        lambda pid: child_term.append(pid),
+    )
+    monkeypatch.setattr(
+        process_utils.os,
+        "_exit",
+        lambda code: exit_codes.append(code),
+    )
+    monkeypatch.setattr(exporter_module.REGISTRY, "register", lambda _c: None)
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    api_port = _free_port()
+    metrics_port = _free_port()
+    server = Server(
+        config=config.model_copy(update={"metrics_port": metrics_port}),
+        worker_process=None,
+    )
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            await server._drain_gateway_metrics()
+
+    app = FastAPI(lifespan=_lifespan)
+
+    @app.post("/v1/chat/completions")
+    async def _slow_chat():
+        request_entered.set()
+        await release_request.wait()
+        await mc.accumulate_gateway_metrics(
+            [mc.ModelUsageMetrics(model="lab-qwen", request_id="exporter-sigterm-1")]
+        )
+        return JSONResponse({"ok": True})
+
+    uv_config = uvicorn.Config(
+        app,
+        host="127.0.0.1",
+        port=api_port,
+        access_log=False,
+        log_level="error",
+        timeout_graceful_shutdown=2,
+    )
+    uv_server = process_utils.create_managed_uvicorn_server(uv_config)
+    server._uvicorn_server = uv_server
+    server._gateway_metrics_stop = asyncio.Event()
+    server._gateway_metrics_flusher_task = asyncio.create_task(
+        mc.flush_gateway_metrics_to_db(server._gateway_metrics_stop)
+    )
+    server._uvicorn_serve_task = asyncio.create_task(uv_server.serve())
+    exporter = exporter_module.MetricExporter(cfg=server._config)
+    exporter_task = asyncio.create_task(exporter.start())
+
+    loop = asyncio.get_running_loop()
+    real_all_tasks = asyncio.all_tasks
+    test_task = asyncio.current_task()
+    monkeypatch.setattr(
+        asyncio,
+        "all_tasks",
+        lambda _loop=None: [t for t in real_all_tasks(_loop) if t is not test_task],
+    )
+    original_set = process_utils.threading_stop_event.is_set()
+    original_sigterm = signal.getsignal(signal.SIGTERM)
+    original_sigint = signal.getsignal(signal.SIGINT)
+    try:
+        for _ in range(100):
+            if uv_server.started:
+                break
+            await asyncio.sleep(0.02)
+        assert uv_server.started
+        # Wait until MetricExporter is serving on its port so its uvicorn
+        # server is actively inside capture_signals().
+        async with aiohttp.ClientSession() as probe_session:
+            for _ in range(100):
+                try:
+                    async with probe_session.get(
+                        f"http://127.0.0.1:{metrics_port}/metrics"
+                    ) as r:
+                        if r.status == 200:
+                            break
+                except aiohttp.ClientError:
+                    await asyncio.sleep(0.02)
+
+        process_utils.add_signal_handlers_in_loop(
+            on_shutdown=server._graceful_shutdown,
+            graceful_exit=True,
+            gather_timeout=1.0,
+        )
+
+        async with aiohttp.ClientSession() as session:
+            req_task = asyncio.create_task(
+                session.post(f"http://127.0.0.1:{api_port}/v1/chat/completions")
+            )
+            await asyncio.wait_for(request_entered.wait(), timeout=2.0)
+
+            # Deliver a real SIGTERM to this process while both API server
+            # and MetricExporter are serving on the same event loop.
+            import os as _os
+
+            _os.kill(_os.getpid(), signal.SIGTERM)
+            await asyncio.sleep(0.05)
+            assert exit_codes == []
+            assert flushed == []
+
+            release_request.set()
+            resp = await asyncio.wait_for(req_task, timeout=2.0)
+            assert resp.status == 200
+            await resp.release()
+
+            # Wait for the signal-triggered shutdown_event_loop task to finish.
+            for _ in range(100):
+                if exit_codes:
+                    break
+                await asyncio.sleep(0.02)
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+        loop.remove_signal_handler(signal.SIGINT)
+        signal.signal(signal.SIGTERM, original_sigterm)
+        signal.signal(signal.SIGINT, original_sigint)
+        for task in (
+            exporter_task,
+            server._uvicorn_serve_task,
+            server._gateway_metrics_flusher_task,
+        ):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(
+            exporter_task,
+            server._uvicorn_serve_task,
+            server._gateway_metrics_flusher_task,
+            return_exceptions=True,
+        )
+        async with mc.gateway_buffers_lock:
+            mc.gateway_details_buffer.clear()
+        if not original_set:
+            process_utils.threading_stop_event.clear()
+
+    assert [m.request_id for m in flushed] == ["exporter-sigterm-1"]
+    assert len(child_term) == 1
+    assert exit_codes == [0]

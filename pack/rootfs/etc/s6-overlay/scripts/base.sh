@@ -89,13 +89,20 @@ function runGatewayWithDrain() {
     fi
 
     local exit_status=0
+    local wait_status=0
+    local first_wait=1
     # `wait` returns >128 when interrupted by a trapped signal; retry whenever
     # the trap ran so we collect pilot-agent's actual exit status even if it
-    # exited before `wait` returned.
+    # exited before `wait` returned. Ignore 127 on retries so a post-wait
+    # signal race cannot overwrite an already-collected exit status.
     while true; do
         signaled=0
-        wait "$child_pid" && exit_status=0 || exit_status=$?
-        if [ "$signaled" -eq 0 ] || [ "$exit_status" -le 128 ]; then
+        wait "$child_pid" && wait_status=0 || wait_status=$?
+        if [ "$first_wait" -eq 1 ] || [ "$wait_status" -ne 127 ]; then
+            exit_status=$wait_status
+        fi
+        first_wait=0
+        if [ "$signaled" -eq 0 ] || [ "$wait_status" -le 128 ]; then
             break
         fi
     done

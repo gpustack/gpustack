@@ -409,12 +409,14 @@ def determine_enabled_services(
     cfg: Config, logs_active: bool = False, tempo_active: bool = False
 ) -> List[str]:
     services = []
-    # embedded database
-    if cfg.database_url is None and cfg.server_role() in [
+    is_server = cfg.server_role() in [
         Config.ServerRole.SERVER,
         Config.ServerRole.BOTH,
-    ]:
+    ]
+    # embedded database
+    if cfg.database_url is None and is_server:
         services.extend(postgres_services.all_services())
+    if is_server:
         services.extend(gpustack_stop_services.all_services())
 
     # gateway services
@@ -545,11 +547,12 @@ def set_gateway_usage_ingest_dependency(
 
 
 def set_gpustack_stop_dependencies(s6_base_path: Path, enabled_services: List[str]):
-    """Order gpustack-stop between gateway and the bundled PostgreSQL.
+    """Order gpustack-stop after gateway and before bundled PostgreSQL.
 
     In s6-rc teardown, gpustack-stop stops the gpustack start CMD process after
-    gateway drains (in parallel with usage-ingest) and before PostgreSQL stops,
-    so in-process usage buffers can flush cleanly to the bundled database.
+    gateway drains (in parallel with usage-ingest) and before bundled
+    PostgreSQL stops when enabled, so in-process usage buffers flush cleanly
+    against both bundled and external databases.
     """
     enabled = set(enabled_services)
     postgres_marker = s6_base_path / "gpustack-stop" / "dependencies.d" / "postgres"
