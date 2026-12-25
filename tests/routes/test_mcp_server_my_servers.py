@@ -485,6 +485,59 @@ async def test_a_disabled_server_is_hidden_from_members_but_not_managers(
 
 
 @pytest.mark.asyncio
+async def test_the_member_projection_hides_the_endpoint_and_policy(
+    app, session, monkeypatch
+):
+    """A member can call the server, not manage it: the consumption view
+    carries no upstream address, policy or credential block."""
+    server = _server("member-view", AccessPolicyEnum.AUTHED)
+    server.auth = {"type": "bearer", "token": "stored-secret"}
+    server.upstream_path = "/mcp"
+    server = await _add(session, server)
+
+    @asynccontextmanager
+    async def _fake_async_session():
+        yield session
+
+    monkeypatch.setattr(mcp_servers, "async_session", _fake_async_session)
+
+    async with _client(app, session, _member_ctx()) as client:
+        listing = await client.get("/my-mcp-servers")
+        detail = await client.get(f"/my-mcp-servers/{server.id}")
+
+    assert listing.status_code == detail.status_code == 200
+    item = listing.json()["items"][0]
+    assert detail.json() == item
+    assert set(item) <= {
+        "id",
+        "slug",
+        "name",
+        "display_name",
+        "description",
+        "path",
+        "enabled",
+        "hub_enabled",
+        "state",
+        "state_message",
+        "last_checked_at",
+        "created_at",
+    }
+    for field in ("endpoint_url", "upstream_path", "access_policy", "auth"):
+        assert field not in item
+    assert item["path"] == "/mcp/org-a/member-view"
+
+    async with _client(app, session, _owner_ctx()) as client:
+        management = await client.get(f"/mcp-servers/{server.id}")
+
+    assert management.status_code == 200
+    body = management.json()
+    assert body["endpoint_url"] == "https://mcp.example.com/mcp"
+    assert body["upstream_path"] == "/mcp"
+    assert body["access_policy"] == "authed"
+    assert body["auth"] == {"type": "bearer", "token": "********"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "ctx_factory,status",
     [

@@ -43,6 +43,8 @@ from gpustack.schemas.mcp_servers import (
     McpServer,
     McpServerCreate,
     McpServerListParams,
+    McpServerMember,
+    McpServerMembers,
     McpServerPrincipalLink,
     McpServerPublic,
     McpToolCallRequest,
@@ -130,6 +132,29 @@ def _has_masked_secret(auth: Optional[McpServerAuth]) -> bool:
     if SECRET_MASK in (auth.token, auth.password):
         return True
     return bool(auth.headers) and SECRET_MASK in auth.headers.values()
+
+
+def _to_member(server: McpServer, owner_names: Dict[int, str]) -> McpServerMember:
+    """Project a server for a caller who may use it, not manage it.
+
+    The endpoint, transport, policy and credential block are management
+    facts; a consumer needs the public path and the operational state.
+    """
+    owner_name = owner_names.get(server.owner_principal_id, "default")
+    return McpServerMember(
+        id=server.id,
+        slug=server.slug,
+        name=server.name,
+        display_name=server.display_name,
+        description=server.description,
+        path="/mcp" if server.builtin else f"/mcp/{owner_name}/{server.slug}",
+        enabled=server.enabled,
+        hub_enabled=server.hub_enabled,
+        state=server.state,
+        state_message=server.state_message,
+        last_checked_at=server.last_checked_at,
+        created_at=server.created_at,
+    )
 
 
 async def _mcp_server_public_event(event: Event) -> None:
@@ -267,7 +292,7 @@ async def _paginated_my_mcp_servers(
 
 
 @my_mcp_servers_router.get(
-    "", response_model=McpServersPublic, response_model_exclude_none=True
+    "", response_model=McpServerMembers, response_model_exclude_none=True
 )
 async def get_my_mcp_servers(
     ctx: TenantContextDep,
@@ -288,13 +313,13 @@ async def get_my_mcp_servers(
         owner_names = await _owner_names(
             session, {s.owner_principal_id for s in result.items}
         )
-        items = [_to_public(s, owner_names) for s in result.items]
-    return McpServersPublic(pagination=result.pagination, items=items)
+        items = [_to_member(s, owner_names) for s in result.items]
+    return McpServerMembers(pagination=result.pagination, items=items)
 
 
 @my_mcp_servers_router.get(
     "/{id}",
-    response_model=McpServerPublic,
+    response_model=McpServerMember,
     response_model_exclude_none=True,
 )
 async def get_my_mcp_server(session: SessionDep, ctx: TenantContextDep, id: int):
@@ -305,7 +330,7 @@ async def get_my_mcp_server(session: SessionDep, ctx: TenantContextDep, id: int)
     if server is None:
         raise NotFoundException(message=f"MCP server {id} not found")
     owner_names = await _owner_names(session, {server.owner_principal_id})
-    return _to_public(server, owner_names)
+    return _to_member(server, owner_names)
 
 
 @router.post(

@@ -462,6 +462,48 @@ async def test_consumption_catalog_applies_the_layered_rule(app, session):
 
 
 @pytest.mark.asyncio
+async def test_the_member_tool_projection_hides_the_policy(app, session):
+    """The consumption catalog says what a tool is, not how it is governed:
+    no policy override, no effective policy inherited from the provider."""
+    server = await _add(session, _server("authed", AccessPolicyEnum.AUTHED))
+    await _add(
+        session,
+        _tool(
+            server.id,
+            "visible",
+            access_policy=AccessPolicyEnum.AUTHED,
+        ),
+    )
+
+    async with _client(app, session, _member_ctx()) as c:
+        item = (await c.get("/my-mcp-tools")).json()["items"][0]
+
+    assert set(item) <= {
+        "id",
+        "mcp_server_id",
+        "name",
+        "display_name",
+        "description",
+        "input_schema",
+        "annotations",
+        "enabled",
+        "server_slug",
+        "server_name",
+        "last_seen_at",
+        "created_at",
+    }
+    for field in ("access_policy", "effective_access_policy", "endpoint_url", "auth"):
+        assert field not in item
+    assert item["server_slug"] == "authed"
+
+    async with _client(app, session, _owner_ctx()) as c:
+        managed = (await c.get("/mcp-tools")).json()["items"][0]
+
+    assert managed["access_policy"] == "authed"
+    assert managed["effective_access_policy"] == "authed"
+
+
+@pytest.mark.asyncio
 async def test_patch_governs_and_null_policy_inherits(app, session):
     server = await _add(session, _server("srv"))
     tool = await _add(session, _tool(server.id, "t", enabled=False))

@@ -32,6 +32,8 @@ from gpustack.schemas.mcp_servers import (
     McpToolAccessList,
     McpToolAccessUpdate,
     McpToolListParams,
+    McpToolMember,
+    McpToolMembers,
     McpToolPublic,
     McpToolsPublic,
     McpToolUpdate,
@@ -44,6 +46,7 @@ from gpustack.server.mcp_tool_service import (
     management_tool_conditions,
     queue_server_gateway_refresh,
     replace_tool_principals,
+    tool_member,
     tool_public,
 )
 
@@ -75,6 +78,17 @@ def _project_tools(
         server = servers.get(tool.mcp_server_id)
         if server is not None:
             items.append(tool_public(tool, server))
+    return items
+
+
+def _project_member_tools(
+    tools: List[McpTool], servers: Dict[int, McpServer]
+) -> List[McpToolMember]:
+    items: List[McpToolMember] = []
+    for tool in tools:
+        server = servers.get(tool.mcp_server_id)
+        if server is not None:
+            items.append(tool_member(tool, server))
     return items
 
 
@@ -229,7 +243,7 @@ async def update_mcp_tool_access(
 
 
 @my_mcp_tools_router.get(
-    "", response_model=McpToolsPublic, response_model_exclude_none=True
+    "", response_model=McpToolMembers, response_model_exclude_none=True
 )
 async def get_my_mcp_tools(
     session: SessionDep,
@@ -254,5 +268,5 @@ async def get_my_mcp_tools(
         extra_conditions=conditions,
     )
     servers = await _servers_map(session, result.items)
-    items = _project_tools(result.items, servers)
-    return McpToolsPublic(pagination=result.pagination, items=items)
+    items = _project_member_tools(result.items, servers)
+    return McpToolMembers(pagination=result.pagination, items=items)

@@ -23,6 +23,7 @@ from gpustack.schemas.mcp_servers import (
     McpServerStateEnum,
     McpTool,
     McpToolInfo,
+    McpToolMember,
     McpToolPrincipalLink,
     McpToolPublic,
     McpToolSyncResult,
@@ -64,6 +65,24 @@ def tool_public(tool: McpTool, server: McpServer) -> McpToolPublic:
     data["server_name"] = server.name
     data["effective_access_policy"] = effective_tool_policy(tool, server)
     return McpToolPublic.model_validate(data)
+
+
+def tool_member(tool: McpTool, server: McpServer) -> McpToolMember:
+    """Project a tool for a consumer: what it is, not how it is governed."""
+    return McpToolMember(
+        id=tool.id,
+        mcp_server_id=tool.mcp_server_id,
+        name=tool.name,
+        display_name=tool.display_name,
+        description=tool.description,
+        input_schema=tool.input_schema,
+        annotations=tool.annotations,
+        enabled=tool.enabled,
+        server_slug=server.slug,
+        server_name=server.name,
+        last_seen_at=tool.last_seen_at,
+        created_at=tool.created_at,
+    )
 
 
 async def tool_allowed_for_user(

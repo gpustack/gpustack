@@ -363,6 +363,31 @@ class McpServerPublic(McpServerBase, PublicFields):
 McpServersPublic = PaginatedList[McpServerPublic]
 
 
+class McpServerMember(SQLModel):
+    """The consumption view of an MCP server.
+
+    Deliberately narrower than :class:`McpServerPublic`: a member may call a
+    server but has no business reading its upstream address or governance
+    policy, so neither travels on this projection.
+    """
+
+    id: int
+    slug: str
+    name: str
+    display_name: Optional[str] = None
+    description: Optional[str] = None
+    path: Optional[str] = None
+    enabled: bool = True
+    hub_enabled: bool = False
+    state: McpServerStateEnum = McpServerStateEnum.PENDING
+    state_message: Optional[str] = None
+    last_checked_at: Optional[datetime] = None
+    created_at: datetime
+
+
+McpServerMembers = PaginatedList[McpServerMember]
+
+
 class McpServerListParams(ListParams):
     sortable_fields: ClassVar[List[str]] = [
         "id",
@@ -674,6 +699,30 @@ class McpToolPublic(McpToolBase, PublicFields):
 
 
 McpToolsPublic = PaginatedList[McpToolPublic]
+
+
+class McpToolMember(SQLModel):
+    """The consumption view of an MCP tool.
+
+    A tool carries no endpoint of its own, but its effective policy is the
+    provider's, so the policy fields stay on the management projection.
+    """
+
+    id: int
+    mcp_server_id: int
+    name: str
+    display_name: Optional[str] = None
+    description: Optional[str] = None
+    input_schema: Optional[Dict[str, Any]] = None
+    annotations: Optional[Dict[str, Any]] = None
+    enabled: bool = False
+    server_slug: Optional[str] = None
+    server_name: Optional[str] = None
+    last_seen_at: Optional[datetime] = None
+    created_at: datetime
+
+
+McpToolMembers = PaginatedList[McpToolMember]
 
 
 class McpToolListParams(ListParams):
