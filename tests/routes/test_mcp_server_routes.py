@@ -7,6 +7,7 @@ carries the bound parameters, and the auth block is one of them. Every failure
 """
 
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -19,6 +20,7 @@ from gpustack.api.exceptions import (
     AlreadyExistsException,
     ForbiddenException,
     InternalServerErrorException,
+    InvalidException,
     register_handlers,
 )
 from gpustack.api.tenant import TenantContext, get_tenant_context
@@ -34,6 +36,7 @@ from gpustack.schemas.mcp_servers import (
     McpPrincipalRef,
     McpServer,
     McpServerCreate,
+    McpServerStateEnum,
     McpServerUpdate,
 )
 from gpustack.schemas.model_routes import AccessPolicyEnum
@@ -142,6 +145,100 @@ async def test_an_update_failure_hides_the_database_error(monkeypatch):
 
     assert "upstream-secret" not in raised.value.message
     assert raised.value.message == "Failed to update MCP server 7"
+
+
+def _server_with_stored_token() -> McpServer:
+    return McpServer(
+        id=7,
+        slug="docs",
+        name="docs",
+        endpoint_url="https://old.example.com/mcp",
+        owner_principal_id=1,
+        auth={"type": "bearer", "token": "stored-secret"},
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        updated_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+    )
+
+
+async def _update_server(monkeypatch, **input_kwargs):
+    server = _server_with_stored_token()
+    update = AsyncMock()
+    monkeypatch.setattr(McpServer, "update", update)
+    monkeypatch.setattr(
+        "gpustack.routes.mcp_servers._visible_server", AsyncMock(return_value=server)
+    )
+    monkeypatch.setattr(
+        "gpustack.routes.mcp_servers._owner_names",
+        AsyncMock(return_value={1: "org-a"}),
+    )
+    result = await update_mcp_server(
+        session=_FakeSession(),
+        ctx=_ctx(),
+        id=7,
+        input=McpServerUpdate(**input_kwargs),
+        request=None,
+    )
+    return server, update, result
+
+
+@pytest.mark.asyncio
+async def test_a_new_endpoint_refuses_a_masked_credential(monkeypatch):
+    """A stored secret must not travel to a new address. The mask means
+    "unchanged" only while the host is unchanged."""
+    with pytest.raises(InvalidException) as raised:
+        await _update_server(
+            monkeypatch,
+            name="docs",
+            endpoint_url="https://new.example.com/mcp",
+            auth={"type": "bearer", "token": "********"},
+        )
+
+    assert "re-entering the upstream credentials" in raised.value.message
+    assert raised.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_a_new_endpoint_requires_an_auth_block(monkeypatch):
+    """Omitting auth is not "keep the old one" when the address changes."""
+    with pytest.raises(InvalidException) as raised:
+        await _update_server(
+            monkeypatch,
+            name="docs",
+            endpoint_url="https://new.example.com/mcp",
+        )
+
+    assert "re-entering the upstream credentials" in raised.value.message
+
+
+@pytest.mark.asyncio
+async def test_a_new_endpoint_accepts_a_reentered_credential(monkeypatch):
+    _, update, _ = await _update_server(
+        monkeypatch,
+        name="docs",
+        endpoint_url="https://new.example.com/mcp",
+        auth={"type": "bearer", "token": "new-secret"},
+    )
+
+    update.assert_awaited_once()
+    source = update.await_args.kwargs["source"]
+    assert source["auth"]["token"] == "new-secret"
+    assert source["state"] == McpServerStateEnum.PENDING
+
+
+@pytest.mark.asyncio
+async def test_the_same_endpoint_keeps_a_masked_credential(monkeypatch):
+    """With the host unchanged the mask still means "keep the stored one"."""
+    _, update, _ = await _update_server(
+        monkeypatch,
+        name="docs-renamed",
+        endpoint_url="https://old.example.com/mcp",
+        auth={"type": "bearer", "token": "********"},
+    )
+
+    update.assert_awaited_once()
+    source = update.await_args.kwargs["source"]
+    assert source["name"] == "docs-renamed"
+    assert source["auth"]["token"] == "stored-secret"
 
 
 @pytest.mark.asyncio

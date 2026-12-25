@@ -16,6 +16,7 @@ from gpustack.api.exceptions import (
     BadRequestException,
     HTTPException,
     InternalServerErrorException,
+    InvalidException,
     NotFoundException,
 )
 from gpustack.api.management_audit import ManagementAudit
@@ -30,6 +31,7 @@ from gpustack.api.tenant import (
 from gpustack.config.config import get_global_config
 from gpustack.schemas.common import PaginatedList
 from gpustack.schemas.mcp_servers import (
+    SECRET_MASK,
     McpAuthorizationList,
     McpAuthorizationUpdate,
     McpClientConfig,
@@ -37,6 +39,7 @@ from gpustack.schemas.mcp_servers import (
     McpProbeRequest,
     McpProbeResult,
     McpPrincipalRef,
+    McpServerAuth,
     McpServer,
     McpServerCreate,
     McpServerListParams,
@@ -113,6 +116,20 @@ def _to_public(server: McpServer, owner_names: Dict[int, str]) -> McpServerPubli
     # server is addressed by owner and slug.
     data["path"] = "/mcp" if server.builtin else f"/mcp/{owner_name}/{server.slug}"
     return McpServerPublic.model_validate(data)
+
+
+def _has_masked_secret(auth: Optional[McpServerAuth]) -> bool:
+    """Whether the request's auth block carries the update placeholder.
+
+    ``merge_mcp_server_auth`` resolves ``********`` against the stored value,
+    so the request has to be inspected before the merge: afterwards a masked
+    secret is indistinguishable from a re-entered one.
+    """
+    if auth is None:
+        return False
+    if SECRET_MASK in (auth.token, auth.password):
+        return True
+    return bool(auth.headers) and SECRET_MASK in auth.headers.values()
 
 
 async def _mcp_server_public_event(event: Event) -> None:
@@ -537,6 +554,25 @@ async def update_mcp_server(
         _assert_not_builtin(server)
         audit.bind_owner(server)
         data = input.model_dump(exclude_unset=True, exclude={"auth"})
+        # A new address may be a different operator's server, so a stored
+        # credential must never silently travel to it: the caller re-enters
+        # the auth block in full. The same host keeps the old meaning of the
+        # mask.
+        stored_endpoint = getattr(server, "endpoint_url", None)
+        endpoint_changed = (
+            "endpoint_url" in input.model_fields_set
+            and stored_endpoint is not None
+            and input.endpoint_url != stored_endpoint
+        )
+        if endpoint_changed and (
+            "auth" not in input.model_fields_set or _has_masked_secret(input.auth)
+        ):
+            raise InvalidException(
+                message=(
+                    "Changing endpoint_url requires re-entering the upstream "
+                    "credentials; a masked secret cannot be reused at a new address"
+                )
+            )
         # slug is deliberately absent from the update model: it is the public
         # path, so changing it would break every client that already points
         # at the server. Renaming means delete and recreate.
