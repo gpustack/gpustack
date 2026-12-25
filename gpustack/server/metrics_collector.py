@@ -109,6 +109,7 @@ class _LogThrottle:
 _BATCH_DUPLICATE_REPORT_THROTTLE = _LogThrottle(60.0)
 _BUFFER_DUPLICATE_REPORT_THROTTLE = _LogThrottle(60.0)
 _DETAILS_OVERFLOW_THROTTLE = _LogThrottle(60.0)
+_MOJIBAKE_TAG_THROTTLE = _LogThrottle(60.0)
 
 
 # Maximum UnixMilli representable across all IANA timezone offsets (UTC-12 to
@@ -309,17 +310,23 @@ def _bounded_tags(tags: Optional[Dict[str, Any]]) -> Optional[Dict[str, str]]:
         # the column is text, so the value is taken in its printed form.
         value = None if raw is None else str(raw)
         if value is not None and "\ufffd" in value:
-            # A non-ASCII header value whose latin-1 bytes were decoded
-            # as UTF-8 upstream arrives with U+FFFD where the original
-            # characters were; they are unrecoverable here. Storing the
-            # corrupted value would list a tag no filter can match, so
-            # drop it (the row itself is kept) instead of mojibake.
-            logger.warning(
-                "Gateway usage report carried tag %r with U+FFFD "
-                "replacement characters (non-ASCII header value decoded "
-                "as UTF-8 upstream); storing it as absent.",
-                key,
-            )
+            # Defensive guard for older gateway plugins: U+FFFD is
+            # introduced when the plugin JSON-encodes header bytes that
+            # are not valid UTF-8 (or is sent literally in valid UTF-8),
+            # and the original characters are unrecoverable here. The
+            # corrupted value can still match meta/wildcard filters, but
+            # never the value the caller actually sent, so it is stored
+            # as absent (the row itself is kept). The source fix belongs
+            # in the gateway plugin's header encoding.
+            if (count := _MOJIBAKE_TAG_THROTTLE.hit()) is not None:
+                logger.warning(
+                    "Gateway usage report carried a tag with U+FFFD "
+                    "replacement characters %d time(s) in the last ~%ds "
+                    "(latest tag %r); storing it as absent.",
+                    count,
+                    int(_MOJIBAKE_TAG_THROTTLE.interval),
+                    key,
+                )
             continue
         if value is None or len(value) > _MAX_TAG_VALUE_CHARS:
             logger.warning(
