@@ -137,7 +137,9 @@ _TRACE_PROMPT = (
     "\n- Start with get_model_metrics for aggregate model latency or saturation. "
     "Do not scan trace pages for aggregate trends. Use inspect_request_trace for a "
     "trace_id, X-GPUStack-Request-Id, or Request Tracing URL. Use lookup_request_traces "
-    "for an exact ID or one page of recent errors. Cross-check get_model_metrics, "
+    "for platform samples by request ID, entry instance_id, http_status or min_duration_ms. "
+    "Inspect details for engine failures even when HTTP status is 200. "
+    "Cross-check get_model_metrics, "
     "get_resource_metrics and get_model_instance_logs(keyword=request_id) as relevant "
     "when those tools are available."
 )

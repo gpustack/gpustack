@@ -172,7 +172,7 @@ Tüm planlama araçları `/mcp` üzerinden durumsuz salt okunur modda çalışı
 | `get_model_instance_logs` | Kuruluş Sahibi / Platform Yöneticisi | İsteğe bağlı olarak anahtar kelimeye veya yeniden başlatma denemesine göre filtrelenmiş sınırlı bir model örneği günlük kesiti okur. |
 | `get_resource_metrics` | Kimliği doğrulanmış herhangi bir kullanıcı | Bir worker veya GPU cihazı için geçmiş donanım metriklerini özetler. |
 | `get_model_metrics` | Kuruluş Sahibi / Platform Yöneticisi | Bir model için geçmiş çıkarım çalışma zamanı metriklerini (TTFT, TPOT, gecikme yüzdelikleri, kuyruk derinliği, KV önbelleği, kesintiler, önek önbelleği) özetler. |
-| `lookup_request_traces` | Kuruluş Sahibi / Platform Yöneticisi | Bir modelin istek izlerini tam `request_id`/`trace_id` ile arar veya sonuca ya da `instance_id` değerine göre filtrelenmiş son izlerin sınırlı bir sayfasını (en fazla 10 kayıt) inceler. |
+| `lookup_request_traces` | Kuruluş Sahibi / Platform Yöneticisi | Tam istek kimliği, zaman aralığı (varsayılan `24h`), giriş örneği `instance_id`, `http_status` veya `min_duration_ms` ile en fazla 10 platform isteği örneği bulur. Nihai sonuç için ayrıntılara bakın. |
 | `inspect_request_trace` | Kuruluş Sahibi / Platform Yöneticisi | Ağ geçidi, proxy, PD yönlendirici, kuyruk, prefill ve decode gecikmesini ayrıştırmak için `trace_id`, `request_id` veya Request Tracing URL'si ile tek bir istek izini inceler. |
 
 Örnek günlüklerini okuyan üç araçta da `log_round` için `auto` (varsayılan), `current` veya `previous` kullanılabilir.

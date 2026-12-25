@@ -680,9 +680,21 @@ def test_embedded_gateway_reconfigures_tracing_without_replacing_existing_settin
     assert yaml.safe_load(restored["data"]["mesh"]) == mesh
 
 
-def test_embedded_gateway_defaults_to_builtin_tempo(embedded_gateway):
+@pytest.mark.parametrize(
+    ("endpoint", "expected_host"),
+    [(None, "127.0.0.1"), ("collector.example:4317", "collector.example")],
+)
+def test_embedded_gateway_exports_directly_with_trace_queries(
+    embedded_gateway, endpoint, expected_host
+):
     cfg, root, _, prepare = embedded_gateway
-    cfg = cfg.model_copy(update={"advertise_address": "192.0.2.10"})
+    cfg = cfg.model_copy(
+        update={
+            "advertise_address": "192.0.2.10",
+            "trace_otlp_endpoint": endpoint,
+            "trace_query_url": "https://tempo.example" if endpoint else None,
+        }
+    )
 
     prepare(cfg)
 
@@ -690,7 +702,7 @@ def test_embedded_gateway_defaults_to_builtin_tempo(embedded_gateway):
     cluster = config["spec"]["configPatches"][0]["patch"]["value"]
     endpoints = cluster["load_assignment"]["endpoints"][0]["lb_endpoints"]
     assert endpoints[0]["endpoint"]["address"]["socket_address"] == {
-        "address": "127.0.0.1",
+        "address": expected_host,
         "port_value": 4317,
     }
 

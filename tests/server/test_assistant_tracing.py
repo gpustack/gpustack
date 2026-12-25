@@ -144,6 +144,13 @@ def test_reject_invalid_or_conflicting_explicit_reference(field, value, message)
         parse_trace_reference(_URL, **{field: value})
 
 
+def test_explicit_trace_scope_requires_an_entry_and_must_match_the_url():
+    with pytest.raises(ValueError, match='entry_span_id'):
+        parse_trace_reference(trace_id=_TRACE, scope='engine')
+    with pytest.raises(ValueError, match='Conflicting scope'):
+        parse_trace_reference(f'{_URL}&scope=router', scope='engine')
+
+
 def test_trace_reference_requires_matching_case_sensitive_request_ids():
     reference = f'{_PATH}/{_TRACE}?request_id=Req%2F7'
     assert parse_trace_reference(reference, request_id='Req/7')['request_id'] == 'Req/7'
@@ -345,10 +352,10 @@ async def test_fetch_trace_url_uses_only_local_capabilities_and_detail_paths(
         (['req-7'], True, []),
         (['req-7', 'req-9'], True, []),
         (['req-7', 'req-7', 'req-9'], False, [_TRACE, '2']),
-        (['req-8', 'req-9'], False, [_TRACE, '2']),
+        (['req-8', 'req-9'], False, []),
     ],
 )
-async def test_fetch_trace_resolves_request_id_with_one_bounded_lookup(
+async def test_fetch_trace_resolves_exact_request_id_without_guessing(
     candidate_ids, found, matches
 ):
     records = [
@@ -358,8 +365,8 @@ async def test_fetch_trace_resolves_request_id_with_one_bounded_lookup(
     read_json = AsyncMock(
         side_effect=[
             _CAPABILITIES,
-            {'items': records, 'next_cursor': 'another'},
-            _detail(),
+            {'items': records},
+            *([_detail()] if found else []),
         ]
     )
 
@@ -369,13 +376,20 @@ async def test_fetch_trace_resolves_request_id_with_one_bounded_lookup(
 
     calls = [
         call(f'{_PATH}/capabilities'),
-        call(_PATH, params={'q': 'req-7', 'window': '7d', 'page_size': 5}),
+        call(
+            _PATH,
+            params={'q': 'req-7', 'window': '7d', 'page_size': 5},
+        ),
     ]
     if found:
         calls.append(
             call(
                 f'{_PATH}/{_TRACE}',
-                params={'entry_span_id': _ENTRY, 'request_id': 'req-7'},
+                params={
+                    'entry_span_id': _ENTRY,
+                    'request_id': 'req-7',
+                    'scope': 'platform',
+                },
             )
         )
     assert read_json.await_args_list == calls
@@ -385,30 +399,26 @@ async def test_fetch_trace_resolves_request_id_with_one_bounded_lookup(
 
 
 @pytest.mark.asyncio
-async def test_fetch_trace_resolves_native_request_id_via_entry_span():
-    row = _record(request_id=None, observation_source='engine')
-    read_json = AsyncMock(
-        side_effect=[
-            _CAPABILITIES,
-            {'items': [row]},
-            _detail(
-                request_id=None,
-                observation_source='engine',
-            ),
-        ]
-    )
+@pytest.mark.parametrize('source', ['router', 'engine'])
+async def test_native_inspection_requires_a_detail_reference(source):
+    read_json = AsyncMock()
+    with pytest.raises(ValueError, match='trace_id'):
+        await fetch_request_trace(
+            read_json=read_json, model_id=4, request_id='native', scope=source
+        )
+    read_json.assert_not_awaited()
 
-    result = await fetch_request_trace(
-        read_json=read_json,
-        model_id=4,
-        request_id='native-request-7',
-    )
 
-    assert result['found'] is True
+@pytest.mark.asyncio
+async def test_unknown_request_id_does_not_probe_native_calls():
+    read_json = AsyncMock(side_effect=[_CAPABILITIES, {'items': []}])
+    result = await lookup_request_traces(
+        read_json=read_json, model_id=4, query='native'
+    )
+    assert result['items'] == []
     assert read_json.await_args_list == [
         call(f'{_PATH}/capabilities'),
-        call(_PATH, params={'q': 'native-request-7', 'window': '7d', 'page_size': 5}),
-        call(f'{_PATH}/{_TRACE}', params={'entry_span_id': _ENTRY}),
+        call(_PATH, params={'q': 'native', 'window': '24h', 'page_size': 10}),
     ]
 
 
@@ -481,20 +491,17 @@ async def test_request_trace_tools_skip_queries_when_capabilities_unavailable(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('requested', 'page_size'), [(0, 1), (50, 10)])
-async def test_lookup_traces_reads_one_compact_page_with_bounded_size(
-    requested, page_size
-):
-    records = [_record(outcome='error')] * page_size
-    read_json = AsyncMock(
-        side_effect=[_CAPABILITIES, {'items': records, 'next_cursor': 'more'}]
-    )
+async def test_lookup_traces_reads_one_bounded_sample(requested, page_size):
+    records = [_record(status_code=503)] * page_size
+    read_json = AsyncMock(side_effect=[_CAPABILITIES, {'items': records}])
 
     result = await lookup_request_traces(
         read_json=read_json,
         model_id=4,
         query='req-7',
-        outcome='error',
         instance_id=9,
+        http_status='5xx',
+        min_duration_ms=125,
         start=100,
         end=200,
         limit=requested,
@@ -507,15 +514,17 @@ async def test_lookup_traces_reads_one_compact_page_with_bounded_size(
             params={
                 'window': '24h',
                 'q': 'req-7',
-                'outcome': 'error',
                 'instance_id': 9,
+                'http_status': '5xx',
+                'min_duration_ms': 125,
                 'start': 100,
                 'end': 200,
                 'page_size': page_size,
             },
         ),
     ]
-    assert result['has_more'] is True
+    assert 'has_more' not in result
+    assert 'may omit' in result['note']
     assert len(result['items']) == page_size
     assert result['items'][0] == {
         key: records[0][key]
@@ -526,14 +535,39 @@ async def test_lookup_traces_reads_one_compact_page_with_bounded_size(
             'started_at_ms',
             'duration_ms',
             'status_code',
-            'outcome',
+            'observation_source',
+            'engine_phase',
+            'response_flags',
             'instance_id',
             'instance_name',
-            'has_engine',
-            'engine',
-            'engine_by_phase',
             'request_metrics',
         )
     }
     assert 'get_model_metrics' in result['note']
     assert 'inspect_request_trace' in result['note']
+
+
+@pytest.mark.asyncio
+async def test_shared_platform_request_id_returns_candidates_until_entry_is_selected():
+    entries = [_record(entry_span_id=f'{i:016x}') for i in (1, 2)]
+    responses = [_CAPABILITIES, {'items': entries}]
+    read_json = AsyncMock(side_effect=responses)
+    result = await fetch_request_trace(
+        read_json=read_json, model_id=4, request_id='req-7'
+    )
+    assert not result['found']
+    assert [item['entry_span_id'] for item in result['matches']] == [
+        row['entry_span_id'] for row in entries
+    ]
+    assert read_json.await_count == 2
+
+    selected = entries[1]['entry_span_id']
+    read_json = AsyncMock(side_effect=[*responses, _detail(entry_span_id=selected)])
+    result = await fetch_request_trace(
+        read_json=read_json, model_id=4, request_id='req-7', entry_span_id=selected
+    )
+    assert result['found']
+    assert read_json.await_args == call(
+        f'{_PATH}/{_TRACE}',
+        params={'scope': 'platform', 'entry_span_id': selected, 'request_id': 'req-7'},
+    )

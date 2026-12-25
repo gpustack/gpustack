@@ -122,23 +122,52 @@ async def test_inspect_request_trace_resolves_url_to_local_api(url_argument):
 
 
 @pytest.mark.asyncio
-async def test_lookup_request_traces_forwards_one_bounded_page():
+@pytest.mark.parametrize("scope", ["router", "engine"])
+async def test_inspect_native_entry_from_detail_reference(scope):
     owner = _tools()
-    item = {"trace_id": _TRACE_ID, "request_id": "request-4", "outcome": "error"}
+    ids = {
+        "trace_id": _TRACE_ID,
+        "entry_span_id": _ENTRY_SPAN_ID,
+        "request_id": "native",
+    }
+    row = {**ids, "observation_source": scope, "duration_ms": 20}
+    api, _ = _api(
+        (f"{_TRACE_PATH}/capabilities", {}, _CAPABILITIES),
+        (
+            _DETAIL_PATH,
+            {"scope": scope, "entry_span_id": _ENTRY_SPAN_ID, "request_id": "native"},
+            {"request": {**row, "has_engine": True}, "spans": [], "span_count": 0},
+        ),
+    )
+    async with api:
+        result = await owner.call_stateless_tool(
+            api,
+            "inspect_request_trace",
+            {"model_id": 4, "scope": scope, **ids},
+        )
+    assert result["request"]["observation_source"] == scope
+    assert result["request"]["entry_span_id"] == _ENTRY_SPAN_ID
+
+
+@pytest.mark.asyncio
+async def test_lookup_request_traces_forwards_one_bounded_sample():
+    owner = _tools()
+    item = {"trace_id": _TRACE_ID, "request_id": "request-4", "status_code": 503}
     api, requested = _api(
         (f"{_TRACE_PATH}/capabilities", {}, _CAPABILITIES),
         (
             _TRACE_PATH,
             {
                 "q": "request-4",
-                "outcome": "error",
+                "http_status": "5xx",
+                "min_duration_ms": "120",
                 "instance_id": "7",
                 "window": "24h",
                 "start": "100",
                 "end": "200",
                 "page_size": "1",
             },
-            {"items": [item], "next_cursor": "unused-cursor"},
+            {"items": [item]},
         ),
     )
     async with api:
@@ -148,7 +177,8 @@ async def test_lookup_request_traces_forwards_one_bounded_page():
             {
                 "model_id": 4,
                 "q": "request-4",
-                "outcome": "error",
+                "http_status": "5xx",
+                "min_duration_ms": 120,
                 "instance_id": 7,
                 "start": 100,
                 "end": 200,
@@ -157,7 +187,7 @@ async def test_lookup_request_traces_forwards_one_bounded_page():
         )
 
     assert result["items"] == [item]
-    assert result["has_more"] is True
+    assert "has_more" not in result
     assert requested == [f"{_TRACE_PATH}/capabilities", _TRACE_PATH]
 
 
@@ -277,7 +307,15 @@ async def test_observability_permissions_apply_to_both_dispatch_paths(
     ("name", "arguments"),
     [
         ("inspect_request_trace", {"trace_url": "too long" * 65}),
+        ("inspect_request_trace", {"trace_url": _TRACE_URL, "scope": "invalid"}),
         ("lookup_request_traces", {"model_id": 4, "limit": 11}),
+        ("lookup_request_traces", {"model_id": 4, "scope": "engine"}),
+        ("lookup_request_traces", {"model_id": 4, "instance_id": 0}),
+        ("lookup_request_traces", {"model_id": 4, "instance_id": 2_147_483_648}),
+        ("lookup_request_traces", {"model_id": 4, "min_duration_ms": -1}),
+        ("lookup_request_traces", {"model_id": 4, "min_duration_ms": 2147483648}),
+        ("lookup_request_traces", {"model_id": 4, "outcome": "error"}),
+        ("lookup_request_traces", {"model_id": 4, "http_status": "error"}),
         ("get_model_metrics", {"model_id": 4, "role": "worker"}),
         ("inspect_system_health", {"extra": True}),
         ("query_system_logs", {"limit": 101}),
