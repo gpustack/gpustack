@@ -2358,7 +2358,8 @@ class ServeManager(ContainerLogPersister):
         while True:
             try:
                 await self._clientset.model_instances.awatch(
-                    callback=self._handle_model_instance_event_async
+                    callback=self._handle_model_instance_event_async,
+                    params={"assigned_worker_id": self._worker_id},
                 )
             except asyncio.CancelledError:
                 break
@@ -2424,7 +2425,9 @@ class ServeManager(ContainerLogPersister):
         # trip and scales independently of worker count — a direct per-worker
         # poll here is one SELECT over model_instances per worker every few
         # seconds, which does not scale to hundreds of workers.
-        response = self._clientset.model_instances.list()
+        response = self._clientset.model_instances.list(
+            params={"assigned_worker_id": self._worker_id}
+        )
         all_items = response.items or []
         reap_ids = local_assigned_ids - {
             mi.id for mi in all_items if self._is_local_model_instance(mi)
@@ -2461,7 +2464,7 @@ class ServeManager(ContainerLogPersister):
                 self._refresh_after_readiness_conflict.clear()
             try:
                 response = self._clientset.model_instances.list(
-                    params={"page": -1},
+                    params={"assigned_worker_id": self._worker_id, "page": -1},
                     use_cache=False,
                 )
             except Exception:

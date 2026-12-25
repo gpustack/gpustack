@@ -2178,7 +2178,10 @@ def test_reap_confirmation_skips_when_authoritative_fetch_still_has_instance():
     # Cache read plus exactly one authoritative confirmation fetch.
     assert clientset.model_instances.list.call_count == 2
     confirm_call = clientset.model_instances.list.call_args_list[1]
-    assert confirm_call.kwargs.get("params") == {"page": -1}
+    assert confirm_call.kwargs.get("params") == {
+        "assigned_worker_id": 1,
+        "page": -1,
+    }
     assert confirm_call.kwargs.get("use_cache") is False
 
 
@@ -2271,7 +2274,10 @@ def test_ghost_in_cache_reaped_when_backstop_interval_elapsed():
     # Cache read plus the forced authoritative fetch.
     assert clientset.model_instances.list.call_count == 2
     confirm_call = clientset.model_instances.list.call_args_list[1]
-    assert confirm_call.kwargs.get("params") == {"page": -1}
+    assert confirm_call.kwargs.get("params") == {
+        "assigned_worker_id": 1,
+        "page": -1,
+    }
     assert confirm_call.kwargs.get("use_cache") is False
 
 

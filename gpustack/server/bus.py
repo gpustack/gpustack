@@ -335,6 +335,46 @@ async def _enrich_coordinator_object(session: Any, topic: str, obj: Any) -> None
         await populate_worker_pool_counts(session, obj)
 
 
+def _extract_route_values(event: Event, field_name: str) -> Optional[Iterable[Any]]:
+    """Extract routing key value(s) from ``event`` for ``field_name``.
+
+    Returns ``None`` when the event cannot be scoped safely (e.g. missing field
+    or unknown previous values on an update), signaling callers to broadcast to
+    every subscriber indexed on ``field_name``.
+    """
+    if field_name == "assigned_worker_id":
+        if event.changes_unknown:
+            return None
+        from gpustack.utils.model_instance_workers import (
+            distributed_servers_worker_ids,
+            model_instance_assigned_worker_ids,
+        )
+
+        ids = set(model_instance_assigned_worker_ids(event.data))
+        changed = event.changed_fields
+        if isinstance(changed, dict):
+            if "worker_id" in changed:
+                pair = changed["worker_id"]
+                if isinstance(pair, (tuple, list)):
+                    for val in pair:
+                        if type(val) is int:
+                            ids.add(val)
+            if "distributed_servers" in changed:
+                pair = changed["distributed_servers"]
+                if isinstance(pair, (tuple, list)):
+                    for servers in pair:
+                        ids.update(distributed_servers_worker_ids(servers))
+        return ids
+
+    if isinstance(event.data, dict):
+        val = event.data.get(field_name, _MISSING)
+    else:
+        val = getattr(event.data, field_name, _MISSING)
+    if val is _MISSING:
+        return None
+    return (val,)
+
+
 class EventBus:
     def __init__(self):
         """
@@ -672,28 +712,26 @@ class EventBus:
             self._deliver_to(wildcards, event)
 
         for field_name, by_value in indexed.items():
-            if isinstance(event.data, dict):
-                val = event.data.get(field_name, _MISSING)
-            else:
-                val = getattr(event.data, field_name, _MISSING)
-            if val is _MISSING:
-                # Partial payload missing the indexed field: broadcast to every
+            values = _extract_route_values(event, field_name)
+            if values is None:
+                # Partial payload or unknown previous values: broadcast to every
                 # subscriber indexed on this field so they can filter locally.
                 for bucket in by_value.values():
                     self._deliver_to(bucket, event)
                 continue
-            try:
-                matched = by_value.get(val)
-            except TypeError:
-                matched = None
-                logger.warning(
-                    "Unhashable route key value for topic=%s field=%s; "
-                    "skipping indexed dispatch",
-                    topic,
-                    field_name,
-                )
-            if matched:
-                self._deliver_to(matched, event)
+            for val in values:
+                try:
+                    matched = by_value.get(val)
+                except TypeError:
+                    matched = None
+                    logger.warning(
+                        "Unhashable route key value for topic=%s field=%s; "
+                        "skipping indexed dispatch",
+                        topic,
+                        field_name,
+                    )
+                if matched:
+                    self._deliver_to(matched, event)
 
     def _remove_from_routing_index(self, topic: str, subscriber: Subscriber) -> None:
         if subscriber.route_key is None:
