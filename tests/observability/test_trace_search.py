@@ -439,20 +439,19 @@ async def _index_page(session, scope, *, size=10, cursor=None, model=42, **filte
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "filters,ignore_expiry",
+    "filters",
     [
-        ({}, True),
-        ({"http_status": "2xx"}, True),
-        ({"http_status": "5xx"}, True),
-        ({"http_status": "disconnected"}, False),
-        ({"instance_id": 7}, False),
-        ({"instance_id": 7, "http_status": "4xx"}, False),
-        ({"identifier": TRACE_ID}, False),
+        {},
+        {"http_status": "2xx"},
+        {"http_status": "5xx"},
+        {"http_status": "disconnected"},
+        {"instance_id": 7},
+        {"instance_id": 7, "http_status": "4xx"},
+        {"identifier": TRACE_ID},
+        {"identifier": "request-42", "instance_id": 7},
     ],
 )
-async def test_plain_and_http_class_pages_ignore_mysql_expiry_index(
-    filters, ignore_expiry
-):
+async def test_trace_pages_ignore_mysql_expiry_index(filters):
     session = Mock(spec=AsyncSession)
     session.exec.return_value = Mock()
     session.exec.return_value.all.return_value = []
@@ -462,7 +461,9 @@ async def test_plain_and_http_class_pages_ignore_mysql_expiry_index(
     hint = "IGNORE INDEX (ix_trace_expiry)"
     for dialect in (mysql.dialect(), postgresql.dialect()):
         sql = str(stmt.compile(dialect=dialect, compile_kwargs={"literal_binds": True}))
-        assert (hint in sql) == (dialect.name == "mysql" and ignore_expiry)
+        assert (hint in sql) == (dialect.name == "mysql")
+        if "instance_id" in filters:
+            assert "request_trace_entries.instance_id = 7" in sql
         if filters.get("http_status") == "5xx":
             assert "request_trace_entries.status_class = 5" in sql
 

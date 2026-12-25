@@ -255,12 +255,9 @@ async def search_index(
         if trace_id := _tempo_trace_id(identifier):
             matches.append(Entry.trace_id == trace_id)
         stmt = stmt.where(or_(*matches))
-    if instance_id is None and not identifier and http_status != "disconnected":
-        # A backward scan of the global expiry index can read every newer
-        # entry from other models before reaching an idle model's first page.
-        stmt = stmt.with_hint(
-            Entry, "IGNORE INDEX (ix_trace_expiry)", dialect_name="mysql"
-        )
+    # Every page is model-scoped. Scanning the global expiry index backwards
+    # can read every newer entry from other models before reaching this one.
+    stmt = stmt.with_hint(Entry, "IGNORE INDEX (ix_trace_expiry)", dialect_name="mysql")
     stmt = stmt.order_by(*(column.desc() for column in order)).limit(page_size + 1)
     entries = (await session.exec(stmt)).all()
     items = [_record(entry) for entry in entries[:page_size]]

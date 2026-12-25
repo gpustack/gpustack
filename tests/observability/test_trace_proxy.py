@@ -1404,6 +1404,39 @@ def test_worker_grpc_forwarding_uses_only_authorized_uncompressed_spans(
     assert index.accept.await_args.args[0].SerializeToString() == _engine_trace_batch(7)
 
 
+@pytest.mark.parametrize("encoding", ["", "gzip"])
+def test_worker_ingest_returns_503_if_grpc_stops_during_forwarding(
+    monkeypatch, encoding
+):
+    app, http = _make_ingest_app(monkeypatch, None, _tempo_response())
+    app.state.trace_grpc_export = send = AsyncMock(return_value=b"")
+
+    def stop_export():
+        app.state.trace_grpc_export = None
+        return b""
+
+    async def authorize(body, encoding, worker, *, limiter):
+        # Shutdown can happen during authorization or gzip reserialization.
+        if not encoding:
+            stop_export()
+        return body, encoding, 0, SimpleNamespace(SerializeToString=stop_export)
+
+    monkeypatch.setattr(trace_routes, "_authorize_trace_batch", authorize)
+    with TestClient(app) as client:
+        response = client.post(
+            "/v2/traces/otlp",
+            content=gzip.compress(b"") if encoding else b"",
+            headers={
+                "Content-Type": "application/x-protobuf",
+                "Content-Encoding": encoding,
+            },
+        )
+    assert response.status_code == 503
+    assert response.json()["message"] == "Trace ingest client is unavailable"
+    send.assert_not_awaited()
+    http.post.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_direct_worker_api_uses_the_sibling_receiver_once(monkeypatch):
     app = FastAPI()

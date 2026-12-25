@@ -1309,7 +1309,14 @@ def _create_request_trace_entries() -> None:
         ('ix_trace_request', ['request_id']),
         ('ix_trace_expiry', ['started_ns']),
     ]
-    if dialect == 'mysql':
+    predicates = {}
+    if dialect == 'postgresql':
+        indexes.append(('ix_trace_status', ['model_id', 'scope', 'status_class', *order]))
+        predicates = {
+            'ix_trace_disconnect': sa.text('disconnected'),
+            'ix_trace_status': sa.text('status_class IS NOT NULL AND status_class <> 2'),
+        }
+    elif dialect == 'mysql':
         indexes.extend([
             ('ix_trace_status', ['model_id', 'scope', 'status_class', 'started_ns']),
             ('ix_trace_instance', ['model_id', 'scope', 'instance_id', 'started_ns']),
@@ -1333,7 +1340,4 @@ def _create_request_trace_entries() -> None:
     for name, fields in indexes:
         if name not in existing:
             with op.batch_alter_table(table) as batch_op:
-                batch_op.create_index(
-                    name, fields,
-                    postgresql_where=sa.text('disconnected') if name == 'ix_trace_disconnect' else None,
-                )
+                batch_op.create_index(name, fields, postgresql_where=predicates.get(name))

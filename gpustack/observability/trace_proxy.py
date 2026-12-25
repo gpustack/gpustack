@@ -428,7 +428,11 @@ async def forward_trace_batch(
         # The Worker API has already decoded and authorized any compressed input.
         if encoding and batch is not None:
             payload = await asyncio.to_thread(batch.SerializeToString)
-        body = await state.trace_grpc_export(payload, timeout=_FORWARD_TIMEOUT_SECONDS)
+        # Shutdown can clear the exporter while the batch is being prepared.
+        export = getattr(state, "trace_grpc_export", None)
+        if export is None:
+            raise ServiceUnavailableException("Trace ingest client is unavailable")
+        body = await export(payload, timeout=_FORWARD_TIMEOUT_SECONDS)
         status = 200
     if 200 <= status < 300:
         result = ExportTraceServiceResponse.FromString(body)

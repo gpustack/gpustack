@@ -27,6 +27,16 @@ class RequestTraceEntry(SQLModel, table=True):
         Index(
             "ix_trace_disconnect", "model_id", "scope", "disconnected", *_ORDER
         ).ddl_if(dialect=("mysql", "sqlite")),
+        # Keep successful requests and spans without an HTTP status out of
+        # the partial index. The page index already serves recent 2xx entries.
+        Index(
+            "ix_trace_status",
+            "model_id",
+            "scope",
+            "status_class",
+            *_ORDER,
+            postgresql_where=text("status_class IS NOT NULL AND status_class <> 2"),
+        ).ddl_if(dialect="postgresql"),
         # Equality on the HTTP class keeps all matching codes in time order.
         Index(
             "ix_trace_status", "model_id", "scope", "status_class", "started_ns"

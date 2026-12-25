@@ -53,16 +53,22 @@ def test_trace_indexes_follow_page_order(migration, monkeypatch, dialect, expect
         migration._create_request_trace_entries()
 
     prefix = "CREATE INDEX ix_trace_disconnect ON request_trace_entries "
+    status = "CREATE INDEX ix_trace_status ON request_trace_entries "
     for sql in ("\n".join(statements), output.getvalue()):
-        for index, key in (("instance", "instance_id"), ("status", "status_class")):
-            name = f"ix_trace_{index}"
-            if dialect == "mysql":
-                assert (
-                    f"CREATE INDEX {name} ON request_trace_entries "
-                    f"(model_id, scope, {key}, started_ns)" in sql
-                )
-            else:
-                assert name not in sql
+        assert sql.count(status) == 1
+        if dialect == "postgresql":
+            assert (
+                status + "(model_id, scope, status_class, started_ns, trace_id, "
+                "entry_span_id) WHERE status_class IS NOT NULL AND status_class <> 2"
+                in sql
+            )
+            assert "ix_trace_instance" not in sql
+        else:
+            assert status + "(model_id, scope, status_class, started_ns)" in sql
+            assert (
+                "CREATE INDEX ix_trace_instance ON request_trace_entries "
+                "(model_id, scope, instance_id, started_ns)" in sql
+            )
         assert "status_class SMALLINT" in sql
         assert "alternate_id" not in sql
         assert "ix_trace_alternate" not in sql
