@@ -14,6 +14,7 @@ from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.users import User
 from gpustack.schemas.models import AccessPolicyEnum
 from gpustack.server.deps import SessionDep
+from gpustack.gateway.utils import MCP_HUB_PATH
 from gpustack.api.auth import (
     api_key_header_auth,
     basic_auth,
@@ -445,11 +446,11 @@ _MCP_PATH_PREFIX = "/mcp/"
 
 # The hub endpoint: the aggregate every published tool is reachable through.
 # It is a path of its own, not a server under ``/mcp/{owner_name}/{slug}``.
-_MCP_HUB_PATH = "/mcp-hub"
+_MCP_HUB_PATH = MCP_HUB_PATH
 
 
 def _is_mcp_hub_path(raw_path: Optional[str]) -> bool:
-    """Whether a request path is the hub endpoint, ``/mcp-hub``.
+    """Whether a request path is the hub endpoint.
 
     The query string and fragment are dropped and one trailing slash is
     tolerated, the same normalization the server-path parser applies.
@@ -552,8 +553,8 @@ async def _authorize_mcp_hub(
 ) -> Response:
     """The hub branch of ``/token-auth``.
 
-    ``/mcp-hub`` has no server row to look up and no route-level grants. The hub
-    is an authenticated endpoint: which tools a caller may see is decided per
+    The hub endpoint has no server row to look up and no route-level grants.
+    The hub is an authenticated endpoint: which tools a caller may see is decided per
     tool when ``tools/list`` is answered from the database, and which provider
     a ``tools/call`` may reach is decided by the provider route. What this
     branch can decide is the one thing every hub caller needs -- the ``mcp``
@@ -607,7 +608,7 @@ async def _authorize_mcp_server(
 ) -> Optional[Response]:
     """The MCP branch of ``/token-auth``, or ``None`` when this is not one.
 
-    The hub endpoint ``/mcp-hub`` is authorized on scope alone: it has no server
+    The hub endpoint is authorized on scope alone: it has no server
     row and no route-level grants. Everything else under ``/mcp/`` names a
     server, and the server is the one the request path names. The gateway
     plugin sets ``x-original-uri`` / ``x-forwarded-uri`` from the request it is

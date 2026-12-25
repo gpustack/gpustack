@@ -15,6 +15,7 @@ from gpustack.gateway.ext_auth import (
     route_policy_lists,
 )
 from gpustack.gateway.utils import (
+    MCP_HUB_PATH,
     _is_higress_annotation,
     cleanup_mcp_server_gateway_artifacts,
     default_mcp_bridge_name,
@@ -22,6 +23,7 @@ from gpustack.gateway.utils import (
     generate_mcp_server_ingress,
     mcp_server_hub_ingress_name,
     mcp_server_hub_ingress_names_for_plugins,
+    mcp_server_hub_policy_id,
     mcp_server_ingress_prefix,
     mcp_server_ingress_names_for_plugins,
     mcp_server_public_path,
@@ -239,6 +241,14 @@ def test_the_hub_route_name_is_covered_by_the_provider_gate():
     assert re.match(spec.defaultConfig["route_match_regexes"][0], route_name)
 
 
+def test_the_hub_policy_id_is_derived_from_its_ingress_name():
+    """The ext-auth plugin strips ``mcp-server-`` from the route name, so the
+    hub's id is whatever its ingress leaves behind -- not a second spelling of
+    ``hub-mcp`` that could drift from the ingress."""
+    assert mcp_server_hub_ingress_name() == "mcp-server-hub-mcp"
+    assert mcp_server_hub_policy_id() == "hub-mcp"
+
+
 def test_the_hub_ingress_routes_mcp_hub_to_the_control_plane():
     ingress = generate_mcp_hub_ingress(
         ingress_name=mcp_server_hub_ingress_name(),
@@ -249,10 +259,10 @@ def test_the_hub_ingress_routes_mcp_hub_to_the_control_plane():
     annotations = ingress.metadata.annotations
     assert annotations["higress.io/destination"] == "gpustack.static:80"
     assert annotations["higress.io/ignore-path-case"] == "false"
-    # The server already serves the hub at /mcp-hub; no rewrite is needed.
+    # The server already serves the hub at MCP_HUB_PATH; no rewrite is needed.
     assert "higress.io/rewrite-target" not in annotations
     path = ingress.spec.rules[0].http.paths[0]
-    assert path.path == "/mcp-hub"
+    assert path.path == MCP_HUB_PATH
     assert path.path_type == "Prefix"
     assert path.backend.resource.kind == "McpBridge"
     assert path.backend.resource.name == default_mcp_bridge_name
@@ -353,12 +363,14 @@ def test_the_mcp_family_names_servers_by_id(namespace):
     ``mcp-server-<id>``."""
     cfg = _cfg(namespace=namespace)
 
-    lists = route_policy_lists(cfg, mcp_authed_ids=[7], mcp_public_ids=[8])
+    lists = route_policy_lists(
+        cfg, mcp_authed_ids=[7, mcp_server_hub_policy_id()], mcp_public_ids=[8]
+    )
 
     assert lists == [
         {
             "_match_route_prefix_": [mcp_server_prefix(cfg)],
-            "authed_mcp_servers": ["7"],
+            "authed_mcp_servers": ["7", "hub-mcp"],
             "public_mcp_servers": ["8"],
         }
     ]

@@ -181,7 +181,7 @@ class McpServerController:
             logger.warning("MCP server orphan cleanup failed: %s", e)
 
     async def _ensure_hub_ingress(self) -> None:
-        """Keep the singleton ``/mcp-hub`` route pointing at the control plane.
+        """Keep the singleton hub route pointing at the control plane.
 
         The hub is not a server row, so it has no per-server reconcile; it is
         ensured once at startup and repaired on every periodic resync. Its

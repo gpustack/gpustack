@@ -43,6 +43,7 @@ from gpustack.gateway.utils import (
     async_video_regexes,
     default_mcp_bridge_name,
     MCP_BRIDGE_KIND,
+    MCP_HUB_PATH,
     model_route_ingress_prefix,
     openai_model_prefixes,
     anthropic_model_exact,
@@ -918,7 +919,7 @@ def generic_proxy_router_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
             # route under the fixed default Org.
             "mcp": {
                 "enabled": True,
-                "hubPath": "/mcp-hub",
+                "hubPath": MCP_HUB_PATH,
                 "providerPathPrefix": "/mcp/default/",
             },
             # The measurement behind the LB plugin's contextTokens / hasImage

@@ -38,6 +38,7 @@ from gpustack.api.exceptions import (
     UnauthorizedException,
 )
 from gpustack.extension import Plugin, PluginContext
+from gpustack.gateway.utils import MCP_HUB_PATH
 from gpustack.routes.token import (
     _authorize_mcp_server,
     _caller_priority,
@@ -590,14 +591,14 @@ async def test_the_mcp_prefix_is_matched_case_sensitively(monkeypatch):
 @pytest.mark.parametrize(
     "path",
     [
-        "/mcp-hub",
-        "/mcp-hub/",
-        "/mcp-hub?protocolVersion=2025-06-18",
-        "/mcp-hub/?x=1#fragment",
+        MCP_HUB_PATH,
+        MCP_HUB_PATH + "/",
+        MCP_HUB_PATH + "?protocolVersion=2025-06-18",
+        MCP_HUB_PATH + "/?x=1#fragment",
     ],
 )
 async def test_the_hub_branch_matches_the_exact_mcp_path(monkeypatch, path):
-    """The hub is ``/mcp-hub`` and nothing else: a query string and one
+    """The hub is its configured path and nothing else: a query string and one
     trailing slash are ignored, and every path under ``/mcp/`` is a server
     path. The hub branch has no server row to look up, so it must not even
     try."""
@@ -653,7 +654,7 @@ async def test_the_hub_branch_admits_the_mcp_scope_only(monkeypatch, scope, allo
         {
             GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
             GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
-            "x-original-uri": "/mcp-hub",
+            "x-original-uri": MCP_HUB_PATH,
         }
     )
     if allowed:
@@ -687,7 +688,7 @@ async def test_a_model_restricted_key_is_denied_on_the_hub(monkeypatch):
                 {
                     GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
                     GATEWAY_ASSERTED_ACCESS_KEY_HEADER: ACCESS_KEY,
-                    "x-original-uri": "/mcp-hub",
+                    "x-original-uri": MCP_HUB_PATH,
                 }
             ),
             session=object(),
@@ -698,7 +699,7 @@ async def test_a_model_restricted_key_is_denied_on_the_hub(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_an_anonymous_caller_is_denied_on_the_hub(monkeypatch):
-    """``/mcp-hub`` is an authenticated endpoint. A caller the gateway could
+    """The hub endpoint is authenticated. A caller the gateway could
     not identify is refused even when the request carries the gateway token,
     so the keyless ALL default in ``get_scopes`` never admits it."""
 
@@ -712,7 +713,7 @@ async def test_an_anonymous_caller_is_denied_on_the_hub(monkeypatch):
             _request(
                 {
                     GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
-                    "x-original-uri": "/mcp-hub",
+                    "x-original-uri": MCP_HUB_PATH,
                 }
             ),
             session=object(),

@@ -1,4 +1,4 @@
-"""The aggregate MCP hub served at ``/mcp-hub``.
+"""The aggregate MCP hub served by the control plane.
 
 One endpoint discovers every tool the caller may use across the registered
 providers and the built-in assistant. Discovery is answered from the governed
@@ -17,8 +17,8 @@ A stateful upstream (``session_required``) cannot be aggregated: it is
 excluded from ``tools/list`` and a call is refused with an instruction to
 connect directly.
 
-The gateway's hub ingress forwards ``/mcp-hub`` here; the hub authenticates
-each request itself (an API key needs the ``mcp`` scope, a session cookie
+The gateway's hub ingress forwards it here; the hub authenticates each
+request itself (an API key needs the ``mcp`` scope, a session cookie
 carries all scopes), the same self-authenticating shape the assistant uses.
 """
 

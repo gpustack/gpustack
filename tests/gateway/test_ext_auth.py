@@ -1722,7 +1722,30 @@ async def test_the_budget_is_shared_across_both_families(stub_reconcile_inputs):
     assert spec_diff.keywords["public_route_ids"] == [1]
     assert spec_diff.keywords["mcp_public_ids"] == [2]
     assert spec_diff.keywords["authed_route_ids"] == [3]
-    assert spec_diff.keywords["mcp_authed_ids"] == [4]
+    assert spec_diff.keywords["mcp_authed_ids"] == [4, "hub-mcp"]
+
+
+@pytest.mark.asyncio
+async def test_the_hub_is_always_rendered_into_authed_mcp_servers(
+    stub_reconcile_inputs,
+):
+    """The hub has no server row, so it never enters ``routes``. Its pseudo id
+    is appended regardless: with no MCP server at all the entry still has to
+    reach the CR, or the plugin sends every hub request to /token-auth."""
+    stub_reconcile_inputs["routes"] = []
+    reconciler = _live_reconciler()
+
+    await reconciler.reconcile()
+
+    spec_diff = stub_reconcile_inputs["applied"][-1]["spec_diff"]
+    assert spec_diff.keywords["mcp_authed_ids"] == ["hub-mcp"]
+    spec = spec_diff(None)
+    assert spec.defaultConfig["_rules_"] == [
+        {
+            "_match_route_prefix_": ["default/mcp-server-"],
+            "authed_mcp_servers": ["hub-mcp"],
+        }
+    ]
 
 
 @pytest.mark.asyncio

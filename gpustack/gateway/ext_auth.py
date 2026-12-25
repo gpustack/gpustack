@@ -24,7 +24,7 @@ that rewrite -- see :func:`ext_auth_init_spec_diff`.
 
 import logging
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -250,8 +250,8 @@ def route_policy_lists(
     cfg: Config,
     public_route_ids: Optional[List[int]] = None,
     authed_route_ids: Optional[List[int]] = None,
-    mcp_authed_ids: Optional[List[int]] = None,
-    mcp_public_ids: Optional[List[int]] = None,
+    mcp_authed_ids: Optional[List[Union[int, str]]] = None,
+    mcp_public_ids: Optional[List[Union[int, str]]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """The ``defaultConfig._rules_`` entries naming routes and servers by id.
 
@@ -277,8 +277,10 @@ def route_policy_lists(
     authorization check.
 
     The ids are written as strings because that is the wire shape the plugin
-    reads. An empty group is omitted rather than rendered as ``[]``, and a
-    family whose four lists are all empty is omitted entirely. Nothing at all
+    reads. The hub is a string id too: it has no server row, so its id is
+    derived from its ingress name rather than from a database id. An empty
+    group is omitted rather than rendered as ``[]``, and a family whose four
+    lists are all empty is omitted entirely. Nothing at all
     yields ``None`` rather than a list of prefix-only entries. The difference
     is not cosmetic. Some API servers store this field through a typed decoder
     that omits an empty array, so a CR written with ``_rules_: []`` reads back
@@ -486,8 +488,8 @@ def ext_auth_spec(
     refs: Optional[Dict[str, Any]] = None,
     public_route_ids: Optional[List[int]] = None,
     authed_route_ids: Optional[List[int]] = None,
-    mcp_authed_ids: Optional[List[int]] = None,
-    mcp_public_ids: Optional[List[int]] = None,
+    mcp_authed_ids: Optional[List[Union[int, str]]] = None,
+    mcp_public_ids: Optional[List[Union[int, str]]] = None,
 ) -> WasmPluginSpec:
     default_config = ext_auth_default_config(
         cfg=cfg,
@@ -704,8 +706,8 @@ def ext_auth_reconcile_spec_diff(
     refs: Dict[str, Any],
     public_route_ids: List[int],
     authed_route_ids: List[int],
-    mcp_authed_ids: List[int],
-    mcp_public_ids: List[int],
+    mcp_authed_ids: List[Union[int, str]],
+    mcp_public_ids: List[Union[int, str]],
     cfg: Config,
     registry: McpBridgeRegistry,
 ) -> WasmPluginSpec:

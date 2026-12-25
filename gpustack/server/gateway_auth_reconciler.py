@@ -64,7 +64,7 @@ from gpustack.gateway.ext_auth import (
     ext_auth_reconcile_spec_diff,
     ext_auth_resource_name,
 )
-from gpustack.gateway.utils import ensure_wasm_plugin
+from gpustack.gateway.utils import ensure_wasm_plugin, mcp_server_hub_policy_id
 from gpustack.schemas.api_keys import ApiKey, PermissionScope
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.schemas.model_routes import AccessPolicyEnum, ModelRoute
@@ -1029,6 +1029,11 @@ class GatewayAuthReconciler:
             if rule.kind == _MCP_SERVER_KIND
             and rule.policy == AccessPolicyEnum.PUBLIC.value
         ]
+        # The hub has no server row, so it never appears in ``routes``. It is
+        # carried by the pseudo id its ingress name yields and is rendered
+        # even when no provider server is skippable: without it the plugin
+        # authorizes the hub at the server on every request.
+        mcp_authed_ids.append(mcp_server_hub_policy_id())
 
         # ``ensure_wasm_plugin`` compares the rendered spec and skips the write
         # when nothing moved, so an unchanged recomputation costs no CR write,

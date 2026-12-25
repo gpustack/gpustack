@@ -29,7 +29,7 @@ from gpustack.server.db import async_session
 from gpustack.schemas.workers import Worker
 from gpustack.utils.forwarded import ForwardedHostPortMiddleware
 from gpustack.security import JWTManager
-from gpustack.gateway.utils import worker_websocket_connect_callback
+from gpustack.gateway.utils import MCP_HUB_PATH, worker_websocket_connect_callback
 from gpustack.websocket_proxy.message import RegisteredClientInfo
 from gpustack.websocket_proxy.message_server import MessageServerHandler
 
@@ -144,12 +144,12 @@ def create_app(cfg: Config) -> FastAPI:
     # authenticates each request itself (management scope), so no external
     # upstream or mcp-provider rule is involved.
     app.router.routes.append(Route("/mcp", endpoint=assistant_mcp))
-    # The aggregate hub is a separate endpoint, /mcp-hub. The gateway's hub
-    # ingress forwards it here; the hub authenticates each request itself
+    # The aggregate hub is a separate endpoint. The gateway's hub ingress
+    # forwards MCP_HUB_PATH here; the hub authenticates each request itself
     # (mcp scope for API keys). Discovery is answered from the database, and a
     # tools/call for an external provider is rewritten by the gateway router
     # to that provider's route before it reaches this process.
-    app.router.routes.append(Route("/mcp-hub", endpoint=mcp_hub))
+    app.router.routes.append(Route(MCP_HUB_PATH, endpoint=mcp_hub))
     # Before patch_docs: it auto-mounts its own plain StaticFiles at /static
     # unless that path is already taken, and whichever mount lands first wins
     # every request under it. Registering ours first means the docs assets

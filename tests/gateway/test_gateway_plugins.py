@@ -39,6 +39,7 @@ from gpustack.gateway import (
 )
 from gpustack.gateway.ext_auth import ext_auth_override
 from gpustack.gateway.utils import (
+    MCP_HUB_PATH,
     async_video_regexes,
     fallback_ingress_name,
     model_route_ingress_name,
@@ -790,7 +791,7 @@ class TestGenericProxyRouterVideo:
         # provider paths. The built-in assistant keeps /mcp.
         assert self._spec().defaultConfig["mcp"] == {
             "enabled": True,
-            "hubPath": "/mcp-hub",
+            "hubPath": MCP_HUB_PATH,
             "providerPathPrefix": "/mcp/default/",
         }
 

@@ -1202,11 +1202,17 @@ def mcp_server_ingress_name(server_id: int) -> str:
     return f"{mcp_server_ingress_prefix}{server_id}"
 
 
+# The path the aggregate MCP hub is served at. One definition for the server
+# route, its Ingress, /token-auth's hub branch and the generic proxy router CR;
+# every one of them has to agree on where the hub lives.
+MCP_HUB_PATH = "/mcp-hub"
+
+
 mcp_server_hub_ingress_prefix = "mcp-server-hub-"
 
 
 def mcp_server_hub_ingress_name() -> str:
-    """The ingress name of the hub ``/mcp-hub`` route.
+    """The ingress name of the aggregate hub route.
 
     The ``mcp-server-`` prefix is a naming contract with the gateway plugins:
     ``gpustack-mcp-provider`` gates its route match on it, and the hub has to
@@ -1223,6 +1229,16 @@ def mcp_server_hub_ingress_names_for_plugins(
     """The hub ingress name as a WasmPlugin match rule stores it."""
     prefix = "" if resource_namespace == gateway_namespace else f"{resource_namespace}/"
     return f"{prefix}{mcp_server_hub_ingress_name()}"
+
+
+def mcp_server_hub_policy_id() -> str:
+    """The id the hub carries in the flattened ext-auth policy lists.
+
+    The plugin recovers an id by stripping ``mcp-server-`` from the route
+    name, so the hub's ingress yields ``hub-mcp``. Derived from the ingress
+    name rather than spelled out so the two cannot drift.
+    """
+    return mcp_server_hub_ingress_name()[len(mcp_server_ingress_prefix) :]
 
 
 def mcp_server_ingress_names_for_plugins(
@@ -1445,7 +1461,7 @@ def generate_mcp_hub_ingress(
     ingress_class_name: str = "higress",
     tls_protocol_annotations: Optional[Dict[str, str]] = None,
 ) -> k8s_client.V1Ingress:
-    """The Ingress routing ``/mcp-hub`` to the control plane.
+    """The Ingress routing the hub to the control plane.
 
     The hub is served by the control plane itself, so the destination is the
     server registry and no path rewrite is needed. The ingress name keeps the
@@ -1465,7 +1481,7 @@ def generate_mcp_hub_ingress(
     )
     expected_rule = k8s_client.V1IngressRule(
         http=k8s_client.V1HTTPIngressRuleValue(
-            paths=[wrap_route(path="/mcp-hub", path_type="Prefix")]
+            paths=[wrap_route(path=MCP_HUB_PATH, path_type="Prefix")]
         )
     )
     spec = k8s_client.V1IngressSpec(
