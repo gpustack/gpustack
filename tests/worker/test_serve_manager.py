@@ -2281,6 +2281,19 @@ def test_ghost_in_cache_reaped_when_backstop_interval_elapsed():
     assert confirm_call.kwargs.get("use_cache") is False
 
 
+def test_empty_instance_list_retires_stale_log_persistence():
+    """An idle worker with no assigned instances must still retire lingering
+    log-persistence tasks left behind by a mid-pass delete."""
+    manager, clientset = _build_serve_manager(worker_id=1)
+    manager._log_persistence[42] = object()
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[])
+
+    with patch.object(manager, "_stop_container_log_persistence") as stop_logs:
+        manager.sync_model_instances_state()
+
+    stop_logs.assert_called_once_with(42)
+
+
 def test_delete_event_defers_teardown_to_reap():
     """The DELETED handler no longer tears down directly; teardown is left to the
     periodic reap so there is a single teardown path (no reap-vs-event race)."""

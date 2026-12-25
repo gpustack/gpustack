@@ -47,7 +47,12 @@ from gpustack.server.bus import (
     event_bus,
     is_id_only,
 )
-from gpustack.server.cache import locked_cached, delete_cache_by_key, class_key
+from gpustack.server.cache import (
+    class_key,
+    delete_cache_by_key,
+    invalidate_cache_by_key_sync,
+    locked_cached,
+)
 from gpustack.server.db import async_session
 
 logger = logging.getLogger(__name__)
@@ -291,6 +296,16 @@ def send_post_commit_events(session: Session):
         session.info.get("pending_event_savepoints", {}).pop(nested, None)
         return
     events: List[CommitEvent] = session.info.pop("pending_events", [])
+    invalidated_classes = set()
+    for event in events:
+        model_cls = type(event.data) if event.data is not None else None
+        if model_cls is not None and model_cls not in invalidated_classes:
+            invalidated_classes.add(model_cls)
+            _clear_replay_index_for_class(model_cls)
+            invalidate_cache_by_key_sync(
+                _key=class_key("cached_all")(None, model_cls),
+                sync_coordinator=False,
+            )
     for event in events:
         try:
             # Capture final loaded values if the row changed after its last

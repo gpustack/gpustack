@@ -2510,11 +2510,6 @@ class ServeManager(ContainerLogPersister):
             except Exception as e:
                 logger.warning(f"Failed to reap stale model instance {stale.name}: {e}")
 
-        if not all_items:
-            # Nothing left to sync; reap pass above already handled stale
-            # local state.
-            return
-
         model_instances: List[ModelInstance] = []
         for model_instance in all_items:
             if has_model_instance_stop_barrier(model_instance):

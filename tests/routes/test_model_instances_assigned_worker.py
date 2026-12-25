@@ -371,3 +371,70 @@ async def test_list_assigned_worker_id_filters_db_without_substring_false_positi
     assert {item.id for item in admin_res.items} == {1, 2, 3, 5}
 
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_orm_session_update_reassignment_routes_old_worker_and_invalidates_replay(
+    monkeypatch,
+):
+    """Real ORM writes record find_history lists ``([old], [new])`` in
+    ``changed_fields``. Both primary ``worker_id`` moves and removals from
+    ``distributed_servers`` must still route to the departing worker and evict
+    ``cached_all`` / replay index synchronously before publishing."""
+    bus = EventBus()
+    monkeypatch.setattr(ar, "event_bus", bus)
+    ar._REPLAY_INDEX_CACHE.clear()
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(
+            SQLModel.metadata.create_all, tables=[ModelInstance.__table__]
+        )
+    async_session_factory = sessionmaker(
+        engine, class_=AsyncSession, expire_on_commit=False
+    )
+
+    sub4 = bus.subscribe("modelinstance", route_key=("assigned_worker_id", 4))
+    sub7 = bus.subscribe("modelinstance", route_key=("assigned_worker_id", 7))
+    sub9 = bus.subscribe("modelinstance", route_key=("assigned_worker_id", 9))
+
+    async with async_session_factory() as session:
+        mi = _make_db_instance(
+            id=20,
+            name="orm-reassign",
+            worker_id=4,
+            owner_principal_id=1,
+            distributed_servers=DistributedServers(
+                subordinate_workers=[ModelInstanceSubordinateWorker(worker_id=9)]
+            ),
+        )
+        await ModelInstance.create(session, mi)
+    await asyncio.sleep(0.05)
+    assert (await sub4.receive()).id == 20
+    assert (await sub9.receive()).id == 20
+    assert sub7.queue.empty()
+
+    # Seed replay index to verify after_commit clears it synchronously before publish.
+    ar._REPLAY_INDEX_CACHE[(ModelInstance, "assigned_worker_id")] = ([], {})
+
+    # Reassign primary worker 4 -> 7 and drop subordinate worker 9 via real ORM update.
+    async with async_session_factory() as session:
+        row = await session.get(ModelInstance, 20)
+        await row.update(
+            session,
+            {
+                "worker_id": 7,
+                "distributed_servers": DistributedServers(subordinate_workers=[]),
+            },
+        )
+    assert (ModelInstance, "assigned_worker_id") not in ar._REPLAY_INDEX_CACHE
+    await asyncio.sleep(0.05)
+
+    evt4 = await asyncio.wait_for(sub4.receive(), timeout=1.0)
+    evt7 = await asyncio.wait_for(sub7.receive(), timeout=1.0)
+    evt9 = await asyncio.wait_for(sub9.receive(), timeout=1.0)
+    assert evt4.id == 20 and evt4.type == EventType.UPDATED
+    assert evt7.id == 20 and evt7.type == EventType.UPDATED
+    assert evt9.id == 20 and evt9.type == EventType.UPDATED
+
+    await engine.dispose()

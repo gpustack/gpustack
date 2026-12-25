@@ -356,14 +356,15 @@ def _extract_route_values(event: Event, field_name: str) -> Optional[Iterable[An
             if "worker_id" in changed:
                 pair = changed["worker_id"]
                 if isinstance(pair, (tuple, list)):
-                    for val in pair:
+                    for raw in pair:
+                        val = changed_scalar(raw)
                         if type(val) is int:
                             ids.add(val)
             if "distributed_servers" in changed:
                 pair = changed["distributed_servers"]
                 if isinstance(pair, (tuple, list)):
-                    for servers in pair:
-                        ids.update(distributed_servers_worker_ids(servers))
+                    for raw in pair:
+                        ids.update(distributed_servers_worker_ids(changed_scalar(raw)))
         return ids
 
     if isinstance(event.data, dict):
