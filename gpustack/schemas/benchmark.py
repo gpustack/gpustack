@@ -15,12 +15,12 @@ from pydantic import (
 )
 from sqlalchemy import JSON, Column
 from sqlmodel import Field, ForeignKey, Integer, SQLModel, Text
-from sqlmodel.sql.sqltypes import AutoString
 
 from gpustack.schemas.common import (
     ListParams,
     PaginatedList,
     pydantic_column_type,
+    str_enum_column_type,
 )
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.models import (
@@ -484,15 +484,12 @@ class BenchmarkConfigBase(SQLModel):
     # of the configuration a clone or an export has to carry, and two runs of
     # one model in different modes are not comparable, so the report has to be
     # able to say which one it was.
-    # Stored as a plain string for the same reason as `load_type` below: the
-    # default enum column keys on member NAMES (`INSTANCE`), while the
-    # migration backfills, the API accepts and the UI sends the VALUE
-    # (`model_instance`). Measured consequence of the mismatch: every read of a
-    # pre-existing row raised `is not among the defined enum values`, which
-    # killed the benchmark watch stream and left the worker re-subscribing
-    # every five seconds.
+    # Stored in a VARCHAR(255) column holding the enum VALUE (`model_instance`
+    # / `route`) with no native DB enum type or CHECK constraint, while
+    # hydrating rows back as `BenchmarkTargetModeEnum` members at load time.
     target_mode: BenchmarkTargetModeEnum = Field(
-        default=BenchmarkTargetModeEnum.INSTANCE, sa_type=AutoString
+        default=BenchmarkTargetModeEnum.INSTANCE,
+        sa_type=str_enum_column_type(BenchmarkTargetModeEnum, length=255),
     )
 
     request_rate: int = Field(default=10)  # requests per second
@@ -507,11 +504,13 @@ class BenchmarkConfigBase(SQLModel):
     # is concurrency + any slo_* threshold set.
     #
     # Typed as the enum so an unknown value is a 422 at the API boundary instead
-    # of silently falling through to the rate axis, but stored as a plain string
-    # (sa_type) to keep the column an AutoString holding the enum VALUE — the
-    # default enum column would store member NAMES and diverge from the migration,
-    # the runner's --axis values and the UI.
-    load_type: Optional[BenchmarkLoadTypeEnum] = Field(default=None, sa_type=AutoString)
+    # of silently falling through to the rate axis, stored in a VARCHAR(255)
+    # column holding the enum VALUE and hydrated back as `BenchmarkLoadTypeEnum`
+    # at load time.
+    load_type: Optional[BenchmarkLoadTypeEnum] = Field(
+        default=None,
+        sa_type=str_enum_column_type(BenchmarkLoadTypeEnum, length=255),
+    )
 
     # Stages: per-stage independent constraints, so rate 1 and rate 1000 can
     # carry different limits. Each item: {rate: float, max_requests?: int,

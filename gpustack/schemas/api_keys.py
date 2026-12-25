@@ -6,7 +6,12 @@ from sqlmodel import Field, SQLModel, Text, JSON, Relationship
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.mixins import BaseModelMixin
-from gpustack.schemas.common import ListParams, PaginatedList, UTCDateTime
+from gpustack.schemas.common import (
+    ListParams,
+    PaginatedList,
+    UTCDateTime,
+    pydantic_column_type,
+)
 
 if TYPE_CHECKING:
     from gpustack.schemas.principals import Principal
@@ -39,7 +44,7 @@ class ApiKeyUpdate(SQLModel):
     )
     scope: List[PermissionScope] = Field(
         default=[PermissionScope.ALL],
-        sa_column=Column(JSON, nullable=False),
+        sa_column=Column(pydantic_column_type(List[PermissionScope]), nullable=False),
     )
     # The request priority class the key runs as, within what its owner's
     # policy allows (see ``ensure_key_class_allowed`` in the route); NULL

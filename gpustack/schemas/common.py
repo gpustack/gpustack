@@ -1,4 +1,5 @@
 from datetime import timezone, datetime
+from enum import Enum
 import json
 from typing import (
     Annotated,
@@ -279,6 +280,27 @@ def pydantic_column_type(  # noqa: C901
             return "JSON()"
 
     return PydanticJSONType
+
+
+def str_enum_column_type(
+    enum_cls: Type[Enum],
+    *,
+    length: int = 64,
+) -> sa.Enum:
+    """Non-native ``VARCHAR``-backed ``sa.Enum`` storing and loading enum values.
+
+    Persists each member's ``.value`` (not its member name) in a plain
+    ``VARCHAR(length)`` column with no database enum type and no ``CHECK``
+    constraint, while hydrating rows back as ``enum_cls`` instances at the
+    SQLAlchemy load boundary.
+    """
+    return sa.Enum(
+        enum_cls,
+        native_enum=False,
+        values_callable=lambda members: [member.value for member in members],
+        length=length,
+        create_constraint=False,
+    )
 
 
 _IGNORE_CAMEL_CASE_FIELDS = {
