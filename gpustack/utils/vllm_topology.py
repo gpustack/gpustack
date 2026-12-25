@@ -15,6 +15,7 @@ from typing import Dict, List, Literal, Optional, Tuple, Union
 from gpustack.schemas.models import BackendEnum, ModelSpecBase
 from gpustack.utils.command import (
     ExecutorBackend,
+    VLLM_DISTRIBUTED_EXECUTOR_BACKEND_FLAGS,
     find_int_parameter,
     find_last_int_parameter,
     find_last_parameter,
@@ -55,7 +56,7 @@ def vllm_executor_parameter(
     """Read the executor option with vLLM's aliases and last-value semantics."""
     return find_last_parameter(
         parameters,
-        ["distributed-executor-backend", "distributed_executor_backend"],
+        VLLM_DISTRIBUTED_EXECUTOR_BACKEND_FLAGS,
         tokenized=tokenized,
     )
 
