@@ -232,7 +232,8 @@ class BenchmarkManager:
                         self._benchmark_queue_worker()
                     )
                 await self._clientset.benchmarks.awatch(
-                    callback=self._handle_benchmark_event
+                    callback=self._handle_benchmark_event,
+                    params={"worker_id": self._worker_id},
                 )
             except asyncio.CancelledError:
                 break

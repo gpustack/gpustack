@@ -11,6 +11,7 @@ from collections import Counter
 from typing import Annotated, List, Optional
 
 import aiohttp
+import grpc
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from google.protobuf.message import DecodeError
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
@@ -38,7 +39,7 @@ from gpustack.observability.request_traces import (
     SPAN_ID,
     TRACE_ID,
     ObservationSource,
-    RequestOutcome,
+    HttpStatusFilter,
     RequestTraceCapabilities,
     RequestTraceDetail,
     RequestTraceMetrics,
@@ -46,10 +47,11 @@ from gpustack.observability.request_traces import (
     RequestTraceRecord,
     TracePagePosition,
     TempoQueryClient,
+    _run_trace_thread,
     get_request_trace,
-    search_request_trace_page,
 )
-from gpustack.observability.trace_search import HttpStatusFilter, search_trace_entries
+from gpustack.observability.trace_proxy import forward_trace_batch
+from gpustack.observability.trace_search import search_index
 from gpustack.schemas.model_usage_details import ModelUsageDetails
 from gpustack.schemas.models import Model, ModelInstance, member_worker_ids
 from gpustack.schemas.principals import Principal, PrincipalType
@@ -166,11 +168,9 @@ async def list_traces(
     session: SessionDep,
     window: str = "24h",
     q: Optional[str] = None,
-    scope: Optional[ObservationSource] = None,
+    scope: ObservationSource = "platform",
     http_status: Optional[HttpStatusFilter] = None,
-    outcome: Optional[RequestOutcome] = None,
     instance_id: Annotated[Optional[int], Query(gt=0)] = None,
-    no_engine: bool = False,
     start: Annotated[Optional[int], Query(ge=0)] = None,
     end: Annotated[Optional[int], Query(ge=0)] = None,
     page_size: Annotated[int, Query(ge=1, le=50)] = 10,
@@ -180,65 +180,46 @@ async def list_traces(
         raise BadRequestException(
             message="Trace search identifier must be at most 255 characters"
         )
-    if scope and (outcome or no_engine):
+    # FastAPI ignores unknown parameters. Never silently broaden an error query.
+    if "outcome" in request.query_params or "no_engine" in request.query_params:
         raise BadRequestException(
-            message="outcome and no_engine require an unscoped query"
+            message="Use http_status for list filtering. Inspect trace details for outcome and engine spans."
         )
     if http_status and scope not in ("platform", "router"):
         raise BadRequestException(
             message="HTTP status requires platform or router scope"
         )
     position = _page_position(cursor, window, start, end)
-    if (
-        scope
-        and cursor
-        and (
-            (start is not None and start != position.start)
-            or (end is not None and end != position.end)
-        )
+    if cursor and (
+        (start is not None and start != position.start)
+        or (end is not None and end != position.end)
     ):
         raise BadRequestException(message="Trace page cursor does not match range")
-    # Legacy callers have no query hash. Never resume a lightweight cursor
-    # through the branch-based query, or reuse one across models or filters.
-    if scope:
-        key = [
-            model_id,
-            scope,
-            q or None,
-            instance_id,
-            http_status,
-            position.start,
-            position.end,
-        ]
-        query_hash = hashlib.sha256(json.dumps(key).encode()).hexdigest()
-        if cursor is not None and position.query_hash != query_hash:
-            raise BadRequestException(message="Trace page cursor does not match query")
-        position.query_hash = query_hash
-        page = await search_trace_entries(
-            _query_client(request),
-            _query_url(),
-            model_id,
-            position=position,
-            page_size=page_size,
-            scope=scope,
-            identifier=q or None,
-            http_status=http_status,
-            instance_id=instance_id,
-        )
-    else:
-        if position.query_hash is not None:
-            raise BadRequestException(message="Trace page cursor does not match query")
-        page = await search_request_trace_page(
-            _query_client(request),
-            _query_url(),
-            model_id,
-            position=position,
-            page_size=page_size,
-            identifier=q or None,
-            outcome=outcome,
-            instance_id=instance_id,
-            no_engine=no_engine,
-        )
+    key = [
+        model_id,
+        scope,
+        q or None,
+        instance_id,
+        http_status,
+        position.start,
+        position.end,
+    ]
+    query_hash = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+    if cursor is not None and position.query_hash != query_hash:
+        raise BadRequestException(message="Trace page cursor does not match query")
+    position.query_hash = query_hash
+    if not get_global_config().use_trace_index():
+        raise ServiceUnavailableException("Trace index is unavailable")
+    page = await search_index(
+        session,
+        model_id,
+        position=position,
+        page_size=page_size,
+        scope=scope,
+        identifier=q or None,
+        http_status=http_status,
+        instance_id=instance_id,
+    )
     await _populate_request_metrics(session, model_id, page.items)
     return page
 
@@ -263,7 +244,7 @@ def _page_position(
                 message="Provide start and end in the past with a span of up to 7 days"
             ) from None
         start, end = int(interval.start), int(interval.end)
-    return TracePagePosition(start=start, end=end, before=end)
+    return TracePagePosition(start=start, end=end)
 
 
 def _decode_cursor(cursor: str, now: int) -> TracePagePosition:
@@ -274,23 +255,13 @@ def _decode_cursor(cursor: str, now: int) -> TracePagePosition:
     except ValueError:
         raise BadRequestException(message="Invalid trace page cursor") from None
     if (
-        not position.start < position.before <= position.end <= now + 1
+        not position.start < position.end <= now + 1
         or position.end - position.start > 7 * 24 * 3600
     ):
         raise BadRequestException(message="Invalid trace page cursor")
-    # A trace boundary cannot be resumed as a span boundary. An initial
-    # cursor with just the fixed window can still reopen the first page.
-    if position.query_hash is not None and (
-        position.before != position.end
-        or position.boundary is not None
-        or position.partial is not None
-        or position.after_request is not None
-        or (position.skipped and position.after_entry is None)
-    ):
-        raise BadRequestException(message="Invalid trace entry cursor")
     if position.after_entry is not None:
         second = position.after_entry[0] // 1_000_000_000
-        if position.query_hash is None or not position.start <= second < position.end:
+        if not position.start <= second < position.end:
             raise BadRequestException(message="Invalid trace entry cursor")
     return position
 
@@ -323,7 +294,6 @@ async def get_trace(
 
 
 _MAX_TRACE_INGEST_BYTES = 4 * 1024 * 1024
-_TRACE_INGEST_TIMEOUT = 5
 
 
 def _trace_target(
@@ -389,7 +359,9 @@ def _decode_trace_batch(body: bytes, encoding: str):
     return batch, _worker_trace_targets(batch)
 
 
-def _filter_trace_batch(batch, assigned: set[tuple[int, int]]) -> tuple[bytes, int]:
+def _filter_trace_batch(
+    batch, assigned: set[tuple[int, int]]
+) -> tuple[bytes, int, ExportTraceServiceRequest]:
     filtered = ExportTraceServiceRequest()
     rejected = 0
     for group in batch.resource_spans:
@@ -415,19 +387,12 @@ def _filter_trace_batch(batch, assigned: set[tuple[int, int]]) -> tuple[bytes, i
                 del accepted_group.scope_spans[-1]
         if not accepted_group.scope_spans:
             del filtered.resource_spans[-1]
-    return filtered.SerializeToString(), rejected
+    return filtered.SerializeToString(), rejected, filtered
 
 
 async def _trace_cpu_work(function, *args, limiter: Optional[asyncio.Semaphore] = None):
-    # Cancelling the await cannot stop a running decoder thread. Drain it before
-    # releasing its CPU slot so cancellations cannot evade the cap.
     async with limiter or asyncio.Semaphore(1):
-        task = asyncio.create_task(asyncio.to_thread(function, *args))
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await asyncio.gather(task, return_exceptions=True)
-            raise
+        return await _run_trace_thread(function, *args)
 
 
 async def _authorize_trace_batch(
@@ -436,7 +401,7 @@ async def _authorize_trace_batch(
     worker: Worker,
     *,
     limiter: Optional[asyncio.Semaphore] = None,
-) -> tuple[bytes, str, int]:
+) -> tuple[bytes, str, int, ExportTraceServiceRequest]:
     batch, targets = await _trace_cpu_work(
         _decode_trace_batch, body, encoding, limiter=limiter
     )
@@ -465,12 +430,12 @@ async def _authorize_trace_batch(
                     ):
                         assigned.add((instance.model_id, instance.id))
     if targets <= assigned:
-        return body, encoding, 0
+        return body, encoding, 0, batch
     # A Worker batch can include final spans from deleted or reassigned instances.
-    body, rejected = await _trace_cpu_work(
+    body, rejected, filtered = await _trace_cpu_work(
         _filter_trace_batch, batch, assigned, limiter=limiter
     )
-    return body, "", rejected
+    return body, "", rejected, filtered
 
 
 async def ingest_worker_traces(
@@ -492,7 +457,7 @@ async def _ingest_worker_trace_batch(
 
     cfg = get_global_config()
     ingest_url = cfg.get_trace_ingest_url() if cfg else None
-    if not ingest_url:
+    if not ingest_url and not getattr(request.app.state, "trace_grpc_export", None):
         raise ServiceUnavailableException("Trace ingest is not configured")
 
     content_type = (
@@ -519,7 +484,7 @@ async def _ingest_worker_trace_batch(
             raise HTTPException(status_code=413, detail="Trace batch is too large")
         body.extend(chunk)
     payload = bytes(body)
-    payload, content_encoding, rejected = await _authorize_trace_batch(
+    payload, content_encoding, rejected, batch = await _authorize_trace_batch(
         payload, content_encoding, principal.worker, limiter=limiter
     )
     rejection_message = "Discarded spans for deleted or unassigned instances"
@@ -529,41 +494,27 @@ async def _ingest_worker_trace_batch(
         result.partial_success.error_message = rejection_message
         return Response(result.SerializeToString(), media_type="application/x-protobuf")
 
-    client: Optional[aiohttp.ClientSession] = getattr(
-        request.app.state, "tempo_ingest_client", None
-    )
-    if client is None:
-        raise ServiceUnavailableException("Trace ingest client is unavailable")
-
-    headers = {"Content-Type": "application/x-protobuf"}
-    if content_encoding:
-        headers["Content-Encoding"] = content_encoding
-
     try:
-        async with client.post(
+        status, body, media_type = await forward_trace_batch(
+            request.app.state,
             ingest_url,
-            data=payload,
-            headers=headers,
-            allow_redirects=False,
-            timeout=aiohttp.ClientTimeout(total=_TRACE_INGEST_TIMEOUT),
-        ) as resp:
-            resp_body = await resp.read()
-            if 200 <= resp.status < 300:
-                result = ExportTraceServiceResponse.FromString(resp_body)
-                if rejected:
-                    result.partial_success.rejected_spans += rejected
-                    result.partial_success.error_message = rejection_message
-                    resp_body = result.SerializeToString()
-            media_type = (
-                resp.headers.get("Content-Type", "application/x-protobuf")
-                .partition(";")[0]
-                .strip()
-            )
-            return Response(
-                content=resp_body,
-                status_code=resp.status,
-                media_type=media_type or "application/x-protobuf",
-            )
+            payload,
+            batch=batch,
+            encoding=content_encoding,
+        )
+        if rejected and 200 <= status < 300:
+            result = ExportTraceServiceResponse.FromString(body)
+            result.partial_success.rejected_spans += rejected
+            result.partial_success.error_message = rejection_message
+            body = result.SerializeToString()
+        return Response(content=body, status_code=status, media_type=media_type)
+    except grpc.aio.AioRpcError as exc:
+        code = {
+            grpc.StatusCode.INVALID_ARGUMENT: 400,
+            grpc.StatusCode.UNAUTHENTICATED: 401,
+            grpc.StatusCode.PERMISSION_DENIED: 403,
+        }.get(exc.code(), 503)
+        raise HTTPException(status_code=code, detail="Trace export failed") from None
     except (aiohttp.ClientError, asyncio.TimeoutError, DecodeError):
         raise ServiceUnavailableException(
             "Trace ingest service is unavailable"

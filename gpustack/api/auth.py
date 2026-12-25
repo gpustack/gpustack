@@ -327,7 +327,6 @@ async def authenticate_request(
         elif (
             (bearer_token or x_api_key)
             and not basic_credentials
-            and not cookie_token
             and session is None
             and not _has_authenticated_hooks(request)
         ):
@@ -378,6 +377,9 @@ async def _resolve_request_identity(
 ) -> Tuple[Optional[User], Optional[ApiKey], Optional[HTTPException]]:
     """Resolve presented credentials into an identity.
 
+    Explicit per-request credentials (Basic, Bearer, X-API-Key) take precedence
+    over ambient session cookies when both are sent on the same request.
+
     Returns ``(user, api_key, error)``; every failure is an outcome
     rather than a raise, so the ``on_authenticated`` hooks observe the
     same result the client will get.
@@ -387,13 +389,13 @@ async def _resolve_request_identity(
     try:
         if basic_credentials:
             user = await authenticate_basic_user(session, basic_credentials)
-        elif cookie_token:
-            jwt_manager: JWTManager = request.app.state.jwt_manager
-            user = await get_user_from_jwt_token(session, jwt_manager, cookie_token)
         elif bearer_token or x_api_key:
             token = (bearer_token.credentials if bearer_token else None) or x_api_key
             if token is not None:
                 user, api_key = await get_user_from_api_token(session, token)
+        elif cookie_token:
+            jwt_manager: JWTManager = request.app.state.jwt_manager
+            user = await get_user_from_jwt_token(session, jwt_manager, cookie_token)
     except HTTPException as e:
         return None, None, e
     except Exception as e:

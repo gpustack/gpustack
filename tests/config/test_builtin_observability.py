@@ -673,3 +673,33 @@ def test_provider_dashboard_json_matches_declaration():
         if uid.startswith("gpustack-") and uid not in platform and uid not in declared
     )
     assert not orphans, f"dashboards nothing declares: {orphans}"
+
+
+@pytest.mark.parametrize("helm", [False, True])
+def test_queryable_external_traces_use_server_ingest(tmp_path, monkeypatch, helm):
+    from gpustack.config.config import worker_trace_endpoint
+
+    monkeypatch.setenv("GPUSTACK_RUN_DIR", str(tmp_path / "run"))
+    if helm:
+        monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "kube-api")
+    else:
+        monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    cfg = Config(
+        data_dir=str(tmp_path),
+        gateway_mode="disabled",
+        trace_otlp_endpoint="127.0.0.1:4317",
+        trace_query_url="http://tempo:3200",
+        trace_receiver_tls_dir="/etc/receiver" if helm else None,
+    )
+    assert cfg.use_trace_index()
+    assert cfg.server_trace_endpoint == "127.0.0.1:14317"
+    assert cfg.get_trace_receiver_tls_dir() != cfg.get_trace_tls_dir()
+    assert worker_trace_endpoint(cfg) is None
+    assert cfg.trace_otlp_endpoint == "127.0.0.1:4317"
+    cfg.trace_query_url = None
+    assert not cfg.use_trace_index()
+    assert cfg.server_trace_endpoint == "127.0.0.1:4317"
+    assert worker_trace_endpoint(cfg) == "127.0.0.1:4317"
+    cfg.disable_tracing = True
+    assert not cfg.use_trace_index()
+    assert cfg.server_trace_endpoint is None

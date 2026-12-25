@@ -145,16 +145,18 @@ Harici alıcının kimlik doğrulaması ve ağ yalıtımı operatörün sorumlul
 ### Docker'ı Yapılandırma { #configure-docker }
 
 1. Günlük aktarımını etkinleştirmek için sunucuda ve günlük aktaran her ayrı çalışanda `GPUSTACK_LOG_OTLP_ENDPOINT=http://<collector-host>:4318/v1/logs` değerini ayarlayın. `/var/run/docker.sock:/var/run/docker.sock` soketini bağlayın ve `docker logs` komutunu destekleyen bir günlük sürücüsü kullanın.
-2. İzleri harici bir alıcıya aktarmak için sunucuda ve her ayrı çalışanda `GPUSTACK_TRACE_OTLP_ENDPOINT=<collector-host>:4317` değerini ayarlayın. Uzak çalışanlarla yerleşik Tempo'yu kullanmak için [Mevcut Docker Çalışanlarında İzlemeyi Etkinleştirme](../upgrade/cluster.md#enable-tracing-on-existing-docker-workers) bölümüne bakın.
+2. Sunucuda `GPUSTACK_TRACE_OTLP_ENDPOINT=<collector-host>:4317` ayarlayın. Harici Tempo için sunucuda `GPUSTACK_TRACE_QUERY_URL` değerini de ayarlayın. Ayrı çalışanlarda uç nokta yalnızca sorgulama olmadan dışa aktarma için gereklidir. Uzak çalışanlarla yerleşik Tempo'yu kullanmak için [Mevcut Docker Çalışanlarında İzlemeyi Etkinleştirme](../upgrade/cluster.md#enable-tracing-on-existing-docker-workers) bölümüne bakın.
 3. `<collector-host>` yerine bu konteynerlerin erişebildiği bir ad veya adres yazın. Değişkenleri `docker run -e` ile ya da Compose dosyanızdaki `environment` altında iletin, ardından konteynerleri yeniden oluşturun.
 
 Docker, Tempo ve Alloy'u GPUStack kapsayıcısında çalıştırır. Tempo, WAL ve blokları `<data_dir>/tempo` altında saklar ve varsayılan olarak hem sorguları hem OTLP alımını yalnızca loopback (`127.0.0.1`) üzerinden dinler. Ayrı Docker Worker'ları, `4317` portunu açmadan yerel Worker ve motor span'lerini Sunucu'nun kimlik doğrulamalı iz alım API'si üzerinden otomatik olarak iletir. İz dosyaları sunucu veri biriminin yaşam döngüsünü izler. Blok saklama süresini değiştirmek için Sunucu'da `GPUSTACK_BUILTIN_TEMPO_RETENTION` değerini ayarlayıp kapsayıcıyı yeniden oluşturun.
+
+Tek bir GPUStack kurulumunda yükü Docker üzerinde çalışan birden fazla sunucu replikasına dağıtıyorsanız her replikada `GPUSTACK_TRACE_OTLP_ENDPOINT` ve `GPUSTACK_TRACE_QUERY_URL` değerlerini aynı harici Tempo örneğini veya kiracısını kullanacak şekilde yapılandırın. Her replika kendi yerleşik Tempo örneğini kullanırsa replikalar farklı iz listeleri döndürebilir veya listedeki bazı izlerin ayrıntılarını getiremeyebilir.
 
 `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` değişikliği karşılıklı TLS'yi kapatmaz. Worker'lar Tempo istemci sertifikaları yerine Sunucu API'sini kullanır. Tempo yapılandırması hazırlanamazsa kapsayıcı başlatma hata ile durur.
 
 ### Helm'i Yapılandırma { #configure-helm }
 
-1. Her GPUStack sürümünün Helm values dosyasında alıcı uç noktalarını yapılandırın. Günlük aktarımını etkinleştirmek için `logging.endpoint`, harici iz alıcısı kullanmak için `tracing.endpoint` değerini ayarlayın. Yalnızca çalışan içeren sürümlerde `tracing.endpoint` değerini ayarlayarak sunucunun alıcısını kullanabilirsiniz.
+1. Günlükler için `logging.endpoint` ayarlayın. Harici Tempo için sunucu sürümünde `tracing.endpoint` ve `tracing.queryURL` ayarlayın. Çalışanlar otomatik olarak sunucu API’sini kullanır.
 
    ```yaml
    logging:
@@ -171,9 +173,9 @@ Tempo ve Alloy imajları, varsayılan değeri `docker.io` olan `global.hub` ayar
 
 Chart, Tempo'yu Sunucu Pod'larından ayrı çalıştırır ve varsayılan olarak `/var/tempo` yoluna bir `emptyDir` bağlar. Tempo Pod'u değiştirildiğinde bu birimde saklanan izler kaybolur. Pod değişimlerinde izleri korumak için `tracing.tempo.existingClaim` değerini sürümün ad alanındaki mevcut bir PVC'ye ayarlayın. Birim, `10001` UID'si veya grubu tarafından yazılabilir olmalıdır. Blok saklama süresini değiştirmek için `tracing.tempo.retention` değerini ayarlayın ve sürümü yükseltin. Saklama süresi boş veya geçersizse `168h` kullanılır.
 
-Worker'lar ve motorlar kimlik doğrulamalı Sunucu alım API'sini kullanır. Sunucu ve yerleşik Higress, Tempo'ya karşılıklı TLS ile yazar; çıkarım kapsayıcıları Tempo istemci kimlik bilgilerini almaz.
+Sorgulama etkinken yerleşik Higress, izleri karşılıklı TLS ile sunucuya iletir. Çalışanlar kimlik doğrulamalı sunucu API’sini kullanır. Doğrudan harici alıcıya gönderilen izler listede görünmez.
 
-GitOps dağıtımlarında, Sunucu sürümünün ad alanında bir Secret oluşturun ve adını `tracing.tempo.queryTLSSecretName` olarak ayarlayın. `ca.crt`, `server.crt`, `server.key`, `client.crt` ve `client.key` dosyalarını ekleyin. Sunucu sertifikası `<release>-tempo.<namespace>.svc.<cluster-domain>` adını kapsamalıdır. Sunucu ve istemci sertifikalarını yenilerken aynı CA'yı kullanın. Tempo ve Sunucu Pod'larını yenilenen sertifikalarla yeniden başlatmak için yeni bir Secret oluşturun ve Helm değerlerindeki adını güncelleyin. Higress'in SDS üzerinden alabilmesi için `client.crt` ve `client.key` ile aynı içerikleri sırasıyla `tls.crt` ve `tls.key` olarak da ekleyin. Yükseltmeden sonra iz kimlik bilgilerini sağlamak için mevcut model örneklerini yeniden başlatın.
+GitOps için sunucu alıcısında `tracing.receiverTLSSecretName`, yerleşik Tempo için `tracing.tempo.queryTLSSecretName` ayarlayın. Her Secret için `ca.crt`, `server.crt`, `server.key`, `client.crt` ve `client.key` gerekir. Alıcı sertifikası `127.0.0.1` ve `<release>-server-cluster-ip.<namespace>.svc.<cluster-domain>` adreslerini kapsamalıdır. Higress için alıcı istemci sertifikasını ve anahtarını `tls.crt` ve `tls.key` olarak da ekleyin. Tempo sertifikası `<release>-tempo.<namespace>.svc.<cluster-domain>` adresini kapsamalıdır.
 
 İz aktarım uç noktasını değiştirdikten sonra çalışan model örneklerini yeniden başlatın veya yeniden dağıtın.
 

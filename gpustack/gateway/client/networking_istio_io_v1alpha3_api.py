@@ -248,8 +248,20 @@ DEFAULT_MAX_INTERNAL_REDIRECTS = 10
 # does carry such pins -- its self-routing id resolves through the route's
 # alias and its ingress name matches videoIdRewriteOnRouteNamePrefix.
 # Re-entering would only miss the pin again.
+#
+# "model_denied" is not gpustack-lb's but ai-proxy's: the model the request
+# named is not one the delivered entry declares, and re-entering the route
+# would only re-select and be denied again. Listed here before the plugin
+# that emits it ships, so the predicate already excludes it when that plugin
+# is pinned; with the plugin this server ships against the reason never
+# appears and the entry is inert.
 LB_REJECTION_HEADER = "x-gpustack-lb-reject"
-LB_REJECTION_REASONS = ("no_candidate", "max_inflight", "pin_miss")
+LB_REJECTION_REASONS = (
+    "no_candidate",
+    "max_inflight",
+    "pin_miss",
+    "model_denied",
+)
 
 # Response predicates take a status class ("4xx") or an exact code ("503").
 # Exact codes exist because the LB re-selection trigger is one connectivity

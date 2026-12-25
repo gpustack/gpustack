@@ -212,7 +212,7 @@ def test_observability_endpoints_reach_server_and_workers(logs, trace_mode):
         env = container_env(docs, kind, name)
         assert env.get("GPUSTACK_LOG_OTLP_ENDPOINT") == (log_endpoint if logs else None)
         assert env.get("GPUSTACK_TRACE_OTLP_ENDPOINT") == (
-            None if trace_mode == "builtin" and kind == "DaemonSet" else trace_endpoint
+            None if kind == "DaemonSet" else trace_endpoint
         )
         assert env.get("GPUSTACK_DISABLE_TRACING") == (
             "true" if trace_mode == "disabled" else None
@@ -384,7 +384,7 @@ def test_bundled_tempo_uses_a_dedicated_workload_and_storage(replicas, claim_nam
         "client.key",
     }
     server = container_env(docs, "StatefulSet", "gpustack-server")
-    assert not any(name.startswith("GPUSTACK_BUILTIN_TEMPO_") for name in server)
+    assert server["GPUSTACK_BUILTIN_TEMPO_RETENTION"] == "12h"
     assert server["GPUSTACK_TRACE_ADVERTISE_ENDPOINT"] == "trace.example:4317"
     assert (
         server["GPUSTACK_TRACE_OTLP_ENDPOINT"]
@@ -459,10 +459,10 @@ def test_bundled_tempo_reuses_chart_managed_tls_secret(
     monkeypatch.setattr(sys.modules[__name__], "CHART", str(chart))
     template = chart / "templates" / "tempo.yaml"
     # Exercise the real template offline with a fixture in place of the cluster lookup.
-    lookup = 'lookup "v1" "Secret" .Release.Namespace $secretName'
+    lookup = 'lookup "v1" "Secret" $.Release.Namespace $secretName'
     source = template.read_text()
     assert lookup in source
-    template.write_text(source.replace(lookup, ".Values.testExistingTempoSecret"))
+    template.write_text(source.replace(lookup, "$.Values.testExistingTempoSecret"))
     data = {
         "ca.crt": "Y2E=",
         "server.crt": "c2VydmVy",
@@ -859,7 +859,7 @@ def test_bundled_higress_tracing_matches_embedded_settings(endpoint):
         setting,
     )
     effective_endpoint = (
-        "gpustack-tempo.inference.svc.cluster.local:4317"
+        "gpustack-server-cluster-ip.inference.svc.cluster.local:14317"
         if endpoint == ""
         else endpoint
     )
@@ -881,11 +881,11 @@ def test_bundled_higress_tracing_matches_embedded_settings(endpoint):
             if p["applyTo"] == "CLUSTER"
         )
         tls = cluster.pop("transport_socket")["typed_config"]
-        assert tls["sni"] == "gpustack-tempo.inference.svc.cluster.local"
+        assert tls["sni"] == "gpustack-server-cluster-ip.inference.svc.cluster.local"
         context = tls["common_tls_context"]
         assert context["tls_certificate_sds_secret_configs"] == [
             {
-                "name": "kubernetes://gpustack-tempo-query-tls",
+                "name": "kubernetes://gpustack-trace-receiver-tls",
                 "sds_config": {"ads": {}, "resource_api_version": "V3"},
             }
         ]
@@ -895,11 +895,13 @@ def test_bundled_higress_tracing_matches_embedded_settings(endpoint):
         ] == [
             {
                 "san_type": "DNS",
-                "matcher": {"exact": "gpustack-tempo.inference.svc.cluster.local"},
+                "matcher": {
+                    "exact": "gpustack-server-cluster-ip.inference.svc.cluster.local"
+                },
             }
         ]
         assert validation["validation_context_sds_secret_config"] == {
-            "name": "kubernetes://gpustack-tempo-query-tls-cacert",
+            "name": "kubernetes://gpustack-trace-receiver-tls-cacert",
             "sds_config": {"ads": {}, "resource_api_version": "V3"},
         }
     assert (
@@ -2101,3 +2103,57 @@ class TestWorkerOperatorSettingsAccess:
             and d["roleRef"]["name"] == role["metadata"]["name"]
         )
         assert binding["subjects"][0]["name"] == "gpustack-worker"
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_managed_trace_gateway_and_workers_use_server_ingest(external):
+    docs = render(
+        "--namespace",
+        "inference",
+        "--set",
+        "worker.enabled=true,tracing.tempo.retention=48h",
+        "--set-string",
+        (
+            "tracing.endpoint=collector:4317,tracing.queryURL=http://tempo:3200"
+            if external
+            else "tracing.endpoint="
+        ),
+    )
+    server = container_env(docs, "StatefulSet", "gpustack-server")
+    assert (
+        server["GPUSTACK_TRACE_RECEIVER_TLS_DIR"] == "/etc/gpustack/trace-receiver-tls"
+    )
+    assert server["GPUSTACK_BUILTIN_TEMPO_RETENTION"] == "48h"
+    assert ("GPUSTACK_TRACE_INGEST_URL" in server) == (not external)
+    worker = container_env(docs, "DaemonSet", "gpustack-worker")
+    assert "GPUSTACK_TRACE_OTLP_ENDPOINT" not in worker
+    service = next(
+        doc
+        for doc in docs
+        if doc["kind"] == "Service"
+        and doc["metadata"]["name"] == "gpustack-server-cluster-ip"
+    )
+    assert any(
+        p["port"] == 14317 and p["targetPort"] == "trace-grpc"
+        for p in service["spec"]["ports"]
+    )
+    gateway = next(
+        doc
+        for doc in docs
+        if doc["kind"] == "EnvoyFilter"
+        and doc["metadata"]["name"] == "gpustack-otel-tracing"
+    )
+    cluster = next(
+        p["patch"]["value"]
+        for p in gateway["spec"]["configPatches"]
+        if p["applyTo"] == "CLUSTER"
+    )
+    address = cluster["load_assignment"]["endpoints"][0]["lb_endpoints"][0]["endpoint"][
+        "address"
+    ]["socket_address"]
+    assert address == {
+        "address": "gpustack-server-cluster-ip.inference.svc.cluster.local",
+        "port_value": 14317,
+    }
+    assert cluster["transport_socket"]["typed_config"]["sni"] == address["address"]
+    assert "gpustack-trace-receiver-tls" in names(docs, "Secret")

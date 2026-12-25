@@ -28,7 +28,9 @@ Yeni Tempo Pod'u varsayılan olarak `emptyDir` kullanır ve her Pod değişimind
 
 ## Sürümü Yükseltme { #upgrade-the-release }
 
-Yerleşik Tempo için `tracing.tempo.queryTLSSecretName` ayarını kullandıysanız yükseltmeden önce ilgili Secret'ı güncelleyin. `tls.crt` ve `tls.key` alanlarına sırasıyla `client.crt` ve `client.key` ile aynı değerleri verin. Yerleşik Higress, Tempo'ya kimliğini doğrulamak için bu alanları kullanır.
+İz sorguları etkin olduğunda Higress, span verilerini mTLS üzerinden GPUStack iz alıcısına gönderir. Alıcı `tracing.receiverTLSSecretName` kullanır. GPUStack ile yerleşik Tempo arasındaki bağlantı için `tracing.tempo.queryTLSSecretName` ayarını koruyun.
+
+GitOps veya çevrimdışı şablon oluşturma kullanıyorsanız yükseltmeden önce alıcı için sabit bir Secret belirtin. Yerleşik Tempo kullanıyorsanız her iki Secret'ı da belirtin. Aksi halde her şablon oluşturma işleminde yeni bir CA üretilebilir. Alıcının Secret'ında Higress için `client.crt` ve `client.key` içeriklerini sırasıyla `tls.crt` ve `tls.key` alanlarına kopyalayın. Sertifika adları ve gerekli anahtarlar için [Helm'i Yapılandırma](../user-guide/observability.md#configure-helm) bölümüne bakın. Alıcı sertifikalarını yeniledikten sonra Server Pod'larını yeniden başlatın.
 
 Yükseltmenin bilinen, tekrarlanabilir bir sürüme ulaşması için hedef sürümü her zaman `--version <chart-version>` ile sabitleyin (chart sürümü GPUStack sürümüyle eşleşir, örneğin `2.2.0`) ve başlangıçta kullandığınız aynı `-f values.yaml` (ve/veya `--set`) işaretleriyle yükleme değerlerini yeniden kullanın ya da daha önce uygulanan değerleri korumak için `--reuse-values` kullanın. Sürüm adı, kurulum sırasında izlediğiniz dokümana bağlıdır: eski talimatlarda `gpustack`, güncel olanlarda `gpustack-server` kullanılır. Bu nedenle aşağıdaki komut, adı ad alanındaki StatefulSet'lerin `meta.helm.sh/release-name` ek açıklamalarından otomatik olarak türetir (GPUStack kümeleri aracılığıyla kaydedilen yalnızca çalışan sürümleri StatefulSet'e sahip olmadığından desenle dışlanır) ve yalnızca tam olarak bir eşleşen sürüm bulunduğunda yükseltmeyi çalıştırır:
 

@@ -3466,3 +3466,103 @@ async def test_system_principal_basic_auth_wrong_password_returns_401_without_se
                 username="system/worker/1", password="wrong-password"
             ),
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header_mode", ["bearer", "x_api_key"])
+async def test_explicit_api_key_takes_precedence_over_session_cookie(
+    monkeypatch, header_mode
+):
+    """Explicit Bearer or X-API-Key credentials override an ambient session cookie."""
+    key_user = _principal_double(id=42)
+    api_key = _api_token_double(id=99, user_id=42)
+    cookie_spy = AsyncMock(
+        side_effect=AssertionError("cookie auth must not override an explicit API key")
+    )
+    api_token_mock = AsyncMock(return_value=(key_user, api_key))
+
+    monkeypatch.setattr("gpustack.api.auth.get_user_from_jwt_token", cookie_spy)
+    monkeypatch.setattr("gpustack.api.auth.get_user_from_api_token", api_token_mock)
+
+    request = _make_request()
+    kwargs = {"cookie_token": "valid-session-jwt", "session": object()}
+    if header_mode == "bearer":
+        kwargs["bearer_token"] = HTTPAuthorizationCredentials(
+            scheme="Bearer", credentials="gpustack_abcd1234_secret"
+        )
+    else:
+        kwargs["x_api_key"] = "gpustack_abcd1234_secret"
+
+    user = await authenticate_request(request, **kwargs)
+
+    assert user is key_user
+    assert request.state.user is key_user
+    assert request.state.api_key is api_key
+    api_token_mock.assert_awaited_once()
+    cookie_spy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header_mode", ["bearer", "x_api_key"])
+async def test_invalid_explicit_api_key_does_not_fall_back_to_session_cookie(
+    monkeypatch, header_mode
+):
+    """An invalid explicit API key returns 401 rather than falling back to the cookie."""
+    cookie_spy = AsyncMock(
+        side_effect=AssertionError("cookie auth must not serve as fallback for bad key")
+    )
+    api_token_mock = AsyncMock(return_value=(None, None))
+
+    monkeypatch.setattr("gpustack.api.auth.get_user_from_jwt_token", cookie_spy)
+    monkeypatch.setattr("gpustack.api.auth.get_user_from_api_token", api_token_mock)
+
+    request = _make_request()
+    kwargs = {"cookie_token": "valid-session-jwt", "session": object()}
+    if header_mode == "bearer":
+        kwargs["bearer_token"] = HTTPAuthorizationCredentials(
+            scheme="Bearer", credentials="gpustack_invalid_secret"
+        )
+    else:
+        kwargs["x_api_key"] = "gpustack_invalid_secret"
+
+    with pytest.raises(UnauthorizedException):
+        await authenticate_request(request, **kwargs)
+
+    api_token_mock.assert_awaited_once()
+    cookie_spy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_api_key_with_session_cookie_uses_session_free_fast_path(monkeypatch):
+    """When an explicit API key is paired with a cookie and no hooks are
+    registered, authenticate_request stays on the session-free fast path."""
+    key_user = _principal_double(id=42)
+    api_key = _api_token_double(id=99, user_id=42)
+
+    def _no_session():
+        raise AssertionError(
+            "async_session() must not be opened on the session-free API key fast path"
+        )
+
+    cookie_spy = AsyncMock(
+        side_effect=AssertionError("cookie auth must not run when Bearer is present")
+    )
+    api_token_mock = AsyncMock(return_value=(key_user, api_key))
+
+    monkeypatch.setattr("gpustack.api.auth.async_session", _no_session)
+    monkeypatch.setattr("gpustack.api.auth.get_user_from_jwt_token", cookie_spy)
+    monkeypatch.setattr("gpustack.api.auth.get_user_from_api_token", api_token_mock)
+
+    request = _make_request()
+    user = await authenticate_request(
+        request,
+        bearer_token=HTTPAuthorizationCredentials(
+            scheme="Bearer", credentials="gpustack_abcd1234_secret"
+        ),
+        cookie_token="valid-session-jwt",
+    )
+
+    assert user is key_user
+    assert request.state.api_key is api_key
+    api_token_mock.assert_awaited_once_with(None, "gpustack_abcd1234_secret")
+    cookie_spy.assert_not_awaited()

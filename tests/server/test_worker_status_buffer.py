@@ -495,6 +495,9 @@ async def test_status_flush_write_through_preserves_utc_timestamps_and_ttl(
         key = cache_module.build_cache_key(WorkerService.get_by_id, 1)
         cached = await cache_module.cache.get(key)
         assert isinstance(cached, Worker)
+        from sqlalchemy import inspect as sa_inspect
+
+        assert sa_inspect(cached).detached is True
         assert cached.created_at.tzinfo == datetime.timezone.utc
         assert cached.updated_at.tzinfo == datetime.timezone.utc
         assert cached.heartbeat_time.tzinfo == datetime.timezone.utc
@@ -507,6 +510,46 @@ async def test_status_flush_write_through_preserves_utc_timestamps_and_ttl(
         assert wire["updated_at"].endswith("Z")
         assert wire["created_at"].endswith("Z")
         assert wire["heartbeat_time"].endswith("Z")
+    finally:
+        await cache_module.cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_status_flush_write_through_detaches_without_deepcopying_status(
+    monkeypatch, engine
+):
+    from gpustack.server import cache as cache_module
+
+    (received,) = _recent_times(1)
+    await _add_workers(engine, 1)
+    monkeypatch.setattr(observation, "_observation_started_at", None)
+    _flush_to(monkeypatch, engine)
+
+    status_payload = WorkerStatus()
+    deepcopy_calls = 0
+    orig_deepcopy = WorkerStatus.__deepcopy__
+
+    def counting_deepcopy(self, memo=None):
+        nonlocal deepcopy_calls
+        deepcopy_calls += 1
+        return orig_deepcopy(self, memo)
+
+    monkeypatch.setattr(WorkerStatus, "__deepcopy__", counting_deepcopy)
+    await cache_module.cache.clear()
+    try:
+        buffer.worker_status_flush_buffer[1] = {
+            "status": status_payload,
+            "heartbeat_time": received,
+        }
+        await buffer.flush_worker_status()
+
+        key = cache_module.build_cache_key(WorkerService.get_by_id, 1)
+        cached = await cache_module.cache.get(key)
+        assert cached is not None
+        assert cached.status is status_payload
+        # CommitEvent.snapshot() deep-copies once for the EventBus payload; the
+        # cache write-through detaches the committed row without a second copy.
+        assert deepcopy_calls == 1
     finally:
         await cache_module.cache.clear()
 

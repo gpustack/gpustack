@@ -1,13 +1,19 @@
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 from functools import partial
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
+from sqlalchemy import case, func
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.exceptions import (
     HTTPException as APIHTTPException,
     AlreadyExistsException,
     BadRequestException,
+    ConflictException,
     InternalServerErrorException,
     InvalidException,
     NotFoundException,
@@ -27,6 +33,7 @@ from gpustack.schemas.clusters import (
     CloudCredentialsPublic,
     CloudCredentialUpdate,
     CloudCredential,
+    Cluster,
     ClusterProvider,
 )
 from gpustack.cloud_providers.common import factory
@@ -35,6 +42,86 @@ from gpustack.schemas.principals import platform_principal_id
 
 router = APIRouter()
 
+_LINKED_CLUSTER_PREVIEW_LIMIT = 5
+
+
+async def _query_referencing_clusters(
+    session: AsyncSession,
+    credential_id: int,
+    owner_principal_id: Optional[int],
+) -> Tuple[bool, List[Tuple[int, str]], int]:
+    """Count active clusters referencing ``credential_id`` and fetch a bounded preview."""
+    owner_match = (
+        Cluster.owner_principal_id == owner_principal_id
+        if owner_principal_id is not None
+        else Cluster.owner_principal_id.is_(None)
+    )
+    count_stmt = select(
+        func.count(Cluster.id),
+        func.coalesce(func.sum(case((owner_match, 1), else_=0)), 0),
+    ).where(
+        Cluster.credential_id == credential_id,
+        Cluster.deleted_at.is_(None),
+    )
+    total_refs_raw, visible_total_raw = (await session.exec(count_stmt)).one()
+    total_refs = int(total_refs_raw or 0)
+    visible_total = int(visible_total_raw or 0)
+    if total_refs == 0:
+        return False, [], 0
+    if visible_total == 0:
+        return True, [], 0
+
+    preview_stmt = (
+        select(Cluster.id, Cluster.name)
+        .where(
+            Cluster.credential_id == credential_id,
+            Cluster.deleted_at.is_(None),
+            owner_match,
+        )
+        .order_by(Cluster.name.asc(), Cluster.id.asc())
+        .limit(_LINKED_CLUSTER_PREVIEW_LIMIT)
+    )
+    rows = (await session.exec(preview_stmt)).all()
+    preview = [
+        (cluster_id, cluster_name)
+        for cluster_id, cluster_name in rows
+        if cluster_id is not None
+    ]
+    return True, preview, visible_total
+
+
+def _credential_in_use_conflict(
+    credential_name: str,
+    visible_preview: List[Tuple[int, str]],
+    visible_total: int,
+) -> ConflictException:
+    if not visible_preview:
+        return ConflictException(
+            message=(
+                f"Cannot delete cloud credential '{credential_name}' because it is "
+                "currently in use by one or more clusters."
+            )
+        )
+    names = [cluster_name for _, cluster_name in visible_preview]
+    shown = ", ".join(f"'{n}'" for n in names)
+    extra = max(0, visible_total - len(names))
+    if extra > 0:
+        shown = f"{shown} (and {extra} more)"
+    noun = "cluster" if visible_total == 1 else "clusters"
+    return ConflictException(
+        message=(
+            f"Cannot delete cloud credential '{credential_name}' because it is "
+            f"currently used by {noun}: {shown}."
+        ),
+        details={
+            "clusters": [
+                {"id": cluster_id, "name": cluster_name}
+                for cluster_id, cluster_name in visible_preview
+            ],
+            "total": visible_total,
+        },
+    )
+
 
 @router.get("", response_model=CloudCredentialsPublic)
 async def list(
@@ -42,14 +129,17 @@ async def list(
     params: CloudCredentialListParams = Depends(),
     name: str = None,
     search: str = None,
+    provider: Optional[ClusterProvider] = None,
 ):
     fuzzy_fields = {}
     if search:
         fuzzy_fields = {"name": search}
 
-    fields = {"deleted_at": None}
+    fields: Dict[str, Any] = {"deleted_at": None}
     if name:
-        fields = {"name": name}
+        fields["name"] = name
+    if provider is not None:
+        fields["provider"] = provider
 
     if params.watch:
         return StreamingResponse(
@@ -143,6 +233,12 @@ async def update(
                 message=f"Cloud credential {field} cannot be changed"
             )
 
+    # Preserve the stored secret when an edit leaves it blank or null.
+    if "secret" in input.model_fields_set and (
+        input.secret is None or not input.secret.strip()
+    ):
+        input.model_fields_set.discard("secret")
+
     try:
         await CloudCredential.update(existing, session=session, source=input)
     except APIHTTPException:
@@ -162,8 +258,30 @@ async def delete(session: SessionDep, ctx: TenantContextDep, id: int):
         raise NotFoundException(message=f"cloud credential {id} not found")
     assert_org_owned_writable(ctx, existing, resource_label="cloud credential")
 
+    # Snapshot scalar identifiers before delete() so an IntegrityError rollback
+    # cannot leave ORM attributes expired when re-querying referencing clusters.
+    credential_id = existing.id
+    credential_name = existing.name
+    owner_principal_id = existing.owner_principal_id
+
+    has_refs, visible_preview, visible_total = await _query_referencing_clusters(
+        session, credential_id, owner_principal_id
+    )
+    if has_refs:
+        raise _credential_in_use_conflict(
+            credential_name, visible_preview, visible_total
+        )
+
     try:
         await existing.delete(session=session)
+    except IntegrityError:
+        await session.rollback()
+        has_refs, visible_preview, visible_total = await _query_referencing_clusters(
+            session, credential_id, owner_principal_id
+        )
+        raise _credential_in_use_conflict(
+            credential_name, visible_preview, visible_total
+        )
     except Exception as e:
         raise InternalServerErrorException(
             message=f"Failed to delete cloud credential: {e}"

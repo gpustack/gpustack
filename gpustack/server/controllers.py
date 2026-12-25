@@ -5927,6 +5927,22 @@ async def ensure_route_generic_proxy_router_config(
     )
 
 
+def model_served_names(model: Model) -> Set[str]:
+    """Every name a deployment serves: its own, and each LoRA adapter's.
+
+    The LoRA names are the ``<base>:<lora>`` form the LoRA child route's
+    target carries as its ``overridden_model_name``, which is what the
+    gateway's own rewrite writes into the request body — so they are the
+    names the deployment's ai-proxy entry has to map to themselves.
+    """
+    names = {model.name}
+    names.update(
+        lora_route_name_for(model.name, entry.lora_name)
+        for entry in normalized_lora_list(model)
+    )
+    return names
+
+
 async def sync_model_ai_proxy(
     cfg: Config,
     session: AsyncSession,
@@ -5936,10 +5952,13 @@ async def sync_model_ai_proxy(
     """Reconcile ONE deployment's ai-proxy entry.
 
     The content is a pure function of the deployment — its instances'
-    registries, its cluster's registration token, its anthropic selector.
-    Model names a deployment serves (LoRA aliases, overrides) never enter:
-    they are expressed on the mapper/lb CR, while ai-proxy only attaches
-    the per-deployment credential to the deployment's own services.
+    registries, its cluster's registration token, its anthropic selector,
+    and the names it serves. Those names enter as the entry's
+    ``modelMapping``: ai-proxy picks the entry by the cluster the request is
+    delivered to, so the mapping is what makes the model name follow
+    delivery instead of the version of the rewrite the gateway happened to
+    apply. The rewrite itself stays on the mapper/lb CR — the entry only
+    decides what a name that reached this deployment becomes.
 
     The route reference read is an EXISTENCE gate only: no non-deleted
     target means no rule (and the provider goes unreferenced); one target or
@@ -5951,6 +5970,9 @@ async def sync_model_ai_proxy(
     The caller is the Model controller: model and instance events own
     the ai-proxy CR, and route CRUD enqueues the affected models when a
     reference appears or disappears (see notify_model_ai_proxy_change).
+    A deployment edit that changes the names it serves — an adapter added,
+    removed or renamed — arrives as a model event, so the entry is rebuilt
+    with it.
     """
     owned_provider_ids = {mcp_handler.model_ai_proxy_provider_id(model_id)}
 
@@ -5997,6 +6019,8 @@ async def sync_model_ai_proxy(
                     request_priority_target=mcp_handler.request_priority_target(
                         execution_model, backend_families, backend_seeds
                     ),
+                    base_model_name=model.name,
+                    served_names=model_served_names(model),
                 )
                 group.service_names.update(service_names)
 

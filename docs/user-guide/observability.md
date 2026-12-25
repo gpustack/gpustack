@@ -141,16 +141,18 @@ External receiver authentication and network isolation are the operator's respon
 ### Configure Docker
 
 1. To enable log export, set `GPUSTACK_LOG_OTLP_ENDPOINT=http://<collector-host>:4318/v1/logs` on the Server and each separate Worker that exports logs. Mount `/var/run/docker.sock:/var/run/docker.sock` and use a logging driver that supports `docker logs`.
-2. To export traces to an external receiver, set `GPUSTACK_TRACE_OTLP_ENDPOINT=<collector-host>:4317` on the Server and each separate Worker. To use built-in Tempo with remote Workers, see [Enable Tracing on Existing Docker Workers](../upgrade/cluster.md#enable-tracing-on-existing-docker-workers).
+2. Set `GPUSTACK_TRACE_OTLP_ENDPOINT=<collector-host>:4317` on the Server. For external Tempo, also set `GPUSTACK_TRACE_QUERY_URL` there. Only configure the endpoint on separate Workers for export without queries. To use built-in Tempo with remote Workers, see [Enable Tracing on Existing Docker Workers](../upgrade/cluster.md#enable-tracing-on-existing-docker-workers).
 3. Replace `<collector-host>` with a name or address reachable from those containers. Pass the variables with `docker run -e` or under `environment` in your Compose file, then recreate the containers.
 
 Docker runs Tempo and Alloy inside the GPUStack container. Tempo stores its WAL and blocks under `<data_dir>/tempo` and listens on loopback (`127.0.0.1`) by default for both queries and OTLP ingest. Separate Docker Workers automatically forward local Worker and engine spans to the Server's authenticated trace ingest API without exposing port `4317`. Trace files follow the lifecycle of the Server data volume. To change block retention, set `GPUSTACK_BUILTIN_TEMPO_RETENTION` on the Server and recreate its container.
+
+If you load-balance multiple Docker Server replicas within one GPUStack installation, configure `GPUSTACK_TRACE_OTLP_ENDPOINT` and `GPUSTACK_TRACE_QUERY_URL` on each replica to use the same external Tempo instance or tenant. With separate local Tempo stores, replicas can return different trace lists or show entries whose details they cannot retrieve.
 
 Changing `GPUSTACK_BUILTIN_TEMPO_OTLP_LISTEN_ADDRESS` does not disable mutual TLS. Workers use the Server API instead of receiving Tempo client certificates. If Tempo configuration cannot be prepared, container startup fails with an error.
 
 ### Configure Helm
 
-1. Configure the endpoints in the Helm values of each GPUStack release. Set `logging.endpoint` to enable log export and `tracing.endpoint` to use an external trace receiver. Worker-only releases can use the Server's receiver by setting `tracing.endpoint`.
+1. Configure `logging.endpoint` for logs. For external Tempo, set `tracing.endpoint` and `tracing.queryURL` on the Server release. Workers use the Server API automatically.
 
    ```yaml
    logging:
@@ -167,9 +169,9 @@ The Tempo and Alloy images use `global.hub`, which defaults to `docker.io`. For 
 
 The Chart runs Tempo separately from the Server Pods and mounts an `emptyDir` at `/var/tempo` by default. Replacing the Tempo Pod discards traces stored on this volume. To persist traces across Pod replacements, set `tracing.tempo.existingClaim` to an existing PVC in the release namespace. The volume must be writable by UID or group `10001`. To change block retention, set `tracing.tempo.retention` and upgrade the release. An empty or invalid retention value uses `168h`.
 
-Workers and engines use the authenticated Server ingest API. The Server and bundled Higress use mutual TLS to write to Tempo; inference containers do not receive Tempo client credentials.
+When trace queries are enabled, bundled Higress sends spans to the Server over mTLS. Workers use the authenticated Server API. Traces sent directly to an external collector bypass the request list.
 
-For GitOps deployments, create a Secret in the Server release's namespace and set `tracing.tempo.queryTLSSecretName` to its name. Include `ca.crt`, `server.crt`, `server.key`, `client.crt`, and `client.key`. The server certificate must cover `<release>-tempo.<namespace>.svc.<cluster-domain>`. Use the same CA when renewing the server and client certificates. Create a new Secret and update its name in the Helm values to roll the Tempo and Server Pods with the renewed certificates. Also include `tls.crt` and `tls.key` containing the same client certificate and key as `client.crt` and `client.key`; Higress obtains these through SDS. Restart existing model instances after upgrading to provision their trace credentials.
+For GitOps, set `tracing.receiverTLSSecretName` for Server ingest and `tracing.tempo.queryTLSSecretName` for bundled Tempo. Each Secret needs `ca.crt`, `server.crt`, `server.key`, `client.crt` and `client.key`. The receiver certificate must cover `127.0.0.1` and `<release>-server-cluster-ip.<namespace>.svc.<cluster-domain>`. Include copies of the receiver client certificate and key as `tls.crt` and `tls.key` for Higress. The Tempo certificate must cover `<release>-tempo.<namespace>.svc.<cluster-domain>`.
 
 Restart or redeploy running model instances after changing their trace export endpoint.
 

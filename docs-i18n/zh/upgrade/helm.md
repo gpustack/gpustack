@@ -24,7 +24,9 @@
 
 ## 升级 Release { #upgrade-the-release }
 
-如果为内置 Tempo 配置了 `tracing.tempo.queryTLSSecretName`，请先更新该 Secret，再升级。将 `tls.crt` 和 `tls.key` 的值分别设为与 `client.crt` 和 `client.key` 相同。内置 Higress 使用这两个字段向 Tempo 进行身份认证。
+启用追踪查询后，Higress 通过 mTLS 将 Span 发送到 GPUStack 追踪接收端。接收端使用 `tracing.receiverTLSSecretName`。请保留 `tracing.tempo.queryTLSSecretName`，供 GPUStack 连接内置 Tempo。
+
+使用 GitOps 或离线渲染时，请在升级前为接收端指定固定的 Secret。使用内置 Tempo 时需同时指定这两个 Secret，否则重复渲染可能生成新的 CA。在接收端 Secret 中，将 `client.crt` 和 `client.key` 的内容分别复制到 `tls.crt` 和 `tls.key`，供 Higress 使用。证书域名和必需字段见[配置 Helm](../user-guide/observability.md#configure-helm)。轮换接收端证书后，请重启 Server Pod。
 
 始终通过 `--version <chart-version>` 固定目标版本，以确保升级到已知且可重复部署的版本（Chart 版本与 GPUStack 发布版本对应，例如 `2.2.0`），并通过传入安装时使用的相同 `-f values.yaml` 和/或 `--set` 参数复用配置，也可以使用 `--reuse-values` 保留之前应用的值。release 名称取决于安装时遵循的文档——旧版文档使用 `gpustack`，当前文档使用 `gpustack-server`——因此下面的命令会从命名空间内各 StatefulSet 的 `meta.helm.sh/release-name` 注解中自动推导该名称（通过 GPUStack 集群注册产生的 worker-only release 不拥有 StatefulSet，会被匹配模式排除），且只有在恰好找到一个匹配的 release 时才会执行升级：
 

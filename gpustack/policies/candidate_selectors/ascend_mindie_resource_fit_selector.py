@@ -14,6 +14,7 @@ from gpustack.policies.candidate_selectors.base_candidate_selector import (
     ModelAttentionTypeEnum,
     RequestEstimateUsage,
     ScheduleCandidatesSelector,
+    gpu_utilization_requirement,
 )
 from gpustack.policies.event_recorder.recorder import (
     EventCollector,
@@ -997,7 +998,7 @@ class AscendMindIEResourceFitSelector(ScheduleCandidatesSelector):
             self._scheduling_messages.append(
                 f"With --npu-memory-fraction={self._serving_params.npu_memory_fraction}, "
                 f"all GPUs combined need to provide at least {(byte_to_gib(request_usage.vram) / self._serving_params.npu_memory_fraction):.2f} GiB of total VRAM "
-                f"and each GPU needs {int(self._serving_params.npu_memory_fraction * 100)}% of allocatable VRAM."
+                f"and {gpu_utilization_requirement(self._serving_params.npu_memory_fraction)}."
             )
 
         # Statisfy the selected devices count, if specified.

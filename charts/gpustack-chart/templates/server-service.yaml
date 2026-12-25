@@ -52,6 +52,12 @@ spec:
       protocol: TCP
       port: {{ .Values.server.metricsPort }}
       targetPort: {{ .Values.server.metricsPort }}
+    {{- if include "gpustack.traceIndexEnabled" . }}
+    - name: trace-grpc
+      protocol: TCP
+      port: 14317
+      targetPort: trace-grpc
+    {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress

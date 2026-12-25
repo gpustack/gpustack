@@ -1824,7 +1824,7 @@ async def test_select_candidates_4x_64gx8(config, m, expected):
             ),
             [
                 """- The model requires approximately 156.24 GiB VRAM and 0.5 GiB RAM.
-- With --npu-memory-fraction=0.2, all GPUs combined need to provide at least 781.20 GiB of total VRAM and each GPU needs 20% of allocatable VRAM.
+- With --npu-memory-fraction=0.2, all GPUs combined need to provide at least 781.20 GiB of total VRAM and each GPU needs at least 20% of its total VRAM allocatable.
 - The optimal combination ['ascend_0', 'ascend_1'] provides 102.4 GiB of allocatable VRAM.
 - Cannot find a suitable worker combination to run the model in distributed mode. If you are confident that the resources are sufficient, you may manually schedule the model by selecting the workers and devices."""
             ],
@@ -1845,7 +1845,7 @@ async def test_select_candidates_4x_64gx8(config, m, expected):
             ),
             [
                 """- The model requires approximately 156.24 GiB VRAM and 0.5 GiB RAM.
-- With --npu-memory-fraction=0.2, all GPUs combined need to provide at least 781.20 GiB of total VRAM and each GPU needs 20% of allocatable VRAM.
+- With --npu-memory-fraction=0.2, all GPUs combined need to provide at least 781.20 GiB of total VRAM and each GPU needs at least 20% of its total VRAM allocatable.
 - The optimal combination ['ascend_2', 'ascend_3', 'ascend_1'] provides 76.8 GiB of allocatable VRAM. There are 1 worker that can provide 2 devices, as the workers in the combination, but some devices among them fail to meet requirements.
 - Cannot find a suitable worker combination to run the model in distributed mode. If you are confident that the resources are sufficient, you may manually schedule the model by selecting the workers and devices."""
             ],
@@ -1867,7 +1867,7 @@ async def test_select_candidates_4x_64gx8(config, m, expected):
             ),
             [
                 """- The model requires approximately 156.24 GiB VRAM and 0.5 GiB RAM.
-- With --npu-memory-fraction=0.2, all GPUs combined need to provide at least 781.20 GiB of total VRAM and each GPU needs 20% of allocatable VRAM.
+- With --npu-memory-fraction=0.2, all GPUs combined need to provide at least 781.20 GiB of total VRAM and each GPU needs at least 20% of its total VRAM allocatable.
 - The largest available worker has 51.2 GiB allocatable VRAM, 4/4 of GPUs meet the VRAM utilization ratio, providing 10.24 GiB of allocatable VRAM."""
             ],
         ),
@@ -1968,9 +1968,9 @@ async def test_select_candidates_2x_64gx4_2x_64gx2_check_msg(
             ),
             [
                 """- The model requires approximately 156.24 GiB VRAM and 0.5 GiB RAM.
-- With --npu-memory-fraction=0.9, all GPUs combined need to provide at least 173.60 GiB of total VRAM and each GPU needs 90% of allocatable VRAM.
+- With --npu-memory-fraction=0.9, all GPUs combined need to provide at least 173.60 GiB of total VRAM and each GPU needs at least 90% of its total VRAM allocatable.
 - Manual GPU selection resulted in resource overcommit.
-- Selected GPUs have 307.20 GiB allocatable VRAM, 0/8 of GPUs meet the VRAM utilization ratio, providing 276.48 GiB of allocatable VRAM."""
+- Selected GPUs have 307.20 GiB allocatable VRAM, 0/8 of GPUs meet the VRAM utilization ratio, providing 0.00 GiB of allocatable VRAM."""
             ],
         ),
         (
@@ -2002,9 +2002,9 @@ async def test_select_candidates_2x_64gx4_2x_64gx2_check_msg(
             ),
             [
                 """- The model requires approximately 156.24 GiB VRAM and 0.5 GiB RAM.
-- With --npu-memory-fraction=0.1, all GPUs combined need to provide at least 1562.40 GiB of total VRAM and each GPU needs 10% of allocatable VRAM.
+- With --npu-memory-fraction=0.1, all GPUs combined need to provide at least 1562.40 GiB of total VRAM and each GPU needs at least 10% of its total VRAM allocatable.
 - Manual GPU selection resulted in resource overcommit.
-- Selected GPUs have 307.20 GiB allocatable VRAM, 8/8 of GPUs meet the VRAM utilization ratio, providing 30.72 GiB of allocatable VRAM."""
+- Selected GPUs have 307.20 GiB allocatable VRAM, 8/8 of GPUs meet the VRAM utilization ratio, providing 51.20 GiB of allocatable VRAM."""
             ],
         ),
         (
@@ -2036,9 +2036,9 @@ async def test_select_candidates_2x_64gx4_2x_64gx2_check_msg(
             ),
             [
                 """- The model requires approximately 156.24 GiB VRAM and 0.5 GiB RAM.
-- With --npu-memory-fraction=0.9, all GPUs combined need to provide at least 173.60 GiB of total VRAM and each GPU needs 90% of allocatable VRAM.
+- With --npu-memory-fraction=0.9, all GPUs combined need to provide at least 173.60 GiB of total VRAM and each GPU needs at least 90% of its total VRAM allocatable.
 - Manual GPU selection resulted in resource overcommit.
-- Selected GPUs have 307.20 GiB allocatable VRAM, 0/8 of GPUs meet the VRAM utilization ratio, providing 276.48 GiB of allocatable VRAM.
+- Selected GPUs have 307.20 GiB allocatable VRAM, 0/8 of GPUs meet the VRAM utilization ratio, providing 0.00 GiB of allocatable VRAM.
 - Worker ascend_0 requires 0.5 GiB of RAM, but only 0.0 GiB is allocatable.
 - Worker ascend_1 requires 0.5 GiB of RAM, but only 0.0 GiB is allocatable.
 - Worker ascend_2 requires 0.5 GiB of RAM, but only 0.0 GiB is allocatable.
@@ -2500,7 +2500,7 @@ async def test_lora_vram_claim_in_diagnostic_message(config):
 
     expect_msg = [
         "- The model requires approximately 57.01 GiB VRAM and 0.5 GiB RAM.\n"
-        "- With --npu-memory-fraction=0.8, all GPUs combined need to provide at least 71.26 GiB of total VRAM and each GPU needs 80% of allocatable VRAM.\n"
+        "- With --npu-memory-fraction=0.8, all GPUs combined need to provide at least 71.26 GiB of total VRAM and each GPU needs at least 80% of its total VRAM allocatable.\n"
         "- The largest available worker has 51.2 GiB allocatable VRAM, 1/1 of GPUs meet the VRAM utilization ratio, providing 40.96 GiB of allocatable VRAM."
     ]
 
