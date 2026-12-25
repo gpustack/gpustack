@@ -70,6 +70,17 @@ def test_a_row_keeps_at_most_the_cap():
     assert bounded == {f"k{i}": str(i) for i in range(_MAX_TAGS_PER_ROW)}
 
 
+def test_a_mojibake_value_is_dropped_not_stored():
+    # Non-ASCII header bytes decoded as UTF-8 upstream arrive with
+    # U+FFFD; the original characters are gone, so the tag is dropped
+    # rather than stored as a value no filter can match. A correctly
+    # decoded non-ASCII value is kept verbatim.
+    tags = {"user-agent": "audit-ua/caf\ufffd-\ufffd-\ufffdmlaut",
+            "app_id": "café-ñ-ümlaut"}
+
+    assert _bounded_tags(tags) == {"app_id": "café-ñ-ümlaut"}
+
+
 def test_values_are_stored_as_text():
     assert _bounded_tags({"n": 1, "k": None}) == {"n": "1"}
 
