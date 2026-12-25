@@ -897,7 +897,7 @@ def engine_version_schedules_by_priority(
 def _bool_flag_on(
     parameters: Optional[List[str]],
     argv: Optional[List[str]],
-    flags: List[str],
+    flags: Sequence[str],
 ) -> Optional[bool]:
     """The state of a boolean flag, or ``None`` where neither source has it.
 
@@ -908,6 +908,7 @@ def _bool_flag_on(
     value wins: a bare flag turns it on, one set to a false value turns it
     off.
     """
+    flags = _as_param_names(flags)
     for source, tokenized in ((parameters, False), (argv, True)):
         # The last mention is the one the engine runs with. A value that is
         # a template placeholder is not a value yet -- the worker substitutes
