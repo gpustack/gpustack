@@ -38,6 +38,7 @@ from gpustack import envs
 from gpustack.api.exceptions import HTTPException, NotFoundException
 from gpustack.config.config import Config
 from gpustack.config import registration
+from gpustack.utils.task import watch_reconnect_delay
 from gpustack.logging import (
     log_export_configured,
     RedirectStdoutStderr,
@@ -2344,7 +2345,7 @@ class ServeManager(ContainerLogPersister):
                 break
             except Exception as e:
                 logger.error(f"Error watching models: {e}")
-                await asyncio.sleep(5)
+                await asyncio.sleep(watch_reconnect_delay())
 
     async def watch_model_instances_event(self):
         """
@@ -2363,7 +2364,7 @@ class ServeManager(ContainerLogPersister):
                 break
             except Exception as e:
                 logger.error(f"Error watching model instances: {e}")
-                await asyncio.sleep(5)
+                await asyncio.sleep(watch_reconnect_delay())
 
     async def watch_model_instances(self):
         """

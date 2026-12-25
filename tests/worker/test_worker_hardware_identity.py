@@ -364,3 +364,38 @@ def test_owner_snapshot_failure_does_not_use_stale_or_self_reported_identity():
     assert not samples.get('gpustack:worker_gpu_identity', [])
     assert samples['gpustack:worker_node_gram_used_bytes']
     assert client.http_client.get_httpx_client().get.call_args.kwargs['timeout'] == 2.0
+
+
+def test_piggybacked_identity_skips_get_while_fresh_and_falls_back_near_expiry(
+    monkeypatch,
+):
+    exporter, http, status = _identity_exporter()
+    now = [100.0]
+    monkeypatch.setattr(exporter_module.time, 'monotonic', lambda: now[0])
+
+    assert (
+        exporter.update_worker_identity({'id': 7, 'me': True, 'owner_principal_id': 42})
+        is True
+    )
+    exporter.refresh_worker_identity_if_needed()
+    http.get.assert_not_called()
+
+    samples = [s for m in exporter._collect_stable_hardware(status) for s in m.samples]
+    assert samples and all(s.labels['owner_principal_id'] == '42' for s in samples)
+
+    # Reject malformed or mismatched piggybacked payloads without replacing snapshot.
+    assert (
+        exporter.update_worker_identity({'id': 8, 'me': True, 'owner_principal_id': 1})
+        is False
+    )
+    assert (
+        exporter.update_worker_identity({'id': 7, 'me': False, 'owner_principal_id': 1})
+        is False
+    )
+
+    # Once remaining lifetime drops within the 15s refresh margin, fall back to GET.
+    now[0] += 36.0
+    exporter.refresh_worker_identity_if_needed()
+    http.get.assert_called_once_with('/workers/7', timeout=2.0)
+    samples = [s for m in exporter._collect_stable_hardware(status) for s in m.samples]
+    assert samples and all(s.labels['owner_principal_id'] == '17' for s in samples)

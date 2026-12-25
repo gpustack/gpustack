@@ -229,3 +229,64 @@ def test_the_periodic_pass_refreshes_whatever_the_throttle_says():
 
     assert len(http.calls) == 2
     assert provider_manager.get("Added") is not None
+
+
+def test_etag_304_preserves_catalog_and_refreshes_authoritative_timestamp(monkeypatch):
+    class _ETagResponse:
+        def __init__(self, status_code=200, items=None, etag=None):
+            self.status_code = status_code
+            self._items = items or []
+            self.headers = {"ETag": etag} if etag else {}
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self):
+            if self.status_code == 304:
+                raise AssertionError("304 response must not parse JSON body")
+            return {"items": self._items}
+
+    class _ETagClient:
+        def __init__(self):
+            self.responses = []
+            self.calls = []
+
+        def get(self, path, params=None, headers=None):
+            self.calls.append({"path": path, "params": params, "headers": headers})
+            return self.responses.pop(0)
+
+    clock = {"now": 100.0}
+    monkeypatch.setattr(
+        manager_module.time, "monotonic", lambda: clock["now"], raising=False
+    )
+
+    http = _ETagClient()
+    provider_manager = CacheProviderManager(lambda: _ClientSet(http))
+    http.responses.append(
+        _ETagResponse(200, [_declaration("Demo", "v1")], etag='"rev-1"')
+    )
+    provider_manager.sync()
+    assert http.calls[0]["headers"] is None
+    assert provider_manager.get("Demo").default_version == "v1"
+
+    clock["now"] += 60.0
+    http.responses.append(_ETagResponse(304, etag='"rev-1"'))
+    outcome = provider_manager.refresh(force=True)
+    assert outcome is manager_module.RefreshOutcome.FETCHED
+    assert http.calls[1]["headers"] == {"If-None-Match": '"rev-1"'}
+    assert provider_manager.get("Demo").default_version == "v1"
+
+    # A 304 counts as a fresh authoritative read for subsequent throttled misses.
+    clock["now"] += 5.0
+    provider, authoritative = provider_manager.lookup("Missing")
+    assert provider is None and authoritative is True
+
+    # A catalog update returns 200 with a new ETag and replaces cached providers.
+    clock["now"] += 60.0
+    http.responses.append(
+        _ETagResponse(200, [_declaration("Demo", "v2")], etag='"rev-2"')
+    )
+    provider_manager.sync()
+    assert http.calls[2]["headers"] == {"If-None-Match": '"rev-1"'}
+    assert provider_manager.get("Demo").default_version == "v2"

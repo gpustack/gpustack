@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer, selectinload
 from urllib.parse import urlencode
 from fastapi import APIRouter, Depends, Query, Response, Request
-from fastapi.responses import StreamingResponse, RedirectResponse
+from fastapi.responses import JSONResponse, StreamingResponse, RedirectResponse
 from pydantic import StringConstraints
 
 from gpustack import envs
@@ -1231,7 +1231,11 @@ async def delete_worker(
                 )
 
 
-async def create_worker_status(user: CurrentUserDep, input: WorkerStatusStored):
+async def create_worker_status(
+    user: CurrentUserDep,
+    input: WorkerStatusStored,
+    include_identity: bool = False,
+):
     if user.worker is None:
         raise ForbiddenException(message="Failed to find related worker")
 
@@ -1256,6 +1260,22 @@ async def create_worker_status(user: CurrentUserDep, input: WorkerStatusStored):
     # Add worker status to buffer for batch update
     async with worker_status_flush_buffer_lock:
         worker_status_flush_buffer[user.worker.id] = input_dict
+
+    if include_identity:
+        worker = await WorkerService().get_by_id(user.worker.id)
+        if worker is not None and worker.deleted_at is None:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "id": worker.id,
+                    "name": worker.name,
+                    "ip": worker.ip,
+                    "cluster_id": worker.cluster_id,
+                    "owner_principal_id": worker.owner_principal_id,
+                    "system_principal_id": worker.system_principal_id,
+                    "me": True,
+                },
+            )
 
     return Response(status_code=204)
 

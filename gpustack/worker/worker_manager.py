@@ -1,6 +1,7 @@
 import os
 import logging
-from typing import Optional, Tuple
+import time
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import httpx
 
@@ -50,11 +51,14 @@ class WorkerManager:
         cfg: Config,
         is_embedded: bool,
         collector: WorkerStatusCollector,
+        on_identity_update: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
         self._is_embedded = is_embedded
         self._cfg = cfg
         self._collector = collector
+        self._on_identity_update = on_identity_update
         self.trace_proxy_enabled = False
+        self.last_status_sync_monotonic: Optional[float] = None
         worker_token = read_worker_token(self._cfg.data_dir)
         if worker_token:
             self._prepare_clients(worker_token)
@@ -79,9 +83,16 @@ class WorkerManager:
             logger.error(f"Failed to collect status for worker: {e}")
             return
         try:
-            self._status_client.create(workerStatus)
+            identity = self._status_client.create(workerStatus, include_identity=True)
+            self.last_status_sync_monotonic = time.monotonic()
         except Exception as e:
             logger.error(f"Failed to update worker status: {e}")
+            return
+        if identity is not None and self._on_identity_update is not None:
+            try:
+                self._on_identity_update(identity)
+            except Exception as e:
+                logger.debug(f"Failed to apply piggybacked worker identity: {e}")
 
     async def register_with_server(
         self,

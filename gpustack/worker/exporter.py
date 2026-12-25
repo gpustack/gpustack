@@ -15,6 +15,7 @@ from prometheus_client.core import (
     GaugeMetricFamily,
     InfoMetricFamily,
 )
+from gpustack import envs
 from gpustack.api.exceptions import ServiceUnavailableException
 from gpustack.client.generated_clientset import ClientSet
 from gpustack.config.config import Config
@@ -475,18 +476,11 @@ class MetricExporter(Collector):
             return None
         return worker_id, worker_uuid
 
-    def _load_worker_identity(self, registration):
-        if registration is None or self._clientset_getter is None:
+    @staticmethod
+    def _parse_worker_identity(registration, worker):
+        if registration is None or not isinstance(worker, dict):
             return None
         worker_id, worker_uuid = registration
-        clientset = self._clientset_getter()
-        if clientset is None:
-            return None
-        response = clientset.http_client.get_httpx_client().get(
-            f'/workers/{worker_id}', timeout=2.0
-        )
-        response.raise_for_status()
-        worker = response.json()
         if (
             worker.get('id') != worker_id
             or worker.get('me') is not True
@@ -497,6 +491,50 @@ class MetricExporter(Collector):
         if owner is not None and (type(owner) is not int or owner <= 0):
             return None
         return worker_id, worker_uuid, owner
+
+    def _load_worker_identity(self, registration):
+        if registration is None or self._clientset_getter is None:
+            return None
+        worker_id, _ = registration
+        clientset = self._clientset_getter()
+        if clientset is None:
+            return None
+        response = clientset.http_client.get_httpx_client().get(
+            f'/workers/{worker_id}', timeout=2.0
+        )
+        response.raise_for_status()
+        return self._parse_worker_identity(registration, response.json())
+
+    def update_worker_identity(self, worker: dict) -> bool:
+        """Apply a server-verified identity snapshot piggybacked on status sync."""
+        registration = self._worker_registration()
+        identity = self._parse_worker_identity(registration, worker)
+        if identity is None:
+            return False
+        ttl = max(
+            HARDWARE_IDENTITY_TTL_SECONDS,
+            float(envs.WORKER_STATUS_SYNC_INTERVAL) + 20.0,
+        )
+        snapshot = (*identity, time.monotonic() + ttl)
+        with self._hardware_identity_lock:
+            if self._worker_registration() != registration:
+                return False
+            self._hardware_identity = snapshot
+        return True
+
+    def refresh_worker_identity_if_needed(self) -> None:
+        """Skip polling GET /workers/{id} when a recent snapshot still has margin."""
+        registration = self._worker_registration()
+        if registration is not None:
+            with self._hardware_identity_lock:
+                snapshot = self._hardware_identity
+                if (
+                    snapshot is not None
+                    and snapshot[:2] == registration
+                    and (snapshot[3] - time.monotonic()) > 15.0
+                ):
+                    return
+        self.refresh_worker_identity()
 
     def refresh_worker_identity(self) -> None:
         """Refresh the server-verified owner outside the Prometheus scrape path."""
