@@ -6,6 +6,7 @@ from typing import (
     AsyncGenerator,
     Awaitable,
     Callable,
+    Iterable,
     List,
     Optional,
     Tuple,
@@ -82,6 +83,7 @@ def tenant_streaming(
     send_delete_for_previously_delivered: bool = False,
     send_delete_on_unmatch: bool = False,
     route_key: Optional[Tuple[str, Any]] = None,
+    extra_topics: Optional[Iterable[str]] = None,
 ) -> AsyncGenerator[str, None]:
     """Stream resource events within an explicit tenant context.
 
@@ -122,4 +124,5 @@ def tenant_streaming(
         send_delete_for_previously_delivered=send_delete_for_previously_delivered,
         send_delete_on_unmatch=send_delete_on_unmatch,
         route_key=route_key,
+        extra_topics=extra_topics,
     )

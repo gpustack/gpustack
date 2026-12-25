@@ -547,9 +547,9 @@ async def test_status_flush_write_through_detaches_without_deepcopying_status(
         cached = await cache_module.cache.get(key)
         assert cached is not None
         assert cached.status is status_payload
-        # CommitEvent.snapshot() deep-copies once for the EventBus payload; the
-        # cache write-through detaches the committed row without a second copy.
-        assert deepcopy_calls == 1
+        # Status-only flushes skip CommitEvent snapshots and detach the row
+        # directly, avoiding any deepcopy of WorkerStatus.
+        assert deepcopy_calls == 0
     finally:
         await cache_module.cache.clear()
 
@@ -591,3 +591,180 @@ async def test_status_flush_skips_write_through_on_concurrent_commit(
         assert await cache_module.cache.get(key) is None
     finally:
         await cache_module.cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_status_only_flush_skips_control_plane_event_and_reaches_ui_watch(
+    monkeypatch, engine
+):
+    import asyncio
+    from gpustack.mixins import active_record as ar
+    from gpustack.schemas.workers import CPUInfo
+    from gpustack.server.bus import WORKER_STATUS_TOPIC, EventBus, EventType
+
+    bus = EventBus()
+    monkeypatch.setattr(ar, "event_bus", bus)
+    monkeypatch.setattr(buffer, "event_bus", bus)
+
+    (received,) = _recent_times(1)
+    await _add_workers(engine, 1)
+    monkeypatch.setattr(observation, "_observation_started_at", None)
+    _flush_to(monkeypatch, engine)
+
+    ctrl_sub = bus.subscribe("worker", source="worker_controller")
+    ui_sub = bus.subscribe("worker", source="streaming")
+    bus.attach_topic(WORKER_STATUS_TOPIC, ui_sub)
+
+    new_status = WorkerStatus(cpu=CPUInfo(total=32, utilization_rate=55.0))
+    buffer.worker_status_flush_buffer[1] = {
+        "status": new_status,
+        "heartbeat_time": received,
+    }
+    await buffer.flush_worker_status()
+    await asyncio.sleep(0.05)
+
+    assert ctrl_sub.queue.empty()
+    ui_event = await asyncio.wait_for(ui_sub.receive(), timeout=1.0)
+    assert ui_event.type == EventType.UPDATED
+    assert ui_event.id == 1
+    assert ui_event.data.status.cpu.total == 32
+
+    bus.detach_topic(WORKER_STATUS_TOPIC, ui_sub)
+    bus.unsubscribe("worker", ui_sub)
+    bus.unsubscribe("worker", ctrl_sub)
+
+
+@pytest.mark.asyncio
+async def test_control_plane_change_during_status_flush_emits_worker_event(
+    monkeypatch, engine
+):
+    import asyncio
+    from gpustack.mixins import active_record as ar
+    from gpustack.server.bus import WORKER_STATUS_TOPIC, EventBus, EventType
+
+    bus = EventBus()
+    monkeypatch.setattr(ar, "event_bus", bus)
+    monkeypatch.setattr(buffer, "event_bus", bus)
+
+    (received,) = _recent_times(1)
+    await _add_workers(engine, 1)
+    monkeypatch.setattr(observation, "_observation_started_at", None)
+    _flush_to(monkeypatch, engine)
+
+    ctrl_sub = bus.subscribe("worker", source="worker_controller")
+    ui_sub = bus.subscribe("worker", source="streaming")
+    bus.attach_topic(WORKER_STATUS_TOPIC, ui_sub)
+
+    # Changing a control-plane field (ip) must emit a normal Worker event once
+    # to both control-plane subscribers and UI subscribers without duplicating.
+    buffer.worker_status_flush_buffer[1] = {
+        "ip": "10.0.9.9",
+        "status": WorkerStatus(),
+        "heartbeat_time": received,
+    }
+    await buffer.flush_worker_status()
+    await asyncio.sleep(0.05)
+
+    ctrl_event = await asyncio.wait_for(ctrl_sub.receive(), timeout=1.0)
+    ui_event = await asyncio.wait_for(ui_sub.receive(), timeout=1.0)
+    assert ctrl_event.type == EventType.UPDATED and ctrl_event.data.ip == "10.0.9.9"
+    assert ui_event.type == EventType.UPDATED and ui_event.data.ip == "10.0.9.9"
+    assert ui_sub.queue.empty()
+
+    bus.detach_topic(WORKER_STATUS_TOPIC, ui_sub)
+    bus.unsubscribe("worker", ui_sub)
+    bus.unsubscribe("worker", ctrl_sub)
+
+
+@pytest.mark.asyncio
+async def test_distributed_worker_status_topic_lazy_subscribe_and_metrics(
+    monkeypatch, engine
+):
+    import asyncio
+    from gpustack.exporter import bus_metrics
+    from gpustack.schemas.workers import CPUInfo
+    from gpustack.server.bus import WORKER_STATUS_TOPIC, Event, EventBus, EventType
+    from gpustack.server.coordinator.base import Coordinator
+
+    class _FakeDistributedCoordinator(Coordinator):
+        def __init__(self):
+            super().__init__(config=None)
+            self.published = []
+
+        async def start(self):
+            pass
+
+        async def stop(self):
+            pass
+
+        async def acquire_leadership(self, ttl: int) -> bool:
+            return True
+
+        async def renew_leadership(self, ttl: int) -> bool:
+            return True
+
+        async def release_leadership(self):
+            pass
+
+        async def publish(self, channel: str, event: Event):
+            self.published.append((channel, event))
+            self._notify_local_subscribers(channel, event)
+
+    coord = _FakeDistributedCoordinator()
+    bus = EventBus()
+    bus.set_coordinator(coord)
+    monkeypatch.setattr(buffer, "event_bus", bus)
+    monkeypatch.setattr(bus_metrics, "event_bus", bus)
+    monkeypatch.setattr(
+        "gpustack.server.db.async_session",
+        lambda: AsyncSession(engine, expire_on_commit=False),
+    )
+
+    (received,) = _recent_times(1)
+    await _add_workers(engine, 1)
+    monkeypatch.setattr(observation, "_observation_started_at", None)
+    _flush_to(monkeypatch, engine)
+
+    # No UI subscriber attached: coordinator has no worker_status subscription.
+    assert WORKER_STATUS_TOPIC not in coord._subscribers
+
+    # Attaching a UI watch subscribes worker_status on demand.
+    ui_sub = bus.subscribe("worker", source="streaming")
+    bus.attach_topic(WORKER_STATUS_TOPIC, ui_sub)
+    await asyncio.sleep(0)
+    assert WORKER_STATUS_TOPIC in coord._subscribers
+
+    # Simulate a remote replica delivering an ID-only worker_status update.
+    new_status = WorkerStatus(cpu=CPUInfo(total=64, utilization_rate=42.0))
+    buffer.worker_status_flush_buffer[1] = {
+        "status": new_status,
+        "heartbeat_time": received,
+    }
+    await buffer.flush_worker_status()
+    assert any(ch == WORKER_STATUS_TOPIC for ch, _ in coord.published)
+
+    # Drain local event then test remote ID-only enrichment.
+    local_ev = await asyncio.wait_for(ui_sub.receive(), timeout=1.0)
+    assert local_ev.data.status.cpu.total == 64
+
+    id_only = Event(type=EventType.UPDATED, data={"id": 1}, id=1)
+    await bus._process_coordinator_event(id_only, WORKER_STATUS_TOPIC)
+    remote_ev = await asyncio.wait_for(ui_sub.receive(), timeout=1.0)
+    assert remote_ev.id == 1
+    assert remote_ev.data.status.cpu.total == 64
+
+    # BusMetricsCollector accounts the subscriber only under its primary topic.
+    from gpustack.utils.name import metric_name
+
+    families = {m.name: m for m in bus_metrics.BusMetricsCollector().collect()}
+    sub_topics = {
+        s.labels["topic"]
+        for s in families[metric_name("bus_subscribers")].samples
+        if s.value > 0
+    }
+    assert sub_topics == {"worker"}
+
+    # Detaching the last UI subscriber unsubscribes worker_status from coordinator.
+    bus.detach_topic(WORKER_STATUS_TOPIC, ui_sub)
+    assert WORKER_STATUS_TOPIC not in coord._subscribers
+    bus.unsubscribe("worker", ui_sub)

@@ -10,6 +10,7 @@ from sqlmodel import select
 
 from gpustack.schemas.common import UTCDateTime
 from gpustack.schemas.workers import Worker
+from gpustack.server.bus import WORKER_STATUS_TOPIC, Event, EventType, event_bus
 from gpustack.server.cache import (
     is_distributed_cache_enabled,
     set_cache_by_key_sync,
@@ -29,6 +30,10 @@ _WORKER_COLUMN_KEYS = frozenset(col.key for col in Worker.__mapper__.column_attr
 _WORKER_UTC_DATETIME_COLUMNS = tuple(
     col.name for col in Worker.__table__.columns if isinstance(col.type, UTCDateTime)
 )
+# High-frequency telemetry fields written on every status sync. Changes limited
+# to these fields are routed only to local UI subscribers (when present) rather
+# than emitting control-plane Worker events or cross-replica coordinator noise.
+_TELEMETRY_ONLY_STATUS_FIELDS = frozenset({"status", "heartbeat_time"})
 
 # Buffer to store worker IDs that need heartbeat update
 heartbeat_flush_buffer: Set[int] = set()
@@ -141,23 +146,35 @@ def _detach_worker_for_cache(session, worker: Worker) -> Optional[Worker]:
 
 
 def _write_through_flushed_workers(
-    session, workers: List[Worker], commit_gens_before: Dict[int, int]
-) -> None:
+    session,
+    workers: List[Worker],
+    commit_gens_before: Dict[int, int],
+    control_plane_ids: Set[int],
+) -> List[Worker]:
     """Populate ``WorkerService.get_by_id`` cache for rows just committed by the
-    locked status flush, skipping any row touched by another local commit."""
+    locked status flush, skipping any row touched by another local commit, and
+    return detached telemetry-only workers for UI watch delivery."""
     ttl = (
         _HA_STATUS_CACHE_TTL_SECONDS
         if is_distributed_cache_enabled()
         else _SINGLE_NODE_STATUS_CACHE_TTL_SECONDS
     )
+    telemetry_workers: List[Worker] = []
     for worker in workers:
-        if get_worker_commit_gen(worker.id) != commit_gens_before.get(worker.id, 0) + 1:
+        is_control_plane = worker.id in control_plane_ids
+        expected_gen = commit_gens_before.get(worker.id, 0) + (
+            1 if is_control_plane else 0
+        )
+        if get_worker_commit_gen(worker.id) != expected_gen:
             continue
         cached = _detach_worker_for_cache(session, worker)
         if cached is not None:
             set_cache_by_key_sync(
                 WorkerService.get_by_id, worker.id, value=cached, ttl=ttl
             )
+            if not is_control_plane:
+                telemetry_workers.append(cached)
+    return telemetry_workers
 
 
 async def _write_worker_status(reports: Dict[int, dict]) -> None:
@@ -185,10 +202,19 @@ async def _write_worker_status(reports: Dict[int, dict]) -> None:
             refresh=True,
             options=load_options,
         )
+        control_plane_ids: Set[int] = set()
         try:
             workers = [worker for worker in workers if worker.deleted_at is None]
             for worker in workers:
-                for key, value in reports[worker.id].items():
+                report = reports[worker.id]
+                tracked_fields = (report.keys() - _TELEMETRY_ONLY_STATUS_FIELDS) | {
+                    "state",
+                    "state_message",
+                }
+                before = {
+                    field: getattr(worker, field, None) for field in tracked_fields
+                }
+                for key, value in report.items():
                     # A report carries the time it was received; a heartbeat
                     # flushed after that is newer and is kept.
                     if key == "heartbeat_time" and _is_older(
@@ -197,20 +223,49 @@ async def _write_worker_status(reports: Dict[int, dict]) -> None:
                         continue
                     setattr(worker, key, value)
                 worker.compute_state()
+                if any(
+                    getattr(worker, field, None) != prev
+                    for field, prev in before.items()
+                ):
+                    control_plane_ids.add(worker.id)
 
-            # Status flushes run every 5s across the fleet; skip cross-replica
-            # broadcast and rely on WorkerService.get_by_id's 15s TTL in HA.
+            # Status-only flushes run every 5s across the fleet; publish
+            # control-plane Worker events and coordinator invalidations only
+            # for rows whose control-plane state or metadata changed.
             commit_gens_before = {
                 worker.id: get_worker_commit_gen(worker.id) for worker in workers
             }
-            await WorkerService(session).batch_update(workers, sync_coordinator=False)
+            await WorkerService(session).batch_update(
+                workers,
+                sync_coordinator=False,
+                publish_event_ids=control_plane_ids,
+            )
         except Exception as e:
             if isinstance(e, StatementError):
                 # The bound parameters are whole status reports; keep them
                 # out of the logs.
                 e.hide_parameters = True
             raise _ReportsRejected(str(e)) from e
-        _write_through_flushed_workers(session, workers, commit_gens_before)
+        telemetry_workers = _write_through_flushed_workers(
+            session, workers, commit_gens_before, control_plane_ids
+        )
+    if telemetry_workers:
+        if event_bus.has_distributed_coordinator():
+            await asyncio.gather(
+                *(
+                    event_bus.publish(
+                        WORKER_STATUS_TOPIC,
+                        Event(type=EventType.UPDATED, data=worker, id=worker.id),
+                    )
+                    for worker in telemetry_workers
+                )
+            )
+        elif event_bus.has_subscribers(WORKER_STATUS_TOPIC):
+            for worker in telemetry_workers:
+                event_bus.publish_local(
+                    WORKER_STATUS_TOPIC,
+                    Event(type=EventType.UPDATED, data=worker, id=worker.id),
+                )
 
 
 async def _retry_heartbeats(reports: Dict[int, dict]) -> None:
