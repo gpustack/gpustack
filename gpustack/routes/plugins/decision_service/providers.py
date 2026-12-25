@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from gpustack.config.config import Config
 from gpustack.gateway.client.extensions_higress_io_v1_api import WasmPluginSpec
+from gpustack.routes.plugins.base import update_derived_route_meta
 from gpustack.schemas.model_provider import (
     ModelProvider,
     ModelProviderTypeEnum,
@@ -202,14 +203,9 @@ async def refresh_decision_image_input(session: AsyncSession, route_id: int) -> 
     if current is None or current.deleted_at is not None:
         return
     declared = await derive_decision_image_input(session, route_id)
-    meta = dict(current.meta or {})
-    if declared is None:
-        changed = meta.pop(DECISION_IMAGE_INPUT_META_KEY, None) is not None
-    else:
-        changed = meta.get(DECISION_IMAGE_INPUT_META_KEY) != declared
-        meta[DECISION_IMAGE_INPUT_META_KEY] = declared
-    if changed:
-        await current.update(session, {"meta": meta})
+    await update_derived_route_meta(
+        session, current, DECISION_IMAGE_INPUT_META_KEY, declared
+    )
 
 
 async def assert_routes_accept_decision_contract(

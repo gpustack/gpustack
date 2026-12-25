@@ -2154,13 +2154,16 @@ class TestRefreshLbMode:
     moved — which is also what terminates the reconcile round the
     update event costs."""
 
-    def _patch_reload(self, monkeypatch, route):
+    def _patch_reload(self, monkeypatch, route, *, expect_change=True):
         # refresh_lb_mode re-loads the row: the event-carried instance is
         # detached and mutating it raises ObjectDereferencedError, so the
         # write must go through the session-loaded copy.
         from gpustack.schemas.model_routes import ModelRoute
 
-        async def fake_one_by_id(cls, session, id):
+        async def fake_one_by_id(cls, session, id, **kw):
+            if kw:
+                assert expect_change
+                assert kw == {"for_update": True, "refresh": True}
             return route
 
         monkeypatch.setattr(ModelRoute, "one_by_id", classmethod(fake_one_by_id))
@@ -2232,7 +2235,7 @@ class TestRefreshLbMode:
 
         monkeypatch.setattr(LBPlugin, "_derive_lb_mode", derive)
         self._patch_update(monkeypatch, updates)
-        self._patch_reload(monkeypatch, route)
+        self._patch_reload(monkeypatch, route, expect_change=False)
         asyncio.run(LBPlugin().refresh_lb_mode(route, session=None))
         assert updates == []
 

@@ -8642,6 +8642,26 @@ async def notify_model_route_target(session: AsyncSession, model: Model, event: 
         )
 
 
+def _preserve_route_metadata(
+    merged: Dict[str, Any],
+    snapshot: Dict[str, Any],
+    locked: Dict[str, Any],
+    plugin_keys: Set[str],
+) -> None:
+    """Keep server-owned values committed while the sync was deriving metadata."""
+    preserve = set(plugin_keys)
+    # Context keys describe one limit. Restore them together, including
+    # removals, so the route cannot combine two different backend formats.
+    for keys in (CONTEXT_LENGTH_META_KEYS, {DECISION_IMAGE_INPUT_META_KEY}):
+        if any(snapshot.get(key) != locked.get(key) for key in keys):
+            preserve.update(keys)
+    for key in preserve:
+        if key in locked:
+            merged[key] = locked[key]
+        else:
+            merged.pop(key, None)
+
+
 async def sync_categories_and_meta(
     session: AsyncSession, model: Model, event: Event
 ) -> Set[int]:
@@ -8730,8 +8750,22 @@ async def sync_categories_and_meta(
                 if route.meta and key in route.meta:
                     merged_meta[key] = route.meta[key]
         if route.categories != model.categories or route.meta != merged_meta:
+            # populate_existing refreshes the same ORM object in place.
+            snapshot = route.meta or {}
+            locked = await ModelRoute.one_by_id(
+                session, route.id, for_update=True, refresh=True
+            )
+            if (
+                not locked
+                or locked.deleted_at is not None
+                or locked.created_model_id != model.id
+            ):
+                continue
+            _preserve_route_metadata(
+                merged_meta, snapshot, locked.meta or {}, plugin_meta_keys
+            )
             await ModelRouteService(session).update(
-                model_route=route,
+                model_route=locked,
                 source={"categories": model.categories, "meta": merged_meta},
                 auto_commit=True,
             )

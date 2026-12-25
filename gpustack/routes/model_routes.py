@@ -19,6 +19,7 @@ from typing import (
 )
 from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import StreamingResponse
+from gpustack.schemas.common import DatabaseId
 from gpustack.schemas.model_routes import (
     AccessPolicyEnum,
     ModelRoute,
@@ -49,9 +50,16 @@ from gpustack.schemas.principals import platform_principal_id
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.schemas.model_provider import ModelProvider
 from gpustack.schemas.models import DECISION_IMAGE_INPUT_ASSETS, Model
+from gpustack.server.bus import Event
 from gpustack.server.controllers import notify_model_ai_proxy_change
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.server.route_observations.assignment import (
+    ASSIGNMENT_KEY,
+    Assignments,
+    assignments,
+    mark_assignment_change,
+)
 from gpustack.api.streaming import tenant_streaming
 from gpustack.api.tenant import (
     TenantContext,
@@ -100,14 +108,45 @@ async def get_model_routes(
     name: str = None,
     search: str = None,
     categories: Optional[List[str]] = Query(None, description="Filter by categories."),
+    route_id: Optional[DatabaseId] = None,
+    model_id: Optional[DatabaseId] = None,
+    provider_id: Optional[DatabaseId] = None,
 ):
+    target_filters = route_target_conditions(model_id, provider_id)
+    if params.watch and target_filters:
+        # Route watch records do not contain target membership. A stale
+        # membership snapshot would omit new links and retain removed ones.
+        raise InvalidException("Target filters require a paginated route query")
     return await _get_model_routes(
         ctx=ctx,
         params=params,
         name=name,
         search=search,
         categories=categories,
+        route_id=route_id,
+        target_filters=target_filters,
     )
+
+
+def route_target_conditions(
+    model_id: Optional[int], provider_id: Optional[int]
+) -> List:
+    """Filter parent routes before pagination, even with repeated targets."""
+    target = ModelRouteTarget
+    return [
+        select(target.id)
+        .where(
+            target.route_id == ModelRoute.id,
+            target.deleted_at.is_(None),
+            column == value,
+        )
+        .exists()
+        for column, value in (
+            (target.model_id, model_id),
+            (target.provider_id, provider_id),
+        )
+        if value is not None
+    ]
 
 
 def _model_route_grant_conditions(ctx: TenantContext) -> list:
@@ -309,6 +348,30 @@ def _state_conditions(
     return []
 
 
+def _public_assignment_meta(value: Any) -> Any:
+    # Local change records wrap each side in a sequence, remote ones
+    # contain the old and new dictionaries directly. Neither is mutable here.
+    if isinstance(value, (list, tuple)):
+        return [_public_assignment_meta(side) for side in value]
+    if isinstance(value, dict) and ASSIGNMENT_KEY in value:
+        return {key: item for key, item in value.items() if key != ASSIGNMENT_KEY}
+    return value
+
+
+async def _project_route_watch(event: Event) -> None:
+    """Keep internal attribution timestamps off catalog and management streams."""
+    if isinstance(event.data, ModelRoutePublic):
+        event.data.meta = _public_assignment_meta(event.data.meta)
+    if event.changed_fields and "meta" in event.changed_fields:
+        event.changed_fields["meta"] = _public_assignment_meta(
+            event.changed_fields["meta"]
+        )
+
+
+# The public projection is independent of the caller and the active tenant.
+_project_route_watch._cacheable = True
+
+
 async def _get_model_routes(
     params: ModelRouteListParams,
     name: str = None,
@@ -321,19 +384,21 @@ async def _get_model_routes(
     ctx: Optional[TenantContext] = None,
     include_grants: bool = False,
     include_owner_prefix: bool = False,
+    route_id: Optional[int] = None,
+    target_filters: Optional[List] = None,
 ):
     fuzzy_fields = {}
     if search:
         fuzzy_fields = {"name": search}
 
-    fields = {'deleted_at': None}
-    if name:
-        fields = {"name": name}
-
-    if user_id is not None:
-        fields["user_id"] = user_id
-    if owner_principal_id is not None:
-        fields["owner_principal_id"] = owner_principal_id
+    filters = {
+        "name": name or None,
+        "id": route_id,
+        "user_id": user_id,
+        "owner_principal_id": owner_principal_id,
+    }
+    fields = {key: value for key, value in filters.items() if value is not None}
+    fields["deleted_at"] = None
 
     # Apply tenant scoping to the streaming path too. Skipped for the MyModel
     # view which handles visibility through its own SQL view definition,
@@ -405,12 +470,13 @@ async def _get_model_routes(
                 fuzzy_fields=fuzzy_fields,
                 filter_func=_stream_filter,
                 visibility_filter=visibility_filter,
+                event_transform=_project_route_watch,
             ),
             media_type="text/event-stream",
         )
 
     async with async_session() as session:
-        extra_conditions: list = []
+        extra_conditions: list = list(target_filters or ())
         # Apply tenant scoping when caller passed a TenantContext. Per-user
         # visibility for ModelRoute is via the model_route_principals table.
         if ctx is not None and target_class is ModelRoute:
@@ -971,7 +1037,7 @@ async def create_model_route(
                 targets=targets,
                 auto_commit=False,
             )
-            await _recount_route_targets(session, route)
+            await _recount_route_targets(session, route, previous=frozenset())
             await _assert_consistent_lb_weights(session, route.id)
             # Auto-grant the owning Org so the defaulted ALLOWED_PRINCIPALS
             # route is visible to its members out of the box. Users can add
@@ -1253,12 +1319,10 @@ async def update_model_route(
         input_data = input.model_dump(
             exclude={"targets", "plugins"}, include=input.model_fields_set
         )
-        if "meta" in input_data:
-            input_data["meta"] = _merge_meta_update(existing.meta, input_data["meta"])
         touched_targets = []
         try:
             if input.targets is not None:
-                _, touched_targets = await batch_handle_targets(
+                previous, touched_targets = await batch_handle_targets(
                     session=session,
                     route_id=existing.id,
                     route_name=existing.name,
@@ -1267,7 +1331,7 @@ async def update_model_route(
                     new_route_name=input.name if input.name != existing.name else None,
                     route_owner_principal_id=existing.owner_principal_id,
                 )
-                await _recount_route_targets(session, existing)
+                await _recount_route_targets(session, existing, previous=previous)
             elif input.name != existing.name:
                 # Rename only: the targets' configuration is unchanged, so carry
                 # the new route name and keep their state; a ready target stays
@@ -1286,6 +1350,12 @@ async def update_model_route(
                     )
                     touched_targets.append(target)
                 await _recount_route_targets(session, existing)
+            # Merge after staging the new assignment boundary so an explicit
+            # meta edit in the same request cannot restore the old value.
+            if "meta" in input_data:
+                input_data["meta"] = _merge_meta_update(
+                    existing.meta, input_data["meta"]
+                )
             await ModelRouteService(session).update(
                 existing, source=input_data, auto_commit=False
             )
@@ -1383,15 +1453,10 @@ async def delete_model_route(
 
 async def unset_fallback_target(
     session: AsyncSession,
-    route_id: int,
+    targets: Sequence[ModelRouteTarget],
     auto_commit: bool = False,
 ):
-    targets = await ModelRouteTarget.all_by_field(
-        session=session,
-        field="route_id",
-        value=route_id,
-        for_update=True,
-    )
+    """Clear the fallback role on the route's locked targets."""
     for target in targets:
         if target.fallback_status_codes is not None and target.deleted_at is None:
             target.fallback_status_codes = None
@@ -1428,7 +1493,7 @@ async def add_model_route_targets(
                 session, route.owner_principal_id, targets
             ),
         )
-        _, touched_targets = await batch_handle_targets(
+        previous, touched_targets = await batch_handle_targets(
             session=session,
             route_id=route.id,
             route_name=route.name,
@@ -1438,7 +1503,7 @@ async def add_model_route_targets(
             auto_commit=False,
         )
         try:
-            await _recount_route_targets(session, route)
+            await _recount_route_targets(session, route, previous=previous)
             await ModelRouteService(session=session).update(route, auto_commit=True)
             audit.record("committed", resource=route, related_targets=touched_targets)
             await session.commit()
@@ -1482,7 +1547,12 @@ async def _assert_consistent_lb_weights(session: AsyncSession, route_id: int) ->
         )
 
 
-async def _recount_route_targets(session: AsyncSession, route: ModelRoute) -> None:
+async def _recount_route_targets(
+    session: AsyncSession,
+    route: ModelRoute,
+    *,
+    previous: Optional[Assignments] = None,
+) -> None:
     """Set a route's derived target counters from the staged post-write rows.
 
     ``targets``/``ready_targets`` describe the target set, and the write
@@ -1499,6 +1569,8 @@ async def _recount_route_targets(session: AsyncSession, route: ModelRoute) -> No
     # soft-deleted rows linger in the table; they no longer count — the
     # same exclusion ``_assert_consistent_lb_weights`` above applies
     live_targets = [t for t in targets if t.deleted_at is None]
+    if previous is not None and previous != assignments(live_targets):
+        mark_assignment_change(route)
     route.targets = len(live_targets)
     route.ready_targets = len(
         [t for t in live_targets if t.state == TargetStateEnum.ACTIVE]
@@ -1513,14 +1585,15 @@ async def batch_handle_targets(
     auto_commit: bool = True,
     new_route_name: Optional[str] = None,
     route_owner_principal_id: Optional[int] = None,
-) -> Tuple[int, List[ModelRouteTarget]]:
+) -> Tuple[Assignments, List[ModelRouteTarget]]:
+    """Apply a target batch and return the prior assignments and touched rows."""
     existing_targets = await ModelRouteTarget.all_by_field(
         session=session,
         field="route_id",
         value=route_id,
         for_update=True,
     )
-    target_count = len(existing_targets)
+    previous = assignments(existing_targets)
     existing_target_map = {target.id: target for target in existing_targets}
     invalid_target_ids = [
         target.id
@@ -1531,14 +1604,11 @@ async def batch_handle_targets(
         raise NotFoundException(
             f"ModelRouteTargets with ids '{', '.join(map(str, invalid_target_ids))}' not found."
         )
-    target_count += len([target for target in targets if target.id is None])
-
     to_delete_target_ids = [
         target.id
         for target in existing_targets
         if target.id not in [e.id for e in targets if e.id is not None]
     ]
-    target_count -= len(to_delete_target_ids)
 
     fallback_index = await validate_targets(
         session=session,
@@ -1548,7 +1618,9 @@ async def batch_handle_targets(
     if fallback_index is not None:
         fallback_target = targets[fallback_index]
         if fallback_target.id is None:
-            await unset_fallback_target(session, route_id, auto_commit=auto_commit)
+            await unset_fallback_target(
+                session, existing_targets, auto_commit=auto_commit
+            )
 
     targets_to_return = []
     try:
@@ -1589,7 +1661,7 @@ async def batch_handle_targets(
             f"Failed to batch handle ModelRouteTargets: {e}"
         )
 
-    return target_count, targets_to_return
+    return previous, targets_to_return
 
 
 async def update_model_route_targets(
@@ -2041,6 +2113,7 @@ async def update_model_route_target(
             sibling_targets=siblings,
         )
         try:
+            previous = assignments(route_targets)
             await update_model_route_targets(
                 session=session,
                 targets=targets,
@@ -2052,7 +2125,7 @@ async def update_model_route_target(
             # re-validation, ACTIVE for a provider one), so the route's
             # derived counters must follow in this same commit — the
             # after-commit event publishes the row as committed.
-            await _recount_route_targets(session, parent_route)
+            await _recount_route_targets(session, parent_route, previous=previous)
             await ModelRouteService(session=session).update(
                 parent_route, auto_commit=False
             )
@@ -2112,6 +2185,7 @@ async def delete_model_route_target(
             await dispatch_target_hooks("delete", existing, None, session)
             await existing.delete(session=session, auto_commit=False)
             await _recount_route_targets(session, route)
+            mark_assignment_change(route)
             await ModelRouteService(session=session).update(route, auto_commit=False)
             await session.commit()
             audit.record("committed", resource=existing)
@@ -2149,14 +2223,24 @@ async def set_fallback_target(
             not_found_message=f"ModelRouteTarget with id '{id}' not found.",
         )
         audit.bind_owner(existing.model_route)
+        route = await _lock_route(
+            session,
+            existing.route_id,
+            f"ModelRouteTarget with id '{id}' not found.",
+        )
+        targets = await ModelRouteTarget.all_by_field(
+            session, "route_id", route.id, for_update=True, refresh=True
+        )
+        existing = next((target for target in targets if target.id == id), None)
+        if existing is None or existing.deleted_at is not None:
+            raise NotFoundException(f"ModelRouteTarget with id '{id}' not found.")
         if existing.fallback_status_codes == input.fallback_status_codes:
             audit.record("no_op", resource=existing)
             return existing
         try:
+            previous = assignments(targets)
             if input.fallback_status_codes is not None:
-                await unset_fallback_target(
-                    session, existing.route_id, auto_commit=False
-                )
+                await unset_fallback_target(session, targets)
             existing.fallback_status_codes = input.fallback_status_codes
             if input.fallback_status_codes is None and not (existing.weight or 0):
                 # Clearing the codes turns the row back into an LB candidate.
@@ -2166,21 +2250,21 @@ async def set_fallback_target(
                 # the weight-consistency check below would reject the very
                 # update that turns the fallback off. Restore the default
                 # weight instead so the candidate classifies.
-                others = await ModelRouteTarget.all_by_field(
-                    session, "route_id", existing.route_id
-                )
                 if any(
                     target.deleted_at is None
                     and target.id != existing.id
                     and not target.fallback_status_codes
                     and (target.weight or 0) > 0
-                    for target in others
+                    for target in targets
                 ):
                     existing.weight = 100
             await existing.update(session=session, auto_commit=False)
             # clearing the codes turns the target back into an LB candidate
             # — the post-write shape must still classify
             await _assert_consistent_lb_weights(session, existing.route_id)
+            if previous != assignments(targets):
+                mark_assignment_change(route)
+                await ModelRouteService(session).update(route, auto_commit=False)
             await session.commit()
             audit.record("committed", resource=existing)
             await _refresh_route_lb_mode(session, existing.route_id)

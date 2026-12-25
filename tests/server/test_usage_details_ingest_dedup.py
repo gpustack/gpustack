@@ -19,7 +19,7 @@ empty or incomplete report while both are buffered.
 
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
@@ -49,6 +49,7 @@ from gpustack.server.metrics_collector import (
     gateway_details_buffer,
     gateway_details_by_id,
 )
+from gpustack.server.route_observations import usage
 
 NOW = datetime(2026, 12, 1, 12, 0, 0)
 REQUEST_ID = "f333e8fa-2a54-4c1c-8d57-8360efbd5010"
@@ -272,6 +273,132 @@ async def test_successful_fallback_supplies_the_detail_and_rollup(
     assert rollup.request_count == 1
     assert rollup.prompt_token_count == success.input_token
     assert rollup.completion_token_count == success.output_token
+
+
+def _observation_targets(failed, backup, owner, now):
+    return [
+        SimpleNamespace(
+            id=m.model_id,
+            route_id=m.model_route_id,
+            owner_principal_id=owner,
+            model_id=m.model_id,
+            deployment_id=m.model_id,
+            provider_id=None,
+            visible_provider_id=None,
+            created_at=now - timedelta(hours=1),
+            assignment_at=None,
+            overridden_model_name=None,
+            name=m.model,
+            fallback_status_codes=["5xx"] if m is backup else [],
+        )
+        for m in (failed, backup)
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["batch", "buffer", "separate_flushes"])
+@pytest.mark.parametrize("has_usage", [True, False])
+async def test_route_observations_follow_metered_fallback_reports(
+    db, monkeypatch, delivery, has_usage
+):
+    monkeypatch.setattr(usage, "_recent", {})
+    monkeypatch.setattr(usage, "_details", {})
+    failed, backup = _fallback_reports(True, "backup")
+    now = datetime.now(timezone.utc)
+    at = int((now - timedelta(minutes=2)).timestamp() * 1000)
+    failed.started_at, failed.completed_at = at - 1000, at
+    backup.started_at, backup.completed_at = at, at + 1000
+    if not has_usage:
+        # A successful response without metered units cannot supersede
+        # a buffered primary error.
+        backup.input_token = backup.output_token = backup.total_token = 0
+    if delivery == "batch":
+        await accumulate_gateway_metrics([failed, backup])
+    else:
+        await accumulate_gateway_metrics([failed])
+        if delivery == "separate_flushes":
+            await flush_gateway_metrics()
+        await accumulate_gateway_metrics([backup])
+    await flush_gateway_metrics()
+
+    rows = await _details(db)
+    rollups = await _rollups(db)
+    if delivery == "separate_flushes":
+        assert sorted(r.model_id for r in rows) == [1, 2]
+    else:
+        (row,) = rows
+        (rollup,) = rollups
+        expected = backup if has_usage else failed
+        assert row.model_id == rollup.model_id == expected.model_id
+        assert row.request_count == rollup.request_count == 1
+
+    targets = _observation_targets(failed, backup, rows[0].owner_principal_id, now)
+    backup_recorded = has_usage or delivery == "separate_flushes"
+    detail = await usage.detail(db.session, targets)
+    summary = (await usage.summaries(db.session, {1: targets}))[1]
+    assert detail.window.requests == 1
+    assert detail.window.primary_success == 0
+    assert detail.window.backup_requests == int(backup_recorded)
+    assert detail.window.backup_success == int(backup_recorded)
+    assert detail.window.no_success == int(not backup_recorded)
+    assert detail.window.unknown == 0
+    for evidence in (detail.usage, summary):
+        if backup_recorded:
+            assert evidence.last_backup_at == datetime.fromtimestamp(
+                backup.completed_at / 1000, timezone.utc
+            )
+        else:
+            assert evidence.status == "partial"
+            assert evidence.attempts_may_be_missing
+            assert evidence.last_backup_at is None
+
+
+@pytest.mark.asyncio
+async def test_stream_activity_requires_the_same_assignment_but_not_a_full_window(
+    db, monkeypatch
+):
+    monkeypatch.setattr(usage, "_recent", {})
+    monkeypatch.setattr(usage, "_details", {})
+    failed, backup = _fallback_reports(True, "backup")
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    start = now - timedelta(minutes=17)
+    end = now - timedelta(minutes=2)
+    backup.started_at = int(start.timestamp() * 1000)
+    backup.completed_at = int(end.timestamp() * 1000)
+    await accumulate_gateway_metrics([backup])
+    await flush_gateway_metrics()
+    (row,) = await _details(db)
+    targets = _observation_targets(failed, backup, row.owner_principal_id, now)
+    summary = (await usage.summaries(db.session, {1: targets}))[1]
+    assert summary.last_backup_at == end
+    # The activity indicator can use the completion, but the request
+    # crosses the interval and cannot enter its outcome denominator.
+    detail = await usage.detail(db.session, targets)
+    assert detail.window.requests == 0 and detail.window.unknown == 1
+    for target in targets:
+        target.assignment_at = (start + timedelta(seconds=1)).isoformat()
+    summary = (await usage.summaries(db.session, {1: targets}))[1]
+    assert summary.last_backup_at is None and summary.status == "partial"
+
+
+@pytest.mark.asyncio
+async def test_two_successful_targets_across_flushes_have_no_unique_winner(
+    db, monkeypatch
+):
+    monkeypatch.setattr(usage, "_details", {})
+    primary, backup = _fallback_reports(False, "backup")
+    now = datetime.now(timezone.utc)
+    for index, report in enumerate((primary, backup)):
+        report.started_at = int((now.timestamp() - 120 + index) * 1000)
+        report.completed_at = report.started_at + 500
+        await accumulate_gateway_metrics([report])
+        await flush_gateway_metrics()
+    rows = await _details(db)
+    assert [row.status_code for row in rows] == [200, 200]
+    targets = _observation_targets(primary, backup, rows[0].owner_principal_id, now)
+    detail = await usage.detail(db.session, targets)
+    assert detail.usage.status == "insufficient"
+    assert detail.window.unknown == 1 and detail.window.requests == 0
 
 
 @pytest.mark.asyncio

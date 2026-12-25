@@ -546,6 +546,9 @@ class TestTypeTransition:
             mrt.ModelRouteTarget, "all_by_field", classmethod(no_targets)
         )
         monkeypatch.setattr(
+            route_module, "_lock_removed_model_routes", AsyncMock(return_value=[])
+        )
+        monkeypatch.setattr(
             route_module, "provider_target_route_ids", AsyncMock(return_value=[3])
         )
         monkeypatch.setattr(
@@ -629,6 +632,9 @@ class TestTypeTransition:
 
         monkeypatch.setattr(
             mrt.ModelRouteTarget, "all_by_field", classmethod(no_doomed_targets)
+        )
+        monkeypatch.setattr(
+            route_module, "_lock_removed_model_routes", AsyncMock(return_value=[])
         )
         check = AsyncMock()
         refresh = AsyncMock()

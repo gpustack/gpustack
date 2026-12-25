@@ -62,6 +62,32 @@ from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget
 logger = logging.getLogger(__name__)
 
 
+async def update_derived_route_meta(
+    session: AsyncSession, route: ModelRoute, key: str, value: Optional[str]
+) -> None:
+    """Merge a changed plugin value into the latest route metadata.
+
+    Readiness reconciliation normally needs no write. On a change, reload
+    under the route lock so concurrent target assignments and other plugins'
+    metadata survive the JSON column replacement.
+    """
+    if (route.meta or {}).get(key) == value:
+        return
+    locked = await ModelRoute.one_by_id(
+        session, route.id, for_update=True, refresh=True
+    )
+    if locked is None or locked.deleted_at is not None:
+        return
+    meta = dict(locked.meta or {})
+    if meta.get(key) == value:
+        return
+    if value is None:
+        del meta[key]
+    else:
+        meta[key] = value
+    await locked.update(session, {"meta": meta})
+
+
 @dataclass
 class RouteReconcileContext:
     """What the per-route gateway reconcile hands each plugin: the
