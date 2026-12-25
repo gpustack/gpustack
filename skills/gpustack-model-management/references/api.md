@@ -275,8 +275,8 @@ Use the model metrics response's `metrics` map for interval summaries and time s
 | Method | Path | Query and result |
 |---|---|---|
 | GET | `/v2/models/{id}/request-traces/capabilities` | Check `tracing_enabled` and `trace_query_configured` before looking up traces. |
-| GET | `/v2/models/{id}/request-traces` | Match an exact request or trace ID with `q`, or look up one page of errors with `outcome=error`. Optionally narrow by `instance_id`. Use `window` (default `24h`) or `start` and `end` in Unix seconds, and `page_size` up to 10 for this workflow. Returns `items` and `next_cursor`. |
-| GET | `/v2/models/{id}/request-traces/{trace_id}` | Pass `entry_span_id` and `request_id` as query parameters when known to identify the request within the trace. Returns `request`, `spans` and `span_count`. The request includes outcome, timing and available engine or request metrics. |
+| GET | `/v2/models/{id}/request-traces` | Use `scope=platform` (default), `router` or `engine`. Match a displayed request ID or trace ID with `q`. For native IDs, select the corresponding scope. Platform and Router support `http_status` values `2xx`, `3xx`, `4xx`, `5xx` and `disconnected`. Optionally narrow by `instance_id`. Use `window` (default `24h`) or `start` and `end` in Unix seconds, and `page_size` up to 10 for this workflow. Returns `items` and `next_cursor`. |
+| GET | `/v2/models/{id}/request-traces/{trace_id}` | For a list entry, pass its `observation_source` as `scope` and its `entry_span_id`. Use the detail to check the final outcome and engine spans, including failures after HTTP 200. Returns `request`, `spans` and `span_count`. The request includes outcome, timing and available engine or request metrics. |
 
 For agent lookups, stop after one page even if `next_cursor` is present. Use
 [model metrics](#resource-monitoring) for aggregate trends. For a pasted trace URL, use its path and

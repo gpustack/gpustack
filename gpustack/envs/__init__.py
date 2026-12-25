@@ -303,6 +303,25 @@ BUILTIN_TEMPO_RETENTION_DEFAULT = "168h"
 BUILTIN_TEMPO_RETENTION = (
     os.getenv("GPUSTACK_BUILTIN_TEMPO_RETENTION") or BUILTIN_TEMPO_RETENTION_DEFAULT
 )
+# Estimated row size including the paging and lookup indexes.
+TRACE_INDEX_ENTRY_BYTES = 640
+
+
+def _trace_index_max_bytes() -> int:
+    default = 24 * 1024**3
+    name = "GPUSTACK_TRACE_INDEX_MAX_BYTES"
+    try:
+        budget = int(os.getenv(name, default))
+        # After rounding the 90% cleanup target, at least one row must remain.
+        if budget >= 2 * TRACE_INDEX_ENTRY_BYTES:
+            return budget
+    except ValueError:
+        pass
+    logging.getLogger(__name__).warning("Invalid %s. Using %d bytes.", name, default)
+    return default
+
+
+TRACE_INDEX_MAX_BYTES = _trace_index_max_bytes()
 LOG_REDACT_PATTERNS = os.getenv("GPUSTACK_LOG_REDACT_PATTERNS") or "[]"
 
 # Opt-in (default off): drop a runner image's bundled cuda-compat and use the host

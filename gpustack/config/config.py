@@ -420,6 +420,7 @@ class Config(WorkerConfig, BaseSettings):
     trace_query_tls_dir: Optional[str] = None
     trace_otlp_tls_dir: Optional[str] = None
     trace_ingest_url: Optional[str] = None
+    trace_receiver_tls_dir: Optional[str] = None
     builtin_tempo_otlp_listen_address: str = "127.0.0.1"
     builtin_tempo_otlp_port: int = Field(default=4317, gt=0, le=65535)
     builtin_tempo_otlp_http_port: int = Field(default=4318, gt=0, le=65535)
@@ -1228,6 +1229,53 @@ class Config(WorkerConfig, BaseSettings):
             and not self.trace_otlp_endpoint
         )
 
+    def use_trace_index(self) -> bool:
+        """Index managed traces when both export and detail lookup are configured."""
+        return bool(
+            not self._is_worker()
+            and self.get_trace_query_url()
+            and self.effective_trace_otlp_endpoint
+        )
+
+    def use_server_trace_ingest(self) -> bool:
+        return bool(self.get_trace_ingest_url() or self.use_trace_index())
+
+    def use_trace_ingest_service(self) -> bool:
+        """The managed container runs its mTLS receiver in a separate process."""
+        return (
+            bool(os.getenv("GPUSTACK_RUN_DIR"))
+            and self.use_trace_index()
+            and (
+                self.gateway_mode == GatewayModeEnum.embedded
+                or (
+                    self.gateway_mode == GatewayModeEnum.incluster
+                    and bool(self.trace_receiver_tls_dir)
+                )
+            )
+        )
+
+    def get_trace_receiver_tls_dir(self) -> Optional[str]:
+        """Keep the receiver identity separate from external collector credentials."""
+        if not self.use_trace_index() or self.use_builtin_tempo():
+            return self.get_trace_tls_dir()
+        return self.trace_receiver_tls_dir or os.path.join(
+            self.data_dir, "trace-receiver"
+        )
+
+    @property
+    def trace_receiver_port(self) -> int:
+        # Leave the standard collector port available for a local external Tempo.
+        if self.use_builtin_tempo():
+            return self.builtin_tempo_otlp_port
+        return 14317
+
+    @property
+    def server_trace_endpoint(self) -> Optional[str]:
+        """Destination for the Server SDK and embedded gateway."""
+        if self.use_trace_index() and not self.use_builtin_tempo():
+            return f"127.0.0.1:{self.trace_receiver_port}"
+        return self.effective_trace_otlp_endpoint
+
     def get_trace_tls_dir(self) -> Optional[str]:
         if self.use_builtin_tempo():
             return os.path.join(self.data_dir, "tempo", "tls")
@@ -1487,7 +1535,7 @@ def worker_trace_endpoint(cfg: Optional[Config]) -> Optional[str]:
     """Advertise external receivers; bundled Tempo is reached through the Server API."""
     if cfg is None or not (endpoint := cfg.effective_trace_otlp_endpoint):
         return None
-    if cfg.get_trace_ingest_url():
+    if cfg.use_server_trace_ingest():
         return None
     return cfg.trace_advertise_endpoint or endpoint
 

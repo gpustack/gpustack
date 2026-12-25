@@ -25,11 +25,19 @@ def prepare_gateway_config(cfg: Config, config_path: Path) -> None:
     """Prepare files consumed by the embedded Higress services."""
     higress_embedded_kubeconfig = Path(cfg.higress_base_dir()) / "kubeconfig"
 
+    if (
+        cfg.use_trace_index()
+        and not cfg.use_builtin_tempo()
+        and not cfg.trace_receiver_tls_dir
+    ):
+        from gpustack.observability.tempo import prepare_tempo_credentials
+
+        prepare_tempo_credentials(Path(cfg.get_trace_receiver_tls_dir()), "127.0.0.1")
     _prepare_higress_observability(
         higress_embedded_kubeconfig.parent / "apiserver",
-        cfg.effective_trace_otlp_endpoint,
+        cfg.server_trace_endpoint,
         log_enabled=log_export_configured(cfg),
-        tls_dir=cfg.get_trace_tls_dir(),
+        tls_dir=cfg.get_trace_receiver_tls_dir(),
     )
     with open(config_path, "w") as f:
         f.write(f"DATA_DIR={cfg.data_dir}\n")

@@ -43,6 +43,7 @@ def trace_client(monkeypatch, trace_app):
         org_role=None,
     )
     cfg = SimpleNamespace(
+        use_trace_index=Mock(return_value=False),
         effective_trace_otlp_endpoint=None,
         get_trace_query_url=Mock(return_value=None),
         log_otlp_endpoint=None,
@@ -92,7 +93,7 @@ def test_capabilities_report_trace_availability(
         "trace_query_configured": tracing and bool(client_ready),
     }
     if tracing and not client_ready:
-        response = client.get(_TRACE_URL)
+        response = client.get(f"{_TRACE_URL}/{_TRACE_ID}")
         assert response.status_code == 503
         assert response.json()["message"] == "Trace query client is unavailable"
 
@@ -211,18 +212,14 @@ def test_owner_only_gets_own_branch_of_exact_trace(trace_client, monkeypatch, vi
         ]
     }
 
-    async def get_tempo(_client, url, params=None):
-        if url.endswith("/api/search"):
-            assert "span.gpustack.model_id=42" in params["q"]
-            assert 'resource.gpustack.model_id="42"' in params["q"]
-            return {"traces": []}
-        assert url == f"http://tempo:3200/api/traces/{_TRACE_ID}"
-        return payload
-
-    monkeypatch.setattr(tempo_request_traces, "_tempo_get", get_tempo)
-    session = SimpleNamespace(
-        exec=AsyncMock(return_value=[("own-request", 8, True, 9, 10)])
-    )
+    client.app.state.tempo_query_client.get_json = AsyncMock(return_value=payload)
+    results = []
+    if view == "list":
+        cfg.use_trace_index.return_value = True
+        entry = _indexed_platform_row(2, "own-request")
+        results.extend([Mock(all=Mock(return_value=[entry])), []])
+    results.append([("own-request", 8, True, 9, 10)])
+    session = SimpleNamespace(exec=AsyncMock(side_effect=results))
     client.app.dependency_overrides[get_session] = lambda: session
 
     detail_url = f"{_TRACE_URL}/{_TRACE_ID}"
@@ -235,6 +232,11 @@ def test_owner_only_gets_own_branch_of_exact_trace(trace_client, monkeypatch, vi
     result = response.json()
     if view == "list":
         (row,) = result["items"]
+        client.app.state.tempo_query_client.get_json.assert_not_awaited()
+        query = session.exec.await_args_list[0].args[0].compile()
+        assert query.params["model_id_1"] == 42
+        assert query.params["scope_1"] == "platform"
+        assert query.params["trace_id_1"] == _TRACE_ID
     else:
         row = result["request"]
         (own_span,) = result["spans"]
@@ -258,20 +260,22 @@ def test_owner_only_gets_own_branch_of_exact_trace(trace_client, monkeypatch, vi
         "input_tokens": 9,
         "output_tokens": 10,
     }
-    session.exec.assert_awaited_once()
+    assert session.exec.await_count == (3 if view == "list" else 1)
     statement = session.exec.await_args.args[0].compile()
     assert statement.params["model_id_1"] == 42
     assert "owner_principal_id_1" not in statement.params
     assert statement.params["request_id_1"] == ["own-request"]
 
 
-def test_custom_trace_query_preserves_exact_time_bounds(trace_client, monkeypatch):
+def test_custom_trace_query_preserves_exact_time_bounds(
+    trace_client, indexed_session, monkeypatch
+):
     client, _, cfg = trace_client
     cfg.effective_trace_otlp_endpoint = "tempo:4317"
     cfg.get_trace_query_url.return_value = "http://tempo:3200"
     client.app.state.tempo_query_client = object()
     search = AsyncMock(return_value=request_traces.RequestTracePage(items=[]))
-    monkeypatch.setattr(request_traces, "search_request_trace_page", search)
+    monkeypatch.setattr(request_traces, "search_index", search)
     end = int(time.time()) - 300
     start = end - 23
 
@@ -297,21 +301,21 @@ def test_custom_trace_query_preserves_exact_time_bounds(trace_client, monkeypatc
     ],
 )
 def test_trace_list_accepts_copied_identifiers(
-    trace_client, monkeypatch, identifier, expected
+    trace_client, indexed_session, monkeypatch, identifier, expected
 ):
     client, _, cfg = trace_client
     cfg.effective_trace_otlp_endpoint = "tempo:4317"
     cfg.get_trace_query_url.return_value = "http://tempo:3200"
     client.app.state.tempo_query_client = object()
     search = AsyncMock(return_value=request_traces.RequestTracePage(items=[]))
-    monkeypatch.setattr(request_traces, "search_request_trace_page", search)
+    monkeypatch.setattr(request_traces, "search_index", search)
 
     response = client.get(_TRACE_URL, params={"q": identifier, "page_size": 10})
     assert response.status_code == 200
     assert search.await_args.kwargs["identifier"] == expected
 
 
-def test_trace_list_rejects_oversized_identifier_before_querying_tempo(
+def test_trace_list_rejects_oversized_identifier_before_querying_index(
     trace_client, monkeypatch
 ):
     client, _, cfg = trace_client
@@ -319,7 +323,7 @@ def test_trace_list_rejects_oversized_identifier_before_querying_tempo(
     cfg.get_trace_query_url.return_value = "http://tempo:3200"
     client.app.state.tempo_query_client = object()
     search = AsyncMock()
-    monkeypatch.setattr(request_traces, "search_request_trace_page", search)
+    monkeypatch.setattr(request_traces, "search_index", search)
 
     response = client.get(_TRACE_URL, params={"q": "a" * 256})
 
@@ -330,22 +334,15 @@ def test_trace_list_rejects_oversized_identifier_before_querying_tempo(
     search.assert_not_called()
 
 
-def test_unknown_identifier_returns_empty_page(trace_client, monkeypatch):
-    client, _, cfg = trace_client
-    cfg.effective_trace_otlp_endpoint = "tempo:4317"
-    cfg.get_trace_query_url.return_value = "http://tempo:3200"
-    client.app.state.tempo_query_client = tempo_request_traces.TempoQueryClient(Mock())
-    search = AsyncMock(return_value={"traces": []})
-    monkeypatch.setattr("gpustack.observability.request_traces._tempo_get", search)
-
+def test_unknown_identifier_returns_empty_page(trace_client, indexed_session):
+    client, _, _ = trace_client
     response = client.get(_TRACE_URL, params={"q": "chatcmpl-example", "page_size": 10})
     assert response.status_code == 200
     assert response.json()["items"] == []
     assert response.json()["next_cursor"] is None
-    search.assert_awaited_once()
-    assert (
-        'span.gpustack.request_id="chatcmpl-example"' in search.await_args.args[2]["q"]
-    )
+    indexed_session.exec.assert_awaited_once()
+    query = indexed_session.exec.await_args.args[0].compile()
+    assert query.params["request_id_1"] == "chatcmpl-example"
 
 
 @pytest.mark.parametrize(
@@ -354,7 +351,6 @@ def test_unknown_identifier_returns_empty_page(trace_client, monkeypatch):
         {"scope": "platform", "outcome": "error"},
         {"scope": "engine", "no_engine": True},
         {"scope": "engine", "http_status": "2xx"},
-        {"http_status": "5xx"},
     ],
 )
 def test_trace_list_rejects_incompatible_scoped_filters(trace_client, params):
@@ -362,7 +358,22 @@ def test_trace_list_rejects_incompatible_scoped_filters(trace_client, params):
     assert client.get(_TRACE_URL, params=params).status_code == 400
 
 
-def test_scoped_trace_cursor_is_bound_to_model_mode_and_filters(trace_client):
+@pytest.fixture
+def indexed_session(trace_client, monkeypatch):
+    client, _, cfg = trace_client
+    cfg.effective_trace_otlp_endpoint = "tempo:4317"
+    cfg.get_trace_query_url.return_value = "http://tempo:3200"
+    cfg.use_trace_index.return_value = True
+    session = SimpleNamespace(
+        exec=AsyncMock(return_value=Mock(all=Mock(return_value=[])))
+    )
+    client.app.dependency_overrides[get_session] = lambda: session
+    return session
+
+
+def test_scoped_trace_cursor_is_bound_to_model_mode_and_filters(
+    trace_client, indexed_session
+):
     client, _, cfg = trace_client
     cfg.effective_trace_otlp_endpoint = "tempo:4317"
     cfg.get_trace_query_url.return_value = "http://tempo:3200"
@@ -385,7 +396,8 @@ def test_scoped_trace_cursor_is_bound_to_model_mode_and_filters(trace_client):
         assert client.get(_TRACE_URL, params={**params, **changed}).status_code == 400
     assert client.get(_TRACE_URL.replace("42", "43"), params=params).status_code == 400
     assert client.get(_TRACE_URL, params={"cursor": cursor}).status_code == 400
-    assert tempo.get_json.await_count == 2
+    tempo.get_json.assert_not_awaited()
+    assert indexed_session.exec.await_count == 2
 
 
 @pytest.mark.parametrize(
@@ -397,7 +409,9 @@ def test_scoped_trace_cursor_is_bound_to_model_mode_and_filters(trace_client):
         {"after_entry": [110000000000, "ab", "0123456789abcdef"]},
     ],
 )
-def test_scoped_cursor_rejects_incompatible_positions(trace_client, fields):
+def test_scoped_cursor_rejects_incompatible_positions(
+    trace_client, indexed_session, fields
+):
     client, _, cfg = trace_client
     cfg.effective_trace_otlp_endpoint = "tempo:4317"
     cfg.get_trace_query_url.return_value = "http://tempo:3200"
@@ -410,40 +424,39 @@ def test_scoped_cursor_rejects_incompatible_positions(trace_client, fields):
     position.update(fields)
     params["cursor"] = base64.urlsafe_b64encode(json.dumps(position).encode()).decode()
     assert client.get(_TRACE_URL, params=params).status_code == 400
-    tempo.get_json.assert_awaited_once()
+    tempo.get_json.assert_not_awaited()
+    indexed_session.exec.assert_awaited_once()
+
+
+def _indexed_platform_row(span_id, request_id, trace_id=_TRACE_ID):
+    from gpustack.schemas.request_trace_entry import RequestTraceEntry
+
+    return RequestTraceEntry(
+        model_id=42,
+        scope="platform",
+        trace_id=trace_id,
+        entry_span_id=f"{span_id:016x}",
+        request_id=request_id,
+        started_ns=100_000_000_000,
+        duration_ns=32_000_000,
+        status_code=200,
+        observed_by="gpustack.server",
+        disconnected=False,
+    )
 
 
 @pytest.mark.parametrize("identifier", ["0" + "a" * 31, "a" * 31, "0" * 31 + "2"])
 def test_native_server_search_preserves_usage_for_short_trace_ids(
-    trace_client, identifier
+    trace_client, indexed_session, identifier
 ):
-    from tests.observability.test_trace_search import _trace
-
-    client, _, cfg = trace_client
-    cfg.effective_trace_otlp_endpoint = "tempo:4317"
-    cfg.get_trace_query_url.return_value = "http://tempo:3200"
+    client, _, _ = trace_client
     trace_id = identifier.lstrip("0")
-    # Tempo projects the server kind and service from the matching predicate.
-    attributes = [
-        {"key": "kind", "value": {"stringValue": "server"}},
-        {"key": "service.name", "value": {"stringValue": "gpustack.server"}},
-        {"key": "gpustack.model_id", "value": {"intValue": "42"}},
-        {"key": "gpustack.request_id", "value": {"stringValue": "native"}},
-        {"key": "http.response.status_code", "value": {"intValue": "200"}},
-        {"key": "http.request.method", "value": {"stringValue": "POST"}},
-        {"key": "http.route", "value": {"stringValue": "/v1/chat/completions"}},
+    row = _indexed_platform_row(12, "native", trace_id)
+    indexed_session.exec.side_effect = [
+        Mock(all=Mock(return_value=[row])),
+        [],
+        [("native", 7, True, 3, 4)],
     ]
-    span = {
-        "spanID": "000000000000000c",
-        "startTimeUnixNano": "100000000000",
-        "durationNanos": "32000000",
-        "attributes": attributes,
-    }
-    tempo = tempo_request_traces.TempoQueryClient(Mock())
-    tempo.get_json = AsyncMock(return_value={"traces": [_trace(trace_id, span)]})
-    client.app.state.tempo_query_client = tempo
-    session = SimpleNamespace(exec=AsyncMock(return_value=[("native", 7, True, 3, 4)]))
-    client.app.dependency_overrides[get_session] = lambda: session
     response = client.get(
         _TRACE_URL,
         params=dict(scope="platform", q=identifier, start=90, end=110),
@@ -453,134 +466,54 @@ def test_native_server_search_preserves_usage_for_short_trace_ids(
     assert row["trace_id"] == trace_id
     assert row["status_code"] == 200
     assert row["request_metrics"]["ttft_ms"] == 7
-    tempo.get_json.assert_awaited_once()
-    url, params = tempo.get_json.await_args.args
-    assert url.endswith("/api/search")
-    assert f'trace:id="{trace_id}"' in params["q"]
-    assert "span:kind=server" in params["q"]
-
-
-def test_scoped_platform_page_queries_usage_once_for_unambiguous_ids(trace_client):
-    from tests.observability.test_trace_search import _entry, _trace
-
-    client, _, cfg = trace_client
-    cfg.effective_trace_otlp_endpoint = "tempo:4317"
-    cfg.get_trace_query_url.return_value = "http://tempo:3200"
-    tempo = tempo_request_traces.TempoQueryClient(Mock())
-    trace = _trace(_TRACE_ID, _entry(1), _entry(2), _entry(3, request_id="unique"))
-    tempo.get_json = AsyncMock(return_value={"traces": [trace]})
-    client.app.state.tempo_query_client = tempo
-    session = SimpleNamespace(exec=AsyncMock(return_value=[("unique", 10, True, 3, 4)]))
-    client.app.dependency_overrides[get_session] = lambda: session
-
-    response = client.get(
-        _TRACE_URL, params={"scope": "platform", "start": 90, "end": 110}
-    )
-    assert response.status_code == 200
-    rows = response.json()["items"]
-    assert [r["request_metrics"] for r in rows] == [
-        {"ttft_ms": 10, "input_tokens": 3, "output_tokens": 4},
-        None,
-        None,
-    ]
-    assert all(r["outcome"] is None and r["has_engine"] is None for r in rows)
-    session.exec.assert_awaited_once()
-    assert session.exec.await_args.args[0].compile().params["request_id_1"] == [
-        "unique"
-    ]
-    tempo.get_json.assert_awaited_once()
-    assert tempo.get_json.await_args.args[0].endswith("/api/search")
+    stmt = indexed_session.exec.await_args_list[0].args[0].compile()
+    assert stmt.params["trace_id_1"] == trace_id
 
 
 @pytest.mark.parametrize(
-    "filters", [{"http_status": "4xx"}, {"instance_id": 8}, {"q": _TRACE_ID}]
+    "filters", [{}, {"http_status": "2xx"}, {"instance_id": 8}, {"q": _TRACE_ID}]
 )
-def test_filtered_platform_metrics_use_local_entries_and_one_sql_query(
-    trace_client, filters
+def test_scoped_platform_page_queries_usage_once_for_unambiguous_ids(
+    trace_client, indexed_session, filters
 ):
-    from tests.observability.test_trace_search import _entry, _grouped_trace
-
-    client, _, cfg = trace_client
-    cfg.effective_trace_otlp_endpoint = "tempo:4317"
-    cfg.get_trace_query_url.return_value = "http://tempo:3200"
-    tempo = tempo_request_traces.TempoQueryClient(Mock())
-    trace = _grouped_trace(
-        _TRACE_ID,
-        _entry(1, status="400", instance=8, request_id="duplicate"),
-        _entry(2, status="400", instance=8, request_id="unique"),
-    )
-    tempo.get_json = AsyncMock(return_value={"traces": [trace]})
-    client.app.state.tempo_query_client = tempo
-    session = SimpleNamespace(
-        exec=AsyncMock(
-            return_value=[
-                ("duplicate", 10, True, 3, 7),
-                ("duplicate", 11, True, 4, 8),
-                ("unique", 12, True, 5, 9),
-            ]
-        )
-    )
-    client.app.dependency_overrides[get_session] = lambda: session
-
-    response = client.get(
-        _TRACE_URL, params={"scope": "platform", "start": 90, "end": 110, **filters}
-    )
-    assert response.status_code == 200
-    rows = {row["request_id"]: row for row in response.json()["items"]}
-    assert rows["duplicate"]["request_metrics"] is None
-    assert rows["unique"]["request_metrics"] == {
-        "ttft_ms": 12,
-        "input_tokens": 5,
-        "output_tokens": 9,
-    }
-    session.exec.assert_awaited_once()
-    tempo.get_json.assert_awaited_once()
-    assert tempo.get_json.await_args.args[0].endswith("/api/search")
-
-
-def test_platform_metrics_use_only_candidates_already_read_for_paging(trace_client):
-    from tests.observability.test_trace_search import _sliced_client, _timed_trace
-
-    client, _, cfg = trace_client
-    cfg.effective_trace_otlp_endpoint = "tempo:4317"
-    cfg.get_trace_query_url.return_value = "http://tempo:3200"
-    traces = [
-        _timed_trace(
-            i, (90 + i) * 10**9 + 1, request_id="shared" if i in (5, 15) else f"r{i}"
-        )
-        for i in range(1, 16)
+    client, _, _ = trace_client
+    rows = [
+        _indexed_platform_row(3, "unique"),
+        _indexed_platform_row(2, "shared"),
+        _indexed_platform_row(1, "shared"),
     ]
-    tempo = _sliced_client(*traces)
-    client.app.state.tempo_query_client = tempo
-    session = SimpleNamespace(exec=AsyncMock(return_value=[("r14", 11, True, 3, 7)]))
-    client.app.dependency_overrides[get_session] = lambda: session
-
-    params = {"scope": "platform", "start": 90, "end": 110, "page_size": 10}
+    indexed_session.exec.side_effect = [
+        Mock(all=Mock(return_value=rows)),
+        ["shared"],
+        [("unique", 10, True, 3, 4)],
+        Mock(all=Mock(return_value=rows[-1:])),
+        ["shared"],
+    ]
+    params = {"scope": "platform", "start": 90, "end": 110, "page_size": 2, **filters}
     response = client.get(_TRACE_URL, params=params)
     assert response.status_code == 200
     data = response.json()
-    assert len(data["items"]) == 10
-    # The lookahead shares the first entry's ID, even though it is off-page.
-    assert data["items"][0]["request_metrics"] is None
-    assert data["items"][1]["request_metrics"]["ttft_ms"] == 11
-    session.exec.assert_awaited_once()
-    assert (
-        "shared" not in session.exec.await_args.args[0].compile().params["request_id_1"]
-    )
-    assert tempo.get_json.await_count == 2
+    assert [r["request_metrics"] for r in data["items"]] == [
+        {"ttft_ms": 10, "input_tokens": 3, "output_tokens": 4},
+        None,
+    ]
     assert data["next_cursor"]
+    assert indexed_session.exec.await_args.args[0].compile().params["request_id_1"] == [
+        "unique"
+    ]
     response = client.get(_TRACE_URL, params={**params, "cursor": data["next_cursor"]})
     assert response.status_code == 200
-    assert len(response.json()["items"]) == 5
+    assert response.json()["items"][0]["request_metrics"] is None
     assert response.json()["next_cursor"] is None
-    assert tempo.get_json.await_count == 3
-    assert session.exec.await_count == 2
-    primary, overlap, next_page = [
-        call.args[1] for call in tempo.get_json.await_args_list
-    ]
-    assert primary["q"] == overlap["q"] == next_page["q"]
-    assert 'span.gpustack.request_id=~"^(' not in primary["q"]
-    assert primary["start"] < overlap["start"] < overlap["end"] == primary["end"]
+    assert indexed_session.exec.await_count == 5
+
+
+def test_scoped_query_cannot_fall_back_to_tempo(trace_client):
+    client, _, _ = trace_client
+    tempo = client.app.state.tempo_query_client = AsyncMock()
+    result = client.get(_TRACE_URL, params={"scope": "engine"})
+    assert result.status_code == 503
+    tempo.get_json.assert_not_awaited()
 
 
 @pytest.mark.parametrize("entry_id", [1, 2])
@@ -653,23 +586,18 @@ def test_scoped_engine_detail_uses_exact_entry_and_skips_usage(
     assert response.json()["request"]["request_metrics"] is None
 
 
-def test_trace_list_defaults_to_a_single_page(trace_client, monkeypatch):
-    client, _, cfg = trace_client
-    cfg.effective_trace_otlp_endpoint = "tempo:4317"
-    cfg.get_trace_query_url.return_value = "http://tempo:3200"
-    client.app.state.tempo_query_client = tempo_request_traces.TempoQueryClient(Mock())
-    search = AsyncMock(return_value={"traces": []})
-    monkeypatch.setattr("gpustack.observability.request_traces._tempo_get", search)
-
+def test_trace_list_defaults_to_a_single_page(trace_client, indexed_session):
+    client, _, _ = trace_client
     response = client.get(_TRACE_URL)
-
     assert response.status_code == 200
     page = response.json()
     assert page["items"] == []
     assert page["cursor"]
     assert page["next_cursor"] is None
-    search.assert_awaited_once()
-    assert search.await_args.args[2]["limit"] == 11
+    indexed_session.exec.assert_awaited_once()
+    query = indexed_session.exec.await_args.args[0].compile()
+    assert query.params["scope_1"] == "platform"
+    assert query.params["param_1"] == 11
 
 
 @pytest.mark.parametrize("client_state", ["ready", "unavailable", "missing"])
@@ -687,13 +615,13 @@ def test_trace_queries_use_the_dedicated_tls_client(
     )
     if client_state == "missing":
         monkeypatch.delattr(client.app.state, "tempo_query_client", raising=False)
-    search = AsyncMock(return_value=request_traces.RequestTracePage(items=[]))
-    monkeypatch.setattr(request_traces, "search_request_trace_page", search)
+    search = AsyncMock(return_value=None)
+    monkeypatch.setattr(request_traces, "get_request_trace", search)
 
-    response = client.get(_TRACE_URL, params={"page_size": 10})
+    response = client.get(f"{_TRACE_URL}/{_TRACE_ID}")
 
     if credentials_available:
-        assert response.status_code == 200
+        assert response.status_code == 404
         assert search.await_args.args[0] is tls_client
     else:
         assert response.status_code == 503
@@ -718,7 +646,7 @@ async def test_tempo_connection_pool_is_independent_and_closed_with_app(
     monkeypatch.setattr(context, "load_cert_chain", load_cert_chain)
     create_context = Mock(return_value=context)
     monkeypatch.setattr(
-        "gpustack.server.app.ssl.create_default_context", create_context
+        "gpustack.observability.trace_proxy.ssl.create_default_context", create_context
     )
 
     app = create_app(cfg)
@@ -745,14 +673,14 @@ async def test_tempo_connection_pool_is_independent_and_closed_with_app(
     ("window", "seconds"), [("5m", 300), ("3h", 10800), ("7d", 604800)]
 )
 def test_trace_search_supports_the_monitoring_presets(
-    trace_client, monkeypatch, window, seconds
+    trace_client, indexed_session, monkeypatch, window, seconds
 ):
     client, _, cfg = trace_client
     cfg.effective_trace_otlp_endpoint = "tempo:4317"
     cfg.get_trace_query_url.return_value = "http://tempo:3200"
     client.app.state.tempo_query_client = object()
     search = AsyncMock(return_value=request_traces.RequestTracePage(items=[]))
-    monkeypatch.setattr(request_traces, "search_request_trace_page", search)
+    monkeypatch.setattr(request_traces, "search_index", search)
 
     response = client.get(_TRACE_URL, params={"window": window})
     assert response.status_code == 200
@@ -767,10 +695,10 @@ def test_trace_search_supports_the_monitoring_presets(
 @pytest.mark.parametrize(
     "offsets", [(None, -600), (-300, -600), (-604900, -10), (-10, 600)]
 )
-def test_invalid_trace_range_never_queries_tempo(trace_client, monkeypatch, offsets):
+def test_invalid_trace_range_never_queries_index(trace_client, monkeypatch, offsets):
     client, _, _ = trace_client
     search = AsyncMock()
-    monkeypatch.setattr(request_traces, "search_request_trace_page", search)
+    monkeypatch.setattr(request_traces, "search_index", search)
     now = int(time.time())
     params = {
         key: now + offset
@@ -782,13 +710,13 @@ def test_invalid_trace_range_never_queries_tempo(trace_client, monkeypatch, offs
     search.assert_not_awaited()
 
 
-def test_cursor_pins_24_hour_window(trace_client, monkeypatch):
+def test_cursor_pins_24_hour_window(trace_client, indexed_session, monkeypatch):
     client, _, cfg = trace_client
     cfg.effective_trace_otlp_endpoint = "tempo:4317"
     cfg.get_trace_query_url.return_value = "http://tempo:3200"
     client.app.state.tempo_query_client = object()
     query = AsyncMock(return_value=request_traces.RequestTracePage(items=[]))
-    monkeypatch.setattr(request_traces, "search_request_trace_page", query)
+    monkeypatch.setattr(request_traces, "search_index", query)
     expected_now = int(time.time()) - 60
     url = _TRACE_URL
     with monkeypatch.context() as patch:
@@ -812,30 +740,19 @@ def test_cursor_pins_24_hour_window(trace_client, monkeypatch):
     assert query.await_count == 2
 
 
-def test_dense_trace_cursor_fits_an_8_kib_request_line(trace_client, monkeypatch):
-    client, _, cfg = trace_client
-    cfg.effective_trace_otlp_endpoint = "tempo:4317"
-    cfg.get_trace_query_url.return_value = "http://tempo:3200"
-    client.app.state.tempo_query_client = object()
-    query = AsyncMock(return_value=request_traces.RequestTracePage(items=[]))
-    monkeypatch.setattr(request_traces, "search_request_trace_page", query)
-
-    before = int(time.time())
-    keyset = request_traces.TracePagePosition(
-        start=before - 300,
-        end=before,
-        before=before,
-        boundary=(before * 1_000_000_000 - 1, "b" * 32),
-        skipped=501,
-        partial="b" * 32,
-        after_request=(before * 1000 - 1, "a" * 16),
+def test_dense_trace_cursor_fits_an_8_kib_request_line(trace_client, indexed_session):
+    client, _, _ = trace_client
+    first = client.get(_TRACE_URL).json()["cursor"]
+    position = request_traces.TracePagePosition.model_validate_json(
+        base64.urlsafe_b64decode(first)
     )
-    cursor = keyset.encode()
+    position.after_entry = (position.end * 1_000_000_000 - 1, "b" * 32, "a" * 16)
+    cursor = position.encode()
     assert len(cursor) < 512
     response = client.get(_TRACE_URL, params={"cursor": cursor})
     assert response.status_code == 200
     assert len(response.request.url.raw_path) < 8192
-    assert query.await_args.kwargs["position"] == keyset
+    assert indexed_session.exec.await_count == 2
 
 
 @pytest.mark.parametrize("old_state", [{"seen": []}, {"offset": 1}])
@@ -851,7 +768,7 @@ def test_trace_cursor_rejects_obsolete_formats(trace_client, old_state):
 @pytest.mark.parametrize("view", ["page", "detail"])
 @pytest.mark.parametrize("usage_owner", [11, None, 99])
 def test_trace_views_use_gateway_request_metrics(
-    trace_client, monkeypatch, view, usage_owner
+    trace_client, indexed_session, monkeypatch, view, usage_owner
 ):
     client, ctx, cfg = trace_client
     ctx.is_platform_admin = False
@@ -949,7 +866,7 @@ def test_trace_views_use_gateway_request_metrics(
     else:
         monkeypatch.setattr(
             request_traces,
-            "search_request_trace_page",
+            "search_index",
             AsyncMock(return_value=request_traces.RequestTracePage(items=rows)),
         )
 
@@ -1041,3 +958,58 @@ async def test_missing_managed_ingest_credentials_fail_startup(tmp_path):
             pytest.fail("Server must not advertise an unusable authenticated receiver")
     assert app.state.http_client.closed
     assert app.state.http_client_no_proxy.closed
+
+
+def test_scoped_list_does_not_search_tempo(trace_client, monkeypatch):
+    client, _, cfg = trace_client
+    page = request_traces.RequestTracePage(items=[], cursor="first")
+    search = AsyncMock(return_value=page)
+    monkeypatch.setattr(request_traces, "search_index", search)
+    cfg.use_trace_index.return_value = True
+    result = client.get(
+        _TRACE_URL, params={"scope": "engine", "instance_id": 8, "page_size": 50}
+    )
+    assert result.status_code == 200
+    assert result.json() == {"items": [], "cursor": "first", "next_cursor": None}
+    cfg.get_trace_query_url.assert_not_called()
+    assert search.await_args.args[1] == 42
+    assert search.await_args.kwargs["instance_id"] == 8
+    assert search.await_args.kwargs["page_size"] == 50
+    assert search.await_args.kwargs["scope"] == "engine"
+
+
+def test_default_list_reuses_platform_cursor_and_http_filter(
+    trace_client, indexed_session
+):
+    client, _, _ = trace_client
+    tempo = client.app.state.tempo_query_client = AsyncMock()
+    params = {"start": 90, "end": 110, "http_status": "5xx", "page_size": 1}
+    rows = [_indexed_platform_row(i, None) for i in (2, 1)]
+    for row in rows:
+        row.status_code = 503
+    indexed_session.exec.side_effect = [
+        Mock(all=Mock(return_value=page)) for page in (rows, rows[1:], rows[1:])
+    ]
+    first = client.get(_TRACE_URL, params=params)
+    assert first.status_code == 200
+    cursor = first.json()["next_cursor"]
+    assert cursor
+    params["cursor"] = cursor
+    second = client.get(_TRACE_URL, params={**params, "scope": "platform"})
+    assert second.status_code == 200
+    assert second.json()["items"][0]["entry_span_id"] == "0000000000000001"
+    assert second.json()["next_cursor"] is None
+    assert client.get(_TRACE_URL, params=params).json() == second.json()
+    assert indexed_session.exec.await_count == 3
+    tempo.get_json.assert_not_awaited()
+
+
+@pytest.mark.parametrize("filters", [{"outcome": "error"}, {"no_engine": "true"}])
+def test_obsolete_trace_filters_never_return_unfiltered_rows(
+    trace_client, indexed_session, filters
+):
+    client, _, _ = trace_client
+    response = client.get(_TRACE_URL, params=filters)
+    assert response.status_code == 400
+    assert "http_status" in response.json()["message"]
+    indexed_session.exec.assert_not_awaited()
