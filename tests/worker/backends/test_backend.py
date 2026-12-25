@@ -1087,20 +1087,23 @@ def test_managed_command_consumes_short_parallel_options(alias, prefix, equal):
     ) == ['vllm', 'serve', '/models/moe', template, '--dp-sync-interval=8']
 
 
-@pytest.mark.parametrize('prefix', ['-', '--'])
 @pytest.mark.parametrize(
-    'alias,following',
+    'flag',
+    ['-tp', '--tp', '--tensor-parallel-size', '--port', '--data-parallel-address'],
+)
+@pytest.mark.parametrize(
+    'suffix,following',
     [
-        ('tp', []),
-        ('tp=', []),
-        ('tp', ['--max-model-len=4096']),
-        ('tp', ['--dtype', 'float16']),
+        ('', []),
+        ('=', []),
+        ('', ['--max-model-len=4096']),
+        ('', ['--dtype', 'float16']),
     ],
 )
-def test_managed_command_rejects_missing_parallel_value(prefix, alias, following):
-    with pytest.raises(ValueError, match=f'{prefix}tp requires a value'):
+def test_managed_command_rejects_missing_option_value(flag, suffix, following):
+    with pytest.raises(ValueError, match=f'{flag} requires a value'):
         VLLMServer._external_command(
-            ['vllm', 'serve'], ['/models/moe', prefix + alias, *following]
+            ['vllm', 'serve'], ['/models/moe', flag + suffix, *following]
         )
 
 
