@@ -12,16 +12,9 @@ from gpustack.websocket_proxy import message_client
 
 @pytest.fixture
 def proxy_env(monkeypatch):
-    # Keep the host OS's proxy settings out of websockets' proxy discovery.
     for key in list(os.environ):
         if key.lower().endswith("_proxy"):
             monkeypatch.delenv(key)
-    monkeypatch.setattr(
-        urllib.request, "getproxies", urllib.request.getproxies_environment
-    )
-    monkeypatch.setattr(
-        urllib.request, "proxy_bypass", urllib.request.proxy_bypass_environment
-    )
     network._get_no_proxy_cidrs.cache_clear()
     yield
     network._get_no_proxy_cidrs.cache_clear()
@@ -34,7 +27,7 @@ async def _tunnel_attempts(monkeypatch, server_url):
         targets.append((host, port))
         raise OSError("connection lost")
 
-    # Let websockets choose the destination, but stop before opening a socket.
+    # Observe the selected destination without opening a socket.
     monkeypatch.setattr(asyncio.get_running_loop(), "create_connection", dial)
     sleep = AsyncMock(side_effect=[None, asyncio.CancelledError])
     monkeypatch.setattr(message_client.asyncio, "sleep", sleep)
@@ -50,6 +43,19 @@ async def _tunnel_attempts(monkeypatch, server_url):
     [
         ("https://server.example", "HTTPS_PROXY", "", ("proxy.example", 3128)),
         ("http://server.example", "HTTP_PROXY", "", ("proxy.example", 3128)),
+        ("http://server.example", "HTTPS_PROXY", "", ("proxy.example", 3128)),
+        (
+            "https://server.example.com",
+            "HTTPS_PROXY",
+            ".example.com",
+            ("server.example.com", 443),
+        ),
+        (
+            "https://server.example",
+            "HTTPS_PROXY",
+            "server.example:443",
+            ("server.example", 443),
+        ),
         ("https://server.example", None, "", ("server.example", 443)),
         ("https://server.example", "HTTP_PROXY", "", ("server.example", 443)),
         ("https://server.example", "WSS_PROXY", "", ("proxy.example", 3128)),
@@ -73,12 +79,86 @@ async def test_tunnel_proxy_on_connect_and_reconnect(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/bad", "\uff0fbad"])
+@pytest.mark.parametrize("path", ["/bad", "\uff0fbad", ":bad-port"])
 async def test_invalid_proxy_does_not_log_credentials(
     monkeypatch, proxy_env, caplog, path
 ):
     monkeypatch.setenv("WSS_PROXY", f"http://proxyuser:secretpass@proxy.example{path}")
     assert await _tunnel_attempts(monkeypatch, "https://server.example") == []
-    assert any("proxy" in record.getMessage().lower() for record in caplog.records)
+    assert caplog.text.count("Invalid WSS_PROXY configuration") == 2
     assert "proxyuser" not in caplog.text
     assert "secretpass" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra,expected",
+    [
+        ({}, ("server.example", 443)),
+        ({"WSS_PROXY": "socks://socks.example:1080"}, ("server.example", 443)),
+        ({"HTTPS_PROXY": "http://proxy.example:3128"}, ("proxy.example", 3128)),
+        (
+            {
+                "WSS_PROXY": "socks5://socks.example:1080",
+                "HTTPS_PROXY": "http://proxy.example:3128",
+            },
+            ("proxy.example", 3128),
+        ),
+    ],
+)
+async def test_tunnel_ignores_socks(monkeypatch, proxy_env, extra, expected):
+    monkeypatch.setenv("SOCKS_PROXY", "socks5://socks.example:1080")
+    for name, value in extra.items():
+        monkeypatch.setenv(name, value)
+    assert (
+        await _tunnel_attempts(monkeypatch, "https://server.example") == [expected] * 2
+    )
+
+
+@pytest.mark.asyncio
+async def test_tunnel_ignores_system_proxy(monkeypatch, proxy_env):
+    monkeypatch.setattr(
+        urllib.request, "getproxies", lambda: {"https": "http://system.example:3128"}
+    )
+    assert (
+        await _tunnel_attempts(monkeypatch, "https://server.example")
+        == [("server.example", 443)] * 2
+    )
+
+
+@pytest.mark.asyncio
+async def test_tunnel_preserves_dial_error(monkeypatch, proxy_env, caplog):
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
+    connect = AsyncMock(
+        side_effect=[ValueError("invalid socket option"), asyncio.CancelledError]
+    )
+    monkeypatch.setattr(message_client, "connect", connect)
+    monkeypatch.setattr(message_client.asyncio, "sleep", AsyncMock())
+    await message_client.MessageClient("https://server.example", uuid.uuid4()).run()
+    assert "invalid socket option" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "server_url,override",
+    [("http://server.example", "WS_PROXY"), ("https://server.example", "WSS_PROXY")],
+)
+async def test_tunnel_proxy_precedence_on_reconnect(
+    monkeypatch, proxy_env, server_url, override
+):
+    monkeypatch.setenv("HTTP_PROXY", "http://fallback.example:80")
+    monkeypatch.setenv("HTTPS_PROXY", "http://forward.example:3128")
+    monkeypatch.setenv(override, "https://override.example:8443")
+    proxies = []
+
+    async def connect(uri, **kwargs):
+        proxies.append(kwargs["proxy"])
+        if len(proxies) == 1:
+            monkeypatch.delenv(override)
+            raise OSError("connection lost")
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(message_client, "connect", connect)
+    monkeypatch.setattr(message_client.asyncio, "sleep", AsyncMock())
+    await message_client.MessageClient(server_url, uuid.uuid4()).run()
+    assert proxies == ["https://override.example:8443", "http://forward.example:3128"]

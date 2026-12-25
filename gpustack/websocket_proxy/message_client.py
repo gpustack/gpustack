@@ -9,9 +9,12 @@ import logging
 import random
 import time
 import uuid
+from typing import List, Optional
+from urllib.request import getproxies_environment, proxy_bypass_environment
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidProxy
-from typing import List, Optional
+from websockets.proxy import parse_proxy
+from websockets.uri import parse_uri
 from gpustack.ssl_context import make_ssl_context
 from gpustack.utils.network import use_proxy_env_for_url
 from .connection_manager import ClientConnectionManager
@@ -36,6 +39,30 @@ RECONNECT_JITTER_FACTOR = 0.3
 # been silent past its read timeout once the client has sent at least one
 # heartbeat; keep the interval well below that timeout.
 HEARTBEAT_INTERVAL = 10.0
+
+
+def _tunnel_proxy(server_uri: str) -> Optional[str]:
+    """Select an HTTP(S) forward proxy without system or SOCKS discovery."""
+    uri = parse_uri(server_uri)
+    proxies = getproxies_environment()
+    if not use_proxy_env_for_url(server_uri) or proxy_bypass_environment(
+        f"{uri.host}:{uri.port}", proxies
+    ):
+        return None
+
+    schemes = ("wss", "https") if uri.secure else ("ws", "https", "http")
+    for scheme in schemes:
+        proxy = proxies.get(scheme)
+        if not proxy or proxy.lower().startswith("socks://"):
+            continue
+        try:
+            # Validate before dialing. URL parsing errors can contain credentials.
+            parsed = parse_proxy(proxy)
+        except (InvalidProxy, ValueError):
+            raise ValueError(f"Invalid {scheme.upper()}_PROXY configuration") from None
+        if parsed.scheme in ("http", "https"):
+            return proxy
+    return None
 
 
 class MessageClient:
@@ -116,8 +143,7 @@ class MessageClient:
             try:
                 self._websocket = await connect(
                     self.server_uri,
-                    # websockets handles host exclusions but not NO_PROXY CIDRs.
-                    proxy=True if use_proxy_env_for_url(self.server_uri) else None,
+                    proxy=_tunnel_proxy(self.server_uri),
                     additional_headers=headers,
                     ssl=(
                         make_ssl_context()
@@ -169,16 +195,7 @@ class MessageClient:
                 return
 
             except Exception as e:
-                # Both websockets and urllib can include proxy credentials in
-                # malformed URL errors. Keep diagnostics for message processing.
-                if connection_manager is None and isinstance(
-                    e, (InvalidProxy, ValueError)
-                ):
-                    logger.error(
-                        "[Client] Invalid tunnel or proxy configuration, reconnecting..."
-                    )
-                else:
-                    logger.error(f"[Client] Unexpected error: {e}, reconnecting...")
+                logger.error(f"[Client] Unexpected error: {e}, reconnecting...")
 
             finally:
                 if connection_manager is not None:
