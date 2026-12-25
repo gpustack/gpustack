@@ -104,7 +104,20 @@ def _ingress(server, public_path="/mcp/default/docs"):
     )
 
 
-def test_the_ingress_routes_the_public_path_by_prefix():
+def _matches(rule, request_path):
+    """Whether an Ingress rule claims a request path, by Kubernetes semantics."""
+    for path in rule.http.paths:
+        if path.path_type == "Exact" and request_path == path.path:
+            return True
+        if path.path_type == "Prefix" and (
+            request_path == path.path
+            or request_path.startswith(path.path.rstrip("/") + "/")
+        ):
+            return True
+    return False
+
+
+def test_the_ingress_routes_the_public_path_exactly():
     ingress = _ingress(_server())
     annotations = ingress.metadata.annotations
     assert annotations["higress.io/destination"] == "mcp-server-7.dns:443"
@@ -114,9 +127,17 @@ def test_the_ingress_routes_the_public_path_by_prefix():
     assert annotations["higress.io/upstream-vhost"] == "mcp.example.com"
     # A Streamable server's own path is whatever its endpoint URL names.
     assert annotations["higress.io/rewrite-target"] == "/mcp"
-    path = ingress.spec.rules[0].http.paths[0]
-    assert path.path == "/mcp/default/docs"
-    assert path.path_type == "Prefix"
+    paths = ingress.spec.rules[0].http.paths
+    assert [(path.path, path.path_type) for path in paths] == [
+        ("/mcp/default/docs", "Exact"),
+        ("/mcp/default/docs/", "Exact"),
+    ]
+    rule = ingress.spec.rules[0]
+    assert _matches(rule, "/mcp/default/docs")
+    assert _matches(rule, "/mcp/default/docs/")
+    # A longer path is not the server's route: it falls through to the mirror
+    # route, where the gateway answers 404 rather than proxying upstream.
+    assert not _matches(rule, "/mcp/default/docs/xxx")
 
 
 def test_the_ingress_asks_higress_for_no_mcp_server_handling():
@@ -249,7 +270,7 @@ def test_the_hub_policy_id_is_derived_from_its_ingress_name():
     assert mcp_server_hub_policy_id() == "hub-mcp"
 
 
-def test_the_hub_ingress_routes_mcp_hub_to_the_control_plane():
+def test_the_hub_ingress_routes_mcp_hub_exactly_to_the_control_plane():
     ingress = generate_mcp_hub_ingress(
         ingress_name=mcp_server_hub_ingress_name(),
         namespace="default",
@@ -261,11 +282,17 @@ def test_the_hub_ingress_routes_mcp_hub_to_the_control_plane():
     assert annotations["higress.io/ignore-path-case"] == "false"
     # The server already serves the hub at MCP_HUB_PATH; no rewrite is needed.
     assert "higress.io/rewrite-target" not in annotations
-    path = ingress.spec.rules[0].http.paths[0]
-    assert path.path == MCP_HUB_PATH
-    assert path.path_type == "Prefix"
-    assert path.backend.resource.kind == "McpBridge"
-    assert path.backend.resource.name == default_mcp_bridge_name
+    rule = ingress.spec.rules[0]
+    assert [(path.path, path.path_type) for path in rule.http.paths] == [
+        (MCP_HUB_PATH, "Exact"),
+        (f"{MCP_HUB_PATH}/", "Exact"),
+    ]
+    assert _matches(rule, MCP_HUB_PATH)
+    assert _matches(rule, f"{MCP_HUB_PATH}/")
+    assert not _matches(rule, f"{MCP_HUB_PATH}/xxx")
+    backend = rule.http.paths[0].backend
+    assert backend.resource.kind == "McpBridge"
+    assert backend.resource.name == default_mcp_bridge_name
 
 
 @pytest.mark.asyncio

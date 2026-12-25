@@ -1324,13 +1324,15 @@ def generate_mcp_server_ingress(
 
     v1 speaks Streamable HTTP only, so the Ingress carries none of Higress'
     MCP server annotations: nothing asks the gateway to run its own MCP
-    session handling, and the route is an ordinary prefix route to the
-    upstream registry. The public path is globally unique per server, so a
-    single ``PathPrefix`` is both necessary and sufficient. That path is also
-    what ``/token-auth`` authorizes: the gateway plugin derives it from the
-    request before ext-auth runs, so no server id needs to travel in a header
-    -- a route-layer write would only reach the upstream, and would hand an
-    internal id to the external MCP server.
+    session handling, and the route is an ordinary route to the upstream
+    registry. The public path is globally unique per server, so an exact
+    match is enough; a second Exact entry covers the trailing-slash spelling
+    clients send. Neither matches a longer path, so a request below the
+    server's path falls through to the mirror route instead of reaching the
+    upstream. The path is also what ``/token-auth`` authorizes: the gateway
+    plugin derives it from the request before ext-auth runs, so no server id
+    needs to travel in a header -- a route-layer write would only reach the
+    upstream, and would hand an internal id to the external MCP server.
     """
     # A Streamable server's own path is whatever its endpoint URL names;
     # only a root endpoint needs no rewrite.
@@ -1356,7 +1358,10 @@ def generate_mcp_server_ingress(
     )
     expected_rule = k8s_client.V1IngressRule(
         http=k8s_client.V1HTTPIngressRuleValue(
-            paths=[wrap_route(path=public_path, path_type="Prefix")]
+            paths=[
+                wrap_route(path=public_path, path_type="Exact"),
+                wrap_route(path=f"{public_path}/", path_type="Exact"),
+            ]
         )
     )
     spec = k8s_client.V1IngressSpec(
@@ -1466,7 +1471,8 @@ def generate_mcp_hub_ingress(
     The hub is served by the control plane itself, so the destination is the
     server registry and no path rewrite is needed. The ingress name keeps the
     ``mcp-server-`` prefix so the mcp-provider and ext-auth route gates cover
-    it even though the hub is not a registered server.
+    it even though the hub is not a registered server. The exact hub path and
+    its trailing-slash spelling are routed; anything below it falls through.
     """
     annotations = {
         "higress.io/destination": destination,
@@ -1481,7 +1487,10 @@ def generate_mcp_hub_ingress(
     )
     expected_rule = k8s_client.V1IngressRule(
         http=k8s_client.V1HTTPIngressRuleValue(
-            paths=[wrap_route(path=MCP_HUB_PATH, path_type="Prefix")]
+            paths=[
+                wrap_route(path=MCP_HUB_PATH, path_type="Exact"),
+                wrap_route(path=f"{MCP_HUB_PATH}/", path_type="Exact"),
+            ]
         )
     )
     spec = k8s_client.V1IngressSpec(
