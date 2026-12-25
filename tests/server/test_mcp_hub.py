@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from gpustack.schemas.config import GatewayModeEnum
 from gpustack.server import mcp_hub
 from gpustack.server.mcp_client import McpClientError
 
@@ -53,6 +54,23 @@ def test_split_tool_name():
         "get_model_config",
     )
     assert mcp_hub._split_tool_name("no_namespace") == (None, "no_namespace")
+
+
+@pytest.mark.asyncio
+async def test_discovery_refuses_while_the_gateway_is_disabled(monkeypatch):
+    """The route is not mounted in that mode; a direct call still answers
+    with the reason instead of listing tools nothing can reach."""
+    monkeypatch.setattr(
+        mcp_hub,
+        "get_global_config",
+        lambda: SimpleNamespace(gateway_mode=GatewayModeEnum.disabled),
+    )
+    token = mcp_hub._caller.set((SimpleNamespace(), SimpleNamespace()))
+    try:
+        with pytest.raises(McpClientError, match="gateway_mode is disabled"):
+            await mcp_hub._list_tools(None, None)
+    finally:
+        mcp_hub._caller.reset(token)
 
 
 @pytest.mark.asyncio

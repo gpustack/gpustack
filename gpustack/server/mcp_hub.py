@@ -50,7 +50,8 @@ from gpustack.api.auth import (
     require_system_route_access,
 )
 from gpustack.api.tenant import TenantContext, get_tenant_context
-from gpustack.config.config import Config
+from gpustack.config.config import Config, get_global_config
+from gpustack.schemas.config import GatewayModeEnum
 from gpustack.schemas.mcp_servers import McpServer
 from gpustack.server.mcp_client import McpClientError
 from gpustack.utils.forwarded import _bare_host
@@ -100,6 +101,11 @@ async def _list_tools(
     in-process under the same rule. A session-bound upstream is omitted: the
     stateless hub cannot join its session.
     """
+    cfg = get_global_config()
+    if cfg is not None and cfg.gateway_mode == GatewayModeEnum.disabled:
+        raise McpClientError(
+            "the MCP hub is unavailable while gateway_mode is disabled"
+        )
     from gpustack.routes.mcp_servers import _builtin_discover
     from gpustack.server.db import async_session
     from gpustack.server.mcp_tool_service import hub_listed_tools

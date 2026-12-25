@@ -148,8 +148,11 @@ def create_app(cfg: Config) -> FastAPI:
     # forwards MCP_HUB_PATH here; the hub authenticates each request itself
     # (mcp scope for API keys). Discovery is answered from the database, and a
     # tools/call for an external provider is rewritten by the gateway router
-    # to that provider's route before it reaches this process.
-    app.router.routes.append(Route(MCP_HUB_PATH, endpoint=mcp_hub))
+    # to that provider's route before it reaches this process. Without a
+    # gateway there is no hub ingress and no provider routes to call, so the
+    # endpoint is not mounted at all rather than advertised and unreachable.
+    if not native_inference:
+        app.router.routes.append(Route(MCP_HUB_PATH, endpoint=mcp_hub))
     # Before patch_docs: it auto-mounts its own plain StaticFiles at /static
     # unless that path is already taken, and whichever mount lands first wins
     # every request under it. Registering ours first means the docs assets
