@@ -20,7 +20,7 @@ GPUStack は、Kubernetes クラスターを GPU クラスターとして追加�
 
 `Save` をクリックしてクラスターを作成します。
 
-`Kubernetes` プロバイダーのクラスター作成後、必要な `GPU Vendors` を選択します。複数選択も、選択なしも可能です。
+`Kubernetes` クラスターの作成後、`Select Hardware Type` でハードウェアの種類を 1 つ以上選択します。CPU のみのクラスターでは `CPU Node` を選択します。
 
 ![NVIDIA GPU ベンダー](../assets/tutorials/adding-gpucluster-using-kubernetes/nvidia-gpu-vendor.png)
 

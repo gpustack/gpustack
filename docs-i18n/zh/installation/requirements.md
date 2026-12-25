@@ -39,11 +39,11 @@ GPUStack 支持多种通用加速器作为推理后端，包括：
 - [x] AMD GPU
 - [x] 昇腾 NPU
 - [x] 海光 DCU
+- [x] 平头哥 PPU
 - [x] 沐曦 GPU
 - [x] 摩尔线程 GPU（实验性）
 - [x] 天数智芯 GPU（实验性）
 - [x] 寒武纪 MLU（实验性）
-- [x] 平头哥 PPU（实验性）
 - [x] Intel GPU（实验性）
 - [x] 登临 GPU（实验性）
 
@@ -163,6 +163,25 @@ sudo hy-smi
 - [x] [vLLM](https://github.com/vllm-project/vllm)
 - [x] 自定义
 
+### 平头哥 PPU { #t-head-ppu }
+
+#### 要求 { #requirements_8 }
+
+- 平头哥 PPU Driver
+- 平头哥 PPU SDK
+
+运行以下命令验证：
+
+```bash
+sudo ppu-smi
+```
+
+#### 支持的推理后端 { #supported-inference-backends_8 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm)
+- [x] [SGLang](https://github.com/sgl-project/sglang)
+- [x] 自定义
+
 ### 沐曦 GPU { #metax-gpu }
 
 #### 要求 { #requirements_4 }
@@ -256,25 +275,6 @@ sudo cnmon
 
 #### 支持的推理后端 { #supported-inference-backends_7 }
 
-- [x] 自定义
-
-### 平头哥 PPU { #t-head-ppu }
-
-#### 要求 { #requirements_8 }
-
-- 平头哥 PPU Driver
-- 平头哥 PPU SDK
-
-运行以下命令验证：
-
-```bash
-sudo ppu-smi
-```
-
-#### 支持的推理后端 { #supported-inference-backends_8 }
-
-- [x] [vLLM](https://github.com/vllm-project/vllm)
-- [x] [SGLang](https://github.com/sgl-project/sglang)
 - [x] 自定义
 
 ### Intel GPU { #intel-gpu }

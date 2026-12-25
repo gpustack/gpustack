@@ -43,11 +43,11 @@ GPUStack は、推論バックエンド用に次の汎用アクセラレータ�
 - [x] AMD GPU
 - [x] Ascend NPU
 - [x] Hygon DCU
+- [x] T-Head PPU
 - [x] MetaX GPU
 - [x] MThreads GPU（実験的）
 - [x] Iluvatar GPU（実験的）
 - [x] Cambricon MLU（実験的）
-- [x] T-Head PPU（実験的）
 - [x] Intel GPU（実験的）
 - [x] Denglin GPU（実験的）
 
@@ -167,6 +167,25 @@ sudo hy-smi
 - [x] [vLLM](https://github.com/vllm-project/vllm)
 - [x] カスタム
 
+### T-Head PPU { #t-head-ppu }
+
+#### 要件 { #requirements_8 }
+
+- T-Head PPU ドライバー
+- T-Head PPU SDK
+
+次のコマンドで確認します。
+
+```bash
+sudo ppu-smi
+```
+
+#### 対応推論バックエンド { #supported-inference-backends_8 }
+
+- [x] [vLLM](https://github.com/vllm-project/vllm)
+- [x] [SGLang](https://github.com/sgl-project/sglang)
+- [x] カスタム
+
 ### MetaX GPU { #metax-gpu }
 
 #### 要件 { #requirements_4 }
@@ -260,25 +279,6 @@ sudo cnmon
 
 #### 対応推論バックエンド { #supported-inference-backends_7 }
 
-- [x] カスタム
-
-### T-Head PPU { #t-head-ppu }
-
-#### 要件 { #requirements_8 }
-
-- T-Head PPU ドライバー
-- T-Head PPU SDK
-
-次のコマンドで確認します。
-
-```bash
-sudo ppu-smi
-```
-
-#### 対応推論バックエンド { #supported-inference-backends_8 }
-
-- [x] [vLLM](https://github.com/vllm-project/vllm)
-- [x] [SGLang](https://github.com/sgl-project/sglang)
 - [x] カスタム
 
 ### Intel GPU { #intel-gpu }

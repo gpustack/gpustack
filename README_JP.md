@@ -71,11 +71,11 @@ GPUStack は AI 推論用の幅広いアクセラレータをサポートして�
 - **AMD GPU**
 - **Ascend NPU**
 - **Hygon DCU**
+- **T-Head PPU**
+- **MetaX GPU**
 - **MThreads GPU**
 - **Iluvatar GPU**
-- **MetaX GPU**
 - **Cambricon MLU**
-- **T-Head PPU**
 - **Intel GPU**
 - **Denglin GPU**
 

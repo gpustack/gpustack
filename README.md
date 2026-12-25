@@ -71,11 +71,11 @@ GPUStack supports a wide range of accelerators for AI inference:
 - **AMD GPU**
 - **Ascend NPU**
 - **Hygon DCU**
+- **T-Head PPU**
+- **MetaX GPU**
 - **MThreads GPU**
 - **Iluvatar GPU**
-- **MetaX GPU**
 - **Cambricon MLU**
-- **T-Head PPU**
 - **Intel GPU**
 - **Denglin GPU**
 
