@@ -1102,11 +1102,10 @@ class VLLMServer(InferenceServer):
                     "Device selection is managed by GPUStack; use the deployment GPU selector."
                 )
             if key in managed_keys:
-                if key in _MANAGED_PARALLEL_SHORT_OPTIONS:
-                    if not sep and index + 1 < len(argv):
-                        value = argv[index + 1]
-                    if not value or is_parameter_key(value):
-                        raise ValueError(f"{key} requires a value.")
+                if not sep and index + 1 < len(argv):
+                    value = argv[index + 1]
+                if not value or is_parameter_key(value):
+                    raise ValueError(f"{key} requires a value.")
                 index += 1 if sep else 2
             elif key in _MANAGED_LB_SHORT_FLAGS or key in (
                 "--data-parallel-external-lb",
