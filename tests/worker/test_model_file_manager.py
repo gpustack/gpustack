@@ -516,3 +516,102 @@ async def test_handle_deletion_confines_cleanup_to_cache_dir(tmp_path, config):
     assert cache_dir.exists()
     assert not in_cache_dir.exists()
     assert not in_cache_blob.exists()
+
+
+@pytest.mark.asyncio
+async def test_handle_deletion_skips_custom_local_dir(tmp_path, config):
+    cache_dir = tmp_path / 'cache'
+    cache_dir.mkdir()
+    custom_dir = tmp_path / 'custom_models'
+    custom_dir.mkdir()
+    weights = custom_dir / 'model.gguf'
+    weights.write_bytes(b'weights')
+    log_dir = tmp_path / 'logs'
+    (log_dir / 'serve').mkdir(parents=True)
+
+    manager_config = config.model_copy(
+        update={'cache_dir': str(cache_dir), 'log_dir': str(log_dir)}
+    )
+    manager = model_file_manager.ModelFileManager(1, MagicMock(), manager_config)
+    model_file = ModelFile(
+        id=9,
+        worker_id=1,
+        source=SourceEnum.MODEL_SCOPE,
+        model_scope_model_id='test/model',
+        local_dir=str(custom_dir),
+        state=ModelFileStateEnum.READY,
+        cleanup_on_delete=True,
+        resolved_paths=[str(custom_dir)],
+    )
+
+    await manager._handle_deletion(model_file)
+
+    assert weights.exists()
+
+
+@pytest.mark.asyncio
+async def test_handle_deletion_supports_symlinked_source_cache_subdir(tmp_path, config):
+    cache_dir = tmp_path / 'cache'
+    cache_dir.mkdir()
+    volume_hf = tmp_path / 'nvme_hf'
+    volume_hf.mkdir()
+    hf_link = cache_dir / 'huggingface'
+    hf_link.symlink_to(volume_hf)
+
+    repo_dir = volume_hf / 'models--test--model'
+    repo_dir.mkdir()
+    weights = repo_dir / 'model.safetensors'
+    weights.write_bytes(b'weights')
+    outside_file = tmp_path / 'outside.txt'
+    outside_file.write_text('keep')
+    escaping_link = repo_dir / 'escape.txt'
+    escaping_link.symlink_to(outside_file)
+
+    log_dir = tmp_path / 'logs'
+    (log_dir / 'serve').mkdir(parents=True)
+    manager_config = config.model_copy(
+        update={'cache_dir': str(cache_dir), 'log_dir': str(log_dir)}
+    )
+    manager = model_file_manager.ModelFileManager(1, MagicMock(), manager_config)
+    model_file = ModelFile(
+        id=10,
+        worker_id=1,
+        source=SourceEnum.HUGGING_FACE,
+        huggingface_repo_id='test/model',
+        state=ModelFileStateEnum.READY,
+        cleanup_on_delete=True,
+        resolved_paths=[str(hf_link / 'models--test--model')],
+    )
+
+    await manager._handle_deletion(model_file)
+
+    assert hf_link.is_symlink()
+    assert volume_hf.exists()
+    assert not repo_dir.exists()
+    assert outside_file.exists()
+
+
+def test_glob_base_within_dir_edge_cases(tmp_path, monkeypatch):
+    cache_dir = tmp_path / 'cache'
+    cache_dir.mkdir()
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+
+    assert model_file_manager._glob_base_within_dir(
+        str(cache_dir / 'huggingface' / '*.gguf'), str(cache_dir)
+    )
+    assert not model_file_manager._glob_base_within_dir('relative/*', str(cache_dir))
+    assert not model_file_manager._glob_base_within_dir(
+        str(outside / '*'), str(cache_dir)
+    )
+    assert not model_file_manager._glob_base_within_dir(
+        str(cache_dir / '..' / 'outside' / '*'), str(cache_dir)
+    )
+    assert not model_file_manager._glob_base_within_dir(
+        str(cache_dir) + '*', str(cache_dir)
+    )
+    assert not model_file_manager._glob_base_within_dir('', str(cache_dir))
+    assert not model_file_manager._glob_base_within_dir(
+        f'{cache_dir}/\x00*', str(cache_dir)
+    )

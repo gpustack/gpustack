@@ -433,14 +433,33 @@ async def test_create_ignores_client_supplied_runtime_fields(persistence):
 
 
 @pytest.mark.asyncio
-async def test_create_rejects_cleanup_on_delete_for_local_path(persistence):
-    payload = ModelFileCreate(
-        source=SourceEnum.LOCAL_PATH,
-        local_path="/mnt/models/qwen",
-        worker_id=20,
-        cleanup_on_delete=True,
-    )
-
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param(
+            ModelFileCreate(
+                source=SourceEnum.LOCAL_PATH,
+                local_path="/mnt/models/qwen",
+                worker_id=20,
+                cleanup_on_delete=True,
+            ),
+            id="local-path",
+        ),
+        pytest.param(
+            ModelFileCreate(
+                source=SourceEnum.HUGGING_FACE,
+                huggingface_repo_id="test/model",
+                local_dir="/mnt/models/custom",
+                worker_id=20,
+                cleanup_on_delete=True,
+            ),
+            id="custom-local-dir",
+        ),
+    ],
+)
+async def test_create_rejects_cleanup_on_delete_for_external_paths(
+    persistence, payload
+):
     with pytest.raises(InvalidException):
         await routes.create_model_file(None, _context(), payload)
 
@@ -468,86 +487,78 @@ async def test_create_allows_local_path_without_cleanup_on_delete(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "patch",
-    [
-        {"resolved_paths": ["/tmp/other"]},
-        {"size": 999},
-        {"download_progress": 100.0},
-        {"state": ModelFileStateEnum.READY},
-        {"state_message": "done"},
-    ],
-)
-async def test_update_rejects_runtime_field_changes_from_non_system_callers(
-    stored_file, patch
-):
+async def test_update_strips_runtime_fields_from_non_system_callers(stored_file):
     stored_file.source = SourceEnum.HUGGING_FACE
-    stored_file.cleanup_on_delete = False
-    stored_file.resolved_paths = []
-    stored_file.size = None
-    stored_file.download_progress = 0.0
-    stored_file.state = ModelFileStateEnum.DOWNLOADING
-    stored_file.state_message = None
-
-    payload = ModelFileUpdate(
-        source=SourceEnum.HUGGING_FACE,
-        huggingface_repo_id="test/model",
-        worker_id=20,
-        **patch,
-    )
-
-    with pytest.raises(InvalidException):
-        await routes.update_model_file(None, _context(), 1, payload)
-
-    stored_file.update.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_update_allows_non_system_full_payload_when_runtime_fields_unchanged(
-    stored_file,
-):
-    stored_file.source = SourceEnum.HUGGING_FACE
+    stored_file.local_dir = None
     stored_file.cleanup_on_delete = False
     stored_file.resolved_paths = ["/cache/huggingface/model"]
     stored_file.size = 42
-    stored_file.download_progress = 100.0
-    stored_file.state = ModelFileStateEnum.READY
+    stored_file.download_progress = 60.0
+    stored_file.state = ModelFileStateEnum.DOWNLOADING
     stored_file.state_message = None
 
+    # Full-object PUT with stale or modified worker-managed fields strips them
+    # rather than failing while a download is in progress.
     payload = ModelFileUpdate(
         source=SourceEnum.HUGGING_FACE,
         huggingface_repo_id="test/model",
         worker_id=20,
         cleanup_on_delete=True,
-        resolved_paths=["/cache/huggingface/model"],
-        size=42,
-        download_progress=100.0,
+        resolved_paths=["/tmp/other"],
+        size=999,
+        download_progress=10.0,
         state=ModelFileStateEnum.READY,
-        state_message=None,
+        state_message="spoofed",
     )
 
     result = await routes.update_model_file(None, _context(), 1, payload)
 
     assert result is stored_file
-    stored_file.update.assert_awaited_once_with(None, payload)
+    stored_file.update.assert_awaited_once()
+    submitted = stored_file.update.await_args.args[1]
+    assert isinstance(submitted, dict)
+    assert submitted["cleanup_on_delete"] is True
+    assert set(submitted).isdisjoint(routes._WORKER_MANAGED_FIELDS)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "existing_source,existing_cleanup,patch",
+    "existing_source,existing_local_dir,patch",
     [
-        (SourceEnum.LOCAL_PATH, False, {"cleanup_on_delete": True}),
-        (SourceEnum.HUGGING_FACE, True, {"source": SourceEnum.LOCAL_PATH}),
+        pytest.param(
+            SourceEnum.LOCAL_PATH,
+            None,
+            {"source": SourceEnum.HUGGING_FACE, "huggingface_repo_id": "test/model"},
+            id="change-source-local-to-hf",
+        ),
+        pytest.param(
+            SourceEnum.HUGGING_FACE,
+            None,
+            {"source": SourceEnum.LOCAL_PATH, "local_path": "/mnt/models/qwen"},
+            id="change-source-hf-to-local",
+        ),
+        pytest.param(
+            SourceEnum.HUGGING_FACE,
+            "/mnt/models/custom",
+            {"huggingface_repo_id": "test/model", "local_dir": None},
+            id="clear-local-dir",
+        ),
+        pytest.param(
+            SourceEnum.HUGGING_FACE,
+            None,
+            {"huggingface_repo_id": "test/model", "local_dir": "/mnt/models/custom"},
+            id="set-local-dir",
+        ),
     ],
 )
-async def test_update_rejects_cleanup_on_delete_for_local_path(
-    stored_file, existing_source, existing_cleanup, patch
+async def test_update_rejects_source_or_local_dir_changes_from_non_system(
+    stored_file, existing_source, existing_local_dir, patch
 ):
     stored_file.source = existing_source
-    stored_file.cleanup_on_delete = existing_cleanup
+    stored_file.local_dir = existing_local_dir
+    stored_file.cleanup_on_delete = False
     payload = ModelFileUpdate(
         source=patch.get("source", existing_source),
-        local_path="/mnt/models/qwen",
         worker_id=20,
         **{k: v for k, v in patch.items() if k != "source"},
     )
@@ -559,8 +570,73 @@ async def test_update_rejects_cleanup_on_delete_for_local_path(
 
 
 @pytest.mark.asyncio
-async def test_delete_rejects_cleanup_true_for_local_path(stored_file):
+@pytest.mark.parametrize(
+    "existing_source,existing_local_dir",
+    [
+        pytest.param(SourceEnum.LOCAL_PATH, None, id="local-path"),
+        pytest.param(
+            SourceEnum.HUGGING_FACE, "/mnt/models/custom", id="custom-local-dir"
+        ),
+    ],
+)
+async def test_update_rejects_enabling_cleanup_on_delete_for_external_paths(
+    stored_file, existing_source, existing_local_dir
+):
+    stored_file.source = existing_source
+    stored_file.local_dir = existing_local_dir
+    stored_file.cleanup_on_delete = False
+    source_kwargs = (
+        {"local_path": "/mnt/models/qwen"}
+        if existing_source == SourceEnum.LOCAL_PATH
+        else {"huggingface_repo_id": "test/model"}
+    )
+    payload = ModelFileUpdate(
+        source=existing_source,
+        local_dir=existing_local_dir,
+        worker_id=20,
+        cleanup_on_delete=True,
+        **source_kwargs,
+    )
+
+    with pytest.raises(InvalidException):
+        await routes.update_model_file(None, _context(), 1, payload)
+
+    stored_file.update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_update_allows_noop_cleanup_flag_on_grandfathered_local_path(stored_file):
     stored_file.source = SourceEnum.LOCAL_PATH
+    stored_file.local_dir = None
+    stored_file.cleanup_on_delete = True
+    payload = ModelFileUpdate(
+        source=SourceEnum.LOCAL_PATH,
+        local_path="/mnt/models/qwen",
+        worker_id=20,
+        cleanup_on_delete=True,
+    )
+
+    result = await routes.update_model_file(None, _context(), 1, payload)
+
+    assert result is stored_file
+    stored_file.update.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source,local_dir",
+    [
+        pytest.param(SourceEnum.LOCAL_PATH, None, id="local-path"),
+        pytest.param(
+            SourceEnum.HUGGING_FACE, "/mnt/models/custom", id="custom-local-dir"
+        ),
+    ],
+)
+async def test_delete_rejects_cleanup_true_for_external_paths(
+    stored_file, source, local_dir
+):
+    stored_file.source = source
+    stored_file.local_dir = local_dir
     stored_file.instances = []
     stored_file.cleanup_on_delete = False
     stored_file.delete = AsyncMock()
@@ -574,10 +650,20 @@ async def test_delete_rejects_cleanup_true_for_local_path(stored_file):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cleanup_param", [None, False])
-async def test_delete_clears_legacy_cleanup_flag_on_local_path(
-    stored_file, cleanup_param
+@pytest.mark.parametrize(
+    "source,local_dir",
+    [
+        pytest.param(SourceEnum.LOCAL_PATH, None, id="local-path"),
+        pytest.param(
+            SourceEnum.HUGGING_FACE, "/mnt/models/custom", id="custom-local-dir"
+        ),
+    ],
+)
+async def test_delete_clears_legacy_cleanup_flag_on_external_paths(
+    stored_file, source, local_dir, cleanup_param
 ):
-    stored_file.source = SourceEnum.LOCAL_PATH
+    stored_file.source = source
+    stored_file.local_dir = local_dir
     stored_file.instances = []
     stored_file.cleanup_on_delete = True
     stored_file.delete = AsyncMock()
