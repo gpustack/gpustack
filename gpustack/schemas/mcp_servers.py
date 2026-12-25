@@ -1,10 +1,13 @@
+import hashlib
+import json
 import re
 from datetime import datetime
 from enum import Enum
 from typing import Any, ClassVar, Dict, List, Optional
 
 from pydantic import BaseModel, Field as PydanticField, field_validator, model_validator
-from sqlalchemy import Enum as SQLEnum
+from sqlalchemy import Boolean, Enum as SQLEnum
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import (
     Column,
     Field,
@@ -15,7 +18,9 @@ from sqlmodel import (
     SQLModel,
     Text,
     UniqueConstraint,
+    select,
 )
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.common import (
@@ -268,6 +273,15 @@ class McpServerBase(McpServerUpdate):
     last_checked_at: Optional[datetime] = Field(
         default=None, sa_type=UTCDateTime, nullable=True
     )
+    # A built-in server is seeded by the platform (the in-process assistant at
+    # ``/mcp/default/gpustack_helper``), served by the gateway's mirror route
+    # rather than an external upstream. It cannot be edited or deleted, and the
+    # consumption view shows it to platform admins only. Not settable on
+    # create/update — it lives on the base, not on ``McpServerUpdate``.
+    builtin: bool = Field(
+        default=False,
+        sa_column=Column(Boolean, nullable=False, server_default="false"),
+    )
 
 
 class McpServer(McpServerBase, BaseModelMixin, table=True):
@@ -467,3 +481,245 @@ class McpClientConfig(BaseModel):
     claude: str
     codex: str
     cursor: str
+
+
+# The built-in assistant's URL segment. The server serves the in-process
+# assistant at ``/mcp/default/gpustack_helper``; this row makes it a catalog
+# entry the hub and playground can list, without an external upstream.
+BUILTIN_MCP_SERVER_SLUG = "gpustack_helper"
+
+
+async def sync_builtin_mcp_server(
+    session: AsyncSession, external_url: Optional[str] = None
+) -> None:
+    """Seed the built-in assistant MCP server, idempotent across startups.
+
+    Run at startup rather than in a migration so a database created by
+    ``create_all`` and one upgraded revision by revision arrive at the same
+    row. The owner defaults to the platform principal, whose name is
+    ``default``, so the derived path is ``/mcp/default/gpustack_helper`` — the
+    path the server mounts the assistant on. A concurrent startup that wins the
+    insert surfaces as an ``IntegrityError`` on the unique (owner, slug); the
+    row is already there, so the race is swallowed.
+    """
+    existing = (
+        await session.exec(
+            select(McpServer).where(
+                McpServer.slug == BUILTIN_MCP_SERVER_SLUG,
+                McpServer.deleted_at.is_(None),
+            )
+        )
+    ).first()
+    if existing is not None:
+        if not existing.builtin:
+            existing.builtin = True
+            session.add(existing)
+            await session.commit()
+        return
+    base = (external_url or "http://localhost").rstrip("/")
+    server = McpServer(
+        name="GPUStack Helper",
+        display_name="GPUStack Helper",
+        slug=BUILTIN_MCP_SERVER_SLUG,
+        description=(
+            "Built-in read-only GPUStack assistant tools: documentation search, "
+            "cluster inspection, deployment planning and diagnostics."
+        ),
+        endpoint_url=f"{base}/mcp/default/{BUILTIN_MCP_SERVER_SLUG}",
+        enabled=True,
+        access_policy=AccessPolicyEnum.AUTHED,
+        state=McpServerStateEnum.READY,
+        builtin=True,
+    )
+    session.add(server)
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+
+
+def compute_mcp_tool_schema_hash(
+    name: str,
+    description: Optional[str],
+    input_schema: Optional[Dict[str, Any]],
+    annotations: Optional[Dict[str, Any]] = None,
+) -> str:
+    """A stable fingerprint of a tool's discovered shape, for drift detection.
+
+    Canonical JSON (sorted keys, no whitespace) so two discoveries of the same
+    tool hash identically regardless of key order. Only the upstream-reported
+    shape feeds the hash; governance fields (enabled, policy) are ours and must
+    not look like drift.
+    """
+    payload = json.dumps(
+        {
+            "name": name,
+            "description": description,
+            "input_schema": input_schema,
+            "annotations": annotations,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+class McpToolBase(SQLModel):
+    mcp_server_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("mcp_servers.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        ),
+    )
+    name: str = Field(nullable=False, max_length=255)
+    display_name: Optional[str] = Field(default=None, nullable=True, max_length=255)
+    description: Optional[str] = Field(default=None, nullable=True)
+    input_schema: Optional[Dict[str, Any]] = Field(
+        default=None, sa_column=Column(JSON, nullable=True)
+    )
+    annotations: Optional[Dict[str, Any]] = Field(
+        default=None, sa_column=Column(JSON, nullable=True)
+    )
+    # New tools wait for an admin: discovered tools land disabled and unpublished
+    # so nothing reaches the hub until it is explicitly approved.
+    enabled: bool = Field(default=False, nullable=False, index=True)
+    published: bool = Field(default=False, nullable=False, index=True)
+    # NULL inherits the provider's policy; a set value overrides it. The override
+    # only narrows access: the provider gate runs first, so a tool can never be
+    # reachable by someone the provider itself denies.
+    access_policy: Optional[AccessPolicyEnum] = Field(
+        default=None,
+        nullable=True,
+        sa_type=SQLEnum(
+            AccessPolicyEnum,
+            native_enum=False,
+            values_callable=lambda enums: [e.value for e in enums],
+        ),
+    )
+    schema_hash: Optional[str] = Field(default=None, nullable=True, max_length=64)
+    last_seen_at: Optional[datetime] = Field(
+        default=None, sa_type=UTCDateTime, nullable=True
+    )
+
+
+class McpTool(McpToolBase, BaseModelMixin, table=True):
+    __tablename__: ClassVar[str] = "mcp_tools"
+    __table_args__ = (
+        UniqueConstraint("mcp_server_id", "name", name="uix_mcp_tool_server_name"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    description: Optional[str] = Field(
+        default=None, sa_column=Column(Text, nullable=True)
+    )
+
+    principals: List["McpToolPrincipalLink"] = Relationship(
+        back_populates="mcp_tool",
+        sa_relationship_kwargs={"cascade": "delete", "lazy": "noload"},
+    )
+
+
+class McpToolPublic(McpToolBase, PublicFields):
+    # Denormalised provider context so a cross-provider catalog row is readable
+    # on its own and the hub can namespace the tool without a second lookup.
+    server_slug: Optional[str] = None
+    server_name: Optional[str] = None
+    # The policy actually evaluated for this tool: its override when set, else
+    # the provider's. Surfaced so the UI can show what a caller will hit.
+    effective_access_policy: Optional[AccessPolicyEnum] = None
+
+
+McpToolsPublic = PaginatedList[McpToolPublic]
+
+
+class McpToolListParams(ListParams):
+    sortable_fields: ClassVar[List[str]] = [
+        "id",
+        "created_at",
+        "updated_at",
+        "name",
+        "mcp_server_id",
+        "enabled",
+        "published",
+    ]
+
+
+class McpToolPrincipalLinkBase(SQLModel):
+    tool_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("mcp_tools.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        ),
+    )
+    principal_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("principals.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+    )
+
+
+class McpToolPrincipalLink(McpToolPrincipalLinkBase, BaseModelMixin, table=True):
+    """One principal grant on one MCP tool, evaluated like a server grant."""
+
+    __tablename__: ClassVar[str] = "mcp_tool_principals"
+    __table_args__ = (
+        UniqueConstraint("tool_id", "principal_id", name="uix_mcp_tool_principal"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    mcp_tool: Optional[McpTool] = Relationship(
+        back_populates="principals",
+        sa_relationship_kwargs={"lazy": "noload"},
+    )
+
+
+class McpToolUpdate(BaseModel):
+    """A partial governance edit. Only the fields present are applied.
+
+    ``access_policy`` is special: sending ``null`` explicitly switches the tool
+    back to inheriting the provider, while omitting it leaves the override as it
+    was. The handler distinguishes the two via ``model_fields_set``.
+    """
+
+    display_name: Optional[str] = PydanticField(default=None, max_length=255)
+    enabled: Optional[bool] = None
+    published: Optional[bool] = None
+    access_policy: Optional[AccessPolicyEnum] = None
+
+
+class McpToolAccessUpdate(BaseModel):
+    # ``null`` clears the override (inherit the provider); a value sets it.
+    access_policy: Optional[AccessPolicyEnum] = None
+    principals: Optional[List[McpPrincipalRef]] = None
+
+
+class McpToolAccessList(BaseModel):
+    access_policy: Optional[AccessPolicyEnum] = None
+    # The provider's policy, shown alongside so an inherited tool reads clearly.
+    inherited_access_policy: Optional[AccessPolicyEnum] = None
+    principals: Optional[List[McpPrincipalAccess]] = None
+
+
+class McpToolSyncRequest(BaseModel):
+    # dry_run only reports the diff; apply writes it. Defaults to dry_run so a
+    # bare POST never mutates the catalog without an explicit confirmation.
+    dry_run: bool = True
+
+
+class McpToolSyncResult(BaseModel):
+    dry_run: bool
+    state: McpServerStateEnum
+    state_message: Optional[str] = None
+    added: List[McpToolInfo] = PydanticField(default_factory=list)
+    removed: List[str] = PydanticField(default_factory=list)
+    schema_changed: List[str] = PydanticField(default_factory=list)
+    unchanged: List[str] = PydanticField(default_factory=list)
+    # True once an apply has written the diff; false for a dry_run preview.
+    applied: bool = False

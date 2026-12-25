@@ -182,6 +182,8 @@ from gpustack.schemas.mcp_servers import (  # noqa: F401  table registration
     McpServersPublic,
     McpServerListParams,
     McpServerPrincipalLink,
+    McpTool,
+    McpToolPrincipalLink,
 )
 from gpustack.schemas.principals import (
     Principal,
@@ -414,6 +416,8 @@ __all__ = [
     "McpServersPublic",
     "McpServerListParams",
     "McpServerPrincipalLink",
+    "McpTool",
+    "McpToolPrincipalLink",
     "ModelUsageDetails",
     "ModelUsageDetailsArchive",
     "Principal",

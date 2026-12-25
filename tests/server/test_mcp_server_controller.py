@@ -178,6 +178,7 @@ async def test_a_server_without_a_credential_renders_an_explicit_none(
         "gpustack.server.mcp_server_controller.ensure_wasm_plugin",
         _ensure_wasm_plugin,
     )
+    controller._mcp_provider_tools = AsyncMock(return_value=[])
 
     await controller._ensure_mcp_provider_rules([_server()])
 

@@ -68,6 +68,76 @@ def _added(migration):
     ]
 
 
+def _pg_conn(monkeypatch, module, *, label_present):
+    """A bind whose dialect is postgresql and whose pg_enum lookup answers
+    ``label_present``; records every statement it executes."""
+    conn = MagicMock()
+    conn.dialect.name = "postgresql"
+    executed = []
+
+    def execute(stmt, *args, **kwargs):
+        text = str(stmt)
+        executed.append(text)
+        result = MagicMock()
+        if "pg_enum" in text:
+            result.first.return_value = (1,) if label_present else None
+        return result
+
+    conn.execute.side_effect = execute
+    module.op.get_bind.return_value = conn
+    return conn, executed
+
+
+def test_upgrade_adds_the_mcp_operation_label_on_postgresql(monkeypatch):
+    module = _load()
+    monkeypatch.setattr(module, "op", MagicMock())
+    _, executed = _pg_conn(monkeypatch, module, label_present=False)
+
+    module._add_mcp_operation_value()
+
+    assert any(
+        "ALTER TYPE operationenum ADD VALUE 'MCP_TOOL_CALL'" in text
+        for text in executed
+    )
+
+
+def test_upgrade_skips_the_operation_label_when_present(monkeypatch):
+    module = _load()
+    monkeypatch.setattr(module, "op", MagicMock())
+    _, executed = _pg_conn(monkeypatch, module, label_present=True)
+
+    module._add_mcp_operation_value()
+
+    assert not any("ALTER TYPE" in text for text in executed)
+
+
+def test_builtin_flag_lands_on_mcp_servers_and_replays(tmp_path):
+    module = _load()
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'builtin.db'}")
+    metadata = sa.MetaData()
+    sa.Table(
+        "mcp_servers",
+        metadata,
+        sa.Column("id", sa.Integer, primary_key=True),
+        sa.Column("slug", sa.String(63)),
+    )
+    metadata.create_all(engine)
+
+    def run_upgrade():
+        with engine.begin() as conn:
+            with Operations.context(MigrationContext.configure(conn)):
+                module._upgrade_mcp_builtin_flag()
+
+    run_upgrade()
+    with engine.connect() as conn:
+        columns = {
+            column["name"] for column in sa.inspect(conn).get_columns("mcp_servers")
+        }
+    assert "builtin" in columns
+    # Replaying finds the column and does nothing rather than fail.
+    run_upgrade()
+
+
 def test_revision_follows_the_v24_bundle():
     module = _load()
 

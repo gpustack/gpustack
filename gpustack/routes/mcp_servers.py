@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set
 
 from fastapi import APIRouter, Depends, Request
+from fastapi.responses import StreamingResponse
 from sqlalchemy import false
 from sqlmodel import col, or_, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -18,6 +19,7 @@ from gpustack.api.exceptions import (
     NotFoundException,
 )
 from gpustack.api.management_audit import ManagementAudit
+from gpustack.api.streaming import tenant_streaming
 from gpustack.api.tenant import (
     TenantContext,
     assert_org_owned_writable,
@@ -44,8 +46,13 @@ from gpustack.schemas.mcp_servers import (
     McpServerStateEnum,
     McpServerUpdate,
     McpServersPublic,
+    McpTool,
     McpToolInfo,
+    McpToolListParams,
     McpToolsDiscoverResult,
+    McpToolsPublic,
+    McpToolSyncRequest,
+    McpToolSyncResult,
     mask_mcp_server_auth,
     merge_mcp_server_auth,
 )
@@ -58,6 +65,7 @@ from gpustack.schemas.principals import (
     platform_principal_id,
 )
 from gpustack.schemas.users import User
+from gpustack.server.bus import Event, EventType
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
 from gpustack.server.mcp_client import (
@@ -104,6 +112,54 @@ def _to_public(server: McpServer, owner_names: Dict[int, str]) -> McpServerPubli
     return McpServerPublic.model_validate(data)
 
 
+async def _mcp_server_public_event(event: Event) -> None:
+    """Project a watch event to the same public shape as the REST list.
+
+    The raw row carries the unmasked upstream credential and no derived path,
+    so mask the auth block and assemble ``/mcp/{owner_name}/{slug}`` here. The
+    projection is caller-independent but redacts a secret, so it is never
+    frame-cached. The raw change history can also carry the credential: keep
+    only public fields and mask ``auth`` wherever it appears.
+    """
+    if event.type == EventType.DELETED:
+        return
+    server = event.data
+    if not isinstance(server, McpServerPublic):
+        return
+    server.auth = mask_mcp_server_auth(server.auth)
+    owner_name = "default"
+    if server.owner_principal_id is not None:
+        async with async_session() as session:
+            names = await _owner_names(session, {server.owner_principal_id})
+        owner_name = names.get(server.owner_principal_id, "default")
+    server.path = f"/mcp/{owner_name}/{server.slug}"
+    event.changed_fields = {
+        key: (mask_mcp_server_auth(value) if key == "auth" else value)
+        for key, value in (event.changed_fields or {}).items()
+        if key in McpServerPublic.model_fields
+    }
+
+
+async def _auto_sync_tools(server_id: int) -> None:
+    """Seed a freshly created server's governed catalog, best-effort.
+
+    Runs in its own session so an unreachable upstream or a sync error can
+    never fail the create. Tools land disabled and unpublished — nothing
+    reaches the hub until an admin approves — so this only makes the catalog
+    visible right away; it grants no access.
+    """
+    from gpustack.server.mcp_tool_service import sync_mcp_tools
+
+    try:
+        async with async_session() as session:
+            server = await McpServer.one_by_id(session, server_id)
+            if server is None or server.builtin or server.deleted_at is not None:
+                return
+            await sync_mcp_tools(session, server, dry_run=False)
+    except Exception as e:
+        logger.warning("Could not auto-sync tools for MCP server %s: %s", server_id, e)
+
+
 @router.get("", response_model=McpServersPublic, response_model_exclude_none=True)
 async def get_mcp_servers(
     ctx: TenantContextDep,
@@ -133,6 +189,22 @@ async def get_mcp_servers(
     fuzzy_fields: Dict[str, Any] = {}
     if search:
         fuzzy_fields = {"name": search, "slug": search}
+
+    if params.watch:
+        # Event-driven like every other resource list: replay the live rows,
+        # then stream bus events instead of polling. The default owner-scoped
+        # visibility mirrors tenant_list_conditions; the transform derives the
+        # public path and masks the credential to match the REST projection.
+        return StreamingResponse(
+            tenant_streaming(
+                McpServer,
+                ctx,
+                fields={**fields, "deleted_at": None},
+                fuzzy_fields=fuzzy_fields,
+                event_transform=_mcp_server_public_event,
+            ),
+            media_type="text/event-stream",
+        )
 
     async with async_session() as session:
         extra_conditions = list(tenant_list_conditions(ctx, McpServer))
@@ -324,6 +396,9 @@ async def create_mcp_server(
                 )
             await session.commit()
             audit.record("committed", resource=server)
+            # Seed the catalog so a freshly added server shows its tools at
+            # once; best-effort and isolated, it never fails the create.
+            await _auto_sync_tools(server.id)
             await session.refresh(server)
             owner_names = await _owner_names(session, {server.owner_principal_id})
             return _to_public(server, owner_names)
@@ -413,6 +488,19 @@ async def get_mcp_server(session: SessionDep, ctx: TenantContextDep, id: int):
     return _to_public(server, owner_names)
 
 
+def _assert_not_builtin(server: McpServer) -> None:
+    """A built-in server is platform-owned and immutable.
+
+    The assistant is seeded by the platform and served in-process; letting a
+    caller edit its endpoint or policy, or delete it, would break the built-in
+    entry every client relies on. Refuse the write outright.
+    """
+    if server.builtin:
+        raise BadRequestException(
+            message="The built-in MCP server cannot be modified or deleted"
+        )
+
+
 @router.put(
     "/{id}",
     response_model=McpServerPublic,
@@ -429,6 +517,7 @@ async def update_mcp_server(
     with ManagementAudit(ctx, "mcp_server.update", request, id) as audit:
         server = await _visible_server(session, ctx, id)
         assert_org_owned_writable(ctx, server, resource_label="MCP server")
+        _assert_not_builtin(server)
         audit.bind_owner(server)
         data = input.model_dump(exclude_unset=True, exclude={"auth"})
         # slug is deliberately absent from the update model: it is the public
@@ -468,6 +557,7 @@ async def delete_mcp_server(
     with ManagementAudit(ctx, "mcp_server.delete", request, id) as audit:
         server = await _visible_server(session, ctx, id)
         assert_org_owned_writable(ctx, server, resource_label="MCP server")
+        _assert_not_builtin(server)
         audit.bind_owner(server)
         try:
             await server.delete(session)
@@ -581,6 +671,7 @@ async def update_mcp_server_access(
     with ManagementAudit(ctx, "mcp_server.set_access", request, id) as audit:
         server = await _visible_server(session, ctx, id)
         assert_org_owned_writable(ctx, server, resource_label="MCP server")
+        _assert_not_builtin(server)
         audit.bind_owner(server)
         if access_request.principals is not None:
             await _validate_principals(session, access_request.principals)
@@ -624,6 +715,50 @@ def _tool_info(tool: DiscoveredTool) -> McpToolInfo:
     )
 
 
+async def _builtin_discover(ctx: TenantContext) -> List[McpToolInfo]:
+    """The built-in assistant's tools, in-process.
+
+    The assistant runs inside this server, so discovery does not dial an
+    upstream (its endpoint URL is the gateway's own mirror path, which the
+    control plane's SSRF guard would refuse). List the tools the caller's
+    permission admits, exactly as the assistant's own ``tools/list`` does.
+    """
+    from gpustack.server.assistant_tools import (
+        UI_ONLY_TOOLS,
+        _TOOLS,
+        _tool_permission_error,
+        _tool_schema,
+    )
+
+    return [
+        McpToolInfo(
+            name=name,
+            description=description,
+            inputSchema=_tool_schema(arguments),
+        )
+        for name, (description, arguments) in _TOOLS.items()
+        if name not in UI_ONLY_TOOLS and _tool_permission_error(ctx, name) is None
+    ]
+
+
+async def _builtin_call(
+    request: Request, ctx: TenantContext, name: str, arguments: Optional[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Invoke a built-in assistant tool in-process, shaped as an MCP result."""
+    from gpustack.server.assistant_tools import AssistantTools
+
+    tools = AssistantTools(request, ctx)
+    async with tools._platform_api() as api:
+        result = await tools.call_stateless_tool(
+            api, name, arguments or {}, doc_max_bytes=6144
+        )
+    return {
+        "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}],
+        "structuredContent": result,
+        "isError": "error" in result,
+    }
+
+
 async def _record_discovery(
     server: McpServer,
     state: McpServerStateEnum,
@@ -661,6 +796,10 @@ async def discover_mcp_server_tools(
     server = await _readable_server(session, ctx, id)
     with ManagementAudit(ctx, "mcp_server.discover_tools", request, id) as audit:
         audit.bind_owner(server)
+        if server.builtin:
+            tools = await _builtin_discover(ctx)
+            audit.record("success", resource=server)
+            return McpToolsDiscoverResult(tools=tools, state=McpServerStateEnum.READY)
         try:
             result = await discover_tools(
                 server.endpoint_url,
@@ -703,6 +842,19 @@ async def call_mcp_server_tool(
     with ManagementAudit(ctx, "mcp_server.call_tool", request, id) as audit:
         audit.bind_owner(server)
         started = time.monotonic()
+        if server.builtin:
+            result = await _builtin_call(request, ctx, input.name, input.arguments)
+            is_error = bool(result.get("isError"))
+            audit.record(
+                "failed" if is_error else "success",
+                resource=server,
+                extra={"tool_name": input.name, "duration_ms": _elapsed_ms(started)},
+            )
+            return McpToolCallResult(
+                result=result,
+                is_error=is_error,
+                duration_ms=_elapsed_ms(started),
+            )
         try:
             result = await call_tool(
                 server.endpoint_url,
@@ -730,6 +882,79 @@ async def call_mcp_server_tool(
             is_error=is_error,
             duration_ms=_elapsed_ms(started),
         )
+
+
+@router.get(
+    "/{id}/tools",
+    response_model=McpToolsPublic,
+    response_model_exclude_none=True,
+)
+async def get_mcp_server_tools(
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    params: McpToolListParams = Depends(),
+):
+    """The governed tool catalog of one server, from the database.
+
+    Unlike ``tools/discover`` (a live upstream pull), this returns the stored
+    rows with their governance state — enabled, published, policy override — so
+    the detail page can manage them. The built-in assistant keeps its tools in
+    code and has no rows here.
+    """
+    from gpustack.server.mcp_tool_service import tool_public
+
+    server = await _readable_server(session, ctx, id)
+    result = await McpTool.paginated_by_query(
+        session=session,
+        page=params.page,
+        per_page=params.perPage,
+        order_by=params.order_by,
+        extra_conditions=[
+            McpTool.deleted_at.is_(None),
+            McpTool.mcp_server_id == id,
+        ],
+    )
+    items = [tool_public(tool, server) for tool in result.items]
+    return McpToolsPublic(pagination=result.pagination, items=items)
+
+
+@router.post(
+    "/{id}/tools/sync",
+    response_model=McpToolSyncResult,
+    dependencies=_write_gate,
+)
+async def sync_mcp_server_tools(
+    session: SessionDep,
+    ctx: TenantContextDep,
+    id: int,
+    input: McpToolSyncRequest,
+    request: Request,
+):
+    """Reconcile the catalog with the upstream: dry-run previews, apply writes.
+
+    New tools land disabled and unpublished; vanished tools are marked disabled
+    rather than deleted. Audited because an apply changes what the hub serves.
+    """
+    from gpustack.server.mcp_tool_service import sync_mcp_tools
+
+    server = await _visible_server(session, ctx, id)
+    assert_org_owned_writable(ctx, server, resource_label="MCP server")
+    _assert_not_builtin(server)
+    with ManagementAudit(ctx, "mcp_server.sync_tools", request, id) as audit:
+        audit.bind_owner(server)
+        result = await sync_mcp_tools(session, server, input.dry_run)
+        audit.record(
+            "success" if result.state == McpServerStateEnum.READY else "failed",
+            resource=server,
+            extra={
+                "dry_run": input.dry_run,
+                "added": len(result.added),
+                "removed": len(result.removed),
+                "schema_changed": len(result.schema_changed),
+            },
+        )
+        return result
 
 
 def _elapsed_ms(started: float) -> int:
@@ -859,6 +1084,10 @@ async def _consumption_conditions(
     ]
     if ctx.is_platform_admin and ctx.current_principal_id is None:
         return conditions
+    # The built-in assistant requires management scope at its endpoint, so the
+    # consumption view offers it to platform admins only (above); hide it from
+    # everyone else rather than list a server they cannot call.
+    conditions.append(col(McpServer.builtin).is_(False))
     caller_ids = await _consumption_principal_ids(session, ctx)
     if not caller_ids:
         conditions.append(false())

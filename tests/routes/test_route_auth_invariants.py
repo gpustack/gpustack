@@ -139,6 +139,9 @@ HANDLER_AUTHORIZED_OR_USER_WRITE_ROUTES: FrozenSet[HttpRouteKey] = frozenset(
         ("POST", "/v2/clusters/{id}/topology/preview"),
         # Read-only: fetches tools/list live from the upstream MCP server.
         ("POST", "/v2/mcp-servers/{id}/tools/discover"),
+        # The consumer's test panel: the handler admits anyone who passes the
+        # /my-mcp-servers consumption predicate for the server.
+        ("POST", "/v2/mcp-servers/{id}/tools/call"),
         ("POST", "/v2/usage/breakdown"),
         ("POST", "/v2/usage/breakdown/export"),
         ("POST", "/v2/usage/breakdown/export/estimate"),
@@ -256,8 +259,10 @@ FASTAPI_DOCS_ROUTES: FrozenSet[RouteSignature] = frozenset(
 # outside api_router (OpenAPI docs, handler-authenticated /mcp, and UI static
 # asset mounts).
 SERVER_APP_BASE_DIRECT_ROUTES: FrozenSet[RouteSignature] = FASTAPI_DOCS_ROUTES | {
-    # Read-only MCP endpoint (authenticates every request inside assistant_mcp).
+    # The aggregate MCP hub; authenticates every request inside McpHub.
     ("Route", "/mcp", ()),
+    # The built-in assistant's own endpoint, self-authenticating per request.
+    ("Route", "/mcp/default/gpustack_helper", ()),
     # Static UI assets and SPA entrypoint mounted by gpustack.routes.ui.register.
     ("Mount", "/css", ()),
     ("Mount", "/js", ()),

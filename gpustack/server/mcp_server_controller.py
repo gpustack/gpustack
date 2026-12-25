@@ -208,6 +208,12 @@ class McpServerController:
     async def _reconcile_live_server(self, server: McpServer) -> None:
         if self._disable_gateway:
             return
+        # A built-in server is the in-process assistant, reached through the
+        # gateway's mirror route. It has no external upstream, so rendering a
+        # registry / provider rule / ingress for it would point the gateway at
+        # a loopback address it cannot reach. Leave its gateway path alone.
+        if getattr(server, "builtin", False):
+            return
         try:
             owner_name = await self._owner_name(server.owner_principal_id)
             public_path = mcp_server_public_path(owner_name, server.slug)
@@ -350,15 +356,17 @@ class McpServerController:
         )
 
     async def _mcp_provider_tools(self, server: McpServer) -> List[Dict[str, Any]]:
-        """The server's tool table as the mcp-provider CR renders it.
+        """The server's governed tool table as the mcp-provider CR renders it.
 
-        Tool management (the sync, diff and per-tool enable/policy flow) is
-        not wired to the database yet, so this renders an empty table for now:
-        the plugin denies a tool it cannot find, and the shape is already the
-        one the tool rows will fill. The route-level credential injection is
-        unaffected.
+        Each entry carries name, enabled, effective policy and the granted user
+        ids; the plugin denies a tool that is absent or disabled. Tool edits
+        reach the CR on the next reconcile (the periodic resync covers them,
+        since a tool write does not itself emit a server event).
         """
-        return []
+        from gpustack.server.mcp_tool_service import provider_tool_table
+
+        async with async_session() as session:
+            return await provider_tool_table(session, server)
 
     async def _mark_state(
         self,

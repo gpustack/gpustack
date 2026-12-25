@@ -23,6 +23,7 @@ from gpustack.routes import (
     inference_backend,
     me_orgs,
     mcp_servers,
+    mcp_tools,
     metrics,
     model_evaluations,
     model_files,
@@ -440,6 +441,18 @@ tenant_routers = model_routers + [
         "router": mcp_servers.my_mcp_servers_router,
         "prefix": "/my-mcp-servers",
         "tags": ["My MCP Servers"],
+    },
+    # Tool catalog: reads filter by the parent server's Org inside the
+    # handlers; governance writes gate on the Org OWNER role.
+    {
+        "router": mcp_tools.router,
+        "prefix": "/mcp-tools",
+        "tags": ["MCP Tools"],
+    },
+    {
+        "router": mcp_tools.my_mcp_tools_router,
+        "prefix": "/my-mcp-tools",
+        "tags": ["My MCP Tools"],
     },
     {
         "router": model_evaluations.router,

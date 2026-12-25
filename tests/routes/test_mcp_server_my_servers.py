@@ -591,3 +591,62 @@ async def test_probe_and_discover_are_audited(app, session, monkeypatch, caplog)
             event = json.loads(record.getMessage())
             assert event["result"] == "success"
     assert "mcp.example.com" not in caplog.text
+
+
+def _builtin_server(slug: str = "gpustack_helper") -> McpServer:
+    return McpServer(
+        name=slug,
+        slug=slug,
+        endpoint_url="https://mcp.example.com/mcp",
+        access_policy=AccessPolicyEnum.AUTHED,
+        enabled=True,
+        owner_principal_id=platform_principal_id(),
+        builtin=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_builtin_server_is_admin_only_in_the_consumption_view(session):
+    await _add(session, _builtin_server())
+    # Members and owners do not see the built-in assistant; only a platform
+    # admin in All mode does, matching the management scope its endpoint asks.
+    assert "gpustack_helper" not in await _slugs(session, _member_ctx())
+    assert "gpustack_helper" not in await _slugs(session, _owner_ctx())
+    assert "gpustack_helper" in await _slugs(session, _admin_all_ctx())
+
+
+@pytest.mark.asyncio
+async def test_a_builtin_server_cannot_be_modified_or_deleted(session):
+    from gpustack.api.exceptions import BadRequestException
+
+    builtin = await _add(session, _builtin_server())
+    with pytest.raises(BadRequestException):
+        mcp_servers._assert_not_builtin(builtin)
+    # An ordinary server is writable.
+    normal = await _add(session, _server("ordinary"))
+    mcp_servers._assert_not_builtin(normal)
+
+
+@pytest.mark.asyncio
+async def test_sync_builtin_mcp_server_seeds_once_and_is_idempotent(session):
+    from sqlmodel import select
+
+    from gpustack.schemas.mcp_servers import (
+        BUILTIN_MCP_SERVER_SLUG,
+        McpServerStateEnum,
+        sync_builtin_mcp_server,
+    )
+
+    await sync_builtin_mcp_server(session, "https://gpustack.example.com")
+    await sync_builtin_mcp_server(session, "https://gpustack.example.com")
+    rows = (
+        await session.exec(
+            select(McpServer).where(McpServer.slug == BUILTIN_MCP_SERVER_SLUG)
+        )
+    ).all()
+    assert len(rows) == 1
+    assert rows[0].builtin is True
+    assert rows[0].state == McpServerStateEnum.READY
+    assert rows[0].endpoint_url == (
+        "https://gpustack.example.com/mcp/default/gpustack_helper"
+    )

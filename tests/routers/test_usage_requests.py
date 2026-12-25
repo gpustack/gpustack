@@ -311,6 +311,8 @@ def _row(**overrides):
         "image_count": 0,
         "image_pixel_count": 0,
         "archived": False,
+        "call_type": "model",
+        "tool_name": None,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)

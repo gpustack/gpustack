@@ -63,10 +63,6 @@ AUDITED_NON_TENANT_BASE_ROUTES: FrozenSet[HttpRouteKey] = frozenset(
         ("POST", "/model-providers/get-models"),
         ("POST", "/model-providers/test-decision-model"),
         ("POST", "/model-providers/test-model"),
-        # Stateless connectivity check against an unsaved MCP endpoint (no DB
-        # queries; SSRF-guarded by GPUSTACK_MCP_ALLOW_PRIVATE_CIDRS and the
-        # route's existing owner-role write gate).
-        ("POST", "/mcp-servers/probe"),
         # Worker bootstrap registration authorized via cluster/worker principal.
         ("POST", "/workers"),
     }

@@ -118,7 +118,7 @@ async def test_an_unexpected_create_failure_hides_the_database_error(monkeypatch
 
 @pytest.mark.asyncio
 async def test_an_update_failure_hides_the_database_error(monkeypatch):
-    server = SimpleNamespace(id=7, owner_principal_id=1)
+    server = SimpleNamespace(id=7, owner_principal_id=1, builtin=False)
 
     async def _update(session, source=None, auto_commit=True):
         raise RuntimeError("bound auth token: upstream-secret")
@@ -153,6 +153,7 @@ async def test_set_access_saves_through_active_record(monkeypatch):
         id=7,
         owner_principal_id=1,
         access_policy=AccessPolicyEnum.PUBLIC,
+        builtin=False,
         update=AsyncMock(),
     )
     monkeypatch.setattr(
@@ -188,6 +189,7 @@ async def test_a_principals_only_change_still_publishes_an_update_event(monkeypa
         id=7,
         owner_principal_id=1,
         access_policy=AccessPolicyEnum.ALLOWED_PRINCIPALS,
+        builtin=False,
         update=AsyncMock(),
     )
     monkeypatch.setattr(

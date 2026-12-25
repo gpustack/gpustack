@@ -166,7 +166,7 @@ def test_the_plugin_rule_name_is_namespace_qualified_only_across_namespaces():
     )
 
 
-def test_the_provider_cr_is_off_by_default_and_at_the_forwarding_stage():
+def test_the_provider_cr_is_resident_and_at_the_forwarding_stage():
     spec = mcp_provider_plugin(
         _cfg(),
         [
@@ -185,7 +185,9 @@ def test_the_provider_cr_is_off_by_default_and_at_the_forwarding_stage():
             )
         ],
     )
-    assert spec.defaultConfigDisable is True
+    # The plugin stays resident so its per-route rules are actually evaluated;
+    # a disabled plugin is never invoked and the ingress match cannot wake it.
+    assert spec.defaultConfigDisable is False
     # A filter fault must not turn into an unauthenticated passthrough: the
     # plugin strips the caller's credential before adding the upstream one.
     assert spec.failStrategy == "FAIL_CLOSE"
@@ -242,10 +244,12 @@ def test_a_server_with_no_credential_renders_an_explicit_none_auth():
     }
 
 
-def test_an_empty_rule_set_keeps_the_plugin_off_every_route():
+def test_an_empty_rule_set_leaves_the_plugin_inert():
     spec = mcp_provider_plugin(_cfg(), [])
 
-    assert spec.defaultConfigDisable is True
+    # Resident but with no per-route rules: the plugin matches no route and so
+    # injects nothing and enforces nothing.
+    assert spec.defaultConfigDisable is False
     assert spec.matchRules == []
 
 

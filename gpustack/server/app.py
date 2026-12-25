@@ -23,6 +23,7 @@ from gpustack.routes import ui
 from gpustack.routes.routes import api_router, inference_router
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.server.assistant_mcp import AssistantMCP
+from gpustack.server.mcp_hub import McpHub
 from gpustack.server.worker_tunnel import start_worker_tunnel_release_watcher
 from gpustack.server.db import async_session
 from gpustack.schemas.workers import Worker
@@ -64,6 +65,7 @@ def create_app(cfg: Config) -> FastAPI:
     )
     inference_access_enabled = native_inference_access or gateway_inference_tracing
     assistant_mcp = AssistantMCP(cfg)
+    mcp_hub = McpHub(cfg)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -104,6 +106,7 @@ def create_app(cfg: Config) -> FastAPI:
             try:
                 async with (
                     assistant_mcp.run(),
+                    mcp_hub.run(),
                     inference_tracing(
                         cfg.effective_trace_otlp_endpoint,
                         "server",
@@ -137,7 +140,19 @@ def create_app(cfg: Config) -> FastAPI:
         redoc_url=None if (cfg and cfg.disable_openapi_docs) else "/redoc",
         openapi_url=None if (cfg and cfg.disable_openapi_docs) else "/openapi.json",
     )
-    app.router.routes.append(Route("/mcp", endpoint=assistant_mcp))
+    # The built-in assistant is served under a provider-style path so the bare
+    # /mcp endpoint is free for the aggregate hub. The gateway's mirror route
+    # forwards /mcp/default/gpustack_helper here; the assistant authenticates
+    # each request itself (management scope), so no external upstream or
+    # mcp-provider rule is involved.
+    app.router.routes.append(
+        Route("/mcp/default/gpustack_helper", endpoint=assistant_mcp)
+    )
+    # The aggregate hub: one endpoint discovers and calls every callable
+    # provider's tools (namespaced) plus the built-in assistant. The gateway's
+    # mirror route forwards /mcp here; the hub authenticates each request itself
+    # (mcp scope for API keys) and routes calls by provider prefix.
+    app.router.routes.append(Route("/mcp", endpoint=mcp_hub))
     # Before patch_docs: it auto-mounts its own plain StaticFiles at /static
     # unless that path is already taken, and whichever mount lands first wins
     # every request under it. Registering ours first means the docs assets

@@ -689,13 +689,16 @@ def mcp_provider_plugin(
 ) -> WasmPluginSpec:
     """The CR that lets the mcp-provider plugin execute MCP policy at the edge.
 
-    One WasmPlugin per gateway. ``defaultConfigDisable`` keeps the plugin off
-    every route without a match rule, and ``route_match_regexes`` is the safety
-    gate: the plugin acts only where Envoy's ``route_name`` matches, so a
-    missing or malformed rule leaves it inert rather than applying one
-    server's credential to another. The gate covers both the per-server
-    ingresses (``mcp-server-<id>``) and the hub route
-    (``mcp-server-hub-<suffix>``).
+    One WasmPlugin per gateway. The plugin is loaded on every route
+    (``defaultConfigDisable=False``) and scopes itself through the per-ingress
+    rules, which Higress renders into the plugin's own ``_match_route_`` table:
+    it injects credentials and enforces tool policy only on the listed
+    ``mcp-server-<id>`` routes and is inert everywhere else, so a model route
+    is never touched. Keeping the plugin resident rather than gating it behind
+    ``defaultConfigDisable`` is what makes the rules take effect — a disabled
+    plugin is not invoked at all, and the ingress match alone does not wake it.
+    ``route_match_regexes`` stays as a defence-in-depth gate covering both the
+    per-server ingresses and the hub route (``mcp-server-hub-<suffix>``).
 
     Each ingress rule layers that server's upstream auth and tool table over
     the gate. ``tools`` is always rendered, even when empty: the plugin denies
@@ -703,7 +706,7 @@ def mcp_provider_plugin(
     the gateway.
     """
     return WasmPluginSpec(
-        defaultConfigDisable=True,
+        defaultConfigDisable=False,
         defaultConfig={
             "route_match_regexes": [f"^{re.escape(mcp_server_prefix(cfg))}"],
         },

@@ -925,10 +925,19 @@ class Server:
             self._ensure_registration_token,
             self._cleanup_orphaned_gateway_data,
             sync_builtin_templates_to_db,
+            self._seed_builtin_mcp_server,
             self._reconcile_lora_model_routes,
         ]
         for init_data_func in init_data_funcs:
             await init_data_func(session)
+
+    async def _seed_builtin_mcp_server(self, session: AsyncSession):
+        # The in-process assistant is mounted at /mcp/default/gpustack_helper;
+        # this seeds its catalog row (built-in, immutable) so the hub and
+        # playground list it alongside registered providers.
+        from gpustack.schemas.mcp_servers import sync_builtin_mcp_server
+
+        await sync_builtin_mcp_server(session, self._config.server_external_url)
 
     async def _reconcile_lora_model_routes(self, session: AsyncSession):
         """Bring per-LoRA ModelRoute rows in sync with each Model.lora_list:
