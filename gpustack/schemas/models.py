@@ -45,6 +45,7 @@ from gpustack.schemas.common import (
     PaginatedList,
     UTCDateTime,
     pydantic_column_type,
+    str_enum_column_type,
 )
 from gpustack.schemas.pd_modes import PDMode
 from gpustack.mixins import BaseModelMixin
@@ -1472,15 +1473,15 @@ class Model(ModelBase, BaseModelMixin, table=True):
     # One writer only: `sync_model_status` computes all five from a single
     # scan of the model's instances, in one transaction behind one change
     # gate. There is no second owner.
-    # String, not sa.Enum — following CacheService.state. A bare
-    # `Optional[ModelStateEnum]` maps to `sa.Enum(name="modelstateenum")`, and
-    # that breaks twice over: asyncpg then renders `$1::modelstateenum` on
-    # every read and write, against a column the migration created as VARCHAR;
-    # and sa.Enum persists member *names*, so the row would hold "RUNNING"
-    # while the API, the enum's own value and the `?state=` filter all say
-    # "running".
+    # Non-native VARCHAR-backed Enum, storing `.value` strings ("running",
+    # "partial", ...) with no DB enum type or CHECK constraint, so asyncpg
+    # never emits `$1::modelstateenum` casts against a VARCHAR column and ORM
+    # loads hydrate back as `ModelStateEnum` members.
     state: Optional[ModelStateEnum] = Field(
-        default=None, sa_column=Column(String(length=64), nullable=True)
+        default=None,
+        sa_column=Column(
+            str_enum_column_type(ModelStateEnum, length=64), nullable=True
+        ),
     )
     state_message: Optional[str] = Field(
         default=None, sa_column=Column(Text, nullable=True)

@@ -141,12 +141,10 @@ def _detached_public(cache_service) -> CacheServicePublic:
     The dump-then-validate pair is the deep copy: validating from attributes
     passes nested objects through by reference, and redacting one of those
     would write the placeholder onto the row itself — and onto the event
-    payload every other stream subscriber sees. The dump would warn on every
-    call: the enum-typed columns deliberately store plain strings (no DB enum
-    casts), so ORM rows carry str values the validation coerces.
+    payload every other stream subscriber sees.
     """
     data = (
-        cache_service.model_dump(warnings=False)
+        cache_service.model_dump()
         if hasattr(cache_service, "model_dump")
         else cache_service
     )
