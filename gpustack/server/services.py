@@ -18,6 +18,11 @@ from gpustack.api.exceptions import (
 )
 
 from gpustack.schemas.api_keys import ApiKey
+from gpustack.schemas.benchmark import (
+    Benchmark,
+    BenchmarkStateEnum,
+    BenchmarkTargetModeEnum,
+)
 from gpustack.schemas.cache_services import (
     CacheService,
     CacheServiceInstance,
@@ -110,6 +115,16 @@ from gpustack.utils.model_instance_workers import (
 )
 
 logger = logging.getLogger(__name__)
+
+# States in which a benchmark's load generator may still be sending requests.
+# The terminal states (COMPLETED, STOPPED, ERROR) end its model access.
+# UNREACHABLE is excluded as well: a benchmark in that state cannot return to
+# an active state.
+_LIVE_BENCHMARK_STATES = (
+    BenchmarkStateEnum.PENDING,
+    BenchmarkStateEnum.QUEUED,
+    BenchmarkStateEnum.RUNNING,
+)
 
 
 class RouteTargetResolution(NamedTuple):
@@ -249,7 +264,7 @@ class UserService:
         return result
 
     async def model_allowed_for_user(
-        self, model_name: str, user_id: int, api_key: Optional[ApiKey]
+        self, model_name: str, user_id: Optional[int], api_key: Optional[ApiKey]
     ) -> bool:
         limited_model_names: Optional[Set[str]] = (
             set(api_key.allowed_model_names)
@@ -258,21 +273,81 @@ class UserService:
             and len(api_key.allowed_model_names) > 0
             else None
         )
-        accessible_model_names: Set[str] = await self.get_user_accessible_model_names(
-            user_id
+        # The in-memory server-token principal has no id, and no model grants.
+        accessible_model_names: Set[str] = (
+            await self.get_user_accessible_model_names(user_id)
+            if user_id is not None
+            else set()
         )
+        if model_name not in accessible_model_names:
+            # A SYSTEM principal's access is not in the cached set: it follows
+            # benchmark state, so it is read per request and takes effect
+            # when a benchmark starts and ends.
+            accessible_model_names = (
+                accessible_model_names
+                | await self.get_system_principal_model_names(user_id)
+            )
         allowed = model_name in intersection_nullable_set(
             accessible_model_names, limited_model_names
         )
         if not allowed:
             logger.info(
-                "Access denied: model_name=%r user_id=%d " "accessible=%s limited=%s",
+                "Access denied: model_name=%r user_id=%s " "accessible=%s limited=%s",
                 model_name,
                 user_id,
                 sorted(accessible_model_names),
                 sorted(limited_model_names) if limited_model_names else None,
             )
         return allowed
+
+    async def get_system_principal_model_names(
+        self, user_id: Optional[int]
+    ) -> Set[str]:
+        """Model names a SYSTEM principal may call for inference.
+
+        A worker's SYSTEM principal may call the routes driven by its own
+        route-mode benchmarks while they are live. Those benchmarks send
+        their load through the gateway with the worker token. Every other
+        principal gets an empty set here, including a cluster's SYSTEM
+        principal and a USER. Worker and cluster tokens are held by whoever
+        runs the cluster, which can be a non-platform Org, so they must not
+        reach other Orgs' routes.
+
+        Only the effective name recorded on the benchmark snapshot is
+        returned. It is the name the load generator sends, and a bare name
+        resolves to the platform Org's route, not to the benchmarked one.
+
+        Args:
+            user_id: The caller's principal id.
+
+        Returns:
+            The model names the principal may call.
+        """
+        if user_id is None:
+            return set()
+        principal = await self.get_by_id(user_id)
+        if principal is None or principal.kind != PrincipalType.SYSTEM:
+            return set()
+        snapshots = (
+            await self.session.exec(
+                select(Benchmark.snapshot)
+                .join(Worker, Worker.id == Benchmark.worker_id)
+                .where(
+                    Worker.system_principal_id == user_id,
+                    Worker.deleted_at.is_(None),
+                    Benchmark.target_mode == BenchmarkTargetModeEnum.ROUTE,
+                    Benchmark.state.in_(_LIVE_BENCHMARK_STATES),
+                    Benchmark.deleted_at.is_(None),
+                )
+            )
+        ).all()
+        names: Set[str] = set()
+        for snapshot in snapshots:
+            route_name = getattr(snapshot, "route_name", None)
+            if not route_name:
+                continue
+            names.add(route_name)
+        return names
 
     @locked_cached()
     async def get_user_accessible_model_names(self, user_id: int) -> Set[str]:
@@ -285,7 +360,12 @@ class UserService:
         user: User = await self.get_by_id(user_id)
         if user is None:
             return set()
-        if user.is_admin or user.kind == PrincipalType.SYSTEM:
+        if user.kind == PrincipalType.SYSTEM:
+            # SYSTEM principals hold no standing model grants. Their benchmark
+            # access is resolved per request by
+            # `get_system_principal_model_names`.
+            return set()
+        if user.is_admin:
             routes = await ModelRoute.all_by_field(self.session, "deleted_at", None)
         else:
             routes = await MyModel.all_by_fields(
