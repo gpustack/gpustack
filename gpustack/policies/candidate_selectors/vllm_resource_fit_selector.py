@@ -362,7 +362,11 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
             else {}
         )
         self._vram_claim = await estimate_model_vram(
-            self._model, self._config.huggingface_token, workers, **estimate_kwargs
+            self._model,
+            self._config.huggingface_token,
+            workers,
+            backend_family=self._backend_family,
+            **estimate_kwargs,
         )
         # Keep the base table size separate from candidate PCP copies. Local DP
         # shares one table budget per PCP replica, without extra headroom.

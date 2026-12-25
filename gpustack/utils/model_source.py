@@ -2,12 +2,54 @@ from typing import Optional
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.schemas.models import Model, ModelSource, SourceEnum
+from gpustack.schemas.inference_backend import is_built_in_backend
+from gpustack.schemas.models import (
+    BackendEnum,
+    Model,
+    ModelSource,
+    SourceEnum,
+    get_backend,
+    require_backend_family,
+)
 from gpustack.server.catalog import catalog_on_modelscope, get_catalog_draft_models
+from gpustack.utils.inference_backend import load_backend_definition
+
+
+async def _engine_draft_hub(
+    session: AsyncSession, model: Model, backend_family: Optional[str]
+) -> SourceEnum:
+    """Resolve the hub used by the engine for a repository passed via flags."""
+    backend = get_backend(model)
+    family = require_backend_family(backend, backend_family)
+    key = f"{family.upper()}_USE_MODELSCOPE"
+    env = model.env or {}
+    # Bound PD plans already include version defaults and role suppressions.
+    if (
+        key not in env
+        and not is_built_in_backend(backend)
+        and not getattr(model, "_frozen_pd_mode", None)
+    ):
+        definition = await load_backend_definition(
+            session, backend, getattr(model, "owner_principal_id", None), cached=True
+        )
+        if definition is not None:
+            version = definition.resolve_target_version(model.backend_version)
+            env = definition.get_backend_env(version)
+
+    value = env.get(key, "").lower()
+    if family == BackendEnum.SGLANG:
+        use_modelscope = value in ("true", "1", "yes", "y", "on")
+    else:
+        use_modelscope = value.strip() in ("true", "1")
+    return SourceEnum.MODEL_SCOPE if use_modelscope else SourceEnum.HUGGING_FACE
 
 
 async def get_draft_model_source(
-    session: AsyncSession, model: Model
+    session: AsyncSession,
+    model: Model,
+    *,
+    draft_model_override: Optional[str] = None,
+    backend_family: Optional[str] = None,
 ) -> Optional[ModelSource]:
     """
     Get the model source for the draft model.
@@ -16,24 +58,27 @@ async def get_draft_model_source(
     a path is a local path, and a repository comes from the main model's hub, or
     for a main model from a local path, which has none, from the hub the catalog
     deploys from (ModelScope where Hugging Face is out of reach).
-    """
-    if model.speculative_config is None or not model.speculative_config.draft_model:
-        return None
 
-    draft_model = model.speculative_config.draft_model
-    catalog_draft_models = await get_catalog_draft_models(session)
-    for catalog_draft_model in catalog_draft_models:
-        if catalog_draft_model.name == draft_model:
-            return catalog_draft_model
+    A backend parameter overriding the deployment's draft goes straight to
+    the engine, so it names a path or repository, not a catalog entry.
+    """
+    draft_model = draft_model_override
+    if not draft_model:
+        if model.speculative_config is None or not model.speculative_config.draft_model:
+            return None
+        draft_model = model.speculative_config.draft_model
+        for entry in await get_catalog_draft_models(session):
+            if entry.name == draft_model:
+                return entry
 
     # If draft_model looks like a path, assume it's a local path.
     if draft_model.startswith("/"):
         return ModelSource(source=SourceEnum.LOCAL_PATH, local_path=draft_model)
 
-    # Otherwise, assume it comes from the same source as the main model; a
-    # local path has no hub, so the catalog's stands in for it.
     source = model.source
-    if source == SourceEnum.LOCAL_PATH:
+    if draft_model_override:
+        source = await _engine_draft_hub(session, model, backend_family)
+    elif source == SourceEnum.LOCAL_PATH:
         source = (
             SourceEnum.MODEL_SCOPE
             if await catalog_on_modelscope(session)

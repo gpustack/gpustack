@@ -10,16 +10,20 @@ from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector 
     CustomBackendResourceFitSelector,
 )
 from gpustack.policies.resource_view import ResourceView
+from gpustack.policies.utils import estimate_model_vram, reuse_model_weight_sizes
+from gpustack.schemas.model_sets import DraftModel, ModelSpec
 from gpustack.schemas.models import (
     BackendEnum,
     GPUSelector,
     Model,
     ROUTER_DEFAULT_MEMORY,
+    SpeculativeConfig,
 )
 from tests.fixtures.workers.fixtures import (
     linux_ascend_1_910b_64gx8,
     linux_nvidia_1_4090_24gx1,
 )
+from tests.utils.mock import mock_async_session
 
 GIB = 1024**3
 
@@ -178,6 +182,377 @@ def engine_metadata():
         ),
     ):
         yield
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend,family,algorithm,parameter",
+    [
+        ("vLLM", None, None, "--gpu-memory-utilization=0.9"),
+        ("my-engine", BackendEnum.VLLM, "eagle3", "--gpu-memory-utilization=0.9"),
+        ("SGLang", None, "eagle3", "--mem-fraction-static=0.9"),
+    ],
+)
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_draft_weights_affect_single_gpu_admission(
+    config, engine_metadata, backend, family, algorithm, parameter, enabled
+):
+    from gpustack.scheduler.scheduler import build_candidate_selector
+
+    worker = linux_nvidia_1_4090_24gx1()
+    model = deployment(
+        backend,
+        backend_parameters=[parameter],
+        speculative_config=SpeculativeConfig(
+            enabled=enabled, algorithm=algorithm, draft_model="draft"
+        ),
+    )
+    draft = DraftModel(
+        name="draft",
+        algorithm="eagle3",
+        source="model_scope",
+        model_scope_model_id="test/draft",
+    )
+    sizes = {model.model_source_key: 14 * GIB, draft.model_source_key: 6 * GIB}
+    selector = build_candidate_selector(
+        config, model, [], resource_view=ResourceView([]), backend_family=family
+    )
+    with (
+        patch(
+            "gpustack.policies.utils.async_session",
+            return_value=mock_async_session(),
+        ),
+        patch(
+            "gpustack.utils.model_source.get_catalog_draft_models", return_value=[draft]
+        ) as catalog,
+        patch(
+            "gpustack.policies.utils.get_model_weight_size",
+            side_effect=lambda source, token: sizes[source.model_source_key],
+        ),
+    ):
+        candidates = await selector.select_candidates([worker])
+
+    # The base model needs 18.8 GiB. The draft brings the minimum to 26 GiB.
+    if enabled:
+        assert not candidates
+        assert "26.0 GiB" in selector.get_messages()[0]
+    else:
+        assert candidates[0].estimated_vram_claim == int(18.8 * GIB)
+    assert catalog.await_count == int(enabled)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend,params,config",
+    [
+        ("vLLM", ['--speculative-config={"model":"org/draft"}'], None),
+        ("vLLM", ['--speculative-config={"model":"org/draft","method":null}'], None),
+        (
+            "vLLM",
+            ["--speculative_config.model", "org/draft"],
+            SpeculativeConfig(enabled=False, draft_model="org/disabled"),
+        ),
+        (
+            "vLLM",
+            [
+                "--speculative-config.model=org/draft",
+                '--speculative-config={"model":"org/ignored"}',
+            ],
+            None,
+        ),
+        (
+            "SGLang",
+            [
+                "--speculative-algorithm=EAGLE3",
+                "--speculative-draft-model=org/ignored",
+                "--speculative-draft-model-path=org/draft",
+            ],
+            None,
+        ),
+        (
+            "SGLang",
+            ["--speculative-draft-model", "org/draft"],
+            SpeculativeConfig(enabled=True, algorithm="eagle3"),
+        ),
+    ],
+)
+async def test_backend_parameters_can_supply_the_draft(backend, params, config):
+    model = deployment(backend, backend_parameters=params, speculative_config=config)
+    sizes = {model.model_source_key: 14 * GIB, "org/draft": 6 * GIB}
+    async with mock_async_session() as session:
+        with (
+            patch("gpustack.utils.model_source.get_catalog_draft_models") as catalog,
+            patch(
+                "gpustack.policies.utils.get_model_weight_size",
+                side_effect=lambda source, token: sizes[source.model_source_key],
+            ),
+        ):
+            assert await estimate_model_vram(model, session=session) == 26 * GIB
+    catalog.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "algorithm,params,uses_draft",
+    [
+        ("eagle3", ['--speculative-config={"method":"mtp","model":null}'], False),
+        ("eagle3", ["--speculative-config.model=null"], False),
+        ("eagle3", ['--speculative-config={"num_speculative_tokens":4}'], True),
+        ("ngram", [], False),
+        ("eagle3", ["--speculative-config.method=ngram"], False),
+        ("ngram", ['--speculative-config={"method":"eagle3"}'], True),
+        ("ngram", ["--speculative-config.method=null"], True),
+    ],
+)
+async def test_vllm_effective_draft_and_method(algorithm, params, uses_draft):
+    model = deployment(
+        "vLLM",
+        env={"VLLM_USE_MODELSCOPE": "1"},
+        backend_parameters=params,
+        speculative_config=SpeculativeConfig(
+            enabled=True, algorithm=algorithm, draft_model="org/draft"
+        ),
+    )
+    async with mock_async_session() as session:
+        with (
+            patch(
+                "gpustack.utils.model_source.get_catalog_draft_models", return_value=[]
+            ) as catalog,
+            patch(
+                "gpustack.policies.utils.get_model_weight_size", return_value=10 * GIB
+            ) as weights,
+        ):
+            claim = await estimate_model_vram(model, session=session)
+    assert claim == (26 if uses_draft else 14) * GIB
+    assert weights.call_count == (2 if uses_draft else 1)
+    if uses_draft:
+        assert weights.call_args.args[0].source == model.source
+    assert catalog.await_count == int(uses_draft)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "family,env,base,expected",
+    [
+        ("vLLM", {"VLLM_USE_MODELSCOPE": " True "}, "huggingface", "model_scope"),
+        ("vLLM", {"VLLM_USE_MODELSCOPE": "yes"}, "model_scope", "huggingface"),
+        ("vLLM", {}, "model_scope", "huggingface"),
+        ("SGLang", {"SGLANG_USE_MODELSCOPE": "yes"}, "huggingface", "model_scope"),
+        ("SGLang", {"VLLM_USE_MODELSCOPE": "1"}, "model_scope", "huggingface"),
+    ],
+)
+async def test_parameter_draft_uses_engine_hub(family, env, base, expected):
+    model = Model(
+        name="base",
+        source=base,
+        model_scope_model_id="org/base" if base == "model_scope" else None,
+        huggingface_repo_id="org/base" if base == "huggingface" else None,
+        backend=family,
+        env=env,
+        backend_parameters=(
+            ["--speculative-config.model=org/draft"]
+            if family == "vLLM"
+            else [
+                "--speculative-algorithm=EAGLE3",
+                "--speculative-draft-model=org/draft",
+            ]
+        ),
+    )
+    async with mock_async_session() as session:
+        with patch(
+            "gpustack.policies.utils.get_model_weight_size", return_value=10 * GIB
+        ) as weights:
+            assert await estimate_model_vram(model, session=session) == 26 * GIB
+    draft = weights.call_args.args[0]
+    assert draft.model_source_key == "org/draft"
+    assert draft.source == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "env,frozen,expected",
+    [
+        ({}, False, "model_scope"),
+        ({"VLLM_USE_MODELSCOPE": "false"}, False, "huggingface"),
+        ({}, True, "huggingface"),
+    ],
+)
+async def test_parameter_draft_respects_backend_version_defaults(env, frozen, expected):
+    model = deployment(
+        "my-engine",
+        env,
+        backend_version="release",
+        backend_parameters=["--speculative-config.model=org/draft"],
+    )
+    if frozen:
+        model._frozen_pd_mode = "pd"
+    definition = SimpleNamespace(
+        resolve_target_version=lambda version: {"release": "v1"}[version],
+        get_backend_env=lambda version: {"v1": {"VLLM_USE_MODELSCOPE": "1"}}[version],
+    )
+    async with mock_async_session() as session:
+        with (
+            patch(
+                "gpustack.utils.model_source.load_backend_definition",
+                new=AsyncMock(return_value=definition),
+            ) as load,
+            patch(
+                "gpustack.policies.utils.get_model_weight_size", return_value=10 * GIB
+            ) as weights,
+        ):
+            claim = await estimate_model_vram(
+                model, session=session, backend_family=BackendEnum.VLLM
+            )
+    assert claim == 26 * GIB
+    assert weights.call_args.args[0].source == expected
+    assert load.await_count == int(not env and not frozen)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend,algorithm,draft,params",
+    [
+        ("vLLM", "mtp", None, None),
+        ("vLLM", "ngram", None, []),
+        (
+            "vLLM",
+            None,
+            None,
+            ['--speculative-config={"method":"ngram","model":"org/ignored"}'],
+        ),
+        ("vLLM", None, None, ["--speculative-config.model=[ngram]"]),
+        ("vLLM", "eagle3", "org/ignored", ["--speculative-config.method=ngram_gpu"]),
+        ("SGLang", None, "org/draft", None),
+        ("Custom", "eagle3", "org/draft", None),
+        (
+            "vLLM",
+            None,
+            None,
+            [
+                '--speculative-config={"model":"org/ignored"}',
+                '--speculative-config={"method":"mtp"}',
+            ],
+        ),
+        (
+            "vLLM",
+            None,
+            None,
+            [
+                '--speculative-config={"model":"org/ignored"}',
+                "--speculative-config.method=ngram",
+            ],
+        ),
+        ("SGLang", None, None, ["--speculative-draft-model=org/ignored"]),
+        ("SGLang", "ngram", None, ["--speculative-draft-model=org/ignored"]),
+        ("SGLang", None, "org/ignored", ["--speculative-algorithm=EAGLE3"]),
+        ("Custom", None, None, ["--speculative-config.model=org/ignored"]),
+    ],
+)
+async def test_no_draft_lookup_when_engine_does_not_load_one(
+    backend, algorithm, draft, params
+):
+    model = deployment(
+        backend,
+        backend_parameters=params,
+        speculative_config=(
+            SpeculativeConfig(enabled=True, algorithm=algorithm, draft_model=draft)
+            if algorithm or draft
+            else None
+        ),
+    )
+    with (
+        patch("gpustack.policies.utils.async_session") as session,
+        patch("gpustack.policies.utils.get_model_weight_size", return_value=10 * GIB),
+    ):
+        assert await estimate_model_vram(model) == 14 * GIB
+    session.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unsaved_spec_reuses_weights_by_source_and_honors_vram_override():
+    spec = ModelSpec(
+        source="huggingface",
+        huggingface_repo_id="org/base",
+        speculative_config=SpeculativeConfig(enabled=True, draft_model="org/small"),
+    )
+    sizes = {"org/base": 10 * GIB, "org/small": GIB, "org/large": 6 * GIB}
+    async with mock_async_session() as session:
+        with (
+            patch(
+                "gpustack.utils.model_source.get_catalog_draft_models", return_value=[]
+            ),
+            patch(
+                "gpustack.policies.utils.get_model_weight_size",
+                side_effect=lambda source, token: sizes[source.model_source_key],
+            ) as weights,
+            reuse_model_weight_sizes({}),
+        ):
+            for draft in ("org/small", "org/large", "org/small"):
+                spec.speculative_config.draft_model = draft
+                claim = await estimate_model_vram(
+                    spec, session=session, offloaded_weights=GIB
+                )
+                assert claim == int((9 * GIB + sizes[draft]) * 1.2) + 2 * GIB
+            assert weights.call_count == 3
+
+            spec.env = {"GPUSTACK_MODEL_VRAM_CLAIM": str(4 * GIB)}
+            spec.speculative_config.draft_model = "org/other"
+            assert await estimate_model_vram(spec, session=session) == 4 * GIB
+            assert weights.call_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "backend,params",
+    [
+        ("vLLM", []),
+        ("vLLM", ['--speculative-config={"model":"/models/draft"}']),
+        ("vLLM", ["--speculative-config.model", "/models/draft"]),
+        (
+            "SGLang",
+            [
+                "--speculative-draft-model=org/other",
+                "--speculative-draft-model-path=/models/draft",
+            ],
+        ),
+    ],
+)
+async def test_local_draft_uses_effective_path_on_candidate_worker(backend, params):
+    model = deployment(
+        backend,
+        backend_parameters=params,
+        speculative_config=SpeculativeConfig(
+            enabled=True,
+            algorithm="eagle3",
+            draft_model="org/large" if params else "/models/draft",
+        ),
+    )
+    workers = [linux_nvidia_1_4090_24gx1()]
+    async with mock_async_session() as session:
+        with (
+            reuse_model_weight_sizes({}),
+            patch(
+                "gpustack.utils.model_source.get_catalog_draft_models", return_value=[]
+            ) as catalog,
+            patch(
+                "gpustack.policies.utils.ModelFileService.get_by_source_index",
+                return_value=[SimpleNamespace(id=1, state="ready", size=5 * GIB)],
+            ),
+            patch(
+                "gpustack.policies.utils.get_model_weight_size", return_value=9 * GIB
+            ),
+            patch(
+                "gpustack.policies.utils.WorkerFilesystemClient.get_model_weight_size",
+                return_value=GIB,
+            ) as local,
+        ):
+            for _ in range(2):
+                claim = await estimate_model_vram(
+                    model, workers=workers, session=session
+                )
+                assert claim == 14 * GIB
+    assert catalog.called == (not params)
+    local.assert_awaited_once_with(workers[0], "/models/draft")
 
 
 @pytest.mark.asyncio
