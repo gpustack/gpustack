@@ -117,6 +117,35 @@ async def test_split_parts_are_consecutive_slices_of_one_pass():
     assert archive.namelist()[-1].endswith("part-3-of-3.csv")
 
 
+@pytest.mark.asyncio
+async def test_split_parts_keep_the_requested_xlsx_format():
+    """A split archive holds one workbook per part, not CSV shards.
+
+    Each part is a complete xlsx file a spreadsheet client can open, the
+    parts still slice one shared row stream, and that stream is released
+    once the last part is written.
+    """
+    state = {}
+    response = split_export_response(
+        [_plan(25, state)],
+        request=_Request(),
+        prefix="usage",
+        context="scope=all organization=*",
+        limit=10,
+        export_format="xlsx",
+    )
+    archive = zipfile.ZipFile(io.BytesIO(await _collect(response)))
+
+    names = archive.namelist()
+    assert len(names) == 3
+    assert all(name.endswith(".xlsx") for name in names)
+    for name in names:
+        member = zipfile.ZipFile(io.BytesIO(archive.read(name)))
+        assert member.testzip() is None
+        assert "xl/workbook.xml" in member.namelist()
+    assert state["closed"]
+
+
 class _Request:
     """Only the date range is read out of the request, for the file name."""
 
