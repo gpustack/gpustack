@@ -189,6 +189,72 @@ class TestMapperRuleDeclaration:
         assert rules[0].service == ["svc-a.static"]
 
     @pytest.mark.asyncio
+    async def test_lb_disabled_route_declares_rules_for_multiple_targets(
+        self, monkeypatch
+    ):
+        route, target = _route()
+        ctx = _Ctx(
+            route,
+            fallback_destinations=[],
+            destinations=[
+                (1, "model-a", _Registry("svc-a.static")),
+                (2, "model-b", _Registry("svc-b.static")),
+            ],
+        )
+        await _run(monkeypatch, [target], ctx, lb_enabled=False)
+
+        rules = _declarations(ctx)["rules"]
+        assert [rule.config for rule in rules] == [
+            {"modelMapping": {"org1/route": "model-a"}},
+            {"modelMapping": {"org1/route": "model-b"}},
+        ]
+        assert [rule.service for rule in rules] == [
+            ["svc-a.static"],
+            ["svc-b.static"],
+        ]
+
+    @pytest.mark.asyncio
+    async def test_lb_disabled_route_declares_main_and_fallback_rules(
+        self, monkeypatch
+    ):
+        route, target = _route(fallback_codes=["5xx"])
+        ctx = _Ctx(
+            route,
+            fallback_destinations=[(1, "fallback-model", _Registry("svc-fb.static"))],
+            destinations=[(1, "main-model", _Registry("svc-main.static"))],
+        )
+        await _run(monkeypatch, [target], ctx, lb_enabled=False)
+
+        rules = _declarations(ctx)["rules"]
+        by_model = {
+            list(rule.config["modelMapping"].values())[0]: rule for rule in rules
+        }
+        assert by_model["main-model"].ingress == ["gpustack/ai-route-route-1.internal"]
+        assert by_model["fallback-model"].ingress == [
+            "gpustack/ai-route-route-1.internal",
+            "gpustack/ai-route-route-1.fallback.internal",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_lb_toggle_on_off_on_strips_and_restores_mapper_rules(
+        self, monkeypatch
+    ):
+        route, target = _route()
+        destinations = [(1, "real-model", _Registry("svc-a.static"))]
+
+        for lb_enabled, expect_rules in (
+            (True, False),
+            (False, True),
+            (True, False),
+        ):
+            ctx = _Ctx(route, fallback_destinations=[], destinations=destinations)
+            await _run(monkeypatch, [target], ctx, lb_enabled=lb_enabled)
+            rules = _declarations(ctx)["rules"]
+            assert bool(rules) is expect_rules
+            if expect_rules:
+                assert rules[0].config == {"modelMapping": {"org1/route": "real-model"}}
+
+    @pytest.mark.asyncio
     async def test_degraded_mode_skips_self_mapping(self, monkeypatch):
         # A route whose model already answers to the route name needs no
         # rewrite rule even in degraded mode.

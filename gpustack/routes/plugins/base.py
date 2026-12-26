@@ -108,9 +108,11 @@ class RouteReconcileContext:
 
     destinations: Optional[List[Any]] = None
     """The route's main destination tuples from the same shared
-    ``calculate_destinations`` pass. Only the degraded paths need them —
-    the LB plugin renders the main-path rewrite from its own candidates,
-    so plugins read this only when the LB module is unavailable."""
+    ``calculate_destinations`` pass. When LB is not active for the route
+    — the LB module is unavailable, the route opted out, or LB refused to
+    render it — the fallback plugin uses these for the legacy main-path
+    modelMapping rewrite. With LB active the LB rule renders the
+    main-path rewrite from its own candidates."""
 
 
 @dataclass
