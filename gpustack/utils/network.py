@@ -4,6 +4,7 @@ import errno
 from functools import lru_cache
 import os
 import random
+import re
 import socket
 import sys
 import time
@@ -66,6 +67,68 @@ def is_ipaddress(ip_str: str) -> bool:
         return True
     except ValueError:
         return False
+
+
+# What the gateway takes for a DNS name. It ignores an upstream with any other,
+# also with a name that is valid in DNS but whose last part has digits or hyphens.
+_GATEWAY_DOMAIN = re.compile(
+    r"(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}"
+)
+
+
+def _upstream_pairs(addresses: str) -> List[Tuple[str, str]]:
+    return [one.strip().rpartition(":")[::2] for one in addresses.split(",")]
+
+
+def _is_named(host: str) -> bool:
+    return not is_ipaddress(host.strip("[]"))
+
+
+def split_gateway_upstream(addresses: str) -> Tuple[Optional[str], int]:
+    """Tell an upstream of the gateway that has IP addresses from one with names.
+
+    The gateway knows two kinds of upstreams. A static one takes IP addresses,
+    each with its port. A DNS one takes names and one port for all of them.
+
+    Args:
+        addresses: Comma-separated ``host:port`` entries, which
+            ``check_gateway_upstream`` accepts.
+
+    Returns:
+        ``(names, port)`` for DNS names, comma-separated and without ports, and
+        ``(None, 0)`` for IP addresses.
+    """
+    pairs = _upstream_pairs(addresses)
+    if not any(_is_named(host) for host, _ in pairs):
+        return None, 0
+    return ",".join(host for host, _ in pairs), int(pairs[0][1])
+
+
+def check_gateway_upstream(addresses: str) -> None:
+    """Refuse addresses that the gateway has no kind of upstream for.
+
+    It leaves such an upstream out and says so only in its own log.
+
+    Raises:
+        ValueError: With what is wrong with them.
+    """
+    pairs = _upstream_pairs(addresses)
+    named = [host for host, _ in pairs if _is_named(host)]
+    if not named:
+        return
+    if len(named) < len(pairs):
+        raise ValueError("IP addresses and DNS names cannot be mixed")
+    for host in named:
+        if not _GATEWAY_DOMAIN.fullmatch(host):
+            raise ValueError(
+                f"the gateway cannot use {host!r}. It needs an IP address, or a full "
+                f"DNS name whose last part has only letters, like lb.example.com"
+            )
+    if len({port for _, port in pairs}) > 1:
+        raise ValueError("DNS names have to share one port")
+    port = pairs[0][1]
+    if not (port.isascii() and port.isdigit() and 1 <= int(port) <= 65535):
+        raise ValueError(f"{port!r} is not a port")
 
 
 def format_url_host(host: str) -> str:

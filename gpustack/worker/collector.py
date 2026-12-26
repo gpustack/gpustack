@@ -139,6 +139,7 @@ class WorkerStatusCollector:
         self._inject_topology_and_rdma(status, initial=initial)
         self._inject_kv_transfer_ifname(status)
         status.supports_router_cpu_recovery = True
+        status.checks_pod_memory = True
         status.pd_execution_versions = [PD_EXECUTION_SCHEMA_VERSION]
         status.pd_execution_features = [
             PD_CONFIGURED_KV_CONDUCTOR,

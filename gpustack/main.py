@@ -1,9 +1,26 @@
 import argparse
+import logging
 import sys
 from multiprocessing import freeze_support
 
 from gpustack.cmd.info import setup_info_cmd
 from gpustack.cmd.version import setup_version_cmd
+from gpustack.extension import Plugin, iter_plugin_classes
+
+logger = logging.getLogger(__name__)
+
+
+def _setup_plugin_cmds(subparsers) -> None:
+    """Let plugins add commands; none of them may break core's."""
+    for name, plugin_class in iter_plugin_classes():
+        if not (isinstance(plugin_class, type) and issubclass(plugin_class, Plugin)):
+            continue
+        try:
+            plugin_class.setup_commands(subparsers)
+        except Exception:
+            logger.warning(
+                "Failed to add the commands of plugin %s", name, exc_info=True
+            )
 
 
 def _setup_runtime_commands(subparsers: argparse._SubParsersAction) -> None:
@@ -42,6 +59,7 @@ def main():
     # Local diagnostics need plugin discovery but no server or worker imports.
     if len(sys.argv) < 2 or sys.argv[1] not in {"info", "version"}:
         _setup_runtime_commands(subparsers)
+        _setup_plugin_cmds(subparsers)
     setup_info_cmd(subparsers)
     setup_version_cmd(subparsers)
 

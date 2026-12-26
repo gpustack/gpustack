@@ -4,6 +4,10 @@ translation_status: translated
 
 # API вывода { #inference-apis }
 
+!!! note
+
+    Примерно в течение 1 секунды после первого перехода нового развертывания (или группы разделения Prefill/Decode) в состояние `RUNNING` шлюз ещё применяет вновь созданный маршрут и upstream-кластер. Запросы в это короткое окно могут получить HTTP `503`; клиентам следует выполнять стандартные повторные попытки при получении `503`.
+
 ## API-интерфейсы, совместимые с OpenAI { #openai-compatible-apis }
 
 GPUStack предоставляет [OpenAI-совместимые API](https://platform.openai.com/docs/api-reference) в конечной точке `/v1`.

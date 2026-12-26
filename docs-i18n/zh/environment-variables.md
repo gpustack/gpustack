@@ -111,6 +111,7 @@ GPUStack 支持通过多种环境变量进行配置。
 
 | 变量                                           | 说明                                                                                                                                                                                                                | 默认值   | 适用对象 |
 | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | ---------- |
+| `GPUSTACK_GATEWAY_SERVER_ADDRESS` | 外部网关访问 GPUStack Server 时使用的地址，与 [`--gateway-server-address`](cli-reference/start.md) 相同。使用 `--gateway-mode=external` 运行多个 Server 时需要设置。 | （空） | Server |
 | `GPUSTACK_GATEWAY_PORT_CHECK_INTERVAL`             | GPUStack Server 检查内置网关监听端口的间隔，单位为秒。                                                                                                                                        | `2`       | Server     |
 | `GPUSTACK_GATEWAY_PORT_CHECK_RETRY_COUNT`          | GPUStack Server 检查内置网关监听端口的重试次数。                                                                                                                                                | `300`     | Server     |
 | `GPUSTACK_GATEWAY_AUTH_RECONCILE_INTERVAL_SECONDS` | Server 根据数据库重新计算网关本地认证 API key 的频率。绕过 ORM 的删除不会发出事件，因此在公共路由上，此值表示这类已删除 key 最长可能继续生效的时间。 | `30`      | Server     |
@@ -236,6 +237,7 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_SCHEDULER_PAIRING_AFFINITY_MAX_SCORE`      | 为分离式部署组中的某个角色扩容时，候选 Worker 上每个相反角色成员可贡献的最高分，用于使 KV 传输保持在同一宿主机内。此值是**下限**，并非最终使用的权重：调度器取此值与评分链中其他评分器分数上限之和加一的较大者，确保无论启用哪些评分器，都遵循“相反角色成员越多越优先，容量用于打破平局”。`0` 作为关闭开关，不会被提高到下限。 | `200`   | Server     |
 | `GPUSTACK_SCHEDULER_SCALE_DOWN_PAIRING_MAX_SCORE`    | 缩减组内某个角色时，同一 Worker 上相反角色成员对该成员保留分数的最大贡献。在所有多余成员都健康、且状态和卸载分数相同的常见情形下，它决定移除对象。应保持**低于 50**，即状态评分器在“启动中”与“运行中”之间的分差；达到或超过该值时，周围有其他成员的启动中成员可能排在独处的健康成员之前，调度器将无法优先删除已异常的成员。`0` 表示仅根据状态和放置分数选择移除对象。 | `20`    | Server     |
 | `GPUSTACK_SCHEDULER_DRAIN_WINDOW_SECONDS`            | 缩容的组成员从路由器注册表移除后继续运行的时长。此值不是进程退出宽限时间，而是供仍从该成员获取 KV cache 的解码任务完成的时间；引擎自身无法等待这些任务。`0` 表示立即删除，无角色部署始终采用立即删除。 | `60`    | Server     |
+| `GPUSTACK_PD_ROUTER_START_TIMEOUT_SECONDS`           | 静态 PD 路由器的接替者最多可用多长时间启动，超过后放弃并稍后重试（最小 `30`）。适用于允许自动扩缩替换路由器的部署。在此之前由原路由器继续服务，准备退出的 Prefill 或 Decode 成员也会等待接替者。默认值为首次拉取镜像留出了时间。为其他部署预留的 GPU 只保留几分钟，因此在没有路由器镜像的节点上，预留可能先失效，这些成员随后继续提供服务。 | `600`   | Server     |
 | `GPUSTACK_SCHEDULER_GATHER_BLOCKED_DWELL_SECONDS`    | `MustGather` 组成员等待放置多久后，部署才报告 `gather_blocked_scale_out`。超过此时间不会使任何内容过期；它仅用于区分“调度器尚未执行”和“调度器已执行，但聚集域内没有可放置的位置”。每次扩容都会经历前一阶段，若不设置等待时间，所有扩容都会显示此标记。`0` 表示只要存在尚未放置的成员，就立即报告拒绝。 | `120`   | Server     |
 
 ### GPU 实例配置 { #gpu-instance-configuration }
@@ -257,6 +259,7 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 | `GPUSTACK_WORKER_UNREACHABLE_CHECK_MODE`                         | Worker 不可达检测模式。可选值：`auto`、`enabled`、`disabled`。`auto` 在 Worker 数量 > 50 时禁用检测。            | `auto`  | Server         |
 | `GPUSTACK_WORKER_HEARTBEAT_GRACE_PERIOD`                         | Worker 心跳宽限期，单位为秒。                                                                                       | `150`   | Server         |
 | `GPUSTACK_MODEL_INSTANCE_RESCHEDULE_GRACE_PERIOD`                | 模型实例重新调度宽限期，单位为秒。                                                                              | `300`   | Server         |
+| `GPUSTACK_SLEEP_HOLD_DELAY_SECONDS`                              | 资源池中即将休眠的引擎在撤下后继续响应请求的时长，单位为秒。网关约在一秒内感知撤下，在此之前仍会把请求发给该引擎。模型之间的切换会相应变长。设为 `0` 可关闭等待：切换更快，但请求可能收到 HTTP 503。MySQL 和 OceanBase 只保存整秒，等待时间最多可能再多一秒。 | `1.5`   | Server         |
 | `GPUSTACK_MODEL_EVALUATION_CACHE_MAX_SIZE`                       | 模型评估缓存的最大容量。                                                                                         | `1000`  | Server         |
 | `GPUSTACK_MODEL_EVALUATION_CACHE_TTL`                            | 模型评估缓存 TTL，单位为秒。                                                                                       | `3600`  | Server         |
 | `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD`           | Worker 孤立工作负载清理宽限期，单位为秒。                                                                         | `300`   | Worker         |

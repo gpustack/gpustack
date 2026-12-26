@@ -24,6 +24,39 @@
 
     如果使用外部数据库，请改用数据库提供方的备份流程。
 
+!!! note "升级外部 Higress 后验证网关插件"
+
+    适用于外部 Higress 网关通过 HTTP 从 GPUStack Server 拉取插件模块的情况。滚动升级期间，如果旧 Server 仍在运行时发生拉取失败，网关会继续保留旧版插件，直到推送新的 `WasmPlugin` spec 更新。升级后的 Server 会在滚动稳定后自动校验 HTTP 地址，并在每个受管 `WasmPlugin` 上写入 `spec.sha256`。
+
+    网关命名空间中只要有任意一个 `WasmPlugin` 无法拉取（包括第三方或自定义 `WasmPlugin`），都会阻塞 Higress 中所有插件的更新，因此必须确保网关命名空间内的每个 `WasmPlugin` 均可拉取。
+
+    如需将 Envoy 当前加载的插件摘要（`15000/config_dump`、`EcdsConfigDump`）与升级后 Server 内置的插件摘要进行对比，请在安装了 `python3` 的宿主机上运行第一条命令（网关镜像不含 `python3`，且 `127.0.0.1:15000` 仅在网关容器内可访问），并对升级后的 Server 容器运行第二条命令。资源名称与清单名称有所不同（例如 `gpustack-llm-ext-auth` 与 `gpustack-ext-auth`、`gpustack-model-mapper` 与 `gpustack-lb`），请以 SHA-256 摘要为准进行对比：
+
+    ```bash
+    docker exec <gateway-container> curl -sS http://127.0.0.1:15000/config_dump | python3 -c '
+    import json, os, sys
+    doc = json.load(sys.stdin)
+    for cfg in doc.get("configs", []):
+        if cfg.get("@type", "").endswith("EcdsConfigDump"):
+            for item in cfg.get("ecds_filters", []):
+                ec = item.get("ecds_filter", {})
+                name = ec.get("name", "")
+                fn = ec.get("typed_config", {}).get("config", {}).get("vm_config", {}).get("code", {}).get("local", {}).get("filename", "")
+                if "gpustack" in name and fn:
+                    print(name, os.path.basename(fn).removesuffix(".wasm"))
+    '
+    ```
+
+    ```bash
+    docker exec <gpustack-server-container> python3 -c '
+    from gpustack.gateway.plugins import supported_plugins
+    for p in supported_plugins:
+        print(p.name, p.version, p.get_local_sha256())
+    '
+    ```
+
+    如果所有旧 Server 停止后网关仍保留旧版插件，请确认已无旧 Server 运行且网关命名空间中的所有 `WasmPlugin` 均可拉取，然后将对应 `WasmPlugin` 的 `spec.sha256` 更新为 Server 内置插件的摘要（或重启网关容器）。
+
 先升级 **GPUStack Server**，再升级 **Worker**。GPUStack Server 的升级方式为：拉取新镜像，可以指定版本标签或使用 `latest` 标签；移除旧容器；使用与之前**相同的参数和数据卷**，通过新镜像启动新容器。
 
 ## 升级 GPUStack Server { #upgrade-the-server }

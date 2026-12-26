@@ -32,6 +32,7 @@ GPUStack поддерживает большинство современных 
 
     - openGauss совместим с PostgreSQL, а OceanBase совместим с MySQL, поэтому они используют схемы URL-адресов `postgresql://` и `mysql://` соответственно.
     - При использовании openGauss формат паролей `sha256` по умолчанию (`password_encryption_type = 2`) не поддерживается. Перед созданием или обновлением роли базы данных задайте `password_encryption_type = 1` (рекомендуется) или `0` с помощью `gs_guc reload` (например, `gs_guc reload -D <data_dir> -c "password_encryption_type = 1"` или `-N all -I all` для кластера; команда `SET` в сеансе не поддерживается), затем создайте роль или сбросьте пароль существующей роли с помощью `ALTER USER`.
+    - При первой установке в Kubernetes (Helm) с пустой базой данных OceanBase начальные миграции могут превышать стандартный 300-секундный лимит `startupProbe` сервера. Укажите `--set server.startupProbe.failureThreshold=90` (15 минут) при первой установке.
 
 Примеры конфигурации см. в разделе [Использование внешней базы данных](installation.md#using-an-external-database).
 
@@ -127,6 +128,10 @@ sudo docker info 2>/dev/null | grep -q "ascend" \
     && echo "Ascend Container Toolkit OK" \
     || (echo "Ascend Container Toolkit not configured"; exit 1)
 ```
+
+!!! note "Запускайте воркер со средой выполнения Ascend"
+
+    При использовании Docker запускайте воркер с параметром `--runtime ascend`, как в команде, которую показывает `Add Worker`. Контейнеры инференса наследуют среду выполнения воркера, и именно она предоставляет им инструменты хоста, например `npu-smi`. Без `npu-smi` MindIE не запускается.
 
 #### Поддерживаемые устройства { #supported-devices }
 

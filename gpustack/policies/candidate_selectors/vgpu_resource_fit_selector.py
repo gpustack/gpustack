@@ -38,7 +38,7 @@ from gpustack.schemas.models import (
     ModelInstanceSubordinateWorker,
     is_gguf_model,
 )
-from gpustack.gpu_instances.cluster_apis import ClusterOps
+from gpustack.gpu_instances.cluster_apis import ClusterOps, accelerator_pools
 from gpustack.schemas.clusters import Cluster, ClusterProvider
 from gpustack.schemas.principals import PLATFORM_PRINCIPAL_NAME
 from gpustack.schemas.workers import Worker
@@ -148,10 +148,16 @@ def _node_serves_claim(
       accelerators[].remaining`` above zero. A card already fully claimed
       reports zero and takes no more.
 
+    An accelerator that is set aside for a pool has no room, whatever remains on
+    it: the operator gives it to nobody else.
+
     A node with no Devices at all is not a node this cluster manages devices
     for, so it cannot serve the claim.
     """
     if not devices:
+        return False
+    set_aside = accelerator_pools(devices)
+    if set_aside is None:
         return False
     status_groups = {
         group.get("id"): group
@@ -175,7 +181,7 @@ def _node_serves_claim(
             continue
         status_group = status_groups.get(group.get("id")) or {}
         for accelerator in status_group.get("accelerators") or []:
-            if accelerator.get("remaining"):
+            if accelerator.get("remaining") and accelerator.get("id") not in set_aside:
                 return True
     return False
 

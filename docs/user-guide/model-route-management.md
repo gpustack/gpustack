@@ -37,6 +37,7 @@ Notes:
 - Weights and policies are mutually exclusive: every target must carry a weight, or none of them may. A mixed configuration makes the route unavailable — set every target weight to greater than 0, or all to 0.
 - Fallback targets never count as candidates; their weight is ignored by the mode derivation.
 - The mode describes the configuration's shape, not live instance health — an all-weighted route stays `Target Weight` while its instances are down.
+- On weighted routes with `gpustack-higress-plugins >= v0.6.0`, when a target reaches `max_running_requests`, excess requests overflow to a peer target with headroom instead of being rejected immediately.
 
 ### Policy Plugins
 
@@ -96,6 +97,8 @@ When a dispatch fails with a retryable status, the request re-enters the route s
 They count re-selections, not retries: a cluster is never dispatched twice, so a pool of three clusters stops at three attempts whatever the budget. An explicit `max_reselections: 0` closes main-tier re-selection even on a route without a fallback tier — the first failure reaches the client (or the fallback tier). The two budgets are counted independently -- spending the main budget never decides whether a fallback target is reached. When both are spent the LB plugin answers with its `no_candidate` 503 on the spot, without further redirects.
 
 What counts as retryable depends on the pool. A route without a fallback tier re-enters only on `503` -- the status Envoy produces when the request never reached an engine (cluster not found, connection failure, no healthy upstream). Every other error -- a `400` for an over-long prompt, an engine `500`, a provider `401` or `429` -- reaches the client unchanged after the first attempt. An `503` that comes back from an upstream is not distinguishable from the synthesised one by this matcher, so the pool-draining default is enabled only for pools of GPUStack-managed instances, where a `503` means the engine is unavailable and moving to a healthy peer is the right answer. A provider candidate load-sheds with `503` for real, often with a `Retry-After` hint to honour, so a pool that includes one keeps the opt-in: set `max_reselections` explicitly to drain it. A route with a fallback tier keeps the broader 4xx/5xx trigger, because entering the tier is the answer to those failures too. A single-cluster route installs no redirect policy whatever the budget: there is nowhere to move.
+
+By default (`max_reselections: 0`), the gateway does not automatically retry on another replica after a request fails. If you want requests to fail over automatically to healthy replicas when a replica crashes or a worker restarts, explicitly enable failure re-selection (`plugins.lb.max_reselections >= 1`) in the model route's LB policy.
 
 Fallback targets (`fallback_status_codes`) form the fallback tier of the route's LB candidate pool: they take no share of normal traffic and are entered only once the main tier is exhausted or its budget is spent.
 ## Authorize Route Access

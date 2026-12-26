@@ -28,7 +28,16 @@ def _attributes(**values):
         bool: "boolValue",
         float: "doubleValue",
     }
-    return [{"key": k, "value": {keys[type(v)]: v}} for k, v in values.items()]
+
+    def encode(value):
+        if isinstance(value, list):
+            # Tempo leaves the values of an empty list out.
+            return {
+                "arrayValue": {"values": [encode(v) for v in value]} if value else {}
+            }
+        return {keys[type(value)]: value}
+
+    return [{"key": k, "value": encode(v)} for k, v in values.items()]
 
 
 def _span(service, id, parent, name, start, duration, **attrs):
@@ -443,6 +452,68 @@ async def test_detail_follows_only_the_selected_request_branch():
         is None
     )
     assert await get_request_trace(client, "http://tempo", 43, _TRACE, _REQUEST) is None
+
+
+def _pool_wait(**attrs):
+    request = {"gpustack.model_id": 42, "gpustack.request_id": _REQUEST}
+    return {
+        "batches": [
+            _span("gpustack.server", 1, None, "POST /v1", 100, 9, **request),
+            _span("gpustack.server", 2, 1, "pool.drain_previous", 101, 3, **attrs),
+        ]
+    }
+
+
+@pytest.mark.asyncio
+async def test_detail_shows_what_a_wait_for_a_gpu_was_about():
+    shown = {
+        "gpustack.pool.id": "pool-1",
+        "gpustack.pool.switch_id": 7,
+        "gpustack.pool.queue_position": 2,
+        "gpustack.pool.wait_seconds": 1.5,
+        "gpustack.pool.drained_models": ["qwen", "bge"],
+        "gpustack.pool.gpu_uuid": "GPU-1",
+    }
+    hidden = {
+        "gpustack.pool.switch_state": "committed",
+        "gpustack.pool.other": "secret",
+        "gen_ai.prompt": "secret",
+        "http.request.header.authorization": ["secret"],
+    }
+    client = _client(_pool_wait(**shown, **hidden))
+    detail = await get_request_trace(client, "http://tempo", 42, _TRACE, _REQUEST)
+    server, wait = detail.spans
+    assert server.attributes is None
+    assert wait.attributes == shown
+    assert "secret" not in detail.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sent, shown",
+    [
+        ({"gpustack.pool.drained_models": []}, {"gpustack.pool.drained_models": []}),
+        (
+            {"gpustack.pool.drained_models": ["a" * 500, 5] + ["b"] * 100},
+            {"gpustack.pool.drained_models": ["a" * 160] + ["b"] * 31},
+        ),
+        (
+            {
+                "gpustack.pool.id": ["not", "text"],
+                "gpustack.pool.switch_id": "1",
+                "gpustack.pool.queue_position": True,
+                "gpustack.pool.wait_seconds": -1.0,
+                "gpustack.pool.drained_models": "one",
+                "gpustack.pool.gpu_uuid": 3,
+            },
+            None,
+        ),
+    ],
+)
+async def test_detail_only_shows_attributes_of_the_expected_form(sent, shown):
+    client = _client(_pool_wait(**sent))
+    detail = await get_request_trace(client, "http://tempo", 42, _TRACE, _REQUEST)
+    assert detail.spans[1].attributes == shown
 
 
 @pytest.mark.asyncio

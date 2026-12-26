@@ -256,6 +256,8 @@ async def rollback_model(
                 message="Historical deployment configuration is invalid"
             ) from None
         options = {"restart": True} if body.restart else {}
+        if request is not None:
+            options["request"] = request
         return await save_model_update(
             session,
             ctx,

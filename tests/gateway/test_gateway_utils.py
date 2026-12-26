@@ -1,12 +1,16 @@
 from gpustack.gateway import generic_proxy_router_spec_diff, supported_openai_routes
+import asyncio
+import copy
 import re
-from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from kubernetes_asyncio import client as k8s_client
 from kubernetes_asyncio.client import ApiException
 
-from gpustack import envs
+from gpustack import envs, gateway
+from gpustack.gateway import utils as gateway_utils
 from gpustack.gateway.labels_annotations import managed_labels
 from gpustack.gateway.utils import (
     RoutePrefix,
@@ -17,6 +21,7 @@ from gpustack.gateway.utils import (
     cleanup_model_mapper,
     diff_proxies,
     diff_registries,
+    ensure_fallback_filter,
     ensure_model_ingress,
     gateway_tls_annotations,
     generate_model_ingress,
@@ -49,9 +54,12 @@ from gpustack.schemas.model_provider import (
     ProviderModel,
 )
 from gpustack.gateway.client.networking_higress_io_v1_api import (
+    McpBridge,
     McpBridgeProxy,
     McpBridgeRegistry,
+    McpBridgeSpec,
 )
+from gpustack.routes.plugins.lb.gateway import REDIS_REGISTRY_NAME
 from gpustack.server.bus import EventType
 
 
@@ -668,6 +676,78 @@ def test_included_proxy_route_adds_id_variant_before_legacy():
     assert paths.index(id_rule) < paths.index(
         legacy_rule
     ), "id-based rule must precede legacy rule for specificity-first matching"
+
+
+def _envoy_retry_on(annotation):
+    """What Higress and its Istio make of ``proxy-next-upstream``.
+
+    Follows ``annotations/retry.go`` of Higress and ``retry.go`` of its Istio.
+    Returns Envoy's conditions, the status codes, and whether a POST counts.
+    """
+    words = [word.strip() for word in annotation.split(",")]
+    raw = ["5xx"] if {"error", "timeout", "invalid_header"} & set(words) else []
+    codes = [word[len("http_") :] for word in words if word.startswith("http_")]
+    raw += (["retriable-status-codes"] if codes else []) + codes
+    statuses = {part for part in raw if part.isdigit()}
+    return set(raw) - statuses, statuses, "non_idempotent" in words
+
+
+def test_a_request_the_engine_may_have_is_not_sent_again():
+    ingress = generate_model_ingress(
+        ingress_name="ai-route-route-42.internal",
+        namespace="default",
+        route_name="my-route",
+        destinations="100% svc.default.svc.cluster.local:80",
+    )
+    conditions, statuses, posts = _envoy_retry_on(
+        ingress.metadata.annotations["higress.io/proxy-next-upstream"]
+    )
+    # Before anything was sent, another try is safe and wanted, also for a POST.
+    assert posts and {"connect-failure", "refused-stream"} <= conditions
+    # Without a status code to look for, "retriable-status-codes" is idle.
+    assert conditions <= {
+        "connect-failure",
+        "refused-stream",
+        "retriable-status-codes",
+    }
+    assert statuses == set()
+
+
+def test_a_client_does_not_see_what_an_upstream_says_about_retries():
+    """On every model route, not only on those with a backup."""
+    ingress = generate_model_ingress(
+        ingress_name="ai-route-route-42.internal",
+        namespace="default",
+        route_name="my-route",
+        destinations="100% svc.default.svc.cluster.local:80",
+    )
+    removed = ingress.metadata.annotations["higress.io/response-header-control-remove"]
+    assert removed == (
+        "x-envoy-ratelimited,x-gpustack-request-untouched,x-gpustack-retry-elsewhere"
+    )
+
+
+@pytest.mark.parametrize("expected", [False, True])
+def test_only_a_marked_refusal_goes_to_another_server(expected):
+    ingress = generate_model_ingress(
+        ingress_name="ai-route-route-42.internal",
+        namespace="default",
+        route_name="my-route",
+        destinations="100% gpustack.dns:80",
+        retry_elsewhere=expected,
+    )
+    annotations = ingress.metadata.annotations
+    conditions = annotations["higress.io/proxy-next-upstream"].split(",")
+    assert ("http_retriable-headers" in conditions) is expected
+    named = annotations.get("higress.io/request-header-control-add")
+    wanted = "x-envoy-retriable-header-names x-gpustack-retry-elsewhere"
+    assert named == (wanted if expected else None)
+    tries = annotations["higress.io/proxy-next-upstream-tries"]
+    assert tries == ("5" if expected else "2")
+    # Never by a status, which an engine that broke off answers as well.
+    assert not [
+        c for c in conditions if c.removeprefix("http_").isdigit() or "5xx" in c
+    ]
 
 
 def test_included_proxy_route_off_has_no_proxy_paths():
@@ -1733,6 +1813,23 @@ def test_rank_registry_withdraws_complete_instance(
     assert model_instances_registry_list([instance], rank_workers) == []
 
 
+@pytest.mark.parametrize('stop_requested', [False, True])
+def test_managed_upstreams_stay_until_a_draining_instance_is_stopped(
+    managed_rank_instance, rank_workers, stop_requested
+):
+    from datetime import datetime, timezone
+
+    instance = managed_rank_instance
+    serving = model_instances_registry_list([instance], rank_workers)
+    instance.draining_since = datetime.now(timezone.utc)
+    instance.distributed_servers.stop_requested = stop_requested
+    kept = model_instances_registry_list(
+        [instance], rank_workers, include_draining=True
+    )
+    assert kept == ([] if stop_requested else serving)
+    assert model_instances_registry_list([instance], rank_workers) == []
+
+
 def test_registry_reconcile_removes_generation_and_lora_aliases(
     managed_rank_instance, rank_workers
 ):
@@ -1917,6 +2014,969 @@ def test_unmanaged_instance_uses_api_port_before_reserved_ports(api_port, expect
     (endpoint,) = model_instance_endpoints(instance)
 
     assert endpoint.port == expected
+
+
+class _Ingresses:
+    """The ingresses of one namespace. A write of an old revision is refused."""
+
+    def __init__(self):
+        self.stored = {}
+        self.before_write = None
+
+    async def read_namespaced_ingress(self, name, namespace):
+        await asyncio.sleep(0)
+        if name not in self.stored:
+            raise ApiException(status=404)
+        return copy.deepcopy(self.stored[name])
+
+    async def create_namespaced_ingress(self, namespace, body):
+        await self._store(body, None)
+
+    async def replace_namespaced_ingress(self, name, namespace, body):
+        await self._store(body, body.metadata.resource_version)
+
+    async def _store(self, body, revision):
+        await asyncio.sleep(0)
+        if self.before_write is not None:
+            interfere, self.before_write = self.before_write, None
+            interfere()
+        name = body.metadata.name
+        was = self.stored.get(name)
+        if (was.metadata.resource_version if was else None) != revision:
+            raise ApiException(status=409)
+        body = copy.deepcopy(body)
+        body.metadata.resource_version = str(int(revision or 0) + 1)
+        self.stored[name] = body
+
+    def add_name(self, name):
+        """What another Server does."""
+        metadata = self.stored[gateway_utils.upstreams_ingress_name].metadata
+        metadata.annotations["higress.io/destination"] += f"\n0% {name}"
+        metadata.resource_version = str(int(metadata.resource_version) + 1)
+
+    @property
+    def shares(self):
+        """The share of each upstream that the permanent route names."""
+        ingress = self.stored[gateway_utils.upstreams_ingress_name]
+        lines = ingress.metadata.annotations["higress.io/destination"].splitlines()
+        return {name: share for share, name in (line.split() for line in lines)}
+
+
+class _SharedBridge:
+    """A bridge behind an API that accepts several writes of one revision."""
+
+    def __init__(self, names):
+        self.ingress_api = _Ingresses()
+        self.named_at_write = []
+        self.body = McpBridge(
+            metadata={'name': 'default', 'namespace': 'gateway'},
+            spec=McpBridgeSpec(registries=[_reg(name) for name in names]),
+        ).model_dump(by_alias=True, exclude_none=True)
+
+    async def get_mcpbridge(self, namespace, name):
+        await asyncio.sleep(0)
+        return copy.deepcopy(self.body)
+
+    async def edit_mcpbridge(self, namespace, name, body):
+        await asyncio.sleep(0)
+        self.named_at_write.append(set(self.ingress_api.shares))
+        self.body = body.model_dump(by_alias=True, exclude_none=True)
+
+    @property
+    def names(self):
+        return [registry['name'] for registry in self.body['spec']['registries']]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_bridge_updates_keep_each_others_upstreams():
+    bridge = _SharedBridge(['gpustack'])
+
+    await asyncio.gather(
+        *[
+            gateway_utils.ensure_mcp_bridge(
+                client=bridge,
+                namespace='gateway',
+                mcp_bridge_name='default',
+                desired_registries=[_reg(f'model-{model_id}-0')],
+                to_delete_prefix=f'model-{model_id}-',
+            )
+            for model_id in range(1, 6)
+        ]
+    )
+
+    assert bridge.names == ['gpustack'] + [f'model-{i}-0' for i in range(1, 6)]
+
+
+@pytest.mark.asyncio
+async def test_startup_cleanup_keeps_the_waiting_entries_of_existing_models(
+    monkeypatch,
+):
+    bridge = _SharedBridge(
+        ['gpustack', 'model-1-0', 'model-1-9', 'model-2-0', 'model-12-0']
+    )
+    monkeypatch.setattr(gateway_utils.k8s_client, 'ApiClient', MagicMock())
+    monkeypatch.setattr(gateway_utils, 'NetworkingHigressIoV1Api', lambda _: bridge)
+
+    await gateway_utils.cleanup_mcpbridge_registry(
+        [], [], [], 'gateway', k8s_client.Configuration(), model_ids=[1, 12]
+    )
+
+    assert bridge.names == ['gpustack', 'model-1-0', 'model-12-0']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rules", [[], None])
+async def test_a_plugin_without_route_rules_is_not_rewritten_unchanged(rules):
+    """The gateway stores no ``matchRules`` for an empty list, so a spec
+    rendered with none must still compare equal to the one read back."""
+    from gpustack.gateway.client.extensions_higress_io_v1_api import WasmPluginSpec
+    from gpustack.gateway.labels_annotations import managed_labels
+    from gpustack.gateway.utils import ensure_wasm_plugin
+
+    stored = {"defaultConfig": {"a": 1}, "url": "oci://plugin:1"}
+    api = MagicMock()
+    api.get_wasmplugin = AsyncMock(
+        return_value={
+            "metadata": {"name": "gpustack-rate-limit", "labels": dict(managed_labels)},
+            "spec": stored,
+        }
+    )
+    api.edit_wasmplugin = AsyncMock()
+
+    def rendered(current):
+        return WasmPluginSpec.model_validate({**stored, "matchRules": rules})
+
+    await ensure_wasm_plugin(
+        api=api, name="gpustack-rate-limit", namespace="ns", spec_diff=rendered
+    )
+    api.edit_wasmplugin.assert_not_awaited()
+
+    def changed(current):
+        return WasmPluginSpec.model_validate(
+            {**stored, "matchRules": [{"ingress": ["r"], "config": {}}]}
+        )
+
+    await ensure_wasm_plugin(
+        api=api, name="gpustack-rate-limit", namespace="ns", spec_diff=changed
+    )
+    api.edit_wasmplugin.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_an_ingress_gains_the_upstreams_its_route_is_about_to_name():
+    from kubernetes_asyncio import client as k8s_client
+    from kubernetes_asyncio.client import ApiException
+    from gpustack.gateway.utils import add_model_ingress_destinations
+
+    def ingress():
+        return k8s_client.V1Ingress(
+            metadata=k8s_client.V1ObjectMeta(
+                name="ai-route-route-7.internal",
+                annotations={
+                    "higress.io/destination": "100% model-1-1.static:80",
+                    "higress.io/rewrite-target": "/$1",
+                },
+            )
+        )
+
+    api = MagicMock()
+    api.read_namespaced_ingress = AsyncMock(return_value=ingress())
+    api.replace_namespaced_ingress = AsyncMock()
+    two = [
+        (
+            50,
+            "m",
+            McpBridgeRegistry(name=n, domain="10.0.0.1:1", port=80, type="static"),
+        )
+        for n in ("model-1-2", "model-1-3")
+    ]
+
+    assert await add_model_ingress_destinations("i", "ns", two, api)
+    body = api.replace_namespaced_ingress.await_args.kwargs["body"]
+    assert body.metadata.annotations["higress.io/destination"].splitlines() == [
+        "34% model-1-1.static:80",
+        "33% model-1-2.static:80",
+        "33% model-1-3.static:80",
+    ]
+    assert body.metadata.annotations["higress.io/rewrite-target"] == "/$1"
+
+    api.replace_namespaced_ingress.reset_mock()
+    api.read_namespaced_ingress = AsyncMock(return_value=body)
+    assert not await add_model_ingress_destinations("i", "ns", two[:1], api)
+    api.read_namespaced_ingress = AsyncMock(return_value=ingress())
+    assert not await add_model_ingress_destinations(
+        "i", "ns", two, api, only_if=AsyncMock(return_value=False)
+    )
+    api.read_namespaced_ingress = AsyncMock(side_effect=ApiException(status=404))
+    assert not await add_model_ingress_destinations("i", "ns", two, api)
+    api.replace_namespaced_ingress.assert_not_awaited()
+
+
+def _model_ingress(destination, retry_elsewhere):
+    return generate_model_ingress(
+        ingress_name="i",
+        namespace="ns",
+        route_name="r",
+        destinations=f"100% {destination}",
+        retry_elsewhere=retry_elsewhere,
+    )
+
+
+def _asks_another_server(ingress):
+    annotations = ingress.metadata.annotations
+    named = "higress.io/request-header-control-add" in annotations
+    assert named == ("retriable" in annotations["higress.io/proxy-next-upstream"])
+    return named
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "upstream, retry_elsewhere, written, asks",
+    [
+        ("model-7-5", False, True, False),
+        # The rule may name a backup that the ingress does not have.
+        ("model-7-0", False, True, False),
+        ("model-7-0", True, False, None),
+        ("model-8-0", True, True, True),
+    ],
+)
+async def test_a_route_stops_asking_other_servers_when_it_gains_an_engine(
+    upstream, retry_elsewhere, written, asks
+):
+    """In the same write, as an engine could have the request sent again."""
+    from gpustack.gateway.utils import add_model_ingress_destinations
+
+    api = MagicMock()
+    api.read_namespaced_ingress = AsyncMock(
+        return_value=_model_ingress("model-7-0.static:80", True)
+    )
+    api.replace_namespaced_ingress = AsyncMock()
+    registry = McpBridgeRegistry(
+        name=upstream, domain="10.0.0.1:1", port=80, type="static"
+    )
+
+    changed = await add_model_ingress_destinations(
+        "i", "ns", [(100, "m", registry)], api, retry_elsewhere=retry_elsewhere
+    )
+
+    assert changed is written
+    assert api.replace_namespaced_ingress.await_count == int(written)
+    if written:
+        body = api.replace_namespaced_ingress.await_args.kwargs["body"]
+        assert _asks_another_server(body) is asks
+        named = body.metadata.annotations["higress.io/destination"]
+        assert f"{upstream}.static:80" in named
+
+
+@pytest.mark.asyncio
+async def test_a_route_that_is_about_to_wait_does_not_ask_other_servers_yet():
+    """It still names the engine that is about to go."""
+    from gpustack.gateway.utils import add_model_ingress_destinations
+
+    api = MagicMock()
+    api.read_namespaced_ingress = AsyncMock(
+        return_value=_model_ingress("model-7-5.static:80", False)
+    )
+    api.replace_namespaced_ingress = AsyncMock()
+    entry = McpBridgeRegistry(
+        name="model-7-0", domain="10.0.0.1:1", port=80, type="static"
+    )
+    assert await add_model_ingress_destinations(
+        "i", "ns", [(100, "m", entry)], api, retry_elsewhere=True
+    )
+    body = api.replace_namespaced_ingress.await_args.kwargs["body"]
+    assert not _asks_another_server(body)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_elsewhere", [False, True])
+async def test_the_retry_changes_together_with_the_destinations(retry_elsewhere):
+    was, now = ("model-7-5", "model-7-0")
+    if not retry_elsewhere:
+        was, now = now, was
+    api = MagicMock()
+    api.read_namespaced_ingress = AsyncMock(
+        return_value=_model_ingress(f"{was}.static:80", not retry_elsewhere)
+    )
+    api.replace_namespaced_ingress = AsyncMock()
+    registry = McpBridgeRegistry(name=now, domain="10.0.0.1:1", port=80, type="static")
+    with patch(
+        "gpustack.gateway.utils.mirror_from_anchor_ingress",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                hostname=None, tls=None, tls_protocol_annotations={}
+            )
+        ),
+    ):
+        await gateway_utils.ensure_model_ingress(
+            ingress_name="i",
+            ingress_class_name="higress",
+            route_name="r",
+            namespace="ns",
+            destinations=[(100, "m", registry)],
+            event_type=EventType.UPDATED,
+            networking_api=api,
+            retry_elsewhere=retry_elsewhere,
+        )
+    api.replace_namespaced_ingress.assert_awaited_once()
+    body = api.replace_namespaced_ingress.await_args.kwargs["body"]
+    assert _asks_another_server(body) is retry_elsewhere
+    assert body.metadata.annotations["higress.io/destination"] == (
+        f"100% {now}.static:80"
+    )
+
+
+@pytest.mark.asyncio
+async def test_ensure_mcp_bridge_reads_once_before_writing():
+    """One read under the lock is enough for one write."""
+    from gpustack.gateway.utils import ensure_mcp_bridge
+
+    stored = {
+        "apiVersion": "networking.higress.io/v1",
+        "kind": "McpBridge",
+        "metadata": {"name": "default", "namespace": "ns"},
+        "spec": {"registries": []},
+    }
+    api = MagicMock(ingress_api=_Ingresses())
+    api.get_mcpbridge = AsyncMock(return_value=stored)
+    reads = []
+
+    async def edit_bridge(**_):
+        reads.append(api.get_mcpbridge.await_count)
+
+    api.edit_mcpbridge = AsyncMock(side_effect=edit_bridge)
+
+    reg = McpBridgeRegistry(
+        name="model-1-1", domain="10.0.0.1:8000", port=80, type="static"
+    )
+    await ensure_mcp_bridge(
+        client=api,
+        namespace="ns",
+        mcp_bridge_name="default",
+        desired_registries=[reg],
+    )
+
+    assert reads == [1]
+
+
+@pytest.mark.asyncio
+async def test_ensure_mcp_bridge_reads_after_the_writer_ahead_of_it():
+    """A writer that waits behind another one reads what that one wrote."""
+    import asyncio
+    from gpustack.gateway.utils import ensure_mcp_bridge
+
+    stored = {
+        "apiVersion": "networking.higress.io/v1",
+        "kind": "McpBridge",
+        "metadata": {"name": "default", "namespace": "ns"},
+        "spec": {"registries": []},
+    }
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def get_bridge(namespace, name):
+        return copy.deepcopy(stored)
+
+    async def edit_bridge(name, namespace, body):
+        if len(body.spec.registries) == 1 and not first_entered.is_set():
+            first_entered.set()
+            await release_first.wait()
+        stored["spec"]["registries"] = [
+            r.model_dump(exclude_none=True) for r in body.spec.registries
+        ]
+
+    api = MagicMock(ingress_api=_Ingresses())
+    api.get_mcpbridge = AsyncMock(side_effect=get_bridge)
+    api.edit_mcpbridge = AsyncMock(side_effect=edit_bridge)
+
+    reg1 = McpBridgeRegistry(
+        name="model-1-1", domain="10.0.0.1:8000", port=80, type="static"
+    )
+    reg2 = McpBridgeRegistry(
+        name="model-2-1", domain="10.0.0.2:8000", port=80, type="static"
+    )
+
+    t1 = asyncio.create_task(
+        ensure_mcp_bridge(api, "ns", "default", desired_registries=[reg1])
+    )
+    await first_entered.wait()
+    t2 = asyncio.create_task(
+        ensure_mcp_bridge(api, "ns", "default", desired_registries=[reg2])
+    )
+    await asyncio.sleep(0.05)
+    release_first.set()
+    await asyncio.gather(t1, t2)
+
+    names = sorted(r["name"] for r in stored["spec"]["registries"])
+    assert names == ["model-1-1", "model-2-1"]
+    assert api.get_mcpbridge.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "labels, deleted",
+    [({**managed_labels, "a": "b"}, True), ({"a": "b"}, False), (None, False)],
+)
+async def test_only_a_fallback_filter_of_gpustack_is_deleted(labels, deleted):
+    """By its exact name, which may be a prefix of another route's."""
+    name = "ai-route-route-9.internal"
+    api = MagicMock()
+    api.get_envoyfilter = AsyncMock(
+        return_value={"metadata": {"name": name, "labels": labels}, "spec": {}}
+    )
+    api.delete_envoyfilter = AsyncMock()
+    api.list_envoyfilters = AsyncMock()
+
+    await ensure_fallback_filter(EventType.DELETED, name, "ns", api)
+
+    calls = [call(name=name, namespace="ns")] if deleted else []
+    assert api.delete_envoyfilter.await_args_list == calls
+    api.list_envoyfilters.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gone_at", ["get_envoyfilter", "delete_envoyfilter"])
+async def test_a_fallback_filter_that_is_gone_is_no_error(gone_at):
+    api = MagicMock()
+    api.get_envoyfilter = AsyncMock(
+        return_value={"metadata": {"labels": {**managed_labels}}, "spec": {}}
+    )
+    api.delete_envoyfilter = AsyncMock()
+    getattr(api, gone_at).side_effect = ApiException(status=404)
+
+    await ensure_fallback_filter(EventType.DELETED, "i", "ns", api)
+
+
+class _SharedPlugin:
+    """A WasmPlugin behind the API server of the embedded gateway.
+
+    A write of an old revision is refused, but writes that arrive in the same
+    moment all pass, get the same new revision, and the last one stays.
+    """
+
+    def __init__(self):
+        self.body = {
+            "metadata": {
+                "name": "gpustack-ai-proxy",
+                "labels": dict(managed_labels),
+                "resourceVersion": "1",
+            },
+            "spec": {"defaultConfig": {"providers": []}},
+        }
+        self.overwrite_next = None
+
+    async def get_wasmplugin(self, namespace, name):
+        await asyncio.sleep(0)
+        return copy.deepcopy(self.body)
+
+    async def edit_wasmplugin(self, namespace, name, body):
+        body = body.model_dump(by_alias=True, exclude_none=True)
+        revision = int(body["metadata"]["resourceVersion"])
+        if revision != int(self.body["metadata"]["resourceVersion"]):
+            raise ApiException(status=409)
+        await asyncio.sleep(0)
+        body["metadata"]["resourceVersion"] = str(revision + 1)
+        self.body = body
+        answer = copy.deepcopy(body)
+        if self.overwrite_next is not None:
+            self.body["spec"]["defaultConfig"]["providers"] = self.overwrite_next
+            self.overwrite_next = None
+        return answer
+
+    @property
+    def providers(self):
+        return self.body["spec"]["defaultConfig"]["providers"]
+
+
+def _add_provider(api, provider):
+    def spec_diff(spec):
+        if provider not in spec.defaultConfig["providers"]:
+            spec.defaultConfig["providers"].append(provider)
+        return spec
+
+    return gateway_utils.ensure_wasm_plugin(
+        api=api, name="gpustack-ai-proxy", namespace="gateway", spec_diff=spec_diff
+    )
+
+
+@pytest.fixture
+def no_retry_wait(monkeypatch):
+    monkeypatch.setattr(
+        gateway_utils.ensure_wasm_plugin.retry, "sleep", AsyncMock(return_value=None)
+    )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_plugin_updates_keep_each_others_entries(no_retry_wait):
+    api = _SharedPlugin()
+
+    await asyncio.gather(*(_add_provider(api, f"model-{i}") for i in range(8)))
+
+    assert sorted(api.providers) == [f"model-{i}" for i in range(8)]
+
+
+@pytest.mark.asyncio
+async def test_a_write_that_another_process_replaced_is_repeated(no_retry_wait):
+    api = _SharedPlugin()
+    api.overwrite_next = ["of-another-server"]
+
+    await _add_provider(api, "model-1")
+
+    assert api.providers == ["of-another-server", "model-1"]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_write_starts_over_from_what_is_stored(no_retry_wait):
+    api = _SharedPlugin()
+    edit = api.edit_wasmplugin
+
+    async def edit_after_another_server(namespace, name, body):
+        if api.body["metadata"]["resourceVersion"] == "1":
+            api.body["metadata"]["resourceVersion"] = "2"
+            api.providers.append("of-another-server")
+        return await edit(namespace, name, body)
+
+    api.edit_wasmplugin = edit_after_another_server
+
+    await _add_provider(api, "model-1")
+
+    assert api.providers == ["of-another-server", "model-1"]
+
+
+def _entry(address, name="model-1-0", type="static"):
+    return McpBridgeRegistry(
+        name=name, domain=address, port=80, protocol="http", type=type
+    )
+
+
+def _write(bridge, *registries, prefix="model-1-"):
+    return gateway_utils.ensure_mcp_bridge(
+        client=bridge,
+        namespace="gateway",
+        mcp_bridge_name="default",
+        desired_registries=list(registries),
+        to_delete_prefix=prefix,
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_upstream_is_in_use_before_it_is_written_and_until_it_is_gone():
+    """The gateway drops a new address, and the end, of an upstream no route names."""
+    bridge = _SharedBridge(["gpustack", "model-1-7"])
+
+    await _write(bridge, _entry("10.0.0.1:30080"))
+
+    assert bridge.names == ["gpustack", "model-1-0"]
+    assert bridge.named_at_write == [
+        {"gpustack.dns:80", "model-1-7.dns:80", "model-1-0.static:80"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_upstreams_written_by_an_older_version_are_put_in_use():
+    bridge = _SharedBridge(["gpustack", "model-1-0"])
+    registry = McpBridgeRegistry.model_validate(bridge.body["spec"]["registries"][1])
+
+    await _write(bridge, registry)
+
+    assert bridge.named_at_write == []
+    assert set(bridge.ingress_api.shares) == {
+        "gpustack.dns:80",
+        "model-1-0.dns:80",
+    }
+
+
+@pytest.mark.asyncio
+async def test_no_request_can_take_the_route_that_names_all_upstreams():
+    bridge = _SharedBridge(["cluster-gateway", "gpustack", "provider-3"])
+
+    await _write(bridge, _entry("gpustack-activator.ns.svc", type="dns"))
+
+    assert bridge.ingress_api.shares == {
+        "gpustack.dns:80": "100%",
+        "cluster-gateway.dns:80": "0%",
+        "model-1-0.dns:80": "0%",
+        "provider-3.dns:80": "0%",
+    }
+    ingress = bridge.ingress_api.stored[gateway_utils.upstreams_ingress_name]
+    condition = ingress.metadata.annotations[
+        "higress.io/regex-match-header-x-gpustack-upstreams"
+    ]
+    for value in ("", "a", "$", "$a", "\n", "\na", "a\na"):
+        assert re.fullmatch(condition, value) is None
+    assert not ingress.metadata.name.startswith(
+        (gateway_utils.model_route_ingress_prefix, gateway_utils.model_ingress_prefix)
+    )
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_written_while_all_upstreams_are_named():
+    bridge = _SharedBridge(["gpustack"])
+    await _write(bridge, _entry("10.0.0.1:30080"))
+    ingress = bridge.ingress_api.stored[gateway_utils.upstreams_ingress_name]
+    revision = ingress.metadata.resource_version
+
+    await _write(bridge, _entry("10.0.0.1:10165"))
+    await _write(bridge, _entry("10.0.0.1:10165"))
+
+    ingress = bridge.ingress_api.stored[gateway_utils.upstreams_ingress_name]
+    assert ingress.metadata.resource_version == revision
+    assert len(bridge.named_at_write) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_refused_write_of_the_names_is_repeated_at_once():
+    bridge = _SharedBridge(["gpustack"])
+    await _write(bridge, _entry("10.0.0.1:30080"))
+    ingresses = bridge.ingress_api
+    ingresses.before_write = lambda: ingresses.add_name("model-2-0.static:80")
+
+    await _write(bridge, _entry("10.0.0.3:80", name="model-3-0"), prefix="model-3-")
+
+    assert {"model-1-0.static:80", "model-2-0.static:80", "model-3-0.static:80"} <= set(
+        ingresses.shares
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_writer_that_waited_for_its_turn_keeps_the_names_of_the_others():
+    """What it wants is there by then, and what it read before is out of date."""
+    bridge = _SharedBridge(["gpustack", "model-1-7"])
+
+    await asyncio.gather(
+        _write(bridge, _entry("10.0.0.1:30080")),
+        _write(bridge, _entry("10.0.0.2:30080", name="model-2-0"), prefix="model-2-"),
+        _write(bridge, _entry("10.0.0.1:30080")),
+    )
+
+    assert bridge.names == ["gpustack", "model-1-0", "model-2-0"]
+    assert {"model-1-0.static:80", "model-2-0.static:80"} <= set(
+        bridge.ingress_api.shares
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 403])
+async def test_upstreams_are_written_without_the_permission_for_the_route(
+    monkeypatch, caplog, status
+):
+    monkeypatch.setattr(gateway_utils, "_refused_upstreams", set())
+    bridge = _SharedBridge(["gpustack"])
+    write = bridge.edit_mcpbridge = AsyncMock()
+    bridge.ingress_api = MagicMock(
+        read_namespaced_ingress=AsyncMock(side_effect=ApiException(status=status))
+    )
+
+    await _write(bridge, _entry("10.0.0.1:30080"))
+    await _write(bridge, _entry("10.0.0.1:10165"))
+
+    await _tidy(bridge)
+    assert write.await_count == 2
+    assert caplog.text.count("No permission for ingress gpustack-upstreams") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 500, 503])
+async def test_an_upstream_waits_for_its_name_if_the_gateway_has_trouble(
+    monkeypatch, status
+):
+    monkeypatch.setattr(
+        gateway_utils.ensure_mcp_bridge.retry, "sleep", AsyncMock(return_value=None)
+    )
+    bridge = _SharedBridge(["gpustack"])
+    read, failures = bridge.ingress_api.read_namespaced_ingress, [status] * 2
+
+    async def read_later(**arguments):
+        if failures:
+            raise ApiException(status=failures.pop())
+        return await read(**arguments)
+
+    bridge.ingress_api.read_namespaced_ingress = read_later
+    await _write(bridge, _entry("10.0.0.1:30080"))
+
+    assert "model-1-0.static:80" in bridge.named_at_write[0]
+    assert len(bridge.named_at_write) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gateway_starts_too", [True, False])
+async def test_a_start_leads_waiting_entries_to_the_server_if_the_gateway_starts_too(
+    monkeypatch, gateway_starts_too
+):
+    """Nothing answers at the address of an activator that ended with the last start."""
+    bridge = _SharedBridge(["gpustack"])
+    await _write(bridge, _entry("127.0.0.1:10165"))
+    monkeypatch.setattr(gateway_utils.k8s_client, "ApiClient", MagicMock())
+    monkeypatch.setattr(gateway_utils, "NetworkingHigressIoV1Api", lambda _: bridge)
+    server = _entry("127.0.0.1:30080", name="gpustack")
+
+    await gateway_utils.cleanup_mcpbridge_registry(
+        [],
+        [],
+        [],
+        "gateway",
+        k8s_client.Configuration(),
+        model_ids=[1, 2],
+        entry_upstream=server if gateway_starts_too else None,
+    )
+
+    assert bridge.names == ["gpustack", "model-1-0"]
+    assert bridge.body["spec"]["registries"][1]["domain"] == (
+        "127.0.0.1:30080" if gateway_starts_too else "127.0.0.1:10165"
+    )
+
+
+def _permanent_route(bridge):
+    return bridge.ingress_api.stored[gateway_utils.upstreams_ingress_name]
+
+
+def _tidy(bridge, unused=frozenset()):
+    return gateway_utils.tidy_upstream_names(bridge, "gateway", set(unused))
+
+
+@pytest.mark.asyncio
+async def test_names_without_an_upstream_go_after_two_looks_in_a_row():
+    bridge = _SharedBridge(["gpustack", "model-1-7"])
+    await _write(bridge, _entry("10.0.0.1:30080"))
+    everything = {"gpustack.dns:80", "model-1-0.static:80", "model-1-7.dns:80"}
+    assert set(bridge.ingress_api.shares) == everything
+
+    unused = await _tidy(bridge)
+    assert unused == {"model-1-7.dns:80"}
+    assert set(bridge.ingress_api.shares) == everything
+
+    await _tidy(bridge, unused)
+    assert set(bridge.ingress_api.shares) == everything - {"model-1-7.dns:80"}
+
+
+@pytest.mark.asyncio
+async def test_an_upstream_that_came_back_has_two_looks_again():
+    bridge = _SharedBridge(["gpustack", "model-1-7"])
+    await _write(bridge, _entry("10.0.0.1:30080"))
+    unused = await _tidy(bridge)
+
+    await _write(bridge, _reg("model-1-7"))
+    unused = await _tidy(bridge, unused)
+    assert "model-1-7.dns:80" not in unused
+
+    await _write(bridge)
+    await _tidy(bridge, unused)
+    assert "model-1-7.dns:80" in bridge.ingress_api.shares
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_written", [True, False])
+async def test_the_name_of_a_server_that_died_goes(is_written):
+    """It ended before or after it wrote the bridge, and nobody else knows of it."""
+    bridge = _SharedBridge(["gpustack", "model-1-7"])
+    write = bridge.edit_mcpbridge
+
+    async def write_and_die(namespace, name, body):
+        if is_written:
+            await write(namespace, name, body)
+        raise asyncio.CancelledError
+
+    bridge.edit_mcpbridge = write_and_die
+    with pytest.raises(asyncio.CancelledError):
+        await _write(bridge, _entry("10.0.0.1:30080"))
+    assert len(bridge.ingress_api.shares) == 3
+
+    await _tidy(bridge, await _tidy(bridge))
+
+    of_the_model = "model-1-0.static:80" if is_written else "model-1-7.dns:80"
+    assert set(bridge.ingress_api.shares) == {"gpustack.dns:80", of_the_model}
+
+
+@pytest.mark.asyncio
+async def test_an_upstream_removed_twice_by_two_servers_leaves_no_name():
+    """One adds it again while the other has not finished removing it."""
+    bridge = _SharedBridge(["gpustack", "model-1-7"])
+    write = bridge.edit_mcpbridge
+
+    async def write_and_meet_another_server(namespace, name, body):
+        await write(namespace, name, body)
+        bridge.edit_mcpbridge = write
+        bridge.body["spec"]["registries"].append(
+            _reg("model-1-7").model_dump(exclude_none=True)
+        )
+
+    bridge.edit_mcpbridge = write_and_meet_another_server
+    await _write(bridge)
+    assert bridge.names == ["gpustack", "model-1-7"]
+    await _write(bridge)
+
+    await _tidy(bridge, await _tidy(bridge))
+
+    assert set(bridge.ingress_api.shares) == {"gpustack.dns:80"}
+
+
+@pytest.mark.asyncio
+async def test_a_removal_is_decided_anew_after_a_conflict():
+    """The other writer may just have added one of the names."""
+    bridge = _SharedBridge(["gpustack", "model-1-7", "model-1-8"])
+    await _write(bridge)
+    unused = await _tidy(bridge)
+
+    def add_again():
+        bridge.body["spec"]["registries"].append(
+            _reg("model-1-7").model_dump(exclude_none=True)
+        )
+        bridge.ingress_api.add_name("model-2-0.static:80")
+
+    bridge.ingress_api.before_write = add_again
+    unused = await _tidy(bridge, unused)
+
+    assert unused == {"model-1-8.dns:80", "model-2-0.static:80"}
+    assert set(bridge.ingress_api.shares) == {
+        "gpustack.dns:80",
+        "model-1-7.dns:80",
+        "model-2-0.static:80",
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_upstream_that_comes_back_during_the_removal_keeps_its_name():
+    """Its writer found the name in place both times, so there is no conflict."""
+    bridge = _SharedBridge(["gpustack", "model-1-7"])
+    await _write(bridge)
+    unused = await _tidy(bridge)
+    bridge.ingress_api.before_write = lambda: bridge.body["spec"]["registries"].append(
+        _reg("model-1-7").model_dump(exclude_none=True)
+    )
+
+    await _tidy(bridge, unused)
+
+    assert "model-1-7.dns:80" in bridge.ingress_api.shares
+
+
+@pytest.mark.asyncio
+async def test_a_writer_looks_for_the_name_again_after_writing_the_bridge():
+    bridge = _SharedBridge(["gpustack"])
+    write = bridge.edit_mcpbridge
+
+    async def lose_the_name_and_write(namespace, name, body):
+        ingress = gateway_utils._upstreams_ingress(namespace, {"gpustack.dns:80"})
+        ingress.metadata.resource_version = "7"
+        bridge.ingress_api.stored[ingress.metadata.name] = ingress
+        await write(namespace, name, body)
+
+    bridge.edit_mcpbridge = lose_the_name_and_write
+    await _write(bridge, _entry("10.0.0.1:30080"))
+
+    assert "model-1-0.static:80" in bridge.ingress_api.shares
+
+
+@pytest.mark.asyncio
+async def test_a_look_names_every_upstream_of_the_bridge():
+    bridge = _SharedBridge(["gpustack", "model-1-7"])
+
+    await _tidy(bridge)
+
+    assert set(bridge.ingress_api.shares) == {"gpustack.dns:80", "model-1-7.dns:80"}
+
+
+@pytest.mark.asyncio
+async def test_the_stand_in_for_the_server_goes_once_the_server_is_there():
+    bridge = _SharedBridge([])
+    await _write(bridge, _entry("10.0.0.1:30080"))
+    assert bridge.ingress_api.shares["gpustack.static:80"] == "100%"
+
+    await _write(bridge, _reg("gpustack"), prefix=None)
+    await _tidy(bridge, await _tidy(bridge))
+
+    assert bridge.ingress_api.shares == {
+        "gpustack.dns:80": "100%",
+        "model-1-0.static:80": "0%",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_leader_knows_nothing_from_before_its_start_or_a_failed_look(
+    monkeypatch,
+):
+    """No name may go on one look: what an earlier leader saw is too old."""
+    looks, results = [], [{"a"}, {"a", "b"}, ApiException(status=500), {"b"}]
+
+    async def look(client, namespace, unused):
+        looks.append(unused)
+        result = results[(len(looks) - 1) % len(results)]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def run(rounds):
+        end = asyncio.CancelledError
+        monkeypatch.setattr(
+            gateway_utils.asyncio,
+            "sleep",
+            AsyncMock(side_effect=[None] * rounds + [end]),
+        )
+        with pytest.raises(end):
+            await gateway_utils.keep_upstream_names_tidy(MagicMock())
+
+    monkeypatch.setattr(gateway_utils, "tidy_upstream_names", look)
+    monkeypatch.setattr(gateway, "get_async_k8s_config", lambda cfg: None)
+
+    await run(4)
+    assert looks == [set(), {"a"}, {"a", "b"}, set()]
+    await run(1)
+    assert looks[4:] == [set()]
+
+
+@pytest.mark.asyncio
+async def test_the_permanent_route_is_where_the_server_has_its_routes(monkeypatch):
+    """The Server may not write ingresses next to a gateway in another namespace."""
+    cfg = SimpleNamespace(get_namespace=lambda: "own", gateway_ingress_class="higress")
+    monkeypatch.setattr(gateway_utils, "get_global_config", lambda: cfg)
+    bridge = _SharedBridge(["gpustack"])
+    ingresses, seen = bridge.ingress_api, set()
+    for method in ("read_namespaced_ingress", "create_namespaced_ingress"):
+        call = getattr(ingresses, method)
+
+        def record(call=call, **arguments):
+            seen.add(arguments["namespace"])
+            return call(**arguments)
+
+        setattr(ingresses, method, record)
+
+    await _write(bridge, _entry("10.0.0.1:30080"))
+
+    assert seen == {"own"}
+    # Higress drops one of two routes that are the same.
+    path = _permanent_route(bridge).spec.rules[0].http.paths[0].path
+    assert path == "/gpustack-upstreams/own"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redis_url", [None, "redis://10.0.0.9:6379"])
+async def test_a_start_writes_the_server_and_only_a_redis_that_is_configured(
+    monkeypatch, redis_url
+):
+    bridge = _SharedBridge(["cluster-gateway", "gpustack", REDIS_REGISTRY_NAME])
+    monkeypatch.setattr(gateway.gw_client, "NetworkingHigressIoV1Api", lambda _: bridge)
+    server = _entry("10.0.0.1:30080", name="gpustack")
+    monkeypatch.setattr(gateway, "get_gpustack_higress_registry", lambda cfg: server)
+    cfg = SimpleNamespace(
+        gateway_namespace="gateway",
+        redis_url=redis_url,
+        usage_ingest_enabled=lambda: False,
+    )
+
+    await gateway.ensure_mcp_resources(cfg, MagicMock())
+
+    redis = [REDIS_REGISTRY_NAME] if redis_url else []
+    assert bridge.names == ["cluster-gateway", "gpustack", *redis]
+    assert "gpustack.static:80" in bridge.ingress_api.shares
+
+
+@pytest.mark.asyncio
+async def test_a_bridge_without_content_is_filled():
+    bridge = _SharedBridge([])
+    bridge.body["spec"] = None
+
+    await _write(bridge, _entry("10.0.0.1:30080"))
+
+    assert bridge.names == ["model-1-0"]
 
 
 # --- provider entry modelMapping ------------------------------------------

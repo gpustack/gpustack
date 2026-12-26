@@ -1,3 +1,4 @@
+import asyncio
 from typing import List, Optional, Dict, Any
 from pydantic import BaseModel, Field
 from kubernetes_asyncio import client
@@ -64,33 +65,35 @@ class ExtensionsHigressIoV1Api:
         self, namespace: str, name: str, body: WasmPlugin
     ) -> Dict[str, Any]:
         """Edit (replace) a WasmPlugin resource."""
+        payload = (
+            await asyncio.to_thread(body.model_dump, by_alias=True, exclude_none=True)
+            if isinstance(body, WasmPlugin)
+            else body
+        )
         return await self.custom_api.replace_namespaced_custom_object(
             GROUP,
             VERSION,
             namespace,
             PLURAL,
             name,
-            (
-                body.model_dump(by_alias=True, exclude_none=True)
-                if isinstance(body, WasmPlugin)
-                else body
-            ),
+            payload,
         )
 
     async def create_wasmplugin(
         self, namespace: str, body: WasmPlugin
     ) -> Dict[str, Any]:
         """Create a WasmPlugin resource in the given namespace."""
+        payload = (
+            await asyncio.to_thread(body.model_dump, by_alias=True, exclude_none=True)
+            if isinstance(body, WasmPlugin)
+            else body
+        )
         return await self.custom_api.create_namespaced_custom_object(
             GROUP,
             VERSION,
             namespace,
             PLURAL,
-            (
-                body.model_dump(by_alias=True, exclude_none=True)
-                if isinstance(body, WasmPlugin)
-                else body
-            ),
+            payload,
         )
 
     async def get_wasmplugin(self, namespace: str, name: str) -> Dict[str, Any]:

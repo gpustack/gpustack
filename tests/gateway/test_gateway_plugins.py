@@ -38,6 +38,7 @@ from gpustack.gateway import (
     transformer_plugin,
 )
 from gpustack.gateway.ext_auth import ext_auth_override
+from gpustack.routes.plugins.lb.gateway import LB_FINISHER_PHASE, LB_FINISHER_PRIORITY
 from gpustack.gateway.utils import (
     async_video_regexes,
     fallback_ingress_name,
@@ -801,6 +802,18 @@ class TestGenericProxyRouterVideo:
         assert result.defaultConfig["videoIdRewriteOnRouteNamePrefix"] == [
             model_route_ingress_prefix
         ]
+
+
+def test_a_refusal_for_a_path_or_a_key_ends_before_requests_are_counted():
+    # gpustack-lb counts what it refuses as load of the deployment. Requests
+    # that more replicas would not have served must not get that far.
+    cfg = make_cfg("http://127.0.0.1:30080")
+    cfg.gateway_server_address = "127.0.0.1:30080"
+    cfg.service_discovery_name = "server"
+    for plugin in (generic_proxy_router_plugin, ext_auth_plugin):
+        spec = plugin(cfg=cfg)[1]
+        assert spec.phase == LB_FINISHER_PHASE
+        assert spec.priority > LB_FINISHER_PRIORITY
 
 
 class TestGenericProxyRouterOverride:

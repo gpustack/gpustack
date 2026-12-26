@@ -68,6 +68,7 @@ from gpustack.utils.context_length import (
 from gpustack.utils.unit import byte_to_gib
 from gpustack.validation.pd.roles import validate_managed_pd_topology
 from gpustack.utils.vllm_topology import (
+    DEFAULT_GPU_MEMORY_UTILIZATION,
     validate_multinode_topology,
     vllm_lb_mode,
     managed_lb_parallelism,
@@ -210,7 +211,7 @@ class VLLMResourceFitSelector(ScheduleCandidatesSelector):
         return None, None
 
     def _set_gpu_memory_utilization(self):
-        self._gpu_memory_utilization = 0.9
+        self._gpu_memory_utilization = DEFAULT_GPU_MEMORY_UTILIZATION
         model = self._model
         if self._disable_gpu_memory_utilization():
             # gpu memory utilization is not used for non-LLM models

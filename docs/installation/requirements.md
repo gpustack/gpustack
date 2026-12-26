@@ -28,6 +28,7 @@ Alternatively, you can use an external database by setting the `--database-url` 
 
     - openGauss is PostgreSQL-compatible and OceanBase is MySQL-compatible, so they use the `postgresql://` and `mysql://` URL schemes respectively.
     - For openGauss, the default `sha256`-only password format (`password_encryption_type = 2`) is not supported. Before creating or updating the database role, configure `password_encryption_type = 1` (recommended) or `0` via `gs_guc reload` (for example, `gs_guc reload -D <data_dir> -c "password_encryption_type = 1"`, or `-N all -I all` for a cluster; in-session `SET` is not supported), then create the role or reset an existing role's password with `ALTER USER`.
+    - For OceanBase on Kubernetes (Helm), initial migrations on an empty database can exceed the default 300-second server `startupProbe` window. Set `--set server.startupProbe.failureThreshold=90` (15 minutes) during the first install.
 
 See [Using an External Database](installation.md#using-an-external-database) for configuration examples.
 
@@ -123,6 +124,10 @@ sudo docker info 2>/dev/null | grep -q "ascend" \
     && echo "Ascend Container Toolkit OK" \
     || (echo "Ascend Container Toolkit not configured"; exit 1)
 ```
+
+!!! note "Start the worker with the Ascend runtime"
+
+    When using Docker, start the worker with `--runtime ascend`, as in the command shown by `Add Worker`. The inference containers inherit the runtime of the worker, and it is the runtime that gives them host tools such as `npu-smi`. MindIE does not start without `npu-smi`.
 
 #### Supported Devices
 

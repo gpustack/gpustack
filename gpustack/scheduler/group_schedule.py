@@ -33,6 +33,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
 from gpustack.utils.inference_backend import ScopedBackendFamilies
+from gpustack.policies.base import Allocated
 from gpustack.policies.resource_view import ResourceView
 from gpustack.server.cache_service_resources import cache_resource_reservations
 from gpustack.config.config import Config
@@ -157,8 +158,11 @@ async def schedule_group(
     *,
     backend_families: Optional[Mapping[str, str]] = None,
     families_by_owner: Optional[ScopedBackendFamilies] = None,
+    withheld: Optional[Mapping[int, Allocated]] = None,
 ) -> Tuple[Optional[Dict[int, object]], List[str]]:
     """Solve the whole group, and return one candidate per member row.
+
+    ``withheld`` counts as occupied on top of what is actually claimed.
 
     Returns `(by_instance_id, messages)`. A `None` mapping means the group
     cannot be placed — all-or-nothing, so the caller must not place a
@@ -225,6 +229,8 @@ async def schedule_group(
     resource_view = ResourceView(
         model_instances, cache_resource_reservations(cache_instances)
     )
+    if withheld:
+        resource_view = resource_view.with_reservations(withheld)
     port_snapshots = (
         await worker_port_snapshots(in_cluster) if model.disaggregation else None
     )

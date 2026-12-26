@@ -35,6 +35,7 @@ from gpustack_runtime.logging import setup_logging as setup_runtime_logging
 from gpustack_runtime.deployer.docker import DockerWorkloadPlan
 from gpustack_runtime.deployer import WorkloadPlan
 
+from gpustack.api.exceptions import NotFoundException
 from gpustack.client.generated_clientset import ClientSet
 from gpustack import envs
 from gpustack.config.config import Config, set_global_config
@@ -57,6 +58,7 @@ from gpustack.schemas.models import (
     role_takes_no_accelerator,
     BackendEnum,
     BackendSourceEnum,
+    ComputedResourceClaim,
     Model,
     ModelConfigSnapshot,
     ModelInstance,
@@ -71,7 +73,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.cache_providers import CACHE_ENV_RUNTIME_VARIABLES
 from gpustack.schemas.workers import GPUDevicesStatus
-from gpustack.server.bus import Event
+from gpustack.server.bus import Event, EventType
 from gpustack.utils.command import (
     build_pypi_packages_install_script,
     flatten_to_argv,
@@ -113,7 +115,22 @@ from gpustack.utils.version import pick_runtime_version
 from gpustack.utils.inference_backend import backend_family_for_launch
 from gpustack.utils.runtime import transform_workload_plan
 from gpustack.validation.pd.effective import NIXL_DEVICE_ENV, suppressed_environment
+from gpustack.config.registration import read_worker_token
+from gpustack.utils.engine_sleep import (
+    SLEEP_CONTROL_DIR,
+    POOL_OBSTACLE_ACCELERATOR,
+    UNSUPPORTED_MULTI_GPU,
+    pool_sleep_obstacle,
+    sleep_enabled,
+    sleep_environment,
+    sleep_obstacle,
+    sleeps_in_pool,
+)
+from gpustack.worker.compile_cache import writable_by
+from gpustack.worker.engine_sleep import sleep_control_files, sleep_control_token
+from gpustack.worker.instance_watch import follow_model_instance
 from gpustack.worker.log_export import pod_log_labels
+from gpustack.worker.workload_cleaner import pool_replica_labels
 from gpustack.worker.pd_execution import read_model_for_instance
 from gpustack.worker.pd_injection import (
     PDInjection,
@@ -122,6 +139,11 @@ from gpustack.worker.pd_injection import (
 )
 
 logger = logging.getLogger(__name__)
+
+# On a Pod: the pool whose accelerators it may take, and the only ones it may take
+# of them. The operator keeps it waiting rather than give it another one.
+ACCELERATOR_POOL_ANNOTATION = "device.gpustack.ai/accelerator.pool"
+REQUIRED_ACCELERATOR_ANNOTATION = "device.gpustack.ai/accelerator.required-id"
 
 PD_CONFIGURATION_CHANGED_MESSAGE = (
     "Configuration changed; stop the deployment, wait for all instances to be "
@@ -162,6 +184,25 @@ def _parse_positive_shm_size_gib(raw: Optional[str]) -> Optional[float]:
 
 class ModelInstanceStateError(Exception):
     pass
+
+
+def _parse_runtime_id(env: Dict[str, str], variable: str) -> Optional[int]:
+    """The user or group ID a model's env asks its container to run as, if any."""
+    value = env.get(variable)
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        logger.warning(f"Invalid {variable} value: {value}, ignoring")
+        return None
+
+
+def _in_container() -> bool:
+    """Whether the worker itself runs in a container."""
+    return "KUBERNETES_SERVICE_HOST" in os.environ or any(
+        os.path.exists(marker) for marker in ("/.dockerenv", "/run/.containerenv")
+    )
 
 
 def _uses_builtin_nixl_device(model, instance) -> bool:
@@ -287,6 +328,12 @@ class InferenceServer(ABC):
 
     _runner_overrides: Optional[List[RunnerOverrideEntryPublic]] = None
     """The runner overrides this deploy resolved images against, fetched once."""
+
+    _compile_cache_dir: Optional[str] = None
+    """The persistent directory the engine keeps its compiled kernels in."""
+
+    _controls_sleep: bool = False
+    """Whether the container is started with its sleep control."""
 
     _model_spec = None
     """The model as the server holds it, before the role's overrides are
@@ -416,6 +463,13 @@ class InferenceServer(ABC):
             sys.exit(1)
 
     def _stop_when_starting(self, event: Event) -> bool:
+        if event.type == EventType.DELETED:
+            # Its data may be no more than the id.
+            logger.info(
+                "Model instance %s was deleted. Skipping provisioning.",
+                self._model_instance.name,
+            )
+            raise ModelInstanceStateError()
         data = event.data
         launch = self._model_instance
         router = getattr(launch, 'role', None) == RoleNameEnum.ROUTER.value
@@ -556,11 +610,20 @@ class InferenceServer(ABC):
         self._model = model
 
     def _until_model_instance_starting(self):
-        self._clientset.model_instances.watch(
-            callback=None,
-            stop_condition=self._stop_when_starting,
-            params={"id": self._model_instance.id},
-        )
+        """Wait until the Server says the replica may start."""
+        try:
+            follow_model_instance(
+                self._clientset,
+                self._model_instance.id,
+                self._model_instance.name,
+                self._stop_when_starting,
+            )
+        except NotFoundException:
+            logger.info(
+                "Model instance %s was deleted. Skipping provisioning.",
+                self._model_instance.name,
+            )
+            raise ModelInstanceStateError() from None
 
     def _update_model_instance(self, id: int, **kwargs):
         if requires_group_recovery(
@@ -1354,12 +1417,18 @@ class InferenceServer(ABC):
         Point a backend's cache-root variable at a persistent directory under
         gpustack's data dir so compiled kernel caches survive container restarts.
 
-        The inference container only sees that directory under a mirrored
-        deployment, where gpustack-runtime replicates the worker's data-dir mount
-        onto the container. Without it the backend writes into the container's own
-        filesystem and recompiles on every start.
+        A mirrored deployment shows the container that directory, because
+        gpustack-runtime replicates the worker's data-dir mount onto it.
+        Otherwise `_get_configured_mounts` has to mount it.
+
+        An engine that cannot write to its cache root does not start, so it is
+        left to its own default wherever the directory is not usable.
         """
         if variable in env:
+            return
+        if variable in os.environ:
+            # Set on the worker itself, for all of its engines.
+            env[variable] = os.environ[variable]
             return
         if not self._config or not self._config.cache_dir:
             return
@@ -1372,7 +1441,16 @@ class InferenceServer(ABC):
                 f"{variable} will not be set and caches will not be persisted."
             )
             return
+        uid = _parse_runtime_id(env, "GPUSTACK_MODEL_RUNTIME_UID")
+        gid = _parse_runtime_id(env, "GPUSTACK_MODEL_RUNTIME_GID")
+        if not writable_by(cache_dir, uid, gid):
+            logger.warning(
+                f"Cache dir {cache_dir} is not writable for the inference engine. "
+                f"{variable} will not be set and caches will not be persisted."
+            )
+            return
         env[variable] = cache_dir
+        self._compile_cache_dir = cache_dir
 
     def _set_distributed_env(self, env: Dict[str, str]):
         """
@@ -1617,6 +1695,14 @@ class InferenceServer(ABC):
             return self._get_accelerator_free_resources(resources)
         if getattr(self._model, "gpu_type_selector", None) is not None:
             return self._get_vgpu_configured_resources(resources)
+        if (claim := self._device_pool_claim()) is not None:
+            # The operator hands out the GPU that the annotations name. A sleeping
+            # replica keeps its Pod, so the next one needs a share of its own, also
+            # if that one cannot sleep.
+            base = self._get_vgpu_resource_base()
+            shared = claim.device_pool.shared or claim.pool_sleep
+            resources[f"{base}.shared" if shared else base] = "1"
+            return resources
         gpu_devices = self._get_selected_gpu_devices()
         if gpu_devices:
             gpu_type = gpu_devices[0].type
@@ -1856,6 +1942,14 @@ class InferenceServer(ABC):
                     ),
                 )
                 declared.add(model_dir)
+        if (
+            self._compile_cache_dir
+            and not runtime_envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT
+            and not _in_container()
+        ):
+            # A containerized worker cannot tell which host directory its cache
+            # dir is, and mounting one that does not exist fails the start.
+            mounts.append(ContainerMount(path=self._compile_cache_dir))
 
         # Recipe directories are required even when the worker's own mounts
         # are mirrored. Explicit mounts take precedence over mirrored mounts.
@@ -1872,6 +1966,67 @@ class InferenceServer(ABC):
                 )
                 declared.add(norm_path)
         return mounts
+
+    def _prepare_sleep_control(self, env: Dict[str, str]) -> bool:
+        """Let the engine go to sleep, where the deployment wants that.
+
+        Adds what the engine needs to ``env``. The engine's own management
+        endpoints stay closed: what `_get_sleep_control_files` mounts is the only
+        way in, and the engine does not start without its secret.
+
+        Returns:
+            Whether the engine is to be started so that it can sleep.
+        """
+        instance = self._model_instance
+        pooled = sleeps_in_pool(instance)
+        if not pooled and not sleep_enabled(self._model):
+            return False
+        devices = self._get_selected_gpu_devices()
+        servers = instance.distributed_servers
+        types = {device.type for device in devices or []}
+        obstacle = (
+            pool_sleep_obstacle(self._model, types)
+            if pooled
+            else sleep_obstacle(self._model)
+        ) or (
+            "distributed"
+            if get_model_instance_workloads(instance) is not None
+            or (servers and servers.subordinate_workers)
+            else (
+                None
+                if types and (pooled or types == {"cuda"})
+                else POOL_OBSTACLE_ACCELERATOR
+            )
+        )
+        if (pooled or get_backend(self._model) == BackendEnum.SGLANG) and len(
+            instance.gpu_indexes or []
+        ) > 1:
+            obstacle = obstacle or UNSUPPORTED_MULTI_GPU
+        token = sleep_control_token(
+            read_worker_token(self._config.data_dir),
+            instance.id,
+            instance.restart_count,
+        )
+        if obstacle or not token:
+            logger.warning(
+                "Model instance %s cannot sleep (%s)",
+                instance.name,
+                obstacle or "no worker token",
+            )
+            return False
+        env.update(sleep_environment(token, env))
+        self._controls_sleep = True
+        return True
+
+    def _get_sleep_control_files(self) -> List[ContainerFile]:
+        if not self._controls_sleep:
+            return []
+        return [
+            ContainerFile(
+                path=f"{SLEEP_CONTROL_DIR}/{path}", mode=0o444, content=content
+            )
+            for path, content in sleep_control_files(get_backend(self._model)).items()
+        ]
 
     def _get_configured_files(self) -> List[ContainerFile]:
         """Bind the PD role's host files read-only, including in mirrored deployments.
@@ -1937,25 +2092,8 @@ class InferenceServer(ABC):
         """
         config = ContainerEnvConfig()
 
-        # Read user ID
-        uid_str = env.get("GPUSTACK_MODEL_RUNTIME_UID")
-        if uid_str:
-            try:
-                config.user = int(uid_str)
-            except ValueError:
-                logger.warning(
-                    f"Invalid GPUSTACK_MODEL_RUNTIME_UID value: {uid_str}, ignoring"
-                )
-
-        # Read group ID
-        gid_str = env.get("GPUSTACK_MODEL_RUNTIME_GID")
-        if gid_str:
-            try:
-                config.group = int(gid_str)
-            except ValueError:
-                logger.warning(
-                    f"Invalid GPUSTACK_MODEL_RUNTIME_GID value: {gid_str}, ignoring"
-                )
+        config.user = _parse_runtime_id(env, "GPUSTACK_MODEL_RUNTIME_UID")
+        config.group = _parse_runtime_id(env, "GPUSTACK_MODEL_RUNTIME_GID")
 
         # Read shared memory size in GiB
         default_shm_gib = self._get_default_shm_size_bytes() / BYTES_TO_GIB
@@ -2973,11 +3111,35 @@ exec "$@"
                         str(index) for index in preferred
                     ),
                 }
+        claim = None if accelerator_free else self._device_pool_claim()
+        if claim is not None:
+            workload.instance_type = claim.device_pool.instance_type
+            workload.annotations = {
+                **(workload.annotations or {}),
+                ACCELERATOR_POOL_ANNOTATION: claim.device_pool.pool,
+                REQUIRED_ACCELERATOR_ANNOTATION: ",".join(
+                    uuid for _, uuid in sorted(claim.gpu_uuids.items())
+                ),
+            }
         if get_model_instance_workloads(self._model_instance) is None:
             labels = pod_log_labels(self._config, self._model_instance, self._worker.id)
+            labels.update(pool_replica_labels(self._model_instance, self._config))
             if labels:
                 workload.labels = {**(workload.labels or {}), **labels}
         return transform_workload_plan(self._config, workload, self._fallback_registry)
+
+    def _device_pool_claim(self) -> Optional[ComputedResourceClaim]:
+        """The claim of a replica whose GPU the operator hands out of a pool."""
+        instance = getattr(self, "_model_instance", None)
+        claim = getattr(instance, "computed_resource_claim", None)
+        if getattr(claim, "device_pool", None) is None:
+            return None
+        if not claim.gpu_uuids or not all(claim.gpu_uuids.values()):
+            raise RuntimeError(
+                "The GPU of a resource pool is not known by its UUID: refusing to "
+                "deploy without naming it."
+            )
+        return claim
 
     def _preferred_vgpu_indexes(self) -> Optional[List[int]]:
         """Return healthy GPU indexes of the instance's GPU type when any matching

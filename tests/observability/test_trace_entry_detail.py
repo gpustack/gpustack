@@ -76,6 +76,38 @@ async def test_platform_detail_uses_fallback_target_and_disconnect(status, code)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("served", [True, False])
+async def test_platform_detail_of_a_request_that_waited(served):
+    """The gateway sent it to the Server, which found the replica later."""
+    cluster = "outbound|80||model-1-0.static"
+    status = 200 if served else 503
+    ingress = _gateway(1, None, cluster, str(status))
+    dispatch = _gateway(2, 1, cluster, str(status), method=False)
+    held = _span(
+        "gpustack.server",
+        3,
+        2,
+        "POST cold start entry",
+        103,
+        2,
+        **{"gpustack.model_id": 1, "http.response.status_code": status},
+    )
+    spans = [ingress, dispatch, held]
+    if served:
+        target = {"gpustack.model_id": 1, "gpustack.model_instance_id": 12}
+        name = "POST inference proxy"
+        spans.append(_span("gpustack.worker", 4, 3, name, 104, 1, **target))
+    client = _client({"batches": spans})
+
+    detail = await _detail(client, 1, 1, "platform")
+    assert _span_ids(detail) == list(range(1, len(spans) + 1))
+    assert detail.request.instance_id == (12 if served else None)
+    assert detail.request.outcome == ("success" if served else "error")
+    assert not detail.request.usage_ambiguous
+    assert await _detail(client, 1, 3, "platform") is None
+
+
+@pytest.mark.asyncio
 async def test_platform_detail_keeps_higress_dispatch_with_post_method_and_engine():
     cluster = "outbound|80||model-42-8.static"
     ingress = _gateway(1, None, cluster, "200")

@@ -163,7 +163,10 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
     common_group.add_argument(
         "--gateway-mode",
         type=str,
-        help="Gateway running mode. Options: embedded, in-cluster, external, disabled, or auto (default).",
+        help=(
+            "Gateway running mode. Options: embedded, incluster, external, "
+            "disabled, or auto (default)."
+        ),
         default=get_gpustack_env("GATEWAY_MODE"),
     )
     common_group.add_argument(
@@ -171,6 +174,12 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
         type=str,
         help="Path to the kubeconfig file for gatway. Only useful for external gateway-mode.",
         default=get_gpustack_env("GATEWAY_KUBECONFIG"),
+    )
+    common_group.add_argument(
+        "--gateway-server-address",
+        type=str,
+        help="Comma-separated host:port addresses (e.g. '10.0.0.10:8080,10.0.0.11:8080') that an external gateway uses to reach GPUStack servers. Either IP addresses, or DNS names that share one port. Used for the gpustack upstream and cold-start entry upstreams when gateway-mode is external.",
+        default=get_gpustack_env("GATEWAY_SERVER_ADDRESS"),
     )
     common_group.add_argument(
         "--gateway-namespace",
@@ -509,7 +518,7 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
     server_group.add_argument(
         "--allow-headers",
         action='append',
-        help='HTTP request headers allowed in cross-origin requests. Specify the flag multiple times for multiple headers. Example: --allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type. Default: ["Authorization", "Content-Type", "X-API-Key"].',
+        help='HTTP request headers allowed in cross-origin requests. Specify the flag multiple times for multiple headers. Example: --allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type. Default: ["Authorization", "Content-Type", "X-API-Key", "X-GPUStack-Expected-Updated-At"].',
     )
     server_group.add_argument(
         "--trusted-hosts",
@@ -1102,6 +1111,7 @@ def set_common_options(args, config_data: dict):
         "proxy_port",
         "gateway_mode",
         "gateway_kubeconfig",
+        "gateway_server_address",
         "gateway_namespace",
         "trusted_proxy_cidrs",
         "service_discovery_name",

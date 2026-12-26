@@ -34,14 +34,17 @@ from gpustack.config.config import Config
 from gpustack.gateway.client.extensions_higress_io_v1_api import (
     WasmPluginMatchRule,
 )
-from gpustack.gateway.client.networking_istio_io_v1alpha3_api import EnvoyFilter
 from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
+    ENVOY_RATELIMITED_HEADER,
+    EnvoyFilter,
     NetworkingIstioIoV1Alpha3Api,
     get_4xx_5xx_fallback_value,
 )
 from gpustack.gateway.labels_annotations import managed_labels
 from gpustack.gateway.utils import (
     DestinationTupleList,
+    gpustack_fallback_path_header,
+    gpustack_original_path_header,
     lb_envoy_filter_prefix,
     scale_weight,
 )
@@ -88,6 +91,7 @@ def _build_candidate(
     max_running_requests: Optional[int],
     fallback: bool = False,
     groups: Optional[List[str]] = None,
+    model_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     candidate: Dict[str, Any] = {
         "cluster": cluster,
@@ -95,6 +99,10 @@ def _build_candidate(
         "kind": kind,
         "modelName": model_name,
     }
+    # The deployment the plugin attributes a request's demand to. A target id
+    # cannot serve: one deployment may sit behind several routes.
+    if model_id is not None:
+        candidate["modelId"] = str(model_id)
     # Presence of weight is the mode switch (weighted dice roll vs
     # capability scoring); it is omitted, not zeroed, when unset.
     if weight is not None and weight > 0:
@@ -273,11 +281,17 @@ async def render_route(
     candidates: List[Dict[str, Any]] = []
     model_mappers: Dict[str, Dict[str, str]] = {}
 
+    from gpustack.server import cold_start
+
+    if await cold_start.withholds_route(session, targets):
+        return None
     rendered_targets: List[Tuple[ModelRouteTarget, DestinationTupleList]] = []
     for target in active_targets:
         registries = await _destinations_for_target(session, target)
         if registries:
             rendered_targets.append((target, registries))
+    main = [item for item in rendered_targets if not _is_fallback_target(item[0])]
+    rendered_targets = cold_start.choose_targets(main) + rendered_targets[len(main) :]
 
     # A target's weight is its models' TOTAL share, so its endpoints split
     # it: handing the raw target weight to every candidate would scale each
@@ -333,6 +347,7 @@ async def render_route(
                     target.max_running_requests,
                     fallback=_is_fallback_target(target),
                     groups=groups,
+                    model_id=target.model_id,
                 )
             )
         # The main-path rewrite rides the LB selection: each candidate
@@ -404,7 +419,10 @@ def lb_route_envoy_filter(
             "match": dict(route_match),
             "patch": {
                 "operation": "MERGE",
-                "value": {"route": {"cluster_header": TARGET_CLUSTERS_HEADER}},
+                "value": {
+                    "route": {"cluster_header": TARGET_CLUSTERS_HEADER},
+                    "response_headers_to_remove": [ENVOY_RATELIMITED_HEADER],
+                },
             },
         }
     ]
@@ -415,16 +433,22 @@ def lb_route_envoy_filter(
                 "match": dict(route_match),
                 "patch": {
                     "operation": "MERGE",
-                    # The LB re-selection variant: no fallback-path
-                    # header (no fallback ingress to steer) and no
-                    # response-side marker (it leaked internal-redirect
-                    # state to clients). The x-higress-fallback-from
-                    # request header stays: ai-proxy reads its presence
-                    # to tell an internal-redirect re-entry from a first
-                    # hop.
+                    # The LB re-selection variant keeps the path-restore
+                    # header so a re-entry pass after an upstream path
+                    # rewrite (for example ai-proxy adding a provider base
+                    # path) restores the client's original :path before
+                    # route matching and the next target's path transform.
+                    # The response-side marker stays off so internal-redirect
+                    # state is not leaked to clients, while
+                    # x-higress-fallback-from stays on the request side for
+                    # plugins that distinguish a re-entry from a first hop.
                     "value": get_4xx_5xx_fallback_value(
                         ingress_name or route_name,
-                        extra_req_headers=None,
+                        extra_req_headers={
+                            gpustack_fallback_path_header: (
+                                f"%REQ({gpustack_original_path_header.upper()})%"
+                            )
+                        },
                         include_response_headers=False,
                         max_internal_redirects=max_internal_redirects,
                         fallback_status_codes=reentry_status_codes,

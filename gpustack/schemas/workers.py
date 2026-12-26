@@ -385,6 +385,9 @@ class WorkerStatus(SystemInfo):
     )
     supports_router_cpu_recovery: bool = False
     """Whether the Worker can confirm a Router has stopped before reassignment."""
+    checks_pod_memory: bool = False
+    """Whether the Worker sees to it that a sleeping engine stays below the memory
+    limit of its Pod."""
     rpc_servers: Optional[Dict[int, RPCServer]] = Field(
         sa_column=Column(JSON), default=None
     )

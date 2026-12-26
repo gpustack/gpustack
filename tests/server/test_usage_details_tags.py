@@ -243,3 +243,116 @@ def test_tag_filter_with_a_glob_renders_as_like():
     sql = str(condition.compile(dialect=postgresql.dialect()))
     assert "LIKE" in sql
     assert "ESCAPE" in sql
+
+
+@pytest.mark.parametrize(
+    "dialect,cast_type,needle",
+    [
+        (postgresql.dialect(), "VARCHAR", "tags ->> 'user-agent'"),
+        (
+            mysql.dialect(),
+            "CHAR",
+            "JSON_UNQUOTE(JSON_EXTRACT(model_usage_details.tags, '$.\"user-agent\"'))",
+        ),
+    ],
+)
+def test_tag_filter_guards_json_object_before_extraction(dialect, cast_type, needle):
+    """Guard JSON key extraction behind an ltrim object check so openGauss does not error on JSON null."""
+    from gpustack.routes.usage_details import _filter_conditions
+    from gpustack.schemas.usage_details import UsageDetailsFilters
+
+    params = UsageDetailsFilters(
+        start_date="2026-12-07",
+        end_date="2026-12-07",
+        tag_key="user-agent",
+        tag_value="curl/8.4.0",
+    )
+
+    (condition,) = _filter_conditions(params, ModelUsageDetails)[2:]
+
+    sql = str(
+        condition.compile(dialect=dialect, compile_kwargs={"literal_binds": True})
+    )
+    assert (
+        f"CASE WHEN (ltrim(CAST(model_usage_details.tags AS {cast_type})) LIKE '{{%%') THEN"
+        in sql
+    )
+    assert needle in sql
+    assert "'curl/8.4.0'" in sql
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tag_value,expected_request_ids",
+    [
+        ("curl/8.4.0", {"req-exact", "req-padded"}),
+        ("curl/*", {"req-exact", "req-padded", "req-other-ver"}),
+        ("none", set()),
+    ],
+)
+async def test_tag_filter_handles_json_null_sql_null_and_padded_json(
+    session, tag_value, expected_request_ids
+):
+    """Exact and glob tag filters exclude SQL NULL / JSON null and match leading-whitespace objects."""
+    from sqlalchemy import text
+
+    from gpustack.routes.usage_details import _filter_conditions
+    from gpustack.schemas.usage_details import UsageDetailsFilters
+
+    base = dict(
+        user_id=7,
+        model_id=1,
+        model_name="qwen3-0.6b",
+        date=NOW.date(),
+        prompt_token_count=1,
+        completion_token_count=1,
+        completed=True,
+    )
+    rows = [
+        ModelUsageDetails(
+            **base, request_id="req-exact", tags={"user-agent": "curl/8.4.0"}
+        ),
+        ModelUsageDetails(
+            **base, request_id="req-other-ver", tags={"user-agent": "curl/7.88.0"}
+        ),
+        ModelUsageDetails(**base, request_id="req-other-key", tags={"app_id": "web"}),
+        ModelUsageDetails(**base, request_id="req-json-null", tags=None),
+        ModelUsageDetails(**base, request_id="req-sql-null", tags=None),
+        ModelUsageDetails(**base, request_id="req-padded", tags=None),
+    ]
+    for row in rows:
+        session.add(row)
+    await session.commit()
+    await session.exec(
+        text(
+            "UPDATE model_usage_details SET tags = 'null' "
+            "WHERE request_id = 'req-json-null'"
+        )
+    )
+    await session.exec(
+        text(
+            "UPDATE model_usage_details SET tags = NULL "
+            "WHERE request_id = 'req-sql-null'"
+        )
+    )
+    await session.exec(
+        text(
+            "UPDATE model_usage_details SET tags = '  {\"user-agent\": \"curl/8.4.0\"}' "
+            "WHERE request_id = 'req-padded'"
+        )
+    )
+    await session.commit()
+
+    params = UsageDetailsFilters(
+        start_date=NOW.date(),
+        end_date=NOW.date(),
+        tag_key="user-agent",
+        tag_value=tag_value,
+    )
+    conditions = _filter_conditions(params, ModelUsageDetails)
+    got = set(
+        (
+            await session.exec(select(ModelUsageDetails.request_id).where(*conditions))
+        ).all()
+    )
+    assert got == expected_request_ids

@@ -16,6 +16,10 @@ from sqlalchemy.orm.attributes import set_committed_value
 
 from gpustack.schemas.model_files import ModelFile, ModelFileStateEnum
 from gpustack.schemas.models import (
+    POOL_GPU_IN_USE,
+    POOL_GPU_UNHEALTHY,
+    ComputedResourceClaim,
+    DevicePoolClaim,
     DistributedServers,
     LoraListEntry,
     Model,
@@ -631,6 +635,44 @@ async def test_tokenizer_ready_promotes_router_without_a_draft_or_loras(monkeypa
     assert instance.resolved_path == "/cache/main"
     assert instance.state == ModelInstanceStateEnum.STARTING
     lora.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message, in_pool, skipped, kept",
+    [
+        (POOL_GPU_IN_USE, True, [], POOL_GPU_IN_USE),
+        (POOL_GPU_UNHEALTHY, True, [], POOL_GPU_UNHEALTHY),
+        # The adapters that are missing are said nowhere else.
+        (POOL_GPU_IN_USE, True, ["no adapter"], "no adapter"),
+        ("Downloading", True, [], ""),
+        # Nobody takes it back from a replica without a GPU of the operator.
+        (POOL_GPU_IN_USE, False, [], ""),
+    ],
+)
+async def test_the_wait_for_a_pool_gpu_goes_on_with_the_next_start(
+    monkeypatch, message, in_pool, skipped, kept
+):
+    from gpustack.server import controllers
+
+    instance = _distributed_instance(100)
+    for file in instance.model_files:
+        file.state = ModelFileStateEnum.READY
+    pool = DevicePoolClaim(pool="p", instance_type="t") if in_pool else None
+    instance.computed_resource_claim = ComputedResourceClaim(
+        vram={0: 1}, device_pool=pool
+    )
+    instance.state_message = message
+    monkeypatch.setattr(
+        controllers,
+        "_build_mounted_loras_payload",
+        AsyncMock(return_value=(None, skipped)),
+    )
+    monkeypatch.setattr(controllers, "_download_completed", lambda _: True)
+
+    assert await controllers._promote_to_starting_if_complete(MagicMock(), instance)
+    assert instance.state == ModelInstanceStateEnum.STARTING
+    assert instance.state_message == kept
 
 
 @pytest.mark.asyncio

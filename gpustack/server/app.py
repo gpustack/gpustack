@@ -33,11 +33,18 @@ from gpustack.websocket_proxy.message import RegisteredClientInfo
 from gpustack.websocket_proxy.message_server import MessageServerHandler
 
 
+from gpustack.server import cold_start
+from gpustack.server.extension_hooks import reset_extension_hooks
+from gpustack.server.scaling_intent import set_autoscaling_provided
 from gpustack.extension import (
+    AUTOSCALING,
     Plugin,
     PluginContext,
+    carries_out_autoscaling_undeclared,
     iter_plugin_classes,
     plugin_needs_instantiation,
+    provided_capabilities,
+    report_cold_start_mismatch,
     resolve_version_info,
 )
 
@@ -253,6 +260,7 @@ def _load_extension_plugins(app: FastAPI, cfg: Config):
     """
     app.state.extension_plugins = []
     app.state.plugin_contexts = {}
+    reset_extension_hooks()
     for name, plugin_class in iter_plugin_classes():
         try:
             if not (
@@ -276,6 +284,14 @@ def _load_extension_plugins(app: FastAPI, cfg: Config):
 
             ctx = PluginContext(name=name, app=app, cfg=cfg, plugin_cls=plugin_class)
             app.state.plugin_contexts[name] = ctx
+            if carries_out_autoscaling_undeclared(plugin_class):
+                logger.warning(
+                    f"Extension plugin {name} was built for an older GPUStack. "
+                    f"It is taken to provide autoscaling and resource pools. "
+                    f"Update the plugin to the version of this server."
+                )
+            if AUTOSCALING in provided_capabilities(plugin_class):
+                set_autoscaling_provided(True)
 
             if plugin_needs_instantiation(plugin_class):
                 plugin = plugin_class(app, cfg)
@@ -288,6 +304,13 @@ def _load_extension_plugins(app: FastAPI, cfg: Config):
             else:
                 plugin_class.migrate(ctx)
                 plugin_class.setup(ctx)
+                gate = plugin_class.cold_start_gate(ctx)
+                if gate is not None:
+                    report_cold_start_mismatch(name, plugin_class)
+                    cold_start.install_gate(gate)
+                    # Outermost: requests that come through the gateway were
+                    # admitted there, and are accounted for there.
+                    app.add_middleware(cold_start.ColdStartMiddleware)
                 logger.info(f"Loaded extension plugin: {name}")
         except Exception as e:
             raise RuntimeError(f"Failed to load extension plugin '{name}': {e}") from e

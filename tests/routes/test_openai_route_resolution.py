@@ -559,3 +559,66 @@ async def test_builtin_proxy_skips_instances_without_any_usable_api(
     else:
         with pytest.raises(ServiceUnavailableException):
             await openai_route.get_running_instance(None, model)
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_already_serving_is_used_before_its_target_says_so(
+    monkeypatch,
+):
+    """A target turns ACTIVE a moment after its deployment's first replica
+    runs; a request in that moment is served, not told nothing runs."""
+    from gpustack.schemas.model_routes import TargetStateEnum
+    from gpustack.server.services import RouteTargetResolution
+
+    targets = [
+        SimpleNamespace(
+            model_id=model_id,
+            overridden_model_name=None,
+            weight=1,
+            state=TargetStateEnum.UNAVAILABLE,
+        )
+        for model_id in (1, 2, 3)
+    ]
+    models = {
+        1: SimpleNamespace(id=1, deleted_at=None, roles=None),
+        2: SimpleNamespace(id=2, deleted_at=None, roles=None),
+        3: SimpleNamespace(id=3, deleted_at=None, roles=[{"name": "router"}]),
+    }
+    running = {1: [SimpleNamespace(id=10)], 2: [], 3: [SimpleNamespace(id=30)]}
+    monkeypatch.setattr(
+        openai_route.ModelRouteTarget, "all_by_fields", AsyncMock(return_value=targets)
+    )
+    monkeypatch.setattr(
+        openai_route.ModelService,
+        "get_by_id",
+        AsyncMock(side_effect=lambda model_id: models[model_id]),
+    )
+    monkeypatch.setattr(
+        openai_route.ModelInstanceService,
+        "get_running_instances",
+        AsyncMock(side_effect=lambda model_id: running[model_id]),
+    )
+    monkeypatch.setattr(
+        openai_route, "servable_instances", lambda model, instances: instances
+    )
+
+    serving = await openai_route._targets_serving_ahead_of_state(
+        MagicMock(), SimpleNamespace(id=7)
+    )
+    assert serving == [RouteTargetResolution(1, None, 1)]
+
+    _stub_resolution(monkeypatch, route=SimpleNamespace(id=7, name="qwen3"))
+    monkeypatch.setattr(
+        openai_route,
+        "_targets_serving_ahead_of_state",
+        AsyncMock(return_value=serving),
+    )
+    monkeypatch.setattr(
+        openai_route.ModelService, "get_by_id", AsyncMock(return_value=None)
+    )
+    # Past the "nothing runs" answer, on to the deployment it found.
+    with pytest.raises(NotFoundException):
+        await openai_route.proxy_request_by_model(
+            request=_request(), user=SimpleNamespace(id=1)
+        )
+    openai_route.ModelService.get_by_id.assert_awaited_once_with(1)

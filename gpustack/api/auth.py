@@ -78,6 +78,9 @@ SSO_LOGIN_COOKIE_NAME = "gpustack_sso_login"
 SYSTEM_USER_PREFIX = "system/"
 SYSTEM_WORKER_USER_PREFIX = "system/worker/"
 GATEWAY_AUTH_TOKEN_HEADER = "X-GPUStack-Auth-Token"
+# On requests to the entry of a deployment without running replicas and on nothing
+# else, see gpustack.server.cold_start.
+GATEWAY_ENTRY_TOKEN_HEADER = "X-GPUStack-Entry-Token"
 GATEWAY_HOP_HEADER = "X-GPUStack-Gateway-Hop"
 # Identity the gateway plugin says it has already verified locally, sent
 # *instead of* the credential. Both are request headers a client must never be

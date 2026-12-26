@@ -1,9 +1,11 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
+from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -185,3 +187,33 @@ async def test_inference_spans_and_worker_response_lifetime(outcome):
                 assert not span.events
                 assert "private" not in str(dict(span.attributes))
     provider.shutdown()
+
+
+def test_a_phase_is_recorded_after_the_fact_under_its_request():
+    provider = TracerProvider(shutdown_on_exit=False)
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer(__name__)
+    ended = datetime.now(timezone.utc)
+    started = ended - timedelta(seconds=3)
+    tracing.record_inference_phase("untraced", started, ended)
+    with tracer.start_as_current_span("shared") as shared:
+        pass
+    token = tracing._INFERENCE_TRACER.set(tracer)
+    try:
+        with tracer.start_as_current_span("request") as request:
+            tracing.record_inference_phase(
+                "waited",
+                started,
+                ended,
+                {"position": 2},
+                [shared.get_span_context(), trace.INVALID_SPAN_CONTEXT],
+            )
+    finally:
+        tracing._INFERENCE_TRACER.reset(token)
+    _, phase, _ = exporter.get_finished_spans()
+    assert phase.name == "waited"
+    assert phase.parent.span_id == request.get_span_context().span_id
+    assert phase.end_time - phase.start_time == pytest.approx(3e9, abs=1e4)
+    assert phase.attributes == {"position": 2}
+    assert [link.context for link in phase.links] == [shared.get_span_context()]

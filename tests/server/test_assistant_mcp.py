@@ -654,3 +654,18 @@ async def test_member_can_search_and_read_offline_docs(
         assert section["title"] == "Latency tuning"
         assert section["truncated"] is True
         assert 3072 < len(section["content"].encode("utf-8")) <= 6144
+
+
+@pytest.mark.parametrize(
+    "schedule, policy, owned",
+    [
+        (None, None, False),
+        ({"enabled": True}, None, True),
+        ({"enabled": True}, {"enabled": False}, True),
+        ({"enabled": True}, {"enabled": True}, False),
+        ({"enabled": False}, None, False),
+    ],
+)
+def test_who_sets_the_count(schedule, policy, owned):
+    row = {"scaling_schedule": schedule, "autoscaling_policy": policy}
+    assert assistant_config._schedule_owns_replicas(row) is owned

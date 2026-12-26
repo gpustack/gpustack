@@ -3441,7 +3441,9 @@ async def test_ep_only_switches_to_single_entry_only_after_all_tasks_stop(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('edited', [None, 'primary', 'draft', 'remove_draft', 'lora'])
+@pytest.mark.parametrize(
+    'edited', [None, 'respelled', 'primary', 'draft', 'remove_draft', 'lora']
+)
 async def test_managed_recovery_prepares_files_for_the_adopted_spec(
     managed_recovery, monkeypatch, edited
 ):
@@ -3520,6 +3522,11 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
         ctx.model.source = SourceEnum.LOCAL_PATH
         ctx.model.local_path = '/models/primary-B'
         ctx.model.huggingface_repo_id = None
+    elif edited == 'respelled':
+        # A form fills in what it shows beside a switch that is off.
+        ctx.model.speculative_config = SpeculativeConfig(
+            draft_model='/models/draft-A', num_draft_tokens=4
+        )
     elif edited == 'draft':
         ctx.model.speculative_config = SpeculativeConfig(draft_model='/models/draft-B')
     elif edited == 'remove_draft':
@@ -3543,7 +3550,7 @@ async def test_managed_recovery_prepares_files_for_the_adopted_spec(
     assert ctx.instance.spec_digest == await controllers.model_spec_digest(
         ctx.session, ctx.model
     )
-    if not edited:
+    if edited in (None, 'respelled'):
         assert ctx.instance.scheduler_validation_result == decision
         assert ctx.instance.model_files == old_files
         assert ctx.instance.resolved_path == '/models/primary-A'

@@ -154,6 +154,7 @@ class FallbackPlugin(RoutePlugin):
         self, ctx: RouteReconcileContext, lb_enabled: Optional[bool] = None
     ) -> None:
         from gpustack.gateway import utils as mcp_handler
+        from gpustack.server import cold_start
         from gpustack.server.bus import EventType
 
         # LB re-selection mode: with LB active on this route the redirected
@@ -236,6 +237,9 @@ class FallbackPlugin(RoutePlugin):
             included_proxy_route=ctx.model_route.generic_proxy,
             extra_annotations=mcp_handler.higress_http_header_matcher(
                 "exact", "x-higress-fallback-from", ctx.ingress_name
+            ),
+            retry_elsewhere=cold_start.may_ask_another_server(
+                ctx.cfg, ctx.fallback_destinations or []
             ),
         )
         await mcp_handler.ensure_fallback_filter(

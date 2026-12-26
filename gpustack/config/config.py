@@ -210,6 +210,7 @@ class Config(WorkerConfig, BaseSettings):
         service_discovery_name: Name of the service discovery service in DNS. Only useful when deployed in Kubernetes with service discovery.
         gateway_mode: Gateway deployment mode. Options are 'auto', 'embedded', 'incluster', 'external', 'disabled'. Default is 'auto'.
         gateway_kubeconfig: Path to the kubeconfig file for gateway. Only used when gateway_mode is 'external'.
+        gateway_server_address: Comma-separated host:port server addresses for external gateway upstreams: IP addresses, or DNS names that share one port. Only used when gateway_mode is 'external'.
         gateway_concurrency: Number of concurrent connections for the embedded gateway. Default is 16.
         gateway_namespace: The namespace where the gateway component is deployed.
         namespace: Kubernetes namespace for GPUStack to deploy gateway routing rules and model instances.
@@ -300,7 +301,14 @@ class Config(WorkerConfig, BaseSettings):
     allow_origins: Optional[List[str]] = ['*']
     allow_credentials: bool = False
     allow_methods: Optional[List[str]] = ['GET', 'POST']
-    allow_headers: Optional[List[str]] = ['Authorization', 'Content-Type', 'X-API-Key']
+    # The last one is what the UI sends with an edit of a deployment, to not
+    # overwrite one that somebody else saved in between.
+    allow_headers: Optional[List[str]] = [
+        'Authorization',
+        'Content-Type',
+        'X-API-Key',
+        'X-GPUStack-Expected-Updated-At',
+    ]
     external_auth_type: Optional[str] = None  # external auth type
     # Human-readable name of the identity provider behind the active SSO
     # provider (e.g. "Okta"), shown on the login page's SSO button. When
@@ -556,6 +564,12 @@ class Config(WorkerConfig, BaseSettings):
 
         self._derive_gateway_token = hmac.new(
             self.jwt_secret_key.encode(), b"gateway-metrics-push", hashlib.sha256
+        ).hexdigest()
+        # Opens the entry of a deployment without running replicas, where nobody is
+        # asked for an API key any more. The gateway puts it on requests to such an
+        # entry only.
+        self._derive_entry_token = hmac.new(
+            self.jwt_secret_key.encode(), b"gateway-cold-start-entry", hashlib.sha256
         ).hexdigest()
         # This marker only continues gateway tracing context. A separate,
         # domain-separated value keeps it from authorizing metrics, identity,
@@ -1437,6 +1451,9 @@ class Config(WorkerConfig, BaseSettings):
 
     def get_derived_gateway_token(self) -> str:
         return self._derive_gateway_token
+
+    def get_derived_entry_token(self) -> str:
+        return self._derive_entry_token
 
     def get_derived_gateway_hop_marker(self) -> str:
         return self._derive_gateway_hop_marker

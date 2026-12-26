@@ -8,10 +8,16 @@ from croniter import croniter
 from sqlmodel import col, select
 
 from gpustack import envs
-from gpustack.schemas.models import Model, ScalingSchedule
+from gpustack.schemas.models import Model, ScalingSchedule, schedule_sets_floor
 from gpustack.server.cache import delete_cache_by_key
 from gpustack.server.db import async_session
-from gpustack.server.services import ModelService
+from gpustack.server.replica_writer import ReplicaSource, write_replicas
+from gpustack.server.scaling_intent import (
+    held_by_user,
+    status_after_scheduled_scale,
+)
+from gpustack.server.services import ModelInstanceService, ModelService
+from gpustack.server.sleep_reconcile import is_at_rest, take_back_withdrawn
 from gpustack.utils.rollup_tz import resolve_rollup_tz
 
 logger = logging.getLogger(__name__)
@@ -98,7 +104,10 @@ class ScalingScheduler:
     """
     Leader-only periodic task that drives model ``replicas`` on a cron
     timetable. It only sets the desired replica count; the existing model
-    reconcile loop (`sync_replicas`) performs the actual scale up/down.
+    reconcile loop (`sync_replicas`) performs the actual scale up/down. A
+    deployment a user stopped is left alone until the user starts it, and so is
+    one that is autoscaled: there the schedule is only a floor, which whoever
+    scales it keeps to.
     """
 
     def __init__(self, interval: Optional[int] = None):
@@ -140,6 +149,10 @@ class ScalingScheduler:
             schedule = model.scaling_schedule
             if not schedule or not schedule.enabled or schedule.paused:
                 continue
+            if held_by_user(model):
+                continue
+            if schedule_sets_floor(model.autoscaling_policy, schedule):
+                continue
             desired = compute_desired_replicas(schedule, now)
             if desired is None or desired == model.replicas:
                 continue
@@ -165,18 +178,36 @@ class ScalingScheduler:
                     model = (await session.exec(statement)).one_or_none()
                     if model is None or model.deleted_at is not None:
                         continue
+                    if held_by_user(model) or schedule_sets_floor(
+                        model.autoscaling_policy, model.scaling_schedule
+                    ):
+                        continue
                     desired = compute_desired_replicas(model.scaling_schedule, now)
                     if desired is None or model.replicas == desired:
                         continue
                     previous = model.replicas
-                    await service.update(
-                        model, {"replicas": desired}, auto_commit=False
-                    )
+                    rested = is_at_rest(model)
+                    if not await write_replicas(
+                        service,
+                        model,
+                        ReplicaSource.GUARANTEE,
+                        {
+                            "replicas": desired,
+                            "scaling_status": status_after_scheduled_scale(
+                                model.scaling_status, desired
+                            ),
+                        },
+                        now,
+                    ):
+                        continue
+                    resumed = await take_back_withdrawn(session, model, rested)
                 # A reader can refill caches with the old row while the write
                 # is uncommitted. Evict those snapshots after the commit too.
                 await Model._invalidate_cached_all()
                 await delete_cache_by_key(service.get_by_id, model.id)
                 await delete_cache_by_key(service.get_by_name, model.name)
+                if resumed:
+                    await ModelInstanceService(session).invalidate_instances(resumed)
                 logger.info(
                     f"Scheduled scaling: model {model.name} replicas "
                     f"{previous} -> {desired}"

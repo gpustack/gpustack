@@ -77,7 +77,15 @@ from gpustack.worker.speculative import (
     compose_speculative_config,
     without_speculative_config,
 )
+from gpustack.utils.ascend_sleep import (
+    ascend_sleep_environment,
+    wants_expandable_segments,
+    with_plain_weights,
+    without_additional_config,
+)
+from gpustack.utils.engine_sleep import ENABLE_SLEEP_MODE, SLEEP_CONTROL_MIDDLEWARE
 from gpustack.utils.vllm_topology import (
+    DEFAULT_GPU_MEMORY_UTILIZATION,
     MultinodeShape,
     MultinodeUserParallelism,
     VLLM_HYBRID_LB_ALIASES,
@@ -105,6 +113,8 @@ from gpustack.validation.pd.effective import (
     NIXL_SIDE_CHANNEL_ENV,
     suppressed_environment,
 )
+from gpustack.worker import fast_load
+from gpustack.worker.compile_cache import VLLM_CACHE_SUBDIRECTORY
 from gpustack.worker.pd_injection import managed_pd_engine_id
 from gpustack.utils.model_instance_workers import get_model_instance_workloads
 from gpustack.worker.kv_transfer import (
@@ -121,6 +131,9 @@ from gpustack.worker.backends.base import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Device types whose vLLM Ray workers ask for the "GPU" resource.
+_RAY_GPU_DEVICE_TYPES = ("cuda", "rocm")
 
 # vLLM only accepts a fixed set of values for --max-lora-rank; a rank in between
 # must be rounded up to the next allowed value.
@@ -1417,7 +1430,7 @@ class VLLMServer(InferenceServer):
         env["RUNAI_STREAMER_LOG_LEVEL"] = env.pop("RUNAI_STREAMER_LOG_LEVEL", "INFO")
 
         # Persist the torch compile cache so repeated starts don't recompile.
-        self._set_cache_env(env, "VLLM_CACHE_ROOT", "vllm")
+        self._set_cache_env(env, "VLLM_CACHE_ROOT", VLLM_CACHE_SUBDIRECTORY)
 
         # Apply extended KV cache environment variables if enabled
         self._set_extended_kv_cache_env(env)
@@ -1790,6 +1803,11 @@ class VLLMServer(InferenceServer):
             arguments.extend(
                 self._get_observability_arguments(user_backend_parameters, env)
             )
+            sleep_arguments = self._get_sleep_arguments(env)
+            arguments.extend(sleep_arguments)
+            if not sleep_arguments:
+                arguments.extend(self._get_fast_load_arguments(env))
+            arguments.extend(self._get_pool_memory_arguments(user_backend_parameters))
         arguments.extend(user_backend_parameters)
 
         extend_args_no_exist(
@@ -1821,11 +1839,130 @@ class VLLMServer(InferenceServer):
                 user_backend_parameters
             )
         arguments = composed
+        if self._sleeps_on_ascend():
+            composed = with_plain_weights(arguments, get_engine_version(self._model))
+            if composed is not arguments:
+                # What the user gave is part of the one the engine gets.
+                user_backend_parameters = without_additional_config(
+                    user_backend_parameters
+                )
+            arguments = composed
 
         injected = self._get_injected_backend_parameters(
             arguments, user_backend_parameters, entrypoint
         )
         return arguments, injected
+
+    def _get_sleep_arguments(self, env: Dict[str, str]) -> List[str]:
+        if not self._prepare_sleep_control(env):
+            return []
+        if self._sleeps_on_ascend():
+            if wants_expandable_segments(self._model.env):
+                logger.info(
+                    "Turning expandable segments off for %s, which cannot sleep "
+                    "with them.",
+                    self._model_instance.name,
+                )
+            env.update(ascend_sleep_environment(env, get_engine_version(self._model)))
+        return [ENABLE_SLEEP_MODE, "--middleware", SLEEP_CONTROL_MIDDLEWARE]
+
+    def _sleeps_on_ascend(self) -> bool:
+        """Whether the engine is started so that it can sleep, on Ascend."""
+        return self._controls_sleep and any(
+            device.type == "cann" for device in self._get_selected_gpu_devices() or []
+        )
+
+    def _get_pool_memory_arguments(self, user_parameters: List[str]) -> List[str]:
+        """Hold the engine of a resource pool to the share of the GPU it claims.
+
+        The default share of vLLM differs between versions. In a pool, others
+        that sleep on the GPU count on the rest.
+        """
+        claim = self._model_instance.computed_resource_claim
+        if claim is None or not claim.gpu_uuids or not claim.vram:
+            return []
+        settles_it = ["gpu-memory-utilization", "gpu_memory_utilization", "config"]
+        if find_parameter(user_parameters, settles_it) is not None:
+            return []
+        status = self._worker.status
+        totals = {
+            device.index: device.memory.total
+            for device in (status and status.gpu_devices) or []
+            if device.memory is not None and device.memory.total
+        }
+        share = DEFAULT_GPU_MEMORY_UTILIZATION
+        if any(
+            vram != int(totals.get(index, 0) * share)
+            for index, vram in claim.vram.items()
+        ):
+            # What it claims is not a share of the GPU.
+            return []
+        return [f"--gpu-memory-utilization={share}"]
+
+    def _get_fast_load_arguments(self, env: Dict[str, str]) -> List[str]:
+        """Have vLLM read the weights with fastsafetensors where that is safe."""
+        name = self._model_instance.name
+        reason = self._fast_load_obstacle()
+        if reason is not None:
+            logger.info(
+                f"Loading the weights of {name} the default way, not with "
+                f"{fast_load.PACKAGE}: {reason}."
+            )
+            return []
+        env.setdefault(fast_load.QUEUE_SIZE_ENV, fast_load.QUEUE_SIZE)
+        logger.info(f"Loading the weights of {name} with {fast_load.PACKAGE}.")
+        return [fast_load.LOAD_FORMAT_ARGUMENT]
+
+    def _fast_load_obstacle(self) -> Optional[str]:
+        """Why the replica loads its weights the default way.
+
+        Never asked for a replica that may sleep, because one that sleeps at
+        level 2 reads its weights again while it wakes.
+        """
+        instance = self._model_instance
+        dependencies = getattr(self, "_resolved_image_dependencies", None)
+        if not (dependencies or {}).get(fast_load.PACKAGE):
+            return f"the engine image is not known to contain {fast_load.PACKAGE}"
+        speculative = self._model.speculative_config
+        if speculative is not None and speculative.enabled:
+            return "a draft model would be read the same way"
+        servers = instance.distributed_servers
+        if instance.worker_id != self._worker.id or (
+            servers is not None and servers.subordinate_workers
+        ):
+            # The other workers' GPUs cannot be seen from here.
+            return "the replica is spread over several workers"
+        reason = fast_load.unsupported_reason(
+            [device.type for device in self._get_selected_gpu_devices()],
+            self._model.backend_parameters or [],
+            self._model.env,
+            instance.resolved_path,
+        )
+        if reason is not None:
+            return reason
+        if not (self._config and self._config.log_dir):
+            return "the worker keeps no logs to remember a failed start in"
+        if fast_load.failed_before(
+            os.path.join(self._config.log_dir, "serve"), instance.id
+        ):
+            return "the replica failed to start with it before"
+        try:
+            sizes = [
+                f.stat().st_size
+                for f in fast_load.safetensors_files(instance.resolved_path)
+            ]
+        except OSError as e:
+            return f"the weights cannot be read: {e}"
+        claim = instance.computed_resource_claim
+        return fast_load.room_shortage(
+            (claim.vram or {}) if claim else {},
+            instance.gpu_indexes or [],
+            sizes,
+            fast_load.free_gpu_memory(),
+        )
+
+    def _get_configured_files(self) -> List[ContainerFile]:
+        return super()._get_configured_files() + self._get_sleep_control_files()
 
     def _get_observability_arguments(
         self, user_args: List[str], env: Dict[str, str]
@@ -2437,6 +2574,13 @@ class VLLMServer(InferenceServer):
             f"--max-worker-port={worker_port_max}",
             f"--node-ip-address={self._worker.ip}",
         ]
+        devices = self._get_selected_gpu_devices()
+        if devices and all(device.type in _RAY_GPU_DEVICE_TYPES for device in devices):
+            # Ray registers one accelerator type per node, the first its
+            # detectors report in no fixed order. Another device, such as the
+            # /dev/accel node of an NPU that Ray takes for a TPU, could win,
+            # and the GPUs the placement group asks for would not be there.
+            arguments.append(f"--num-gpus={len(devices)}")
         ports = [
             ContainerPort(
                 internal=port,

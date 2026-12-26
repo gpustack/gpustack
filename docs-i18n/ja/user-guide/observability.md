@@ -75,14 +75,14 @@ sudo docker compose -f docker-compose.external-observability.yaml up -d
          - targets: ["<gpustack_server_host>:10161"]
    ```
 
-   `tunnel` プロキシモードの Worker は、サーバーのフォワードプロキシ（既定ポート `30079`）を経由してのみアクセスできます。このプロキシは中継するすべてのリクエストを認証します。これらの Worker のメトリクスをスクレイプするには、プロキシホップの資格情報として GPUStack API キー（UI で作成し、そのままコピーします。生成されたキーは `gpustack_<access_key>_<secret_key>` の形式です）を提示するジョブを追加します：
+   `tunnel` プロキシモードの Worker は、サーバーのフォワードプロキシ（既定ポート `30079`）を経由してのみアクセスできます。このプロキシは中継するすべてのリクエストを認証します。これらの Worker のメトリクスをスクレイプするには、プロキシホップの資格情報としてクラスターの登録トークンを提示するジョブを追加します。このトークンは、UI で Worker を追加するときに表示されるコマンドに含まれています。このトークンで Worker をクラスターに参加させることもできるため、外部に漏らさないでください。UI で作成した API キーは 401 で拒否されます。既定の組み込みゲートウェイでは、このポートはサーバーコンテナ内からの接続のみを受け付けます：
 
    ```yaml
      - job_name: gpustack-proxy-worker-discovery
        scrape_interval: 5s
        proxy_url: "http://<gpustack_server_host>:30079"
        authorization:
-         credentials: "<gpustack_api_key>"
+         credentials: "<cluster_registration_token>"
        http_sd_configs:
          - url: "http://<gpustack_server_host>:10161/metrics/proxy-targets"
            refresh_interval: 1m
@@ -120,7 +120,11 @@ Tempo は定期クリーンアップで保持期間を過ぎたブロックを�
 
 保持ブロックの必要容量は、1 秒あたりに取り込むトレース件数に、トレース 1 件あたりのディスク上の平均ブロックサイズ（バイト単位）と保持秒数を掛けて見積もります。計算例として、毎秒 10 リクエスト、サンプリング率 100%、サンプリングしたリクエストあたりトレース 1 件、トレース 1 件あたりのブロックサイズを 1,000 バイトと仮定します。ブロックの容量は 1 日あたり約 864 MB、7 日間で約 6.05 GB です。仮に 50% の余裕を加えると約 9.1 GB です。実際の利用を代表するワークロードで、トレース 1 件あたりのブロックサイズと WAL、コンパクション、削除待ちのブロックのピーク使用量を計測し、必要容量と余裕を決めてください。
 
-デプロイの詳細画面にある `Request Tracing` タブでは、最初に直近 24 時間を検索します。トレースの表示には、組織のオーナーロールまたはプラットフォーム管理者権限が必要です。GPUStack はデプロイのメトリクスと同じモデルの参照範囲のルールを適用します。結果をページ単位で確認するか、GPUStack や Tempo に表示される Request ID または Trace ID をそのまま貼り付けて検索できます。すべてのターゲットが同じモデルを指すルートからの 503 レスポンスは、エンジンメトリクスのないエラーとしてここに表示されます。ログのエクスポートを設定している場合は、リクエスト詳細から Request ID をコピーし、ログ基盤で検索してください。外部 Tempo を使う場合は、`GPUSTACK_TRACE_QUERY_URL` または `tracing.queryURL` でクエリーエンドポイントを設定します。
+遅いリクエストを調べるには、プラットフォーム管理者としてデプロイの詳細で**リクエストトレース**（Request Traces）を開きます。既定の検索範囲は直近 24 時間です。組織のオーナー権限だけではタブは表示されません。
+
+1. `GET /v2/models/{id}/request-traces/capabilities` で `tracing_enabled` と `trace_query_configured` が両方とも `true` であることを確認します。前者が偽ならトレースのエクスポートを、後者だけが偽なら Server の Tempo クエリークライアントと HTTP エンドポイント（`GPUSTACK_TRACE_QUERY_URL` または Helm の `tracing.queryURL`）を確認します。OTLP 受信先だけでは検索できません。
+2. `X-GPUStack-Request-Id` の値または Trace ID で検索します。時間範囲を確認し、ゲートウェイ、Worker、エンジンから届いたスパンの所要時間を比較します。エクスポートしたログはリクエスト ID で検索できます。すべてのターゲットが同じモデルを指すルートからの 503 レスポンスは、エンジンメトリクスのないエラーとしてここに表示されます。
+3. [Enterprise のリソースプール](https://docs.gpustack-enterprise.ai/enterprise/resource-pools/#investigate-a-slow-request-with-request-traces)では、`pool.queue_wait`（GPU 待ち）、`pool.drain_previous`（前のモデルの処理完了待ち）、`pool.model_switch`（次のモデルの起動）を確認します。切り替えに時間がかかる場合はインスタンスの起動ログとプールの切り替え履歴を照合します。検索が未設定でも権限があれば履歴を確認できます。
 
 既定の**プラットフォームリクエスト**では、モデルの入口ごとに 1 行を表示します。フォールバックが発生すると、両方のモデルに記録が表示されることがあります。**ルーター呼び出し**または**エンジン呼び出し**を選ぶと、Prefill と Decode の個別の実行を含む下流の呼び出しを確認できます。プラットフォームとルーターでは HTTP ステータスで絞り込めます。HTTP 200 の受信後に切断されたストリームは、2xx と切断の両方に該当します。行を開くと、最終結果、再試行、エンジンの処理時間を確認できます。
 

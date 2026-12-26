@@ -127,6 +127,14 @@ sudo docker run -d --name gpustack \
 
     テスト目的のみ：各 Worker で十分に大きな `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD`（例：`99999`）を設定すると自動の孤立クリーンアップを遅延させることができ、併せて個別のデータディレクトリ、ポート、`GPUSTACK_RUNTIME_DEPLOY_MIRRORED_NAME` を設定する必要があります。猶予期間を超えたワークロードは引き続き削除され、この構成は本番環境ではサポートされていません。
 
+### なぜ GPUStack サーバーコンテナーでは `on-failure` ではなく `--restart unless-stopped` を使うべきですか？ { #why-should-the-gpustack-server-container-use-restart-unless-stopped-instead-of-on-failure }
+
+Docker で GPUStack サーバーを実行するときは、`--restart unless-stopped` または `--restart always` を指定してください。内蔵ゲートウェイが異常終了（OOM や `SIGKILL` など）すると、コンテナーのプロセス管理が残りのサービスを終了させ、終了コード `0` でコンテナーが停止する場合があります。Docker の `on-failure` ポリシーは終了コード `0` のコンテナーを再起動しません。
+
+### `--privileged` を使わずに Docker Worker から見えるホスト GPU を一部だけに制限できますか？ { #can-i-restrict-a-docker-worker-to-a-subset-of-host-gpus-without-privileged }
+
+いいえ。Docker モードの Worker は `--privileged` を付けて起動し、ホスト上のすべての GPU を公開する必要があります（`NVIDIA_VISIBLE_DEVICES=all`）。非特権 Worker コンテナーで一部のホスト GPU を隠すと、特権の推論エンジンコンテナーが起動するときにデバイス番号の不一致が発生します。特定の GPU のみでモデルを実行したい場合は、ホストの全 GPU を Worker に見せたうえで、デプロイ設定の手動 GPU 選択（`gpu_selector`）を使用してください。
+
 ---
 
 ## モデルの管理 { #managing-models }

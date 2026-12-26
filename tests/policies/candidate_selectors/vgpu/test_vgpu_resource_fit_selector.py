@@ -648,6 +648,40 @@ async def test_evaluation_spec_with_stamped_cluster(config):
     assert len(candidates) == 1
 
 
+@pytest.mark.parametrize(
+    "record, placed",
+    [
+        (None, True),
+        ('{"GPU-other": "pool-1"}', True),
+        ('{"GPU-0": "pool-1"}', False),
+        ("not json", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_claim_skips_node_whose_free_gpus_are_set_aside(config, record, placed):
+    model = make_vgpu_model(
+        GPUTypeSelector(type="pool-a100", accelerator_sliced_memory_percentage=50)
+    )
+    worker = linux_nvidia_5_a100_80gx2()
+    devices = make_devices(worker.name, logical_count=128)
+    devices["status"]["groups"][0]["accelerators"][0]["id"] = "GPU-0"
+    if record is not None:
+        devices["metadata"]["annotations"] = {
+            "device.gpustack.ai/accelerator.pools": record
+        }
+
+    _, candidates = await run_selector(
+        config,
+        model,
+        [worker],
+        [make_instance_type()],
+        30 * _GIB,
+        devices={worker.name: devices},
+    )
+
+    assert bool(candidates) is placed
+
+
 _PATCH_GGUF_CLAIM = (
     "gpustack.policies.candidate_selectors.vgpu_resource_fit_selector."
     "calculate_gguf_model_resource_claim"

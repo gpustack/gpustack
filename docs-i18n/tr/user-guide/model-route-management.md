@@ -41,6 +41,7 @@ Notlar:
 - Ağırlıklar ve politikalar birbirini dışlar: ya her hedefin ağırlığı olmalı ya da hiçbirinin olmamalıdır. Karma yapılandırma rotayı kullanılamaz yapar; tüm hedeflerin ağırlığını 0'dan büyük veya hepsini 0 olarak ayarlayın.
 - Yedek hedefler hiçbir zaman aday sayılmaz; mod belirlenirken ağırlıkları yok sayılır.
 - Mod, canlı örnek durumunu değil, yapılandırmanın şeklini açıklar; tüm ağırlıklı bir rota, örnekleri kapalıyken `Target Weight` kalır.
+- `gpustack-higress-plugins >= v0.6.0` kullanan ağırlıklı rotalarda bir hedef `max_running_requests` sınırına ulaştığında, fazla istekler hemen reddedilmek yerine kapasitesi boş olan eş bir hedefe taşar.
 
 ### Politika Eklentileri { #policy-plugins }
 
@@ -100,6 +101,8 @@ Bir gönderim yönlendirilebilir bir durum koduyla başarısız olduğunda istek
 Bunlar yeniden seçim sayar, yeniden deneme saymaz: aynı kümeye istek hiçbir zaman iki kez gönderilmez, dolayısıyla üç kümeli bir havuz bütçeden bağımsız olarak üç denemede durur. Açık bir `max_reselections: 0`, yedekleme katmanı olmayan rotalarda bile ana katman yeniden seçimini kapatır — ilk hata istemciye (veya yedekleme katmanına) ulaşır. İki bütçe bağımsız sayılır: ana bütçenin tükenmesi bir yedek hedefe ulaşılıp ulaşılmayacağını belirlemez. İkisi de tükendiğinde LB eklentisi ek yönlendirme yapmadan `no_candidate` 503 yanıtını anında verir.
 
 Neyin yeniden denenabilir olduğu havuza bağlıdır. Yedekleme katmanı olmayan bir rota yalnızca `503` durumunda yeniden girer — isteğin bir motora hiç ulaşmadığını gösteren, Envoy'nun ürettiği durum kodu (küme bulunamadı, bağlantı hatası, sağlıklı üst akış yok). Diğer her hata — çok uzun bir istem için `400`, motordan `500`, sağlayıcıdan `401` veya `429` — ilk denemeden sonra istemciye değişmeden ulaşır. Üst akıştan dönen bir `503` bu eşleştiriciyle sentezlenenden ayırt edilemediğinden, havuz boşaltma varsayılanı yalnızca GPUStack tarafından yönetilen örneklerden oluşan havuzlarda etkindir; burada `503` motorun kullanılamadığı anlamına gelir ve sağlıklı bir eşe geçmek doğru yanıttır. Bir sağlayıcı adayı gerçekten `503` ile yük atar ve çoğunlukla uyulması gereken bir `Retry-After` ipucu taşır; bu yüzden sağlayıcı içeren havuz açık seçimi korur: onu da boşaltmak için `max_reselections` değerini elle belirleyin. Yedekleme katmanı olan rota daha geniş 4xx/5xx tetikleyicisini korur; bu katmana girmek bu hataların yanıtıdır. Tek kümeli bir rota bütçeden bağımsız olarak hiçbir yönlendirme politikası kurmaz: isteğin gidecek yeri yoktur.
+
+Varsayılan olarak (`max_reselections: 0`), ağ geçidi bir istek başarısız olduktan sonra başka bir kopyada otomatik olarak yeniden deneme yapmaz. Tek bir kopya çöktüğünde veya bir Worker yeniden başlatıldığında trafiğin sağlıklı kopyalara otomatik olarak aktarılmasını istiyorsanız, model rotasının LB politikasında hata sonrası yeniden seçimi (`plugins.lb.max_reselections >= 1`) açıkça etkinleştirin.
 
 Yedek hedefler (`fallback_status_codes`), rotanın LB aday havuzunun yedekleme katmanını oluşturur: normal trafiğe katılmazlar ve yalnızca ana katman tükendiğinde veya bütçesi harcandığında kullanılırlar.
 ## Rota Erişimini Yetkilendir { #authorize-route-access }

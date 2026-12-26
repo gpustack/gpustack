@@ -15,43 +15,13 @@ backend parameters do over what GPUStack would set itself elsewhere.
 import json
 import logging
 import re
-from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
+
+from gpustack.utils.vllm_json_option import option_occurrences, without_occurrences
 
 logger = logging.getLogger(__name__)
 
 SPECULATIVE_CONFIG_FLAG = "--speculative-config"
-
-
-@dataclass
-class _Occurrence:
-    index: int
-    # Tokens it takes: 1 written with "=", 2 with its value apart.
-    width: int
-    # The dotted key it sets, "" for the whole config.
-    keys: str
-    value: str
-
-
-def _occurrences(arguments: List[str]) -> List[_Occurrence]:
-    found: List[_Occurrence] = []
-    index = 0
-    while index < len(arguments):
-        name, sep, value = arguments[index].partition("=")
-        head, dot, keys = name.partition(".")
-        if head.replace("_", "-") != SPECULATIVE_CONFIG_FLAG:
-            index += 1
-            continue
-        width = 1
-        if not sep:
-            # A flag with no value is the engine's to report.
-            if index + 1 >= len(arguments):
-                break
-            value = arguments[index + 1]
-            width = 2
-        found.append(_Occurrence(index, width, keys if dot else "", value))
-        index += width
-    return found
 
 
 # A size vLLM reads with a unit, e.g. 64k (decimal) or 64K (binary).
@@ -95,14 +65,11 @@ def _set(config: Dict[str, Any], keys: str, raw: str):
         config[last] = value
 
 
-def _without(arguments: List[str], found: List[_Occurrence]) -> List[str]:
-    dropped = {o.index + i for o in found for i in range(o.width)}
-    return [a for i, a in enumerate(arguments) if i not in dropped]
-
-
 def without_speculative_config(arguments: List[str]) -> List[str]:
     """``arguments`` without their ``--speculative-config`` flags."""
-    return _without(arguments, _occurrences(arguments))
+    return without_occurrences(
+        arguments, option_occurrences(arguments, SPECULATIVE_CONFIG_FLAG)
+    )
 
 
 def compose_speculative_config(
@@ -124,7 +91,7 @@ def compose_speculative_config(
         deployment and the user set one, or when a value is not a JSON
         object, which is left to vLLM to report.
     """
-    found = _occurrences(arguments)
+    found = option_occurrences(arguments, SPECULATIVE_CONFIG_FLAG)
     # The deployment's own is one of them; without it, or without one of the
     # user's beside it, there is nothing of two sources to fold.
     if not preferred or len(found) < 2:
@@ -156,7 +123,7 @@ def compose_speculative_config(
             ", ".join(overridden),
         )
     composed = json.dumps(merged)
-    result = _without(arguments, found)
+    result = without_occurrences(arguments, found)
     position = found[0].index
     result[position:position] = [SPECULATIVE_CONFIG_FLAG, composed]
     return result

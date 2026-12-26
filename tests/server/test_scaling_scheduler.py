@@ -12,11 +12,14 @@ from sqlmodel import col, text
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.schemas.models import (
+    AutoscalingPolicy,
     BackendEnum,
     Model,
     ModelCreate,
+    ScalingRunIntentEnum,
     ScalingSchedule,
     ScalingScheduleRule,
+    ScalingStatus,
     SourceEnum,
 )
 from gpustack.routes.models import (
@@ -217,6 +220,12 @@ def test_placement_validated_when_a_window_scales_above_zero():
     m = _model(replicas=0, schedule=sched)
     assert _max_intended_replicas(m) == 5
 
+    # Beside autoscaling only the windows count.
+    m.scaling_schedule.baseline_replicas = 9
+    assert _max_intended_replicas(m) == 9
+    m.autoscaling_policy = AutoscalingPolicy(enabled=True)
+    assert _max_intended_replicas(m) == 5
+
     # Without a schedule, a zero count still means "no instances" as before.
     plain = ModelCreate(
         name="m",
@@ -386,7 +395,12 @@ async def test_tick_locks_and_rechecks_latest_schedule(
             invalidation.assert_not_awaited()
     else:
         service.update.assert_awaited_once_with(
-            latest, {"replicas": expected}, auto_commit=False
+            latest,
+            {
+                "replicas": expected,
+                "scaling_status": ScalingStatus(run_intent=ScalingRunIntentEnum.ACTIVE),
+            },
+            auto_commit=False,
         )
         cache_invalidations[0].assert_awaited_once()
         assert cache_invalidations[1].await_count == 2
@@ -486,7 +500,7 @@ async def test_tick_reuses_session_and_finishes_each_transaction(
 
     async def update(model, patch, *, auto_commit):
         assert auto_commit is False
-        assert patch == {"replicas": 2}
+        assert patch["replicas"] == 2
         assert model.id in (1, 3)
         events.append("update")
 

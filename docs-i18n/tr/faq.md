@@ -127,6 +127,14 @@ Sunucuyu ve bağımsız bir Worker'ı aynı makinede çalıştırmak için sunuc
 
     Yalnızca test amaçlıdır: Otomatik sahipsiz iş yükü temizliğini geciktirmek için her Worker'da büyük bir `GPUSTACK_WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD` değeri (örneğin `99999`) ayarlayabilir ve ayrı veri dizinleri, portlar ile `GPUSTACK_RUNTIME_DEPLOY_MIRRORED_NAME` tanımlayabilirsiniz. Tanınan süreyi aşan iş yükleri yine silinir ve bu kurulum üretim ortamında desteklenmez.
 
+### GPUStack sunucu konteyneri neden `on-failure` yerine `--restart unless-stopped` kullanmalıdır? { #why-should-the-gpustack-server-container-use-restart-unless-stopped-instead-of-on-failure }
+
+Docker'da GPUStack sunucusunu çalıştırırken `--restart unless-stopped` veya `--restart always` kullanın. Yerleşik ağ geçidi anormal biçimde sonlandığında (örneğin OOM veya `SIGKILL` nedeniyle), konteyner süreç yöneticisi kalan hizmetleri durdurur ve konteyner `0` çıkış koduyla çıkabilir. Docker'ın `on-failure` yeniden başlatma politikası `0` koduyla çıkan konteynerleri yeniden başlatmaz.
+
+### `--privileged` olmadan bir Docker Worker'ı ana bilgisayardaki GPU'ların bir alt kümesiyle sınırlayabilir miyim? { #can-i-restrict-a-docker-worker-to-a-subset-of-host-gpus-without-privileged }
+
+Hayır. Docker modundaki Worker'lar `--privileged` ile çalışmalı ve ana bilgisayardaki tüm GPU'ları görmelidir (`NVIDIA_VISIBLE_DEVICES=all`). Ayrıcalıksız bir Worker konteynerinde GPU'ların bir kısmını gizlemek, ayrıcalıklı çıkarım motoru konteynerleri ana bilgisayarda başlatıldığında cihaz dizini uyuşmazlığına yol açar. Bir modeli yalnızca belirli GPU'larda çalıştırmak için tüm ana bilgisayar GPU'larını Worker'a görünür bırakın ve dağıtım yapılandırmasında manuel GPU seçimini (`gpu_selector`) kullanın.
+
 ---
 
 ## Modelleri Yönetme { #managing-models }

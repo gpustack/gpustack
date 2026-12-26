@@ -12,9 +12,12 @@ from gpustack import schemas
 from gpustack.utils.db import (
     connect_with_opengauss_auth_hint,
     disable_mysql_autocommit,
+    migration_lock,
     patch_pg_version_info,
 )
 from sqlmodel import SQLModel
+
+_MIGRATION_LOCK_NAME = "gpustack.db_migration"
 
 patch_pg_version_info()
 
@@ -94,8 +97,14 @@ def run_migrations_online() -> None:
             transactional_ddl=True,
         )
 
-        with context.begin_transaction():
-            context.run_migrations()
+        if connection.dialect.name == "postgresql":
+            with context.begin_transaction():
+                with migration_lock(connection, _MIGRATION_LOCK_NAME):
+                    context.run_migrations()
+        else:
+            with migration_lock(connection, _MIGRATION_LOCK_NAME):
+                with context.begin_transaction():
+                    context.run_migrations()
 
 
 if context.is_offline_mode():

@@ -833,7 +833,9 @@ async def _ensure_decision_entry(
         nonlocal changed
         if current_spec is None:
             return None
-        _, changed = merge_decision_catalogue_entry(current_spec, owned_id, entry)
+        # May run again to look a write up, which then finds nothing to change.
+        _, moved = merge_decision_catalogue_entry(current_spec, owned_id, entry)
+        changed = changed or moved
         return current_spec
 
     # Positional binding: ensure_wasm_plugin invokes spec_diff(current_spec)

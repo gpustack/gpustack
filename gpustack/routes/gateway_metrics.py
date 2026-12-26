@@ -5,8 +5,10 @@ from fastapi import APIRouter, Depends
 from pydantic import Field
 
 from gpustack.api.auth import gateway_token_auth
+from gpustack.api.exceptions import ServiceUnavailableException
 from gpustack.server.metrics_collector import (
     ModelUsageMetrics,
+    ReportsClosedError,
     accumulate_gateway_metrics,
 )
 
@@ -59,4 +61,8 @@ async def report_gateway_metrics(
                     item.total_token,
                     item.ttft_ms,
                 )
-        await accumulate_gateway_metrics(items)
+        try:
+            await accumulate_gateway_metrics(items)
+        except ReportsClosedError as e:
+            # The plugin sends the batch again, to another server if there is one.
+            raise ServiceUnavailableException(message=str(e))

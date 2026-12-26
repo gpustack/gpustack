@@ -1,5 +1,9 @@
 # Inference APIs
 
+!!! note
+
+    For roughly 1 second after a new deployment (or a Prefill/Decode disaggregation group) first transitions to `RUNNING`, the gateway is still propagating the newly created route and upstream cluster. Requests sent during this brief window may receive HTTP `503`; clients should perform standard retries on `503` responses.
+
 ## OpenAI-Compatible APIs
 
 GPUStack provides [OpenAI-compatible APIs](https://platform.openai.com/docs/api-reference) at the `/v1` endpoint.

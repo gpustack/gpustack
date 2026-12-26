@@ -1,4 +1,7 @@
+import json
 import logging
+from pathlib import Path
+
 import requests
 from typing import Any, Dict, Optional
 from gpustack.schemas.models import (
@@ -78,6 +81,19 @@ def get_meta_from_running_instance(
     except Exception as e:
         logger.warning(f"Failed to get meta from running instance {mi.name}: {e}")
         return {}
+
+
+def takes_media(path: Optional[str]) -> bool:
+    """Whether the model in a directory reads images, video or audio."""
+    if not path:
+        return False
+    try:
+        config = json.loads((Path(path) / "config.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(config, dict) and any(
+        config.get(key) for key in ("vision_config", "audio_config", "thinker_config")
+    )
 
 
 def parse_v1_models_meta(response_json: Dict[str, Any]) -> Dict[str, Any]:

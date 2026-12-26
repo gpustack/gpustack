@@ -1,8 +1,10 @@
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from gpustack.gateway.client.networking_higress_io_v1_api import McpBridgeRegistry
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget, TargetStateEnum
@@ -15,6 +17,7 @@ from gpustack.schemas.models import (
 from gpustack.schemas.workers import Worker, WorkerStateEnum, WorkerStatus
 from gpustack.server.bus import Event, EventType
 from gpustack.server.controllers import (
+    ModelController,
     WorkerController,
     calculate_model_ai_proxy_services,
     calculate_destinations,
@@ -825,9 +828,42 @@ async def test_legacy_registry_failure_does_not_block_existing_target_notificati
         await controller._sync_model_gateway(
             None, model, Event(type=EventType.UPDATED, data=model)
         )
-    assert order == ['notify', 'categories', 'registry']
+    assert order == ['categories', 'registry', 'notify']
     controllers._model_gateway_registry_inputs.assert_awaited_once()
     controller._sync_model_ai_proxy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_routes_learn_of_a_replica_after_its_upstream_and_credential(
+    monkeypatch,
+):
+    """A route written ahead of the upstream or the credential it relies on
+    answers 503 or 401 until the other catches up."""
+    from unittest.mock import MagicMock
+    from gpustack.server import controllers
+
+    order = []
+    monkeypatch.setattr(
+        controllers,
+        'notify_model_route_target',
+        AsyncMock(side_effect=lambda **kwargs: order.append('route')),
+    )
+    monkeypatch.setattr(controllers, 'sync_categories_and_meta', AsyncMock())
+    controller = controllers.ModelController.__new__(controllers.ModelController)
+    controller._disable_gateway = False
+    controller._config = MagicMock()
+    controller._ensure_model_mcp_bridge = AsyncMock(
+        side_effect=lambda *args: order.append('upstream')
+    )
+    controller._sync_model_ai_proxy = AsyncMock(
+        side_effect=lambda *args: order.append('credential')
+    )
+    controller._sync_decision_catalogue = AsyncMock()
+    model = _model()
+    await controller._sync_model_gateway(
+        None, model, Event(type=EventType.UPDATED, data=model)
+    )
+    assert order == ['upstream', 'credential', 'route']
 
 
 @pytest.mark.asyncio
@@ -1033,6 +1069,162 @@ def test_pending_tunnel_service_names_preserves_multi_workload_endpoints():
 
 
 @pytest.mark.asyncio
+async def test_sync_model_ai_proxy_skips_unchanged_cached_spec(monkeypatch):
+    """Repeated reconciles with an identical ai-proxy entry skip WasmPlugin reads."""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    model = _model()
+    target = SimpleNamespace(
+        deleted_at=None,
+        state=TargetStateEnum.ACTIVE,
+    )
+    ensure = AsyncMock()
+    monkeypatch.setattr(
+        "gpustack.server.controllers.Model.one_by_id", AsyncMock(return_value=model)
+    )
+    monkeypatch.setattr(
+        "gpustack.server.controllers.ModelRouteTarget.all_by_field",
+        AsyncMock(return_value=[target]),
+    )
+    monkeypatch.setattr(
+        "gpustack.server.controllers.calculate_model_ai_proxy_services",
+        AsyncMock(return_value={"model-42-0.static"}),
+    )
+    monkeypatch.setattr(
+        "gpustack.server.controllers.cluster_registration_tokens",
+        AsyncMock(return_value=["tok"]),
+    )
+    monkeypatch.setattr(
+        "gpustack.server.controllers.mcp_handler.ensure_wasm_plugin", ensure
+    )
+
+    clock = [1000.0]
+    monkeypatch.setattr("gpustack.server.controllers.time.monotonic", lambda: clock[0])
+    cfg = SimpleNamespace(gateway_namespace="ns")
+    cache = {}
+    await sync_model_ai_proxy(
+        cfg, MagicMock(), MagicMock(), MODEL_ID, synced_cache=cache
+    )
+    await sync_model_ai_proxy(
+        cfg, MagicMock(), MagicMock(), MODEL_ID, synced_cache=cache
+    )
+    assert ensure.await_count == 1
+
+    # Somebody else may have changed the plugin in the meantime.
+    clock[0] += 300
+    await sync_model_ai_proxy(
+        cfg, MagicMock(), MagicMock(), MODEL_ID, synced_cache=cache
+    )
+    assert ensure.await_count == 2
+
+    # Changing the service set invalidates the cache and triggers a write.
+    monkeypatch.setattr(
+        "gpustack.server.controllers.calculate_model_ai_proxy_services",
+        AsyncMock(return_value={"model-42-1.static"}),
+    )
+    await sync_model_ai_proxy(
+        cfg, MagicMock(), MagicMock(), MODEL_ID, synced_cache=cache
+    )
+    assert ensure.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row", ["gone", "soft_deleted"])
+async def test_a_deleted_model_leaves_nothing_in_the_digest_cache(monkeypatch, row):
+    model = _model()
+    if row == "soft_deleted":
+        model.deleted_at = datetime.now(timezone.utc)
+    ensure = AsyncMock()
+    prefix = "gpustack.server.controllers."
+    monkeypatch.setattr(
+        prefix + "Model.one_by_id",
+        AsyncMock(return_value=None if row == "gone" else model),
+    )
+    monkeypatch.setattr(
+        prefix + "ModelRouteTarget.all_by_field", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(prefix + "mcp_handler.ensure_wasm_plugin", ensure)
+    cache = {MODEL_ID: "digest of the time it was there", 6: "another"}
+
+    await sync_model_ai_proxy(_Cfg(), None, None, MODEL_ID, synced_cache=cache)
+
+    ensure.assert_awaited_once()
+    assert cache == {6: "another"}
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_model_that_had_no_entry_is_forgotten_too(monkeypatch):
+    prefix = "gpustack.server.controllers."
+    row = AsyncMock(return_value=_model())
+    monkeypatch.setattr(prefix + "Model.one_by_id", row)
+    monkeypatch.setattr(
+        prefix + "ModelRouteTarget.all_by_field", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(prefix + "mcp_handler.ensure_wasm_plugin", AsyncMock())
+    cache = {}
+    await sync_model_ai_proxy(_Cfg(), None, None, MODEL_ID, synced_cache=cache)
+    assert MODEL_ID in cache
+
+    row.return_value = None
+    await sync_model_ai_proxy(_Cfg(), None, None, MODEL_ID, synced_cache=cache)
+    assert cache == {}
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_is_not_taken_for_the_state_of_the_gateway(monkeypatch):
+    """Going back to the former content has to be written after a write whose
+    outcome is unknown."""
+    prefix = "gpustack.server.controllers."
+    monkeypatch.setattr(prefix + "Model.one_by_id", AsyncMock(return_value=_model()))
+    monkeypatch.setattr(
+        prefix + "ModelRouteTarget.all_by_field", AsyncMock(return_value=[_target(1)])
+    )
+    monkeypatch.setattr(
+        prefix + "cluster_registration_tokens", AsyncMock(return_value=["tok"])
+    )
+    services = AsyncMock(return_value={"model-5-1.static"})
+    monkeypatch.setattr(prefix + "calculate_model_ai_proxy_services", services)
+    ensure = AsyncMock()
+    monkeypatch.setattr(prefix + "mcp_handler.ensure_wasm_plugin", ensure)
+    cache = {}
+    await sync_model_ai_proxy(_Cfg(), None, None, MODEL_ID, synced_cache=cache)
+
+    services.return_value = {"model-5-2.static"}
+    ensure.side_effect = RuntimeError("timed out")
+    with pytest.raises(RuntimeError):
+        await sync_model_ai_proxy(_Cfg(), None, None, MODEL_ID, synced_cache=cache)
+
+    services.return_value = {"model-5-1.static"}
+    ensure.side_effect = None
+    await sync_model_ai_proxy(_Cfg(), None, None, MODEL_ID, synced_cache=cache)
+    assert ensure.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_a_delete_that_carries_only_the_id_strips_the_credential(monkeypatch):
+    @asynccontextmanager
+    async def session():
+        yield None
+
+    monkeypatch.setattr("gpustack.server.controllers.async_session", session)
+    sync = AsyncMock()
+    monkeypatch.setattr("gpustack.server.controllers.sync_model_ai_proxy", sync)
+    controller = ModelController.__new__(ModelController)
+    controller._disable_gateway = False
+    controller._config = None
+    controller._higress_extension_api = None
+    controller._ai_proxy_cache = {}
+    controller._sync_decision_entry = AsyncMock()
+    event = Event(type=EventType.DELETED, data=None)
+    event.id = MODEL_ID
+
+    await controller._reconcile(event)
+
+    assert sync.await_args.kwargs["model_id"] == MODEL_ID
+
+
+@pytest.mark.asyncio
 async def test_a_versioned_pd_target_is_read_from_the_frozen_plan(monkeypatch):
     """The engines of a versioned PD deployment run on the plan saved at
     commit, not on the backend definitions as they stand: the gateway reads
@@ -1192,3 +1384,46 @@ async def test_a_plain_priority_target_still_reads_the_live_seed(monkeypatch):
 
     assert captured["model"] is model
     assert captured["seeds"] == seeds
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_request_keeps_the_name_that_the_deployment_serves(
+    monkeypatch,
+):
+    """The request that starts a deployment goes through the same provider entry
+    as every later one: an alias becomes the deployment's name on the way to
+    whoever holds it, and a LoRA name stays."""
+    from unittest.mock import MagicMock
+
+    from gpustack.server import cold_start
+
+    model = _model()
+    model.lora_list = [LoraListEntry(lora_name="adapter-a")]
+    name = f"model-{MODEL_ID}-0"
+    monkeypatch.setattr(cold_start, "_gate", MagicMock())
+    monkeypatch.setattr(
+        cold_start,
+        "entry_registry",
+        lambda model_id: McpBridgeRegistry(name=name, type="static"),
+    )
+    nobody = AsyncMock(return_value=(None, [], {}))
+    prefix = "gpustack.server.controllers."
+    monkeypatch.setattr(prefix + "_load_model_destination_inputs", nobody)
+    services = await calculate_model_ai_proxy_services(None, model)
+    assert services == {f"{name}.static"}
+
+    captured = await _run_sync(
+        monkeypatch,
+        model,
+        [_target(1, overridden_model_name="base:adapter-a")],
+        {None: _destinations(*services)},
+    )
+
+    (rule,) = captured["kwargs"]["expected_match_rules"]
+    assert set(rule.service) == services
+    (provider,) = captured["kwargs"]["expected_providers"]
+    assert provider["modelMapping"] == {
+        "base": "base",
+        "base:adapter-a": "base:adapter-a",
+        "*": "base",
+    }

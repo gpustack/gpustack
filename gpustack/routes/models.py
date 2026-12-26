@@ -88,6 +88,7 @@ from gpustack.schemas.models import (
     SourceEnum,
     shared_cache_service_ids_by_role,
     require_backend_family,
+    schedule_sets_floor,
 )
 from gpustack.schemas.cache_services import (
     CacheService,
@@ -125,7 +126,7 @@ from gpustack.api.tenant import (
     tenant_list_conditions,
 )
 from gpustack.server.db import async_session
-from gpustack.server.bus import Event
+from gpustack.server.bus import Event, EventType
 from gpustack.server.deps import (
     ListParamsDep,
     SessionDep,
@@ -190,6 +191,7 @@ from gpustack.server.controllers import (
     model_spec_digest,
     serving_model,
 )
+from gpustack.server.sleep_reconcile import is_at_rest, take_back_withdrawn
 from gpustack.server.model_revisions import (
     append_revision,
     deployment_spec,
@@ -203,6 +205,17 @@ from gpustack.server.model_revisions import (
     public_pd_plan,
     record_update,
 )
+from gpustack.server.model_write_hooks import (
+    enrich_models,
+    enrich_watched_model,
+    has_model_enrichment,
+    keep_autoscaled_replicas,
+    prepare_model_update,
+    require_autoscaling_available,
+    validate_model_write,
+)
+from gpustack.server.scaling_intent import status_after_user_write
+from gpustack.server.replica_writer import ReplicaSource, write_replicas
 from gpustack.server.scaling_scheduler import compute_desired_replicas
 from gpustack.server.cache_provider_catalog import get_cache_provider
 from gpustack.server.lora_adapters_discovery import list_adapters_for_base
@@ -230,10 +243,16 @@ from gpustack.utils.inference_backend import (
 )
 from gpustack.routes.model_common import (
     ModelStateFilterEnum,
+    ScalingModeFilterEnum,
     build_category_conditions,
     categories_filter,
     model_state_condition,
     model_state_stream_filter,
+    RunModeFilterEnum,
+    run_mode_condition,
+    run_mode_stream_filter,
+    scaling_mode_condition,
+    scaling_mode_stream_filter,
 )
 from gpustack.config.config import get_global_config
 from gpustack.utils.grafana import (
@@ -259,9 +278,13 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
-def _make_model_watch_filter(categories, state=None):
-    """Match the watch stream against category and state business filters."""
+def _make_model_watch_filter(categories, state=None, scaling_mode=None, run_mode=None):
+    """Match the watch stream against the list's business filters."""
     predicates = []
+    if scaling_mode is not None:
+        predicates.append(lambda data: scaling_mode_stream_filter(data, scaling_mode))
+    if run_mode is not None:
+        predicates.append(lambda data: run_mode_stream_filter(data, run_mode))
     if state is not None:
         predicates.append(lambda data: model_state_stream_filter(data, state))
     if categories:
@@ -274,6 +297,15 @@ def _make_model_watch_filter(categories, state=None):
         return True
 
     return _visible
+
+
+def _mode_conditions(
+    scaling_mode: Optional[ScalingModeFilterEnum],
+    run_mode: Optional[RunModeFilterEnum],
+) -> List[Any]:
+    """Both filters apply together; combinations no row can have match nothing."""
+    conditions = (scaling_mode_condition(scaling_mode), run_mode_condition(run_mode))
+    return [condition for condition in conditions if condition is not None]
 
 
 @router.get("", response_model=ModelsPublic)
@@ -289,6 +321,15 @@ async def get_models(
     cluster_id: DatabaseId = None,
     backend: Optional[str] = Query(None, description="Filter by backend."),
     include_pd_status: bool = False,
+    scaling_mode: Optional[ScalingModeFilterEnum] = Query(
+        default=None,
+        description="Filter by who sets the replica count.",
+    ),
+    run_mode: Optional[RunModeFilterEnum] = Query(
+        default=None,
+        description="Filter by whether the deployment runs in a resource pool.",
+    ),
+    request: Request = None,
 ):
     fuzzy_fields = {}
     if search:
@@ -308,8 +349,10 @@ async def get_models(
                 ctx,
                 fields=fields,
                 fuzzy_fields=fuzzy_fields,
-                filter_func=_make_model_watch_filter(categories, state),
-                event_transform=_add_watch_fingerprint,
+                filter_func=_make_model_watch_filter(
+                    categories, state, scaling_mode, run_mode
+                ),
+                event_transform=_watch_event_transform(request),
             ),
             media_type="text/event-stream",
         )
@@ -323,6 +366,8 @@ async def get_models(
         state_condition = model_state_condition(state)
         if state_condition is not None:
             extra_conditions.append(state_condition)
+
+        extra_conditions += _mode_conditions(scaling_mode, run_mode)
 
         order_by = params.order_by
         if order_by:
@@ -347,15 +392,19 @@ async def get_models(
             fields=fields,
             order_by=order_by,
         )
-        if not include_pd_status:
+        enriched = has_model_enrichment(request)
+        if not include_pd_status and not enriched:
             return result
-        _, statuses = await list_pd_revision_status(session, result.items)
+        statuses = {}
+        if include_pd_status:
+            _, statuses = await list_pd_revision_status(session, result.items)
         rows = []
         for model in result.items:
             row = ModelPublic.model_validate(model)
             if model.pd_revision_state is not None:
                 row.pd_revision_status = statuses.get(model.id)
             rows.append(row)
+        await enrich_models(request, session, rows)
         return ModelsPublic(items=rows, pagination=result.pagination)
 
 
@@ -405,6 +454,19 @@ async def _add_watch_fingerprint(event: Event) -> None:
         _with_fingerprint(event.data)
 
 
+def _watch_event_transform(request: Optional[Request]):
+    """Give a watch event what the list response of the same row carries."""
+    if not has_model_enrichment(request):
+        return _add_watch_fingerprint
+
+    async def transform(event: Event) -> None:
+        await _add_watch_fingerprint(event)
+        if isinstance(event.data, ModelPublic) and event.type != EventType.DELETED:
+            await enrich_watched_model(request, event.data)
+
+    return transform
+
+
 def _check_configuration(request: Optional[Request], model: Model) -> None:
     """Check the caller's precondition on the authorized, locked row."""
     if request is None:
@@ -424,6 +486,7 @@ async def get_model(
     session: SessionDep,
     ctx: TenantContextDep,
     id: int,
+    request: Request = None,
 ):
     model = await Model.one_by_id(session, id, options=[selectinload(Model.instances)])
     assert_resource_visible(ctx, model, not_found_message="Model not found")
@@ -442,6 +505,7 @@ async def get_model(
         )
         if active is not None:
             public.pd_running_plan = public_pd_plan(active.plan)
+    await enrich_models(request, session, [public], include_evaluations=True)
     return public
 
 
@@ -797,6 +861,7 @@ def _merge_scaling_schedule_update(
     if (
         schedule
         and schedule.enabled
+        and not schedule_sets_floor(model_in.autoscaling_policy, schedule)
         and "replicas" in model_in.model_fields_set
         and model_in.replicas != stored.replicas
     ):
@@ -820,6 +885,9 @@ def apply_scaling_schedule_baseline(
     effective right now so the model doesn't run at a stale count until the
     scheduler's next tick. A submitted ``replicas`` is ignored in this mode.
 
+    Beside an enabled autoscaling policy the schedule is only a floor and the
+    submitted count stands.
+
     Call this as a server-side assignment *after* validation. Validating a
     rewritten ``replicas`` would make checks depend on the current wall clock:
     the value is a point-in-time output of the schedule, not caller intent.
@@ -827,12 +895,22 @@ def apply_scaling_schedule_baseline(
     schedule = getattr(model_in, "scaling_schedule", None)
     if not schedule or not schedule.enabled:
         return
+    if schedule_sets_floor(model_in.autoscaling_policy, schedule):
+        return
     if schedule.paused:
         model_in.replicas = 0
         return
     effective = compute_desired_replicas(schedule)
     if effective is not None:
         model_in.replicas = effective
+
+
+def _schedule_owns_replicas(spec: ModelSpecBase) -> bool:
+    """Whether the schedule sets the count, which nobody sets by hand then."""
+    schedule = spec.scaling_schedule
+    return bool(schedule and schedule.enabled) and not schedule_sets_floor(
+        spec.autoscaling_policy, schedule
+    )
 
 
 def _max_intended_replicas(
@@ -852,11 +930,10 @@ def _max_intended_replicas(
     if not schedule or not schedule.enabled:
         return model_in.replicas
     # An enabled schedule always carries a baseline and at least one rule.
-    return max(
-        model_in.replicas,
-        schedule.baseline_replicas,
-        *(rule.replicas for rule in schedule.rules),
-    )
+    counts = [model_in.replicas, *(rule.replicas for rule in schedule.rules)]
+    if not schedule_sets_floor(model_in.autoscaling_policy, schedule):
+        counts.append(schedule.baseline_replicas)
+    return max(counts)
 
 
 def _is_schedule_pause_only_update(
@@ -905,7 +982,7 @@ def _is_stop_only_update(
     """Whether the only change is pausing a schedule or scaling manually to zero."""
     if not isinstance(model_in, ModelUpdate) or stored is None:
         return False
-    if effective.scaling_schedule and effective.scaling_schedule.enabled:
+    if _schedule_owns_replicas(effective):
         return _is_schedule_pause_only_update(model_in, stored)
     return (
         "replicas" in model_in.model_fields_set
@@ -1121,15 +1198,11 @@ async def validate_model_in(
     # A stricter engine policy must not prevent releasing an existing allocation.
     # A zero-replica edit can still change runtime settings and needs validation.
     stopping_only = _is_stop_only_update(model_in, stored, effective)
-    pause_only = (
-        stopping_only
-        and effective.scaling_schedule
-        and effective.scaling_schedule.enabled
-    )
+    pause_only = stopping_only and _schedule_owns_replicas(effective)
     stopping_existing = (
         stored is not None
         and isinstance(getattr(effective, "disaggregation", None), DisaggregationSpec)
-        and (pause_only or _max_intended_replicas(effective) == 0)
+        and (stopping_only or _max_intended_replicas(effective) == 0)
     )
     await validate_pd_config(
         session,
@@ -1161,7 +1234,7 @@ async def validate_model_in(
             await validate_gpu_type_selector(session, effective, cluster_id=cluster_id)
 
     if (
-        not pause_only
+        not stopping_only
         and effective.gpu_selector is not None
         and _max_intended_replicas(effective) > 0
     ):
@@ -2345,6 +2418,14 @@ async def _persist_model_create(
     if org_scoped_default:
         model_in_dict["access_policy"] = AccessPolicyEnum.ALLOWED_PRINCIPALS
 
+    # A create that asks for no replicas is a stopped deployment from the start.
+    model_in_dict["scaling_status"] = status_after_user_write(
+        None,
+        previous_replicas=model_in.replicas or 1,
+        replicas=model_in.replicas,
+        schedule=model_in.scaling_schedule,
+        policy=model_in.autoscaling_policy,
+    )
     model: Model = await Model.create(session, source=model_in_dict, auto_commit=False)
     # The pre-create evaluation runs on a ModelSpec copy whose meta (this
     # contract included) never reaches the persisted row, and nothing
@@ -2475,6 +2556,7 @@ async def create_model(
     request: Request = None,
 ):
     with ManagementAudit(ctx, "model.create", request) as audit:
+        require_autoscaling_available(request, model_in)
         if model_in.cluster_id is None:
             # The column is NOT NULL, so an omitted cluster_id would only surface
             # after the insert fails, as a bare 500. The requirement lives on this
@@ -2488,6 +2570,11 @@ async def create_model(
             ctx, session, model_in.cluster_id
         )
         audit.bind_tenant(target_org_id)
+        # Before anything looks at the cluster: the plan and the hook answer
+        # with what they find there.
+        await assert_cluster_belongs_to_org(
+            ctx, session, model_in.cluster_id, target_org_id, cluster=cluster
+        )
         plan = None
         if model_in.pd_plan_commit is not None:
             if (
@@ -2495,9 +2582,6 @@ async def create_model(
                 == PrincipalType.SYSTEM
             ):
                 raise ForbiddenException(message="Workers cannot commit a PD preview")
-            await assert_cluster_belongs_to_org(
-                ctx, session, model_in.cluster_id, target_org_id, cluster=cluster
-            )
             pd_probe = await prepare_pd_plan_probe(
                 session,
                 model_in,
@@ -2513,6 +2597,9 @@ async def create_model(
                 probe=pd_probe,
             )
         plan_options = {"plan": plan} if plan is not None else {}
+        # After the plan confirmation, which compares the submitted settings:
+        # a hook may complete them with defaults.
+        await validate_model_write(request, session, model_in, None)
         await _check_model_create(
             session, ctx, model_in, target_org_id, cluster, **plan_options
         )
@@ -2673,7 +2760,7 @@ def _apply_replica_override(model_in: ModelCreate, replicas: int) -> None:
     the form's Replicas field edits in that mode too.
     """
     model_in.replicas = replicas
-    if model_in.scaling_schedule and model_in.scaling_schedule.enabled:
+    if _schedule_owns_replicas(model_in):
         model_in.scaling_schedule.baseline_replicas = replicas
 
 
@@ -2988,6 +3075,29 @@ async def _prepare_import_pd_plan(
     return deployment.model_copy(deep=True, update={"pd_plan_commit": commit})
 
 
+async def _entry_write_refusals(
+    request: Optional[Request],
+    session: AsyncSession,
+    model_in: ModelCreate,
+    existing: Optional[Model],
+    dry_run: bool,
+) -> List[str]:
+    """A plugin's refusal of one entry, reported beside its other problems."""
+    if existing is not None:
+        # The document does not carry it and the overwrite keeps it, so the
+        # entry has to go with the pool the deployment is in.
+        model_in.resource_pool_id = existing.resource_pool_id
+    try:
+        await validate_model_write(
+            request, session, model_in, existing, dry_run=dry_run
+        )
+    except HTTPException as e:
+        if e.status_code >= 500:
+            raise
+        return [e.message]
+    return []
+
+
 def _prepare_pd_overwrite(
     request: DeploymentImportRequest,
     plan: DeploymentPlanEntry,
@@ -3012,6 +3122,7 @@ async def _plan_import(
     import_in: DeploymentImportRequest,
     target_org_id: int,
     clusters: _ClusterMaps,
+    request: Optional[Request] = None,
 ) -> List[_ImportItem]:
     """Work out what importing this document would do, writing nothing.
 
@@ -3083,6 +3194,11 @@ async def _plan_import(
         )
         _default_distributed_inference(
             model_in, model_in, get_backend_family(model_in, backend_families)
+        )
+        plan.errors.extend(
+            await _entry_write_refusals(
+                request, session, model_in, existing, import_in.dry_run
+            )
         )
         # Snapshot before the checks below normalize LoRA names and the
         # replica count in place: the diff is against what the user wrote.
@@ -3170,6 +3286,7 @@ async def import_models(
     session: SessionDep,
     ctx: TenantContextDep,
     import_in: DeploymentImportRequest,
+    request: Request = None,
 ):
     """Apply a deployment document, or none of it.
 
@@ -3184,6 +3301,12 @@ async def import_models(
         loaded = await asyncio.to_thread(load_deployments, import_in.content)
     except ValueError as e:
         raise BadRequestException(message=str(e))
+
+    # Refused as a whole rather than noted per entry: no edit of the document
+    # short of removing the feature makes it importable here.
+    for item in loaded:
+        if item.entry is not None:
+            require_autoscaling_available(request, item.entry)
 
     # A misspelled name would otherwise just not take effect, and the caller
     # would be told a count they never asked for is what will be written.
@@ -3214,7 +3337,9 @@ async def import_models(
     )
 
     clusters = await _org_cluster_maps(session, target_org_id)
-    items = await _plan_import(session, loaded, import_in, target_org_id, clusters)
+    items = await _plan_import(
+        session, loaded, import_in, target_org_id, clusters, request
+    )
     plans = [item.plan for item in items]
     valid = not any(plan.errors for plan in plans)
     if import_in.dry_run:
@@ -3305,9 +3430,22 @@ async def _persist_model_update(
     patch["scaling_schedule"] = _preserve_scaling_schedule_pause(
         model_in.scaling_schedule, existing
     )
-    if patch["scaling_schedule"] and patch["scaling_schedule"].paused:
+    if (
+        patch["scaling_schedule"]
+        and patch["scaling_schedule"].paused
+        and not schedule_sets_floor(
+            patch["autoscaling_policy"], patch["scaling_schedule"]
+        )
+    ):
         patch["replicas"] = 0
-    await ModelService(session).update(existing, patch, auto_commit=False)
+    patch["scaling_status"] = status_after_user_write(
+        existing.scaling_status,
+        previous_replicas=existing.replicas,
+        replicas=patch["replicas"],
+        schedule=patch["scaling_schedule"],
+        policy=patch["autoscaling_policy"],
+    )
+    await write_replicas(ModelService(session), existing, ReplicaSource.USER, patch)
     # Same decision-API image contract as the create and PUT paths: an
     # import replaces the deployment's whole desired state, so the
     # contract is republished (or cleared) against the imported row too.
@@ -3505,6 +3643,7 @@ async def update_model(
     request: Request = None,
 ):
     with ManagementAudit(ctx, "model.update", request, id) as audit:
+        await prepare_model_update(request, ctx, id, model_in)
         pd_probe = await _prepare_model_update_pd_probe(session, ctx, id, model_in)
         if (
             model_in.pd_plan_commit is not None
@@ -3525,10 +3664,17 @@ async def update_model(
             not model.updated_at
             or expected.replace("Z", "+00:00") != model.updated_at.isoformat()
         ):
+            # Consoles without the code take an unknown text for this conflict,
+            # and tell others apart by phrases that must not appear here: see
+            # test_console_of_an_earlier_release_knows_the_conflict.
             raise ConflictException(
-                message="Model changed after the proposal. Request a new proposal."
+                message="The deployment has changed since it was opened. "
+                "Refresh it and try again.",
+                details={"code": "model_updated_at_conflict"},
             )
         options = {"pd_probe": pd_probe} if pd_probe is not None else {}
+        if request is not None:
+            options["request"] = request
         return await save_model_update(
             session, ctx, model, model_in, audit=audit, **options
         )
@@ -3596,6 +3742,14 @@ def _engine_command_changed(
     return False
 
 
+async def _commit_update(session: AsyncSession, model: Model, rested: bool) -> None:
+    """Commit an edit. A deployment it starts keeps the replicas that were leaving."""
+    resumed = await take_back_withdrawn(session, model, rested)
+    await session.commit()
+    if resumed:
+        await ModelInstanceService(session).invalidate_instances(resumed)
+
+
 async def save_model_update(
     session: AsyncSession,
     ctx: TenantContext,
@@ -3606,6 +3760,7 @@ async def save_model_update(
     rollback_revision: Optional[ModelRevision] = None,
     restart: bool = False,
     pd_probe: Optional[PDModelProbe] = None,
+    request: Optional[Request] = None,
 ) -> Model:
     """Apply a validated edit and its history atomically; the parent is locked."""
     try:
@@ -3623,10 +3778,26 @@ async def save_model_update(
             if audit is not None:
                 audit.record("committed", resource=result)
             return result
+        require_autoscaling_available(
+            request, model_in, None if rollback_revision is not None else model
+        )
         confirm_options = {"pd_probe": pd_probe} if pd_probe is not None else {}
         plan = await _confirm_pd_model_update(
             session, ctx, model, model_in, **confirm_options
         )
+        # After the plan confirmation, which compares the submitted settings:
+        # these replace counts and may complete settings with defaults.
+        keep_autoscaled_replicas(request, model_in, model)
+        # A new cluster is checked before the hook, which answers with what it
+        # finds there.
+        same_cluster = model_in.cluster_id == model.cluster_id
+        await assert_cluster_belongs_to_org(
+            ctx,
+            session,
+            None if same_cluster else model_in.cluster_id,
+            model.owner_principal_id,
+        )
+        await validate_model_write(request, session, model_in, model)
         latest = None if is_system else await ensure_baseline(session, model)
         before = deployment_spec(model) if latest is not None else None
         # A rollback replays the saved spelling. Worker dispatch uses that
@@ -3670,6 +3841,7 @@ async def save_model_update(
         )
         if preserve_backend_names:
             runtime_options["preserve_backend_names"] = True
+        rested = is_at_rest(model)
         await _apply_model_update(session, ctx, model, model_in, **runtime_options)
         saved = None
         if latest is not None:
@@ -3706,7 +3878,7 @@ async def save_model_update(
                 )
             await _restart_after_save(session, model, saved)
         else:
-            await session.commit()
+            await _commit_update(session, model, rested)
         if audit is not None:
             audit.record("committed", resource=model)
     except HTTPException:
@@ -4239,6 +4411,7 @@ async def _apply_model_update(
         "cluster_id",
         "image_name",
         "backend_version",
+        "autoscaling_policy",
     ):
         if field not in fields_set:
             object.__setattr__(model_in, field, getattr(model, field))
@@ -4263,7 +4436,13 @@ async def _apply_model_update(
     )
     # Server-side assignment, after validation: validation must see the replica
     # count the caller submitted, not the schedule-driven one.
-    if "scaling_schedule" in fields_set:
+    # A policy that is turned on or off decides whether the stored schedule sets
+    # the count or is only a floor, so the edit concerns the schedule too.
+    owner_changes = user_kind != PrincipalType.SYSTEM and (
+        schedule_sets_floor(model.autoscaling_policy, model.scaling_schedule)
+        != schedule_sets_floor(model_in.autoscaling_policy, model_in.scaling_schedule)
+    )
+    if owner_changes or "scaling_schedule" in fields_set:
         apply_scaling_schedule_baseline(model_in)
     await validate_shared_kv_cache(
         session,
@@ -4275,7 +4454,18 @@ async def _apply_model_update(
     )
 
     model_in.model_fields_set.discard("pd_plan_commit")
-    await ModelService(session).update(model, model_in, auto_commit=False)
+    if user_kind != PrincipalType.SYSTEM and (
+        owner_changes or fields_set & {"replicas", "scaling_schedule"}
+    ):
+        # Server-owned, so not part of the request; saved with it below.
+        model.scaling_status = status_after_user_write(
+            model.scaling_status,
+            previous_replicas=model.replicas,
+            replicas=model_in.replicas,
+            schedule=model_in.scaling_schedule,
+            policy=model_in.autoscaling_policy,
+        )
+    await write_replicas(ModelService(session), model, ReplicaSource.USER, model_in)
     if backend_switched and model.meta:
         cleaned_meta = strip_backend_context_meta(model.meta)
         if cleaned_meta != model.meta:

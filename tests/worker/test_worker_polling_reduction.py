@@ -1,11 +1,16 @@
+import asyncio
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
+
+import pytest
 
 from gpustack.client.worker_manager_clients import WorkerStatusClient
 from gpustack.schemas.workers import WorkerStatus, WorkerStatusPublic
 from gpustack.utils.task import watch_reconnect_delay
 from gpustack.worker import worker as worker_module
 from gpustack.worker import worker_manager as worker_manager_module
+from gpustack.worker.model_file_manager import ModelFileManager
+from gpustack.worker.serve_manager import ServeManager
 
 
 def _status_payload() -> WorkerStatusPublic:
@@ -156,3 +161,29 @@ def test_watch_reconnect_delay_within_bounds():
     samples = [watch_reconnect_delay(2.0, 10.0) for _ in range(50)]
     assert all(2.0 <= delay <= 10.0 for delay in samples)
     assert len(set(samples)) > 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "manager, watch, resource",
+    [
+        (ServeManager, "watch_models", "models"),
+        (ServeManager, "watch_model_instances_event", "model_instances"),
+        (ModelFileManager, "watch_model_files", "model_files"),
+    ],
+)
+async def test_what_places_a_replica_reconnects_within_five_seconds(
+    monkeypatch, manager, watch, resource
+):
+    awatch = AsyncMock(side_effect=[ConnectionError()] * 50 + [asyncio.CancelledError])
+    follower = manager.__new__(manager)
+    monkeypatch.setattr(manager, "_worker_id", 1, raising=False)
+    clientset = SimpleNamespace(**{resource: SimpleNamespace(awatch=awatch)})
+    monkeypatch.setattr(manager, "_clientset", clientset, raising=False)
+    follower._prerun = lambda: None
+    pause = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", pause)
+    await getattr(follower, watch)()
+    delays = [call.args[0] for call in pause.await_args_list]
+    assert len(delays) == 50
+    assert all(2.0 <= delay <= 5.0 for delay in delays)

@@ -16,6 +16,18 @@ from gpustack.server.server import Server
 from gpustack.utils import process as process_utils
 
 
+@pytest.fixture(autouse=True)
+def reports_open(monkeypatch):
+    """A Server that stops here takes no more reports, but the process goes on.
+
+    The writes replaced here empty the buffer without the IDs that belong to it,
+    so each test has IDs of its own.
+    """
+    monkeypatch.setattr(mc, "_reports_closed", False)
+    monkeypatch.setattr(mc, "gateway_details_by_id", {})
+    monkeypatch.setattr(mc, "_writing_by_id", {})
+
+
 @pytest.mark.asyncio
 async def test_flush_gateway_metrics_loop_survives_error(monkeypatch):
     """A flush error must not escape the loop. If it did, the exception would

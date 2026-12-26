@@ -165,6 +165,7 @@ def test_create_model_audit_correlates_request(
         models, "_resolve_target_org", AsyncMock(return_value=(10, None))
     )
     monkeypatch.setattr(models, "_check_model_create", AsyncMock())
+    monkeypatch.setattr(models, "assert_cluster_belongs_to_org", AsyncMock())
     persist = AsyncMock(return_value=saved)
     monkeypatch.setattr(models, "_persist_model_create", persist)
     correlation_id = "58b22218-a907-423b-b323-a7d6478bf731"

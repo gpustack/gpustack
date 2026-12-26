@@ -1858,6 +1858,97 @@ def test_managed_worker_unavailable_ignores_the_servers_own_downtime(monkeypatch
     assert WorkerController._managed_worker_unavailable(worker) is True
 
 
+@pytest.mark.asyncio
+async def test_a_replica_coming_up_on_a_lost_worker_says_so_until_it_returns(
+    cache_instances,
+):
+    """A starting replica keeps the state its Worker reported last, and its
+    message tells why it does not move; the note goes when the Worker is back."""
+    worker = linux_nvidia_1_4090_24gx1()
+    starting = new_model_instance(
+        1, "starting", 1, worker_id=worker.id, state=ModelInstanceStateEnum.STARTING
+    )
+    starting.state_message = ""
+
+    async def reconcile(state, unreachable, changed_fields):
+        worker.state, worker.unreachable = state, unreachable
+        worker.heartbeat_time = datetime.now(timezone.utc)
+        event = Event(
+            type=EventType.UPDATED, data=worker, changed_fields=changed_fields
+        )
+        with (
+            patch(
+                "gpustack.server.controllers.async_session",
+                return_value=mock_async_session(),
+            ),
+            patch(
+                "gpustack.server.controllers.ModelInstance.all_by_field",
+                AsyncMock(return_value=[starting]),
+            ),
+            patch(
+                "gpustack.server.controllers.ModelInstanceService.update",
+                new_callable=AsyncMock,
+            ) as update,
+        ):
+            await WorkerController(MagicMock())._reconcile(event)
+        return update
+
+    lost = await reconcile(
+        WorkerStateEnum.UNREACHABLE,
+        True,
+        {"state": (WorkerStateEnum.READY, WorkerStateEnum.UNREACHABLE)},
+    )
+    lost.assert_awaited_once()
+    assert lost.await_args.args[1] == {
+        "state_message": "Worker is unreachable from the server"
+    }
+
+    starting.state_message = "Worker is unreachable from the server"
+    back = await reconcile(
+        WorkerStateEnum.READY,
+        False,
+        {"state": (WorkerStateEnum.UNREACHABLE, WorkerStateEnum.READY)},
+    )
+    back.assert_awaited_once()
+    assert back.await_args.args[1] == {"state_message": ""}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("back", [True, False], ids=["reconnected", "still_lost"])
+async def test_an_unreachable_event_handled_after_its_worker_returned_marks_nothing(
+    legacy_worker, back
+):
+    """Worker events queue up behind a busy controller. The one saying the
+    Worker was lost may be handled after it reconnected; the replicas it serves
+    again must not be marked unreachable, or traffic to them stops."""
+    state = legacy_worker
+    lost = state.main.model_copy(deep=True)
+    lost.unreachable = True
+    lost.state = WorkerStateEnum.UNREACHABLE
+    if not back:
+        state.main.unreachable = True
+        state.main.state = WorkerStateEnum.UNREACHABLE
+
+    await WorkerController(MagicMock())._reconcile(
+        Event(
+            type=EventType.UPDATED,
+            data=lost,
+            changed_fields={
+                "state": (WorkerStateEnum.READY, WorkerStateEnum.UNREACHABLE)
+            },
+        )
+    )
+
+    if back:
+        state.update.assert_not_awaited()
+    else:
+        state.update.assert_awaited_once()
+        assert (
+            state.update.await_args.args[1]["state"]
+            == ModelInstanceStateEnum.UNREACHABLE
+        )
+
+
 @pytest.mark.parametrize(
     "raw_status,expected",
     [

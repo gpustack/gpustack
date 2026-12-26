@@ -1,14 +1,28 @@
 """Database-related utilities shared across GPUStack components."""
 
+from contextlib import contextmanager
+import hashlib
+import logging
+import math
 import re
-from typing import List, Optional, Tuple
+import time
+from typing import Iterator, List, Optional, Tuple
 from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
 
 import asyncpg
-from sqlalchemy import Engine, event
+from sqlalchemy import Engine, event, text
 from sqlalchemy.dialects.postgresql import base as pg_base
 
+logger = logging.getLogger(__name__)
+
 _pg_version_patched = False
+
+DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS = 600
+_MIGRATION_LOCK_LOG_INTERVAL_SECONDS = 30.0
+_PG_MIGRATION_LOCK_POLL_INTERVAL_SECONDS = 2.0
+_MYSQL_MIGRATION_LOCK_SLICE_SECONDS = 30
+_MYSQL_MAX_LOCK_NAME_LENGTH = 64
+_MYSQL_DB_HASH_LENGTH = 16
 
 OPENGAUSS_SHA256_AUTH_HINT = (
     "If you are connecting to openGauss, standard PostgreSQL drivers do not "
@@ -250,3 +264,240 @@ def patch_pg_version_info() -> None:
             return tuple(int(x) if x is not None else 0 for x in m.group(1, 2, 3))
 
     pg_base.PGDialect._get_server_version_info = _patched
+
+
+def _advisory_lock_key(name: str) -> int:
+    """Derive a deterministic signed 64-bit advisory lock key from a lock name.
+
+    PostgreSQL and openGauss take a 64-bit integer for
+    ``pg_try_advisory_xact_lock``. Deriving the key from SHA-256 avoids
+    depending on server-side ``hashtext`` and keeps migration lock keys
+    disjoint from 32-bit ``hashtext`` keys used elsewhere.
+    """
+    digest = hashlib.sha256(name.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], byteorder="big", signed=True)
+
+
+def _mysql_database_name(connection) -> str:
+    """Return the target MySQL/OceanBase database name for lock scoping."""
+    engine = getattr(connection, "engine", None)
+    url = getattr(engine, "url", None)
+    db_name = getattr(url, "database", None)
+    if isinstance(db_name, str) and db_name.strip():
+        return db_name.strip()
+    result = connection.execute(text("SELECT DATABASE()")).scalar()
+    return result.strip() if isinstance(result, str) else ""
+
+
+def _mysql_migration_lock_name(connection, lock_name: str) -> str:
+    """Scope a MySQL/OceanBase ``GET_LOCK`` name to the target database (<=64 chars).
+
+    ``GET_LOCK`` names are server-wide on MySQL and OceanBase, so appending a
+    deterministic hash of the database name prevents separate GPUStack
+    databases on the same server from blocking each other during migrations.
+    """
+    db_name = _mysql_database_name(connection)
+    db_hash = hashlib.sha256(db_name.encode("utf-8")).hexdigest()[
+        :_MYSQL_DB_HASH_LENGTH
+    ]
+    max_prefix = _MYSQL_MAX_LOCK_NAME_LENGTH - 1 - _MYSQL_DB_HASH_LENGTH
+    return f"{lock_name[:max_prefix]}.{db_hash}"
+
+
+def _acquire_pg_migration_lock(
+    connection,
+    lock_name: str,
+    timeout_seconds: int,
+    poll_interval_seconds: float,
+    log_interval_seconds: float,
+) -> None:
+    if not connection.in_transaction():
+        raise RuntimeError(
+            "PostgreSQL migration lock must be acquired inside an active "
+            "migration transaction"
+        )
+    # A database may default to REPEATABLE READ. The first poll would then fix what
+    # this transaction sees, and after a wait it would read the version table from
+    # before the other server finished and run its migrations again. PostgreSQL
+    # accepts this only before the first query of the transaction.
+    connection.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+    pg_key = _advisory_lock_key(lock_name)
+    start = time.monotonic()
+    deadline = start + timeout_seconds
+    last_log: Optional[float] = None
+
+    while True:
+        acquired = bool(
+            connection.execute(
+                text("SELECT pg_try_advisory_xact_lock(CAST(:key AS BIGINT))"),
+                {"key": pg_key},
+            ).scalar()
+        )
+        if acquired:
+            return
+
+        now = time.monotonic()
+        elapsed = now - start
+        if now >= deadline:
+            raise TimeoutError(
+                f"Timed out after {timeout_seconds}s waiting for database "
+                f"migration lock '{lock_name}'"
+            )
+        if last_log is None or (now - last_log) >= log_interval_seconds:
+            logger.info(
+                "Waiting for database migration lock '%s' (another server is "
+                "running database migrations; elapsed %.0fs / %ds)",
+                lock_name,
+                elapsed,
+                timeout_seconds,
+            )
+            last_log = now
+        remaining = deadline - now
+        time.sleep(min(poll_interval_seconds, remaining))
+
+
+def _acquire_mysql_migration_lock(
+    connection,
+    scoped_lock_name: str,
+    timeout_seconds: int,
+    slice_seconds: int,
+    log_interval_seconds: float,
+) -> None:
+    start = time.monotonic()
+    deadline = start + timeout_seconds
+    last_log: Optional[float] = None
+    first_probe = True
+
+    while True:
+        if first_probe:
+            wait = 0
+            first_probe = False
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Timed out after {timeout_seconds}s waiting for database "
+                    f"migration lock '{scoped_lock_name}'"
+                )
+            wait = min(slice_seconds, max(1, int(math.ceil(remaining))))
+
+        lock_status = connection.execute(
+            text("SELECT GET_LOCK(:name, :timeout)"),
+            {"name": scoped_lock_name, "timeout": wait},
+        ).scalar()
+        connection.commit()
+
+        if lock_status == 1:
+            return
+        if lock_status != 0:
+            raise RuntimeError(
+                f"Failed to acquire database migration lock "
+                f"'{scoped_lock_name}' (GET_LOCK returned {lock_status!r})"
+            )
+
+        now = time.monotonic()
+        elapsed = now - start
+        if now >= deadline:
+            raise TimeoutError(
+                f"Timed out after {timeout_seconds}s waiting for database "
+                f"migration lock '{scoped_lock_name}'"
+            )
+        if last_log is None or (now - last_log) >= log_interval_seconds:
+            logger.info(
+                "Waiting for database migration lock '%s' (another server is "
+                "running database migrations; elapsed %.0fs / %ds)",
+                scoped_lock_name,
+                elapsed,
+                timeout_seconds,
+            )
+            last_log = now
+
+
+def _release_mysql_migration_lock(connection, scoped_lock_name: str) -> None:
+    if getattr(connection, "closed", False) or getattr(
+        connection, "invalidated", False
+    ):
+        return
+    try:
+        if connection.in_transaction():
+            connection.rollback()
+        connection.execute(
+            text("SELECT RELEASE_LOCK(:name)"),
+            {"name": scoped_lock_name},
+        )
+        connection.commit()
+    except Exception:
+        logger.warning(
+            "Failed to release database migration lock '%s'",
+            scoped_lock_name,
+            exc_info=True,
+        )
+
+
+@contextmanager
+def migration_lock(
+    connection,
+    lock_name: str,
+    timeout_seconds: int = DEFAULT_MIGRATION_LOCK_TIMEOUT_SECONDS,
+    poll_interval_seconds: float = _PG_MIGRATION_LOCK_POLL_INTERVAL_SECONDS,
+    slice_seconds: int = _MYSQL_MIGRATION_LOCK_SLICE_SECONDS,
+    log_interval_seconds: float = _MIGRATION_LOCK_LOG_INTERVAL_SECONDS,
+) -> Iterator[None]:
+    """Serialize online Alembic migrations across concurrent server processes.
+
+    - PostgreSQL / openGauss: acquires a transaction-scoped advisory lock via
+      ``pg_try_advisory_xact_lock`` inside the active migration transaction.
+      The lock is released automatically on commit or rollback, avoiding
+      session-lock leaks behind transaction-mode connection poolers such as
+      PgBouncer.
+    - MySQL / OceanBase: acquires a database-scoped ``GET_LOCK`` in slices and
+      releases it via ``RELEASE_LOCK`` in ``finally`` after the migration
+      transaction completes.
+    - SQLite and other dialects: no-op.
+
+    Args:
+        connection: Active SQLAlchemy ``Connection`` used for the migration.
+        lock_name: Logical name for this migration stream.
+        timeout_seconds: Maximum total wait in seconds before raising
+            ``TimeoutError`` (default 600s).
+        poll_interval_seconds: Polling interval in seconds for PostgreSQL /
+            openGauss ``pg_try_advisory_xact_lock``.
+        slice_seconds: Wait slice in seconds for each MySQL / OceanBase
+            ``GET_LOCK`` call.
+        log_interval_seconds: Interval in seconds between repeated waiting log
+            messages.
+
+    Raises:
+        RuntimeError: When PostgreSQL lock acquisition is called outside an
+            active transaction, or when ``GET_LOCK`` returns an error status.
+        TimeoutError: When the lock cannot be acquired within
+            ``timeout_seconds``.
+    """
+    dialect = connection.dialect.name
+    if dialect == "postgresql":
+        _acquire_pg_migration_lock(
+            connection,
+            lock_name,
+            timeout_seconds,
+            poll_interval_seconds,
+            log_interval_seconds,
+        )
+        yield
+        return
+
+    if dialect != "mysql":
+        yield
+        return
+
+    scoped_name = _mysql_migration_lock_name(connection, lock_name)
+    _acquire_mysql_migration_lock(
+        connection,
+        scoped_name,
+        timeout_seconds,
+        slice_seconds,
+        log_interval_seconds,
+    )
+    try:
+        yield
+    finally:
+        _release_mysql_migration_lock(connection, scoped_name)

@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import logging
 import threading
@@ -17,6 +18,11 @@ from gpustack.schemas.common import Pagination
 from .generated_http_client import HTTPClient
 
 logger = logging.getLogger(__name__)
+
+# How long a watch waits for its response headers, and then for each line. The
+# Server sends an empty line in a quiet stream at least every
+# 2 * _HEARTBEAT_INTERVAL_SECONDS (30), so silence for longer means it is gone.
+WATCH_IDLE_TIMEOUT_SECONDS = 45
 
 
 class CacheServiceInstanceClient:
@@ -181,7 +187,12 @@ class CacheServiceInstanceClient:
             stop_condition = lambda event: False
 
         with self._client.get_httpx_client().stream(
-            "GET", self._url, params=params, timeout=None
+            "GET",
+            self._url,
+            params=params,
+            timeout=httpx.Timeout(
+                connect=10, read=WATCH_IDLE_TIMEOUT_SECONDS, write=10, pool=10
+            ),
         ) as response:
             raise_if_response_error(response)
             for line in response.iter_lines():
@@ -209,90 +220,87 @@ class CacheServiceInstanceClient:
             stop_condition = lambda event: False
 
         try:
-            async with self._client.get_async_httpx_client().stream(
-                "GET",
-                self._url,
-                params=params,
-                timeout=httpx.Timeout(connect=10, read=None, write=10, pool=10),
-            ) as response:
+            async with contextlib.AsyncExitStack() as stack:
+                # The read timeout is off because a quiet stream is normal;
+                # the idle check below bounds the body. The response headers
+                # get the same bound here: a load balancer can accept the
+                # connection for a Server that is gone, and nothing else
+                # would ever end the wait for them.
+                response = await asyncio.wait_for(
+                    stack.enter_async_context(
+                        self._client.get_async_httpx_client().stream(
+                            "GET",
+                            self._url,
+                            params=params,
+                            timeout=httpx.Timeout(
+                                connect=10, read=None, write=10, pool=10
+                            ),
+                        )
+                    ),
+                    timeout=WATCH_IDLE_TIMEOUT_SECONDS,
+                )
                 await async_raise_if_response_error(response)
 
-                # Connection is up. The server's replay_existing=True snapshot
-                # that follows is authoritative, so drop any stale entries
-                # from a prior session — items deleted while we were
-                # disconnected won't get a DELETED event (already gone from
-                # DB) and would otherwise persist in the cache forever.
-                # Flip _watch_started here (not before connect) so that a
-                # failed connect doesn't leave list()/get() reading an empty
-                # cache while believing it's authoritative.
+                # Connection is up, so the stream now carries every change.
+                # The replay of existing items that opens it says nothing about
+                # when it is complete, and a cache that answered from the replay
+                # alone would report items it has not reached yet as missing.
+                # It starts from a full listing instead, read after the stream
+                # began: whatever changes later arrives on the stream. This
+                # also drops entries from a prior session -- items deleted
+                # while disconnected get no DELETED event. Flip _watch_started
+                # only now, so that until then list()/get() go to the API.
                 first_start = False
                 if self._enable_cache:
+                    snapshot = await self._list_for_cache(params)
                     with self._cache_lock:
                         self._cache.clear()
+                        self._cache.update(snapshot)
                         self._initial_sync_logged = False
                         first_start = not self._watch_started
                         self._watch_started = True
                     if first_start:
                         logger.debug(f"cache-service-instances cache watch started")
 
-                lines = response.aiter_lines()
-                while True:
-                    try:
-                        line = await asyncio.wait_for(lines.__anext__(), timeout=45)
-                        if line:
-                            event_data = json.loads(line)
-                            event = Event(**event_data)
-
-                            # Update cache if enabled
-                            if self._enable_cache:
-                                await self._update_cache_from_event(event)
-
-                                # Log cache size after initial events (approximately)
-                                if (
-                                    not self._initial_sync_logged
-                                    and event.type == EventType.CREATED
-                                ):
-                                    # Check if we have accumulated enough items (heuristic)
-                                    with self._cache_lock:
-                                        cache_size = len(self._cache)
-                                    if cache_size > 0:
-                                        # Set a flag to avoid repeated logging
-                                        self._initial_sync_logged = True
-                                        logger.debug(
-                                            f"cache-service-instances cache populated with {cache_size} items"
-                                        )
-
-                            # Skip the callback if the event is still ID-only after
-                            # cache update (e.g. DELETED for an item this client
-                            # never saw). Subscribers like ServeManager call
-                            # model_validate(event.data) and would otherwise fail;
-                            # also they can't act without the full object.
-                            if (
-                                isinstance(event.data, dict)
-                                and event.id is not None
-                                and set(event.data.keys()) == {"id"}
-                            ):
-                                logger.debug(
-                                    f"Skipping callback for ID-only {event.type} event on cache-service-instances {event.id}"
-                                )
-                            elif callback:
-                                if asyncio.iscoroutinefunction(callback):
-                                    await callback(event)
-                                else:
-                                    callback(event)
-                            if stop_condition(event):
-                                break
-                    except StopAsyncIteration:
-                        # Surface as an exception (not a clean return) so the
-                        # caller's reconnect loop hits its `except` branch and
-                        # respects its backoff — otherwise a server that keeps
-                        # closing the stream would trigger a tight reconnect loop.
-                        raise ConnectionError("Watch stream closed by server")
-                    except asyncio.TimeoutError:
-                        # Re-raise as asyncio.TimeoutError (not the built-in
-                        # TimeoutError) — on Python 3.10 they are distinct
-                        # classes and callers may catch the asyncio variant.
-                        raise asyncio.TimeoutError("watch timeout")
+                # The stream goes into the cache as fast as it arrives, and the
+                # callbacks run in order behind it. A reconnect replays every
+                # item, and a callback may take seconds over one (starting a
+                # replica, say); read in step with the callbacks, the rest of
+                # the replay waited behind it while the cache, already
+                # authoritative, answered "no such item" for all of it.
+                pending: asyncio.Queue = asyncio.Queue()
+                reader = asyncio.create_task(
+                    self._read_watch_stream(response.aiter_lines(), pending)
+                )
+                try:
+                    while True:
+                        event = await pending.get()
+                        if isinstance(event, Exception):
+                            raise event
+                        # Skip the callback if the event is still ID-only after
+                        # cache update (e.g. DELETED for an item this client
+                        # never saw). Subscribers like ServeManager call
+                        # model_validate(event.data) and would otherwise fail;
+                        # also they can't act without the full object.
+                        if (
+                            isinstance(event.data, dict)
+                            and event.id is not None
+                            and set(event.data.keys()) == {"id"}
+                        ):
+                            logger.debug(
+                                f"Skipping callback for ID-only {event.type} event on cache-service-instances {event.id}"
+                            )
+                        elif callback:
+                            if asyncio.iscoroutinefunction(callback):
+                                await callback(event)
+                            else:
+                                callback(event)
+                        if stop_condition(event):
+                            break
+                finally:
+                    reader.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await reader
         finally:
             # When awatch is no longer running the cache is not authoritative
             # — flip _watch_started=False so list()/get() fall back to direct
@@ -304,6 +312,63 @@ class CacheServiceInstanceClient:
                     if self._watch_started:
                         self._watch_started = False
                         self._cache.clear()
+
+    async def _list_for_cache(
+        self, params: Dict[str, Any]
+    ) -> Dict[Any, CacheServiceInstancePublic]:
+        """Every item the watch with ``params`` covers, keyed by id."""
+        query = {key: value for key, value in params.items() if key != "watch"}
+        query["page"] = -1
+        response = await self._client.get_async_httpx_client().get(
+            self._url, params=query
+        )
+        await async_raise_if_response_error(response)
+        listed = CacheServiceInstancesPublic.model_validate(response.json())
+        return {item.id: item for item in listed.items}
+
+    async def _read_watch_stream(self, lines, pending: asyncio.Queue) -> None:
+        """Apply each watch event to the cache and hand it on; hand on the
+        error that ends the stream instead."""
+        try:
+            while True:
+                try:
+                    line = await asyncio.wait_for(
+                        lines.__anext__(), timeout=WATCH_IDLE_TIMEOUT_SECONDS
+                    )
+                except StopAsyncIteration:
+                    # Surface as an exception (not a clean return) so the
+                    # caller's reconnect loop hits its `except` branch and
+                    # respects its backoff — otherwise a server that keeps
+                    # closing the stream would trigger a tight reconnect loop.
+                    raise ConnectionError("Watch stream closed by server")
+                except asyncio.TimeoutError:
+                    # Re-raise as asyncio.TimeoutError (not the built-in
+                    # TimeoutError) — on Python 3.10 they are distinct
+                    # classes and callers may catch the asyncio variant.
+                    raise asyncio.TimeoutError("watch timeout")
+                if not line:
+                    continue
+                event = Event(**json.loads(line))
+                if self._enable_cache:
+                    await self._update_cache_from_event(event)
+
+                    # Log cache size after initial events (approximately)
+                    if (
+                        not self._initial_sync_logged
+                        and event.type == EventType.CREATED
+                    ):
+                        with self._cache_lock:
+                            cache_size = len(self._cache)
+                        if cache_size > 0:
+                            self._initial_sync_logged = True
+                            logger.debug(
+                                f"cache-service-instances cache populated with {cache_size} items"
+                            )
+                pending.put_nowait(event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            pending.put_nowait(e)
 
     def get_cached(self, id: int) -> Optional[CacheServiceInstancePublic]:
         """Read the current watch snapshot without falling back to HTTP.

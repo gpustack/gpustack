@@ -7,7 +7,7 @@ import json
 import re
 import time
 import zlib
-from collections import Counter
+from collections import Counter, defaultdict
 from typing import Annotated, List, Optional
 
 import aiohttp
@@ -50,6 +50,7 @@ from gpustack.observability.request_traces import (
     search_request_trace_page,
 )
 from gpustack.observability.trace_search import HttpStatusFilter, search_trace_entries
+from gpustack.observability.tracing import PUBLIC_INFERENCE_PATHS
 from gpustack.schemas.model_usage_details import ModelUsageDetails
 from gpustack.schemas.models import Model, ModelInstance, member_worker_ids
 from gpustack.schemas.principals import Principal, PrincipalType
@@ -120,14 +121,22 @@ async def _populate_request_metrics(
         usage.completed,
         usage.prompt_token_count,
         usage.completion_token_count,
+        usage.request_path,
     ).where(
         usage.model_id == model_id,
         usage.request_id.in_(request_ids),
     )
     metrics = {}
-    for request_id, ttft, completed, input_tokens, output_tokens in await session.exec(
-        statement
-    ):
+    paths = defaultdict(set)
+    for (
+        request_id,
+        ttft,
+        completed,
+        input_tokens,
+        output_tokens,
+        path,
+    ) in await session.exec(statement):
+        paths[request_id].add(path)
         # A gateway fallback can report multiple observations under one ID.
         if request_id in metrics or (ttft is None and not completed):
             metrics[request_id] = None
@@ -141,6 +150,11 @@ async def _populate_request_metrics(
     for row in rows:
         if row.observation_source == "platform" and row.request_id in request_ids:
             row.request_metrics = metrics.get(row.request_id)
+            # The gateway keeps the path out of its span, as it has the query in it.
+            if row.path is None and len(paths[row.request_id]) == 1:
+                (path,) = paths[row.request_id]
+                if path in PUBLIC_INFERENCE_PATHS:
+                    row.path = path
 
 
 @router.get("/capabilities")

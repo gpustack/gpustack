@@ -27,12 +27,15 @@ from gpustack.schemas.models import (
     DistributedServerCoordinateModeEnum,
     DistributedServers,
     ModelInstanceSubordinateWorker,
+    GPU_SET_ASIDE,
     ModelInstanceStateEnum,
+    POOL_GPU_IN_USE,
     ModelInstanceWorkload,
     SourceEnum,
 )
 from gpustack.server.bus import Event, EventType
 from gpustack.worker import log_sources
+from gpustack.worker.fast_load import failed_before as fast_load_failed_before
 from gpustack.worker.log_export import EngineLogExport
 from gpustack.worker.log_sources import (
     CappedLogWriter,
@@ -544,6 +547,53 @@ def test_sync_model_instances_state_marks_main_unreachable_when_subordinate_unre
         ),
     )
     assert manager._log_persistence == {}
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_news_of_an_unreachable_replica_has_the_worker_look_at_it(answers):
+    """The Server sends the replicas that still are unreachable once the Worker
+    is back. The Worker leaves the engine alone and reports what it finds."""
+    manager, clientset = _build_serve_manager()
+    instance = new_model_instance(
+        1, "replica", 1, worker_id=1, state=ModelInstanceStateEnum.UNREACHABLE
+    )
+    instance.worker_ip = "127.0.0.1"
+    instance.port = 8000
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
+    model = new_model(1, "test", 1, huggingface_repo_id="Qwen/Qwen2.5-0.5B-Instruct")
+    model.backend = BackendEnum.VLLM
+    model.backend_version = "0.8.0"
+
+    with (
+        patch(
+            "gpustack.worker.serve_manager.get_workload",
+            return_value=SimpleNamespace(state="running"),
+        ),
+        patch("gpustack.worker.serve_manager.is_ready", return_value=answers),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_get_model", return_value=model),
+        patch.object(manager, "_get_health_check_path", return_value="/health"),
+        patch.object(manager, "_ensure_container_log_persistence"),
+        patch.object(manager, "_sync_observed_model_meta"),
+        patch.object(manager, "_start_model_instance") as start,
+        patch.object(manager, "_restart_model_instance") as restart,
+        patch.object(manager, "_stop_model_instance") as stop,
+        patch.object(manager, "_report_model_instance") as report,
+    ):
+        manager._handle_model_instance_event(
+            Event(type=EventType.UPDATED, data=instance)
+        )
+        report.assert_not_called()
+        manager.sync_model_instances_state()
+
+    start.assert_not_called()
+    restart.assert_not_called()
+    stop.assert_not_called()
+    if answers:
+        report.assert_called_once()
+        assert report.call_args.kwargs["state"] == ModelInstanceStateEnum.RUNNING
+    else:
+        report.assert_not_called()
 
 
 def test_restart_error_model_instance_uses_transient_backoff_count():
@@ -3518,6 +3568,67 @@ def test_error_state_surfaces_workload_state_message():
     )
 
 
+def test_error_state_removes_the_compile_cache_that_failed_the_start(tmp_path):
+    manager, clientset = _build_serve_manager()
+    manager._config.cache_dir = str(tmp_path / "cache")
+    manager._serve_log_dir = str(tmp_path / "logs")
+    instance = new_model_instance(
+        1, "qwen", 1, worker_id=1, state=ModelInstanceStateEnum.STARTING
+    )
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
+    entry = tmp_path / "cache/vllm/torch_compile_cache/torch_aot_compile/1041b8afcd"
+    entry.mkdir(parents=True)
+    log = container_log_path(Path(manager._serve_log_dir), "qwen", 1, 0)
+    log.parent.mkdir(parents=True)
+    log.write_text(f"InductorError: RuntimeError: Failed to import {entry}/a.py\n")
+
+    with (
+        patch(
+            "gpustack.worker.serve_manager.get_workload",
+            return_value=SimpleNamespace(state="Failed", state_message=""),
+        ),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_update_model_instance") as update,
+    ):
+        manager.sync_model_instances_state()
+
+    assert not entry.exists()
+    assert update.call_args.kwargs["state"] == ModelInstanceStateEnum.ERROR
+
+
+@pytest.mark.parametrize(
+    "state, injected, stops",
+    [
+        (ModelInstanceStateEnum.STARTING, ["--load-format=fastsafetensors"], True),
+        (ModelInstanceStateEnum.STARTING, ["--host", "h"], False),
+        # A replica that served had read its weights before it failed.
+        (ModelInstanceStateEnum.RUNNING, ["--load-format=fastsafetensors"], False),
+    ],
+)
+def test_a_failed_start_with_fastsafetensors_is_not_repeated(
+    tmp_path, state, injected, stops
+):
+    manager, clientset = _build_serve_manager()
+    manager._config.cache_dir = str(tmp_path / "cache")
+    manager._serve_log_dir = str(tmp_path / "logs")
+    instance = new_model_instance(1, "qwen", 1, worker_id=1, state=state)
+    instance.injected_backend_parameters = injected
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
+
+    with (
+        patch(
+            "gpustack.worker.serve_manager.get_workload",
+            return_value=SimpleNamespace(state="Failed", state_message=""),
+        ),
+        patch.object(manager, "_is_provisioning", return_value=False),
+        patch.object(manager, "_update_model_instance") as update,
+    ):
+        manager.sync_model_instances_state()
+
+    assert fast_load_failed_before(manager._serve_log_dir, 1) == stops
+    assert update.call_args.kwargs["state"] == ModelInstanceStateEnum.ERROR
+
+
 def test_error_state_falls_back_to_generic_message():
     manager, clientset = _build_vgpu_manager(worker_id=1)
 
@@ -3678,6 +3789,28 @@ def test_workload_failure_appends_the_exit_code():
         )
         == "Error (exit code 1)"
     )
+
+
+@pytest.mark.parametrize(
+    "claim, reason, told",
+    [
+        (
+            "outside every resource pool",
+            'it belongs to resource pool "p"',
+            GPU_SET_ASIDE,
+        ),
+        ('[GPU-1] of resource pool "p"', "it does not belong to it", POOL_GPU_IN_USE),
+        ("[GPU-1] outside every resource pool", "it is not one of them", None),
+    ],
+)
+def test_workload_failure_says_plainly_that_a_pool_has_the_gpu(claim, reason, told):
+    message = (
+        "Pod was rejected: Allocate failed due to rpc error: code = "
+        f"FailedPrecondition desc = pod ns/a may take only accelerators {claim}, "
+        f"cannot allocate card rtx:GPU-2: {reason}, which is unexpected"
+    )
+    workload = SimpleNamespace(state_message=message, exits=[])
+    assert _describe_workload_failure(workload) == (told or message)
 
 
 def test_workload_failure_keeps_the_image_pull_diagnosis():

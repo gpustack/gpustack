@@ -928,3 +928,122 @@ async def test_delete_reraises_other_api_errors(monkeypatch, ops):
 
     with pytest.raises(client.exceptions.ApiException):
         await ops._delete(_INSTANCE_TYPE, "denied")
+
+
+_POOLS = "device.gpustack.ai/accelerator.pools"
+
+
+def _devices(record=None, version="7"):
+    annotations = {"other": "kept"}
+    if record is not None:
+        annotations[_POOLS] = record
+    return {"metadata": {"resourceVersion": version, "annotations": annotations}}
+
+
+@pytest.mark.parametrize(
+    "record, pools",
+    [
+        (None, {}),
+        ("{}", {}),
+        ('{"GPU-1": "p"}', {"GPU-1": "p"}),
+        ("GPU-1", None),
+        ("[]", None),
+        ("null", None),
+        ('{"GPU-1": ""}', None),
+        ('{" ": "p"}', None),
+        ('{"GPU-1": 1}', None),
+    ],
+)
+def test_accelerator_pools_reads_the_record_as_the_operator_does(record, pools):
+    assert cluster_apis.accelerator_pools(_devices(record)) == pools
+
+
+@pytest.fixture
+def crd(monkeypatch):
+    crd = MagicMock()
+    monkeypatch.setattr(cluster_apis.client, "CustomObjectsApi", lambda api: crd)
+    return crd
+
+
+@pytest.mark.asyncio
+async def test_pool_record_is_written_for_the_version_that_was_read(ops, crd):
+    crd.get_cluster_custom_object = AsyncMock(
+        side_effect=[_devices('{"GPU-1": "p"}'), _devices('{"GPU-2": "q"}', "8")]
+    )
+    conflict = client.exceptions.ApiException(status=http.HTTPStatus.CONFLICT)
+    crd.patch_cluster_custom_object = AsyncMock(side_effect=[conflict, {"done": 1}])
+
+    result = await ops.update_accelerator_pools(
+        "node", lambda pools: {**pools, "GPU-3": "p"}
+    )
+
+    assert result == {"done": 1}
+    sent = crd.patch_cluster_custom_object.await_args.kwargs
+    assert (sent["group"], sent["version"], sent["plural"], sent["name"]) == (
+        "worker.gpustack.ai",
+        "v1alpha1",
+        "devices",
+        "node",
+    )
+    assert sent["body"] == {
+        "metadata": {
+            "resourceVersion": "8",
+            "annotations": {_POOLS: '{"GPU-2": "q", "GPU-3": "p"}'},
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_empty_pool_record_is_removed(ops, crd):
+    crd.get_cluster_custom_object = AsyncMock(return_value=_devices('{"GPU-1": "p"}'))
+    crd.patch_cluster_custom_object = AsyncMock(return_value={})
+
+    await ops.update_accelerator_pools("node", lambda pools: {})
+
+    body = crd.patch_cluster_custom_object.await_args.kwargs["body"]
+    assert body["metadata"]["annotations"] == {_POOLS: None}
+
+
+@pytest.mark.asyncio
+async def test_pool_record_that_is_right_is_not_written(ops, crd):
+    crd.get_cluster_custom_object = AsyncMock(return_value=_devices())
+    crd.patch_cluster_custom_object = AsyncMock()
+
+    assert await ops.update_accelerator_pools("node", lambda pools: {}) == _devices()
+    crd.patch_cluster_custom_object.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pool_record_of_a_node_without_devices(ops, crd):
+    crd.get_cluster_custom_object = AsyncMock(
+        side_effect=client.exceptions.ApiException(status=http.HTTPStatus.NOT_FOUND)
+    )
+
+    assert await ops.update_accelerator_pools("node", lambda pools: {"a": "b"}) is None
+
+
+@pytest.mark.asyncio
+async def test_a_resource_all_of_which_is_taken_is_still_there(monkeypatch, ops):
+    """A device plugin that no longer offers one leaves it at zero."""
+
+    def node(name, capacity):
+        return client.V1Node(
+            metadata=client.V1ObjectMeta(name=name),
+            status=client.V1NodeStatus(
+                capacity=capacity, allocatable={"nvidia.com/gpu.shared": "0"}
+            ),
+        )
+
+    nodes = [
+        node("a", {"cpu": "8", "nvidia.com/gpu.shared": "10"}),
+        node("b", {"cpu": "8", "nvidia.com/gpu.shared": "0"}),
+        node("c", None),
+    ]
+    api = MagicMock()
+    api.list_node = AsyncMock(return_value=client.V1NodeList(items=nodes))
+    monkeypatch.setattr(cluster_apis.client, "CoreV1Api", lambda _: api)
+    assert await ops.list_node_resources() == {
+        "a": {"cpu", "nvidia.com/gpu.shared"},
+        "b": {"cpu"},
+        "c": set(),
+    }

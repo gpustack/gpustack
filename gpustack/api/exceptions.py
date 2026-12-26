@@ -145,6 +145,15 @@ async def async_raise_if_response_error(response: httpx.Response):  # noqa: C901
 def raise_if_response_error(response: httpx.Response):  # noqa: C901
     if response.status_code < status.HTTP_400_BAD_REQUEST:
         return
+    # The body of a streamed response is there only once it was read.
+    try:
+        response.read()
+    except httpx.ReadError as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            reason="Unknown",
+            message=str(e),
+        )
     raise_errors(response)
 
 

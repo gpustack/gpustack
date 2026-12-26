@@ -1823,7 +1823,10 @@ def _resolve_router_bundle(  # noqa: C901
         name == 'SGLang Model Gateway'
         and bundled is None
         and artifact
-        and artifact.dependencies.get('sgl-router')
+        # A catalog Runner lists the packages it ships, and every one that
+        # carries the Gateway lists `sglang-router`. Upstream SGLang images
+        # from 1.0.0 ship only the native `sgl-router` and may not say so.
+        and artifact.dependencies
         and not artifact.dependencies.get('sglang-router')
     ):
         issues.append(

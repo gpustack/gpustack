@@ -922,6 +922,40 @@ def test_estimate_partial_usage_clamps_input_token_to_at_least_one(monkeypatch):
     assert metric.input_token == 1
 
 
+@pytest.mark.parametrize("status_code", [400, 404, 429, 500, 503, 504])
+def test_a_refused_request_costs_no_tokens(status_code):
+    # A header-only refusal, and an answer the gateway gave in place of the
+    # engine, are reported with completed=false like a stream that was cut.
+    metric = ModelUsageMetrics(
+        model="m",
+        completed=False,
+        status_code=status_code,
+        request_content_bytes=4096,
+        output_chunk_count=1,
+    )
+    _estimate_partial_usage(metric)
+    assert (metric.input_token, metric.output_token, metric.total_token) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("status_code", [200, None])
+@pytest.mark.parametrize("chunks", [0, 10])
+def test_a_request_the_client_gave_up_is_counted(monkeypatch, status_code, chunks):
+    # The engine worked on it. Without the last message nothing says how much,
+    # and a client that left before the answer began has no status either.
+    monkeypatch.setattr("gpustack.envs.USAGE_ESTIMATED_BYTES_PER_INPUT_TOKEN", 4)
+    monkeypatch.setattr("gpustack.envs.USAGE_ESTIMATED_TOKENS_PER_OUTPUT_CHUNK", 1)
+    metric = ModelUsageMetrics(
+        model="m",
+        completed=False,
+        status_code=status_code,
+        request_content_bytes=4096,
+        output_chunk_count=chunks,
+    )
+    _estimate_partial_usage(metric)
+    assert (metric.input_token, metric.output_token) == (1024, chunks)
+    assert metric.total_token == 1024 + chunks
+
+
 # ---------------------------------------------------------------------------
 # _trim_details_buffer_locked — bounds details buffer under flush failure
 # ---------------------------------------------------------------------------

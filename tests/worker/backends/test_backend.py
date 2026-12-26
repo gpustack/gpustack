@@ -2269,6 +2269,72 @@ def test_set_cache_env_respects_user_override(
     assert not (tmp_path / subdirectory).exists()
 
 
+@pytest.mark.parametrize("backend_class, variable, subdirectory", CACHE_ENV_BACKENDS)
+def test_set_cache_env_keeps_the_value_set_on_the_worker(
+    tmp_path, monkeypatch, backend_class, variable, subdirectory
+):
+    monkeypatch.setenv(variable, "/fast-disk/cache")
+    backend = backend_class.__new__(backend_class)
+    backend._config = types.SimpleNamespace(cache_dir=str(tmp_path))
+
+    env = {}
+    backend._set_cache_env(env, variable, subdirectory)
+
+    assert env == {variable: "/fast-disk/cache"}
+    assert not (tmp_path / subdirectory).exists()
+
+
+@pytest.mark.parametrize(
+    "env, obstacle",
+    [
+        ({}, "file"),
+        ({}, "read-only"),
+        ({"GPUSTACK_MODEL_RUNTIME_UID": "999999"}, None),
+    ],
+)
+def test_set_cache_env_leaves_out_an_unusable_directory(
+    tmp_path, monkeypatch, caplog, env, obstacle
+):
+    """The engine must start without a cache rather than not at all."""
+    if obstacle == "file":
+        (tmp_path / "vllm").write_text("")
+    if obstacle == "read-only":
+        monkeypatch.setattr("os.access", lambda *_: False)
+    backend = VLLMServer.__new__(VLLMServer)
+    backend._config = types.SimpleNamespace(cache_dir=str(tmp_path))
+
+    given = dict(env)
+    backend._set_cache_env(env, "VLLM_CACHE_ROOT", "vllm")
+
+    assert env == given
+    assert "VLLM_CACHE_ROOT will not be set" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "mirrored, in_container, mounted",
+    [(False, False, True), (False, True, False), (True, True, False)],
+)
+def test_compile_cache_is_mounted_for_a_worker_on_the_host(
+    tmp_path, monkeypatch, mirrored, in_container, mounted
+):
+    monkeypatch.setattr(
+        "gpustack_runtime.envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT", mirrored
+    )
+    monkeypatch.setattr(
+        "gpustack.worker.backends.base._in_container", lambda: in_container
+    )
+    backend = VLLMServer.__new__(VLLMServer)
+    backend._config = types.SimpleNamespace(cache_dir=str(tmp_path))
+    backend._model_path = "/models/qwen/model"
+    backend._model = types.SimpleNamespace(volume_mounts=None)
+    backend._pd_injection = lambda: None
+
+    backend._set_cache_env({}, "VLLM_CACHE_ROOT", "vllm")
+    paths = [m.path for m in backend._get_configured_mounts()]
+
+    assert (str(tmp_path / "vllm") in paths) is mounted
+
+
 def _vllm_backend_with_kv_cache(
     extended_kv_cache,
     cache_config=None,

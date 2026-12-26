@@ -59,6 +59,15 @@ from gpustack.utils.sglang_port_layout import (
 )
 from gpustack.utils.version import version_in_range
 from gpustack.utils.model_config import get_hf_text_config
+from gpustack.worker.compile_cache import SGLANG_CACHE_SUBDIRECTORY
+from gpustack.worker.engine_sleep import has_host_memory_for, weights_size
+from gpustack.utils.engine_sleep import (
+    SGLANG_ENABLE_SLEEP,
+    SGLANG_KEEP_WEIGHTS,
+    has_comparable_answers,
+    reads_weights_twice,
+    sleeps_in_pool,
+)
 from gpustack.worker.backends.base import (
     InferenceServer,
     cal_distributed_parallelism_arguments,
@@ -458,6 +467,7 @@ class SGLangServer(InferenceServer):
             ],
             resources=resources,
             mounts=mounts,
+            files=self._get_sleep_control_files() or None,
             ports=ports,
         )
         if self._should_enable_rdma(resources):
@@ -605,7 +615,7 @@ class SGLangServer(InferenceServer):
 
         # Persist the compiled kernel caches so repeated starts don't recompile.
         # From v0.5.18 SGLang also redirects the Triton/Inductor/FlashInfer caches here.
-        self._set_cache_env(env, "SGLANG_CACHE_DIR", "sglang")
+        self._set_cache_env(env, "SGLANG_CACHE_DIR", SGLANG_CACHE_SUBDIRECTORY)
 
         # Apply distributed environment variables
         if is_distributed:
@@ -764,6 +774,7 @@ class SGLangServer(InferenceServer):
             arguments.extend(
                 self._get_observability_arguments(user_backend_parameters, env)
             )
+            arguments.extend(self._get_sleep_arguments(env))
         arguments.extend(user_backend_parameters)
 
         # Match the served model name to the deployment name used in API requests.
@@ -791,6 +802,26 @@ class SGLangServer(InferenceServer):
         )
 
         return arguments, injected
+
+    def _get_sleep_arguments(self, env: Dict[str, str]) -> List[str]:
+        """Start the engine so that it can sleep, where the deployment wants that.
+
+        It also has to be told now whether its weights will go to host memory.
+        Where the deployment leaves that open they do, if they fit there today.
+        """
+        if not self._prepare_sleep_control(env):
+            return []
+        model, instance = self._model, self._model_instance
+        if sleeps_in_pool(instance):
+            # Others wait for the GPU, so nothing is read from disk again.
+            return [SGLANG_ENABLE_SLEEP, SGLANG_KEEP_WEIGHTS]
+        # The weights come back from disk only where a wrong result shows.
+        reloads = reads_weights_twice(model, instance) and has_comparable_answers(model)
+        keeps = not reloads or (
+            model.autoscaling_policy.sleep.level != "L2"
+            and has_host_memory_for(weights_size(instance))
+        )
+        return [SGLANG_ENABLE_SLEEP] + ([SGLANG_KEEP_WEIGHTS] if keeps else [])
 
     def _get_observability_arguments(
         self, user_args: List[str], env: Dict[str, str]

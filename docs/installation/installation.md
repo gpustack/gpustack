@@ -11,6 +11,7 @@
 - [Docker](https://docs.docker.com/engine/install/) must be installed. Docker Desktop is **not** supported.
 - Only Linux is supported for GPUStack worker nodes. If you use Windows, consider using WSL2 and avoid using Docker Desktop. macOS is not supported for GPUStack worker nodes.
 - Ensure the appropriate GPU drivers and container toolkits are installed for your hardware. See the [Installation Requirements](./requirements.md) for details.
+- Run Docker workers with `--privileged` and expose all host GPUs (`NVIDIA_VISIBLE_DEVICES=all`). Do not hide host GPUs inside an unprivileged worker container; to restrict a model to specific GPUs, use manual GPU selection (`gpu_selector`) when deploying the model.
 
 ## Install GPUStack Server
 
@@ -28,6 +29,8 @@ sudo docker run -d --name gpustack \
 !!! note
 
     GPUStack v2 uses a single unified container image for all GPU device types.
+
+    Use `--restart unless-stopped` or `--restart always` for the GPUStack server container rather than `--restart on-failure`. If the built-in gateway exits abnormally (for example, due to OOM or `SIGKILL`), the container may still exit with status code `0`, which `on-failure` does not restart.
 
 ## Startup
 

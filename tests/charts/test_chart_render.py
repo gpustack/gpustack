@@ -2079,6 +2079,30 @@ class TestWorkerOperatorSettingsAccess:
     cluster proxy, so it must be able to read and patch ``gpustack.ai``
     Settings."""
 
+    def test_worker_can_evict_the_pods_it_creates(self):
+        """Without this, a replica that autoscaling removes could not leave."""
+        roles = [
+            d
+            for d in render("--set", "worker.enabled=true")
+            if d["kind"] in ("Role", "ClusterRole")
+        ]
+        # An aggregated ClusterRole takes its rules from other roles and lists none.
+        (evicts,) = [
+            role
+            for role in roles
+            if any(
+                "pods/eviction" in rule.get("resources", [])
+                for rule in role.get("rules") or []
+            )
+        ]
+        verbs = {
+            resource: set(rule["verbs"])
+            for rule in evicts["rules"]
+            for resource in rule.get("resources", [])
+        }
+        assert verbs["pods/eviction"] == {"create"}
+        assert "create" in verbs["pods"]
+
     def test_worker_can_read_and_patch_settings(self):
         docs = render("--set", "worker.enabled=true")
         role = next(

@@ -675,6 +675,7 @@ async def test_create_failure_logs_stack_without_payload(setup, monkeypatch, cap
         model_routes, "_resolve_target_org", AsyncMock(return_value=(5, None))
     )
     monkeypatch.setattr(model_routes, "_check_model_create", AsyncMock())
+    monkeypatch.setattr(model_routes, "assert_cluster_belongs_to_org", AsyncMock())
     monkeypatch.setattr(
         model_routes,
         "_persist_model_create",

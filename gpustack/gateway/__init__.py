@@ -5,6 +5,7 @@ import os
 import logging
 import yaml
 import copy
+import threading
 from functools import partial
 from typing import Any, Dict, Tuple, List, Optional, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -17,10 +18,12 @@ from kubernetes_asyncio.config.incluster_config import (
     SERVICE_CERT_FILENAME,
 )
 from kubernetes_asyncio.client.rest import ApiException
+from tenacity import RetryError
 from gpustack.api.auth import (
     GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
+    GATEWAY_ENTRY_TOKEN_HEADER,
     GATEWAY_HOP_HEADER,
     GATEWAY_REQUEST_PRIORITY_HEADER,
 )
@@ -31,17 +34,18 @@ from urllib.parse import urlsplit
 from gpustack import envs
 from gpustack.gateway import client as gw_client
 from gpustack.gateway.client import (
-    McpBridge,
-    McpBridgeSpec,
     McpBridgeRegistry,
     WasmPluginMatchRule,
     WasmPluginSpec,
+)
+from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
+    NetworkingIstioIoV1Alpha3Api,
 )
 from gpustack.gateway.labels_annotations import managed_labels, match_labels
 from gpustack.gateway.utils import (
     async_video_regexes,
     default_mcp_bridge_name,
-    MCP_BRIDGE_KIND,
+    ensure_mcp_bridge,
     model_route_ingress_prefix,
     openai_model_prefixes,
     anthropic_model_exact,
@@ -51,7 +55,9 @@ from gpustack.gateway.utils import (
     gpustack_generic_proxy_router_name,
     mcp_ingress_equal,
     get_default_mcpbridge_ref,
-    hold_shared_object_lock,
+    ensure_internal_headers_filter,
+    internal_headers_filter_name,
+    repeat_internal_headers_filter,
     ensure_wasm_plugin,
     router_header_key,
     gpustack_original_path_header,
@@ -63,8 +69,14 @@ from gpustack.gateway.ext_auth import (
     ext_auth_resource_name,
     ext_auth_spec,
 )
-from gpustack.gateway.plugins import plugin_entry, plugin_spec_overrides
+from gpustack.gateway.plugin_refresh import http_refresh_targets
+from gpustack.gateway.plugins import (
+    plugin_entry,
+    plugin_spec_overrides,
+    report_outdated_plugins,
+)
 from gpustack.routes.plugins import route_plugins
+from gpustack.utils.network import split_gateway_upstream
 
 logger = logging.getLogger(__name__)
 
@@ -148,10 +160,16 @@ def get_gpustack_higress_registry(cfg: Config) -> McpBridgeRegistry:
         mcp_port = mcp_registry_port
         port = cfg.get_api_port()
         if cfg.gateway_mode == GatewayModeEnum.external:
-            address = cfg.get_advertise_address()
+            if cfg.gateway_server_address:
+                domain = cfg.gateway_server_address
+            else:
+                host = cfg.get_advertise_address()
+                domain = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            names, names_port = split_gateway_upstream(domain)
+            if names:
+                registry_type, domain, mcp_port = "dns", names, names_port
         elif cfg.gateway_mode == GatewayModeEnum.embedded:
-            address = "127.0.0.1"
-        domain = f"{address}:{port}"
+            domain = f"127.0.0.1:{port}"
 
     mcp_registry_name = (
         "gpustack"
@@ -232,105 +250,35 @@ def _redis_registry_from_config(
 
 
 async def ensure_mcp_resources(cfg: Config, api_client: k8s_client.ApiClient):
-    # use default name for embedded mode
+    from gpustack.routes.plugins.lb.gateway import REDIS_REGISTRY_NAME
+
     gateway_namespace = cfg.gateway_namespace
-    # Serialize with ensure_mcp_bridge on the same loop. Normal startup runs
-    # on a separate loop and finishes before the reconcilers start.
-    async with hold_shared_object_lock(
-        MCP_BRIDGE_KIND, gateway_namespace, default_mcp_bridge_name
-    ):
-        api = gw_client.NetworkingHigressIoV1Api(api_client)
-        try:
-            data: Dict[str, Any] = await api.get_mcpbridge(
-                namespace=gateway_namespace, name=default_mcp_bridge_name
-            )
-            default_bridge = McpBridge.model_validate(data)
-        except ApiException as e:
-            if e.status == 404:
-                default_bridge = None
-            else:
-                raise
-        target_registry = get_gpustack_higress_registry(cfg=cfg)
-        # The redis service the LB plugin's redis block points at, from
-        # --redis-url. Registered alongside the higress registry so the
-        # WasmPlugin config (a service name, not a raw host) always has a
-        # cluster behind it.
-        redis_registry = _redis_registry_from_config(cfg, gateway_namespace)
-        # Registered alongside the higress registry so the
-        # WasmPlugin config (a service name, not a raw host) always has a
-        # cluster behind it.
-        usage_ingest_registry = (
-            get_usage_ingest_registry(cfg) if cfg.usage_ingest_enabled() else None
+    # The redis service the LB plugin's redis block points at, from
+    # --redis-url. Registered alongside the higress registry so the
+    # WasmPlugin config (a service name, not a raw host) always has a
+    # cluster behind it.
+    redis_registry = _redis_registry_from_config(cfg, gateway_namespace)
+    usage_ingest_registry = (
+        get_usage_ingest_registry(cfg) if cfg.usage_ingest_enabled() else None
+    )
+    registries = [
+        get_gpustack_higress_registry(cfg=cfg),
+        redis_registry,
+        usage_ingest_registry,
+    ]
+    try:
+        await ensure_mcp_bridge(
+            client=gw_client.NetworkingHigressIoV1Api(api_client),
+            namespace=gateway_namespace,
+            mcp_bridge_name=default_mcp_bridge_name,
+            desired_registries=[r for r in registries if r],
+            # A registry whose feature was unset or became unusable must not
+            # stay behind: nothing references it, and the stale gateway config
+            # outlives the feature.
+            to_delete_names=[REDIS_REGISTRY_NAME, USAGE_INGEST_REGISTRY_NAME],
         )
-        registries_to_upsert = [
-            r for r in (target_registry, redis_registry, usage_ingest_registry) if r
-        ]
-        try:
-            if not default_bridge:
-                bridge = McpBridge(
-                    metadata={
-                        "name": default_mcp_bridge_name,
-                        "namespace": gateway_namespace,
-                    },
-                    spec=McpBridgeSpec(registries=registries_to_upsert),
-                )
-                await api.create_mcpbridge(namespace=gateway_namespace, body=bridge)
-            else:
-                should_update = False
-                registries = (
-                    default_bridge.spec.registries
-                    if default_bridge.spec and default_bridge.spec.registries
-                    else []
-                )
-                for upsert in registries_to_upsert:
-                    existing = next(
-                        (r for r in registries if r.name == upsert.name), None
-                    )
-                    if existing is None:
-                        if default_bridge.spec is None:
-                            default_bridge.spec = McpBridgeSpec()
-                        registries.append(upsert)
-                        default_bridge.spec.registries = registries
-                        should_update = True
-                    elif (
-                        existing.type != upsert.type
-                        or existing.domain != upsert.domain
-                        or existing.port != upsert.port
-                        or existing.protocol != upsert.protocol
-                    ):
-                        existing.type = upsert.type
-                        existing.domain = upsert.domain
-                        existing.port = upsert.port
-                        existing.protocol = upsert.protocol
-                        should_update = True
-                # A registry whose feature was unset or became unusable must not
-                # stay behind: nothing references it, and the stale gateway
-                # config outlives the feature.
-                stale_names = []
-                if redis_registry is None:
-                    from gpustack.routes.plugins.lb.gateway import REDIS_REGISTRY_NAME
-
-                    stale_names.append(REDIS_REGISTRY_NAME)
-                if usage_ingest_registry is None:
-                    stale_names.append(USAGE_INGEST_REGISTRY_NAME)
-                remaining = _without_registries(registries, stale_names)
-                if len(remaining) != len(registries):
-                    default_bridge.spec.registries = remaining
-                    should_update = True
-                if should_update:
-                    await api.edit_mcpbridge(
-                        namespace=gateway_namespace,
-                        name=default_mcp_bridge_name,
-                        body=default_bridge,
-                    )
-        except ApiException as e:
-            raise RuntimeError("Failed to ensure ingress resources") from e
-
-
-def _without_registries(
-    registries: List[McpBridgeRegistry], names: List[str]
-) -> List[McpBridgeRegistry]:
-    return [r for r in registries if r.name not in names]
+    except (ApiException, RetryError) as e:
+        raise RuntimeError("Failed to ensure ingress resources") from e
 
 
 async def ensure_ingress_resources(cfg: Config, api_client: k8s_client.ApiClient):
@@ -574,6 +522,9 @@ def _transformer_base_req_rules() -> List[Dict[str, Any]]:
             "remove",
             HeaderRule(
                 key=GATEWAY_AUTH_TOKEN_HEADER,
+            ),
+            HeaderRule(
+                key=GATEWAY_ENTRY_TOKEN_HEADER,
             ),
             # A caller must not be able to continue an arbitrary trace;
             # the mirror-ingress rule adds the server-derived value.
@@ -899,6 +850,10 @@ def token_usage_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
             'header_add': {
                 GATEWAY_AUTH_TOKEN_HEADER: cfg.get_derived_gateway_token(),
             },
+            # Opens the entries of deployments, and is on no other request.
+            'entry_header_add': {
+                GATEWAY_ENTRY_TOKEN_HEADER: cfg.get_derived_entry_token(),
+            },
             # Which request headers land on each usage-detail row as tags.
             # The operator's list when configured, else the client's user
             # agent — see ``attribution_headers``.
@@ -1119,21 +1074,44 @@ def validate_ai_statistics_plugin_content_types(cfg: Config):
             )
 
 
+def _preserve_matching_sha256(
+    spec_diff: Any,
+    bundled_sha256: Optional[str],
+) -> Any:
+    """Keep a verified ``spec.sha256`` across same-version restarts, and drop
+    it whenever ``spec.url`` changes or the bundled digest differs."""
+    if bundled_sha256 is None:
+        return spec_diff
+
+    def _wrapped(current_spec: Optional[WasmPluginSpec]) -> Optional[WasmPluginSpec]:
+        live_url = current_spec.url if current_spec is not None else None
+        live_sha256 = current_spec.sha256 if current_spec is not None else None
+        result = spec_diff(current_spec)
+        if result is None or current_spec is None or result.sha256 is not None:
+            return result
+        if live_url == result.url and live_sha256 == bundled_sha256:
+            return result.model_copy(update={"sha256": bundled_sha256})
+        return result
+
+    return _wrapped
+
+
 def _spec_diff_for(
     plugin_name: str,
     plugin_spec: WasmPluginSpec,
     route_plugin_diffs: Dict[str, Any],
+    bundled_sha256: Optional[str] = None,
 ) -> Any:
     """Pick the diff policy for one WasmPlugin publication. Route
     plugins carry their own; the built-ins are keyed by resource name."""
     if plugin_name == gpustack_generic_proxy_router_name:
-        return partial(generic_proxy_router_spec_diff, expected_spec=plugin_spec)
-    if plugin_name == ext_auth_resource_name:
+        diff: Any = partial(generic_proxy_router_spec_diff, expected_spec=plugin_spec)
+    elif plugin_name == ext_auth_resource_name:
         # Hybrid resource: the static base is rewritten from cfg on
         # every start, the key tables and route rules are carried
         # over from the live CR because the database owns them.
-        return partial(ext_auth_init_spec_diff, expected_spec=plugin_spec)
-    if plugin_name in route_plugin_diffs:
+        diff = partial(ext_auth_init_spec_diff, expected_spec=plugin_spec)
+    elif plugin_name in route_plugin_diffs:
         entry = route_plugin_diffs[plugin_name]
         if entry.spec_diff is not None:
             if entry.create_only:
@@ -1142,16 +1120,19 @@ def _spec_diff_for(
                     "create_only; create_only is ignored",
                     plugin_name,
                 )
-            return entry.spec_diff
-        return partial(
-            spec_replace,
-            expected_spec=plugin_spec,
-            create_only=entry.create_only,
-        )
-    create_only = plugin_name in [
-        gpustack_ai_proxy_name,
-    ]
-    return partial(spec_replace, expected_spec=plugin_spec, create_only=create_only)
+            diff = entry.spec_diff
+        else:
+            diff = partial(
+                spec_replace,
+                expected_spec=plugin_spec,
+                create_only=entry.create_only,
+            )
+    else:
+        create_only = plugin_name in [
+            gpustack_ai_proxy_name,
+        ]
+        diff = partial(spec_replace, expected_spec=plugin_spec, create_only=create_only)
+    return _preserve_matching_sha256(diff, bundled_sha256)
 
 
 def _append_route_plugin_entries(
@@ -1192,6 +1173,24 @@ def _append_route_plugin_entries(
         for entry in route_plugin_diffs.values():
             plugin_list.append((entry.name, entry.spec))
     return route_plugin_diffs
+
+
+def _repeat_internal_headers_filter(cfg: Config) -> None:
+    """Go on in a thread of its own, which the start does not wait for and which
+    ends with the process."""
+
+    async def repeat():
+        configuration = get_async_k8s_config(cfg=cfg)
+        async with k8s_client.ApiClient(configuration=configuration) as api_client:
+            await repeat_internal_headers_filter(
+                cfg.gateway_namespace, NetworkingIstioIoV1Alpha3Api(api_client)
+            )
+
+    threading.Thread(
+        target=lambda: asyncio.run(repeat()),
+        name="internal-headers-filter",
+        daemon=True,
+    ).start()
 
 
 def initialize_gateway(cfg: Config, timeout: int = 60, interval: int = 5):
@@ -1261,6 +1260,7 @@ def initialize_gateway(cfg: Config, timeout: int = 60, interval: int = 5):
             plugin_list.append(transformer_plugin(cfg=cfg))
             plugin_list.append(token_usage_plugin(cfg=cfg))
         route_plugin_diffs = _append_route_plugin_entries(cfg, plugin_list)
+        report_outdated_plugins(cfg, [spec for _, spec in plugin_list])
 
         async def prepare():
             api_client = k8s_client.ApiClient(
@@ -1268,12 +1268,29 @@ def initialize_gateway(cfg: Config, timeout: int = 60, interval: int = 5):
             )
             await ensure_tls_secret(cfg=cfg, api_client=api_client)
             await ensure_mcp_resources(cfg=cfg, api_client=api_client)
+            if not await ensure_internal_headers_filter(
+                namespace=cfg.gateway_namespace,
+                networking_istio_api=NetworkingIstioIoV1Alpha3Api(api_client),
+            ):
+                logger.warning(
+                    "Cannot create the EnvoyFilter %s, since the gateway does not "
+                    "know the kind or GPUStack may not write it. GPUStack tries "
+                    "again, and until it succeeds the counts of requests for each "
+                    "deployment may be wrong",
+                    internal_headers_filter_name,
+                )
+                _repeat_internal_headers_filter(cfg)
             if cfg.gateway_mode != GatewayModeEnum.incluster:
                 await ensure_gateway_timeout(cfg=cfg, api_client=api_client)
                 await ensure_ingress_resources(cfg=cfg, api_client=api_client)
+            refresh_targets = http_refresh_targets(cfg)
             for plugin_name, plugin_spec in plugin_list:
+                target = refresh_targets.get(plugin_spec.url or "")
                 spec_diff_func = _spec_diff_for(
-                    plugin_name, plugin_spec, route_plugin_diffs
+                    plugin_name,
+                    plugin_spec,
+                    route_plugin_diffs,
+                    bundled_sha256=target.sha256 if target is not None else None,
                 )
                 await ensure_wasm_plugin(
                     api=gw_client.ExtensionsHigressIoV1Api(api_client),

@@ -286,6 +286,13 @@ class TestBuildCandidate:
         assert candidate["targetId"] == "2"
         assert candidate["maxRunningRequests"] == 8
 
+    def test_the_deployment_is_named_only_for_model_targets(self):
+        cluster = "outbound|80||model-7-1.static"
+        named = _build_candidate(cluster, 2, "instance", "m", None, None, model_id=7)
+        assert named["modelId"] == "7"
+        provider = _build_candidate(cluster, 2, "provider", "m", None, None)
+        assert "modelId" not in provider
+
     def test_cluster_name_uses_the_registrys_real_port(self):
         from types import SimpleNamespace
 
@@ -1430,15 +1437,18 @@ class TestEnvoyFilter:
             route_match = patch.match.routeConfiguration.vhost.route
             assert route_match.name == "ai-route-route-2.internal"
         assert cluster_patch.patch.value == {
-            "route": {"cluster_header": "x-higress-target-cluster"}
+            "route": {"cluster_header": "x-higress-target-cluster"},
+            "response_headers_to_remove": ["x-envoy-ratelimited"],
         }
         policy = redirect_patch.patch.value["typed_per_filter_config"][
             "envoy.filters.http.custom_response"
         ]["value"]["custom_response_matcher"]["matcher_list"]["matchers"][0]
         action = policy["on_match"]["action"]["typed_config"]["value"]
-        # The LB variant: no response-side marker, the re-entry marker as a
-        # request header, the deployment default budget when unset.
+        # The LB variant: no response-side marker, the re-entry marker and
+        # fallback-path restore header on the request side, and the deployment
+        # default budget when unset.
         assert action["max_internal_redirects"] == 10
+        assert "response_headers_to_add" not in action
         assert action["request_headers_to_add"] == [
             {
                 "append": False,
@@ -1446,7 +1456,14 @@ class TestEnvoyFilter:
                     "key": "x-higress-fallback-from",
                     "value": "ai-route-route-2.internal",
                 },
-            }
+            },
+            {
+                "append": False,
+                "header": {
+                    "key": "x-gpustack-fallback-path",
+                    "value": "%REQ(X-GPUSTACK-ORIGINAL-PATH)%",
+                },
+            },
         ]
         assert action["only_redirect_upstream_code"] is False
         # A cross-namespace deployment addresses the namespaced Istio
@@ -1475,7 +1492,14 @@ class TestEnvoyFilter:
                     "key": "x-higress-fallback-from",
                     "value": "ai-route-route-2.internal",
                 },
-            }
+            },
+            {
+                "append": False,
+                "header": {
+                    "key": "x-gpustack-fallback-path",
+                    "value": "%REQ(X-GPUSTACK-ORIGINAL-PATH)%",
+                },
+            },
         ]
 
     def test_reentry_codes_shape_the_status_predicate(self):
@@ -1563,7 +1587,8 @@ class TestEnvoyFilter:
         )
         (cluster_patch,) = body.spec.configPatches
         assert cluster_patch.patch.value == {
-            "route": {"cluster_header": "x-higress-target-cluster"}
+            "route": {"cluster_header": "x-higress-target-cluster"},
+            "response_headers_to_remove": ["x-envoy-ratelimited"],
         }
 
 

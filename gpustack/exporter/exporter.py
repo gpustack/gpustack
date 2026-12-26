@@ -15,6 +15,7 @@ import uvicorn
 from gpustack.config.config import Config
 from gpustack.exporter.bus_metrics import BusMetricsCollector
 from gpustack.exporter.gc_metrics import track_full_gc_duration
+from gpustack.exporter.proxy_metrics import ProxyMetricsCollector
 from gpustack.logging import setup_logging, uvicorn_log_config
 from gpustack.schemas.cache_providers import DEFAULT_METRICS_PORT_NAME
 from gpustack.schemas.cache_services import (
@@ -554,6 +555,7 @@ class MetricExporter(Collector):
         try:
             REGISTRY.register(self)
             REGISTRY.register(BusMetricsCollector())
+            REGISTRY.register(ProxyMetricsCollector())
 
             # Start FastAPI server
             app = FastAPI(

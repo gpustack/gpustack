@@ -11,6 +11,7 @@
 - 必须安装 [Docker](https://docs.docker.com/engine/install/)，**不支持** Docker Desktop。
 - GPUStack Worker 仅支持 Linux。如果使用 Windows，请考虑使用 WSL2，并避免使用 Docker Desktop。GPUStack Worker 不支持 macOS。
 - 确保已安装适合硬件的 GPU 驱动和容器工具包。详细信息见[安装要求](./requirements.md)。
+- Docker 模式下的 Worker 必须以 `--privileged` 启动并挂载宿主机全部 GPU（`NVIDIA_VISIBLE_DEVICES=all`）。请勿在非特权 Worker 容器中隐藏部分宿主机 GPU；如需将模型限制在特定 GPU 上运行，请在部署模型时使用手动 GPU 选择（`gpu_selector`）。
 
 ## 安装 GPUStack Server { #install-gpustack-server }
 
@@ -28,6 +29,8 @@ sudo docker run -d --name gpustack \
 !!! note
 
     GPUStack v2 对所有 GPU 设备类型使用同一个统一容器镜像。
+
+    Docker 部署 GPUStack Server 时请使用 `--restart unless-stopped` 或 `--restart always`（勿用 `--restart on-failure`）。当内置网关异常退出（例如发生 OOM 或收到 `SIGKILL`）时，容器退出码仍可能为 `0`，此时 `on-failure` 策略不会自动重启容器。
 
 ## 启动 { #startup }
 

@@ -41,30 +41,12 @@ from gpustack.policies.candidate_selectors.vgpu_resource_fit_selector import (
 from gpustack.schemas.models import (
     ModelInstance,
     ComputedResourceClaim,
-    GPUTypeSelector,
     Model,
 )
 from gpustack.schemas.workers import Worker
+from gpustack.utils.gpu import is_whole_card_claim  # noqa: F401
 
 logger = logging.getLogger(__name__)
-
-
-def is_whole_card_claim(selector: Optional[GPUTypeSelector]) -> bool:
-    """Whether this `gpu_type_selector` asks for entire cards.
-
-    All three slicing dimensions at rest: no partition profile, and both
-    percentages zero or unset. This is the same condition
-    `VGPUResourceFitSelector._get_slice_vram` uses to return the full card
-    VRAM, kept as a function so the factory and the selector cannot disagree
-    about which mode they are in.
-    """
-    if selector is None:
-        return False
-    if selector.accelerator_partitioned_profile:
-        return False
-    memory = selector.accelerator_sliced_memory_percentage or 0
-    cores = selector.accelerator_sliced_cores_percentage or 0
-    return memory == 0 and cores == 0
 
 
 class InstanceTypeWholeCardSelector(VGPUResourceFitSelector):

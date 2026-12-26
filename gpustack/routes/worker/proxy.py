@@ -23,6 +23,7 @@ from gpustack.api.exceptions import (
     NotFoundException,
     UnauthorizedException,
     ErrorResponse,
+    http_exception_factory,
 )
 from gpustack import envs
 from gpustack.observability.tracing import (
@@ -44,6 +45,12 @@ router = APIRouter(dependencies=[Depends(worker_proxy_auth)])
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+# Whoever holds requests for a deployment knows the reason, and asks again.
+EngineAsleepException = http_exception_factory(
+    503, "TryAgainLater", "The model is asleep or about to wake. Try again shortly."
+)
+_ASLEEP_RETRY_AFTER_SECONDS = 1
 
 # Strip hop-by-hop and server-regenerated headers before forwarding the upstream
 # response; otherwise the ASGI server appends its own Server/Date/Content-Length
@@ -510,6 +517,8 @@ def _resolve_model_instance_endpoint(app: Any, raw_target: str):
         worker_id=target.worker_id,
     )
     if endpoint is None:
+        if app.state.is_instance_asleep(model_instance_id, target.model_id):
+            raise EngineAsleepException()
         raise NotFoundException(
             message=f"No running model instance found for model name: {model_instance_id}",
         )
@@ -517,6 +526,29 @@ def _resolve_model_instance_endpoint(app: Any, raw_target: str):
         f"Found port {endpoint.port} from model instance id {model_instance_id}"
     )
     return endpoint, model_instance_id
+
+
+# The most of an unread request body the Worker takes in before it answers an
+# error. Larger bodies are left unread, and the connection may be reset.
+_ERROR_BODY_DISCARD_LIMIT = 64 * 1024 * 1024
+
+
+async def _discard_request_body(receive: Receive) -> None:
+    """Read what is left of the request before answering without it.
+
+    A connection closed with request bytes still unread in its socket is
+    reset, not closed, and a reset can overtake the response on its way out:
+    the caller sees the status line and then a reset instead of the error
+    body, which tells it nothing about why.
+    """
+    read = 0
+    while read <= _ERROR_BODY_DISCARD_LIMIT:
+        message = await receive()
+        if message["type"] != "http.request":
+            return
+        read += len(message.get("body", b""))
+        if not message.get("more_body", False):
+            return
 
 
 class WorkerProxyRoutingMiddleware:
@@ -542,7 +574,11 @@ class WorkerProxyRoutingMiddleware:
             state["x_target_port"] = str(endpoint.port)
             state["x_target_instance_id"] = model_instance_id
             scope["path"] = f"/proxy{get_route_path(scope)}"
-        except (NotFoundException, ServiceUnavailableException) as e:
+        except (
+            NotFoundException,
+            ServiceUnavailableException,
+            EngineAsleepException,
+        ) as e:
             logger.debug("failed to find model instance for proxying: %s", e.message)
             response = JSONResponse(
                 status_code=e.status_code,
@@ -551,7 +587,13 @@ class WorkerProxyRoutingMiddleware:
                     reason=e.reason,
                     message=e.message,
                 ).model_dump(),
+                headers=(
+                    {"Retry-After": str(_ASLEEP_RETRY_AFTER_SECONDS)}
+                    if isinstance(e, EngineAsleepException)
+                    else None
+                ),
             )
+            await _discard_request_body(receive)
             await response(scope, receive, send)
             return
         except HTTPException as e:

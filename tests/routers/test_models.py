@@ -403,9 +403,12 @@ def _stored_model(backend, image_name=None, run_command=None, backend_version=No
     # read as "both selectors set" and trip their own mutual exclusion first.
     model.gpu_type_selector = None
     model.gpu_selector = None
+    model.autoscaling_policy = None
     model.roles = None
     model.scheduler_validation = None
     model.scaling_schedule = None
+    model.scaling_status = None
+    model.replicas = 1
     model.disaggregation = None
     return model
 
@@ -1221,6 +1224,7 @@ def test_entry_fields_are_pinned():
         "extended_kv_cache",
         "speculative_config",
         "scaling_schedule",
+        "autoscaling_policy",
         "generic_proxy",
         "lora_list",
         "roles",
@@ -2499,6 +2503,45 @@ async def test_overwrite_replaces_only_what_was_confirmed(engine, no_gpu_lookup)
             "deployment[1] (bge-m3): already exists; confirm the overwrite "
             "before importing",
         ]
+
+
+@pytest.mark.asyncio
+async def test_overwrite_keeps_the_deployment_in_its_pool(
+    engine, no_gpu_lookup, monkeypatch
+):
+    """The document names no pool. Whoever judges the write is told the one the
+    deployment stays in, or settings that contradict it would get through."""
+    ctx = _ctx(CUSTOM_ORG_ID)
+    seen = {}
+
+    async def validate(request, session, model_in, existing, dry_run):
+        seen[model_in.name] = model_in.resource_pool_id
+
+    monkeypatch.setattr(models_route, "validate_model_write", validate)
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        await _seed(
+            session, Cluster(id=2, name="org", owner_principal_id=CUSTOM_ORG_ID)
+        )
+        await _import(session, ctx, DOCUMENT, cluster_id=2)
+        assert set(seen.values()) == {None}
+        await _stop_all(session)
+        stored = await Model.one_by_field(session, "name", "qwen3-8b")
+        stored.resource_pool_id = "pool-1"
+        session.add(stored)
+        await session.commit()
+        edited = _stopped(DOCUMENT).replace("Qwen/Qwen3-8B", "Qwen/Qwen3-4B")
+        result = await _import(
+            session, ctx, edited, cluster_id=2, overwrite=["qwen3-8b"]
+        )
+        assert {entry.name: entry.action.value for entry in result.entries} == {
+            "qwen3-8b": "update",
+            "bge-m3": "unchanged",
+        }
+        assert seen["qwen3-8b"] == "pool-1"
+        session.expire_all()
+        after = await Model.one_by_field(session, "name", "qwen3-8b")
+        assert after.resource_pool_id == "pool-1"
+        assert after.huggingface_repo_id == "Qwen/Qwen3-4B"
 
 
 @pytest.mark.asyncio
