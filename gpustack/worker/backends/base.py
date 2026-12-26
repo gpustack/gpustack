@@ -114,7 +114,19 @@ from gpustack.utils.version import pick_runtime_version
 from gpustack.utils.inference_backend import backend_family_for_launch
 from gpustack.utils.runtime import transform_workload_plan
 from gpustack.validation.pd.effective import NIXL_DEVICE_ENV, suppressed_environment
+from gpustack.config.registration import read_worker_token
+from gpustack.utils.engine_sleep import (
+    SLEEP_CONTROL_DIR,
+    POOL_OBSTACLE_ACCELERATOR,
+    UNSUPPORTED_MULTI_GPU,
+    pool_sleep_obstacle,
+    sleep_enabled,
+    sleep_environment,
+    sleep_obstacle,
+    sleeps_in_pool,
+)
 from gpustack.worker.compile_cache import writable_by
+from gpustack.worker.engine_sleep import sleep_control_files, sleep_control_token
 from gpustack.worker.instance_watch import follow_model_instance
 from gpustack.worker.log_export import pod_log_labels
 from gpustack.worker.pd_execution import read_model_for_instance
@@ -312,6 +324,9 @@ class InferenceServer(ABC):
 
     _compile_cache_dir: Optional[str] = None
     """The persistent directory the engine keeps its compiled kernels in."""
+
+    _controls_sleep: bool = False
+    """Whether the container is started with its sleep control."""
 
     _model_spec = None
     """The model as the server holds it, before the role's overrides are
@@ -1929,6 +1944,67 @@ class InferenceServer(ABC):
                 )
                 declared.add(norm_path)
         return mounts
+
+    def _prepare_sleep_control(self, env: Dict[str, str]) -> bool:
+        """Let the engine go to sleep, where the deployment wants that.
+
+        Adds what the engine needs to ``env``. The engine's own management
+        endpoints stay closed: what `_get_sleep_control_files` mounts is the only
+        way in, and the engine does not start without its secret.
+
+        Returns:
+            Whether the engine is to be started so that it can sleep.
+        """
+        instance = self._model_instance
+        pooled = sleeps_in_pool(instance)
+        if not pooled and not sleep_enabled(self._model):
+            return False
+        devices = self._get_selected_gpu_devices()
+        servers = instance.distributed_servers
+        types = {device.type for device in devices or []}
+        obstacle = (
+            pool_sleep_obstacle(self._model, types)
+            if pooled
+            else sleep_obstacle(self._model)
+        ) or (
+            "distributed"
+            if get_model_instance_workloads(instance) is not None
+            or (servers and servers.subordinate_workers)
+            else (
+                None
+                if types and (pooled or types == {"cuda"})
+                else POOL_OBSTACLE_ACCELERATOR
+            )
+        )
+        if (pooled or get_backend(self._model) == BackendEnum.SGLANG) and len(
+            instance.gpu_indexes or []
+        ) > 1:
+            obstacle = obstacle or UNSUPPORTED_MULTI_GPU
+        token = sleep_control_token(
+            read_worker_token(self._config.data_dir),
+            instance.id,
+            instance.restart_count,
+        )
+        if obstacle or not token:
+            logger.warning(
+                "Model instance %s cannot sleep (%s)",
+                instance.name,
+                obstacle or "no worker token",
+            )
+            return False
+        env.update(sleep_environment(token, env))
+        self._controls_sleep = True
+        return True
+
+    def _get_sleep_control_files(self) -> List[ContainerFile]:
+        if not self._controls_sleep:
+            return []
+        return [
+            ContainerFile(
+                path=f"{SLEEP_CONTROL_DIR}/{path}", mode=0o444, content=content
+            )
+            for path, content in sleep_control_files(get_backend(self._model)).items()
+        ]
 
     def _get_configured_files(self) -> List[ContainerFile]:
         """Bind the PD role's host files read-only, including in mirrored deployments.

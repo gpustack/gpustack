@@ -27,6 +27,9 @@ from gpustack.utils.command import (
 # is set. Both placement budgeting and Worker reservations protect it.
 VLLM_MP_CONNECTING_PORT_COUNT = 10
 
+# The share of each GPU that is claimed for an engine whose deployment names none.
+DEFAULT_GPU_MEMORY_UTILIZATION = 0.9
+
 VLLM_HYBRID_LB_ALIASES = ("data-parallel-hybrid-lb", "dph")
 VLLM_HYBRID_LB_NEGATIVE_ALIASES = ("no-data-parallel-hybrid-lb",)
 

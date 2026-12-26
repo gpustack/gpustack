@@ -4615,6 +4615,50 @@ async def test_active_worker_snapshot_preserves_unmanaged_binding_fields(report_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored, reported, kept",
+    [
+        (True, False, False),
+        # A report from before that.
+        (False, True, False),
+        (True, None, True),
+        (None, False, None),
+    ],
+)
+async def test_a_worker_only_changes_of_a_claim_that_it_starts_without_sleep(
+    report_api, stored, reported, kept
+):
+    from gpustack.schemas.models import ComputedResourceClaim
+
+    api = report_api
+    api.instance.distributed_servers = None
+    api.instance.gpu_type, api.instance.gpu_indexes = "cann", [0]
+    claim = ComputedResourceClaim(
+        ram=4096, vram={0: 2048}, gpu_uuids={0: "GPU-a"}, pool_sleep=stored
+    )
+    api.instance.computed_resource_claim = claim
+    payload = api.instance.model_dump(mode="json")
+    payload.update(
+        state="scheduled",
+        restart_count=(api.instance.restart_count or 0) + 1,
+        computed_resource_claim={
+            "ram": 1,
+            "vram": {"0": 1},
+            "gpu_uuids": {"0": "GPU-b"},
+            "pool_sleep": reported,
+        },
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url="http://test"
+    ) as client:
+        response = await client.put("/model-instances/7", json=payload)
+    assert response.status_code == 200, response.text
+    assert api.instance.computed_resource_claim == claim.model_copy(
+        update={"pool_sleep": kept}
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("initial_indexes", [None, [0]])
 @pytest.mark.parametrize("role_level_selector", [False, True])
 async def test_active_worker_single_vgpu_rekey_put_is_accepted(

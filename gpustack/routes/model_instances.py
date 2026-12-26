@@ -2267,6 +2267,23 @@ def _restore_gpu_binding_fields(stored, target) -> None:
         setattr(target, field, getattr(stored, field))
 
 
+def _take_over_start_without_sleep(target, reported) -> None:
+    """Note in the stored claim that the Worker starts a replica without the options
+    for sleep.
+
+    Only the Worker learns that the engine does not know them. It never turns them on,
+    so a report from before that does not take it back.
+    """
+    claim = target.computed_resource_claim
+    if (
+        claim is not None
+        and claim.pool_sleep
+        and reported is not None
+        and reported.pool_sleep is False
+    ):
+        target.computed_resource_claim = claim.model_copy(update={"pool_sleep": False})
+
+
 def _has_valid_rekey_devices(target) -> bool:
     indexes = getattr(target, "gpu_indexes", None)
     addresses = getattr(target, "gpu_addresses", None)
@@ -2586,7 +2603,10 @@ def _preserve_worker_binding_fields(
         and reporting_worker_id == instance.worker_id
         and _is_valid_gpu_type_selector_rekey(instance, update)
     ):
+        reported = update.computed_resource_claim
         _restore_gpu_binding_fields(instance, update)
+        if reporting_worker_id == instance.worker_id:
+            _take_over_start_without_sleep(update, reported)
 
     _preserve_subordinate_bindings(
         instance,
@@ -2979,6 +2999,27 @@ def _legacy_snapshot_readiness(instance, update, worker):
         setattr(update, key, value)
 
 
+def _guard_sleep(instance: ModelInstance, source) -> None:
+    """Keep reports from changing whether an engine sleeps.
+
+    The Server alone puts engines to sleep and wakes them. While one sleeps, a
+    report may only say that its container failed.
+    """
+    if isinstance(source, dict):
+        state = source.get("state", instance.state)
+        source.pop("sleep_status", None)
+    else:
+        state = source.state
+        source.sleep_status = instance.sleep_status
+    sleeping = instance.state == ModelInstanceStateEnum.SLEEPING
+    if state == instance.state or state is None:
+        return
+    if sleeping and state != ModelInstanceStateEnum.ERROR:
+        raise ConflictException(message="The Server wakes a sleeping instance")
+    if state == ModelInstanceStateEnum.SLEEPING:
+        raise ConflictException(message="The Server puts instances to sleep")
+
+
 async def _persist_instance_update(service, instance, source):
     """Suppress duplicate reports after authorization and generation checks."""
     if isinstance(source, dict) and all(
@@ -3161,6 +3202,7 @@ async def _update_model_instance(session, ctx, id, model_instance_in):
             health_snapshot,
         )
     if not router_failure:
+        _guard_sleep(model_instance, source)
         await _preserve_model_config_snapshot(
             session, model_instance, model_instance_in, source, ctx
         )

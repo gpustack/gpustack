@@ -80,6 +80,7 @@ from gpustack.worker.backends.vllm import VLLMServer
 from gpustack.worker.backends.vox_box import VoxBoxServer
 from gpustack.worker.backends.custom import CustomServer
 from gpustack.worker.compile_cache import discard_broken_entries
+from gpustack.worker.fast_load import remember_failure as remember_fast_load_failure
 from gpustack.worker.log_sources import (
     CappedLogWriter,
     write_log_sources,
@@ -98,7 +99,8 @@ from gpustack.worker.log_sources import (
 )
 from gpustack.worker.container_logs import ContainerLogPersister
 from gpustack.worker.log_export import EngineLogExport, pod_log_labels
-from gpustack.worker.model_meta import get_meta_from_running_instance
+from gpustack.worker.model_meta import get_meta_from_running_instance, takes_media
+from gpustack.worker.sleep_manager import SleepManager
 from gpustack.utils.model_meta import (
     has_heterogeneous_serving_backends,
     merge_observed_model_meta,
@@ -127,7 +129,11 @@ from gpustack.schemas.models import (
     ModelUpdate,
     ModelInstance,
     ModelInstanceUpdate,
+    ModelInstanceLifecycleRequest,
+    ModelInstanceLifecycleResult,
     ModelInstanceStopReport,
+    SleepPhaseEnum,
+    SleepReasonEnum,
     ModelInstanceWorkload,
     ModelInstanceWorkloadStateEnum,
     validate_workload_manifest,
@@ -160,6 +166,11 @@ from gpustack.utils.model_instance_workers import (
     ready_sglang_engine_workloads,
     resolve_model_instance_endpoint,
     router_cpu_rejection_message,
+)
+from gpustack.utils.engine_sleep import (
+    TAKES_MEDIA,
+    may_not_know_sleep,
+    sleeps_in_pool,
 )
 from gpustack.utils.vllm_topology import vllm_lb_mode
 from gpustack.schemas.workers import WorkerStateEnum
@@ -472,6 +483,25 @@ def _describe_workload_failure(workload) -> str:
     return f"{message or _WORKLOAD_FAILED_MESSAGE} ({codes})"
 
 
+def _serves_nobody(mi: ModelInstance) -> bool:
+    """Whether a replica only takes up room, so that no disruption budget counts it.
+
+    That is an engine asleep for the others of its pool, and one that broke while it
+    slept or did not fall asleep or wake as asked. The latter may hang and hold its
+    GPU. One that is still on its way to or from its sleep is neither.
+    """
+    status = mi.sleep_status
+    if status is None:
+        return False
+    if status.failed or mi.state == ModelInstanceStateEnum.ERROR:
+        return True
+    return (
+        mi.state == ModelInstanceStateEnum.SLEEPING
+        and status.phase == SleepPhaseEnum.ASLEEP
+        and status.reason == SleepReasonEnum.POOL
+    )
+
+
 def _legacy_main_failure_message(
     workload: Optional[WorkloadStatus], diagnosis: str
 ) -> str:
@@ -551,7 +581,7 @@ def _model_lifecycle(method, *, blocking: bool = True):
     return serialized
 
 
-class ServeManager(ContainerLogPersister):
+class ServeManager(SleepManager, ContainerLogPersister):
     @property
     def _worker_id(self) -> int:
         return self._worker_id_getter()
@@ -619,6 +649,7 @@ class ServeManager(ContainerLogPersister):
         cfg: Config,
         port_reservations: Optional[WorkerPortReservations] = None,
     ):
+        super().__init__()
         self._worker_id_getter = worker_id_getter
         self._config = cfg
         self._serve_log_dir = f"{cfg.log_dir}/serve"
@@ -2586,6 +2617,9 @@ class ServeManager(ContainerLogPersister):
                     # Server authority so that cleanup can recover that ownership.
                     self._sync_managed_model_instance(model_instance)
                     continue
+                if model_instance.state == ModelInstanceStateEnum.SLEEPING:
+                    self._sync_sleeping_instance(model_instance)
+                    continue
                 # Skip if the provision process has not exited yet.
                 if self._is_provisioning(model_instance):
                     logger.trace(
@@ -2699,6 +2733,8 @@ class ServeManager(ContainerLogPersister):
                 ]:
                     # Only if not in ERROR state yet.
                     if model_instance.state != ModelInstanceStateEnum.ERROR:
+                        if self._start_without_sleep(model_instance):
+                            continue
                         # Surface the workload's own diagnosis (e.g. a device-plugin
                         # admission rejection, an image-pull failure, an exit code)
                         # when available.
@@ -2712,6 +2748,9 @@ class ServeManager(ContainerLogPersister):
                         failure_message = self._append_log_diagnosis(
                             model_instance, failure_message
                         )
+                        self._discard_broken_compile_cache(model_instance)
+                        if is_main_worker:
+                            self._stop_fast_load_after_failure(model_instance)
                         with contextlib.suppress(NotFoundException):
                             if (
                                 is_main_worker
@@ -2814,6 +2853,8 @@ class ServeManager(ContainerLogPersister):
                         )
                         if subordinate_state is None:
                             if model_instance.state == ModelInstanceStateEnum.RUNNING:
+                                self._first_with_sleep.pop(model_instance.id, None)
+                                self._refused_by_pool.pop(model_instance.id, None)
                                 self._restart_backoff_counts.pop(
                                     model_instance.id, None
                                 )
@@ -2997,6 +3038,8 @@ class ServeManager(ContainerLogPersister):
             backend_family=backend_family,
             raise_on_transient_error=raise_on_transient_error,
         )
+        if sleeps_in_pool(model_instance) and takes_media(model_instance.resolved_path):
+            meta = {**meta, TAKES_MEDIA: True}
         if not meta:
             return
         replace_context_keys = not has_heterogeneous_serving_backends(model)
@@ -3873,7 +3916,8 @@ class ServeManager(ContainerLogPersister):
         for model_instance in model_instances:
             try:
                 model = self._get_model(model_instance)
-                if not model:
+                # A held one refuses the question like any other request.
+                if not model or self._may_be_held(model_instance.id):
                     continue
 
                 # Read per-model config from model.env.
@@ -3913,6 +3957,9 @@ class ServeManager(ContainerLogPersister):
                 healthy = self._probe_running_instance(
                     model_instance, model, timeout, backend_family=family
                 )
+                # One that was closed meanwhile refused it, which is no failure.
+                if not healthy and self._may_be_held(model_instance.id):
+                    continue
                 failure_count = self._record_running_probe_result(
                     model_instance, healthy
                 )
@@ -4101,12 +4148,20 @@ class ServeManager(ContainerLogPersister):
             # Keep errors retryable even if the live recovery policy is unavailable.
             # The background restart handler checks that policy before restarting.
             if mi.state == ModelInstanceStateEnum.ERROR:
-                self._error_model_instances[mi.id] = mi
+                if mi.sleep_status is None:
+                    self._error_model_instances[mi.id] = mi
+                # Otherwise it was lost in its sleep, and the Server decides
+                # whether anything has to replace it.
                 return
 
             if mi.state == ModelInstanceStateEnum.RUNNING:
                 self._error_model_instances.pop(mi.id, None)
                 self._pending_model_instance_errors.pop(mi.id, None)
+                if mi.draining_since is None and self._may_be_held(mi.id):
+                    # Not here: the engine may take its time to answer.
+                    threading.Thread(
+                        target=self._return_to_service, args=(mi,), daemon=True
+                    ).start()
 
             # Restart if scheduled and this is the assigned worker.
             if is_main_worker and mi.state == ModelInstanceStateEnum.SCHEDULED:
@@ -4149,6 +4204,10 @@ class ServeManager(ContainerLogPersister):
                     f"Model instance {mi.name} is unreachable. Skipping start."
                 )
                 return
+            if mi.state == ModelInstanceStateEnum.SLEEPING:
+                # Its container is there; only the Server has it woken.
+                logger.debug(f"Model instance {mi.name} is asleep. Skipping start.")
+                return
             if mi.state == ModelInstanceStateEnum.ERROR:
                 if mi.sleep_status is None:
                     self._error_model_instances[mi.id] = mi
@@ -4178,6 +4237,67 @@ class ServeManager(ContainerLogPersister):
         except Exception:
             # Unknown is not proof of a launch: start it as before.
             return False
+
+    @partial(_model_lifecycle, blocking=False)
+    def _sync_sleeping_instance(self, mi: ModelInstance) -> None:
+        """Notice that a sleeping engine lost its container; nothing else.
+
+        It answers health checks whatever its state, so no probe may conclude
+        anything from that, and no failure may restart it. One that is being put to
+        sleep, woken or stopped is left alone, as that reports by itself.
+        """
+        if mi.worker_id != self._worker_id:
+            return
+        workload = get_workload(mi.name)
+        if workload is not None and workload.state in (
+            WorkloadStatusStateEnum.RUNNING,
+            WorkloadStatusStateEnum.PENDING,
+            WorkloadStatusStateEnum.INITIALIZING,
+        ):
+            self._ensure_container_log_persistence(mi)
+            return
+        current = self._clientset.model_instances.get(id=mi.id, use_cache=False)
+        if current.state == ModelInstanceStateEnum.SLEEPING:
+            self._update_model_instance(
+                mi.id,
+                state=ModelInstanceStateEnum.ERROR,
+                state_message=_describe_workload_failure(workload),
+            )
+
+    def local_model_instance(self, instance_id: int) -> Optional[ModelInstance]:
+        """The instance as the Server has it, None unless it runs here."""
+        try:
+            mi = self._clientset.model_instances.get(id=instance_id, use_cache=False)
+        except NotFoundException:
+            return None
+        return mi if mi.worker_id == self._worker_id else None
+
+    @_model_lifecycle
+    def change_sleep(
+        self, mi: ModelInstance, request: ModelInstanceLifecycleRequest
+    ) -> Optional[ModelInstanceLifecycleResult]:
+        """Put an engine to sleep, wake it, or have it finish, as the Server decided.
+
+        Serialized with starting and stopping the same instance, and safe to
+        repeat.
+
+        Returns:
+            How it ended, None when the Server wants something else by now.
+        """
+        return self._change_sleep(mi, request)
+
+    @_model_lifecycle
+    def _return_to_service(self, mi: ModelInstance) -> None:
+        """Let requests in again after a replica was not withdrawn after all."""
+        self._let_requests_in(mi)
+
+    def _engine_is_ready(self, mi: ModelInstance, model: Model, family: str) -> bool:
+        return is_ready(
+            get_backend(model), mi, None, model, timeout=10, backend_family=family
+        )
+
+    def _engine_infers(self, mi: ModelInstance, model: Model, family: str) -> bool:
+        return is_inference_ready(mi, model, timeout=60, backend_family=family)
 
     @_model_lifecycle
     def _track_router_assignment(self, mi: ModelInstance) -> bool:
@@ -5109,6 +5229,9 @@ class ServeManager(ContainerLogPersister):
                 if sender is not None:
                     sender.close()
             self._provisioning_processes[mi.id] = process
+            self._launched_generations[mi.id] = (mi.name, mi.restart_count or 0)
+            if sleeps_in_pool(mi) and may_not_know_sleep(model, [mi.gpu_type or ""]):
+                self._first_with_sleep[mi.id] = mi.restart_count or 0
 
             # Start container log persistence for containerized backends
             self._start_container_log_persistence(mi)
@@ -5696,6 +5819,8 @@ class ServeManager(ContainerLogPersister):
         now = datetime.now(timezone.utc)
         if not self._restart_tracker.observe_restart_count(mi.id, restarts, now):
             return False
+        if self._start_without_sleep(mi):
+            return True
 
         # The reason comes from the log rather than from the workload, because
         # the workload has none: a container that exited and was restarted
@@ -5728,6 +5853,7 @@ class ServeManager(ContainerLogPersister):
                 mi, state=ModelInstanceStateEnum.ERROR, state_message=message
             )
         logger.warning(f"Model instance {mi.name} is crash-looping: {message}")
+        self._stop_fast_load_after_failure(mi)
         return True
 
     def _append_log_diagnosis(self, mi: ModelInstance, message: str) -> str:
@@ -5758,6 +5884,29 @@ class ServeManager(ContainerLogPersister):
         if diagnosis.line:
             return f"{message} {diagnosis.summary} Log: {diagnosis.line}"
         return f"{message} {diagnosis.summary}"
+
+    def _stop_fast_load_after_failure(self, mi: ModelInstance) -> None:
+        """Have a replica that failed to start with fastsafetensors load the
+        default way from its next start on.
+
+        A replica that served before failed for another reason, after loading.
+        Best-effort, so that it never stops the instance being marked failed.
+        """
+        if mi.state == ModelInstanceStateEnum.RUNNING:
+            return
+        try:
+            stopped = remember_fast_load_failure(
+                self._serve_log_dir, mi.name, mi.id, mi.injected_backend_parameters
+            )
+        except Exception as e:
+            logger.warning(f"Failed to note how {mi.name} loaded its weights: {e}")
+            return
+        if stopped:
+            logger.warning(
+                f"Model instance {mi.name} failed to start while loading its "
+                "weights with fastsafetensors. It loads them the default way from "
+                "its next start on."
+            )
 
     def _discard_broken_compile_cache(self, mi: ModelInstance) -> None:
         """Keep a damaged compile cache from failing the next start as well.
@@ -6141,6 +6290,8 @@ class ServeManager(ContainerLogPersister):
                 "Remote port cleanup pending for stopped model instance %s", mi.id
             )
         self._provisioning_processes.pop(mi.id, None)
+        self._launched_generations.pop(mi.id, None)
+        self._first_with_sleep.pop(mi.id, None)
         self._port_reservations.release_model(mi.id, forget_generation=delete_logs)
         self._error_model_instances.pop(mi.id, None)
         self._pending_model_instance_errors.pop(mi.id, None)
@@ -6159,6 +6310,7 @@ class ServeManager(ContainerLogPersister):
             # the first.
             self._restart_tracker.forget(mi.id)
         self._clear_rank_health(mi.id)
+        self._held_to_drain.pop(mi.id, None)
         self._inference_health_check_failures.pop(mi.id, None)
         self._meta_synced_instances.discard(mi.id)
         self._meta_sync_retry_after.pop(mi.id, None)

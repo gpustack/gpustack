@@ -32,6 +32,8 @@ from gpustack.schemas.models import (
     is_image_or_video_model,
     RoleNameEnum,
     RouterCPURejection,
+    SleepPhaseEnum,
+    SleepReasonEnum,
     SpeculativeAlgorithmEnum,
     member_worker_ids,
     role_effective_model,
@@ -907,6 +909,25 @@ def parse_model_instance_target(destination: str) -> ModelInstanceTarget:
     return ModelInstanceTarget(
         *[int(v) if v is not None else None for v in match.groups()]
     )
+
+
+def residual_claim(instance: ModelInstanceBase) -> Optional[int]:
+    """GPU memory an engine holds that sleeps for the others of its pool.
+
+    Until its Worker has measured that, it counts with all it claimed, and so it
+    does from the moment it is woken.
+
+    Returns:
+        The bytes, None for every instance that holds what it claims.
+    """
+    status = getattr(instance, "sleep_status", None)
+    if (
+        status is None
+        or status.reason != SleepReasonEnum.POOL
+        or status.phase != SleepPhaseEnum.ASLEEP
+    ):
+        return None
+    return status.residual_vram_bytes
 
 
 def model_instance_endpoints(

@@ -23,16 +23,22 @@ import pytest
 from gpustack_runtime.deployer import WorkloadStatusStateEnum
 
 from gpustack.schemas.models import (
+    ComputedResourceClaim,
     DistributedServers,
     DPRankPlacement,
     ModelInstanceComponent,
+    ModelInstanceSleepStatus,
     ModelInstanceStateEnum,
     ModelInstanceSubordinateWorker,
     ModelInstanceWorkload,
     ModelInstanceWorkloadStateEnum,
     PortBand,
+    SleepPhaseEnum,
+    SleepReasonEnum,
     SourceEnum,
 )
+from gpustack.utils.engine_sleep import SLEEP_CONTROL_MIDDLEWARE
+from gpustack.worker.fast_load import failed_before
 from gpustack.worker.serve_manager import ServeManager
 from tests.utils.model import new_model_instance
 
@@ -70,6 +76,79 @@ def _write_log(tmp_path, text: str, restart: int = 0):
     return path
 
 
+def _first_with_sleep(manager, state=ModelInstanceStateEnum.STARTING):
+    mi = _instance(state)
+    mi.restart_count = 2
+    mi.computed_resource_claim = ComputedResourceClaim(
+        vram={0: 1}, gpu_uuids={0: "GPU-a"}, pool_sleep=True
+    )
+    mi.gpu_indexes = [0]
+    mi.injected_backend_parameters = ["--middleware", SLEEP_CONTROL_MIDDLEWARE]
+    manager._first_with_sleep[mi.id] = 2
+    return mi
+
+
+def test_an_image_that_may_not_know_sleep_is_started_again_without(tmp_path):
+    """Nobody sees an error, which would send the deployment back to zero."""
+    manager = _manager(tmp_path)
+    mi = _first_with_sleep(manager)
+    for count in (0, 1, 2, 3):
+        manager._mark_crash_loop(mi, _workload(count), True)
+
+    (_, kwargs), *more = manager._update_model_instance.call_args_list
+    assert kwargs["state"] == ModelInstanceStateEnum.SCHEDULED
+    assert kwargs["restart_count"] == 3
+    assert kwargs["computed_resource_claim"].pool_sleep is False
+    assert kwargs["computed_resource_claim"].gpu_uuids == {0: "GPU-a"}
+    # Whatever goes wrong next is an error like any other.
+    assert manager._start_without_sleep(mi) is False
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"state": ModelInstanceStateEnum.RUNNING},
+        {"restart_count": 3},
+        {"computed_resource_claim": ComputedResourceClaim(pool_sleep=False)},
+        # It was not started with the options, so they are not to blame.
+        {"injected_backend_parameters": ["--port=40000"]},
+    ],
+)
+def test_one_that_served_with_sleep_keeps_it(tmp_path, change):
+    manager = _manager(tmp_path)
+    mi = _first_with_sleep(manager)
+    for name, value in change.items():
+        setattr(mi, name, value)
+    assert manager._start_without_sleep(mi) is False
+    manager._update_model_instance.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "gpu_type, asleep, again",
+    [("cann", 2, False), ("cann", 1, True), ("cuda", 2, True)],
+)
+def test_the_options_for_sleep_are_not_blamed_for_too_many_asleep_on_an_npu(
+    tmp_path, gpu_type, asleep, again
+):
+    """They hold what the engine lacks. The pool has one of them leave."""
+    manager = _manager(tmp_path)
+    mi = _first_with_sleep(manager)
+    mi.gpu_type = gpu_type
+    others = {}
+    for id in range(2, 2 + asleep):
+        others[id] = other = new_model_instance(
+            id, f"o{id}", 2, worker_id=1, gpu_indexes=[0]
+        )
+        other.sleep_status = ModelInstanceSleepStatus(
+            phase=SleepPhaseEnum.ASLEEP,
+            reason=SleepReasonEnum.POOL,
+            residual_vram_bytes=1,
+        )
+    manager._model_instance_by_instance_id = others
+    manager._clientset.model_instances.get.side_effect = lambda id, **_: others[id]
+    assert manager._start_without_sleep(mi) is again
+
+
 # --- recognising the loop -------------------------------------------------- #
 
 
@@ -102,6 +181,8 @@ def test_a_loop_while_loading_with_fastsafetensors_is_not_repeated(tmp_path):
 
     for count in (0, 1, 2, 3):
         manager._mark_crash_loop(mi, _workload(count), True)
+
+    assert failed_before(f"{tmp_path}/serve", mi.id)
 
 
 def test_a_member_that_served_is_left_alone(tmp_path):

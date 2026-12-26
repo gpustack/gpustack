@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from gpustack.detectors.base import GPUDetectExepction
-from gpustack.schemas.workers import WorkerCreate, WorkerStatusStored
+from gpustack.schemas.workers import WorkerCreate, WorkerStatus, WorkerStatusStored
 from gpustack.worker.collector import WorkerStatusCollector
 
 
@@ -132,3 +132,9 @@ def test_stop_confirmation_capability_survives_worker_report(initial):
     )
     assert payload.status.supports_router_cpu_recovery
     assert "frozen_backend_family" in payload.status.pd_execution_features
+
+
+def test_a_worker_tells_that_it_minds_the_memory_limit_of_pods():
+    """Without that, no engine sleeps for a resource pool of Kubernetes."""
+    assert _collector().collect().status.checks_pod_memory is True
+    assert WorkerStatus.get_default_status().checks_pod_memory is False

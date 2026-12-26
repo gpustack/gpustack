@@ -5905,6 +5905,41 @@ async def test_blocked_smg_recovery_preserves_engine_observation(
     assert s.instance.restart_count == 3
 
 
+@pytest.mark.parametrize('restarted', [False, True], ids=['same', 'next_generation'])
+def test_a_replayed_replica_this_worker_is_starting_is_not_launched_again(
+    manager, restarted
+):
+    """A watch reconnect replays every replica as CREATED, the ones still
+    starting included. Launching one of those again throws away the start
+    under way and keeps its requests waiting for a second cold start."""
+    serve, clientset = manager
+    starting = _instance().model_copy(
+        update={
+            'worker_id': serve._worker_id,
+            'distributed_servers': None,
+            'state': ModelInstanceStateEnum.SCHEDULED,
+            'restart_count': 0,
+        }
+    )
+    clientset.model_instances.get.return_value = starting
+    serve._start_model_instance(starting)
+    launches = multiprocessing.Process.call_count
+
+    replayed = starting.model_copy(
+        update={
+            'state': ModelInstanceStateEnum.STARTING,
+            'restart_count': 1 if restarted else 0,
+        }
+    )
+    clientset.model_instances.get.return_value = replayed
+    with patch('gpustack.worker.serve_manager.get_workload', return_value=MagicMock()):
+        serve._dispatch_model_instance_event(
+            Event(type=EventType.CREATED, data=replayed)
+        )
+
+    assert multiprocessing.Process.call_count == launches + (1 if restarted else 0)
+
+
 @pytest.mark.parametrize('restarted', [False, True], ids=['stale', 'next_generation'])
 def test_an_update_still_showing_a_launched_replica_scheduled_does_not_launch_it_again(
     manager, restarted

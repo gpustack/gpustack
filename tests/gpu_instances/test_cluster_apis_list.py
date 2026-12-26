@@ -928,3 +928,30 @@ async def test_delete_reraises_other_api_errors(monkeypatch, ops):
 
     with pytest.raises(client.exceptions.ApiException):
         await ops._delete(_INSTANCE_TYPE, "denied")
+
+
+@pytest.mark.asyncio
+async def test_a_resource_all_of_which_is_taken_is_still_there(monkeypatch, ops):
+    """A device plugin that no longer offers one leaves it at zero."""
+
+    def node(name, capacity):
+        return client.V1Node(
+            metadata=client.V1ObjectMeta(name=name),
+            status=client.V1NodeStatus(
+                capacity=capacity, allocatable={"nvidia.com/gpu.shared": "0"}
+            ),
+        )
+
+    nodes = [
+        node("a", {"cpu": "8", "nvidia.com/gpu.shared": "10"}),
+        node("b", {"cpu": "8", "nvidia.com/gpu.shared": "0"}),
+        node("c", None),
+    ]
+    api = MagicMock()
+    api.list_node = AsyncMock(return_value=client.V1NodeList(items=nodes))
+    monkeypatch.setattr(cluster_apis.client, "CoreV1Api", lambda _: api)
+    assert await ops.list_node_resources() == {
+        "a": {"cpu", "nvidia.com/gpu.shared"},
+        "b": {"cpu"},
+        "c": set(),
+    }

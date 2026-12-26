@@ -35,6 +35,7 @@ from gpustack.routes.worker import (
     proxy,
     filesystem,
     cluster_proxy,
+    model_instances,
     port_reservations,
 )
 from gpustack.routes.token import worker_auth
@@ -607,6 +608,7 @@ class Worker:
         app.include_router(filesystem.router)
         app.include_router(cluster_proxy.router)
         app.include_router(port_reservations.router)
+        app.include_router(model_instances.router)
         app.add_api_route(
             path="/token-auth",
             endpoint=worker_auth,
