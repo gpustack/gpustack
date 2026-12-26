@@ -1977,6 +1977,129 @@ class TestGuards:
             ), f"{name} covers the nodes it serves and must not be confined"
 
 
+class TestWatchIsolation:
+    ENABLE = "gateway.watchIsolation.enabled=true"
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            (),
+            (*WORKER_ONLY, *SERVER_AND_TOKEN, "--set", ENABLE),
+        ],
+    )
+    def test_no_watch_resources_by_default_or_without_server(self, args):
+        docs = render(*args)
+        assert "gpustack-watch" not in names(docs, "Ingress")
+        assert "gpustack-watch-disable-ai-wasm" not in names(docs, "EnvoyFilter")
+
+    @pytest.mark.parametrize(
+        "setting,message",
+        [
+            ("higress-core.enabled=false", "bundled Higress"),
+            ("higress-core.global.enableIstioAPI=false", "global.enableIstioAPI"),
+        ],
+    )
+    def test_requires_bundled_gateway_with_istio_api(self, setting, message):
+        error = render_error("--set", f"{self.ENABLE},{setting}")
+        assert message in error
+
+    def test_rejects_truthy_string_false(self):
+        error = render_error("--set-string", "gateway.watchIsolation.enabled=false")
+        assert "gateway.watchIsolation.enabled must be a boolean" in error
+
+    @pytest.fixture
+    def resources(self):
+        docs = render(
+            "--namespace",
+            "inference",
+            "--set",
+            f"{self.ENABLE},server.apiPort=31081",
+            "--set",
+            "gateway.ingressClassname=edge,higress-core.global.ingressClass=edge",
+            "--set",
+            "higress-core.gateway.name=edge,higress-core.gateway.labels.app=custom",
+            "--set",
+            "server.ingress.hostname=api.example.org",
+            "--set",
+            "server.ingress.tls.minProtocolVersion=TLSv1.2",
+            "--set",
+            "server.ingress.tls.cert=dGVzdA==,server.ingress.tls.key=dGVzdA==",
+        )
+        return {(d["kind"], d["metadata"]["name"]): d for d in docs}
+
+    def test_watch_ingress_matches_only_exact_watch_requests(self, resources):
+        anchor = resources["Ingress", "gpustack"]
+        watch = resources["Ingress", "gpustack-watch"]
+        assert watch["metadata"]["namespace"] == "inference"
+        assert anchor["metadata"]["annotations"] == {
+            "higress.io/tls-min-protocol-version": "TLSv1.2"
+        }
+        assert watch["metadata"]["annotations"] == {
+            **anchor["metadata"]["annotations"],
+            "higress.io/match-method": "GET",
+            "higress.io/exact-match-query-watch": "true",
+        }
+        assert watch["spec"]["ingressClassName"] == "edge"
+        assert watch["spec"]["tls"] == anchor["spec"]["tls"]
+        (rule,) = watch["spec"]["rules"]
+        assert rule["host"] == "api.example.org"
+        (root,) = anchor["spec"]["rules"][0]["http"]["paths"]
+        assert root["path"] == "/" and root["pathType"] == "Prefix"
+        assert root["backend"]["service"] == {
+            "name": "gpustack-server-cluster-ip",
+            "port": {"number": 31081},
+        }
+        paths = rule["http"]["paths"]
+        assert len(paths) == 6
+        assert {p["path"] for p in paths} == {
+            "/v2/models",
+            "/v2/model-instances",
+            "/v2/model-files",
+            "/v2/inference-backends",
+            "/v2/benchmarks",
+            "/v2/cache-service-instances",
+        }
+        assert all(
+            p["pathType"] == "Exact" and p["backend"] == root["backend"] for p in paths
+        )
+
+    def test_only_watch_routes_skip_inference_filters(self, resources):
+        envoy = resources["EnvoyFilter", "gpustack-watch-disable-ai-wasm"]
+        assert envoy["metadata"]["namespace"] == "inference"
+        gateway = resources["Deployment", "edge"]
+        assert (
+            envoy["spec"]["workloadSelector"]["labels"]
+            == gateway["spec"]["selector"]["matchLabels"]
+        )
+        (patch,) = envoy["spec"]["configPatches"]
+        assert patch["applyTo"] == "HTTP_ROUTE"
+        assert patch["match"] == {
+            "context": "GATEWAY",
+            "routeConfiguration": {"vhost": {"route": {"name": "gpustack-watch"}}},
+        }
+        # An exact allowlist keeps auth, header sanitation and third-party filters active.
+        plugins = (
+            "ai-proxy",
+            "ai-statistics",
+            "model-router",
+            "token-usage",
+            "model-mapper",
+            "lb-session-affinity",
+            "lb-least-load",
+            "lb-decision-service",
+            "lb",
+            "set-model-pre-route",
+        )
+        assert patch["patch"]["operation"] == "MERGE"
+        assert patch["patch"]["value"]["typed_per_filter_config"] == {
+            f"extensions.istio.io/wasmplugin/inference.gpustack-{plugin}": {
+                "@type": "type.googleapis.com/envoy.config.route.v3.FilterConfig",
+                "disabled": True,
+            }
+            for plugin in plugins
+        }
+
+
 class TestGatewayTLSVersions:
     """The chart's Ingress is the anchor the whole gateway's TLS floor comes from.
 
