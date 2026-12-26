@@ -160,16 +160,16 @@ def _draft(
     )
 
 
-def test_catalog_has_exact_17_flat_recipes_across_6_modes():
+def test_catalog_has_exact_18_flat_recipes_across_7_modes():
     catalog = load_pd_mode_catalog(reload=True)
-    assert len(catalog.modes) == 6
+    assert len(catalog.modes) == 7
     identities = [
         (mode, recipe.topology, recipe.router)
         for mode, recipes in catalog.recipes.items()
         for recipe in recipes
     ]
-    assert len(identities) == 17
-    assert len(set(identities)) == 17
+    assert len(identities) == 18
+    assert len(set(identities)) == 18
 
 
 def test_deprecated_recipe_excluded_from_auto_selection():

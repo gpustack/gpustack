@@ -59,6 +59,7 @@ def _model_in(backend, mode=PDModeEnum.VLLM_NIXL, role_backends=None, roles=True
     [
         (BackendEnum.VLLM.value, PDModeEnum.VLLM_NIXL),
         (BackendEnum.SGLANG.value, PDModeEnum.SGLANG_MOONCAKE),
+        (BackendEnum.DYNAMO.value, PDModeEnum.DYNAMO_NIXL),
         # A user-supplied engine image, which is how a BYO engine runs PD here
         # -- and it can only run it through `custom`, since no recipe targets
         # an engine the platform has never seen.
@@ -67,6 +68,63 @@ def _model_in(backend, mode=PDModeEnum.VLLM_NIXL, role_backends=None, roles=True
 )
 def test_an_engine_with_a_kv_cache_to_split_is_admitted(backend, mode):
     validate_roles(_model_in(backend, mode=mode))
+
+
+def test_dynamo_discovery_requires_shared_etcd_and_skips_other_modes():
+    from gpustack.validation.pd import _validate_dynamo_discovery
+
+    missing = _model_in(BackendEnum.DYNAMO.value, mode=PDModeEnum.DYNAMO_NIXL)
+    with rejects("ETCD_ENDPOINTS"):
+        _validate_dynamo_discovery(missing)
+
+    shared = _model_in(BackendEnum.DYNAMO.value, mode=PDModeEnum.DYNAMO_NIXL)
+    shared.env = {"ETCD_ENDPOINTS": "http://etcd:2379"}
+    _validate_dynamo_discovery(shared)
+
+    mismatched = _model_in(BackendEnum.DYNAMO.value, mode=PDModeEnum.DYNAMO_NIXL)
+    mismatched.env = {"ETCD_ENDPOINTS": "http://etcd-a:2379"}
+    mismatched.roles[0].env = {"ETCD_ENDPOINTS": "http://etcd-b:2379"}
+    with rejects("same ETCD_ENDPOINTS"):
+        _validate_dynamo_discovery(mismatched)
+
+    file_mode = _model_in(BackendEnum.DYNAMO.value, mode=PDModeEnum.DYNAMO_NIXL)
+    file_mode.backend_parameters = ["--discovery-backend", "file"]
+    _validate_dynamo_discovery(file_mode)
+
+    mixed_discovery = _model_in(BackendEnum.DYNAMO.value, mode=PDModeEnum.DYNAMO_NIXL)
+    mixed_discovery.env = {"ETCD_ENDPOINTS": "http://etcd:2379"}
+    mixed_discovery.roles[0].backend_parameters = ["--discovery-backend", "file"]
+    with rejects("same --discovery-backend"):
+        _validate_dynamo_discovery(mixed_discovery)
+
+    bad_sys_port = _model_in(BackendEnum.DYNAMO.value, mode=PDModeEnum.DYNAMO_NIXL)
+    bad_sys_port.env = {
+        "ETCD_ENDPOINTS": "http://etcd:2379",
+        "DYN_SYSTEM_PORT": "40001",
+    }
+    with rejects("32767"):
+        _validate_dynamo_discovery(bad_sys_port)
+
+    ok_sys_port = _model_in(BackendEnum.DYNAMO.value, mode=PDModeEnum.DYNAMO_NIXL)
+    ok_sys_port.env = {"ETCD_ENDPOINTS": "http://etcd:2379", "DYN_SYSTEM_PORT": "32767"}
+    _validate_dynamo_discovery(ok_sys_port)
+
+    # Managed router omitted from roles still validated against model-level config.
+    implicit_router_mismatch = _model_in(
+        BackendEnum.DYNAMO.value, mode=PDModeEnum.DYNAMO_NIXL
+    )
+    implicit_router_mismatch.roles = [
+        r for r in implicit_router_mismatch.roles if r.name != "router"
+    ]
+    implicit_router_mismatch.env = {"ETCD_ENDPOINTS": "http://etcd-router:2379"}
+    for r in implicit_router_mismatch.roles:
+        r.env = {"ETCD_ENDPOINTS": "http://etcd-workers:2379"}
+    with rejects("same ETCD_ENDPOINTS"):
+        _validate_dynamo_discovery(implicit_router_mismatch)
+
+    # Other PD modes must not be affected.
+    vllm_mode = _model_in(BackendEnum.VLLM.value, mode=PDModeEnum.VLLM_NIXL)
+    _validate_dynamo_discovery(vllm_mode)
 
 
 @pytest.mark.parametrize(

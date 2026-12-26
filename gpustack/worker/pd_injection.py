@@ -535,6 +535,7 @@ def render_pd_injection(
         or {}
     )
     _apply_kv_lease_env(mode, env, where)
+    _validate_dynamo_system_port(mode, role_name, env, where)
     kv_transfer_override = None
     if (
         getattr(model, "_frozen_pd_mode", None) is not None
@@ -948,6 +949,39 @@ def _apply_kv_lease_env(mode: PDMode, env: Dict[str, str], where: str) -> None:
         return
     logger.debug("%s: setting KV lease window %s=%s", where, lease.param, value)
     env[lease.param] = str(value)
+
+
+def _validate_dynamo_system_port(
+    mode: PDMode, role_name: str, env: Dict[str, str], where: str
+) -> None:
+    """Reject rendered DYN_SYSTEM_PORT values outside signed i16 range.
+
+    Dynamo >= 1.6 parses DYN_SYSTEM_PORT as signed i16 (max 32767), while
+    GPUStack workers default to --service-port-range 40000-40063. Catch the
+    overflow before launching the container instead of letting Rust panic.
+    """
+    from gpustack.schemas.models import PDModeEnum
+
+    if mode.name != PDModeEnum.DYNAMO_NIXL.value or role_name not in (
+        "prefill",
+        "decode",
+    ):
+        return
+    raw_port = str(env.get("DYN_SYSTEM_PORT") or "").strip()
+    if not raw_port or "{{" in raw_port:
+        return
+    try:
+        port = int(raw_port)
+    except ValueError as exc:
+        raise PDInjectionError(
+            f"{where}: DYN_SYSTEM_PORT='{raw_port}' must be an integer in 1..32767."
+        ) from exc
+    if not 1 <= port <= 32767:
+        raise PDInjectionError(
+            f"{where}: DYN_SYSTEM_PORT={port} is outside 1..32767 (Dynamo parses "
+            "SYSTEM_PORT as signed i16); configure worker --service-port-range "
+            "below 32768 or override DYN_SYSTEM_PORT in role env."
+        )
 
 
 def _selector_spans_workers(role) -> bool:
