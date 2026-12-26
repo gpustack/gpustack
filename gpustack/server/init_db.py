@@ -393,6 +393,15 @@ async def init_db_engine(
         # its share of the database even when the API uses an unbounded pool.
         pool_size = min(pool_size or pool_limit, pool_limit)
         overflow = 0
+        if (pool_size, overflow) != (envs.DB_POOL_SIZE, envs.DB_MAX_OVERFLOW):
+            logger.info(
+                "Database pool capped at pool_size=%d, max_overflow=%d "
+                "(configured pool_size=%d, max_overflow=%d)",
+                pool_size,
+                overflow,
+                envs.DB_POOL_SIZE,
+                envs.DB_MAX_OVERFLOW,
+            )
     engine = create_async_engine(
         db_url,
         echo=envs.DB_ECHO,
