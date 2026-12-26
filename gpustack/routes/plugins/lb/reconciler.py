@@ -90,6 +90,7 @@ def _build_candidate(
     max_running_requests: Optional[int],
     fallback: bool = False,
     groups: Optional[List[str]] = None,
+    model_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     candidate: Dict[str, Any] = {
         "cluster": cluster,
@@ -97,6 +98,10 @@ def _build_candidate(
         "kind": kind,
         "modelName": model_name,
     }
+    # The deployment the plugin attributes a request's demand to. A target id
+    # cannot serve: one deployment may sit behind several routes.
+    if model_id is not None:
+        candidate["modelId"] = str(model_id)
     # Presence of weight is the mode switch (weighted dice roll vs
     # capability scoring); it is omitted, not zeroed, when unset.
     if weight is not None and weight > 0:
@@ -335,6 +340,7 @@ async def render_route(
                     target.max_running_requests,
                     fallback=_is_fallback_target(target),
                     groups=groups,
+                    model_id=target.model_id,
                 )
             )
         # The main-path rewrite rides the LB selection: each candidate

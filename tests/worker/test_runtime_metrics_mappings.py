@@ -56,6 +56,36 @@ def _normalize(
     return unified, raw
 
 
+def test_mindie_reports_what_scaling_reads():
+    text = '''# TYPE num_requests_running gauge
+num_requests_running{model_name="m"} 3
+# TYPE num_requests_waiting gauge
+num_requests_waiting{model_name="m"} 2
+# TYPE npu_cache_usage_perc gauge
+npu_cache_usage_perc{model_name="m"} 0.4
+# TYPE prompt_tokens_total counter
+prompt_tokens_total{model_name="m"} 100
+# TYPE generation_tokens_total counter
+generation_tokens_total{model_name="m"} 50
+# TYPE request_success_total counter
+request_success_total{model_name="m",finished_reason="stop"} 7
+'''
+    unified, _ = _normalize(text, 'MindIE', '2.3.0')
+    samples = {
+        sample.name: sample.value
+        for family in unified.values()
+        for sample in family.samples
+    }
+    assert samples == {
+        'gpustack:num_requests_running': 3,
+        'gpustack:num_requests_waiting': 2,
+        'gpustack:kv_cache_usage_ratio': 0.4,
+        'gpustack:prompt_tokens_total': 100,
+        'gpustack:generation_tokens_total': 50,
+        'gpustack:request_success_total': 7,
+    }
+
+
 def _renamed_samples(source, source_name, target_name):
     return [
         (
