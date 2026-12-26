@@ -538,3 +538,43 @@ async def test_worker_controller_notifies_routes_on_proxy_ready_transition(
         )
     else:
         notify_mock.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("proxy_mode", "unreachable", "extra", "expected"),
+    [
+        (ModelInstanceProxyModeEnum.WORKER, False, {}, False),
+        (ModelInstanceProxyModeEnum.WORKER, False, {"status": None}, False),
+        (
+            ModelInstanceProxyModeEnum.WORKER,
+            False,
+            {"status": SimpleNamespace(proxy_ready=None)},
+            False,
+        ),
+        (
+            ModelInstanceProxyModeEnum.WORKER,
+            False,
+            {"status": SimpleNamespace(proxy_ready=False)},
+            True,
+        ),
+        (
+            ModelInstanceProxyModeEnum.WORKER,
+            False,
+            {"status": SimpleNamespace(proxy_ready=True)},
+            False,
+        ),
+        (ModelInstanceProxyModeEnum.WORKER, True, {}, True),
+        (ModelInstanceProxyModeEnum.DIRECT, True, {}, False),
+    ],
+)
+def test_inference_proxy_unavailable_handles_lightweight_worker_stubs(
+    proxy_mode, unreachable, extra, expected
+):
+    stub = SimpleNamespace(
+        proxy_mode=proxy_mode,
+        unreachable=unreachable,
+        state=WorkerStateEnum.READY,
+        maintenance=None,
+        **extra,
+    )
+    assert inference_proxy_unavailable(stub) is expected

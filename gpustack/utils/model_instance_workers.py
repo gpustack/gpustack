@@ -72,9 +72,17 @@ def inference_proxy_unavailable(worker: Worker) -> bool:
     proxy_mode = getattr(worker, "proxy_mode", None)
     if proxy_mode == ModelInstanceProxyModeEnum.TUNNEL:
         return worker.proxy_address is None or worker.unreachable
-    return proxy_mode == ModelInstanceProxyModeEnum.WORKER and (
+    if proxy_mode != ModelInstanceProxyModeEnum.WORKER:
+        return False
+    is_worker_proxy_ready = getattr(worker, "is_worker_proxy_ready", None)
+    proxy_ready = (
+        is_worker_proxy_ready()
+        if callable(is_worker_proxy_ready)
+        else getattr(getattr(worker, "status", None), "proxy_ready", None) is not False
+    )
+    return (
         worker.unreachable
-        or not worker.is_worker_proxy_ready()
+        or not proxy_ready
         or (
             worker.state == WorkerStateEnum.MAINTENANCE
             and worker.maintenance is not None
