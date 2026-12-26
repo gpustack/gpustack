@@ -16,6 +16,7 @@ import pytest
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.testclient import TestClient
+from starlette.routing import request_response
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -27,7 +28,16 @@ from gpustack.api.auth import GATEWAY_HOP_HEADER, get_current_user
 from gpustack.api.exceptions import ForbiddenException, NotFoundException
 from gpustack.logging import _ApplicationLogFormatter
 from gpustack.schemas.config import GatewayModeEnum
+from gpustack.server import app as server_app
 from gpustack.server.app import create_app
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _skip_bundled_ui():
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(server_app.ui, "register", lambda app: None)
+        mp.setattr(server_app, "patch_docs", lambda *args: None)
+        yield
 
 
 class _FakeSessionCtx:
@@ -375,7 +385,13 @@ def test_unhandled_inference_error_correlates_response_log_and_trace(
 
 
 @pytest.mark.parametrize(
-    "gateway_mode", [GatewayModeEnum.disabled, GatewayModeEnum.embedded]
+    "gateway_mode",
+    [
+        GatewayModeEnum.disabled,
+        GatewayModeEnum.embedded,
+        GatewayModeEnum.incluster,
+        GatewayModeEnum.external,
+    ],
 )
 @pytest.mark.parametrize("trace_endpoint", [None, _TRACE_ENDPOINT])
 @pytest.mark.parametrize(
@@ -410,16 +426,174 @@ def test_inference_access_matches_observability_mode(
     assert response.status_code == 401
     assert response.headers["access-control-allow-origin"] == origin
     valid_logs = log_endpoint == "http://collector/v1/logs"
-    native_enabled = gateway_mode == GatewayModeEnum.disabled and bool(
-        trace_endpoint or valid_logs
-    )
     exposed_headers = response.headers.get("access-control-expose-headers", "")
-    assert ("x-gpustack-request-id" in exposed_headers.lower()) is native_enabled
-    assert ("x-gpustack-request-id" in response.headers) is native_enabled
+    assert "x-gpustack-request-id" in exposed_headers.lower()
+    assert response.headers.get("x-gpustack-request-id")
     assert Exception not in app.exception_handlers
     assert sum(r.name == "gpustack.inference.access" for r in caplog.records) == (
         gateway_mode == GatewayModeEnum.disabled and valid_logs
     )
+
+
+@pytest.mark.parametrize(
+    "gateway_mode",
+    [
+        GatewayModeEnum.embedded,
+        GatewayModeEnum.incluster,
+        GatewayModeEnum.external,
+    ],
+)
+def test_gateway_fallthrough_records_request_id_without_tracing(
+    config, gateway_mode, monkeypatch
+):
+    """Requests that fall through the gateway mirror ingress to the server API
+    must carry X-GPUStack-Request-Id and persist the matching request_id on
+    usage rows even when tracing and log export are disabled."""
+    monkeypatch.delenv("GPUSTACK_RUN_DIR", raising=False)
+    cfg = config.model_copy(
+        update={
+            "gateway_mode": gateway_mode,
+            "disable_tracing": True,
+            "trace_otlp_endpoint": None,
+            "log_otlp_endpoint": None,
+        }
+    )
+    app = create_app(cfg)
+    app.state.server_config = cfg
+    captured = []
+
+    async def fake_accumulate(metrics):
+        captured.extend(metrics)
+
+    monkeypatch.setattr(middlewares, "accumulate_gateway_metrics", fake_accumulate)
+
+    async def fake_proxy(request: Request):
+        request.state.user = SimpleNamespace(id=7)
+        request.state.model = SimpleNamespace(id=11, name="lab-qwen", cluster_id=1)
+        request.state.model_route_id = 3
+        request.state.stream = False
+        return JSONResponse(
+            {
+                "id": "chatcmpl-test-123",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "lab-qwen",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "42"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 21,
+                    "completion_tokens": 3,
+                    "total_tokens": 24,
+                },
+            }
+        )
+
+    for route in app.router.routes:
+        if getattr(route, "path", None) == "/v1/chat/completions":
+            route.app = request_response(fake_proxy)
+            break
+
+    response = TestClient(app).post(
+        "/v1/chat/completions",
+        json={"model": "lab-qwen", "messages": [{"role": "user", "content": "hi"}]},
+        headers={
+            GATEWAY_HOP_HEADER: cfg.get_derived_gateway_hop_marker(),
+            "X-Request-Id": "envoy-req-7348",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["X-GPUStack-Request-Id"] == "envoy-req-7348"
+    assert len(captured) == 1
+    assert captured[0].request_id == "envoy-req-7348"
+    assert captured[0].upstream_response_id == "chatcmpl-test-123"
+
+
+def test_native_mode_preserves_client_request_id_when_observability_disabled(
+    config, monkeypatch
+):
+    """In native mode with tracing and log export disabled, client X-Request-Id
+    passes downstream untouched while each request still receives a unique
+    server UUID in X-GPUStack-Request-Id and on its usage record."""
+    monkeypatch.delenv("GPUSTACK_RUN_DIR", raising=False)
+    cfg = config.model_copy(
+        update={
+            "gateway_mode": GatewayModeEnum.disabled,
+            "disable_tracing": True,
+            "trace_otlp_endpoint": None,
+            "log_otlp_endpoint": None,
+        }
+    )
+    app = create_app(cfg)
+    app.state.server_config = cfg
+    captured = []
+    seen_headers = []
+
+    async def fake_accumulate(metrics):
+        captured.extend(metrics)
+
+    monkeypatch.setattr(middlewares, "accumulate_gateway_metrics", fake_accumulate)
+
+    async def fake_proxy(request: Request):
+        seen_headers.append(
+            (
+                request.headers.get("x-request-id"),
+                request.headers.get("x-gpustack-request-id"),
+            )
+        )
+        request.state.user = SimpleNamespace(id=7)
+        request.state.model = SimpleNamespace(id=11, name="lab-qwen", cluster_id=1)
+        request.state.model_route_id = 3
+        request.state.stream = False
+        return JSONResponse(
+            {
+                "id": "chatcmpl-native",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "lab-qwen",
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 2,
+                    "total_tokens": 7,
+                },
+            }
+        )
+
+    for route in app.router.routes:
+        if getattr(route, "path", None) == "/v1/chat/completions":
+            route.app = request_response(fake_proxy)
+            break
+
+    client = TestClient(app)
+    first = client.post(
+        "/v1/chat/completions",
+        json={"model": "lab-qwen", "messages": [{"role": "user", "content": "a"}]},
+        headers={
+            "X-Request-Id": "reused-client-id",
+            "X-GPUStack-Request-Id": "spoofed-id",
+        },
+    )
+    second = client.post(
+        "/v1/chat/completions",
+        json={"model": "lab-qwen", "messages": [{"role": "user", "content": "b"}]},
+        headers={"X-Request-Id": "reused-client-id"},
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert seen_headers == [("reused-client-id", None), ("reused-client-id", None)]
+    first_id = first.headers["X-GPUStack-Request-Id"]
+    second_id = second.headers["X-GPUStack-Request-Id"]
+    assert UUID(first_id).version == 4
+    assert UUID(second_id).version == 4
+    assert first_id != second_id
+    assert [m.request_id for m in captured] == [first_id, second_id]
 
 
 @pytest.mark.parametrize(
@@ -491,10 +665,13 @@ def test_gateway_hop_marker_is_stripped_before_handler(trusted):
     assert response.json()["traceparent"] == (supplied_trace if trusted else None)
     if trusted:
         assert response.json()["request_id"] == "gateway-request-id"
+        assert response.headers["X-GPUStack-Request-Id"] == "gateway-request-id"
     if not trusted:
         assert response.json()["request_id"] != "gateway-request-id"
         assert UUID(response.json()["request_id"]).version == 4
-    assert "X-GPUStack-Request-Id" not in response.headers
+        assert (
+            response.headers["X-GPUStack-Request-Id"] == response.json()["request_id"]
+        )
 
 
 def test_inference_gateway_trust_defaults_false_without_boundary_state():
@@ -823,7 +1000,7 @@ async def test_gateway_inference_error_after_response_start(caplog):
 
     assert [message["type"] for message in messages] == ["http.response.start"]
     assert messages[0]["status"] == 200
-    assert middlewares.GPUSTACK_REQUEST_ID_HEADER.lower().encode() not in {
+    assert middlewares.GPUSTACK_REQUEST_ID_HEADER.lower().encode() in {
         name.lower() for name, _ in messages[0]["headers"]
     }
     (record,) = [
@@ -888,20 +1065,42 @@ def refresh_jwt_manager():
 
 
 @pytest.fixture
-def refresh_app(refresh_jwt_manager):
+def refresh_app(refresh_jwt_manager, monkeypatch):
     from fastapi import Response
     from gpustack.api.auth import SESSION_COOKIE_NAME
+
+    monkeypatch.setattr(
+        middlewares.RevokedSessionService,
+        "is_revoked",
+        AsyncMock(return_value=False),
+    )
 
     app = FastAPI()
     app.state.jwt_manager = refresh_jwt_manager
     app.add_middleware(middlewares.RefreshTokenMiddleware)
 
     @app.get("/ping")
-    async def ping():
+    async def ping(request: Request):
+        request.state.session_authenticated = True
+        return {"ok": True}
+
+    @app.get("/public")
+    async def public_ping():
+        return {"ok": True}
+
+    @app.get("/status/{code}")
+    async def status_endpoint(code: int, request: Request):
+        request.state.session_authenticated = True
+        return Response(status_code=code)
+
+    @app.post("/auth/logout")
+    async def auth_logout_without_cookie(request: Request):
+        request.state.session_authenticated = True
         return {"ok": True}
 
     @app.post("/action/{action}")
-    async def do_action(action: str, response: Response):
+    async def do_action(action: str, request: Request, response: Response):
+        request.state.session_authenticated = True
         if action == "logout":
             response.delete_cookie(key=SESSION_COOKIE_NAME)
         elif action == "login_other_user":
@@ -1086,11 +1285,17 @@ async def test_refresh_token_middleware_evaluates_renewal_at_response_time(
     assert real_decode is not None
     monkeypatch.setattr(jwt_manager, "decode_jwt_token", fake_decode)
     monkeypatch.setattr(middlewares.time, "time", lambda: now)
+    monkeypatch.setattr(
+        middlewares.RevokedSessionService,
+        "is_revoked",
+        AsyncMock(return_value=False),
+    )
 
     async def slow_endpoint(scope, receive, send):
         nonlocal now
         # Simulate a 25-second request before emitting response headers.
         now += 25.0
+        scope.setdefault("state", {})["session_authenticated"] = True
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"ok", "more_body": False})
 
@@ -1116,6 +1321,65 @@ async def test_refresh_token_middleware_evaluates_renewal_at_response_time(
         if key == b"set-cookie"
     ]
     assert bool(set_cookies) is expect_refresh
+
+
+def test_refresh_token_middleware_preserves_sid(refresh_app, refresh_jwt_manager):
+    import time as time_mod
+    from gpustack.api.auth import SESSION_COOKIE_NAME
+
+    expiring = _encode_jwt(
+        refresh_jwt_manager,
+        {
+            "sub": "alice",
+            "sid": "session-id-preserve-123",
+            "exp": int(time_mod.time()) + 5 * 60,
+        },
+    )
+    client = TestClient(refresh_app, cookies={SESSION_COOKIE_NAME: expiring})
+    response = client.get("/ping")
+    assert response.status_code == 200
+    refreshed_token = response.cookies[SESSION_COOKIE_NAME]
+    decoded = refresh_jwt_manager.decode_jwt_token(refreshed_token)
+    assert decoded["sub"] == "alice"
+    assert decoded["sid"] == "session-id-preserve-123"
+
+
+@pytest.mark.parametrize("status_code", [401, 403, 500])
+def test_refresh_token_middleware_skips_error_responses(
+    refresh_app, refresh_jwt_manager, status_code
+):
+    import time as time_mod
+    from gpustack.api.auth import SESSION_COOKIE_NAME
+
+    expiring = _encode_jwt(
+        refresh_jwt_manager,
+        {"sub": "alice", "sid": "sid-err", "exp": int(time_mod.time()) + 5 * 60},
+    )
+    client = TestClient(refresh_app, cookies={SESSION_COOKIE_NAME: expiring})
+    response = client.get(f"/status/{status_code}")
+    assert response.status_code == status_code
+    assert response.headers.get("set-cookie", "") == ""
+
+
+def test_refresh_token_middleware_skips_unauthenticated_and_logout_paths(
+    refresh_app, refresh_jwt_manager
+):
+    import time as time_mod
+    from gpustack.api.auth import SESSION_COOKIE_NAME
+
+    expiring = _encode_jwt(
+        refresh_jwt_manager,
+        {"sub": "alice", "sid": "sid-pub", "exp": int(time_mod.time()) + 5 * 60},
+    )
+    client = TestClient(refresh_app, cookies={SESSION_COOKIE_NAME: expiring})
+
+    public_resp = client.get("/public")
+    assert public_resp.status_code == 200
+    assert public_resp.headers.get("set-cookie", "") == ""
+
+    logout_resp = client.post("/auth/logout")
+    assert logout_resp.status_code == 200
+    assert logout_resp.headers.get("set-cookie", "") == ""
 
 
 @pytest.mark.asyncio

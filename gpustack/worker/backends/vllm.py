@@ -57,6 +57,7 @@ from gpustack.utils.command import (
     extend_args_no_exist,
     engine_version_schedules_by_priority,
     extend_vllm_priority_scheduling_arguments,
+    is_parameter_key,
     request_priority_injection_enabled,
     resolve_executor_backend,
 )
@@ -125,6 +126,17 @@ logger = logging.getLogger(__name__)
 # must be rounded up to the next allowed value.
 _VLLM_LORA_RANK_CHOICES = (8, 16, 32, 64, 128, 256, 320, 512)
 _MOONCAKE_BOOTSTRAP_PORT_ENV = "VLLM_MOONCAKE_BOOTSTRAP_PORT"
+
+# Topology readers accept either prefix for short aliases. Consume both before
+# rebuilding the managed options with vLLM's canonical long names.
+_MANAGED_PARALLEL_SHORT_OPTIONS = {
+    f"{prefix}{name}"
+    for name in ("dpn", "dpr", "dps", "dp", "dpl", "tp", "pp", "dprl")
+    for prefix in ("-", "--")
+}
+_MANAGED_LB_SHORT_FLAGS = {
+    f"{prefix}{name}" for name in ("dpe", "dpm", "dph") for prefix in ("-", "--")
+}
 
 _DEVICE_TASK_EXEC = """import json, os, sys
 key, count, indexes = sys.argv[1], int(sys.argv[2]), json.loads(sys.argv[3])
@@ -1059,27 +1071,20 @@ class VLLMServer(InferenceServer):
                 "Managed External-LB requires local multiprocessing executors."
             )
         managed_keys = {
+            *_MANAGED_PARALLEL_SHORT_OPTIONS,
             "--port",
             "--host",
             "--data-parallel-rank",
-            "-dpn",
             "--data-parallel-start-rank",
-            "-dpr",
-            "-dps",
             "--data-parallel-supervisor-port",
             "--data-parallel-size",
-            "-dp",
             "--data-parallel-size-local",
-            "-dpl",
             "--tensor-parallel-size",
-            "-tp",
             "--pipeline-parallel-size",
-            "-pp",
             "--data-parallel-address",
             "--data-parallel-rpc-port",
             "--api-server-count",
             "--data-parallel-rank-local",
-            "-dprl",
             "--node-rank",
             "--nnodes",
             "--master-addr",
@@ -1091,23 +1096,24 @@ class VLLMServer(InferenceServer):
         index = 0
         while index < len(argv):
             token = argv[index]
-            key, sep, _ = token.partition("=")
+            key, sep, value = token.partition("=")
             if key in ("--device-ids", "-di"):
                 raise ValueError(
                     "Device selection is managed by GPUStack; use the deployment GPU selector."
                 )
             if key in managed_keys:
+                if not sep and index + 1 < len(argv):
+                    value = argv[index + 1]
+                if not value or is_parameter_key(value):
+                    raise ValueError(f"{key} requires a value.")
                 index += 1 if sep else 2
-            elif key in (
+            elif key in _MANAGED_LB_SHORT_FLAGS or key in (
                 "--data-parallel-external-lb",
                 "--no-data-parallel-external-lb",
-                "-dpe",
                 "--headless",
                 "--data-parallel-multi-port-external-lb",
-                "-dpm",
                 "--data-parallel-hybrid-lb",
                 "--no-data-parallel-hybrid-lb",
-                "-dph",
             ):
                 index += 1
                 if (
@@ -1131,6 +1137,9 @@ class VLLMServer(InferenceServer):
                 ):
                     index += 1
             else:
+                # The managed builders do not re-emit PCP, so keep its value in place.
+                if key == "--pcp":
+                    token = f"--prefill-context-parallel-size{sep}{value}"
                 base.append(token)
                 index += 1
         return base

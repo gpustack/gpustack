@@ -12,12 +12,15 @@ from prometheus_client import (
     CONTENT_TYPE_LATEST,
 )
 from prometheus_client.core import (
+    CounterMetricFamily,
     GaugeMetricFamily,
     InfoMetricFamily,
 )
+from gpustack import envs
 from gpustack.api.exceptions import ServiceUnavailableException
 from gpustack.client.generated_clientset import ClientSet
 from gpustack.config.config import Config
+from gpustack.detectors.runtime.runtime import gather_rdma_counters
 from gpustack.logging import setup_logging, uvicorn_log_config
 from gpustack.policies.resource_view import compute_worker_allocated
 from gpustack.utils.name import metric_name
@@ -34,6 +37,7 @@ from fastapi import FastAPI, Response
 
 logger = logging.getLogger(__name__)
 HARDWARE_IDENTITY_TTL_SECONDS = 30.0
+MAX_PIGGYBACKED_IDENTITY_TTL_SECONDS = 60.0
 
 unified_registry = CollectorRegistry()
 raw_registry = CollectorRegistry()
@@ -114,6 +118,157 @@ def _stable_filesystems(mounts, labels, values):
             yield family
 
 
+_RDMA_COUNTER_SPECS = (
+    (
+        'worker_rdma_link_down_total',
+        'link_down',
+        'Cumulative RDMA port link-down transition count',
+    ),
+    (
+        'worker_rdma_pcs_symbol_errors_total',
+        'pcs_symbol_errors',
+        'Cumulative RDMA port PCS symbol errors',
+    ),
+    (
+        'worker_rdma_fec_corrected_bits_total',
+        'fec_corrected_bits',
+        'Cumulative RDMA port FEC corrected bits',
+    ),
+    (
+        'worker_rdma_fec_corrected_blocks_total',
+        'fec_corrected_blocks',
+        'Cumulative RDMA port FEC corrected blocks',
+    ),
+    (
+        'worker_rdma_fec_uncorrectable_blocks_total',
+        'fec_uncorrectable_blocks',
+        'Cumulative RDMA port FEC uncorrectable blocks',
+    ),
+    (
+        'worker_rdma_port_rcv_errors_total',
+        'port_rcv_errors',
+        'Cumulative RDMA port receive errors',
+    ),
+    (
+        'worker_rdma_port_xmit_discards_total',
+        'port_xmit_discards',
+        'Cumulative RDMA port transmit discards',
+    ),
+    (
+        'worker_rdma_excessive_buffer_overrun_errors_total',
+        'excessive_buffer_overrun_errors',
+        'Cumulative RDMA port excessive buffer overrun errors',
+    ),
+    (
+        'worker_rdma_np_cnp_sent_total',
+        'np_cnp_sent',
+        'Cumulative RoCE notification point CNPs sent',
+    ),
+    (
+        'worker_rdma_rp_cnp_handled_total',
+        'rp_cnp_handled',
+        'Cumulative RoCE reaction point CNPs handled',
+    ),
+    (
+        'worker_rdma_out_of_buffer_total',
+        'out_of_buffer',
+        'Cumulative RDMA port out-of-buffer events',
+    ),
+    (
+        'worker_rdma_rx_bytes_total',
+        'rx_bytes',
+        'Cumulative RDMA port received bytes',
+    ),
+    (
+        'worker_rdma_tx_bytes_total',
+        'tx_bytes',
+        'Cumulative RDMA port transmitted bytes',
+    ),
+)
+
+
+def _valid_rdma_number(value, bounds=(0, None)):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not isfinite(number):
+        return None
+    minimum, maximum = bounds
+    if minimum is not None and number < minimum:
+        return None
+    if maximum is not None and number > maximum:
+        return None
+    return number
+
+
+def _format_rate_gbps(rate_gbps) -> str:
+    value = _valid_rdma_number(rate_gbps, (0, None))
+    return f'{value:g}' if value is not None else ''
+
+
+def _collect_stable_rdma(labels, values, worker_name: str):
+    """Emit owner-qualified RDMA port info, state, and cumulative counters."""
+    ports = gather_rdma_counters()
+    if not ports:
+        return
+
+    rdma_labels = labels + ['adapter', 'port', 'link_layer']
+    info_labels = rdma_labels + ['netdev', 'pci_bdf', 'rate_gbps', 'worker_name']
+    port_info = GaugeMetricFamily(
+        metric_name('worker_rdma_port_info'),
+        'Owner-qualified RDMA physical port metadata',
+        labels=info_labels,
+    )
+    port_state = GaugeMetricFamily(
+        metric_name('worker_rdma_port_state'),
+        'Owner-qualified RDMA physical port operational state code',
+        labels=rdma_labels,
+    )
+    counter_families = {}
+
+    for port in ports:
+        adapter = getattr(port, 'adapter', None)
+        port_num = getattr(port, 'port', None)
+        if not adapter or port_num is None:
+            continue
+        link_layer = str(getattr(port, 'link_layer', '') or '')
+        rdma_values = values + [str(adapter), str(port_num), link_layer]
+        info_values = rdma_values + [
+            getattr(port, 'netdev', None) or '',
+            getattr(port, 'pci_bdf', None) or '',
+            _format_rate_gbps(getattr(port, 'rate_gbps', None)),
+            worker_name,
+        ]
+        port_info.add_metric(info_values, 1.0)
+
+        state_code = _valid_rdma_number(getattr(port, 'state_code', None), (0, 6))
+        if state_code is not None:
+            port_state.add_metric(rdma_values, state_code)
+
+        for family_name, attr, description in _RDMA_COUNTER_SPECS:
+            counter_value = _valid_rdma_number(getattr(port, attr, None), (0, None))
+            if counter_value is None:
+                continue
+            family = counter_families.get(family_name)
+            if family is None:
+                family = CounterMetricFamily(
+                    metric_name(family_name),
+                    description,
+                    labels=rdma_labels,
+                )
+                counter_families[family_name] = family
+            family.add_metric(rdma_values, counter_value)
+
+    if port_info.samples:
+        yield port_info
+    if port_state.samples:
+        yield port_state
+    yield from counter_families.values()
+
+
 class MetricExporter(Collector):
     _worker_ip_getter: Callable[[], str]
     _worker_name_getter: Callable[[], str]
@@ -141,6 +296,7 @@ class MetricExporter(Collector):
         self._clientset_getter = clientset_getter
         self._worker_uuid_getter = worker_uuid_getter
         self._hardware_identity = None
+        self._hardware_identity_version = 0
         self._hardware_identity_lock = Lock()
         self._hardware_identity_refresh_lock = Lock()
         self._collectors_registered = False
@@ -475,18 +631,18 @@ class MetricExporter(Collector):
             return None
         return worker_id, worker_uuid
 
-    def _load_worker_identity(self, registration):
-        if registration is None or self._clientset_getter is None:
+    def _safe_worker_name(self) -> str:
+        try:
+            name = self._worker_name_getter() if self._worker_name_getter else None
+        except Exception:
+            name = None
+        return name if isinstance(name, str) else ''
+
+    @staticmethod
+    def _parse_worker_identity(registration, worker):
+        if registration is None or not isinstance(worker, dict):
             return None
         worker_id, worker_uuid = registration
-        clientset = self._clientset_getter()
-        if clientset is None:
-            return None
-        response = clientset.http_client.get_httpx_client().get(
-            f'/workers/{worker_id}', timeout=2.0
-        )
-        response.raise_for_status()
-        worker = response.json()
         if (
             worker.get('id') != worker_id
             or worker.get('me') is not True
@@ -496,12 +652,66 @@ class MetricExporter(Collector):
         owner = worker['owner_principal_id']
         if owner is not None and (type(owner) is not int or owner <= 0):
             return None
-        return worker_id, worker_uuid, owner
+        raw_name = worker.get('name')
+        worker_name = (
+            raw_name if isinstance(raw_name, str) and raw_name.strip() else None
+        )
+        return worker_id, worker_uuid, owner, worker_name
+
+    def _load_worker_identity(self, registration):
+        if registration is None or self._clientset_getter is None:
+            return None
+        worker_id, _ = registration
+        clientset = self._clientset_getter()
+        if clientset is None:
+            return None
+        response = clientset.http_client.get_httpx_client().get(
+            f'/workers/{worker_id}', timeout=2.0
+        )
+        response.raise_for_status()
+        return self._parse_worker_identity(registration, response.json())
+
+    def update_worker_identity(self, worker: dict) -> bool:
+        """Apply a server-verified identity snapshot piggybacked on status sync."""
+        registration = self._worker_registration()
+        identity = self._parse_worker_identity(registration, worker)
+        if identity is None:
+            return False
+        ttl = min(
+            MAX_PIGGYBACKED_IDENTITY_TTL_SECONDS,
+            max(
+                HARDWARE_IDENTITY_TTL_SECONDS,
+                float(envs.WORKER_STATUS_SYNC_INTERVAL) + 20.0,
+            ),
+        )
+        snapshot = (*identity, time.monotonic() + ttl)
+        with self._hardware_identity_lock:
+            if self._worker_registration() != registration:
+                return False
+            self._hardware_identity = snapshot
+            self._hardware_identity_version += 1
+        return True
+
+    def refresh_worker_identity_if_needed(self) -> None:
+        """Skip polling GET /workers/{id} when a recent snapshot still has margin."""
+        registration = self._worker_registration()
+        if registration is not None:
+            with self._hardware_identity_lock:
+                snapshot = self._hardware_identity
+                if (
+                    snapshot is not None
+                    and snapshot[:2] == registration
+                    and (snapshot[-1] - time.monotonic()) > 15.0
+                ):
+                    return
+        self.refresh_worker_identity()
 
     def refresh_worker_identity(self) -> None:
         """Refresh the server-verified owner outside the Prometheus scrape path."""
         with self._hardware_identity_refresh_lock:
             registration = self._worker_registration()
+            with self._hardware_identity_lock:
+                started_version = self._hardware_identity_version
             snapshot = None
             transient = False
             try:
@@ -529,12 +739,15 @@ class MetricExporter(Collector):
                     and exc.response.is_server_error
                 )
             with self._hardware_identity_lock:
+                if self._hardware_identity_version != started_version:
+                    return
                 cached = self._hardware_identity
                 if self._worker_registration() != registration:
                     snapshot = None
                 elif transient and self._identity_is_current(cached, registration):
                     return
                 self._hardware_identity = snapshot
+                self._hardware_identity_version += 1
             if cached is not None and snapshot is None:
                 logger.warning('Stable hardware identity became unavailable')
 
@@ -543,7 +756,7 @@ class MetricExporter(Collector):
         return (
             snapshot is not None
             and snapshot[:2] == registration
-            and snapshot[3] > time.monotonic()
+            and snapshot[-1] > time.monotonic()
         )
 
     def _cached_worker_identity(self):
@@ -552,7 +765,7 @@ class MetricExporter(Collector):
             if snapshot is None:
                 return None
             if self._identity_is_current(snapshot, self._worker_registration()):
-                return snapshot[:3]
+                return snapshot[:4]
             self._hardware_identity = None
         logger.warning('Stable hardware identity became unavailable')
         return None
@@ -562,7 +775,8 @@ class MetricExporter(Collector):
         identity = self._cached_worker_identity()
         if identity is None:
             return
-        worker_id, worker_uuid, owner = identity
+        worker_id, worker_uuid, owner, verified_name = identity
+        worker_name = verified_name or self._safe_worker_name()
 
         labels = ['worker_id', 'worker_uuid', 'owner_principal_id']
         values = [str(worker_id), worker_uuid, str(owner or '')]
@@ -629,6 +843,7 @@ class MetricExporter(Collector):
                         families[name].samples.extend(metric.samples)
         yield identity_info
         yield from families.values()
+        yield from _collect_stable_rdma(labels, values, worker_name)
 
     def collect_runtime_metrics(self):
         yield from runtime_metrics_values(self._cache, "unified")

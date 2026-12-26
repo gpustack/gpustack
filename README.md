@@ -71,11 +71,11 @@ GPUStack supports a wide range of accelerators for AI inference:
 - **AMD GPU**
 - **Ascend NPU**
 - **Hygon DCU**
+- **T-Head PPU**
+- **MetaX GPU**
 - **MThreads GPU**
 - **Iluvatar GPU**
-- **MetaX GPU**
 - **Cambricon MLU**
-- **T-Head PPU**
 - **Intel GPU**
 - **Denglin GPU**
 
@@ -97,6 +97,7 @@ Run the following command to install and start the GPUStack server using Docker:
 ```bash
 sudo docker run -d --name gpustack \
     --restart unless-stopped \
+    --stop-timeout 60 \
     -p 80:80 \
     --volume gpustack-data:/var/lib/gpustack \
     gpustack/gpustack
@@ -110,6 +111,7 @@ If you cannot pull images from `Docker Hub` or the download is very slow, you ca
 ```bash
 sudo docker run -d --name gpustack \
     --restart unless-stopped \
+    --stop-timeout 60 \
     -p 80:80 \
     --volume gpustack-data:/var/lib/gpustack \
     quay.io/gpustack/gpustack \

@@ -39,10 +39,13 @@ docker stop -t 60 gpustack
 docker rm gpustack
 
 docker run -d --name gpustack \
+  --stop-timeout 60 \
   ... \
   gpustack/gpustack:latest
   ...
 ```
+
+`--stop-timeout 60` olmadan oluşturulan mevcut konteynerler 60 saniyelik durdurma zaman aşımını otomatik olarak devralmaz; bunları durdururken `docker stop -t 60` kullanın ve konteyneri yeniden oluştururken `--stop-timeout 60` ekleyin.
 
 ## İşçileri Yükselt { #upgrade-the-workers }
 
@@ -72,4 +75,4 @@ sudo docker compose -f docker-compose.server.yaml up -d
 
 !!! note
 
-    Birlikte gelen `docker-compose.server.yaml` dosyası, gömülü servislerin düzgün şekilde kapanabilmesi için GPUStack sunucu servisinde `stop_grace_period: 60s` ayarını yapılandırır; özel Docker Compose dosyalarında da `stop_grace_period: 60s` ayarlanmalıdır. Gömülü PostgreSQL kontrol noktalarının daha ağır olduğu daha büyük dağıtımlarda daha uzun bir bekleme süresi (`stop_grace_period` ve `docker stop -t` için) gerekebilir.
+    Birlikte gelen `docker-compose.server.yaml` dosyası, gömülü servislerin düzgün şekilde kapanabilmesi için GPUStack sunucu servisinde `stop_grace_period: 60s` ayarını yapılandırır; özel Docker Compose dosyalarında da `stop_grace_period: 60s` ayarlanmalı ve tek başına `docker run` kurulumlarında `--stop-timeout 60` belirtilmelidir. Konteyner içinde gömülü PostgreSQL servisi `40s` sürelik bir s6 `timeout-kill` sınırı ile kısıtlıdır; dolayısıyla yalnızca `--stop-timeout`, `docker stop -t` veya `stop_grace_period` değerini artırmak bu 40 saniyelik PostgreSQL kapanış sınırını uzatmaz.

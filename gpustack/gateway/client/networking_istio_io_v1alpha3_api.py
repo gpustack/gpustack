@@ -555,6 +555,11 @@ def get_ingress_tracing_envoyfilter(
             "type.googleapis.com/envoy.extensions.filters.network."
             "http_connection_manager.v3.HttpConnectionManager"
         ),
+        # Treat this public listener as an edge even for private client IPs so
+        # Envoy always assigns a fresh X-Request-Id (avoiding duplicate client
+        # IDs collapsing usage records) and strips internal-only headers before
+        # extracting trace context.
+        "internal_address_config": {"cidr_ranges": []},
         # Local replies can leave the filter chain before the gateway plugin runs.
         "local_reply_config": {
             "mappers": [
@@ -606,9 +611,6 @@ def get_ingress_tracing_envoyfilter(
             }
         )
         hcm["tracing"] = tracing
-        # Treat this public listener as an edge even for private client IPs.
-        # HCM removes internal-only headers before the tracer extracts context.
-        hcm["internal_address_config"] = {"cidr_ranges": []}
 
     patches.append(
         _merge_http_filter(

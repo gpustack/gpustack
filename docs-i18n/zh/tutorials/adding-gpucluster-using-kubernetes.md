@@ -20,7 +20,7 @@ GPUStack 支持将 Kubernetes 集群添加为 GPU 集群。
 
 点击 `Save` 创建集群。
 
-创建 `Kubernetes` 提供商集群后，选择所需的 `GPU Vendors`，可以多选，也可以不选。
+创建 `Kubernetes` 集群后，在 `Select Hardware Type` 中选择一种或多种硬件类型。纯 CPU 集群请选择 `CPU Node`。
 
 ![选择 NVIDIA GPU 厂商](../assets/tutorials/adding-gpucluster-using-kubernetes/nvidia-gpu-vendor.png)
 

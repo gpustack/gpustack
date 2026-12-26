@@ -1,7 +1,8 @@
+import hashlib
 import math
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Annotated, Dict, List, Optional, Set, Tuple
 
-from fastapi import APIRouter, Response
+from fastapi import APIRouter, Header, Response
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack.api.exceptions import BadRequestException, NotFoundException
@@ -34,36 +35,60 @@ from gpustack.server.sources.routes import SourceConfigSpec
 
 router = APIRouter()
 
-_full_catalog_json_cache: Optional[Tuple[str, Tuple[int, ...], bytes]] = None
+_full_catalog_json_cache: Optional[Tuple[str, Tuple[int, ...], str, bytes]] = None
+
+
+def _etag_matches(if_none_match: Optional[str], etag: str) -> bool:
+    if not if_none_match:
+        return False
+    for candidate in if_none_match.split(","):
+        token = candidate.strip()
+        if token == "*":
+            return True
+        if token.startswith("W/"):
+            token = token[2:].strip()
+        if token == etag:
+            return True
+    return False
 
 
 @router.get("", response_model=PaginatedList[CacheProvider])
 async def list_cache_providers(
     params: ListParamsDep,
     search: Optional[str] = None,
+    if_none_match: Annotated[Optional[str], Header()] = None,
 ):
     global _full_catalog_json_cache
-    providers: List[CacheProvider] = await get_cache_providers(copy=False)
     if not search and (params.page < 1 or params.perPage < 1):
         revision = await cache_provider_catalog_revision()
+        providers: List[CacheProvider] = await get_cache_providers(copy=False)
         provider_ids = tuple(id(p) for p in providers)
         cached = _full_catalog_json_cache
         if cached is not None and cached[0] == revision and cached[1] == provider_ids:
-            return Response(content=cached[2], media_type="application/json")
-        count = len(providers)
-        pagination = Pagination(
-            page=1,
-            perPage=count,
-            total=count,
-            totalPage=1,
+            etag, payload = cached[2], cached[3]
+        else:
+            count = len(providers)
+            pagination = Pagination(
+                page=1,
+                perPage=count,
+                total=count,
+                totalPage=1,
+            )
+            payload = (
+                PaginatedList[CacheProvider](items=providers, pagination=pagination)
+                .model_dump_json(by_alias=True)
+                .encode("utf-8")
+            )
+            etag = f'"{hashlib.sha256(payload).hexdigest()[:32]}"'
+            _full_catalog_json_cache = (revision, provider_ids, etag, payload)
+        if _etag_matches(if_none_match, etag):
+            return Response(status_code=304, headers={"ETag": etag})
+        return Response(
+            content=payload,
+            media_type="application/json",
+            headers={"ETag": etag},
         )
-        payload = (
-            PaginatedList[CacheProvider](items=providers, pagination=pagination)
-            .model_dump_json(by_alias=True)
-            .encode("utf-8")
-        )
-        _full_catalog_json_cache = (revision, provider_ids, payload)
-        return Response(content=payload, media_type="application/json")
+    providers = await get_cache_providers(copy=False)
     if search:
         search = search.strip().lower()
         # Every translation of the display name is searchable, not just

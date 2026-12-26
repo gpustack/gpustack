@@ -6,6 +6,8 @@ from typing import AsyncIterator, Dict, List, Optional, Sequence, Tuple
 import aiohttp
 from fastapi import APIRouter, Request, Response, HTTPException
 from pydantic import ValidationError
+from sqlalchemy import Text, and_, cast, or_
+from sqlmodel import col, select
 from starlette.datastructures import Headers
 from fastapi.responses import (
     StreamingResponse,
@@ -55,7 +57,7 @@ from gpustack.scheduler.pd_artifact_platform import worker_for_bound_engine
 from gpustack.schemas.workers import PD_CONFIGURED_KV_CONDUCTOR, Worker
 from gpustack.schemas.model_revisions import PDExecutionConfig
 from gpustack.schemas.clusters import Cluster
-from gpustack.schemas.common import DatabaseId
+from gpustack.schemas.common import DatabaseId, Pagination
 from gpustack.schemas.inference_backend import is_built_in_backend
 from gpustack.api.tenant import (
     TenantContext,
@@ -111,10 +113,12 @@ from gpustack.utils.vllm_topology import (
 )
 from gpustack.utils.model_instance_workers import (
     INFERENCE_HEALTH_CHECK_FAILED_MESSAGE,
+    distributed_servers_worker_ids,
     get_model_instance_worker_match,
     get_model_instance_workloads,
     inference_proxy_unavailable,
     managed_worker_observed_ready,
+    model_instance_assigned_worker_ids,
     workload_topology,
     model_instance_legacy_stop,
     model_instance_metrics_source_inventory,
@@ -195,6 +199,43 @@ def _default_display_name(
     return f"sub-{backend_name}" if backend_name else "subordinate"
 
 
+async def _assigned_model_instance_ids(
+    session,
+    assigned_worker_id: int,
+    fields: Dict[str, object],
+    extra_conditions: List,
+) -> List[int]:
+    """Resolve model instance IDs assigned to ``assigned_worker_id`` across DB dialects.
+
+    Uses a dialect-safe SQL prefilter (primary ``worker_id`` or non-null
+    ``distributed_servers`` JSON containing the worker ID digits) followed by
+    exact Python membership verification over subordinate and managed workloads.
+    """
+    prefilter = or_(
+        col(ModelInstance.worker_id) == assigned_worker_id,
+        and_(
+            col(ModelInstance.distributed_servers).isnot(None),
+            cast(ModelInstance.distributed_servers, Text).contains(
+                str(assigned_worker_id), autoescape=True
+            ),
+        ),
+    )
+    candidate_stmt = select(
+        ModelInstance.id,
+        ModelInstance.worker_id,
+        ModelInstance.distributed_servers,
+    ).where(*extra_conditions, prefilter)
+    for key, value in fields.items():
+        candidate_stmt = candidate_stmt.where(col(getattr(ModelInstance, key)) == value)
+    candidates = (await session.exec(candidate_stmt)).all()
+    return [
+        row_id
+        for row_id, row_worker_id, row_servers in candidates
+        if row_worker_id == assigned_worker_id
+        or assigned_worker_id in distributed_servers_worker_ids(row_servers)
+    ]
+
+
 @router.get("", response_model=ModelInstancesPublic)
 async def get_model_instances(
     ctx: TenantContextDep,
@@ -202,6 +243,7 @@ async def get_model_instances(
     id: Optional[DatabaseId] = None,
     model_id: Optional[DatabaseId] = None,
     worker_id: Optional[DatabaseId] = None,
+    assigned_worker_id: Optional[DatabaseId] = None,
     cluster_id: Optional[DatabaseId] = None,
     state: Optional[str] = None,
     search: Optional[str] = None,
@@ -225,19 +267,48 @@ async def get_model_instances(
         fields["state"] = state
 
     if params.watch:
+        stream_kwargs: Dict[str, object] = {
+            "fields": fields,
+            "fuzzy_fields": fuzzy_fields,
+            "event_transform": _strip_private_snapshot_changes,
+        }
+        if assigned_worker_id is not None:
+            target_worker_id = assigned_worker_id
+            stream_kwargs["filter_func"] = (
+                lambda row: target_worker_id in model_instance_assigned_worker_ids(row)
+            )
+            stream_kwargs["route_key"] = ("assigned_worker_id", target_worker_id)
+            stream_kwargs["send_delete_for_previously_delivered"] = True
+            stream_kwargs["send_delete_on_unmatch"] = True
         return StreamingResponse(
             tenant_streaming(
                 ModelInstance,
                 ctx,
-                fields=fields,
-                fuzzy_fields=fuzzy_fields,
-                event_transform=_strip_private_snapshot_changes,
+                **stream_kwargs,
             ),
             media_type="text/event-stream",
         )
 
     async with async_session() as session:
         extra_conditions = tenant_list_conditions(ctx, ModelInstance)
+        if assigned_worker_id is not None:
+            matched_ids = await _assigned_model_instance_ids(
+                session, assigned_worker_id, fields, extra_conditions
+            )
+            if not matched_ids:
+                return ModelInstancesPublic(
+                    items=[],
+                    pagination=Pagination(
+                        page=params.page,
+                        perPage=params.perPage,
+                        total=0,
+                        totalPage=0,
+                    ),
+                )
+            extra_conditions = [
+                *extra_conditions,
+                col(ModelInstance.id).in_(matched_ids),
+            ]
         return await ModelInstance.paginated_by_query(
             session=session,
             fields=fields,

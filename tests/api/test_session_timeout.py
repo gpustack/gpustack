@@ -3,7 +3,7 @@ from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from fastapi import Response
+from fastapi import Request, Response
 from fastapi.testclient import TestClient
 
 from gpustack.api.auth import (
@@ -24,6 +24,16 @@ def _build_session_app(monkeypatch, tmp_path, expire_minutes: int = 5):
     monkeypatch.setattr(
         auth, "authenticate_user", AsyncMock(return_value=SimpleNamespace(name="admin"))
     )
+    monkeypatch.setattr(
+        auth.RevokedSessionService,
+        "revoke",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        middlewares.RevokedSessionService,
+        "is_revoked",
+        AsyncMock(return_value=False),
+    )
     cfg = Config(
         data_dir=str(tmp_path),
         advertise_address="127.0.0.1",
@@ -34,7 +44,8 @@ def _build_session_app(monkeypatch, tmp_path, expire_minutes: int = 5):
     app.dependency_overrides[get_session] = lambda: None
 
     @app.get("/test-session")
-    def session_probe():
+    def session_probe(request: Request):
+        request.state.session_authenticated = True
         return Response()
 
     return app
@@ -90,6 +101,9 @@ def test_session_timeout_applies_to_login_and_refresh_without_undoing_logout(
         session_cookies = _cookies_named(logout, SESSION_COOKIE_NAME)
         assert len(session_cookies) == 1
         assert "Max-Age=0" in session_cookies[0]
+        assert "HttpOnly" in session_cookies[0]
+        assert "SameSite=lax" in session_cookies[0]
+        assert "Secure" in session_cookies[0]
         assert SESSION_COOKIE_NAME not in client.cookies
 
 
@@ -136,6 +150,9 @@ def test_session_refresh_slides_companion_sso_cookies_and_respects_logout(
             cookies = _cookies_named(logout, name)
             assert len(cookies) == 1
             assert "Max-Age=0" in cookies[0]
+            assert "HttpOnly" in cookies[0]
+            assert "SameSite=lax" in cookies[0]
+            assert "Secure" in cookies[0]
 
     # Verify default JWTManager lifetime matches Config without reading env directly.
     assert app.state.jwt_manager.expires_delta == timedelta(minutes=5)

@@ -105,9 +105,9 @@ If you already have an external Prometheus/Grafana stack, you can configure it m
 
 ## Inference Logs and Traces
 
-Use the `X-GPUStack-Request-Id` response header to look up inference logs and traces. The bundled gateway adds this header when logging or tracing is configured. Docker servers export traces to embedded Tempo by default. Helm Server releases deploy a dedicated Tempo workload by default. Log export is independent and requires a log endpoint.
+Use the `X-GPUStack-Request-Id` response header to look up inference logs, traces, and usage records. The bundled gateway always adds this header. Docker servers export traces to embedded Tempo by default. Helm Server releases deploy a dedicated Tempo workload by default. Log export is independent and requires a log endpoint.
 
-In native mode (gateway disabled), enabling trace or log export makes GPUStack generate a platform UUID for each inference request. It replaces any client-supplied `X-Request-Id` in the request forwarded downstream and returns the same UUID in the `X-GPUStack-Request-Id` response header. This ID links Worker and engine logs, traces, and usage records. Associate the returned platform ID with your own business request ID on the client. When both exports are disabled, GPUStack preserves the client-supplied `X-Request-Id` and does not generate this platform response header.
+In native mode (gateway disabled), GPUStack always generates a platform UUID for each inference request, returns it in the `X-GPUStack-Request-Id` response header, and records it on usage records. When trace or log export is enabled, it also replaces any client-supplied `X-Request-Id` in the request forwarded downstream so Worker and engine logs, traces, and usage records share the same ID. Associate the returned platform ID with your own business request ID on the client. When both exports are disabled, GPUStack preserves the client-supplied `X-Request-Id` forwarded downstream while still returning `X-GPUStack-Request-Id`.
 
 | Trace destination or setting | Docker | Helm |
 | --- | --- | --- |
@@ -391,3 +391,100 @@ By default, the server keeps Python's GC thresholds. To test less frequent full 
 | gpustack:bus_events_total           | Counter | Cumulative event counts summed across subscribers sharing `topic`+`source`. Extra labels: `kind`, `event_type`.  |
 
 > **Note**: All metrics are labeled with relevant identifiers (cluster, worker, model, instance, user) for fine-grained monitoring and filtering.
+
+## High-Speed Network (InfiniBand / RoCE) Link Health
+
+Linux GPUStack Workers collect per-adapter, per-port InfiniBand and RoCE link health telemetry through the built-in Worker `MetricExporter` on port `10151`. Both the built-in Prometheus stack and external Prometheus scrapers (including Workers in `tunnel` proxy mode) collect these metrics automatically without an external `node_exporter`.
+
+### RDMA Link Health Metrics
+
+#### Port Metadata and Operational State
+
+| Metric Name | Type | Description |
+| --- | --- | --- |
+| `gpustack:worker_rdma_port_info` | Gauge (`1.0`) | Metadata series per physical RDMA port. Carries immutable labels (`worker_id`, `worker_uuid`, `owner_principal_id`, `adapter`, `port`, `link_layer`) and mutable metadata labels (`netdev`, `pci_bdf`, `rate_gbps`, `worker_name`). |
+| `gpustack:worker_rdma_port_state` | Gauge | Operational state code of each physical RDMA port: `0=UNKNOWN`, `1=DOWN`, `2=INIT`, `3=ARMED`, `4=ACTIVE`, `5=ACTIVE_DEFER`. Keyed strictly by immutable labels (`worker_id`, `worker_uuid`, `owner_principal_id`, `adapter`, `port`, `link_layer`). |
+
+Cumulative RDMA counters and `gpustack:worker_rdma_port_state` carry only the six immutable port identity labels (`worker_id`, `worker_uuid`, `owner_principal_id`, `adapter`, `port`, `link_layer`). Mutable fields (`netdev`, `pci_bdf`, `rate_gbps`, `worker_name`) live exclusively on `gpustack:worker_rdma_port_info`. Keeping mutable attributes off counter series ensures that network interface renames, link-rate renegotiations, or worker renames never split cumulative `_total` time series.
+
+#### Cumulative Link-Health and Throughput Counters
+
+Every counter below is keyed strictly by `(worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)`:
+
+| Metric Name | Type | Unit | Description |
+| --- | --- | --- | --- |
+| `gpustack:worker_rdma_link_down_total` | Counter | `events` | Cumulative RDMA port link-down transition count. |
+| `gpustack:worker_rdma_pcs_symbol_errors_total` | Counter | `errors` | Cumulative RDMA port PCS symbol errors. |
+| `gpustack:worker_rdma_fec_corrected_bits_total` | Counter | `bits` | Cumulative RDMA port FEC corrected bits. |
+| `gpustack:worker_rdma_fec_corrected_blocks_total` | Counter | `blocks` | Cumulative RDMA port FEC corrected blocks. |
+| `gpustack:worker_rdma_fec_uncorrectable_blocks_total` | Counter | `blocks` | Cumulative RDMA port FEC uncorrectable blocks. |
+| `gpustack:worker_rdma_port_rcv_errors_total` | Counter | `errors` | Cumulative RDMA port receive errors. |
+| `gpustack:worker_rdma_port_xmit_discards_total` | Counter | `packets` | Cumulative RDMA port transmit discards. |
+| `gpustack:worker_rdma_excessive_buffer_overrun_errors_total` | Counter | `errors` | Cumulative RDMA port excessive buffer overrun errors. |
+| `gpustack:worker_rdma_np_cnp_sent_total` | Counter | `packets` | Cumulative RoCE notification point CNPs sent. |
+| `gpustack:worker_rdma_rp_cnp_handled_total` | Counter | `packets` | Cumulative RoCE reaction point CNPs handled. |
+| `gpustack:worker_rdma_out_of_buffer_total` | Counter | `packets` | Cumulative RDMA port out-of-buffer events. |
+| `gpustack:worker_rdma_rx_bytes_total` | Counter | `bytes` (`bytes_per_second` in rate queries) | Cumulative RDMA port received bytes. |
+| `gpustack:worker_rdma_tx_bytes_total` | Counter | `bytes` (`bytes_per_second` in rate queries) | Cumulative RDMA port transmitted bytes. |
+
+Counter collection follows these rules:
+
+- **64-bit counter priority:** GPUStack prioritizes 64-bit vendor `hw_counters/`, extended counters (`counters_ext/`), netdev counters, and Linux Generic Netlink `ethtool` statistics over narrow InfiniBand PMA `counters/` (such as 8-bit `link_downed` or 16-bit `symbol_error`, which saturate at `255` or `65535`).
+- **Distinct FEC series:** `gpustack:worker_rdma_fec_corrected_bits_total`, `gpustack:worker_rdma_fec_corrected_blocks_total`, and `gpustack:worker_rdma_fec_uncorrectable_blocks_total` remain separate metrics. GPUStack never adds corrected bits into corrected blocks.
+- **Byte conversion:** InfiniBand and RoCE `port_rcv_data` and `port_xmit_data` counters report 4-byte words and are multiplied by 4 to export bytes; Ethernet `netdev` fallback counters (`statistics/rx_bytes`, `statistics/tx_bytes`) are exported directly in bytes.
+- **`Unavailable` vs `0` semantics:** When a driver, NIC, or kernel does not expose a counter, or returns a `UINT64_MAX` sentinel, GPUStack omits that metric sample from `/metrics` instead of emitting `0` and marks the counter `Unavailable` in the UI.
+
+### Collection Requirements, Container Notes, and Scope Boundaries
+
+- **Automatic Worker exposure:** The Worker `MetricExporter` (`:10151`) exposes all RDMA port metrics directly for both built-in Prometheus and external Prometheus (including Workers scraped via the `tunnel` forward proxy). Do not deploy `node_exporter` or add host-to-worker relabeling rules.
+- **Physical PCIe adapters only:** GPUStack inspects `/sys/class/infiniband` and retains all physical host PCIe InfiniBand and RoCE ports in every operational state (`DOWN`, `INIT`, `ARMED`, `ACTIVE`, `ACTIVE_DEFER`, `UNKNOWN`) so failed or flapping ports stay visible. SR-IOV virtual functions (`device/physfn`) and virtual software RDMA devices (`rxe`, `siw` lacking a PCI `device` symlink) are excluded.
+- **Containerized Workers:** Linux Workers running with host networking (`--network=host` in Docker or `hostNetwork: true` in Kubernetes) read sysfs counters and query Linux `>= 5.13` Generic Netlink `ethtool` (`ETHTOOL_MSG_FEC_GET`, `ETHTOOL_MSG_STATS_GET`) directly in-process after verifying matching `ifindex` identity in the active network namespace. Neither the `ethtool` CLI binary nor `CAP_NET_ADMIN` is required. When a Worker runs inside an isolated network namespace or on an older kernel where Generic Netlink stats are inaccessible, GPUStack omits unsupported counters and displays `Unavailable` in the UI rather than `0`.
+
+!!! note "Scope boundaries"
+
+    Ascend NPU-onboard firmware RoCE ports (managed outside Linux `/sys/class/infiniband`) and Windows or macOS hosts are out of scope for Linux host HCA link-health collection.
+
+### Prometheus Alerting Rules
+
+Add the following copy-ready `groups:` rule file to your Prometheus configuration to alert on repeated RDMA link drops and newly observed uncorrectable FEC blocks.
+
+Both expressions join against `gpustack:worker_rdma_port_info` on all six immutable port identity labels (`worker_id`, `worker_uuid`, `owner_principal_id`, `adapter`, `port`, `link_layer`) using `group_left(worker_name, netdev)`. Joining on the full 6-label port key ensures strictly 1-to-1 matching per physical port and prevents Prometheus many-to-many join errors on multi-port or multi-adapter Workers.
+
+```yaml
+groups:
+  - name: gpustack-rdma-link-health
+    rules:
+      - alert: GPUStackWorkerRDMALinkFlapping
+        expr: |
+          (increase(gpustack:worker_rdma_link_down_total[15m]) >= 2)
+            * on (worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)
+            group_left(worker_name, netdev)
+            gpustack:worker_rdma_port_info
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated RDMA link drops on worker {{ $labels.worker_name }} ({{ $labels.adapter }} port {{ $labels.port }})"
+          description: >-
+            Worker {{ $labels.worker_name }} (worker_id={{ $labels.worker_id }})
+            recorded {{ $value }} link-down transitions in the last 15 minutes on
+            {{ $labels.link_layer }} adapter {{ $labels.adapter }} port {{ $labels.port }}
+            (netdev={{ $labels.netdev }}).
+
+      - alert: GPUStackWorkerRDMAUncorrectableFEC
+        expr: |
+          (increase(gpustack:worker_rdma_fec_uncorrectable_blocks_total[5m]) > 0)
+            * on (worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)
+            group_left(worker_name, netdev)
+            gpustack:worker_rdma_port_info
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Uncorrectable FEC blocks on worker {{ $labels.worker_name }} ({{ $labels.adapter }} port {{ $labels.port }})"
+          description: >-
+            Worker {{ $labels.worker_name }} (worker_id={{ $labels.worker_id }})
+            observed {{ $value }} uncorrectable FEC blocks in the last 5 minutes on
+            {{ $labels.link_layer }} adapter {{ $labels.adapter }} port {{ $labels.port }}
+            (netdev={{ $labels.netdev }}).
+```

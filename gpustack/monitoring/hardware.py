@@ -6,8 +6,9 @@ from hashlib import sha256
 import json
 import logging
 import math
+import re
 import time
-from typing import Dict, List, Optional
+from typing import Collection, Dict, FrozenSet, List, Optional, Sequence
 
 import aiohttp
 from sqlmodel import select
@@ -43,10 +44,13 @@ from . import prometheus as prometheus_query
 from .catalog import (
     HARDWARE_DEFINITIONS as _DEFINITIONS,
     HARDWARE_KEYS,
+    HARDWARE_KINDS,
     HARDWARE_QUERY_PROFILES,
+    RDMA_COUNTER_SUPPORT_KEY,
+    RDMA_HARDWARE_KEYS,
 )
 from . import config as query_config
-from .time_range import monitoring_interval
+from .time_range import MonitoringInterval, monitoring_interval
 
 HISTORY_SCOPE = 'owner_qualified_current_associated_resources'
 COLLECTION_TIMEOUT_SECONDS = 12
@@ -70,6 +74,50 @@ class _Target:
     reason: Optional[str] = None
 
 
+@dataclass(frozen=True)
+class RDMAPortTarget:
+    """Physical RDMA port inventory entry used for worker-scoped metric matching."""
+
+    adapter: str
+    port: str
+    link_layer: str
+    supported_counters: FrozenSet[str] = frozenset()
+
+    def __post_init__(self):
+        object.__setattr__(self, 'port', str(self.port))
+        object.__setattr__(
+            self,
+            'supported_counters',
+            frozenset(self.supported_counters or ()),
+        )
+
+    @property
+    def name(self) -> str:
+        return f'{self.adapter}:{self.port}'
+
+    def labels(self, worker_labels: Dict[str, str]) -> Dict[str, str]:
+        return {
+            **worker_labels,
+            'adapter': self.adapter,
+            'port': self.port,
+            'link_layer': self.link_layer,
+        }
+
+    def dimensions(self, worker_id: int) -> MetricDimensions:
+        return MetricDimensions(
+            worker_id=worker_id,
+            adapter=self.adapter,
+            port=self.port,
+            link_layer=self.link_layer,
+        )
+
+    def supports(self, key: str) -> bool:
+        support_key = RDMA_COUNTER_SUPPORT_KEY.get(key)
+        if support_key is None:
+            return True
+        return support_key in self.supported_counters
+
+
 def _number(value, minimum=None, maximum=None):
     if isinstance(value, bool):
         return None
@@ -86,18 +134,45 @@ def _number(value, minimum=None, maximum=None):
     return number
 
 
+_LABEL_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+_REQUIRED_WORKER_LABEL_KEYS = ('worker_id', 'worker_uuid', 'owner_principal_id')
+
+
 def _worker_identity(worker) -> Optional[Dict[str, str]]:
+    worker_id = getattr(worker, 'id', None)
     uuid = worker.worker_uuid
     owner = worker.owner_principal_id
+    if type(worker_id) is not int or worker_id <= 0:
+        return None
     if not isinstance(uuid, str) or not uuid.strip():
         return None
     if owner is not None and (type(owner) is not int or owner <= 0):
         return None
     return {
-        'worker_id': str(worker.id),
+        'worker_id': str(worker_id),
         'worker_uuid': uuid,
         'owner_principal_id': str(owner or ''),
     }
+
+
+def _validate_worker_labels(worker_labels: Dict[str, str]) -> None:
+    if not isinstance(worker_labels, dict):
+        raise ValueError('Worker labels must be a mapping')
+    for required in _REQUIRED_WORKER_LABEL_KEYS:
+        if required not in worker_labels or not isinstance(
+            worker_labels[required], str
+        ):
+            raise ValueError(f'Missing or invalid required worker label: {required}')
+    if (
+        not worker_labels['worker_id'].strip()
+        or not worker_labels['worker_uuid'].strip()
+    ):
+        raise ValueError('Worker identity labels must be non-empty')
+    for key, value in worker_labels.items():
+        if not isinstance(key, str) or not _LABEL_NAME.fullmatch(key):
+            raise ValueError(f'Invalid PromQL label name: {key}')
+        if not isinstance(value, str):
+            raise ValueError(f'Invalid PromQL label value for {key}')
 
 
 def _selector(family, labels):
@@ -121,6 +196,87 @@ def _fresh(selector, profile='hardware_gauge', *, not_before=None):
         )
         if not_before is not None
         else expression
+    )
+
+
+def build_hardware_gauge_query(
+    key: str,
+    worker_labels: Dict[str, str],
+    *,
+    not_before: Optional[float] = None,
+) -> str:
+    """Build a single-vector worker-scoped PromQL expression for a hardware gauge."""
+    if key not in _DEFINITIONS or HARDWARE_KINDS[key] != 'gauge':
+        raise ValueError(f'Unknown or non-gauge hardware metric: {key}')
+    _validate_worker_labels(worker_labels)
+    if not_before is not None and (
+        isinstance(not_before, bool)
+        or not isinstance(not_before, (int, float))
+        or not math.isfinite(not_before)
+    ):
+        raise ValueError('Invalid hardware gauge not_before timestamp')
+    selector = _selector(_DEFINITIONS[key][0], worker_labels)
+    return _fresh(selector, HARDWARE_QUERY_PROFILES[key], not_before=not_before)
+
+
+def _hardware_counter_query(
+    key: str,
+    worker_labels: Dict[str, str],
+    operation: str,
+    window_seconds: float,
+) -> str:
+    if key not in _DEFINITIONS or HARDWARE_KINDS[key] != 'counter':
+        raise ValueError(f'Unknown or non-counter hardware metric: {key}')
+    _validate_worker_labels(worker_labels)
+    if (
+        isinstance(window_seconds, bool)
+        or not math.isfinite(window_seconds)
+        or window_seconds <= 0
+    ):
+        raise ValueError('Invalid hardware counter window')
+    selector = _selector(_DEFINITIONS[key][0], worker_labels)
+    return query_config.get_query_config().query(
+        HARDWARE_QUERY_PROFILES[key],
+        'counter',
+        operation,
+        scope='hardware',
+        selector=selector,
+        window_seconds=window_seconds,
+    )
+
+
+def build_hardware_counter_increase_query(
+    key: str,
+    worker_labels: Dict[str, str],
+    window_seconds: float,
+) -> str:
+    """Build a single-vector worker-scoped PromQL increase() query for a counter."""
+    return _hardware_counter_query(key, worker_labels, 'increase', window_seconds)
+
+
+def build_hardware_counter_rate_query(
+    key: str,
+    worker_labels: Dict[str, str],
+    rate_window_seconds: float,
+) -> str:
+    """Build a single-vector worker-scoped PromQL rate() query for a counter."""
+    return _hardware_counter_query(key, worker_labels, 'rate', rate_window_seconds)
+
+
+def build_hardware_counter_window_rate_query(
+    key: str,
+    worker_labels: Dict[str, str],
+    window_seconds: float,
+) -> str:
+    """Build a single-vector worker-scoped PromQL window rate query for a counter."""
+    increase = build_hardware_counter_increase_query(key, worker_labels, window_seconds)
+    return query_config.get_query_config().query(
+        HARDWARE_QUERY_PROFILES[key],
+        'counter',
+        'window_rate',
+        scope='hardware',
+        expression=increase,
+        window_seconds=window_seconds,
     )
 
 
@@ -249,13 +405,14 @@ async def _associated_devices(instances, ctx, session):
 
 
 def _empty(key, status, reason, scope='physical_gpu'):
+    kind = HARDWARE_KINDS[key]
     return ModelMetric(
-        kind='gauge',
+        kind=kind,
         unit=_DEFINITIONS[key][1],
         measurement_scope=scope,
         status=status,
         reason=reason,
-        supported_statistics=['current'],
+        supported_statistics=['rate'] if kind == 'counter' else ['current'],
     )
 
 
@@ -859,3 +1016,378 @@ async def collect_model_resource_metrics(
     )
     response.last_refreshed_at = time.time()
     return response
+
+
+def _rdma_port_observation(
+    key,
+    port,
+    worker_labels,
+    history,
+    current,
+    window_seconds,
+):
+    bounds = _DEFINITIONS[key][2:]
+    labels = port.labels(worker_labels)
+    points = _samples(history, labels, bounds, 'values') if history else []
+    latest = _samples(current, labels, bounds, 'value') if current else []
+    observed = latest[-1][1] if latest else None
+    if observed is not None:
+        if HARDWARE_KINDS[key] == 'counter':
+            rate_value = _number(observed / window_seconds, *bounds)
+            return 'available', None, points, rate_value, observed
+        return 'available', None, points, observed, None
+    if any(value is not None for _, value in points):
+        return 'stale', 'no_recent_samples', points, None, None
+    return 'no_data', 'no_samples', points, None, None
+
+
+def _rdma_metric(
+    key,
+    worker,
+    ports,
+    worker_labels,
+    history=(),
+    current=(),
+    *,
+    include_range=True,
+    window_seconds=0.0,
+    query_failed=False,
+    failure_reason='query_failed',
+):
+    statistic = 'rate' if HARDWARE_KINDS[key] == 'counter' else 'current'
+    supported_ports = [port for port in ports if port.supports(key)]
+    if not supported_ports:
+        return _empty(key, 'unsupported', 'metric_not_provided', 'rdma_port')
+    if query_failed:
+        metric = _empty(key, 'query_error', failure_reason, 'rdma_port')
+        for port in supported_ports:
+            dimensions = port.dimensions(worker.id)
+            if include_range:
+                metric.series.append(
+                    MetricSeries(
+                        name=port.name,
+                        statistic=statistic,
+                        dimensions=dimensions,
+                        points=[],
+                    )
+                )
+            metric.summaries.append(
+                MetricSummary(
+                    statistic=statistic,
+                    dimensions=dimensions,
+                    value=None,
+                )
+            )
+        return metric
+    observations = []
+    supported_rows = []
+    for port in ports:
+        if not port.supports(key):
+            observations.append(('unsupported', 'metric_not_provided'))
+            continue
+        observation = _rdma_port_observation(
+            key, port, worker_labels, history, current, window_seconds
+        )
+        observations.append(observation[:2])
+        supported_rows.append((port, observation))
+    status, reason = _combined_status(observations)
+    metric = _empty(key, status, reason, 'rdma_port')
+    for port, (_, _, points, value, sample_count) in supported_rows:
+        dimensions = port.dimensions(worker.id)
+        if include_range:
+            metric.series.append(
+                MetricSeries(
+                    name=port.name,
+                    statistic=statistic,
+                    dimensions=dimensions,
+                    points=points,
+                )
+            )
+        metric.summaries.append(
+            MetricSummary(
+                statistic=statistic,
+                dimensions=dimensions,
+                value=value,
+                sample_count=sample_count,
+            )
+        )
+    return metric
+
+
+async def _query_rdma_metric(
+    key,
+    worker,
+    ports,
+    worker_labels,
+    results,
+    *,
+    client,
+    url,
+    start,
+    end,
+    step,
+    window_seconds,
+    rate_window_seconds,
+    include_range,
+    not_before,
+    semaphore,
+):
+    if HARDWARE_KINDS[key] == 'counter':
+        instant_expr = build_hardware_counter_increase_query(
+            key, worker_labels, window_seconds
+        )
+        range_expr = (
+            build_hardware_counter_rate_query(key, worker_labels, rate_window_seconds)
+            if include_range
+            else None
+        )
+    else:
+        instant_expr = build_hardware_gauge_query(
+            key, worker_labels, not_before=not_before
+        )
+        range_expr = instant_expr if include_range else None
+
+    async def query(kind):
+        async with semaphore:
+            if kind == 'range':
+                return await prometheus_query.query_range(
+                    client, url, range_expr, start, end, step
+                )
+            return await prometheus_query.query_instant(client, url, instant_expr, end)
+
+    tasks = [asyncio.create_task(query('instant'))]
+    if include_range:
+        tasks.append(asyncio.create_task(query('range')))
+    try:
+        outcomes = await asyncio.gather(*tasks)
+        current = outcomes[0]
+        history = outcomes[1] if include_range else ()
+        results[key] = _rdma_metric(
+            key,
+            worker,
+            ports,
+            worker_labels,
+            history,
+            current,
+            include_range=include_range,
+            window_seconds=window_seconds,
+        )
+    except Exception as exc:
+        logger.warning('Hardware metric %s query failed (%s)', key, type(exc).__name__)
+        results[key] = _rdma_metric(
+            key,
+            worker,
+            ports,
+            worker_labels,
+            include_range=include_range,
+            query_failed=True,
+        )
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _run_rdma_jobs(
+    jobs,
+    worker,
+    ports,
+    worker_labels,
+    results,
+    *,
+    client,
+    url,
+    query_start,
+    query_end,
+    step,
+    window_seconds,
+    rate_window_seconds,
+    not_before,
+    semaphore,
+    timeout_seconds,
+):
+    if timeout_seconds <= 0:
+        logger.warning(
+            'Hardware metric collection timed out before queries (RDMA resources)'
+        )
+        return
+    tasks = [
+        asyncio.create_task(
+            _query_rdma_metric(
+                key,
+                worker,
+                ports,
+                worker_labels,
+                results,
+                client=client,
+                url=url,
+                start=query_start,
+                end=query_end,
+                step=step,
+                window_seconds=window_seconds,
+                rate_window_seconds=rate_window_seconds,
+                include_range=include_range,
+                not_before=not_before,
+                semaphore=semaphore,
+            )
+        )
+        for key, include_range in jobs
+    ]
+    try:
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=timeout_seconds)
+    except asyncio.TimeoutError:
+        logger.warning(
+            'Hardware metric collection timed out during queries (RDMA resources)'
+        )
+    finally:
+        pending = [task for task in tasks if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def collect_rdma_metrics(
+    worker: Worker,
+    ports: Sequence[RDMAPortTarget],
+    *,
+    start: float,
+    end: float,
+    step: int,
+    client: Optional[aiohttp.ClientSession] = None,
+    url: Optional[str] = None,
+    keys: Sequence[str] = RDMA_HARDWARE_KEYS,
+    range_keys: Optional[Collection[str]] = None,
+    rate_window_seconds: Optional[float] = None,
+    not_before: Optional[float] = None,
+    query_interval: Optional[MonitoringInterval] = None,
+    semaphore: Optional[asyncio.Semaphore] = None,
+    timeout_seconds: float = COLLECTION_TIMEOUT_SECONDS,
+) -> Dict[str, ModelMetric]:
+    """Collect owner-qualified RDMA link-health metrics via worker-scoped vectors.
+
+    Args:
+        worker: Authorized Worker owning the physical RDMA ports.
+        ports: Physical RDMA port inventory carrying per-port ``supported_counters``.
+        start: Interval start timestamp in Unix seconds.
+        end: Interval end timestamp in Unix seconds.
+        step: Evaluation step in seconds for range queries.
+        client: Optional shared Prometheus HTTP session.
+        url: Prometheus base URL, or None when Prometheus is unavailable.
+        keys: Hardware RDMA metric keys to collect (defaults to ``RDMA_HARDWARE_KEYS``).
+        range_keys: Subset of keys that also fetch range trend series. When None,
+            range series are fetched for all requested keys; pass an empty collection
+            for summary-only collection.
+        rate_window_seconds: Optional rolling window for counter ``rate()`` trends;
+            defaults to ``time_windows.hardware.rate_window(step)``.
+        not_before: Optional earliest sample timestamp for gauge freshness checks.
+        query_interval: Optional adjusted query bounds for half-open exact windows.
+        semaphore: Optional concurrency limiter shared with sibling hardware queries.
+        timeout_seconds: Deadline budget for the RDMA query batch.
+
+    Returns:
+        Mapping of metric key to populated ``ModelMetric``.
+    """
+    for key in keys:
+        if key not in _DEFINITIONS:
+            raise ValueError(f'Unknown hardware metric key: {key}')
+    if len(ports) > MAX_RESOURCE_TARGETS:
+        raise InvalidException(message='Too many RDMA ports for one resource query')
+    window_seconds = end - start
+    if (
+        isinstance(window_seconds, bool)
+        or not math.isfinite(window_seconds)
+        or window_seconds <= 0
+    ):
+        raise ValueError('Invalid RDMA monitoring window')
+    if type(step) is not int or step <= 0:
+        raise ValueError('Invalid RDMA monitoring step')
+    resolved_rate_window = (
+        rate_window_seconds
+        if rate_window_seconds is not None
+        else query_config.get_query_config().time_windows.hardware.rate_window(step)
+    )
+    if (
+        isinstance(resolved_rate_window, bool)
+        or not isinstance(resolved_rate_window, (int, float))
+        or not math.isfinite(resolved_rate_window)
+        or resolved_rate_window <= 0
+    ):
+        raise ValueError('Invalid RDMA counter rate window')
+    if not ports:
+        return {
+            key: _empty(key, 'not_applicable', 'role_not_applicable', 'rdma_port')
+            for key in keys
+        }
+    worker_labels = _worker_identity(worker)
+    if worker_labels is None:
+        return {
+            key: _empty(key, 'unsupported', 'source_identity_unresolved', 'rdma_port')
+            for key in keys
+        }
+    selected_range = frozenset(keys if range_keys is None else range_keys)
+    results: Dict[str, ModelMetric] = {}
+    jobs = []
+    for key in keys:
+        include_range = key in selected_range
+        if not any(port.supports(key) for port in ports):
+            results[key] = _empty(
+                key, 'unsupported', 'metric_not_provided', 'rdma_port'
+            )
+            continue
+        if url is None:
+            results[key] = _rdma_metric(
+                key,
+                worker,
+                ports,
+                worker_labels,
+                include_range=include_range,
+                query_failed=True,
+                failure_reason='prometheus_unavailable',
+            )
+            continue
+        results[key] = _rdma_metric(
+            key,
+            worker,
+            ports,
+            worker_labels,
+            include_range=include_range,
+            query_failed=True,
+        )
+        jobs.append((key, include_range))
+    if not jobs:
+        return results
+    query_start, query_end = (
+        (query_interval.start, query_interval.end)
+        if query_interval is not None
+        else (start, end)
+    )
+    limiter = semaphore or asyncio.Semaphore(4)
+    kwargs = dict(
+        url=url,
+        query_start=query_start,
+        query_end=query_end,
+        step=step,
+        window_seconds=window_seconds,
+        rate_window_seconds=resolved_rate_window,
+        not_before=not_before,
+        semaphore=limiter,
+        timeout_seconds=timeout_seconds,
+    )
+    if client is None:
+        async with aiohttp.ClientSession() as owned_client:
+            await _run_rdma_jobs(
+                jobs,
+                worker,
+                ports,
+                worker_labels,
+                results,
+                client=owned_client,
+                **kwargs,
+            )
+    else:
+        await _run_rdma_jobs(
+            jobs, worker, ports, worker_labels, results, client=client, **kwargs
+        )
+    return results

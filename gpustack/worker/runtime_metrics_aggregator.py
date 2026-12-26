@@ -12,6 +12,7 @@ from prometheus_client.core import (  # noqa: F401
     UnknownMetricFamily,
 )
 from prometheus_client import CollectorRegistry
+from gpustack import envs
 from gpustack.utils.inference_backend import backend_family_from_definition
 from gpustack.client.generated_clientset import ClientSet
 from gpustack.utils.command import find_parameter
@@ -129,6 +130,7 @@ def runtime_metrics_values(cache: Optional[dict], kind: str) -> Iterator:
 
 
 _WORKER_IDENTITY_CACHE_TTL_SECONDS = 30.0
+_MAX_SHARED_WORKER_IDENTITY_TTL_SECONDS = 60.0
 
 
 # sgl-router counts every HTTP route at ingress, including probes and scrapes.
@@ -164,6 +166,9 @@ class RuntimeMetricsAggregator:
         worker_id_getter=Callable[[], int],
         clientset: ClientSet = None,
         inference_backend_manager: Optional[InferenceBackendManager] = None,
+        worker_identity_getter: Optional[
+            Callable[[], Optional[Tuple[object, float]]]
+        ] = None,
     ):
         self._cache = cache
         self._metrics_client_config = RunTimeMetricsClientConfig(
@@ -173,8 +178,10 @@ class RuntimeMetricsAggregator:
         self._worker_id_getter = worker_id_getter
         self._clientset = clientset
         self._inference_backend_manager = inference_backend_manager
+        self._worker_identity_getter = worker_identity_getter
         self._worker = None
         self._worker_fetched_at: Optional[float] = None
+        self._force_worker_refresh = False
 
         self._runtime_version_cache = TTLCache(maxsize=1024, ttl=300)
         # A revision is immutable. Only keep the engine names, never its launch inputs.
@@ -263,6 +270,7 @@ class RuntimeMetricsAggregator:
 
         # A request can finish after a task was replaced, stopped, or reassigned.
         # Force a fresh worker-identity read and re-read the scoped set once.
+        self._force_worker_refresh = True
         self._worker_fetched_at = None
         _, current_sources, _ = self._find_active_model_endpoints(
             worker_id, metrics_config
@@ -567,19 +575,60 @@ class RuntimeMetricsAggregator:
 
         return endpoints, endpoint_to_instance, instance_id_to_model
 
+    def _adopt_shared_worker_identity(
+        self, worker_id: int, now: float, ttl: float
+    ) -> None:
+        if self._force_worker_refresh or self._worker_identity_getter is None:
+            return
+        shared = self._worker_identity_getter()
+        if shared is None:
+            return
+        shared_worker, shared_fetched_at = shared
+        if (
+            getattr(shared_worker, "id", None) != worker_id
+            or getattr(shared_worker, "cluster_id", None) is None
+            or getattr(shared_worker, "me", None) is not True
+            or not getattr(shared_worker, "ip", None)
+            or not getattr(shared_worker, "name", None)
+            or (now - shared_fetched_at) >= ttl
+        ):
+            return
+        if (
+            self._worker is None
+            or self._worker.id != worker_id
+            or self._worker_fetched_at is None
+            or shared_fetched_at > self._worker_fetched_at
+        ):
+            self._worker = shared_worker
+            self._worker_fetched_at = shared_fetched_at
+
     def _list_worker_models(self, worker_id: int):
         """
         Read the full scoped set; worker_id only filters primary ownership.
         """
         now = monotonic()
+        ttl = (
+            min(
+                _MAX_SHARED_WORKER_IDENTITY_TTL_SECONDS,
+                max(
+                    _WORKER_IDENTITY_CACHE_TTL_SECONDS,
+                    float(envs.WORKER_STATUS_SYNC_INTERVAL) + 20.0,
+                ),
+            )
+            if self._worker_identity_getter is not None
+            else _WORKER_IDENTITY_CACHE_TTL_SECONDS
+        )
+        self._adopt_shared_worker_identity(worker_id, now, ttl)
         if (
-            self._worker is None
+            self._force_worker_refresh
+            or self._worker is None
             or self._worker.id != worker_id
             or self._worker_fetched_at is None
-            or (now - self._worker_fetched_at) >= _WORKER_IDENTITY_CACHE_TTL_SECONDS
+            or (now - self._worker_fetched_at) >= ttl
         ):
             self._worker = self._clientset.workers.get(id=worker_id, use_cache=False)
             self._worker_fetched_at = now
+            self._force_worker_refresh = False
         if (
             self._worker.id != worker_id
             or self._worker.cluster_id is None
@@ -589,7 +638,10 @@ class RuntimeMetricsAggregator:
             self._worker_fetched_at = None
             raise ValueError("Runtime metrics require the current cluster-bound Worker")
         model_instances = self._clientset.model_instances.list(
-            params={"cluster_id": self._worker.cluster_id},
+            params={
+                "cluster_id": self._worker.cluster_id,
+                "assigned_worker_id": worker_id,
+            },
             use_cache=True,
         )
         models = self._clientset.models.list(use_cache=True)

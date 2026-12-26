@@ -109,9 +109,9 @@ sudo docker compose -f docker-compose.external-observability.yaml up -d
 
 ## Журналы и трассировки инференса { #inference-logs-and-traces }
 
-Чтобы найти журналы и трассировки инференса, используйте заголовок ответа `X-GPUStack-Request-Id`. Встроенный шлюз добавляет его, когда настроены журналы или трассировки. Серверы Docker по умолчанию отправляют трассировки во встроенный Tempo. Серверные релизы Helm по умолчанию развёртывают отдельный экземпляр Tempo. Экспорт журналов настраивается отдельно и требует указать конечную точку для журналов.
+Чтобы найти журналы, трассировки и записи об использовании инференса, используйте заголовок ответа `X-GPUStack-Request-Id`. Встроенный шлюз добавляет этот заголовок всегда. Серверы Docker по умолчанию отправляют трассировки во встроенный Tempo. Серверные релизы Helm по умолчанию развёртывают отдельный экземпляр Tempo. Экспорт журналов настраивается отдельно и требует указать конечную точку для журналов.
 
-В нативном режиме (шлюз отключён) при включении экспорта трассировок или журналов GPUStack создаёт платформенный UUID для каждого запроса инференса. Он заменяет переданный клиентом `X-Request-Id` в запросе к нижестоящим компонентам и возвращает тот же UUID в заголовке ответа `X-GPUStack-Request-Id`. Этот ID связывает журналы Worker и движка, трассировки и записи об использовании. На стороне клиента сопоставляйте полученный платформенный ID со своим бизнес-идентификатором запроса. Если оба вида экспорта отключены, GPUStack сохраняет клиентский `X-Request-Id` и не создаёт этот платформенный заголовок ответа.
+В нативном режиме (шлюз отключён) GPUStack всегда создаёт платформенный UUID для каждого запроса инференса, возвращает его в заголовке ответа `X-GPUStack-Request-Id` и записывает в данные об использовании. Когда включён экспорт трассировок или журналов, он также заменяет переданный клиентом `X-Request-Id` в запросе к нижестоящим компонентам, чтобы журналы Worker и движка, трассировки и записи об использовании имели общий ID. На стороне клиента сопоставляйте полученный платформенный ID со своим бизнес-идентификатором запроса. Если оба вида экспорта отключены, GPUStack сохраняет передаваемый далее клиентский `X-Request-Id`, но продолжает возвращать заголовок ответа `X-GPUStack-Request-Id`.
 
 | Назначение или настройка трассировки | Docker | Helm |
 | --- | --- | --- |
@@ -395,3 +395,100 @@ curl http://<gpustack_server_host>:<gpustack_server_port>/v2/metrics/default-con
 | gpustack:bus_events_total           | Counter | Совокупное количество событий, суммированное между подписчиками, совместно использующими `topic`+`source`. Дополнительные метки: `kind`, `event_type`.  |
 
 > **Примечание**: Все метрики помечены соответствующими идентификаторами (кластер, рабочий, модель, экземпляр, пользователь) для детального мониторинга и фильтрации.
+
+## Состояние высокоскоростных каналов (InfiniBand / RoCE) { #high-speed-network-infiniband-roce-link-health }
+
+Воркеры GPUStack на Linux собирают телеметрию состояния каналов InfiniBand и RoCE для каждого адаптера и порта через встроенный Worker `MetricExporter` на порту `10151`. И встроенный стек Prometheus, и внешние сборщики Prometheus (включая воркеры в режиме прокси `tunnel`) собирают эти метрики автоматически без внешнего `node_exporter`.
+
+### Метрики состояния каналов RDMA { #rdma-link-health-metrics }
+
+#### Метаданные портов и рабочее состояние { #port-metadata-and-operational-state }
+
+| Имя метрики | Тип | Описание |
+| --- | --- | --- |
+| `gpustack:worker_rdma_port_info` | Gauge (`1.0`) | Серия метаданных для каждого физического порта RDMA. Содержит неизменяемые метки (`worker_id`, `worker_uuid`, `owner_principal_id`, `adapter`, `port`, `link_layer`) и изменяемые метаданные (`netdev`, `pci_bdf`, `rate_gbps`, `worker_name`). |
+| `gpustack:worker_rdma_port_state` | Gauge | Код рабочего состояния каждого физического порта RDMA: `0=UNKNOWN`, `1=DOWN`, `2=INIT`, `3=ARMED`, `4=ACTIVE`, `5=ACTIVE_DEFER`. Индексируется строго по неизменяемым меткам (`worker_id`, `worker_uuid`, `owner_principal_id`, `adapter`, `port`, `link_layer`). |
+
+Накопительные счётчики RDMA и `gpustack:worker_rdma_port_state` содержат только шесть неизменяемых меток идентификации порта (`worker_id`, `worker_uuid`, `owner_principal_id`, `adapter`, `port`, `link_layer`). Изменяемые поля (`netdev`, `pci_bdf`, `rate_gbps`, `worker_name`) присутствуют исключительно в `gpustack:worker_rdma_port_info`. Отделение изменяемых атрибутов от серий счётчиков гарантирует, что переименование сетевых интерфейсов, повторное согласование скорости канала или переименование воркера никогда не разделяют накопительные временные ряды `_total`.
+
+#### Накопительные счётчики состояния канала и пропускной способности { #cumulative-link-health-and-throughput-counters }
+
+Каждый из перечисленных ниже счётчиков индексируется строго по `(worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)`:
+
+| Имя метрики | Тип | Единица | Описание |
+| --- | --- | --- | --- |
+| `gpustack:worker_rdma_link_down_total` | Counter | `events` | Накопительное число переходов порта RDMA в состояние link-down. |
+| `gpustack:worker_rdma_pcs_symbol_errors_total` | Counter | `errors` | Накопительное число ошибок символов PCS на порту RDMA. |
+| `gpustack:worker_rdma_fec_corrected_bits_total` | Counter | `bits` | Накопительное число исправленных битов FEC на порту RDMA. |
+| `gpustack:worker_rdma_fec_corrected_blocks_total` | Counter | `blocks` | Накопительное число исправленных блоков FEC на порту RDMA. |
+| `gpustack:worker_rdma_fec_uncorrectable_blocks_total` | Counter | `blocks` | Накопительное число неисправимых блоков FEC на порту RDMA. |
+| `gpustack:worker_rdma_port_rcv_errors_total` | Counter | `errors` | Накопительное число ошибок приёма на порту RDMA. |
+| `gpustack:worker_rdma_port_xmit_discards_total` | Counter | `packets` | Накопительное число отброшенных при передаче пакетов на порту RDMA. |
+| `gpustack:worker_rdma_excessive_buffer_overrun_errors_total` | Counter | `errors` | Накопительное число ошибок чрезмерного переполнения буфера на порту RDMA. |
+| `gpustack:worker_rdma_np_cnp_sent_total` | Counter | `packets` | Накопительное число пакетов CNP, отправленных точкой уведомления RoCE. |
+| `gpustack:worker_rdma_rp_cnp_handled_total` | Counter | `packets` | Накопительное число пакетов CNP, обработанных точкой реакции RoCE. |
+| `gpustack:worker_rdma_out_of_buffer_total` | Counter | `packets` | Накопительное число событий нехватки буфера на порту RDMA. |
+| `gpustack:worker_rdma_rx_bytes_total` | Counter | `bytes` (`bytes_per_second` в запросах скорости) | Накопительный объём принятых байтов на порту RDMA. |
+| `gpustack:worker_rdma_tx_bytes_total` | Counter | `bytes` (`bytes_per_second` в запросах скорости) | Накопительный объём переданных байтов на порту RDMA. |
+
+Сбор счётчиков выполняется по следующим правилам:
+
+- **Приоритет 64-битных счётчиков**: GPUStack отдаёт приоритет 64-битным вендорским `hw_counters/`, расширенным счётчикам (`counters_ext/`), счётчикам netdev и статистике Linux Generic Netlink `ethtool` перед узкими счётчиками InfiniBand PMA `counters/` (такими как 8-битный `link_downed` или 16-битный `symbol_error`, которые насыщаются на `255` или `65535`).
+- **Раздельные серии FEC**: `gpustack:worker_rdma_fec_corrected_bits_total`, `gpustack:worker_rdma_fec_corrected_blocks_total` и `gpustack:worker_rdma_fec_uncorrectable_blocks_total` остаются отдельными метриками. GPUStack никогда не суммирует исправленные биты с исправленными блоками.
+- **Пересчёт в байты**: Счётчики InfiniBand и RoCE `port_rcv_data` и `port_xmit_data` возвращают значения в 4-байтовых словах и умножаются на 4 для экспорта в байтах; резервные счётчики Ethernet `netdev` (`statistics/rx_bytes`, `statistics/tx_bytes`) экспортируются напрямую в байтах.
+- **Семантика `Unavailable` и `0`**: Если драйвер, сетевая карта или ядро не предоставляют счётчик либо возвращают маркерное значение `UINT64_MAX`, GPUStack опускает этот сэмпл из `/metrics` вместо отправки `0` и помечает счётчик как `Unavailable` в интерфейсе.
+
+### Требования к сбору, замечания по контейнерам и границы применимости { #collection-requirements-container-notes-and-scope-boundaries }
+
+- **Автоматический экспорт воркером**: Worker `MetricExporter` (`:10151`) напрямую предоставляет все метрики портов RDMA как встроенному Prometheus, так и внешнему Prometheus (включая воркеры, опрашиваемые через прокси `tunnel`). Не развёртывайте `node_exporter` и не добавляйте правила перемаркировки хоста в воркер.
+- **Только физические адаптеры PCIe**: GPUStack проверяет `/sys/class/infiniband` и сохраняет все физические хостовые PCIe-порты InfiniBand и RoCE в любом рабочем состоянии (`DOWN`, `INIT`, `ARMED`, `ACTIVE`, `ACTIVE_DEFER`, `UNKNOWN`), чтобы отказавшие или нестабильные порты оставались видимыми. Виртуальные функции SR-IOV (`device/physfn`) и программные виртуальные устройства RDMA (`rxe`, `siw` без символической ссылки PCI `device`) исключаются.
+- **Контейнеризованные воркеры**: Воркеры Linux, работающие с сетью хоста (`--network=host` в Docker или `hostNetwork: true` в Kubernetes), читают счётчики sysfs и напрямую внутри процесса запрашивают статистику Linux `>= 5.13` Generic Netlink `ethtool` (`ETHTOOL_MSG_FEC_GET`, `ETHTOOL_MSG_STATS_GET`) после проверки совпадения `ifindex` в активном сетевом пространстве имён. Ни утилита командной строки `ethtool`, ни возможность `CAP_NET_ADMIN` не требуются. Если воркер запущен в изолированном сетевом пространстве имён или на более старом ядре без доступа к статистике Generic Netlink, GPUStack опускает неподдерживаемые счётчики и отображает в интерфейсе `Unavailable`, а не `0`.
+
+!!! note "Границы применимости"
+
+    Встроенные порты RoCE в прошивке NPU Ascend (управляемые вне Linux `/sys/class/infiniband`), а также хосты Windows и macOS не входят в область сбора телеметрии состояния каналов хостовых HCA Linux.
+
+### Правила оповещений Prometheus { #prometheus-alerting-rules }
+
+Добавьте приведённый ниже готовый файл правил `groups:` в конфигурацию Prometheus для оповещения о повторяющихся падениях каналов RDMA и новых неисправимых блоках FEC.
+
+Оба выражения объединяются с `gpustack:worker_rdma_port_info` по всем шести неизменяемым меткам идентификации порта (`worker_id`, `worker_uuid`, `owner_principal_id`, `adapter`, `port`, `link_layer`) с помощью `group_left(worker_name, netdev)`. Объединение по полному 6-меточному ключу порта гарантирует строгое соответствие 1-к-1 для каждого физического порта и предотвращает ошибки объединения «многие ко многим» в Prometheus на воркерах с несколькими портами или адаптерами.
+
+```yaml
+groups:
+  - name: gpustack-rdma-link-health
+    rules:
+      - alert: GPUStackWorkerRDMALinkFlapping
+        expr: |
+          (increase(gpustack:worker_rdma_link_down_total[15m]) >= 2)
+            * on (worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)
+            group_left(worker_name, netdev)
+            gpustack:worker_rdma_port_info
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated RDMA link drops on worker {{ $labels.worker_name }} ({{ $labels.adapter }} port {{ $labels.port }})"
+          description: >-
+            Worker {{ $labels.worker_name }} (worker_id={{ $labels.worker_id }})
+            recorded {{ $value }} link-down transitions in the last 15 minutes on
+            {{ $labels.link_layer }} adapter {{ $labels.adapter }} port {{ $labels.port }}
+            (netdev={{ $labels.netdev }}).
+
+      - alert: GPUStackWorkerRDMAUncorrectableFEC
+        expr: |
+          (increase(gpustack:worker_rdma_fec_uncorrectable_blocks_total[5m]) > 0)
+            * on (worker_id, worker_uuid, owner_principal_id, adapter, port, link_layer)
+            group_left(worker_name, netdev)
+            gpustack:worker_rdma_port_info
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Uncorrectable FEC blocks on worker {{ $labels.worker_name }} ({{ $labels.adapter }} port {{ $labels.port }})"
+          description: >-
+            Worker {{ $labels.worker_name }} (worker_id={{ $labels.worker_id }})
+            observed {{ $value }} uncorrectable FEC blocks in the last 5 minutes on
+            {{ $labels.link_layer }} adapter {{ $labels.adapter }} port {{ $labels.port }}
+            (netdev={{ $labels.netdev }}).
+```

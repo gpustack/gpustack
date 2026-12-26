@@ -173,6 +173,7 @@ higress-core:
 ```diff
  sudo docker run -d --name gpustack \
      --restart unless-stopped \
+     --stop-timeout 60 \
      -p 80:80 \
      --volume gpustack-data:/var/lib/gpustack \
 -    gpustack/gpustack

@@ -742,16 +742,23 @@ def _run_device_task_environment(task, env):
 
 
 @pytest.mark.parametrize('mode', ['external', 'hybrid', 'multi_port_external'])
-def test_managed_launch_removes_overridden_negative_lb_flags(mode):
+@pytest.mark.parametrize(
+    'hybrid,dp,tp',
+    [
+        ('--data-parallel-hybrid-lb', '-dp=2', '-tp=2'),
+        ('--dph', '--dp=2', '--tp=2'),
+    ],
+)
+def test_managed_launch_removes_overridden_negative_lb_flags(mode, hybrid, dp, tp):
     backend, plan = _external_backend()
     parameters = [
         '--data-parallel-external-lb',
-        '--data-parallel-hybrid-lb',
+        hybrid,
         '--no-data-parallel-external-lb',
         '--no-data-parallel-hybrid-lb',
         f'--data-parallel-{mode.replace("_", "-")}-lb',
-        '-dp=2',
-        '-tp=2',
+        dp,
+        tp,
     ]
     backend._model.backend_parameters = parameters
     backend._model_instance.gpu_indexes = [1, 3, 5, 7]
@@ -767,7 +774,12 @@ def test_managed_launch_removes_overridden_negative_lb_flags(mode):
         'hybrid': backend._configure_hybrid_workload,
         'multi_port_external': backend._configure_multi_port_external_workload,
     }[mode]
-    configure(plan, ['vllm', 'serve'], ['/models/moe', *parameters])
+    template = 'User says "--dph --tp=8"'
+    configure(
+        plan,
+        ['vllm', 'serve'],
+        ['/models/moe', *parameters, '--chat-template', template],
+    )
     if mode == 'external':
         tasks = json.loads(
             next(
@@ -780,10 +792,63 @@ def test_managed_launch_removes_overridden_negative_lb_flags(mode):
     else:
         execution = plan.containers[0].execution
         commands = [(execution.command or []) + (execution.args or [])]
+    ranks = []
     for argv in commands:
+        assert dp not in argv
+        assert tp not in argv
+        assert '--dph' not in argv
         assert '--no-data-parallel-external-lb' not in argv
         assert '--no-data-parallel-hybrid-lb' not in argv
         assert vllm_lb_mode(argv, tokenized=True) == mode
+        ranks.append(_assert_managed_serve_args(argv, mode, template))
+    assert ranks == ([0, 1] if mode == 'external' else [0])
+
+
+def _assert_managed_serve_args(argv, mode, template):
+    # Parse just this fixture's CLI independently of GPUStack's permissive aliases.
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument('model')
+    parser.add_argument('--chat-template', action='append')
+    parser.add_argument(
+        f'--data-parallel-{mode.replace("_", "-")}-lb', dest='lb', action='count'
+    )
+    rank_option = (
+        '--data-parallel-rank' if mode == 'external' else '--data-parallel-start-rank'
+    )
+    parser.add_argument(rank_option, dest='rank', type=int, action='append')
+    for option in (
+        '--data-parallel-size',
+        '--data-parallel-size-local',
+        '--tensor-parallel-size',
+        '--pipeline-parallel-size',
+    ):
+        parser.add_argument(option, type=int, action='append')
+    required_options = [
+        '--data-parallel-address',
+        '--data-parallel-rpc-port',
+        '--host',
+        '--port',
+    ]
+    if mode != 'hybrid':
+        required_options.append('--api-server-count')
+    if mode == 'multi_port_external':
+        required_options.append('--data-parallel-supervisor-port')
+    for option in required_options:
+        parser.add_argument(option, action='append', required=True)
+
+    args = parser.parse_args(argv[argv.index('serve') + 1 :])
+    assert args.model == '/models/moe'
+    assert args.chat_template == [template]
+    assert args.lb == 1
+    assert args.rank is not None
+    assert args.data_parallel_size == [2]
+    assert args.data_parallel_size_local == ([1] if mode == 'external' else [2])
+    assert args.tensor_parallel_size == [2]
+    assert args.pipeline_parallel_size == [1]
+    for name, values in vars(args).items():
+        if isinstance(values, list):
+            assert len(values) == 1, name
+    return args.rank[0]
 
 
 @pytest.mark.parametrize("dp", [1, 2, 4])
@@ -990,15 +1055,43 @@ def test_external_ambiguous_command_is_rejected(argv):
 
 
 @pytest.mark.parametrize(
+    'option,expected',
+    [
+        (['--pcp=2'], ['--prefill-context-parallel-size=2']),
+        (['--pcp', '2'], ['--prefill-context-parallel-size', '2']),
+        (['-pcp=2'], ['-pcp=2']),
+    ],
+)
+def test_managed_command_preserves_prefill_context_parallelism(option, expected):
+    template = '--chat-template=text --pcp=4'
+    argv = VLLMServer._external_command(
+        ['vllm', 'serve'],
+        ['/models/moe', '-dp=2', '-pcp=1', *option, template, '--pcp-extra=3'],
+    )
+    assert argv == [
+        'vllm',
+        'serve',
+        '/models/moe',
+        '-pcp=1',
+        *expected,
+        template,
+        '--pcp-extra=3',
+    ]
+
+
+@pytest.mark.parametrize(
     'flag',
     [
         '--headless',
         '--data-parallel-external-lb',
         '-dpe',
+        '--dpe',
         '--data-parallel-multi-port-external-lb',
         '-dpm',
+        '--dpm',
         '--data-parallel-hybrid-lb',
         '-dph',
+        '--dph',
     ],
 )
 @pytest.mark.parametrize('value', ['false', 'true', '0', 'YES'])
@@ -1008,7 +1101,44 @@ def test_managed_command_consumes_explicit_boolean_values(flag, value):
     ) == ['vllm', 'serve', '/models/moe', '--dtype', 'float16']
 
 
-@pytest.mark.parametrize('flag', ['--headless', '--data-parallel-external-lb', '-dph'])
+@pytest.mark.parametrize(
+    'alias', ['dpn', 'dpr', 'dps', 'dp', 'dpl', 'tp', 'pp', 'dprl']
+)
+@pytest.mark.parametrize('prefix', ['-', '--'])
+@pytest.mark.parametrize('equal', [False, True])
+def test_managed_command_consumes_short_parallel_options(alias, prefix, equal):
+    flag = prefix + alias
+    option = [f'{flag}=2'] if equal else [flag, '2']
+    template = f'--chat-template=text {flag}=2'
+    assert VLLMServer._external_command(
+        ['vllm', 'serve'], ['/models/moe', *option, template, '--dp-sync-interval=8']
+    ) == ['vllm', 'serve', '/models/moe', template, '--dp-sync-interval=8']
+
+
+@pytest.mark.parametrize(
+    'flag',
+    ['-tp', '--tp', '--tensor-parallel-size', '--port', '--data-parallel-address'],
+)
+@pytest.mark.parametrize(
+    'suffix,following',
+    [
+        ('', []),
+        ('=', []),
+        ('', ['--max-model-len=4096']),
+        ('', ['--dtype', 'float16']),
+    ],
+)
+def test_managed_command_rejects_missing_option_value(flag, suffix, following):
+    with pytest.raises(ValueError, match=f'{flag} requires a value'):
+        VLLMServer._external_command(
+            ['vllm', 'serve'], ['/models/moe', flag + suffix, *following]
+        )
+
+
+@pytest.mark.parametrize(
+    'flag',
+    ['--headless', '--data-parallel-external-lb', '-dph', '--dph', '--dpe', '--dpm'],
+)
 def test_managed_command_bare_boolean_preserves_following_model_path(flag):
     assert VLLMServer._external_command(
         ['vllm', 'serve'], [flag, '/models/moe', '--dtype', 'float16']
@@ -5142,10 +5272,13 @@ def test_managed_launch_preserves_template_argv(mode, form, value):
         commands = [task['argv'] for task in tasks]
     else:
         commands = [container.execution.command + (container.execution.args or [])]
+    ranks = []
     for argv in commands:
         assert template[0] in argv
         if form == 'space':
             assert argv[argv.index('--chat-template') + 1] == value
+        ranks.append(_assert_managed_serve_args(argv, mode, value))
+    assert ranks == ([0, 1] if mode == 'external' else [0])
 
 
 @pytest.mark.parametrize('parameter', ['-dpm', '--data-parallel-start-rank=0'])

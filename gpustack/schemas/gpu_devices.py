@@ -4,6 +4,7 @@ from sqlmodel import SQLModel, Column, Field
 
 from gpustack.mixins import BaseModelMixin
 from gpustack.schemas.common import ListParams, PaginatedList, pydantic_column_type
+from gpustack.schemas.models import ModelInstanceStateEnum
 from gpustack.schemas.workers import (
     GPUCoreInfo,
     GPUDeviceStatus,
@@ -114,6 +115,37 @@ class GPUDevicePublic(GPUDeviceBase):
 
     labels: Dict[str, str] = Field(default_factory=dict)
     maintenance: Optional[GPUMaintenance] = Field(default=None)
+
+
+class GPUDeviceAllocation(BaseModel):
+    """VRAM that one model instance holds on a GPU device."""
+
+    model_id: int
+    model_name: str
+    model_instance_id: int
+    model_instance_name: str
+    state: ModelInstanceStateEnum
+    vram: int = Field(description="Bytes held on this GPU, whatever the state.")
+
+
+class GPUDeviceAllocations(BaseModel):
+    """How the scheduler accounts for the VRAM of a GPU device, in bytes."""
+
+    total: Optional[int] = None
+    system_reserved: int = 0
+    allocated: int = 0
+    allocatable: Optional[int] = Field(
+        default=None,
+        description=(
+            "VRAM the scheduler may still allocate. With unified memory it is "
+            "also limited by the remaining host memory."
+        ),
+    )
+    items: List[GPUDeviceAllocation] = Field(default_factory=list)
+    hidden_vram: int = Field(
+        default=0,
+        description="VRAM held by model instances the caller may not view.",
+    )
 
 
 GPUDevicesPublic = PaginatedList[GPUDevicePublic]

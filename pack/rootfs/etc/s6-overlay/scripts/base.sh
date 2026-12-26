@@ -21,6 +21,130 @@ function readinessCheck() {
     done
 }
 
+function httpReadinessCheck() {
+    # $1=name
+    # $2=url
+    # $3=timeout_seconds (optional; 0 = wait forever)
+    # $4=interval_seconds (optional; default 0.2)
+    local name="$1"
+    local url="$2"
+    local timeout="${3:-0}"
+    local interval="${4:-0.2}"
+    local deadline=0
+    if [ "$timeout" -gt 0 ]; then
+        deadline=$((SECONDS + timeout))
+    fi
+    while true; do
+        if curl -sf --noproxy '*' --max-time 1 "$url" >/dev/null 2>&1; then
+            return 0
+        fi
+        if [ "$timeout" -gt 0 ] && [ "$SECONDS" -ge "$deadline" ]; then
+            echo "[ERROR] Timeout after ${timeout}s while waiting for ${name} (${url}) to be ready." >&2
+            return 1
+        fi
+        sleep "$interval"
+    done
+}
+
+function drainGatewayListeners() {
+    # $1=envoy_admin_port
+    local admin_port="${1:-15000}"
+    # Activate immediate Connection: close / GOAWAY draining on existing
+    # connections, then stop accepting new connections immediately while
+    # preserving in-flight requests and the Wasm token-usage flush tick.
+    curl -sf --noproxy '*' --max-time 1 -X POST \
+        "http://127.0.0.1:${admin_port}/drain_listeners?graceful" >/dev/null 2>&1 || true
+    curl -sf --noproxy '*' --max-time 1 -X POST \
+        "http://127.0.0.1:${admin_port}/drain_listeners" >/dev/null 2>&1 || true
+}
+
+function runGatewayWithDrain() {
+    # $1=envoy_admin_port
+    # $2..=pilot-agent command and arguments
+    local admin_port="$1"
+    shift
+    local child_pid=""
+    local stopping=0
+    local signaled=0
+
+    # shellcheck disable=SC2317,SC2329
+    _on_gateway_signal() {
+        signaled=1
+        if [ "$stopping" -eq 1 ]; then
+            return 0
+        fi
+        stopping=1
+        echo "[INFO] Draining Envoy listeners before stopping pilot-agent."
+        drainGatewayListeners "$admin_port"
+        if [ -n "$child_pid" ]; then
+            kill -TERM "$child_pid" 2>/dev/null || true
+        fi
+    }
+    trap _on_gateway_signal TERM INT
+
+    "$@" &
+    child_pid=$!
+    if [ "$stopping" -eq 1 ]; then
+        kill -TERM "$child_pid" 2>/dev/null || true
+    fi
+
+    local exit_status=0
+    local wait_status=0
+    local first_wait=1
+    # `wait` returns >128 when interrupted by a trapped signal; retry whenever
+    # the trap ran so we collect pilot-agent's actual exit status even if it
+    # exited before `wait` returned. Ignore 127 on retries so a post-wait
+    # signal race cannot overwrite an already-collected exit status.
+    while true; do
+        signaled=0
+        wait "$child_pid" && wait_status=0 || wait_status=$?
+        if [ "$first_wait" -eq 1 ] || [ "$wait_status" -ne 127 ]; then
+            exit_status=$wait_status
+        fi
+        first_wait=0
+        if [ "$signaled" -eq 0 ] || [ "$wait_status" -le 128 ]; then
+            break
+        fi
+    done
+    trap - TERM INT
+    return "$exit_status"
+}
+
+function stopGPUStackServer() {
+    # $1=pid_file
+    # $2=timeout_seconds (default 4)
+    local pid_file="$1"
+    local timeout="${2:-4}"
+    if [ ! -f "$pid_file" ]; then
+        return 0
+    fi
+    local pid
+    pid=$(tr -d '[:space:]' < "$pid_file" 2>/dev/null || true)
+    if [[ ! "$pid" =~ ^[0-9]+$ ]] || ! kill -0 "$pid" 2>/dev/null; then
+        return 0
+    fi
+    if [ -r "/proc/${pid}/cmdline" ]; then
+        local cmdline
+        cmdline=$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)
+        if [[ "$cmdline" != *"gpustack"* ]] || [[ "$cmdline" != *"start"* ]] || [[ "$cmdline" == *"serve-usage"* ]]; then
+            echo "[WARN] Skipping SIGTERM for PID ${pid} from ${pid_file}: unexpected command line." >&2
+            return 0
+        fi
+    fi
+    echo "[INFO] Sending SIGTERM to GPUStack server (PID ${pid}) before stopping PostgreSQL."
+    kill -TERM "$pid" 2>/dev/null || true
+    local deadline=$((SECONDS + timeout))
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "[WARN] GPUStack server (PID ${pid}) did not exit within ${timeout}s; continuing shutdown." >&2
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "[INFO] GPUStack server (PID ${pid}) exited cleanly."
+    return 0
+}
+
 function createDir() {
     mkdir -p "$1"
     chmod 755 "$1"

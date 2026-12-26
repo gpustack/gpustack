@@ -38,6 +38,7 @@ from gpustack import envs
 from gpustack.api.exceptions import HTTPException, NotFoundException
 from gpustack.config.config import Config
 from gpustack.config import registration
+from gpustack.utils.task import watch_reconnect_delay
 from gpustack.logging import (
     log_export_configured,
     RedirectStdoutStderr,
@@ -2344,7 +2345,7 @@ class ServeManager(ContainerLogPersister):
                 break
             except Exception as e:
                 logger.error(f"Error watching models: {e}")
-                await asyncio.sleep(5)
+                await asyncio.sleep(watch_reconnect_delay())
 
     async def watch_model_instances_event(self):
         """
@@ -2357,13 +2358,14 @@ class ServeManager(ContainerLogPersister):
         while True:
             try:
                 await self._clientset.model_instances.awatch(
-                    callback=self._handle_model_instance_event_async
+                    callback=self._handle_model_instance_event_async,
+                    params={"assigned_worker_id": self._worker_id},
                 )
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.error(f"Error watching model instances: {e}")
-                await asyncio.sleep(5)
+                await asyncio.sleep(watch_reconnect_delay())
 
     async def watch_model_instances(self):
         """
@@ -2423,7 +2425,9 @@ class ServeManager(ContainerLogPersister):
         # trip and scales independently of worker count — a direct per-worker
         # poll here is one SELECT over model_instances per worker every few
         # seconds, which does not scale to hundreds of workers.
-        response = self._clientset.model_instances.list()
+        response = self._clientset.model_instances.list(
+            params={"assigned_worker_id": self._worker_id}
+        )
         all_items = response.items or []
         reap_ids = local_assigned_ids - {
             mi.id for mi in all_items if self._is_local_model_instance(mi)
@@ -2460,7 +2464,7 @@ class ServeManager(ContainerLogPersister):
                 self._refresh_after_readiness_conflict.clear()
             try:
                 response = self._clientset.model_instances.list(
-                    params={"page": -1},
+                    params={"assigned_worker_id": self._worker_id, "page": -1},
                     use_cache=False,
                 )
             except Exception:
@@ -2505,11 +2509,6 @@ class ServeManager(ContainerLogPersister):
                     self._stop_model_instance(stale, delete_logs=True)
             except Exception as e:
                 logger.warning(f"Failed to reap stale model instance {stale.name}: {e}")
-
-        if not all_items:
-            # Nothing left to sync; reap pass above already handled stale
-            # local state.
-            return
 
         model_instances: List[ModelInstance] = []
         for model_instance in all_items:

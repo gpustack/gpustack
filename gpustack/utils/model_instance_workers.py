@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 import re
-from typing import Dict, Iterable, List, Optional, Set, Union
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Set, Union
 
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -104,6 +104,65 @@ def managed_worker_observed_ready(
         and all(task.state == ModelInstanceWorkloadStateEnum.RUNNING for task in local)
         and all(api.ready for api in apis)
     )
+
+
+def _int_worker_id(value: Any) -> Optional[int]:
+    return value if type(value) is int else None
+
+
+def distributed_servers_worker_ids(servers: Any) -> Set[int]:
+    """Return all subordinate and managed-workload worker IDs in ``servers``."""
+    if servers is None:
+        return set()
+    ids: Set[int] = set()
+    if isinstance(servers, dict):
+        subordinates = servers.get("subordinate_workers")
+        workloads = servers.get("workloads")
+    else:
+        subordinates = getattr(servers, "subordinate_workers", None)
+        workloads = getattr(servers, "workloads", None)
+    for item in subordinates or ():
+        wid = (
+            item.get("worker_id")
+            if isinstance(item, dict)
+            else getattr(item, "worker_id", None)
+        )
+        wid = _int_worker_id(wid)
+        if wid is not None:
+            ids.add(wid)
+    for item in workloads or ():
+        wid = (
+            item.get("worker_id")
+            if isinstance(item, dict)
+            else getattr(item, "worker_id", None)
+        )
+        wid = _int_worker_id(wid)
+        if wid is not None:
+            ids.add(wid)
+    return ids
+
+
+def model_instance_assigned_worker_ids(instance: Any) -> FrozenSet[int]:
+    """Return every worker ID that owns a workload on ``instance``.
+
+    Covers primary ``worker_id`` plus any subordinate or managed-workload
+    entries inside ``distributed_servers``.
+    """
+    if instance is None:
+        return frozenset()
+    ids: Set[int] = set()
+    if isinstance(instance, dict):
+        worker_id = instance.get("worker_id")
+        servers = instance.get("distributed_servers")
+    else:
+        worker_id = getattr(instance, "worker_id", None)
+        servers = getattr(instance, "distributed_servers", None)
+    worker_id = _int_worker_id(worker_id)
+    if worker_id is not None:
+        ids.add(worker_id)
+    if servers is not None:
+        ids.update(distributed_servers_worker_ids(servers))
+    return frozenset(ids)
 
 
 @dataclass(frozen=True)

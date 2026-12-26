@@ -649,6 +649,9 @@ def estimate_available_kv_bytes_per_gpu(
 
     model_parallel_size = max(1, weight_mp_size)
     limiting_gpu_vram = min(per_gpu_reserved)
+    usable_vram = getattr(candidate, "usable_vram_per_gpu", None)
+    if usable_vram is not None:
+        limiting_gpu_vram = min(limiting_gpu_vram, usable_vram)
     if getattr(candidate, "gpu_indexes", None) is None:
         # vGPU / GPU Instance Type claims record raw slice or card VRAM rather
         # than utilization-adjusted VRAM, so apply the engine's fraction here.

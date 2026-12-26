@@ -80,6 +80,7 @@ def tenant_streaming(
     options: Optional[List] = None,
     event_transform: Optional[Callable[[Event], Awaitable[None]]] = None,
     send_delete_for_previously_delivered: bool = False,
+    send_delete_on_unmatch: bool = False,
     route_key: Optional[Tuple[str, Any]] = None,
 ) -> AsyncGenerator[str, None]:
     """Stream resource events within an explicit tenant context.
@@ -119,5 +120,6 @@ def tenant_streaming(
         options=options,
         event_transform=event_transform,
         send_delete_for_previously_delivered=send_delete_for_previously_delivered,
+        send_delete_on_unmatch=send_delete_on_unmatch,
         route_key=route_key,
     )

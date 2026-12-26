@@ -335,16 +335,16 @@ def test_public_worker_proxy_context_and_model_usage(
     (metric,) = collect.await_args.args[0]
     assert (metric.input_token, metric.output_token) == (10, 5)
     request_id = response.headers.get("X-GPUStack-Request-Id")
+    assert request_id is not None
+    assert request_id != "client-id"
     assert metric.request_id == request_id
     if not trace_enabled:
-        assert request_id is None
         assert outbound["x-request-id"] == "client-id"
         assert "traceparent" not in outbound
         assert not exporter.get_finished_spans()
         return
-
-    assert request_id is not None
     assert outbound["x-request-id"] == request_id
+
     spans = {span.kind: span for span in exporter.get_finished_spans()}
     entry, upstream = spans[SpanKind.SERVER], spans[SpanKind.CLIENT]
     assert entry.parent is None
@@ -489,10 +489,13 @@ def test_gateway_unavailable_route_trusts_only_the_hop_marker(
     provider.shutdown()
 
     assert response.status_code == 503
-    assert "X-GPUStack-Request-Id" not in response.headers
     (span,) = exporter.get_finished_spans()
     assert span.attributes["gpustack.model_id"] == 42
     assert not span.context.trace_state
+    assert (
+        response.headers["X-GPUStack-Request-Id"]
+        == span.attributes["gpustack.request_id"]
+    )
     if marker == "valid":
         assert span.attributes["gpustack.request_id"] == "gateway-request-id"
         assert f"{span.context.trace_id:032x}" == trace_id

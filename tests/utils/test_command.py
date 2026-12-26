@@ -4,6 +4,7 @@ import pytest
 
 from gpustack.utils.command import (
     REDACTED,
+    _bool_flag_on,
     backend_version_in_range,
     build_pypi_packages_install_script,
     is_command_available,
@@ -84,6 +85,49 @@ def test_is_command_available_false(monkeypatch):
 )
 def test_find_parameter(parameters, param_names, expected):
     assert find_parameter(parameters, param_names) == expected
+
+
+@pytest.mark.parametrize(
+    'reader,expected',
+    [
+        (find_parameter, '9000'),
+        (find_last_parameter, '9001'),
+        (find_int_parameter, 9000),
+        (find_last_int_parameter, 9001),
+    ],
+)
+def test_parameter_readers_match_a_string_name_exactly(reader, expected):
+    assert reader(['--port=8000'], 'master-port') is None
+    argv = [
+        '--port=8000',
+        '--master-port=9000',
+        '--master-port',
+        '9001',
+        '--port=8001',
+    ]
+    assert reader(argv, 'master-port', tokenized=True) == expected
+
+
+def test_bool_parameter_ignores_a_substring_of_a_string_name():
+    assert not find_bool_parameter(['--cache'], 'enable-cache')
+
+
+@pytest.mark.parametrize(
+    'parameters,last_wins,expected',
+    [
+        (['--enable-cache'], False, True),
+        (['--enable-cache', '--no-enable-cache'], True, False),
+        (['--no-enable-cache', '--enable-cache'], True, True),
+    ],
+)
+def test_bool_parameter_matches_string_names_exactly(parameters, last_wins, expected):
+    enabled = find_bool_parameter(
+        parameters,
+        'enable-cache',
+        negative_param_names='no-enable-cache',
+        last_wins=last_wins,
+    )
+    assert enabled is expected
 
 
 @pytest.mark.parametrize(
@@ -959,6 +1003,23 @@ def test_build_pypi_packages_install_script_preserves_caller_overrides_and_disab
     assert "TIMEOUT=600\n" in recorded
     assert "NOCACHE=0\n" in recorded
     assert "ARGS=pip install --system pkg[a] *\n" in recorded
+
+
+@pytest.mark.parametrize(
+    'parameters,argv,expected',
+    [
+        (['--priority'], [], None),
+        ([], ['--priority'], None),
+        (['--priority=false'], ['--enable-priority-scheduling'], True),
+        (
+            ['--enable-priority-scheduling=false'],
+            ['--enable-priority-scheduling'],
+            False,
+        ),
+    ],
+)
+def test_priority_flag_matches_a_string_name_exactly(parameters, argv, expected):
+    assert _bool_flag_on(parameters, argv, 'enable-priority-scheduling') is expected
 
 
 # SGLang's two priority flags are read alike: from the deployment's own

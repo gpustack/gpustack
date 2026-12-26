@@ -67,6 +67,13 @@ class MemoryInfo(UtilizationInfo):
             "should not be read directly."
         ),
     ] = Field(default=None)
+    allocatable: Optional[int] = Field(
+        default=None,
+        description=(
+            "Bytes the scheduler may still place here, after current claims and "
+            "system reservations. Computed by the server for responses."
+        ),
+    )
 
 
 class CPUInfo(UtilizationInfo):
@@ -321,6 +328,47 @@ PD_FROZEN_BACKEND_FAMILY = "frozen_backend_family"
 PD_SGLANG_TOKENIZER_ONLY = "sglang_tokenizer_only"
 
 
+class RDMAPortStatus(BaseModel):
+    adapter: str
+    port: int
+    link_layer: str
+    state: str
+    state_code: int = 0
+    phys_state: str = ""
+    rate_gbps: Optional[float] = None
+    netdev: Optional[str] = None
+    pci_bdf: Optional[str] = None
+    numa_node: Optional[int] = None
+    supported_counters: List[str] = Field(default_factory=list)
+
+
+class TopologyDeviceInfo(BaseModel):
+    index: int
+    bdf: Optional[str] = None
+    uuid: Optional[str] = None
+    parent_uuid: Optional[str] = None
+    name: Optional[str] = None
+    cpu_affinity: str = ""
+    numa_affinity: str = ""
+    links_count: Optional[int] = None
+    links_active_count: Optional[int] = None
+    degraded: bool = False
+
+
+class WorkerTopology(BaseModel):
+    manufacturer: str = ""
+    devices: List[TopologyDeviceInfo] = Field(default_factory=list)
+    distances: List[List[int]] = Field(default_factory=list)
+    tiers: List[List[str]] = Field(default_factory=list)
+    labels: List[List[str]] = Field(default_factory=list)
+    cross_cpu_pairs: List[List[int]] = Field(default_factory=list)
+    degraded_pairs: List[List[int]] = Field(default_factory=list)
+    gpu_rdma_distances: List[List[int]] = Field(default_factory=list)
+    gpu_rdma_tiers: List[List[str]] = Field(default_factory=list)
+    gpu_rdma_labels: List[List[str]] = Field(default_factory=list)
+    collected_at: Optional[float] = None
+
+
 class WorkerStatus(SystemInfo):
     """
     rpc_servers: Deprecated
@@ -348,6 +396,8 @@ class WorkerStatus(SystemInfo):
     NVLink domain its cards agree on. Read under `Worker.labels`, so a
     hand-filled label always wins over a discovered fact.
     """
+    rdma_ports: Optional[List[RDMAPortStatus]] = Field(default=None)
+    topology: Optional[WorkerTopology] = Field(default=None)
 
     kv_transfer_ifname: Optional[str] = Field(
         default=None,

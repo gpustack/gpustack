@@ -35,6 +35,7 @@ from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep
 from gpustack.utils.grafana import counted_role
 from gpustack.utils.name import metric_name
+from gpustack.utils.process import create_managed_uvicorn_server
 from gpustack.utils.model_instance_workers import (
     model_instance_metrics_source_inventory,
     model_instance_metrics_placements,
@@ -583,7 +584,7 @@ class MetricExporter(Collector):
 
             setup_logging()
             logger.info(f"Serving metric exporter on {config.host}:{config.port}.")
-            server = uvicorn.Server(config)
+            server = create_managed_uvicorn_server(config)
             with track_full_gc_duration(REGISTRY):
                 await server.serve()
         except Exception as e:
