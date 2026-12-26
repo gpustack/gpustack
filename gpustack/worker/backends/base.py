@@ -114,6 +114,7 @@ from gpustack.utils.version import pick_runtime_version
 from gpustack.utils.inference_backend import backend_family_for_launch
 from gpustack.utils.runtime import transform_workload_plan
 from gpustack.validation.pd.effective import NIXL_DEVICE_ENV, suppressed_environment
+from gpustack.worker.compile_cache import writable_by
 from gpustack.worker.instance_watch import follow_model_instance
 from gpustack.worker.log_export import pod_log_labels
 from gpustack.worker.pd_execution import read_model_for_instance
@@ -164,6 +165,25 @@ def _parse_positive_shm_size_gib(raw: Optional[str]) -> Optional[float]:
 
 class ModelInstanceStateError(Exception):
     pass
+
+
+def _parse_runtime_id(env: Dict[str, str], variable: str) -> Optional[int]:
+    """The user or group ID a model's env asks its container to run as, if any."""
+    value = env.get(variable)
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        logger.warning(f"Invalid {variable} value: {value}, ignoring")
+        return None
+
+
+def _in_container() -> bool:
+    """Whether the worker itself runs in a container."""
+    return "KUBERNETES_SERVICE_HOST" in os.environ or any(
+        os.path.exists(marker) for marker in ("/.dockerenv", "/run/.containerenv")
+    )
 
 
 def _uses_builtin_nixl_device(model, instance) -> bool:
@@ -289,6 +309,9 @@ class InferenceServer(ABC):
 
     _runner_overrides: Optional[List[RunnerOverrideEntryPublic]] = None
     """The runner overrides this deploy resolved images against, fetched once."""
+
+    _compile_cache_dir: Optional[str] = None
+    """The persistent directory the engine keeps its compiled kernels in."""
 
     _model_spec = None
     """The model as the server holds it, before the role's overrides are
@@ -1365,12 +1388,18 @@ class InferenceServer(ABC):
         Point a backend's cache-root variable at a persistent directory under
         gpustack's data dir so compiled kernel caches survive container restarts.
 
-        The inference container only sees that directory under a mirrored
-        deployment, where gpustack-runtime replicates the worker's data-dir mount
-        onto the container. Without it the backend writes into the container's own
-        filesystem and recompiles on every start.
+        A mirrored deployment shows the container that directory, because
+        gpustack-runtime replicates the worker's data-dir mount onto it.
+        Otherwise `_get_configured_mounts` has to mount it.
+
+        An engine that cannot write to its cache root does not start, so it is
+        left to its own default wherever the directory is not usable.
         """
         if variable in env:
+            return
+        if variable in os.environ:
+            # Set on the worker itself, for all of its engines.
+            env[variable] = os.environ[variable]
             return
         if not self._config or not self._config.cache_dir:
             return
@@ -1383,7 +1412,16 @@ class InferenceServer(ABC):
                 f"{variable} will not be set and caches will not be persisted."
             )
             return
+        uid = _parse_runtime_id(env, "GPUSTACK_MODEL_RUNTIME_UID")
+        gid = _parse_runtime_id(env, "GPUSTACK_MODEL_RUNTIME_GID")
+        if not writable_by(cache_dir, uid, gid):
+            logger.warning(
+                f"Cache dir {cache_dir} is not writable for the inference engine. "
+                f"{variable} will not be set and caches will not be persisted."
+            )
+            return
         env[variable] = cache_dir
+        self._compile_cache_dir = cache_dir
 
     def _set_distributed_env(self, env: Dict[str, str]):
         """
@@ -1867,6 +1905,14 @@ class InferenceServer(ABC):
                     ),
                 )
                 declared.add(model_dir)
+        if (
+            self._compile_cache_dir
+            and not runtime_envs.GPUSTACK_RUNTIME_DEPLOY_MIRRORED_DEPLOYMENT
+            and not _in_container()
+        ):
+            # A containerized worker cannot tell which host directory its cache
+            # dir is, and mounting one that does not exist fails the start.
+            mounts.append(ContainerMount(path=self._compile_cache_dir))
 
         # Recipe directories are required even when the worker's own mounts
         # are mirrored. Explicit mounts take precedence over mirrored mounts.
@@ -1948,25 +1994,8 @@ class InferenceServer(ABC):
         """
         config = ContainerEnvConfig()
 
-        # Read user ID
-        uid_str = env.get("GPUSTACK_MODEL_RUNTIME_UID")
-        if uid_str:
-            try:
-                config.user = int(uid_str)
-            except ValueError:
-                logger.warning(
-                    f"Invalid GPUSTACK_MODEL_RUNTIME_UID value: {uid_str}, ignoring"
-                )
-
-        # Read group ID
-        gid_str = env.get("GPUSTACK_MODEL_RUNTIME_GID")
-        if gid_str:
-            try:
-                config.group = int(gid_str)
-            except ValueError:
-                logger.warning(
-                    f"Invalid GPUSTACK_MODEL_RUNTIME_GID value: {gid_str}, ignoring"
-                )
+        config.user = _parse_runtime_id(env, "GPUSTACK_MODEL_RUNTIME_UID")
+        config.group = _parse_runtime_id(env, "GPUSTACK_MODEL_RUNTIME_GID")
 
         # Read shared memory size in GiB
         default_shm_gib = self._get_default_shm_size_bytes() / BYTES_TO_GIB

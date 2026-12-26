@@ -79,6 +79,7 @@ from gpustack.utils.runtime import transform_workload_plan
 from gpustack.worker.backends.vllm import VLLMServer
 from gpustack.worker.backends.vox_box import VoxBoxServer
 from gpustack.worker.backends.custom import CustomServer
+from gpustack.worker.compile_cache import discard_broken_entries
 from gpustack.worker.log_sources import (
     CappedLogWriter,
     write_log_sources,
@@ -5757,6 +5758,24 @@ class ServeManager(ContainerLogPersister):
         if diagnosis.line:
             return f"{message} {diagnosis.summary} Log: {diagnosis.line}"
         return f"{message} {diagnosis.summary}"
+
+    def _discard_broken_compile_cache(self, mi: ModelInstance) -> None:
+        """Keep a damaged compile cache from failing the next start as well.
+
+        Best-effort, so that it never stops the instance being marked failed.
+        """
+        try:
+            removed = discard_broken_entries(
+                self._config.cache_dir, self._read_container_log(mi)
+            )
+        except Exception as e:
+            logger.warning(f"Failed to check the compile cache of {mi.name}: {e}")
+            return
+        for entry in removed:
+            logger.warning(
+                f"Model instance {mi.name} failed while compiling with the cache in "
+                f"{entry}. The cache was removed and will be built again."
+            )
 
     def _read_container_log(
         self,

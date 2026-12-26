@@ -59,6 +59,7 @@ from gpustack.utils.sglang_port_layout import (
 )
 from gpustack.utils.version import version_in_range
 from gpustack.utils.model_config import get_hf_text_config
+from gpustack.worker.compile_cache import SGLANG_CACHE_SUBDIRECTORY
 from gpustack.worker.backends.base import (
     InferenceServer,
     cal_distributed_parallelism_arguments,
@@ -605,7 +606,7 @@ class SGLangServer(InferenceServer):
 
         # Persist the compiled kernel caches so repeated starts don't recompile.
         # From v0.5.18 SGLang also redirects the Triton/Inductor/FlashInfer caches here.
-        self._set_cache_env(env, "SGLANG_CACHE_DIR", "sglang")
+        self._set_cache_env(env, "SGLANG_CACHE_DIR", SGLANG_CACHE_SUBDIRECTORY)
 
         # Apply distributed environment variables
         if is_distributed:

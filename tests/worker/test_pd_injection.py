@@ -1226,6 +1226,7 @@ def test_the_mount_reaches_the_container_read_only():
     class _Stub:
         _model = _model()
         _model_path = None
+        _compile_cache_dir = None
 
         def _pd_injection(self):
             return PDInjection(host_mounts=["/host/config"])
@@ -1252,6 +1253,7 @@ def test_host_files_generate_read_only_kubernetes_file_volumes(monkeypatch, mirr
     class _Stub:
         _model = _model()
         _model_path = "/models/model/config.json"
+        _compile_cache_dir = None
 
         def _pd_injection(self):
             return PDInjection(host_files=["/etc/hccn.conf"])

@@ -105,6 +105,7 @@ from gpustack.validation.pd.effective import (
     NIXL_SIDE_CHANNEL_ENV,
     suppressed_environment,
 )
+from gpustack.worker.compile_cache import VLLM_CACHE_SUBDIRECTORY
 from gpustack.worker.pd_injection import managed_pd_engine_id
 from gpustack.utils.model_instance_workers import get_model_instance_workloads
 from gpustack.worker.kv_transfer import (
@@ -1420,7 +1421,7 @@ class VLLMServer(InferenceServer):
         env["RUNAI_STREAMER_LOG_LEVEL"] = env.pop("RUNAI_STREAMER_LOG_LEVEL", "INFO")
 
         # Persist the torch compile cache so repeated starts don't recompile.
-        self._set_cache_env(env, "VLLM_CACHE_ROOT", "vllm")
+        self._set_cache_env(env, "VLLM_CACHE_ROOT", VLLM_CACHE_SUBDIRECTORY)
 
         # Apply extended KV cache environment variables if enabled
         self._set_extended_kv_cache_env(env)

@@ -3565,6 +3565,26 @@ def test_error_state_surfaces_workload_state_message():
     )
 
 
+@pytest.mark.parametrize(
+    "state, injected, stops",
+    [
+        (ModelInstanceStateEnum.STARTING, ["--load-format=fastsafetensors"], True),
+        (ModelInstanceStateEnum.STARTING, ["--host", "h"], False),
+        # A replica that served had read its weights before it failed.
+        (ModelInstanceStateEnum.RUNNING, ["--load-format=fastsafetensors"], False),
+    ],
+)
+def test_a_failed_start_with_fastsafetensors_is_not_repeated(
+    tmp_path, state, injected, stops
+):
+    manager, clientset = _build_serve_manager()
+    manager._config.cache_dir = str(tmp_path / "cache")
+    manager._serve_log_dir = str(tmp_path / "logs")
+    instance = new_model_instance(1, "qwen", 1, worker_id=1, state=state)
+    instance.injected_backend_parameters = injected
+    clientset.model_instances.list.return_value = SimpleNamespace(items=[instance])
+
+
 def test_error_state_falls_back_to_generic_message():
     manager, clientset = _build_vgpu_manager(worker_id=1)
 
