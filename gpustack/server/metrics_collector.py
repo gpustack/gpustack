@@ -441,13 +441,15 @@ def _make_buffer_key(metric: ModelUsageMetrics) -> str:
     metric_date, _ = _resolve_metric_datetime(metric)
     operation = metric.operation.value if metric.operation else ""
     return ".".join(
-        str(part or "")
+        "" if part is None else str(part)
         for part in [
             metric.model_id,
             metric.provider_id,
             metric.model,
             metric.user_id,
             metric.access_key,
+            metric.api_key_id,
+            metric.api_key_owner_principal_id,
             metric.organization_id,
             metric.model_route_id,
             metric.cluster_id,
@@ -1181,6 +1183,20 @@ def _validate_usage_metric(
     return True
 
 
+def _match_live_api_key(
+    api_key_by_access_key: Dict[str, ApiKey],
+    metric: ModelUsageMetrics,
+) -> Optional[ApiKey]:
+    api_key = api_key_by_access_key.get(metric.access_key)
+    if (
+        api_key is not None
+        and metric.api_key_id is not None
+        and api_key.id != metric.api_key_id
+    ):
+        return None
+    return api_key
+
+
 def _build_metric_snapshot(
     metric: ModelUsageMetrics,
     model_by_id: Dict[int, Model],
@@ -1192,7 +1208,7 @@ def _build_metric_snapshot(
     route_owner_by_id: Dict[int, int],
 ) -> dict:
     user = user_by_id.get(metric.user_id)
-    api_key = api_key_by_access_key.get(metric.access_key)
+    api_key = _match_live_api_key(api_key_by_access_key, metric)
     model = model_by_id.get(metric.model_id)
     provider = provider_by_id.get(metric.provider_id)
     # Route name is resolved from the live table; falls back to None when
@@ -1307,6 +1323,7 @@ def _build_metric_snapshot(
         "consumer_principal_id" not in snapshot
         and api_key is None
         and metric.api_key_id is None
+        and not metric.access_key
         and metric.organization_id
     ):
         try:
