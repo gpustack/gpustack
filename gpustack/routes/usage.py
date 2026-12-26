@@ -1719,6 +1719,7 @@ async def export_usage_breakdown(
                 prefix=EXPORT_FILE_PREFIX,
                 context=context,
                 limit=envs.USAGE_EXPORT_MAX_ROWS,
+                export_format=request.format,
             )
         sheet, sheet_total = over_limit
         members = sum(export_split_plan(totals, envs.USAGE_EXPORT_MAX_ROWS).values())
