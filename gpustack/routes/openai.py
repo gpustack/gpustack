@@ -42,6 +42,7 @@ from gpustack.utils.model_instance_workers import (
 )
 from gpustack.schemas.model_routes import (
     ModelRoute,
+    ModelRouteTarget,
     MyModel,
     effective_route_name,
 )
@@ -830,6 +831,42 @@ def _worker_response_headers(headers) -> Dict[str, str]:
         for key, value in headers.items()
         if key.lower() not in _EXCLUDED_WORKER_RESPONSE_HEADERS
     }
+
+
+async def _targets_serving_ahead_of_state(
+    session: AsyncSession, route: ModelRoute
+) -> List[RouteTargetResolution]:
+    """The route's targets whose deployments already serve, though the
+    targets do not say so yet.
+
+    A target turns ACTIVE when a status pass over its deployment notices the
+    first ready replica, and every Server learns of it a moment after that.
+    A request that arrives in between -- often one the gateway hands here
+    because it has no route for a new deployment yet -- would be told there is
+    nothing running, while the replica it needs has been RUNNING for most of a
+    second. Disaggregated groups are left out: their readiness is a property
+    of the whole group, which only the status pass decides.
+    """
+    targets = await ModelRouteTarget.all_by_fields(
+        session, fields={"route_id": route.id, "deleted_at": None}
+    )
+    serving = []
+    for target in targets:
+        if target.model_id is None:
+            continue
+        model = await ModelService(session).get_by_id(target.model_id)
+        if model is None or model.deleted_at is not None or model.roles:
+            continue
+        running = await ModelInstanceService(session).get_running_instances(model.id)
+        if servable_instances(model, running):
+            serving.append(
+                RouteTargetResolution(
+                    model_id=target.model_id,
+                    overridden_model_name=target.overridden_model_name,
+                    weight=target.weight,
+                )
+            )
+    return serving
 
 
 async def get_running_instance(

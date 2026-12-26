@@ -140,6 +140,11 @@ async def run_in_thread(sync_func, timeout: Optional[float] = None, *args, **kwa
     return await asyncio.wait_for(task, timeout=timeout)
 
 
+# The longest pause before a Worker follows again what it has to start and stop.
+# Replicas that change places wait for it, so it is shorter than for the rest.
+PLACEMENT_RECONNECT_MAX_SECONDS = 5.0
+
+
 def watch_reconnect_delay(
     min_seconds: float = 2.0,
     max_seconds: float = 10.0,

@@ -1858,6 +1858,42 @@ def test_managed_worker_unavailable_ignores_the_servers_own_downtime(monkeypatch
     assert WorkerController._managed_worker_unavailable(worker) is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("back", [True, False], ids=["reconnected", "still_lost"])
+async def test_an_unreachable_event_handled_after_its_worker_returned_marks_nothing(
+    legacy_worker, back
+):
+    """Worker events queue up behind a busy controller. The one saying the
+    Worker was lost may be handled after it reconnected; the replicas it serves
+    again must not be marked unreachable, or traffic to them stops."""
+    state = legacy_worker
+    lost = state.main.model_copy(deep=True)
+    lost.unreachable = True
+    lost.state = WorkerStateEnum.UNREACHABLE
+    if not back:
+        state.main.unreachable = True
+        state.main.state = WorkerStateEnum.UNREACHABLE
+
+    await WorkerController(MagicMock())._reconcile(
+        Event(
+            type=EventType.UPDATED,
+            data=lost,
+            changed_fields={
+                "state": (WorkerStateEnum.READY, WorkerStateEnum.UNREACHABLE)
+            },
+        )
+    )
+
+    if back:
+        state.update.assert_not_awaited()
+    else:
+        state.update.assert_awaited_once()
+        assert (
+            state.update.await_args.args[1]["state"]
+            == ModelInstanceStateEnum.UNREACHABLE
+        )
+
+
 @pytest.mark.parametrize(
     "raw_status,expected",
     [

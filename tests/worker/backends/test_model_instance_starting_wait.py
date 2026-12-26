@@ -175,6 +175,40 @@ def test_tokenizer_router_still_rejects_starting_without_resolved_path(monkeypat
         server._stop_when_starting(event)
 
 
+@pytest.mark.parametrize("lost", ["dropped", "closed"])
+def test_waiting_for_starting_outlasts_the_server_it_was_connected_to(
+    lost, monkeypatch
+):
+    """The wait follows one Server's watch stream. That Server going away is
+    no reason for the replica to fail: another one answers the next request,
+    and the replica starts once it is told it may."""
+    server = _server(worker_id=1)
+    server._stop_when_starting = lambda event: event.data["state"] == "starting"
+    calls = []
+
+    def watch(callback=None, stop_condition=None, params=None):
+        calls.append(params)
+        if len(calls) == 1:
+            stop_condition(_event(ModelInstanceStateEnum.INITIALIZING))
+            if lost == "dropped":
+                raise httpx.RemoteProtocolError(
+                    "Server disconnected without sending a response."
+                )
+            return
+        stop_condition(_event(ModelInstanceStateEnum.STARTING))
+
+    server._clientset = SimpleNamespace(
+        model_instances=SimpleNamespace(
+            watch=MagicMock(side_effect=watch), get=MagicMock()
+        )
+    )
+    monkeypatch.setattr("time.sleep", lambda s: None)
+
+    server._until_model_instance_starting()
+
+    assert len(calls) == 2
+
+
 class _Http:
     """What stands between the Worker and the Servers, as a script of answers."""
 
@@ -261,6 +295,13 @@ def test_a_refused_watch_is_not_repeated(clock):
         server._until_model_instance_starting()
 
     assert clock.now == 0
+
+
+def test_a_replica_deleted_while_no_server_was_there_ends_the_wait(clock):
+    server = _waiting_server(_Http(503, instance=404))
+
+    with pytest.raises(ModelInstanceStateError):
+        server._until_model_instance_starting()
 
 
 def test_silence_ends_a_watch_later_than_two_heartbeats():

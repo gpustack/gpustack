@@ -259,7 +259,7 @@ class Scheduler:
 
         # Bootstrap pending state once at startup; replaces the bus replay
         # of every existing instance which would flood the queue (#4794).
-        await self._enqueue_pending_instances()
+        await self._enqueue_pending_instances(taking_over=True)
 
         # Only creations and committed Router recovery handoffs use the fast path.
         async for event in ModelInstance.subscribe(
@@ -274,9 +274,13 @@ class Scheduler:
             # full-scan fallback for anything missed here.
             await self._enqueue_event_instance(event.data)
 
-    async def _enqueue_pending_instances(self):
+    async def _enqueue_pending_instances(self, taking_over: bool = False):
         """
         Periodic / bootstrap full scan of pending model instances.
+
+        Args:
+            taking_over: This scheduler has just started, so no instance is
+                being analyzed by it (see ``_should_schedule``).
         """
         try:
             async with async_session() as session:
@@ -319,9 +323,18 @@ class Scheduler:
         async with lock:
             await self._evaluate_instance(instance)
 
-    async def _evaluate_instance(self, instance: ModelInstance):  # noqa: C901
+    async def _evaluate_instance(  # noqa: C901
+        self,
+        instance: ModelInstance,
+        retry_now: bool = False,
+        taking_over: bool = False,
+    ):
         """
         Evaluate the model instance's metadata.
+
+        Args:
+            taking_over: The takeover scan picked the instance; see
+                ``_should_schedule``.
         """
         instance_id = instance.id
         is_router = getattr(instance, 'role', None) == RoleNameEnum.ROUTER.value
@@ -344,7 +357,9 @@ class Scheduler:
                 # snapshot may be stale (event payload, last full scan, etc.)
                 # and the user may have deleted or transitioned the instance
                 # between dispatch and now.
-                if instance is None or not self._should_schedule(instance):
+                if instance is None or not self._should_schedule(
+                    instance, retry_now, taking_over=taking_over
+                ):
                     return
                 recovering_router = _is_unassigned_recovering_router(instance)
                 bound_retry = (
@@ -504,11 +519,21 @@ class Scheduler:
                 return True
         return False
 
-    def _should_schedule(self, instance: ModelInstance) -> bool:
+    def _should_schedule(
+        self,
+        instance: ModelInstance,
+        retry_now: bool = False,
+        taking_over: bool = False,
+    ) -> bool:
         """
         Check if the model instance should be scheduled.
         Args:
             instance: ModelInstance to check.
+            retry_now: Whether a pending instance may skip its retry delay.
+            taking_over: The scheduler has just started. An instance left in
+                ANALYZING was being placed by a scheduler that is gone -- a
+                Server that restarted, or a leader that lost its lease -- and
+                is placed again at once rather than after it has aged.
         """
         if (
             getattr(instance, "draining_since", None) is not None

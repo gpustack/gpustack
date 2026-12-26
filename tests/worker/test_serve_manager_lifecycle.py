@@ -5903,3 +5903,37 @@ async def test_blocked_smg_recovery_preserves_engine_observation(
     )
     assert engine.state == ('failed' if observed_failure else 'running')
     assert s.instance.restart_count == 3
+
+
+@pytest.mark.parametrize('restarted', [False, True], ids=['stale', 'next_generation'])
+def test_an_update_still_showing_a_launched_replica_scheduled_does_not_launch_it_again(
+    manager, restarted
+):
+    """The writes that place a replica arrive as several UPDATED events which
+    all still show it SCHEDULED, and the Worker handles some of them after it
+    has launched the replica. Only a replica the Server still has SCHEDULED in
+    that generation is to be started over."""
+    serve, clientset = manager
+    scheduled = _instance().model_copy(
+        update={
+            'worker_id': serve._worker_id,
+            'distributed_servers': None,
+            'state': ModelInstanceStateEnum.SCHEDULED,
+            'restart_count': 0,
+        }
+    )
+    clientset.model_instances.get.return_value = scheduled
+    serve._start_model_instance(scheduled)
+    launches = multiprocessing.Process.call_count
+
+    event = scheduled.model_copy(update={'restart_count': 1 if restarted else 0})
+    clientset.model_instances.get.return_value = (
+        event
+        if restarted
+        else scheduled.model_copy(update={'state': ModelInstanceStateEnum.INITIALIZING})
+    )
+    with patch.object(serve, '_stop_model_instance') as stop:
+        serve._dispatch_model_instance_event(Event(type=EventType.UPDATED, data=event))
+
+    assert multiprocessing.Process.call_count == launches + (1 if restarted else 0)
+    assert stop.call_count == (1 if restarted else 0)
