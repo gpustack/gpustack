@@ -134,7 +134,9 @@ For standard vLLM and SGLang launches, GPUStack automatically configures enabled
 
 To skip automatic tracing for one deployment’s engines and managed PD Router, set `GPUSTACK_DISABLE_ENGINE_TRACING=1` under **Advanced Options → Environment Variables** on the deployment and restart its instances. Gateway and Worker tracing still follow the global settings. Remove the variable to restore automatic engine tracing on the next launch.
 
-Managed engines authenticate to the Worker's local trace proxy with an instance-scoped credential. With built-in Tempo, Workers forward through the authenticated Server API, which checks workload ownership. Tempo ingestion requires mutual TLS; its client credentials belong only to platform components. Public inference entrypoints generate a new trace ID and do not inherit caller-supplied trace context.
+Managed engines authenticate to the Worker's local trace proxy with an instance-scoped credential. With bundled Tempo, the embedded gateway and the Helm Ingress route `POST /v2/traces/otlp` to the dedicated `trace-ingest` process. It checks Worker credentials and instance assignments in the database, then forwards accepted spans to Tempo. Higress exports its own spans directly to Tempo. Tempo ingestion requires mutual TLS; its client credentials belong only to platform components. Public inference entrypoints generate a new trace ID and do not inherit caller-supplied trace context.
+
+The receiver accepts up to 16 simultaneous uploads and uses at most four database connections. It returns HTTP 503 when all upload slots are busy. Monitor `GET /healthz` on the internal receiver port (default `30082`) separately from the Server API. This checks the receiver process, not delivery to Tempo.
 
 If a Worker receives a new API key during registration, restart the running model instances that export traces through that Worker's local proxy so they receive fresh trace credentials. Ordinary Worker restarts with the same API key keep the existing trace credentials valid.
 
@@ -171,7 +173,7 @@ The Tempo and Alloy images use `global.hub`, which defaults to `docker.io`. For 
 
 The Chart runs Tempo separately from the Server Pods and mounts an `emptyDir` at `/var/tempo` by default. Replacing the Tempo Pod discards traces stored on this volume. To persist traces across Pod replacements, set `tracing.tempo.existingClaim` to an existing PVC in the release namespace. The volume must be writable by UID or group `10001`. To change block retention, set `tracing.tempo.retention` and upgrade the release. An empty or invalid retention value uses `168h`.
 
-Workers and engines use the authenticated Server ingest API. The Server and bundled Higress use mutual TLS to write to Tempo; inference containers do not receive Tempo client credentials.
+Workers in the same release use the dedicated port on the internal Server service by default. A custom Server URL keeps its own routing. Clients connecting to the API port directly still use the main process. The Server and bundled Higress use mutual TLS to write to Tempo; inference containers do not receive Tempo client credentials.
 
 For GitOps deployments, create a Secret in the Server release's namespace and set `tracing.tempo.queryTLSSecretName` to its name. Include `ca.crt`, `server.crt`, `server.key`, `client.crt`, and `client.key`. The server certificate must cover `<release>-tempo.<namespace>.svc.<cluster-domain>`. Use the same CA when renewing the server and client certificates. Create a new Secret and update its name in the Helm values to roll the Tempo and Server Pods with the renewed certificates. Also include `tls.crt` and `tls.key` containing the same client certificate and key as `client.crt` and `client.key`; Higress obtains these through SDS. Restart existing model instances after upgrading to provision their trace credentials.
 

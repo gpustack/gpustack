@@ -5,7 +5,7 @@ import re
 import time
 import zlib
 from collections import Counter
-from typing import Annotated, List, Optional
+from typing import Annotated, AsyncIterator, List, Optional
 
 import aiohttp
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
@@ -14,6 +14,8 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
     ExportTraceServiceResponse,
 )
+from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
+from sqlalchemy.orm import load_only
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -400,7 +402,18 @@ async def _authorize_trace_batch(
         async with async_session() as session:
             for start in range(0, len(instance_ids), 1000):
                 instances = await ModelInstance.all_by_ids(
-                    session, instance_ids[start : start + 1000]
+                    session,
+                    instance_ids[start : start + 1000],
+                    options=[
+                        load_only(
+                            ModelInstance.id,
+                            ModelInstance.model_id,
+                            ModelInstance.cluster_id,
+                            ModelInstance.worker_id,
+                            ModelInstance.distributed_servers,
+                            ModelInstance.deleted_at,
+                        )
+                    ],
                 )
                 for instance in instances:
                     claimed = claims[instance.id]
@@ -422,6 +435,20 @@ async def _authorize_trace_batch(
         _filter_trace_batch, batch, assigned, limiter=limiter
     )
     return body, "", rejected
+
+
+async def trace_upload_slot(request: Request) -> AsyncIterator[None]:
+    """Bound whole uploads before reading payloads, including slow Tempo writes."""
+    slots = getattr(request.app.state, "trace_upload_slots", None)
+    if slots is None:
+        slots = request.app.state.trace_upload_slots = asyncio.Semaphore(16)
+    if slots.locked():
+        raise ServiceUnavailableException("Trace ingest is busy")
+    async with slots:
+        try:
+            yield
+        except (DBAPIError, PoolTimeout, OSError):
+            raise ServiceUnavailableException("Trace ingest is unavailable") from None
 
 
 async def ingest_worker_traces(

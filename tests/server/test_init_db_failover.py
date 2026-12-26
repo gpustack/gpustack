@@ -34,6 +34,21 @@ async def _not_opengauss(_db_url):
     return False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured,expected", [(30, 4), (2, 2), (0, 4)])
+async def test_ingest_pool_limit_keeps_smaller_database_limits(
+    monkeypatch, configured, expected
+):
+    monkeypatch.setattr(envs, "DB_POOL_SIZE", configured)
+    monkeypatch.setattr(init_db_module, "is_opengauss", _not_opengauss)
+    engine = await init_db_engine(POSTGRES_URL, pool_limit=4)
+    try:
+        assert engine.pool.size() == expected
+        assert engine.pool._max_overflow == 0
+    finally:
+        await engine.dispose()
+
+
 @pytest.fixture
 def contained_listen_events():
     """Undo the DDL listeners ``listen_events`` leaves on the shared metadata.

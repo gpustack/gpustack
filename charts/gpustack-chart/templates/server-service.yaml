@@ -1,4 +1,5 @@
 {{- if .Values.server.enabled }}
+{{- $builtinTempo := include "gpustack.builtinTempoEnabled" . }}
 ---
 apiVersion: v1
 kind: Service
@@ -25,6 +26,11 @@ spec:
       protocol: TCP
       port: {{ .Values.server.metricsPort }}
       targetPort: {{ .Values.server.metricsPort }}
+    {{- if $builtinTempo }}
+    - name: trace-http
+      port: {{ include "gpustack.traceIngestPort" . }}
+      targetPort: trace-http
+    {{- end }}
 ---
 # ClusterIP service with a stable virtual IP for the server. Used as the
 # service discovery target for both the Ingress backend and the gateway
@@ -52,6 +58,11 @@ spec:
       protocol: TCP
       port: {{ .Values.server.metricsPort }}
       targetPort: {{ .Values.server.metricsPort }}
+    {{- if $builtinTempo }}
+    - name: trace-http
+      port: {{ include "gpustack.traceIngestPort" . }}
+      targetPort: trace-http
+    {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -72,6 +83,15 @@ spec:
       {{- end }}
       http:
         paths:
+          {{- if $builtinTempo }}
+          - path: /v2/traces/otlp
+            pathType: Exact
+            backend:
+              service:
+                name: {{ .Release.Name }}-server-cluster-ip
+                port:
+                  number: {{ include "gpustack.traceIngestPort" . }}
+          {{- end }}
           - backend:
               service:
                 name: {{ .Release.Name }}-server-cluster-ip

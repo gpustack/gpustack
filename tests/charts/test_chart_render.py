@@ -217,6 +217,11 @@ def test_observability_endpoints_reach_server_and_workers(logs, trace_mode):
         assert env.get("GPUSTACK_DISABLE_TRACING") == (
             "true" if trace_mode == "disabled" else None
         )
+        if kind == "DaemonSet":
+            assert env.get("GPUSTACK_WORKER_TRACE_INGEST_PORT") == (
+                "30082" if trace_mode == "builtin" else None
+            )
+    _check_trace_ingest_routes(docs, 30082 if trace_mode == "builtin" else None)
     server = container_env(docs, "StatefulSet", "gpustack-server")
     assert (
         server.get("GPUSTACK_TRACE_QUERY_URL")
@@ -253,6 +258,47 @@ def test_observability_endpoints_reach_server_and_workers(logs, trace_mode):
         hcm = patches[0]["patch"]["value"]["typed_config"]
         assert hcm["internal_address_config"] == {"cidr_ranges": []}
         assert "tracing" not in hcm
+
+
+def _check_trace_ingest_routes(docs, port):
+    expected = [port] if port else []
+    ingress = next(
+        d
+        for d in docs
+        if d["kind"] == "Ingress" and d["metadata"]["name"] == "gpustack"
+    )
+    paths = ingress["spec"]["rules"][0]["http"]["paths"]
+    assert paths[-1]["path"] == "/"
+    assert [
+        p["backend"]["service"]["port"]["number"]
+        for p in paths
+        if p["path"] == "/v2/traces/otlp" and p["pathType"] == "Exact"
+    ] == expected
+    for name in ("gpustack-server", "gpustack-server-cluster-ip"):
+        service = next(
+            d for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == name
+        )
+        assert [
+            p["port"] for p in service["spec"]["ports"] if p["name"] == "trace-http"
+        ] == expected
+
+
+def test_trace_receiver_accepts_null_server_environment():
+    docs = render("--set", "server.environmentConfig=null")
+    _check_trace_ingest_routes(docs, 30082)
+
+
+def test_trace_receiver_override_preserves_an_explicit_worker_server_url():
+    docs = render(
+        "--set",
+        "worker.enabled=true,worker.serverURL=https://control.example",
+        "--set-string",
+        "server.environmentConfig.GPUSTACK_TRACE_INGEST_PORT=31337",
+    )
+    _check_trace_ingest_routes(docs, 31337)
+    worker = container_env(docs, "DaemonSet", "gpustack-worker")
+    assert worker["GPUSTACK_SERVER_URL"] == "https://control.example"
+    assert "GPUSTACK_WORKER_TRACE_INGEST_PORT" not in worker
 
 
 @pytest.mark.parametrize("replicas", [1, 2])

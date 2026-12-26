@@ -103,6 +103,9 @@ trace_storage_services = S6Services(
 usage_ingest_services = S6Services(
     S6Service("usage-ingest", ["usage_ingest_port"]),
 )
+trace_ingest_services = S6Services(
+    S6Service("trace-ingest", ["trace_ingest_port"]),
+)
 gpustack_stop_services = S6Services(
     S6Service("gpustack-stop", [], True, False),
 )
@@ -116,6 +119,7 @@ def all_services() -> List[str]:
         *observability_services.all_services(),
         *log_collection_services.all_services(),
         *trace_storage_services.all_services(),
+        *trace_ingest_services.all_services(),
         *usage_ingest_services.all_services(),
         *gpustack_stop_services.all_services(),
     ]

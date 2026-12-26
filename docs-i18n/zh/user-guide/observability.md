@@ -138,7 +138,9 @@ Tempo 会在定期清理时移除过期的块。保留时间控制块的保留�
 
 要关闭单个部署的引擎和托管 PD Router 的自动追踪，请在该部署的**高级配置 → 环境变量**中设置 `GPUSTACK_DISABLE_ENGINE_TRACING=1`，然后重启实例。网关和 Worker 的追踪继续遵循全局设置。移除变量后，下次启动将恢复自动追踪。
 
-托管引擎使用实例专属凭据访问 Worker 本地追踪代理。使用内置 Tempo 时，Worker 经已认证的 Server API 转发，Server 校验工作负载归属。Tempo 写入要求双向 TLS，客户端凭据仅供平台组件使用。对外推理入口生成新的 trace ID，不继承调用方提供的追踪上下文。
+托管引擎使用实例专属凭据访问 Worker 本地追踪代理。使用内置 Tempo 时，内置网关和 Helm Ingress 会把 `POST /v2/traces/otlp` 转交给独立进程 `trace-ingest`。它查询数据库，校验 Worker 凭证和实例归属，然后将通过校验的追踪数据转发给 Tempo。Higress 自身的追踪数据仍直接发往 Tempo。Tempo 写入要求双向 TLS，客户端凭据仅供平台组件使用。对外推理入口生成新的 trace ID，不继承调用方提供的追踪上下文。
+
+接收进程最多同时处理 16 批上报，最多使用 4 个数据库连接。上报并发已满时返回 HTTP 503。可在内部接收端口（默认 `30082`）单独请求 `GET /healthz`，检查进程是否可用。该检查不代表数据已写入 Tempo，Server API 有独立的健康检查。
 
 如果 Worker 在注册时获得新的 API key，请重启通过该 Worker 本地代理上报 trace 的模型实例，使它们获得新的追踪凭据。普通 Worker 重启沿用同一个 API key 时，现有追踪凭据仍然有效。
 
@@ -175,7 +177,7 @@ Tempo 和 Alloy 镜像使用 `global.hub`，默认值为 `docker.io`。将镜像
 
 Chart 将 Tempo 与 Server Pod 独立部署，默认在 `/var/tempo` 挂载 `emptyDir`。替换 Tempo Pod 时，此卷中的历史 Trace 会丢失。若要在 Pod 替换后保留 Trace，请将 `tracing.tempo.existingClaim` 设为 release 所在命名空间中已有的 PVC。存储卷必须允许 UID 或组 `10001` 写入。若要调整块保留时间，请设置 `tracing.tempo.retention` 并升级 release。 保留时间为空或无效时使用 `168h`。
 
-Worker 和引擎通过已认证的 Server 写入 API 上报。Server 和内置 Higress 使用双向 TLS 写入 Tempo，推理容器不持有 Tempo 客户端凭据。
+同一 release 中的 Worker 默认通过 Server 内部服务的专用端口上报。自定义 Server URL 沿用该地址的路由。直连 API 端口的请求仍由主进程处理。Server 和内置 Higress 使用双向 TLS 写入 Tempo，推理容器不持有 Tempo 客户端凭据。
 
 对于 GitOps 部署，在 Server release 所在命名空间创建 Secret，并将名称设为 `tracing.tempo.queryTLSSecretName`。Secret 应包含 `ca.crt`、`server.crt`、`server.key`、`client.crt` 和 `client.key`。服务端证书必须覆盖 `<release>-tempo.<namespace>.svc.<cluster-domain>`。更新服务端和客户端证书时使用同一个 CA。创建新 Secret 并更新 Helm values 中的名称，使 Tempo 和 Server Pod 使用新证书完成更新。 还需包含 `tls.crt` 和 `tls.key`，内容分别与 `client.crt` 和 `client.key` 相同，供 Higress 通过 SDS 获取。升级后重启现有模型实例，以配置实例专属追踪凭据。
 
