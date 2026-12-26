@@ -128,11 +128,12 @@ def test_ascii_dashboard_digits_can_exceed_the_runtime_integer_limit():
         _dashboard_query_target({'dp_rank': '9' * (limit + 1)})
 
 
-def _dashboard():
+def _dashboard(filename='gpustack-model.json'):
     return json.loads(
         (
             Path(__file__).parents[2]
-            / 'docker-compose/grafana/grafana_dashboards/gpustack-model.json'
+            / 'docker-compose/grafana/grafana_dashboards'
+            / filename
         ).read_text()
     )
 
@@ -147,6 +148,103 @@ def _interpolate_dashboard_expression(expression, values):
         .replace('$__rate_interval', '2m')
         .replace('$__range', '5m')
     )
+
+
+def _check_instance_panels(tmp_path, inputs, checks):
+    import os
+    import shutil
+    import subprocess
+    import yaml
+
+    promtool = os.environ.get('PROMTOOL') or shutil.which('promtool')
+    if not promtool:
+        pytest.skip('Set PROMTOOL to validate dashboard queries with Prometheus')
+    path = tmp_path / 'instance-counts.yml'
+    test = dict(interval='1m', input_series=inputs, promql_expr_test=checks)
+    path.write_text(yaml.safe_dump(dict(tests=[test])))
+    result = subprocess.run(
+        [promtool, 'test', 'rules', str(path)], capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_instance_panels_count_each_model_once_across_server_replicas(tmp_path):
+    dashboard = _dashboard()
+    values = {v['name']: v['current']['value'] for v in dashboard['templating']['list']}
+    panels = {p['id']: p for p in dashboard['panels']}
+    inputs = []
+    # The plain deployment is scaling down. Its extra instance cannot
+    # cover a missing decoder in another deployment.
+    for mid, name, counts in [(10, 'pd', (3, 3, 1)), (11, 'plain', (1, 2, 0))]:
+        for server in ('s1', 's2'):
+            labels = (
+                f'cluster_id="1",cluster_name="c",model_id="{mid}",'
+                f'model_name="{name}",instance="{server}"'
+            )
+            for kind, value in zip(('desired', 'running', 'unready'), counts):
+                inputs.append(
+                    dict(
+                        series=f'gpustack:model_{kind}_instances{{{labels}}}',
+                        values=str(value),
+                    )
+                )
+
+    checks = []
+    for scope, expected in [
+        ({}, (4, 5, 1)),
+        ({'model_name': 'plain'}, (1, 2, 0)),
+        ({'scope_bound': '1', 'scope_model_id': '"10"'}, (3, 3, 1)),
+        ({'selected_model_id': '99'}, (None, None, None)),
+    ]:
+        for pid, value in zip((32, 33, 35), expected):
+            expr = panels[pid]['targets'][0]['expr']
+            checks.append(
+                dict(
+                    expr=_interpolate_dashboard_expression(expr, {**values, **scope}),
+                    eval_time='0m',
+                    exp_samples=(
+                        [] if value is None else [dict(labels='{}', value=value)]
+                    ),
+                )
+            )
+    _check_instance_panels(tmp_path, inputs, checks)
+
+
+@pytest.mark.parametrize("decode_ready", [(0, 0), (1, 0)])
+def test_pd_instance_panels_deduplicate_and_keep_role_shortfalls(
+    tmp_path, decode_ready
+):
+    dashboard = _dashboard('gpustack-pd.json')
+    panels = {p['id']: p for p in dashboard['panels']}
+    inputs = []
+    # A newer ready snapshot must not mask the other server's shortfall.
+    for server, decoder in zip(('s1', 's2'), decode_ready):
+        for role, ready in [('prefill', 2), ('decode', decoder)]:
+            labels = (
+                f'cluster_id="1",cluster_name="c",model_id="10",model_name="pd",'
+                f'role="{role}",instance="{server}"'
+            )
+            for kind, value in [('desired', 1), ('ready', ready)]:
+                inputs.append(
+                    dict(
+                        series=f'gpustack:model_role_{kind}_instances{{{labels}}}',
+                        values=str(value),
+                    )
+                )
+    checks = []
+    for pid, prefill, decode in [(38, 2, max(decode_ready)), (39, 0, 1)]:
+        expr = panels[pid]['targets'][0]['expr']
+        checks.append(
+            dict(
+                expr=expr.replace('$cluster_name', 'c').replace('$model_name', 'pd'),
+                eval_time='0m',
+                exp_samples=[
+                    dict(labels='{role="prefill"}', value=prefill),
+                    dict(labels='{role="decode"}', value=decode),
+                ],
+            )
+        )
+    _check_instance_panels(tmp_path, inputs, checks)
 
 
 @pytest.mark.parametrize(
@@ -447,7 +545,7 @@ def test_model_dashboard_selection_filters_real_prometheus_queries(
                 worker_id='1',
             )
 
-        def series(metric, extra=None):
+        def series(metric, extra=None, labels=labels):
             return (
                 metric
                 + '{'
@@ -694,10 +792,10 @@ def _render_dashboard_legend(panel, target, labels, prefix=''):
             pattern = '^' + pattern + '$'
         name = re.sub(
             pattern,
-            lambda match: re.sub(
+            lambda match, rename=options['renamePattern']: re.sub(
                 r'\$(\d+)',
                 lambda group: match[int(group[1])] or '',
-                options['renamePattern'],
+                rename,
             ),
             name,
             count=0 if global_ else 1,

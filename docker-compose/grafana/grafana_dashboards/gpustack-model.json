@@ -118,7 +118,7 @@
       ],
       "title": "Desired Instances",
       "type": "stat",
-      "description": "Model context: deployment metadata and desired/ready instances, independent of the selected runtime rank or source."
+      "description": "Model context: target instance count across all roles, including routers. Stopped deployments have a target of zero."
     },
     {
       "datasource": {
@@ -196,7 +196,7 @@
       ],
       "title": "Running Instances",
       "type": "stat",
-      "description": "Model context: deployment metadata and desired/ready instances, independent of the selected runtime rank or source."
+      "description": "Model context: all running instances, including routers and instances draining existing requests."
     },
     {
       "datasource": {
@@ -280,7 +280,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "((sum(max by(cluster_id, cluster_name, model_id, model_name) (gpustack:model_desired_instances{cluster_id=~${scope_cluster_id:raw}, cluster_id=~\"${selected_cluster_id:regex}\", model_id=~\"${selected_model_id:regex}\", model_id=~${scope_model_id:raw}})) - sum(max by(cluster_id, cluster_name, model_id, model_name) (gpustack:model_running_instances{cluster_id=~${scope_cluster_id:raw}, cluster_id=~\"${selected_cluster_id:regex}\", model_id=~\"${selected_model_id:regex}\", model_id=~${scope_model_id:raw}})) and on() (vector(${scope_bound:raw}) == 1)) or (sum(max by(cluster_id, cluster_name, model_id, model_name) (gpustack:model_desired_instances{cluster_id=~${scope_cluster_id:raw}, cluster_id=~\"${selected_cluster_id:regex}\", model_id=~\"${selected_model_id:regex}\", model_id=~${scope_model_id:raw}, cluster_name=~`${cluster_name:raw}`, model_name=~`${model_name:raw}`})) - sum(max by(cluster_id, cluster_name, model_id, model_name) (gpustack:model_running_instances{cluster_id=~${scope_cluster_id:raw}, cluster_id=~\"${selected_cluster_id:regex}\", model_id=~\"${selected_model_id:regex}\", model_id=~${scope_model_id:raw}, cluster_name=~`${cluster_name:raw}`, model_name=~`${model_name:raw}`})) and on() (vector(${scope_bound:raw}) == 0)))",
+          "expr": "((sum(max by(cluster_id, cluster_name, model_id, model_name) (gpustack:model_unready_instances{cluster_id=~${scope_cluster_id:raw}, cluster_id=~\"${selected_cluster_id:regex}\", model_id=~\"${selected_model_id:regex}\", model_id=~${scope_model_id:raw}})) and on() (vector(${scope_bound:raw}) == 1)) or (sum(max by(cluster_id, cluster_name, model_id, model_name) (gpustack:model_unready_instances{cluster_id=~${scope_cluster_id:raw}, cluster_id=~\"${selected_cluster_id:regex}\", model_id=~\"${selected_model_id:regex}\", model_id=~${scope_model_id:raw}, cluster_name=~`${cluster_name:raw}`, model_name=~`${model_name:raw}`})) and on() (vector(${scope_bound:raw}) == 0)))",
           "instant": true,
           "legendFormat": "__auto",
           "range": false,
@@ -289,7 +289,7 @@
       ],
       "title": "Unready Instances",
       "type": "stat",
-      "description": "Model context: deployment metadata and desired/ready instances, independent of the selected runtime rank or source."
+      "description": "Model context: additional ready instances needed to meet each deployment’s target. For deployments with roles, each role must meet its own target."
     },
     {
       "datasource": {
@@ -5902,5 +5902,5 @@
   "timezone": "",
   "title": "GPUStack Model",
   "uid": "gpustack-model",
-  "version": 3
+  "version": 4
 }
