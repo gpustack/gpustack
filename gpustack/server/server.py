@@ -94,6 +94,7 @@ from gpustack.schemas.catalog_source import normalize_catalog_yaml
 from gpustack.server.catalog import read_builtin_catalog_text
 from gpustack.server.db import async_session
 from gpustack.server.gateway_auth_reconciler import GatewayAuthReconciler
+from gpustack.server.gateway_pod_monitor import GatewayPodMonitor
 from gpustack.server.video_model_categories import VideoCategoryReconciler
 from gpustack.server.lora_model_routes import (
     cleanup_orphan_lora_routes,
@@ -577,6 +578,7 @@ class Server:
             # Publishes the key tables the gateway authenticates against. Runs
             # regardless of proxy mode, but no-ops when the gateway is disabled.
             GatewayAuthReconciler(self._config),
+            GatewayPodMonitor(self._config),
             CacheServiceController(self._config),
             VideoCategoryReconciler(),
         ]
