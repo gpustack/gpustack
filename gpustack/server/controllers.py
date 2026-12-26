@@ -6398,6 +6398,60 @@ async def calculate_model_destinations(
     )
 
 
+def _extract_status_proxy_ready(status_value: Any) -> Optional[bool]:
+    if isinstance(status_value, (list, tuple)):
+        status_value = status_value[0] if status_value else None
+    if status_value is None:
+        return None
+    if isinstance(status_value, dict):
+        return status_value.get("proxy_ready")
+    return getattr(status_value, "proxy_ready", None)
+
+
+def _worker_proxy_ready_change(
+    changed_fields: Dict[str, Any],
+) -> Optional[Tuple[Optional[bool], Optional[bool]]]:
+    status_changed = changed_fields.get("status")
+    if (
+        not status_changed
+        or not isinstance(status_changed, (list, tuple))
+        or len(status_changed) != 2
+    ):
+        return None
+    old_ready = _extract_status_proxy_ready(status_changed[0])
+    new_ready = _extract_status_proxy_ready(status_changed[1])
+    if (old_ready is not False) == (new_ready is not False):
+        return None
+    return (old_ready, new_ready)
+
+
+def _build_worker_route_changed_fields(
+    worker: Worker,
+    *,
+    event_type: EventType,
+    maintenance_path: bool,
+    address_changes: Dict[str, Any],
+    proxy_address_changed: Optional[Tuple[Any, Any]],
+    proxy_ready_changed: Optional[Tuple[Optional[bool], Optional[bool]]],
+    proxy_mode_changed: Optional[Tuple[Any, Any]],
+) -> Dict[str, Any]:
+    worker_changed_fields: Dict[str, Any] = {}
+    if maintenance_path:
+        worker_changed_fields["worker_inference_path"] = (
+            None,
+            maintenance_inference_path_unavailable(worker),
+        )
+    if address_changes or event_type == EventType.DELETED:
+        worker_changed_fields["worker_address"] = (None, address_changes)
+    if proxy_address_changed is not None:
+        worker_changed_fields["worker_proxy_address"] = proxy_address_changed
+    if proxy_ready_changed is not None:
+        worker_changed_fields["worker_proxy_ready"] = proxy_ready_changed
+    if proxy_mode_changed is not None:
+        worker_changed_fields["worker_proxy_mode"] = proxy_mode_changed
+    return worker_changed_fields
+
+
 class WorkerController:
     def __init__(self, cfg: Config):
         self._provisioning = WorkerProvisioningController(cfg)
@@ -6805,6 +6859,7 @@ class WorkerController:
         proxy_address_changed: Optional[Tuple[Any, Any]] = (changed_fields or {}).get(
             "proxy_address", None
         )
+        proxy_ready_changed = _worker_proxy_ready_change(changed_fields or {})
         address_changes = {
             field: changed_fields[field]
             for field in ("ip", "advertise_address", "port")
@@ -6817,6 +6872,7 @@ class WorkerController:
             or state_changed is not None
             or "unreachable" in (changed_fields or {})
             or proxy_address_changed is not None
+            or proxy_ready_changed is not None
             or proxy_mode_changed is not None
             or bool(address_changes)
             or event.type == EventType.DELETED
@@ -6907,20 +6963,15 @@ class WorkerController:
                 # address, and a tunnel that recovers after
                 # ``ready_replicas`` has already settled has no other
                 # trigger left.
-                worker_changed_fields = {}
-                if maintenance_path:
-                    worker_changed_fields["worker_inference_path"] = (
-                        None,
-                        maintenance_inference_path_unavailable(worker),
-                    )
-                if address_changes or event.type == EventType.DELETED:
-                    worker_changed_fields["worker_address"] = (None, address_changes)
-                if proxy_address_changed is not None:
-                    worker_changed_fields["worker_proxy_address"] = (
-                        proxy_address_changed
-                    )
-                if proxy_mode_changed is not None:
-                    worker_changed_fields["worker_proxy_mode"] = proxy_mode_changed
+                worker_changed_fields = _build_worker_route_changed_fields(
+                    worker,
+                    event_type=event.type,
+                    maintenance_path=maintenance_path,
+                    address_changes=address_changes,
+                    proxy_address_changed=proxy_address_changed,
+                    proxy_ready_changed=proxy_ready_changed,
+                    proxy_mode_changed=proxy_mode_changed,
+                )
                 for model in models:
                     copied_model = Model(**model.model_dump())
                     await event_bus.publish(
@@ -8597,6 +8648,7 @@ async def notify_model_route_target(session: AsyncSession, model: Model, event: 
             "replicas",
             "native_anthropic_api",
             "worker_proxy_address",
+            "worker_proxy_ready",
             "worker_proxy_mode",
             "worker_address",
             "worker_inference_path",

@@ -1,8 +1,9 @@
 import asyncio
 from collections import defaultdict
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
+import inspect
 import logging
-from threading import Lock
+from threading import Lock, Thread
 import time
 from types import SimpleNamespace
 from typing import Any, Dict, Optional, Tuple
@@ -90,6 +91,7 @@ _TUNNEL_CIDRS_UPDATE_TIMEOUT_SECONDS = 30
 
 class Worker:
     _trace_proxy_stopping = False
+    _api_ready: bool = False
     _default_config: PredefinedConfigNoDefaults
     _clientset: ClientSet
     _register_clientset: ClientSet
@@ -139,6 +141,9 @@ class Worker:
     def cluster_id(self) -> Optional[int]:
         return self._cluster_id
 
+    def is_api_ready(self) -> bool:
+        return self._api_ready
+
     def __init__(self, cfg: Config):
         self._config = cfg
         self._is_embedded = cfg.server_role() == Config.ServerRole.BOTH
@@ -146,6 +151,7 @@ class Worker:
         self._address = "0.0.0.0"
         self._exporter_enabled = not cfg.disable_worker_metrics
         self._async_tasks = []
+        self._api_ready = False
         self._worker_ip, self._worker_ifname = self._detect_worker_ip_and_ifname()
 
         self._runtime_metrics_cache = defaultdict()
@@ -156,6 +162,7 @@ class Worker:
             worker_ifname_getter=self.worker_ifname,
             worker_id_getter=self.worker_id,
             worker_uuid_getter=self.worker_uuid,
+            proxy_ready_getter=self.is_api_ready,
         )
 
         self._worker_identity_lock = Lock()
@@ -323,6 +330,27 @@ class Worker:
     def _create_async_task(self, coro):
         self._async_tasks.append(asyncio.create_task(coro))
 
+    def _refresh_default_registry_cache(self) -> None:
+        try:
+            registration.determine_default_registry(
+                self._config.system_default_container_registry
+            )
+        except Exception as e:
+            logger.warning(f"Failed to determine default container registry: {e}")
+
+    def _on_api_server_started(self) -> None:
+        if self._api_ready:
+            return
+        self._api_ready = True
+        worker_manager = getattr(self, "_worker_manager", None)
+        sync_status = getattr(worker_manager, "sync_worker_status", None)
+        if callable(sync_status):
+            Thread(
+                target=sync_status,
+                name="worker-api-ready-status-sync",
+                daemon=True,
+            ).start()
+
     def start(self):
         setup_logging(self._config.debug)
 
@@ -425,10 +453,13 @@ class Worker:
 
             # Start InferenceBackend listener to cache backend data
             self._create_async_task(inference_backend_manager.start_listener())
-            # Trigger cache refresh
-            registration.determine_default_registry(
-                self._config.system_default_container_registry
-            )
+            # Warm the default registry cache off the event loop so slow or unreachable
+            # registries cannot delay worker API and watch startup.
+            Thread(
+                target=self._refresh_default_registry_cache,
+                name="default-registry-cache-refresh",
+                daemon=True,
+            ).start()
 
             self._serve_manager._inference_backend_manager = inference_backend_manager
             run_periodically_in_thread(
@@ -633,8 +664,20 @@ class Worker:
         else:
             logger.info(worker_api_message)
         server = create_managed_uvicorn_server(config)
+        original_startup = getattr(server, "startup", None)
+        if inspect.iscoroutinefunction(original_startup):
 
-        await server.serve()
+            async def _startup_and_signal(sockets=None) -> None:
+                await original_startup(sockets=sockets)
+                if server.started:
+                    self._on_api_server_started()
+
+            server.startup = _startup_and_signal
+
+        try:
+            await server.serve()
+        finally:
+            self._api_ready = False
 
     def _detect_worker_ip_and_ifname(self) -> Tuple[Optional[str], Optional[str]]:
         """

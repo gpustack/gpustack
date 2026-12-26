@@ -42,6 +42,8 @@ from gpustack.server.db import async_session
 from gpustack.server.worker_status_buffer import (
     heartbeat_flush_buffer,
     heartbeat_flush_buffer_lock,
+    pending_proxy_ready_workers,
+    request_worker_status_flush,
     worker_status_flush_buffer,
     worker_status_flush_buffer_lock,
 )
@@ -1143,6 +1145,15 @@ async def create_worker(user: CurrentUserDep, worker_in: WorkerCreate):
                     all_workers=all_workers,
                     cluster=cluster,
                 )
+                # Discard any buffered status from before this registration so
+                # a delayed flush cannot overwrite fresh startup fields (such as
+                # status.proxy_ready=False).
+                async with worker_status_flush_buffer_lock:
+                    worker_status_flush_buffer.pop(worker.id, None)
+                    if worker.status is not None and worker.status.proxy_ready is False:
+                        pending_proxy_ready_workers.add(worker.id)
+                    else:
+                        pending_proxy_ready_workers.discard(worker.id)
                 worker_dump = worker.model_dump()
                 _strip_topology_from_status_dict(worker_dump.get("status"))
                 worker_dump["token"] = worker.token
@@ -1276,9 +1287,26 @@ async def create_worker_status(
     }
     input_dict["heartbeat_time"] = heartbeat_time
 
+    existing_status = getattr(user.worker, "status", None)
+    old_proxy_ready = (
+        existing_status.proxy_ready if existing_status is not None else None
+    )
+    new_proxy_ready = input.status.proxy_ready if input.status is not None else None
+    proxy_ready_changed = False
+
     # Add worker status to buffer for batch update
     async with worker_status_flush_buffer_lock:
         worker_status_flush_buffer[user.worker.id] = input_dict
+        was_pending = user.worker.id in pending_proxy_ready_workers
+        if new_proxy_ready is False:
+            pending_proxy_ready_workers.add(user.worker.id)
+            proxy_ready_changed = (not was_pending) and (old_proxy_ready is not False)
+        else:
+            pending_proxy_ready_workers.discard(user.worker.id)
+            proxy_ready_changed = was_pending or (old_proxy_ready is False)
+
+    if proxy_ready_changed:
+        request_worker_status_flush()
 
     if include_identity:
         worker = await WorkerService().get_by_id(user.worker.id)
