@@ -68,6 +68,7 @@ from gpustack.utils.process import (
     terminate_process,
     add_signal_handlers,
 )
+from gpustack.worker import eviction
 from gpustack.worker.backends.base import PD_CONFIGURATION_CHANGED_MESSAGE
 from gpustack.worker.backends.ascend_mindie import AscendMindIEServer
 from gpustack.worker.backends.sglang import (
@@ -122,6 +123,7 @@ from gpustack.worker.port_reservations import (
 )
 
 from gpustack.schemas.models import (
+    EVICTION_REFUSED,
     BackendEnum,
     SGLANG_NATIVE_ROUTER_VERSION,
     Model,
@@ -663,6 +665,8 @@ class ServeManager(SleepManager, ContainerLogPersister):
         self._log_persistence = {}
         # None records local cleanup completed before an automatic stop ACK.
         self._legacy_stop_names: Dict[Tuple[int, str], Optional[Set[str]]] = {}
+        self._stop_epochs: Dict[int, int] = {}
+        self._evictor = eviction.WorkloadEvictor()
         self._log_persistence_lock = threading.Lock()
         self._error_model_instances = {}
         self._pending_model_instance_errors: Dict[int, dict] = {}
@@ -1886,6 +1890,80 @@ class ServeManager(SleepManager, ContainerLogPersister):
             self._managed_launches.pop(key, None)
             connection.close()
 
+    def _end_workload(self, mi: ModelInstance, name: str) -> None:
+        """Stop one runtime workload of an instance.
+
+        In a Kubernetes cluster, a replica whose drain the leader ended leaves only
+        as the cluster's disruption budgets allow. A teardown that somebody asked
+        for does not wait for them. Neither does one that serves nobody as it
+        sleeps for its pool or has failed to: others may need its room.
+
+        Raises:
+            EvictionRefused: The cluster keeps the workload for now.
+        """
+        if eviction.applies():
+            try:
+                current = self._clientset.model_instances.get(id=mi.id, use_cache=False)
+            except NotFoundException:
+                current = None
+            servers = current.distributed_servers if current is not None else None
+            if (
+                servers is not None
+                and servers.stop_epoch is not None
+                and not _serves_nobody(current)
+            ):
+                try:
+                    self._evictor.evict(name)
+                except eviction.EvictionRefused as exc:
+                    self._report_stop_obstacle(current, EVICTION_REFUSED, str(exc))
+                    raise
+        # An evicted Pod is leaving already; this removes what belongs to it.
+        delete_workload(name)
+
+    def _report_stop_obstacle(self, mi: ModelInstance, kind: str, reason: str) -> None:
+        """Tell the Server why a replica that was ordered to stop is not gone."""
+        message = f"{kind}: {reason}"
+        if mi.state_message == message:
+            return
+        guard = model_instance_legacy_stop(mi)
+        try:
+            if guard is not None:
+                self._clientset.model_instances.confirm_stop(
+                    id=mi.id,
+                    report=ModelInstanceStopReport(
+                        token=guard.token,
+                        restart_count=guard.restart_count,
+                        refused=message,
+                    ),
+                )
+            else:
+                self._update_model_instance(mi.id, state_message=message)
+        except Exception as exc:
+            logger.warning("Cannot report why instance %s stays: %s", mi.id, exc)
+
+    def _is_superseded_stop(self, mi: ModelInstance) -> bool:
+        """Whether the replica was given a later order than this one.
+
+        Epochs are compared per replica: an order stands after a change of leader
+        until the replica is gone, and the next leader does not repeat it.
+        """
+        servers = mi.distributed_servers
+        epoch = servers.stop_epoch if servers is not None else None
+        if epoch is None:
+            return False
+        with self._model_instance_start_lock:
+            latest = max(self._stop_epochs.get(mi.id, epoch), epoch)
+            self._stop_epochs[mi.id] = latest
+        if epoch == latest:
+            return False
+        logger.warning(
+            "Ignoring an order of epoch %s to stop instance %s: epoch %s is known",
+            epoch,
+            mi.id,
+            latest,
+        )
+        return True
+
     def _delete_managed_workloads(self, mi: ModelInstance) -> bool:
         self._clear_rank_health(mi.id)
         connection = self._managed_launches.pop((mi.id, mi.restart_count or 0), None)
@@ -1900,7 +1978,7 @@ class ServeManager(SleepManager, ContainerLogPersister):
         for name, matches in observed.items():
             if matches:
                 try:
-                    delete_workload(name)
+                    self._end_workload(mi, name)
                 except Exception as exc:
                     logger.warning(
                         "Managed workload %s deletion is pending: %s", name, exc
@@ -2198,7 +2276,11 @@ class ServeManager(SleepManager, ContainerLogPersister):
             if owner is not None and owner != str(mi.id):
                 return False
             if current is not None:
-                delete_workload(name)
+                try:
+                    self._end_workload(mi, name)
+                except eviction.EvictionRefused as exc:
+                    logger.warning("Workload %s stays for now: %s", name, exc)
+                    return False
             if get_workload(name) is not None:
                 return False
         observed = list_workloads()
@@ -2600,6 +2682,8 @@ class ServeManager(SleepManager, ContainerLogPersister):
                 f"no longer assigned to this worker"
             )
             self._stop_container_log_persistence(stale_id)
+        for stale_id in set(self._stop_epochs) - assigned_instance_ids:
+            self._stop_epochs.pop(stale_id, None)
 
         # Reuse a fresh worker snapshot only within this sync pass.
         recovery_worker = None
@@ -6224,6 +6308,9 @@ class ServeManager(SleepManager, ContainerLogPersister):
                 log viewer can still show the previous run.
         """
 
+        # A deleted instance is torn down whoever ordered what before.
+        if not delete_logs and self._is_superseded_stop(mi):
+            return False
         if get_model_instance_workloads(mi) is not None:
             key = (mi.id, mi.restart_count or 0)
             with self._model_instance_start_lock:

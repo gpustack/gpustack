@@ -102,6 +102,7 @@ from gpustack.server.lora_model_routes import (
 from gpustack.utils.lora_model_source import normalized_lora_list
 from gpustack.utils.file import write_credential_file
 from gpustack.server.init_db import init_db, get_query_count
+from gpustack.scheduler.policy import SchedulingPolicy
 from gpustack.scheduler.scheduler import Scheduler
 from gpustack.server.system_load import SystemLoadCollector
 from gpustack.server.sources.probe import SourceRefresher
@@ -154,6 +155,7 @@ from gpustack.envs import (
     GATEWAY_PORT_CHECK_RETRY_COUNT,
     DEFAULT_CLUSTER_KUBERNETES,
 )
+from gpustack.server import leadership
 from gpustack.server.coordinator import LocalCoordinator
 from gpustack.server.coordinator.cache import preload_cache
 from gpustack.server.coordinator.models import (
@@ -586,10 +588,33 @@ class Server:
 
     def _start_scheduler(self):
         """Start the scheduler and return the task."""
-        scheduler = Scheduler(self._config)
+        scheduler = Scheduler(self._config, policy=self._scheduling_policy())
         task = self._create_supervised_task("Scheduler", scheduler.start)
         logger.debug("Scheduler started.")
         return task
+
+    def _scheduling_policy(self) -> Optional[SchedulingPolicy]:
+        """The policy a plugin offers, if any.
+
+        A plugin that fails to build one ends the process like a failing leader
+        task: scheduling without it would hand out what it withholds.
+        """
+        for name, ctx in getattr(self._app.state, "plugin_contexts", {}).items():
+            if ctx.plugin_cls is None or plugin_needs_instantiation(ctx.plugin_cls):
+                continue
+            try:
+                policy = ctx.plugin_cls.scheduling_policy(ctx)
+            except Exception:
+                logger.critical(
+                    "Failed to build the scheduling policy of plugin %s, exiting "
+                    "for restart",
+                    name,
+                    exc_info=True,
+                )
+                os._exit(1)
+            if policy is not None:
+                return policy
+        return None
 
     def _start_controllers(self):
         """Start all controllers and return the list of tasks."""
@@ -1777,6 +1802,9 @@ class Server:
         bus.set_coordinator(coordinator)
         await bus.event_bus.start()
         cache_module.set_coordinator(coordinator)
+
+        # Orders of the leader carry the term they were given in
+        leadership.set_coordinator(coordinator)
 
         await self._prepare_jwt_secret_key()
 

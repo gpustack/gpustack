@@ -125,7 +125,7 @@ class _FakeCoordinator:
 def _stub_coordinator_plumbing(monkeypatch):
     """Neutralize the post-coordinator wiring ``_init_coordinator`` does.
 
-    The bus, the cache coordinator and the JWT-secret check all reach
+    The bus, the cache, the leader's term and the JWT-secret check all reach
     real subsystems; the paths under test stop at the plugin contract.
     """
 
@@ -136,6 +136,9 @@ def _stub_coordinator_plumbing(monkeypatch):
     monkeypatch.setattr("gpustack.server.bus.event_bus", SimpleNamespace(start=_noop))
     monkeypatch.setattr(
         "gpustack.server.cache.set_coordinator", lambda coordinator: None
+    )
+    monkeypatch.setattr(
+        "gpustack.server.leadership.set_coordinator", lambda coordinator: None
     )
     monkeypatch.setattr(Server, "_prepare_jwt_secret_key", _noop)
     local = _FakeCoordinator("local")

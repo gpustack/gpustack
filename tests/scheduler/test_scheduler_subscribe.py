@@ -57,6 +57,33 @@ def test_a_new_scheduler_places_what_its_predecessor_left_analyzing():
 
 
 @pytest.mark.asyncio
+async def test_the_takeover_scan_evaluates_what_its_predecessor_left_analyzing():
+    """The evaluation re-reads the replica before placing it, and that check
+    has to accept the same replica the takeover scan picked."""
+    scheduler = Scheduler(SimpleNamespace(cache_dir=None), check_interval=180)
+    instance = new_model_instance(7, 'left', 1, state='analyzing')
+    instance.worker_id = None
+    instance.created_at = datetime.now(timezone.utc) - timedelta(seconds=40)
+    instance.updated_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+
+    @asynccontextmanager
+    async def session():
+        yield SimpleNamespace()
+
+    with (
+        patch("gpustack.scheduler.scheduler.async_session", session),
+        patch.object(ModelInstance, "all", AsyncMock(return_value=[instance])),
+        patch.object(ModelInstance, "one_by_id", AsyncMock(return_value=instance)),
+        patch(
+            "gpustack.scheduler.scheduler.Model.one_by_id", AsyncMock(return_value=None)
+        ) as read_model,
+    ):
+        await scheduler._enqueue_pending_instances(taking_over=True)
+
+    read_model.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_the_startup_scan_is_a_takeover():
     scheduler = Scheduler(SimpleNamespace(cache_dir=None), check_interval=180)
     forever = asyncio.Event()

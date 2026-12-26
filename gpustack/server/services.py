@@ -1715,6 +1715,7 @@ class ModelInstanceService:
             servers.group_recovery = None
             servers.recovery_backend = None
             servers.legacy_stop = None
+            servers.stop_epoch = None
             servers.maintenance_pending_worker_ids = []
             fields['model_config_snapshot'] = None
             candidate.model_config_snapshot = None
@@ -2333,6 +2334,7 @@ class ModelInstanceService:
         if workloads is None:
             servers.workloads = None
             servers.legacy_stop = None
+            servers.stop_epoch = None
             for worker in servers.subordinate_workers or []:
                 worker.state = ModelInstanceStateEnum.PENDING
                 worker.state_message = None
@@ -2670,7 +2672,17 @@ class ModelInstanceService:
             ):
                 servers = instance.distributed_servers.model_copy(deep=True)
                 servers.stop_requested = True
+                servers.stop_epoch = None
                 source["distributed_servers"] = servers
+            elif (
+                "distributed_servers" not in source
+                and instance.distributed_servers is not None
+                and instance.distributed_servers.stop_epoch is not None
+            ):
+                # As above: a teardown does not wait for what a drain waits for.
+                source["distributed_servers"] = instance.distributed_servers.model_copy(
+                    update={"stop_epoch": None}
+                )
             if instance.draining_since is None:
                 source["draining_since"] = now
             if source:

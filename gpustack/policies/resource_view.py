@@ -2,7 +2,7 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
 from gpustack.policies.base import Allocated, Allocatable
 from gpustack.schemas.models import ModelInstance, RoleNameEnum
@@ -210,6 +210,21 @@ class ResourceView:
     def with_model_instances(self, instances: List[ModelInstance]) -> "ResourceView":
         """Replace model bindings, including any simulated assignments."""
         return ResourceView(instances, self._reservations)
+
+    def with_reservations(self, extra: Mapping[int, Allocated]) -> "ResourceView":
+        """Count further reservations as occupied, on top of the present ones."""
+        combined = dict(self._reservations)
+        for worker_id, claim in extra.items():
+            present = combined.get(worker_id, Allocated(ram=0, vram={}))
+            vram = dict(present.vram)
+            for index, amount in claim.vram.items():
+                vram[index] = vram.get(index, 0) + amount
+            combined[worker_id] = Allocated(
+                ram=present.ram + claim.ram,
+                vram=vram,
+                cpu_millicores=present.cpu_millicores + claim.cpu_millicores,
+            )
+        return ResourceView(self._model_instances, combined)
 
     def persisted(self) -> "ResourceView":
         """Leave out members that a group solve has placed but not saved."""

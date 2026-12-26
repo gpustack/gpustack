@@ -2465,6 +2465,31 @@ async def test_guarded_legacy_stop_report_is_narrow_and_fenced(report_api, failu
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    'told, message, noted',
+    [
+        (True, 'Eviction refused: budget web', True),
+        (True, 'GPU memory not released: GPU 0', True),
+        (True, 'anything else', False),
+        (False, 'Eviction refused: budget web', False),
+    ],
+)
+async def test_a_leaving_managed_replica_only_takes_the_message_of_a_refusal(
+    report_api, told, message, noted
+):
+    api = report_api
+    assert (await put(api)).status_code == 200
+    api.instance.draining_since = datetime.now(timezone.utc)
+    api.instance.distributed_servers.stop_requested = told
+    api.instance.state_message = 'before'
+    response = await put(
+        api, api.instance.distributed_servers.workloads, state_message=message
+    )
+    assert response.status_code == 200, response.text
+    assert api.instance.state_message == (message if noted else 'before')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     'change', ['omit_guard', 'token', 'owner', 'epoch', 'draining', 'name', 'ports']
 )
 async def test_legacy_snapshot_cannot_erase_a_stop_barrier(report_api, change):

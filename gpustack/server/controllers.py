@@ -268,6 +268,7 @@ from gpustack.server.pd.runtime import (
     pd_execution_model_from_revision,
     pd_state_after_reconcile,
 )
+from gpustack.server.scaling_intent import displaced_replicas
 from gpustack.server.services import (
     CacheServiceInstanceService,
     ModelFileService,
@@ -2178,10 +2179,21 @@ class CacheServiceController:
 
 
 def _replica_sync_intent(model: Model) -> dict:
-    return model.model_dump(
+    intent = model.model_dump(
         include=(set(ModelBase.model_fields) - {'ready_replicas'})
         | {'deleted_at', 'restarting_since', 'pd_revision_state'}
     )
+    # A replica that makes room while a pass is under way must not be replaced
+    # by that pass.
+    intent['displaced'] = [
+        _displaced(model, role)
+        for role in [None, *(role.name for role in model.roles or [])]
+    ]
+    return intent
+
+
+def _displaced(model: Model, role: Optional[str] = None) -> int:
+    return displaced_replicas(model.autoscaling_policy, model.scaling_status, role)
 
 
 def _is_expired(obj: Any) -> bool:

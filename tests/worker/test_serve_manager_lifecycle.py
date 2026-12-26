@@ -2337,6 +2337,28 @@ def test_legacy_failed_member_reports_without_restarting_locally(manager, state)
     assert mi.restart_count == 7
 
 
+def test_an_order_from_an_earlier_epoch_is_refused(managed):
+    """Epochs count per replica: the order that stands may be an old leader's."""
+    state = managed
+    instance = _running_managed(state)
+    state.delete.side_effect = lambda name: None
+
+    def order(epoch):
+        told = instance.model_copy(deep=True)
+        told.distributed_servers.stop_epoch = epoch
+        before = state.delete.call_count
+        state.serve._stop_model_instance(told)
+        return state.delete.call_count > before
+
+    assert order(4)
+    assert not order(3)
+    assert order(4)
+    assert order(6)
+    assert not order(4)
+    # A teardown that somebody asked for carries none.
+    assert order(None)
+
+
 @pytest.mark.parametrize('newer_local', [False, True])
 def test_late_legacy_stop_cannot_delete_or_forget_a_new_round(managed, newer_local):
     from gpustack.schemas.models import ModelInstanceLegacyStop
