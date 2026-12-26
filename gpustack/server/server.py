@@ -143,6 +143,7 @@ from gpustack.gateway.utils import (
     cleanup_ai_proxy_config,
     cleanup_generic_proxy_router,
     cleanup_mcpbridge_registry,
+    keep_upstream_names_tidy,
     resolve_instance_address_from_model_header,
 )
 from gpustack.gateway import get_async_k8s_config
@@ -300,6 +301,7 @@ class Server:
         self._coordinator = None
         self._leader_election_task = None
         self._leader_ai_proxy_cleanup_task = None
+        self._leader_upstream_names_task = None
         self._benchmark_monitoring_archiver_task = None
         self._gateway_metrics_stop: Optional[asyncio.Event] = None
         self._gateway_metrics_flusher_task: Optional[asyncio.Task] = None
@@ -1888,6 +1890,11 @@ class Server:
         self._leader_ai_proxy_cleanup_task = asyncio.create_task(
             self._cleanup_ai_proxy_config()
         )
+
+        if self._config.gateway_mode != GatewayModeEnum.disabled:
+            self._leader_upstream_names_task = asyncio.create_task(
+                keep_upstream_names_tidy(self._config)
+            )
 
         # System Load Collector
         self._start_system_load_collector()

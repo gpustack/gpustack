@@ -4,6 +4,7 @@ import logging
 import random
 import string
 import asyncio
+import time
 from collections import defaultdict
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -451,6 +452,10 @@ class ModelController:
         # (the startup replay delivers one CREATED per surviving row)
         # re-notifies once.
         self._decision_entry_cache: Dict[int, Optional[Dict[str, Any]]] = {}
+        # The last ai-proxy entry digest synced to the gateway per model.
+        # Skipping unchanged specs avoids re-reading and validating the full
+        # shared WasmPlugin CR on every model/replica state transition.
+        self._ai_proxy_cache: Dict[int, str] = {}
 
     @staticmethod
     def _merge_events(existing: WorkEvent, incoming: WorkEvent) -> WorkEvent:
@@ -595,14 +600,21 @@ class ModelController:
 
     async def _sync_model_gateway(self, session, model, event):
         event_type = EventType.DELETED if model.deleted_at is not None else event.type
-        await notify_model_route_target(session=session, model=model, event=event)
         await sync_categories_and_meta(session, model, event)
-        await self._ensure_model_mcp_bridge(
-            session,
-            event_type,
-            model,
-        )
-        await self._sync_model_ai_proxy(session, model)
+        # Upstreams and credentials first, then the routes that may start to
+        # name a new replica: a route applied ahead of its upstream answers
+        # 503 (cluster_not_found), ahead of its credential 401. A failed
+        # write still lets the routes move, so a replica that went away is
+        # withdrawn from them whatever happened to the rest.
+        try:
+            await self._ensure_model_mcp_bridge(
+                session,
+                event_type,
+                model,
+            )
+            await self._sync_model_ai_proxy(session, model.id)
+        finally:
+            await notify_model_route_target(session=session, model=model, event=event)
         await self._sync_decision_catalogue(session, model, event)
 
     async def _reconcile(self, event: Event):
@@ -636,12 +648,14 @@ class ModelController:
             # retires a deleted decision model's entry without rebuilding
             # anything from the surviving rows. Failure re-raises out of
             # the reconcile, which the work queue retries.
+            # The credential entry in ai-proxy goes by the id as well.
             if (
                 event.type == EventType.DELETED
                 and deleted_id is not None
                 and not self._disable_gateway
             ):
                 async with async_session() as session:
+                    await self._sync_model_ai_proxy(session, deleted_id)
                     await self._sync_decision_entry(
                         session, deleted_id, f"id {deleted_id}"
                     )
@@ -795,7 +809,7 @@ class ModelController:
                 delays.append(due)
         return min(delays) if delays else None
 
-    async def _sync_model_ai_proxy(self, session: AsyncSession, model: Model):
+    async def _sync_model_ai_proxy(self, session: AsyncSession, model_id: int):
         """The Model controller owns the ai-proxy CR: the entry's content
         is a pure function of the deployment, and instance changes arrive
         here as model events (ready-replica sync). Route CRUD enqueues the
@@ -807,7 +821,8 @@ class ModelController:
             cfg=self._config,
             session=session,
             extensions_api=self._higress_extension_api,
-            model_id=model.id,
+            model_id=model_id,
+            synced_cache=self._ai_proxy_cache,
         )
 
     def _affects_decision_catalogue(self, model: Model, event: Event) -> bool:
@@ -969,6 +984,27 @@ def _model_instance_runtime_changed(event: Event) -> bool:
         not event.changed_fields
         or event.type in (EventType.CREATED, EventType.DELETED)
         or bool(runtime_fields.intersection(event.changed_fields))
+    )
+
+
+def _replica_address_changed(event: Event) -> bool:
+    """Whether a single-worker replica got a new address or port.
+
+    The Model pass registers the replica's upstream and its ai-proxy
+    credential as soon as it has an address, which happens while it is still
+    starting. Waiting for its RUNNING count to move would leave both to be
+    written at the same moment the route starts to name the replica, and the
+    gateway applies the three in no fixed order.
+    """
+    instance = event.data
+    return (
+        event.type == EventType.UPDATED
+        and get_model_instance_workloads(instance) is None
+        and bool(
+            {"port", "worker_id", "worker_ip", "worker_advertise_address"}.intersection(
+                event.changed_fields or {}
+            )
+        )
     )
 
 
@@ -5943,11 +5979,15 @@ def model_served_names(model: Model) -> Set[str]:
     return names
 
 
+_AI_PROXY_DIGEST_SECONDS = 300
+
+
 async def sync_model_ai_proxy(
     cfg: Config,
     session: AsyncSession,
     extensions_api: ExtensionsHigressIoV1Api,
     model_id: int,
+    synced_cache: Optional[Dict[int, str]] = None,
 ) -> None:
     """Reconcile ONE deployment's ai-proxy entry.
 
@@ -6027,6 +6067,28 @@ async def sync_model_ai_proxy(
     expected_providers, expected_match_rules = mcp_handler.model_ai_proxy_plugin_spec(
         groups=[group] if group is not None else [],
     )
+    is_gone = model is None or model.deleted_at is not None
+    digest: Optional[str] = None
+    if synced_cache is not None:
+        digest = json.dumps(
+            {
+                # Someone else may change the plugin as well, so a write is only
+                # relied on for a while.
+                "period": int(time.monotonic() // _AI_PROXY_DIGEST_SECONDS),
+                "providers": expected_providers,
+                "rules": [
+                    r.model_dump(exclude_none=True) if hasattr(r, "model_dump") else r
+                    for r in expected_match_rules
+                ],
+            },
+            sort_keys=True,
+        )
+        if synced_cache.get(model_id) == digest:
+            if is_gone:
+                synced_cache.pop(model_id)
+            return
+        # What the gateway holds is unknown until the write went through.
+        synced_cache.pop(model_id, None)
     await mcp_handler.ensure_wasm_plugin(
         api=extensions_api,
         name=mcp_handler.gpustack_ai_proxy_name,
@@ -6039,6 +6101,10 @@ async def sync_model_ai_proxy(
             cfg=cfg,
         ),
     )
+    # Nothing is remembered of a deployment that is gone: its id could come back
+    # with a restored database, and the entries would pile up.
+    if digest is not None and not is_gone:
+        synced_cache[model_id] = digest
 
 
 async def sync_gateway(

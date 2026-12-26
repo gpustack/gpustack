@@ -3,7 +3,8 @@ import re
 import logging
 import copy
 import math
-from contextlib import asynccontextmanager
+import random
+from contextlib import asynccontextmanager, contextmanager
 from urllib.parse import urlparse
 from weakref import WeakValueDictionary
 from dataclasses import dataclass, field as dataclass_field
@@ -18,6 +19,7 @@ from typing import (
     Any,
     Literal,
     Callable,
+    Awaitable,
     Set,
     AsyncIterator,
     Mapping,
@@ -26,7 +28,7 @@ from tenacity import retry, stop_after_attempt, wait_fixed
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from starlette.datastructures import Headers
-from gpustack.config.config import Config
+from gpustack.config.config import Config, get_global_config
 from gpustack.gateway.plugins import plugin_entry
 from gpustack.gateway.labels_annotations import managed_labels, match_labels
 from gpustack.gateway import ai_proxy_types
@@ -1664,6 +1666,170 @@ async def hold_shared_object_lock(
             raise
 
 
+# The one route that names every upstream of the bridge, see
+# _name_upstreams.
+upstreams_ingress_name = "gpustack-upstreams"
+_UPSTREAMS_MATCHER = "higress.io/regex-match-header-x-gpustack-upstreams"
+# Text after the end of the text. Envoy refuses the whole route table over an
+# expression it cannot read, so this has to stay one that every version takes.
+_MATCHES_NOTHING = "$a"
+_UPSTREAMS_WRITES = 10
+_UPSTREAMS_TIDY_SECONDS = 600.0
+_UPSTREAMS_FIRST_TIDY_SECONDS = 60.0
+# Namespaces where the Server was told that it may not write the route.
+_refused_upstreams: Set[str] = set()
+
+
+def _service_names(registries: Optional[Iterable[McpBridgeRegistry]]) -> Set[str]:
+    return {
+        r.get_service_name_with_port() for r in registries or [] if r.name and r.type
+    }
+
+
+def _upstreams_namespace(gateway_namespace: str) -> str:
+    """Where the routes of this GPUStack are. A gateway in another namespace reads
+    them there too, but the Server may not write ingresses next to it."""
+    cfg = get_global_config()
+    return (cfg.get_namespace() if cfg else None) or gateway_namespace
+
+
+def _upstreams_ingress(namespace: str, names: Set[str]) -> k8s_client.V1Ingress:
+    server = next(
+        (n for n in sorted(names) if n.startswith(("gpustack.", "gpustack-worker."))),
+        "gpustack.static:80",
+    )
+    cfg = get_global_config()
+    # Every share but the Server's is 0: that keeps the upstream in use, and
+    # leaves it out of what Envoy may choose from.
+    destinations = [f"100% {server}"]
+    destinations += [f"0% {name}" for name in sorted(names - {server})]
+    # Higress takes only one of two routes with the same path and condition. The
+    # namespace keeps those of several GPUStacks behind one gateway apart.
+    path = wrap_route(f"/{upstreams_ingress_name}/{namespace}", "Exact")
+    return k8s_client.V1Ingress(
+        api_version="networking.k8s.io/v1",
+        kind="Ingress",
+        metadata=k8s_client.V1ObjectMeta(
+            name=upstreams_ingress_name,
+            labels=managed_labels,
+            annotations={
+                _DESTINATION_ANNOTATION: "\n".join(destinations),
+                _UPSTREAMS_MATCHER: _MATCHES_NOTHING,
+            },
+        ),
+        spec=k8s_client.V1IngressSpec(
+            ingress_class_name=cfg.gateway_ingress_class if cfg else "higress",
+            rules=[
+                k8s_client.V1IngressRule(
+                    http=k8s_client.V1HTTPIngressRuleValue(paths=[path])
+                )
+            ],
+        ),
+    )
+
+
+def _upstream_names(ingress: Optional[k8s_client.V1Ingress]) -> Set[str]:
+    annotations = (ingress.metadata.annotations if ingress else None) or {}
+    lines = annotations.get(_DESTINATION_ANNOTATION, "").splitlines()
+    return {line.split()[-1] for line in lines if line.strip()}
+
+
+def _is_same_route(one: k8s_client.V1Ingress, other: k8s_client.V1Ingress) -> bool:
+    def facts(ingress: k8s_client.V1Ingress) -> Tuple[Any, ...]:
+        annotations = ingress.metadata.annotations or {}
+        return (
+            annotations.get(_DESTINATION_ANNOTATION),
+            annotations.get(_UPSTREAMS_MATCHER),
+            ingress.spec.ingress_class_name,
+            [p.path for r in ingress.spec.rules or [] if r.http for p in r.http.paths],
+        )
+
+    return facts(one) == facts(other)
+
+
+async def _read_upstreams_ingress(
+    api: k8s_client.NetworkingV1Api, namespace: str
+) -> Optional[k8s_client.V1Ingress]:
+    try:
+        return await api.read_namespaced_ingress(
+            name=upstreams_ingress_name, namespace=namespace
+        )
+    except ApiException as e:
+        if e.status != 404:
+            raise
+        return None
+
+
+async def _write_upstreams_ingress(
+    api: k8s_client.NetworkingV1Api,
+    namespace: str,
+    existing: Optional[k8s_client.V1Ingress],
+    names: Set[str],
+) -> None:
+    """Store the names, unless the route was written since ``existing`` was read."""
+    body = _upstreams_ingress(namespace, names)
+    if existing is None:
+        await api.create_namespaced_ingress(namespace=namespace, body=body)
+    elif not _is_same_route(existing, body):
+        body.metadata.resource_version = existing.metadata.resource_version
+        await api.replace_namespaced_ingress(
+            name=upstreams_ingress_name, namespace=namespace, body=body
+        )
+
+
+@contextmanager
+def _upstreams_ingress_may_be_refused(namespace: str):
+    """Go on without the route where the Server has no right to it."""
+    try:
+        yield
+        _refused_upstreams.discard(namespace)
+    except ApiException as e:
+        if e.status not in (401, 403):
+            raise
+        if namespace not in _refused_upstreams:
+            logger.warning(
+                "No permission for ingress %s in namespace %s: status %s. The gateway"
+                " may keep the old address of an upstream that no route names.",
+                upstreams_ingress_name,
+                namespace,
+                e.status,
+            )
+        _refused_upstreams.add(namespace)
+
+
+async def _edit_upstream_names(
+    client: NetworkingHigressIoV1Api,
+    gateway_namespace: str,
+    edit: Callable[[Set[str]], Awaitable[Set[str]]],
+) -> None:
+    """Change the names of the route. After a conflict ``edit`` decides again, from
+    what is stored by then."""
+    namespace = _upstreams_namespace(gateway_namespace)
+    api = client.ingress_api
+    with _upstreams_ingress_may_be_refused(namespace):
+        for attempt in range(_UPSTREAMS_WRITES):
+            try:
+                async with hold_shared_object_lock(
+                    "Ingress", namespace, upstreams_ingress_name
+                ):
+                    existing = await _read_upstreams_ingress(api, namespace)
+                    names = await edit(_upstream_names(existing))
+                    await _write_upstreams_ingress(api, namespace, existing, names)
+                return
+            except ApiException as e:
+                if e.status != 409 or attempt == _UPSTREAMS_WRITES - 1:
+                    raise
+            await asyncio.sleep(random.uniform(0, 0.05) * attempt)
+
+
+async def keep_upstream_names_tidy(
+    cfg: Config,
+    first: float = _UPSTREAMS_FIRST_TIDY_SECONDS,
+    interval: float = _UPSTREAMS_TIDY_SECONDS,
+) -> None:
+    """The loop of the leading Server around tidy_upstream_names. It never ends."""
+
+
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2), reraise=True)
 async def ensure_mcp_bridge(
     client: NetworkingHigressIoV1Api,
@@ -2126,6 +2292,9 @@ def pending_tunnel_service_names(
     return names
 
 
+_DESTINATION_ANNOTATION = "higress.io/destination"
+
+
 def _prospective_model_instance_endpoints(
     model_instance: Union[ModelInstance, ModelInstancePublic],
 ) -> List[ModelInstanceEndpoint]:
@@ -2347,6 +2516,54 @@ async def ensure_model_ingress(
             logger.info(
                 f"Updated model ingress {ingress_name} for model route {route_name}"
             )
+
+
+def _comparable_wasm_plugin_spec(spec: Optional[WasmPluginSpec]) -> Dict[str, Any]:
+    """A spec as the gateway stores it, for telling whether a write changes it.
+
+    The gateway drops an empty ``matchRules`` list when it stores the CR, so
+    a spec rendered with no route rules never compares equal to the one read
+    back. Treated as different, every reconcile rewrote the CR unchanged, and
+    each rewrite made the gateway push its configuration again.
+    """
+    dumped = spec.model_dump(exclude_none=True) if spec else {}
+    if dumped.get("matchRules") == []:
+        dumped.pop("matchRules")
+    return dumped
+
+
+def _prepare_wasm_plugin_action(
+    data: Optional[Dict[str, Any]],
+    name: str,
+    namespace: str,
+    spec_diff: Callable[[Optional[WasmPluginSpec]], WasmPluginSpec],
+    labels: Dict[str, str],
+) -> Tuple[Literal["noop", "create", "edit"], Optional[WasmPlugin]]:
+    """Validate, diff, and compare a WasmPlugin spec off the event loop."""
+    current_plugin = WasmPlugin.model_validate(data) if data is not None else None
+    current_spec = getattr(current_plugin, "spec", None)
+    expected = spec_diff(copy.deepcopy(current_spec))
+    if expected is None:
+        return "noop", None
+    if current_plugin is None:
+        return (
+            "create",
+            WasmPlugin(
+                metadata={
+                    "name": name,
+                    "namespace": namespace,
+                    "labels": labels,
+                },
+                spec=expected,
+            ),
+        )
+    if match_labels(current_plugin.metadata.get("labels", {}), labels):
+        comparable_current = _comparable_wasm_plugin_spec(current_plugin.spec)
+        comparable_expected = _comparable_wasm_plugin_spec(expected)
+        if comparable_current != comparable_expected:
+            current_plugin.spec = expected
+            return "edit", current_plugin
+    return "noop", None
 
 
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2), reraise=True)
@@ -2790,13 +3007,16 @@ async def ensure_fallback_filter(
     namespace-qualified when the ingress lives outside the gateway namespace.
     """
     if event_type == EventType.DELETED:
-        await cleanup_fallback_filters(
-            namespace=namespace,
-            expected_names=[],
-            networking_istio_api=networking_istio_api,
-            cleanup_prefix=ingress_name,
-            reason="event deleted",
-        )
+        try:
+            await networking_istio_api.delete_envoyfilter(
+                name=ingress_name, namespace=namespace
+            )
+            logger.info(
+                f"Deleted event deleted fallback filter {ingress_name} in namespace {namespace}."
+            )
+        except ApiException as e:
+            if e.status != 404:
+                raise
         return
     existing_filter = None
     try:
@@ -3495,58 +3715,42 @@ async def cleanup_ai_proxy_config(
     ) -> bool:
         return _match_rule_provider_id(rule) in kept_provider_ids
 
-    # The same ai-proxy CR the model, provider and route reconcilers write
-    # through ensure_wasm_plugin, so it takes the same lock: a cleanup that
-    # read the CR before one of those writes and replaced it afterwards would
-    # drop that write.
-    async with hold_shared_object_lock(
-        WASM_PLUGIN_KIND, namespace, gpustack_ai_proxy_name
-    ):
-        try:
-            extensions_api = ExtensionsHigressIoV1Api(k8s_client.ApiClient(k8s_config))
-            ai_proxy_data = await extensions_api.get_wasmplugin(
-                namespace=namespace,
-                name=gpustack_ai_proxy_name,
-            )
-            existing_plugin = WasmPlugin.model_validate(ai_proxy_data)
-            default_config = existing_plugin.spec.defaultConfig or {}
-            current_providers = default_config.get("providers", [])
-            filtered_providers = [
-                p
-                for p in current_providers
-                if p.get("id") and p.get("id") in ids_to_keep
-            ]
-            default_config["providers"] = filtered_providers
-            # The operator's whitelisted settings ride this write too, so removing
-            # one from config.yaml is recycled even if no model event reconciles
-            # the CR afterwards.
-            apply_ai_proxy_override(default_config, cfg)
-            existing_plugin.spec.defaultConfig = default_config
-            filtered_provider_ids = {
-                p.get("id") for p in filtered_providers if p.get("id") is not None
-            }
-            filtered_rules = []
-            for rule in existing_plugin.spec.matchRules or []:
-                if should_keep_rule(rule, filtered_provider_ids):
-                    filtered_rules.append(rule)
-                else:
-                    logger.info(
-                        f"Removing ai proxy rule with provider "
-                        f"{_match_rule_provider_id(rule)} and ingress {rule.ingress} "
-                        "as its route, deployment or provider no longer exists."
-                    )
-            existing_plugin.spec.matchRules = filtered_rules
-            await extensions_api.edit_wasmplugin(
-                namespace=namespace,
-                name=gpustack_ai_proxy_name,
-                body=existing_plugin,
-            )
-        except k8s_client.ApiException as e:
-            logger.error(
-                f"Failed to cleanup gpustack AI proxy wasmplugin "
-                f"{gpustack_ai_proxy_name}: {e}"
-            )
-            raise
+    def spec_diff(current_spec: Optional[WasmPluginSpec]) -> Optional[WasmPluginSpec]:
+        if current_spec is None:
+            return None
+        default_config = current_spec.defaultConfig or {}
+        filtered_providers = [
+            p
+            for p in default_config.get("providers", [])
+            if p.get("id") and p.get("id") in ids_to_keep
+        ]
+        default_config["providers"] = filtered_providers
+        # The operator's whitelisted settings ride this write too, so removing
+        # one from config.yaml is recycled even if no model event reconciles
+        # the CR afterwards.
+        apply_ai_proxy_override(default_config, cfg)
+        current_spec.defaultConfig = default_config
+        filtered_provider_ids = {p["id"] for p in filtered_providers}
+        filtered_rules = []
+        for rule in current_spec.matchRules or []:
+            if should_keep_rule(rule, filtered_provider_ids):
+                filtered_rules.append(rule)
+            else:
+                logger.info(
+                    f"Removing ai proxy rule with provider "
+                    f"{_match_rule_provider_id(rule)} and ingress {rule.ingress} "
+                    "as its route, deployment or provider no longer exists."
+                )
+        current_spec.matchRules = filtered_rules
+        return current_spec
+
+    async with k8s_client.ApiClient(k8s_config) as client:
+        await ensure_wasm_plugin(
+            api=ExtensionsHigressIoV1Api(client),
+            name=gpustack_ai_proxy_name,
+            namespace=namespace,
+            spec_diff=spec_diff,
+        )
 
 
 # Generic-proxy router plugin: defaultConfig.aliasNameMapping is a flat

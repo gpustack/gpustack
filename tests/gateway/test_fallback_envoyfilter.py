@@ -386,3 +386,489 @@ def test_transformer_plugin_fallback_path_req_rules():
     # :path before we snapshot; the final remove purges the helper header so it
     # is not visible to ai-proxy / upstream.
     assert rename_idx < map_idx < remove_idx
+
+
+def _apply_transformer_req_rules(
+    headers: dict[str, str], rules: list[dict]
+) -> dict[str, str]:
+    """Execute transformer reqRules in order on a request header map."""
+    pairs = [(k, v) for k, v in headers.items()]
+    for rule in rules:
+        op = rule["operate"]
+        if op == "remove":
+            drop = {h["key"] for h in rule["headers"]}
+            pairs = [(k, v) for k, v in pairs if k not in drop]
+        elif op == "rename":
+            rename_map = {h["oldKey"]: h["newKey"] for h in rule["headers"]}
+            pairs = [(rename_map.get(k, k), v) for k, v in pairs]
+        elif op == "dedupe":
+            for h in rule["headers"]:
+                key = h["key"]
+                strategy = h["strategy"]
+                matching = [v for k, v in pairs if k == key]
+                if len(matching) <= 1:
+                    continue
+                kept = matching[0] if strategy == "RETAIN_FIRST" else matching[-1]
+                new_pairs = []
+                inserted = False
+                for k, v in pairs:
+                    if k != key:
+                        new_pairs.append((k, v))
+                    elif not inserted:
+                        new_pairs.append((key, kept))
+                        inserted = True
+                pairs = new_pairs
+        elif op == "map":
+            for h in rule["headers"]:
+                src, dst = h["fromKey"], h["toKey"]
+                val = next((v for k, v in pairs if k == src), None)
+                if val is not None:
+                    pairs = [(k, v) for k, v in pairs if k != dst]
+                    pairs.append((dst, val))
+    return dict(pairs)
+
+
+def _apply_redirect_headers(
+    headers: dict[str, str], request_headers_to_add: list[dict]
+) -> dict[str, str]:
+    """Apply Envoy RedirectPolicy request_headers_to_add with %REQ(...)% expansion."""
+    import re
+
+    out = dict(headers)
+    for item in request_headers_to_add:
+        key = item["header"]["key"]
+        raw = item["header"]["value"]
+        val = re.sub(
+            r"%REQ\(([^)]+)\)%",
+            lambda m: out.get(m.group(1).lower(), ""),
+            raw,
+        )
+        out[key] = val
+    return out
+
+
+def _rewrite_upstream_path(path_with_query: str, target_base_path: str) -> str:
+    """Apply an upstream provider's base path (or leave /v1 untouched for own models)."""
+    path, sep, query = path_with_query.partition("?")
+    if path.startswith("/model/proxy/"):
+        parts = path.split("/", 4)
+        # /model/proxy/<id>/<rest> -> /<rest>
+        path = "/" + parts[4] if len(parts) >= 5 else "/"
+    if target_base_path != "/v1":
+        if path.startswith("/v1/"):
+            suffix = path[len("/v1") :]
+        else:
+            suffix = path
+        path = f"{target_base_path.rstrip('/')}{suffix}"
+    return f"{path}{sep}{query}"
+
+
+def _ingress_matches_path(
+    path_with_query: str, included_proxy_route: bool = False
+) -> bool:
+    import re
+    from gpustack.gateway.utils import generate_model_ingress
+
+    path_only = path_with_query.split("?", 1)[0]
+    ingress = generate_model_ingress(
+        ingress_name="ai-route-route-159.internal",
+        namespace="higress-system",
+        route_name="demo-route",
+        destinations="100% provider-1.static:80",
+        included_proxy_route=included_proxy_route,
+    )
+    patterns = [p.path for p in ingress.spec.rules[0].http.paths]
+    return any(re.fullmatch(pat, path_only, re.IGNORECASE) for pat in patterns)
+
+
+@pytest.mark.parametrize(
+    ("mode", "method", "client_path", "target_bases", "expected_upstream_paths"),
+    [
+        # LB on: differing provider base paths (non-/v1 -> /v1 and reverse)
+        (
+            "lb_on",
+            "POST",
+            "/v1/chat/completions",
+            ["/compatible-mode/v1", "/v1"],
+            ["/compatible-mode/v1/chat/completions", "/v1/chat/completions"],
+        ),
+        (
+            "lb_on",
+            "POST",
+            "/v1/chat/completions",
+            ["/bad/v1", "/v1"],
+            ["/bad/v1/chat/completions", "/v1/chat/completions"],
+        ),
+        (
+            "lb_on",
+            "POST",
+            "/v1/chat/completions",
+            ["/v1", "/compatible-mode/v1"],
+            ["/v1/chat/completions", "/compatible-mode/v1/chat/completions"],
+        ),
+        # LB on: same-path control
+        (
+            "lb_on",
+            "POST",
+            "/v1/chat/completions",
+            ["/v1", "/v1"],
+            ["/v1/chat/completions", "/v1/chat/completions"],
+        ),
+        # LB on: 3-target chain with 3 distinct base paths
+        (
+            "lb_on",
+            "POST",
+            "/v1/chat/completions",
+            ["/p1/v1", "/p2/v1", "/p3/v1"],
+            [
+                "/p1/v1/chat/completions",
+                "/p2/v1/chat/completions",
+                "/p3/v1/chat/completions",
+            ],
+        ),
+        (
+            "lb_on",
+            "POST",
+            "/v1/chat/completions",
+            ["/compatible-mode/v1", "/openai/v1", "/v1"],
+            [
+                "/compatible-mode/v1/chat/completions",
+                "/openai/v1/chat/completions",
+                "/v1/chat/completions",
+            ],
+        ),
+        # LB on: non-/v1 provider path -> /v1
+        (
+            "lb_on",
+            "POST",
+            "/v1/chat/completions",
+            ["/api/paas/v4", "/v1"],
+            ["/api/paas/v4/chat/completions", "/v1/chat/completions"],
+        ),
+        # LB on: query string and HTTP method preservation (POST and GET)
+        (
+            "lb_on",
+            "POST",
+            "/v1/chat/completions?api-version=2024-06-01&foo=bar",
+            ["/compatible-mode/v1", "/v1"],
+            [
+                "/compatible-mode/v1/chat/completions?api-version=2024-06-01&foo=bar",
+                "/v1/chat/completions?api-version=2024-06-01&foo=bar",
+            ],
+        ),
+        (
+            "lb_on",
+            "GET",
+            "/model/proxy/159/v1/models?foo=bar",
+            ["/compatible-mode/v1", "/v1"],
+            [
+                "/compatible-mode/v1/models?foo=bar",
+                "/v1/models?foo=bar",
+            ],
+        ),
+        # LB on: mixed fallback (own GPUStack deployment <-> external provider)
+        (
+            "lb_on",
+            "POST",
+            "/v1/chat/completions?m=d2p",
+            ["/v1", "/compatible-mode/v1"],
+            [
+                "/v1/chat/completions?m=d2p",
+                "/compatible-mode/v1/chat/completions?m=d2p",
+            ],
+        ),
+        (
+            "lb_on",
+            "POST",
+            "/v1/chat/completions?m=p2d",
+            ["/compatible-mode/v1", "/v1"],
+            [
+                "/compatible-mode/v1/chat/completions?m=p2d",
+                "/v1/chat/completions?m=p2d",
+            ],
+        ),
+        # LB off: legacy fallback filter preserves the same path restoration contract
+        (
+            "lb_off",
+            "POST",
+            "/v1/chat/completions?api-version=2024-06-01&foo=bar",
+            ["/compatible-mode/v1", "/v1"],
+            [
+                "/compatible-mode/v1/chat/completions?api-version=2024-06-01&foo=bar",
+                "/v1/chat/completions?api-version=2024-06-01&foo=bar",
+            ],
+        ),
+    ],
+)
+def test_fallback_path_restoration_across_targets(
+    mode, method, client_path, target_bases, expected_upstream_paths
+):
+    """RedirectPolicy + transformer restore the client's original :path on every pass."""
+    from gpustack.routes.plugins.lb.reconciler import lb_route_envoy_filter
+
+    cfg = MagicMock()
+    cfg.gateway_plugin = {}
+    cfg.gateway_plugin_server_url = "http://127.0.0.1"
+    cfg.get_namespace.return_value = "higress-system"
+    cfg.gateway_namespace = "higress-system"
+    cfg.get_derived_gateway_hop_marker.return_value = "gateway-hop-marker"
+    _, tf_spec = transformer_plugin(cfg)
+    req_rules = tf_spec.defaultConfig["reqRules"]
+
+    if mode == "lb_on":
+        ef = lb_route_envoy_filter(
+            "gpustack-lb-ai-route-route-159.internal",
+            "higress-system",
+            "ai-route-route-159.internal",
+        )
+        policy = _redirect_policy(ef.spec.configPatches[1].patch.value)
+        assert "response_headers_to_add" not in policy
+    else:
+        ef = get_ingress_fallback_envoyfilter(
+            ingress_name="ai-route-route-159.internal",
+            namespace="higress-system",
+            extra_req_headers={gpustack_fallback_path_header: FALLBACK_PATH_VALUE_EXPR},
+        )
+        policy = _redirect_policy(ef.spec.configPatches[0].patch.value)
+
+    redirect_headers = policy["request_headers_to_add"]
+    headers = {":method": method, ":path": client_path}
+    observed_paths = []
+    proxy_route = client_path.startswith("/model/proxy/")
+
+    for idx, target_base in enumerate(target_bases):
+        # 1. transformer runs on every pass and must restore the original client :path
+        headers = _apply_transformer_req_rules(headers, req_rules)
+        assert headers[":path"] == client_path
+        assert headers[":method"] == method
+        assert headers[gpustack_original_path_header] == client_path
+        assert gpustack_fallback_path_header not in headers
+
+        # 2. The restored :path must match the model Ingress routes
+        assert _ingress_matches_path(headers[":path"], included_proxy_route=proxy_route)
+
+        # 3. ai-proxy rewrites :path for this target before forwarding upstream
+        headers[":path"] = _rewrite_upstream_path(headers[":path"], target_base)
+        observed_paths.append(headers[":path"])
+
+        # 4. On a failing pass, Envoy RedirectPolicy injects fallback headers from the
+        #    current request state (including the rewritten :path) and re-enters
+        if idx < len(target_bases) - 1:
+            headers = _apply_redirect_headers(headers, redirect_headers)
+            assert headers[gpustack_fallback_path_header] == client_path
+            assert headers["x-higress-fallback-from"] == "ai-route-route-159.internal"
+
+    assert observed_paths == expected_upstream_paths
+
+
+def _simulate_ai_proxy_protocol_hop(
+    incoming_path: str,
+    original_body: dict,
+    target_kind: str,
+    target_base_path: str,
+) -> tuple[str, dict, str]:
+    """Model ai-proxy's path-keyed Claude /v1/messages <-> OpenAI translation.
+
+    ai-proxy decides whether the client spoke Anthropic Messages vs OpenAI Chat
+    from the incoming :path on each hop. When :path is restored to /v1/messages
+    before the second hop, OpenAI-compatible and engine targets translate the
+    original Claude body (system field + input_schema tools) to OpenAI Chat
+    (/chat/completions) and translate the response back to Claude; a native
+    Claude target keeps /v1/messages, the top-level system field, and
+    input_schema tools untouched. If :path had remained mutated as
+    /v1/chat/completions on re-entry, OpenAI targets would skip translation and
+    a Claude target would mis-convert an already-Claude body.
+    """
+    client_is_claude = incoming_path.split("?", 1)[0] == "/v1/messages"
+    if target_kind == "claude":
+        upstream_path = _rewrite_upstream_path("/v1/messages", target_base_path)
+        if client_is_claude:
+            return upstream_path, dict(original_body), "claude"
+        # Wrongly treating an already-Claude body as OpenAI drops top-level
+        # system and mangles input_schema tools into empty names.
+        return (
+            upstream_path,
+            {
+                "model": original_body["model"],
+                "messages": list(original_body["messages"]),
+                "tools": [{"name": ""}],
+            },
+            "openai",
+        )
+
+    # target_kind in ("openai", "engine")
+    upstream_path = _rewrite_upstream_path("/v1/chat/completions", target_base_path)
+    if client_is_claude:
+        messages = []
+        if "system" in original_body:
+            messages.append({"role": "system", "content": original_body["system"]})
+        messages.extend(original_body["messages"])
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t.get("description", ""),
+                    "parameters": t["input_schema"],
+                },
+            }
+            for t in original_body.get("tools", [])
+        ]
+        return (
+            upstream_path,
+            {
+                "model": original_body["model"],
+                "messages": messages,
+                "tools": tools,
+            },
+            "claude",
+        )
+    # Without /v1/messages restored, ai-proxy passes the Claude body through as
+    # if it were already OpenAI and returns a raw OpenAI response.
+    return upstream_path, dict(original_body), "openai"
+
+
+@pytest.mark.parametrize(
+    ("targets", "expected_hops"),
+    [
+        # openai -> openai
+        (
+            [("openai", "/v1"), ("openai", "/v1")],
+            [
+                ("/v1/chat/completions", "message", "openai"),
+                ("/v1/chat/completions", "message", "openai"),
+            ],
+        ),
+        # deep base-path openai -> openai
+        (
+            [("openai", "/compatible-mode/v1"), ("openai", "/v1")],
+            [
+                ("/compatible-mode/v1/chat/completions", "message", "openai"),
+                ("/v1/chat/completions", "message", "openai"),
+            ],
+        ),
+        # openai -> native claude
+        (
+            [("openai", "/v1"), ("claude", "/v1")],
+            [
+                ("/v1/chat/completions", "message", "openai"),
+                ("/v1/messages", "field", "claude"),
+            ],
+        ),
+        # native claude -> openai
+        (
+            [("claude", "/v1"), ("openai", "/v1")],
+            [
+                ("/v1/messages", "field", "claude"),
+                ("/v1/chat/completions", "message", "openai"),
+            ],
+        ),
+        # openai -> own engine deployment
+        (
+            [("openai", "/v1"), ("engine", "/v1")],
+            [
+                ("/v1/chat/completions", "message", "openai"),
+                ("/v1/chat/completions", "message", "openai"),
+            ],
+        ),
+        # own engine deployment -> openai
+        (
+            [("engine", "/v1"), ("openai", "/v1")],
+            [
+                ("/v1/chat/completions", "message", "openai"),
+                ("/v1/chat/completions", "message", "openai"),
+            ],
+        ),
+    ],
+    ids=[
+        "openai-to-openai",
+        "deep-openai-to-openai",
+        "openai-to-claude",
+        "claude-to-openai",
+        "openai-to-engine",
+        "engine-to-openai",
+    ],
+)
+def test_claude_messages_fallback_restores_path_system_prompt_and_tools(
+    targets, expected_hops
+):
+    """Restoring /v1/messages on LB fallback preserves Claude format, system
+    prompt, and tool schemas across OpenAI, deep-path, Claude, and engine targets."""
+    from gpustack.routes.plugins.lb.reconciler import lb_route_envoy_filter
+
+    cfg = MagicMock()
+    cfg.gateway_plugin = {}
+    cfg.gateway_plugin_server_url = "http://127.0.0.1"
+    cfg.get_namespace.return_value = "higress-system"
+    cfg.gateway_namespace = "higress-system"
+    cfg.get_derived_gateway_hop_marker.return_value = "gateway-hop-marker"
+    _, tf_spec = transformer_plugin(cfg)
+    req_rules = tf_spec.defaultConfig["reqRules"]
+
+    ef = lb_route_envoy_filter(
+        "gpustack-lb-ai-route-route-159.internal",
+        "higress-system",
+        "ai-route-route-159.internal",
+    )
+    policy = _redirect_policy(ef.spec.configPatches[1].patch.value)
+    redirect_headers = policy["request_headers_to_add"]
+
+    claude_request = {
+        "model": "demo-route",
+        "max_tokens": 9,
+        "system": "SYS",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+        "tools": [
+            {
+                "name": "get",
+                "description": "d",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"q": {"type": "string"}},
+                },
+            }
+        ],
+    }
+
+    headers = {":method": "POST", ":path": "/v1/messages"}
+    observed = []
+    final_response_format = None
+
+    for idx, (target_kind, target_base) in enumerate(targets):
+        headers = _apply_transformer_req_rules(headers, req_rules)
+        assert headers[":path"] == "/v1/messages"
+        assert headers[gpustack_original_path_header] == "/v1/messages"
+        assert gpustack_fallback_path_header not in headers
+        assert _ingress_matches_path(headers[":path"])
+
+        upstream_path, upstream_body, resp_format = _simulate_ai_proxy_protocol_hop(
+            headers[":path"], claude_request, target_kind, target_base
+        )
+        headers[":path"] = upstream_path
+        final_response_format = resp_format
+
+        roles = [m["role"] for m in upstream_body["messages"]]
+        system_shape = (
+            "field"
+            if "system" in upstream_body
+            else "message" if "system" in roles else "lost"
+        )
+        tool = upstream_body["tools"][0]
+        tool_shape = (
+            "claude"
+            if tool.get("input_schema")
+            else (
+                "openai"
+                if (tool.get("function") or {}).get("name") == "get"
+                and tool["function"].get("parameters")
+                else "broken"
+            )
+        )
+        observed.append((upstream_path, system_shape, tool_shape))
+
+        if idx < len(targets) - 1:
+            headers = _apply_redirect_headers(headers, redirect_headers)
+            assert headers[gpustack_fallback_path_header] == "/v1/messages"
+
+    assert observed == expected_hops
+    assert final_response_format == "claude"

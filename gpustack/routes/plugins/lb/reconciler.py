@@ -34,14 +34,16 @@ from gpustack.config.config import Config
 from gpustack.gateway.client.extensions_higress_io_v1_api import (
     WasmPluginMatchRule,
 )
-from gpustack.gateway.client.networking_istio_io_v1alpha3_api import EnvoyFilter
 from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
+    EnvoyFilter,
     NetworkingIstioIoV1Alpha3Api,
     get_4xx_5xx_fallback_value,
 )
 from gpustack.gateway.labels_annotations import managed_labels
 from gpustack.gateway.utils import (
     DestinationTupleList,
+    gpustack_fallback_path_header,
+    gpustack_original_path_header,
     lb_envoy_filter_prefix,
     scale_weight,
 )
@@ -415,16 +417,22 @@ def lb_route_envoy_filter(
                 "match": dict(route_match),
                 "patch": {
                     "operation": "MERGE",
-                    # The LB re-selection variant: no fallback-path
-                    # header (no fallback ingress to steer) and no
-                    # response-side marker (it leaked internal-redirect
-                    # state to clients). The x-higress-fallback-from
-                    # request header stays: ai-proxy reads its presence
-                    # to tell an internal-redirect re-entry from a first
-                    # hop.
+                    # The LB re-selection variant keeps the path-restore
+                    # header so a re-entry pass after an upstream path
+                    # rewrite (for example ai-proxy adding a provider base
+                    # path) restores the client's original :path before
+                    # route matching and the next target's path transform.
+                    # The response-side marker stays off so internal-redirect
+                    # state is not leaked to clients, while
+                    # x-higress-fallback-from stays on the request side for
+                    # plugins that distinguish a re-entry from a first hop.
                     "value": get_4xx_5xx_fallback_value(
                         ingress_name or route_name,
-                        extra_req_headers=None,
+                        extra_req_headers={
+                            gpustack_fallback_path_header: (
+                                f"%REQ({gpustack_original_path_header.upper()})%"
+                            )
+                        },
                         include_response_headers=False,
                         max_internal_redirects=max_internal_redirects,
                         fallback_status_codes=reentry_status_codes,

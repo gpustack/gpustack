@@ -9,6 +9,7 @@ from gpustack.gateway.client.extensions_higress_io_v1_api import (
     WasmPluginMatchRule,
     WasmPluginSpec,
 )
+from gpustack.gateway.labels_annotations import managed_labels
 from gpustack.gateway.utils import (
     ModelAIProxyGroup,
     _ai_proxy_resolved_names,
@@ -640,7 +641,7 @@ async def test_startup_cleanup_drops_only_entries_nothing_will_reconcile():
     per-route retirements against sibling reconciles; the replay
     rewrites each deployment's own entry moments later."""
     live_plugin = {
-        "metadata": {"name": "gpustack-ai-proxy"},
+        "metadata": {"name": "gpustack-ai-proxy", "labels": dict(managed_labels)},
         "spec": {
             "defaultConfig": {
                 "providers": [
@@ -696,7 +697,7 @@ async def test_startup_cleanup_drops_only_dead_providers():
     route that no longer exists is dropped.
     """
     live_plugin = {
-        "metadata": {"name": "gpustack-ai-proxy"},
+        "metadata": {"name": "gpustack-ai-proxy", "labels": dict(managed_labels)},
         "spec": {
             "defaultConfig": {
                 "providers": [

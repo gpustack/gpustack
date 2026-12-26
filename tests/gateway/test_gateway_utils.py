@@ -1,4 +1,6 @@
 from gpustack.gateway import generic_proxy_router_spec_diff, supported_openai_routes
+import asyncio
+import copy
 import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -7,6 +9,7 @@ from kubernetes_asyncio import client as k8s_client
 from kubernetes_asyncio.client import ApiException
 
 from gpustack import envs
+from gpustack.gateway import utils as gateway_utils
 from gpustack.gateway.labels_annotations import managed_labels
 from gpustack.gateway.utils import (
     RoutePrefix,
@@ -1917,6 +1920,165 @@ def test_unmanaged_instance_uses_api_port_before_reserved_ports(api_port, expect
     (endpoint,) = model_instance_endpoints(instance)
 
     assert endpoint.port == expected
+
+
+class _Ingresses:
+    """The ingresses of one namespace. A write of an old revision is refused."""
+
+    def __init__(self):
+        self.stored = {}
+        self.before_write = None
+
+    async def read_namespaced_ingress(self, name, namespace):
+        await asyncio.sleep(0)
+        if name not in self.stored:
+            raise ApiException(status=404)
+        return copy.deepcopy(self.stored[name])
+
+    async def create_namespaced_ingress(self, namespace, body):
+        await self._store(body, None)
+
+    async def replace_namespaced_ingress(self, name, namespace, body):
+        await self._store(body, body.metadata.resource_version)
+
+    async def _store(self, body, revision):
+        await asyncio.sleep(0)
+        if self.before_write is not None:
+            interfere, self.before_write = self.before_write, None
+            interfere()
+        name = body.metadata.name
+        was = self.stored.get(name)
+        if (was.metadata.resource_version if was else None) != revision:
+            raise ApiException(status=409)
+        body = copy.deepcopy(body)
+        body.metadata.resource_version = str(int(revision or 0) + 1)
+        self.stored[name] = body
+
+    def add_name(self, name):
+        """What another Server does."""
+        metadata = self.stored[gateway_utils.upstreams_ingress_name].metadata
+        metadata.annotations["higress.io/destination"] += f"\n0% {name}"
+        metadata.resource_version = str(int(metadata.resource_version) + 1)
+
+    @property
+    def shares(self):
+        """The share of each upstream that the permanent route names."""
+        ingress = self.stored[gateway_utils.upstreams_ingress_name]
+        lines = ingress.metadata.annotations["higress.io/destination"].splitlines()
+        return {name: share for share, name in (line.split() for line in lines)}
+
+    def ingress():
+        return k8s_client.V1Ingress(
+            metadata=k8s_client.V1ObjectMeta(
+                name="ai-route-route-7.internal",
+                annotations={
+                    "higress.io/destination": "100% model-1-1.static:80",
+                    "higress.io/rewrite-target": "/$1",
+                },
+            )
+        )
+
+    api = MagicMock()
+    api.read_namespaced_ingress = AsyncMock(return_value=ingress())
+    api.replace_namespaced_ingress = AsyncMock()
+    two = [
+        (
+            50,
+            "m",
+            McpBridgeRegistry(name=n, domain="10.0.0.1:1", port=80, type="static"),
+        )
+        for n in ("model-1-2", "model-1-3")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_ensure_mcp_bridge_reads_once_before_writing():
+    """One read under the lock is enough for one write."""
+    from gpustack.gateway.utils import ensure_mcp_bridge
+
+    stored = {
+        "apiVersion": "networking.higress.io/v1",
+        "kind": "McpBridge",
+        "metadata": {"name": "default", "namespace": "ns"},
+        "spec": {"registries": []},
+    }
+    api = MagicMock(ingress_api=_Ingresses())
+    api.get_mcpbridge = AsyncMock(return_value=stored)
+    reads = []
+
+    async def edit_bridge(**_):
+        reads.append(api.get_mcpbridge.await_count)
+
+    api.edit_mcpbridge = AsyncMock(side_effect=edit_bridge)
+
+    reg = McpBridgeRegistry(
+        name="model-1-1", domain="10.0.0.1:8000", port=80, type="static"
+    )
+    await ensure_mcp_bridge(
+        client=api,
+        namespace="ns",
+        mcp_bridge_name="default",
+        desired_registries=[reg],
+    )
+
+    assert reads == [1]
+
+
+@pytest.mark.asyncio
+async def test_ensure_mcp_bridge_reads_after_the_writer_ahead_of_it():
+    """A writer that waits behind another one reads what that one wrote."""
+    import asyncio
+    from gpustack.gateway.utils import ensure_mcp_bridge
+
+    stored = {
+        "apiVersion": "networking.higress.io/v1",
+        "kind": "McpBridge",
+        "metadata": {"name": "default", "namespace": "ns"},
+        "spec": {"registries": []},
+    }
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def get_bridge(namespace, name):
+        return copy.deepcopy(stored)
+
+    async def edit_bridge(name, namespace, body):
+        if len(body.spec.registries) == 1 and not first_entered.is_set():
+            first_entered.set()
+            await release_first.wait()
+        stored["spec"]["registries"] = [
+            r.model_dump(exclude_none=True) for r in body.spec.registries
+        ]
+
+    api = MagicMock(ingress_api=_Ingresses())
+    api.get_mcpbridge = AsyncMock(side_effect=get_bridge)
+    api.edit_mcpbridge = AsyncMock(side_effect=edit_bridge)
+
+    reg1 = McpBridgeRegistry(
+        name="model-1-1", domain="10.0.0.1:8000", port=80, type="static"
+    )
+    reg2 = McpBridgeRegistry(
+        name="model-2-1", domain="10.0.0.2:8000", port=80, type="static"
+    )
+
+    t1 = asyncio.create_task(
+        ensure_mcp_bridge(api, "ns", "default", desired_registries=[reg1])
+    )
+    await first_entered.wait()
+    t2 = asyncio.create_task(
+        ensure_mcp_bridge(api, "ns", "default", desired_registries=[reg2])
+    )
+    await asyncio.sleep(0.05)
+    release_first.set()
+    await asyncio.gather(t1, t2)
+
+    names = sorted(r["name"] for r in stored["spec"]["registries"])
+    assert names == ["model-1-1", "model-2-1"]
+    assert api.get_mcpbridge.await_count == 2
+
+
+def _permanent_route(bridge):
+    return bridge.ingress_api.stored[gateway_utils.upstreams_ingress_name]
 
 
 # --- provider entry modelMapping ------------------------------------------

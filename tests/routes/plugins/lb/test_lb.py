@@ -1436,9 +1436,11 @@ class TestEnvoyFilter:
             "envoy.filters.http.custom_response"
         ]["value"]["custom_response_matcher"]["matcher_list"]["matchers"][0]
         action = policy["on_match"]["action"]["typed_config"]["value"]
-        # The LB variant: no response-side marker, the re-entry marker as a
-        # request header, the deployment default budget when unset.
+        # The LB variant: no response-side marker, the re-entry marker and
+        # fallback-path restore header on the request side, and the deployment
+        # default budget when unset.
         assert action["max_internal_redirects"] == 10
+        assert "response_headers_to_add" not in action
         assert action["request_headers_to_add"] == [
             {
                 "append": False,
@@ -1446,7 +1448,14 @@ class TestEnvoyFilter:
                     "key": "x-higress-fallback-from",
                     "value": "ai-route-route-2.internal",
                 },
-            }
+            },
+            {
+                "append": False,
+                "header": {
+                    "key": "x-gpustack-fallback-path",
+                    "value": "%REQ(X-GPUSTACK-ORIGINAL-PATH)%",
+                },
+            },
         ]
         assert action["only_redirect_upstream_code"] is False
         # A cross-namespace deployment addresses the namespaced Istio
@@ -1475,7 +1484,14 @@ class TestEnvoyFilter:
                     "key": "x-higress-fallback-from",
                     "value": "ai-route-route-2.internal",
                 },
-            }
+            },
+            {
+                "append": False,
+                "header": {
+                    "key": "x-gpustack-fallback-path",
+                    "value": "%REQ(X-GPUSTACK-ORIGINAL-PATH)%",
+                },
+            },
         ]
 
     def test_reentry_codes_shape_the_status_predicate(self):

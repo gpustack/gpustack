@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
@@ -15,6 +16,7 @@ from gpustack.schemas.models import (
 from gpustack.schemas.workers import Worker, WorkerStateEnum, WorkerStatus
 from gpustack.server.bus import Event, EventType
 from gpustack.server.controllers import (
+    ModelController,
     WorkerController,
     calculate_model_ai_proxy_services,
     calculate_destinations,
@@ -825,7 +827,7 @@ async def test_legacy_registry_failure_does_not_block_existing_target_notificati
         await controller._sync_model_gateway(
             None, model, Event(type=EventType.UPDATED, data=model)
         )
-    assert order == ['notify', 'categories', 'registry']
+    assert order == ['categories', 'registry', 'notify']
     controllers._model_gateway_registry_inputs.assert_awaited_once()
     controller._sync_model_ai_proxy.assert_not_awaited()
 
@@ -1030,6 +1032,97 @@ def test_pending_tunnel_service_names_preserves_multi_workload_endpoints():
     }
     services = pending_tunnel_service_names([instance], workers)
     assert services == {"model-1-7-w1.static", "model-1-7-w2.static"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row", ["gone", "soft_deleted"])
+async def test_a_deleted_model_leaves_nothing_in_the_digest_cache(monkeypatch, row):
+    model = _model()
+    if row == "soft_deleted":
+        model.deleted_at = datetime.now(timezone.utc)
+    ensure = AsyncMock()
+    prefix = "gpustack.server.controllers."
+    monkeypatch.setattr(
+        prefix + "Model.one_by_id",
+        AsyncMock(return_value=None if row == "gone" else model),
+    )
+    monkeypatch.setattr(
+        prefix + "ModelRouteTarget.all_by_field", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(prefix + "mcp_handler.ensure_wasm_plugin", ensure)
+    cache = {MODEL_ID: "digest of the time it was there", 6: "another"}
+
+    await sync_model_ai_proxy(_Cfg(), None, None, MODEL_ID, synced_cache=cache)
+
+    ensure.assert_awaited_once()
+    assert cache == {6: "another"}
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_model_that_had_no_entry_is_forgotten_too(monkeypatch):
+    prefix = "gpustack.server.controllers."
+    row = AsyncMock(return_value=_model())
+    monkeypatch.setattr(prefix + "Model.one_by_id", row)
+    monkeypatch.setattr(
+        prefix + "ModelRouteTarget.all_by_field", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(prefix + "mcp_handler.ensure_wasm_plugin", AsyncMock())
+    cache = {}
+    await sync_model_ai_proxy(_Cfg(), None, None, MODEL_ID, synced_cache=cache)
+    assert MODEL_ID in cache
+
+
+@pytest.mark.asyncio
+async def test_a_failed_write_is_not_taken_for_the_state_of_the_gateway(monkeypatch):
+    """Going back to the former content has to be written after a write whose
+    outcome is unknown."""
+    prefix = "gpustack.server.controllers."
+    monkeypatch.setattr(prefix + "Model.one_by_id", AsyncMock(return_value=_model()))
+    monkeypatch.setattr(
+        prefix + "ModelRouteTarget.all_by_field", AsyncMock(return_value=[_target(1)])
+    )
+    monkeypatch.setattr(
+        prefix + "cluster_registration_tokens", AsyncMock(return_value=["tok"])
+    )
+    services = AsyncMock(return_value={"model-5-1.static"})
+    monkeypatch.setattr(prefix + "calculate_model_ai_proxy_services", services)
+    ensure = AsyncMock()
+    monkeypatch.setattr(prefix + "mcp_handler.ensure_wasm_plugin", ensure)
+    cache = {}
+    await sync_model_ai_proxy(_Cfg(), None, None, MODEL_ID, synced_cache=cache)
+
+    services.return_value = {"model-5-2.static"}
+    ensure.side_effect = RuntimeError("timed out")
+    with pytest.raises(RuntimeError):
+        await sync_model_ai_proxy(_Cfg(), None, None, MODEL_ID, synced_cache=cache)
+
+    services.return_value = {"model-5-1.static"}
+    ensure.side_effect = None
+    await sync_model_ai_proxy(_Cfg(), None, None, MODEL_ID, synced_cache=cache)
+    assert ensure.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_a_delete_that_carries_only_the_id_strips_the_credential(monkeypatch):
+    @asynccontextmanager
+    async def session():
+        yield None
+
+    monkeypatch.setattr("gpustack.server.controllers.async_session", session)
+    sync = AsyncMock()
+    monkeypatch.setattr("gpustack.server.controllers.sync_model_ai_proxy", sync)
+    controller = ModelController.__new__(ModelController)
+    controller._disable_gateway = False
+    controller._config = None
+    controller._higress_extension_api = None
+    controller._ai_proxy_cache = {}
+    controller._sync_decision_entry = AsyncMock()
+    event = Event(type=EventType.DELETED, data=None)
+    event.id = MODEL_ID
+
+    await controller._reconcile(event)
+
+    assert sync.await_args.kwargs["model_id"] == MODEL_ID
 
 
 @pytest.mark.asyncio

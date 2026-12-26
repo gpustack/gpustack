@@ -1,6 +1,6 @@
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import ValidationError
@@ -2048,6 +2048,7 @@ class TestIdOnlyDeleteEntrySync:
         controller._config = None
         controller._higress_extension_api = None
         controller._decision_entry_cache = {}
+        controller._sync_model_ai_proxy = AsyncMock()
         return controller
 
     def _install(self, monkeypatch, effects, entry=None, notify_error=None):
