@@ -352,11 +352,15 @@ def _outcome_filters(params: Any, model: Any) -> List[Any]:
         # openGauss and ``JSON_UNQUOTE(JSON_EXTRACT(tags, '$."k"'))`` on MySQL /
         # OceanBase. ``as_string`` is the generic JSON type's portable form of
         # "this element as text", which is what keeps this off the dialect
-        # branch. A value with ``*`` / ``?`` is a glob; without either it is
-        # an exact match.
-        conditions.append(
-            _text_match(model.tags[params.tag_key].as_string(), params.tag_value)
-        )
+        # branch. Rows written without tags hold JSON ``null`` rather than SQL
+        # NULL, and openGauss refuses to look into anything but a JSON object;
+        # guard the extraction behind a CASE with ``ltrim`` so non-objects
+        # evaluate to NULL without touching ``->>`` while leading-whitespace
+        # objects still match. A value with ``*`` / ``?`` is a glob; without
+        # either it is an exact match.
+        is_object = func.ltrim(cast(model.tags, String)).like("{%")
+        tag_value = case((is_object, model.tags[params.tag_key].as_string()))
+        conditions.append(_text_match(tag_value, params.tag_value))
     return conditions
 
 

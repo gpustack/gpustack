@@ -339,7 +339,7 @@ def test_slow_managed_creation_does_not_block_state_reconciliation(managed, chec
     def reconcile():
         try:
             state.serve._sync_managed_model_instance(state.instance)
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: B036
             errors.append(exc)
         finally:
             returned.set()
@@ -347,7 +347,7 @@ def test_slow_managed_creation_does_not_block_state_reconciliation(managed, chec
     def check_health():
         try:
             state.serve._sync_managed_rank_health(state.instance)
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: B036
             errors.append(exc)
         finally:
             returned.set()
@@ -514,7 +514,7 @@ def test_stop_retry_snapshots_exclude_concurrent_lifecycle_writes(
     def retry():
         try:
             state.serve._retry_managed_stops()
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: B036
             errors.append(exc)
 
     def write():
@@ -525,7 +525,7 @@ def test_stop_retry_snapshots_exclude_concurrent_lifecycle_writes(
                 state.serve._stop_model_instance(other)
             else:
                 state.serve._stop_smg(other, item)
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: B036
             errors.append(exc)
         finally:
             written.set()
@@ -579,7 +579,7 @@ def test_slow_smg_lifecycle_does_not_block_reconciliation(smg, monkeypatch, oper
     def reconcile():
         try:
             state.serve._sync_managed_model_instance(state.instance)
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: B036
             errors.append(exc)
         finally:
             returned.set()
@@ -798,7 +798,7 @@ def test_deleted_instance_reaping_does_not_wait_for_background_stop(
     def reconcile():
         try:
             state.serve.sync_model_instances_state()
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: B036
             errors.append(exc)
         finally:
             returned.set()
@@ -988,7 +988,7 @@ def test_instance_snapshot_survives_background_teardown(smg, monkeypatch, entryp
                 state.serve.sync_model_instances_state()
             else:
                 state.serve.sync_model_instances_inference_health()
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: B036
             errors.append(exc)
 
     caller = threading.Thread(target=reconcile, daemon=True)
@@ -1029,7 +1029,7 @@ def test_slow_managed_stop_keeps_reconciliation_free_and_ports_reserved(
         try:
             state.serve._sync_managed_model_instance(state.instance)
             getattr(state.serve, entrypoint)()
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: B036
             errors.append(exc)
         finally:
             returned.set()

@@ -146,7 +146,7 @@ from gpustack.gateway.utils import (
     keep_upstream_names_tidy,
     resolve_instance_address_from_model_header,
 )
-from gpustack.gateway import get_async_k8s_config
+from gpustack.gateway import get_async_k8s_config, get_gpustack_higress_registry
 from gpustack.gateway.plugin_refresh import refresh_http_wasm_plugins
 from gpustack.gateway.plugins import verify_published_plugin_modules
 from gpustack.envs import (
@@ -307,6 +307,7 @@ class Server:
         self._gateway_metrics_stop: Optional[asyncio.Event] = None
         self._gateway_metrics_flusher_task: Optional[asyncio.Task] = None
         self._gateway_metrics_drain_task: Optional[asyncio.Task] = None
+        self._gateway_metrics_deadline = 0.0
         self._uvicorn_server: Optional[uvicorn.Server] = None
         self._uvicorn_serve_task: Optional[asyncio.Task] = None
         self._pid_file: Optional[Path] = None
@@ -715,7 +716,6 @@ class Server:
     async def _graceful_shutdown(self) -> None:
         """Stop accepting HTTP requests, wait for in-flight requests, then flush usage."""
         try:
-            await self._cancel_gateway_plugin_refresh()
             if (
                 self._uvicorn_server is not None
                 and self._uvicorn_serve_task is not None
@@ -746,6 +746,10 @@ class Server:
     async def _drain_gateway_metrics(self) -> None:
         """Stop the periodic metrics flusher once and drain buffered rows."""
         if self._gateway_metrics_drain_task is None:
+            self._gateway_metrics_deadline = (
+                asyncio.get_running_loop().time()
+                + _SERVER_GATEWAY_METRICS_SHUTDOWN_BUDGET_SECONDS
+            )
             self._gateway_metrics_drain_task = asyncio.create_task(
                 drain_gateway_metrics_flusher(
                     self._gateway_metrics_stop,
@@ -1375,6 +1379,10 @@ class Server:
             session=session,
             fields={"deleted_at": None},
         )
+        models = await Model.all_by_fields(
+            session=session,
+            fields={"deleted_at": None},
+        )
         model_instances = await ModelInstance.all_by_fields(
             session=session,
             fields={"deleted_at": None},
@@ -1453,6 +1461,12 @@ class Server:
             model_instances=model_instances,
             workers=workers,
             k8s_config=k8s_config,
+            model_ids=[model.id for model in models],
+            entry_upstream=(
+                get_gpustack_higress_registry(self.config)
+                if self.config.gateway_mode == GatewayModeEnum.embedded
+                else None
+            ),
         )
 
     async def _cleanup_ai_proxy_config(self):
