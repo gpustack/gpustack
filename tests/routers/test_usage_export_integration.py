@@ -727,7 +727,7 @@ async def test_no_split_remedy_is_offered_when_the_split_would_be_refused(
     """
     monkeypatch.setattr(usage_routes.envs, "USAGE_EXPORT_MAX_ROWS", 1)
     monkeypatch.setattr(usage_routes.envs, "USAGE_EXPORT_MAX_SPLIT_MEMBERS", 2)
-    payload = {**RANGE, "format": "csv", "group_by": ["date", "user"]}
+    payload = {**RANGE, "group_by": ["date", "user"]}
 
     estimate = (
         await client.post("/usage/breakdown/export/estimate", json=payload)
@@ -824,7 +824,7 @@ async def test_estimate_carries_the_columns_the_file_will_have(client):
 @pytest.mark.asyncio
 async def test_estimate_columns_match_the_exported_header_row(client):
     """Whatever the estimate promises, the file must deliver."""
-    payload = {**RANGE, "format": "csv", "group_by": ["date", "user"]}
+    payload = {**RANGE, "group_by": ["date", "user"]}
     estimate = await client.post("/usage/breakdown/export/estimate", json=payload)
     exported = await client.post("/usage/breakdown/export", json=payload)
 
