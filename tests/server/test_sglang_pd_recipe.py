@@ -169,6 +169,29 @@ def test_sglang_native_only_runner_uses_the_packaged_router_version():
     assert any(reason.code == 'sglang_gateway_missing' for reason in legacy.reasons)
 
 
+@pytest.mark.parametrize('router', [None, 'SGLang Router', 'SGLang Model Gateway'])
+def test_a_runner_that_lists_no_gateway_package_does_not_launch_the_gateway(router):
+    """A catalog Runner lists what it ships. SGLang images from 1.0.0 carry only
+    the native sgl-router and list no Router package at all; a Router launched
+    as the Python Gateway there exits at once and the group never serves."""
+    engine = _engine(
+        service_version='1.0.0',
+        bundles=None,
+        image_manifest_digest=None,
+        dependencies={'sglang': '1.0.0', 'mooncake-transfer-engine': '0.3.14'},
+    )
+    model = _deployment(router)
+    model.backend_version = '1.0.0'
+    resolved = resolve_pd_deployment(model, {'nvidia'}, {}, {'SGLang': [engine]})
+    assert resolved.plan is not None, resolved.reasons
+    if router == 'SGLang Model Gateway':
+        assert resolved.plan.router == 'SGLang Model Gateway'
+        assert any(r.code == 'sglang_gateway_missing' for r in resolved.reasons)
+    else:
+        assert resolved.plan.router == 'sgl-router'
+        assert resolved.plan.roles['router'].entrypoint == ['sgl-router']
+
+
 @pytest.mark.parametrize(
     ('mode', 'expected', 'fallback'),
     [
