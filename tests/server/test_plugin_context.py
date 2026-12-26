@@ -34,7 +34,10 @@ from gpustack.extension import (
     PluginContext,
     plugin_needs_instantiation,
 )
+from gpustack.monitoring import gateway_load
 from gpustack.schemas.config import GatewayModeEnum
+from gpustack.schemas.models import AutoscalingPolicy, ScalingStatus
+from gpustack.server import cold_start, engine_sleep, scaling_intent
 from gpustack.server.app import _load_extension_plugins
 from gpustack.server.coordinator.models import (
     _ModelRegistry,
@@ -42,6 +45,7 @@ from gpustack.server.coordinator.models import (
     get_model_for_topic,
     register_topic,
 )
+from gpustack.server.scaling_intent import displaced_replicas
 from gpustack.server.server import Server
 
 
@@ -190,6 +194,95 @@ def test_loader_collects_static_hooks_without_instantiating(monkeypatch):
     assert ctx.instance is None
     # Assembly order: migrations before wiring.
     assert StaticPlugin.calls == ["migrate", "setup"]
+
+
+class _Autoscaling(StaticPlugin):
+    @classmethod
+    def capabilities(cls):
+        return frozenset({"autoscaling", "known_to_a_later_core"})
+
+
+class _AutoscalingUndeclared(StaticPlugin):
+    """A plugin that does the work, built before it could say so."""
+
+    @classmethod
+    async def validate_model_write(cls, ctx, session, model_in, stored_model):
+        return None
+
+    @classmethod
+    def cold_start_gate(cls, ctx):
+        return None
+
+
+@pytest.mark.parametrize(
+    "plugin, provided, warned",
+    [
+        (StaticPlugin, False, False),
+        (_Autoscaling, True, False),
+        (_AutoscalingUndeclared, True, True),
+    ],
+)
+def test_loader_tells_whether_autoscaling_is_provided(
+    monkeypatch, caplog, plugin, provided, warned
+):
+    monkeypatch.setattr(scaling_intent, "_autoscaling_provided", not provided)
+    _load_plugins(monkeypatch, [("any", plugin)])
+    assert ("Update the plugin" in caplog.text) == warned
+    status = ScalingStatus(displaced=2)
+    policy = AutoscalingPolicy(enabled=True)
+    assert displaced_replicas(policy, status) == (2 if provided else 0)
+    # Its count is fixed while its scaling is only observed.
+    observed = AutoscalingPolicy(enabled=True, dry_run=True)
+    assert displaced_replicas(observed, status) == 0
+
+
+@pytest.mark.parametrize(
+    "contract, says",
+    [(None, "too old"), (0, "too old"), (1, None), (2, "too new")],
+)
+def test_a_gate_that_does_not_fit_is_reported_with_the_versions(
+    monkeypatch, caplog, contract, says
+):
+    class Gate(Plugin):
+        @classmethod
+        def cold_start_gate(cls, ctx):
+            return object()
+
+        @classmethod
+        def get_version_info(cls):
+            return "v2.3.1-x", "abc1234"
+
+    if contract is not None:
+        Gate.cold_start_contract = classmethod(lambda cls: contract)
+    monkeypatch.setattr("gpustack.__version__", "v2.4.0")
+    monkeypatch.setattr("gpustack.server.cold_start.install_gate", lambda gate: None)
+
+    _load_plugins(monkeypatch, [("any", Gate)])
+
+    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errors) == (says is not None)
+    for message in errors:
+        assert "any v2.3.1-x (abc1234)" in message
+        assert "GPUStack v2.4.0" in message
+        assert says in message
+
+
+def test_nothing_of_plugins_loaded_before_is_left(monkeypatch):
+    async def requests(model_id):
+        return {}
+
+    monkeypatch.setattr(gateway_load, "_sources", [])
+    scaling_intent.set_autoscaling_provided(True)
+    cold_start.install_gate(object())
+    engine_sleep.install_keeper(object())
+    gateway_load.add_request_source(requests)
+
+    _load_plugins(monkeypatch, [])
+
+    assert scaling_intent._autoscaling_provided is False
+    assert cold_start._gate is None
+    assert engine_sleep._keeper is None
+    assert gateway_load._sources == []
 
 
 def test_a_plugin_without_a_gate_need_not_fit(monkeypatch, caplog):

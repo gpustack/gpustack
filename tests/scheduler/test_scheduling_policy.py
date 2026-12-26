@@ -12,6 +12,7 @@ from sqlmodel import SQLModel
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 import gpustack.schemas  # noqa: F401
+from gpustack.extension import Plugin, PluginContext
 from gpustack.policies.base import Allocated
 from gpustack.policies.resource_view import ResourceView
 from gpustack.policies.scorers import (
@@ -37,6 +38,7 @@ from gpustack.schemas.models import (
     SourceEnum,
 )
 from gpustack.schemas.workers import Worker, WorkerStateEnum
+from gpustack.server.server import Server
 from tests.fixtures.workers.fixtures import linux_nvidia_19_4090_24gx2
 
 State = ModelInstanceStateEnum
@@ -314,3 +316,31 @@ async def test_waking_skips_the_retry_delay_of_pending_instances_only(session):
 
 
 # --- registration ---
+
+
+def test_the_first_policy_offered_is_used():
+    offered = Policy()
+
+    class Silent(Plugin):
+        pass
+
+    class Offering(Plugin):
+        @classmethod
+        def scheduling_policy(cls, ctx):
+            return offered
+
+    def server(*plugins):
+        subject = object.__new__(Server)
+        contexts = {
+            plugin.__name__: PluginContext(
+                name=plugin.__name__, app=None, cfg=None, plugin_cls=plugin
+            )
+            for plugin in plugins
+        }
+        state = SimpleNamespace(plugin_contexts=contexts)
+        subject._app = SimpleNamespace(state=state)
+        return subject
+
+    assert server()._scheduling_policy() is None
+    assert server(Silent)._scheduling_policy() is None
+    assert server(Silent, Offering)._scheduling_policy() is offered

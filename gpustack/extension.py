@@ -26,17 +26,47 @@ land on the static hooks only.
 import logging
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Any, Coroutine, Dict, Generator, List, Optional, Tuple, TYPE_CHECKING
+from typing import (
+    Any,
+    Coroutine,
+    Dict,
+    FrozenSet,
+    Generator,
+    List,
+    Optional,
+    Tuple,
+    Type,
+    TYPE_CHECKING,
+)
 
 if TYPE_CHECKING:
     from fastapi import FastAPI, Request
 
     from gpustack.api.exceptions import HTTPException
     from gpustack.config.config import Config
+    from gpustack.scheduler.policy import SchedulingPolicy
+    from gpustack.schemas.models import (
+        Model,
+        ModelPublic,
+        ModelSpecBase,
+        ModelUpdate,
+    )
+    from gpustack.server.cold_start import ColdStartGate
     from gpustack.server.coordinator import Coordinator
     from sqlmodel.ext.asyncio.session import AsyncSession
 
 logger = logging.getLogger(__name__)
+
+# What a plugin can say it provides, see ``Plugin.capabilities``. Plugins may
+# spell the values out rather than import them: they are part of the contract.
+AUTOSCALING = "autoscaling"
+RESOURCE_POOLS = "resource_pools"
+
+# How core, the gateway's plugins and a ``ColdStartGate`` pass a waiting request on:
+# the headers, and which token opens what. Raise it with every change that one side
+# cannot make alone. A plugin spells out the number that it was written for, see
+# ``Plugin.cold_start_contract``.
+COLD_START_CONTRACT = 1
 
 
 @lru_cache(maxsize=1)
@@ -174,6 +204,62 @@ def plugin_needs_instantiation(plugin_cls: type) -> bool:
     return plugin_cls.__init__ is not Plugin.__init__
 
 
+def _overrides(plugin_cls: type, hook_name: str) -> bool:
+    default = getattr(Plugin, hook_name).__func__
+    return getattr(getattr(plugin_cls, hook_name), "__func__", None) is not default
+
+
+def carries_out_autoscaling_undeclared(plugin_cls: type) -> bool:
+    """Whether a plugin looks like it provides autoscaling but does not say so.
+
+    One built before ``Plugin.capabilities`` existed cannot say it. It is told by
+    checking policies and also answering for deployments scaled to zero.
+    """
+    return (
+        not plugin_needs_instantiation(plugin_cls)
+        and not _overrides(plugin_cls, "capabilities")
+        and _overrides(plugin_cls, "validate_model_write")
+        and _overrides(plugin_cls, "cold_start_gate")
+    )
+
+
+def report_cold_start_mismatch(name: str, plugin_cls: Type["Plugin"]) -> None:
+    """Log an error if the gate of a plugin does not fit to this server.
+
+    Requests to a deployment without replicas are refused then, with answers that
+    do not tell why.
+    """
+    contract = plugin_cls.cold_start_contract()
+    if contract == COLD_START_CONTRACT:
+        return
+    from gpustack import __version__, __git_commit__
+
+    version, commit = plugin_cls.get_version_info() or ("unknown", "unknown")
+    logger.error(
+        "Extension plugin %s %s (%s) does not fit to GPUStack %s (%s): it is too %s "
+        "(cold start contract %s, this server needs %s). Requests to deployments "
+        "without a running replica will fail. Install the plugin version that was "
+        "released with this GPUStack.",
+        name,
+        version,
+        commit,
+        __version__,
+        __git_commit__,
+        "old" if contract < COLD_START_CONTRACT else "new",
+        contract,
+        COLD_START_CONTRACT,
+    )
+
+
+def provided_capabilities(plugin_cls: Optional[type]) -> FrozenSet[str]:
+    """The capabilities that core may rely on with ``plugin_cls`` loaded."""
+    if plugin_cls is None or plugin_needs_instantiation(plugin_cls):
+        return frozenset()
+    if carries_out_autoscaling_undeclared(plugin_cls):
+        return frozenset((AUTOSCALING, RESOURCE_POOLS))
+    return frozenset(plugin_cls.capabilities())
+
+
 class Plugin:
     """Base class that all extension plugins must implement.
 
@@ -219,6 +305,23 @@ class Plugin:
     # ---- preferred (static) shape ----
     # The hooks below are collected only for subclasses that do NOT
     # override __init__; they receive the plugin's PluginContext.
+
+    @classmethod
+    def capabilities(cls) -> FrozenSet[str]:
+        """Name the features of core's API that this plugin carries out.
+
+        Core stores the settings of these features but does not act on them, so
+        it refuses them until a loaded plugin says that it does:
+
+        * ``"autoscaling"``: ``autoscaling_policy`` of a deployment. Core then
+          also leaves the replica count of an autoscaled deployment to the
+          plugin when somebody edits the deployment.
+        * ``"resource_pools"``: ``resource_pool_id`` of a deployment.
+
+        Unknown names are ignored, so a plugin may name one that only a later
+        core knows. Static shape only. Default: none.
+        """
+        return frozenset()
 
     @classmethod
     def migrate(cls, ctx: "PluginContext") -> None:
@@ -280,12 +383,56 @@ class Plugin:
         return []
 
     @classmethod
+    def scheduling_policy(cls, ctx: "PluginContext") -> Optional["SchedulingPolicy"]:
+        """Offer a policy that ranks waiting instances and withholds resources.
+
+        Called when this server starts scheduling, right before
+        :meth:`leader_async_tasks`, so the same plugin can keep what it returns
+        in ``ctx`` for its tasks. The first plugin that returns one wins.
+        Static shape only. Default: none, which leaves scheduling as it is.
+        """
+        return None
+
+    @classmethod
+    def cold_start_gate(cls, ctx: "PluginContext") -> Optional["ColdStartGate"]:
+        """Offer the gate that answers for deployments without replicas.
+
+        Called once during ``create_app``, right after :meth:`setup`. See
+        ``gpustack.server.cold_start`` for what the gate decides and which
+        requests it gets. Static shape only. Default: none, which leaves a
+        deployment without replicas without an upstream.
+        """
+        return None
+
+    @classmethod
+    def cold_start_contract(cls) -> int:
+        """The ``COLD_START_CONTRACT`` that :meth:`cold_start_gate` was written for.
+
+        Return the number itself, not core's constant: the constant always equals
+        the one of the core that is installed. Default: 0, for a plugin that does
+        not say.
+        """
+        return 0
+
+    @classmethod
     def setup_start_cmd(cls, parser) -> None:
         """Contribute arguments to the ``gpustack start`` argparse parser.
 
         Called at CLI-parse time, before ``Config`` is built and before
         any FastAPI app exists, so this must be a classmethod and must
         not depend on instance state.
+        """
+        pass
+
+    @classmethod
+    def setup_commands(cls, subparsers) -> None:
+        """Contribute ``gpustack`` commands of the plugin's own.
+
+        Called at CLI-parse time with what ``add_subparsers`` returned, after
+        core registered its commands. A command names what it runs the way core's
+        do, with ``set_defaults(func=...)``: a function that takes the parsed
+        arguments, or a class whose instance has a ``run`` method. Core's
+        commands are taken, and a failure here only costs the plugin its own.
         """
         pass
 
@@ -371,6 +518,87 @@ class Plugin:
         call. Static shape only: a legacy instance's same-named method is
         not dispatched to. WebSocket-scope authenticators hold no
         ``Request`` and stay hook-free by design. Default: no policy.
+        """
+        return None
+
+    @classmethod
+    async def prepare_model_update(
+        cls,
+        ctx: "PluginContext",
+        request: "Request",
+        model_id: int,
+        model_in: "ModelUpdate",
+    ) -> None:
+        """Do the slow part of :meth:`validate_model_write` ahead of the lock.
+
+        Runs when a user saves an edit of one deployment, before core locks its
+        row, so that nobody waits for the row meanwhile. Nothing is established
+        yet: the deployment may not exist, the caller may not be allowed to write
+        it, and both it and the edit may have changed by the time the row is
+        locked. Keep what is found for :meth:`validate_model_write`, which has to
+        make sure that it still applies.
+
+        ``model_in`` is a copy, and exceptions are only logged: the write can
+        neither be completed nor refused here. Open a session of your own if you
+        need one. Static shape only. Default: nothing to prepare.
+        """
+        return None
+
+    @classmethod
+    async def validate_model_write(
+        cls,
+        ctx: "PluginContext",
+        session: "AsyncSession",
+        model_in: "ModelSpecBase",
+        stored_model: "Optional[Model]",
+        *,
+        dry_run: bool = False,
+    ) -> None:
+        """Admit, complete or refuse a deployment write.
+
+        Runs for every create, update, rollback and import entry, after core
+        established that the caller may write the deployment. On an update the
+        stored row is locked and passed as ``stored_model``, and ``model_in``
+        may be sparse: ``model_fields_set`` tells a submitted field from an
+        absent one, whose effective value is the stored one. Import entries are
+        checked while planning, before the row is locked.
+
+        Raise an ``HTTPException`` to refuse. Assigning to a submitted field of
+        ``model_in`` completes the write with a default. Any other exception is
+        logged and the write fails (500). The hook shares the write's
+        transaction: query through ``session``, but do not commit it.
+
+        With ``dry_run`` nothing is written afterwards, as when an import is only
+        previewed. Lock no rows then: nobody should have to wait for a preview.
+        A hook that does not take the argument is called without it.
+
+        Core refuses a non-null ``autoscaling_policy`` or ``resource_pool_id``
+        on its own while no loaded plugin names it in :meth:`capabilities`, so
+        that neither reaches a hook unless something is there to validate it.
+        Static shape only.
+        Default: no policy.
+        """
+        return None
+
+    @classmethod
+    async def enrich_models(
+        cls,
+        ctx: "PluginContext",
+        session: "AsyncSession",
+        models: "List[ModelPublic]",
+        *,
+        include_evaluations: bool = False,
+    ) -> None:
+        """Fill derived read-only fields of model responses, in place.
+
+        Called with a page of the list, a single detail, or one watch event's
+        model, so query by the whole batch rather than per model. Expensive
+        per-model live evaluations (e.g. Prometheus queries) should only run
+        when ``include_evaluations`` is true (single-deployment detail reads),
+        never on list pages or watch events. The rows were already filtered
+        for the caller; anything else read here has to be safe to show to
+        whoever can see the deployment. A failure is logged and leaves the
+        fields unset. Static shape only. Default: nothing to add.
         """
         return None
 
