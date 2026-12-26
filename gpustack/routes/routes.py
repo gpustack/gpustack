@@ -400,6 +400,7 @@ worker_client_router.add_api_route(
     path="/traces/otlp",
     endpoint=request_traces.ingest_worker_traces,
     methods=["POST"],
+    dependencies=[Depends(request_traces.trace_upload_slot)],
     include_in_schema=False,
 )
 

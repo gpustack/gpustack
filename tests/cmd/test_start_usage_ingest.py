@@ -60,7 +60,7 @@ def test_usage_ingest_config_skips_the_external_auth_provider(tmp_path, monkeypa
     monkeypatch.setenv("GPUSTACK_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("GPUSTACK_GATEWAY_MODE", "disabled")
 
-    cfg = parse_args(_parse([]), for_usage_ingest=True)
+    cfg = parse_args(_parse([]), for_ingest=True)
 
     assert cfg.oidc_issuer is None
     assert cfg.external_auth_type is None
@@ -80,10 +80,29 @@ def test_usage_ingest_config_ignores_the_servers_tls_files(tmp_path, monkeypatch
     monkeypatch.setenv("GPUSTACK_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("GPUSTACK_GATEWAY_MODE", "disabled")
 
-    cfg = parse_args(_parse([]), for_usage_ingest=True)
+    cfg = parse_args(_parse([]), for_ingest=True)
 
     assert (cfg.ssl_ca_certfile, cfg.ssl_certfile, cfg.ssl_keyfile) == (
         None,
         None,
         None,
     )
+
+
+def test_trace_ingest_uses_the_servers_port_and_skips_interactive_auth(
+    tmp_path, monkeypatch
+):
+    from gpustack.cmd import trace_ingest
+    from gpustack.cmd.start import parse_args
+
+    monkeypatch.setenv("GPUSTACK_GATEWAY_MODE", "disabled")
+    monkeypatch.setenv("GPUSTACK_OIDC_ISSUER", "https://idp.invalid")
+    args = _parse(
+        ["--trace-ingest-port", "31082", "--data-dir", str(tmp_path)],
+        setup=trace_ingest.setup_trace_ingest_cmd,
+        command="serve-traces",
+    )
+    assert args.func is trace_ingest.run
+    cfg = parse_args(args, for_ingest=True)
+    assert cfg.trace_ingest_port == 31082
+    assert cfg.oidc_issuer is None

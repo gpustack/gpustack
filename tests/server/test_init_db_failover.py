@@ -34,6 +34,32 @@ async def _not_opengauss(_db_url):
     return False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "configured,overflow,expected", [(30, 20, 4), (2, 20, 2), (0, 0, 4), (2, 0, 2)]
+)
+async def test_ingest_pool_limit_keeps_smaller_database_limits(
+    monkeypatch, caplog, configured, overflow, expected
+):
+    monkeypatch.setattr(envs, "DB_POOL_SIZE", configured)
+    monkeypatch.setattr(envs, "DB_MAX_OVERFLOW", overflow)
+    monkeypatch.setattr(init_db_module, "is_opengauss", _not_opengauss)
+    with caplog.at_level("INFO", logger=init_db_module.__name__):
+        engine = await init_db_engine(POSTGRES_URL, pool_limit=4)
+    try:
+        assert engine.pool.size() == expected
+        assert engine.pool._max_overflow == 0
+        messages = [m for m in caplog.messages if "Database pool capped" in m]
+        if (configured, overflow) != (expected, 0):
+            assert len(messages) == 1
+            assert f"pool_size={expected}, max_overflow=0" in messages[0]
+            assert POSTGRES_URL not in messages[0]
+        else:
+            assert not messages
+    finally:
+        await engine.dispose()
+
+
 @pytest.fixture
 def contained_listen_events():
     """Undo the DDL listeners ``listen_events`` leaves on the shared metadata.
