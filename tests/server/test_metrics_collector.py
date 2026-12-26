@@ -22,6 +22,7 @@ from gpustack.server.metrics_collector import (
     _oversized_reported_id_warned_at,
     _resolve_metric_datetime,
     _resolve_usage_tokens,
+    _rollups_from_details,
     _validate_usage_metric,
     accumulate_gateway_metrics,
     create_or_update_model_usage,
@@ -212,14 +213,15 @@ def test_make_buffer_key():
         model_route_id=9,
         completed_at=_FIXED_COMPLETED_AT_MS,
     )
-    # Segment order: model_id, provider_id, model, user_id, access_key,
-    # organization_id, model_route_id, cluster_id, operation, date.
-    assert _make_buffer_key(m) == f"1..qwen3-0.6b.2.abc..9...{_FIXED_DATE_ISO}"
+    # Segment order: call_type, mcp_server_id, tool_name, model_id,
+    # provider_id, model, user_id, access_key, organization_id, model_route_id,
+    # cluster_id, operation, date.
+    assert _make_buffer_key(m) == f"model...1..qwen3-0.6b.2.abc..9...{_FIXED_DATE_ISO}"
 
 
 def test_make_buffer_key_none_fields():
     m = ModelUsageMetrics(model="qwen3-0.6b", completed_at=_FIXED_COMPLETED_AT_MS)
-    assert _make_buffer_key(m) == f"..qwen3-0.6b.......{_FIXED_DATE_ISO}"
+    assert _make_buffer_key(m) == f"model.....qwen3-0.6b.......{_FIXED_DATE_ISO}"
 
 
 def test_make_buffer_key_route_separates_otherwise_identical_metrics():
@@ -1179,6 +1181,125 @@ def test_validate_usage_metric_base_model_matches():
     metric = ModelUsageMetrics(model="qwen3-0.6b", model_id=5, user_id=2)
     models = {5: _fake_model(5, "qwen3-0.6b")}
     assert _validate_usage_metric(metric, models, {}, {2}, {}, {}) is True
+
+
+def test_an_mcp_metric_needs_no_model_or_provider():
+    """The model and provider columns are empty on an MCP row; its server and
+    tool are audit dimensions, not entities the row has to resolve."""
+    metric = ModelUsageMetrics(
+        model="docs",
+        call_type="mcp_tool",
+        mcp_server_id=7,
+        tool_name="docs___weather",
+        user_id=2,
+    )
+
+    assert _validate_usage_metric(metric, {}, {}, {2}, {}, {}) is True
+
+
+def test_an_mcp_metric_with_an_unknown_user_is_rejected():
+    metric = ModelUsageMetrics(
+        model="docs",
+        call_type="mcp_tool",
+        mcp_server_id=7,
+        tool_name="docs___weather",
+        user_id=2,
+    )
+
+    assert _validate_usage_metric(metric, {}, {}, set(), {}, {}) is False
+
+
+def test_an_mcp_metric_snapshots_the_server_name_and_owner():
+    server = SimpleNamespace(id=7, name="Docs MCP", owner_principal_id=42)
+    user = SimpleNamespace(id=5, name="carol", kind=PrincipalType.USER, is_admin=False)
+    metric = ModelUsageMetrics(
+        model="docs",
+        call_type="mcp_tool",
+        mcp_server_id=7,
+        tool_name="docs___weather",
+        user_id=5,
+    )
+
+    snapshot = _build_metric_snapshot(
+        metric, {}, {}, {5: user}, {}, {}, {}, {}, {7: server}
+    )
+
+    assert snapshot["model_id"] is None
+    assert snapshot["model_name"] == "Docs MCP"
+    assert snapshot["owner_principal_id"] == 42
+    assert snapshot["consumer_principal_id"] == 5
+
+
+def test_an_mcp_metric_with_no_server_row_keeps_the_reported_name():
+    """A deleted server leaves its reported slug and no owner, the same way a
+    deleted model leaves its name and id."""
+    user = SimpleNamespace(id=5, name="carol", kind=PrincipalType.USER, is_admin=False)
+    metric = ModelUsageMetrics(
+        model="docs",
+        call_type="mcp_tool",
+        mcp_server_id=7,
+        tool_name="docs___weather",
+        user_id=5,
+    )
+
+    snapshot = _build_metric_snapshot(metric, {}, {}, {5: user}, {}, {}, {}, {}, {})
+
+    assert snapshot["model_name"] == "docs"
+    assert "owner_principal_id" not in snapshot
+
+
+def test_mcp_rollups_split_by_server_and_tool():
+    """The aggregation key grows by the MCP dimensions so two tools on one
+    server never merge, and a model row never merges with either."""
+    details = [
+        ModelUsageMetrics(
+            model="docs",
+            call_type="mcp_tool",
+            mcp_server_id=7,
+            tool_name="docs___weather",
+            user_id=2,
+        ),
+        ModelUsageMetrics(
+            model="docs",
+            call_type="mcp_tool",
+            mcp_server_id=7,
+            tool_name="docs___time",
+            user_id=2,
+        ),
+        ModelUsageMetrics(model="docs", user_id=2),
+    ]
+
+    rollups = _rollups_from_details(details)
+
+    assert len(rollups) == 3
+    assert {rollup.tool_name for rollup in rollups} == {
+        None,
+        "docs___weather",
+        "docs___time",
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_metric_is_normalized_on_ingest():
+    metric = ModelUsageMetrics(
+        model="docs",
+        call_type="mcp_tool",
+        mcp_server_id=7,
+        tool_name="docs___weather",
+        mcp_session_id="sess-1",
+        input_bytes=-5,
+        output_bytes=USAGE_QUANTITY_MAX + 1,
+        mcp_error=True,
+        request_id="req-1",
+    )
+
+    await accumulate_gateway_metrics([metric])
+
+    (stored,) = gateway_details_buffer
+    assert stored.operation == OperationEnum.MCP_TOOL_CALL
+    assert stored.input_bytes == 0
+    assert stored.output_bytes == USAGE_QUANTITY_MAX
+    assert stored.mcp_error is True
 
 
 def test_validate_usage_metric_lora_route_binding_accepts_mismatch():

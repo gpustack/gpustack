@@ -3,6 +3,7 @@ import asyncio
 import base64
 import os
 import logging
+import re
 import yaml
 import copy
 from functools import partial
@@ -42,6 +43,7 @@ from gpustack.gateway.utils import (
     async_video_regexes,
     default_mcp_bridge_name,
     MCP_BRIDGE_KIND,
+    MCP_HUB_PATH,
     model_route_ingress_prefix,
     openai_model_prefixes,
     anthropic_model_exact,
@@ -53,6 +55,7 @@ from gpustack.gateway.utils import (
     get_default_mcpbridge_ref,
     hold_shared_object_lock,
     ensure_wasm_plugin,
+    mcp_registry_port,
     router_header_key,
     gpustack_original_path_header,
     gpustack_fallback_path_header,
@@ -62,13 +65,12 @@ from gpustack.gateway.ext_auth import (
     ext_auth_init_spec_diff,
     ext_auth_resource_name,
     ext_auth_spec,
+    mcp_server_prefix,
 )
 from gpustack.gateway.plugins import plugin_entry, plugin_spec_overrides
 from gpustack.routes.plugins import route_plugins
 
 logger = logging.getLogger(__name__)
-
-mcp_registry_port = 80
 
 # The caller identity every Higress plugin agrees on by constant, ext-auth
 # included. Named here because two plugins below have to spell it identically:
@@ -679,6 +681,51 @@ def transformer_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
     return resource_name, expected_spec
 
 
+mcp_provider_name = "gpustack-mcp-provider"
+
+
+def mcp_provider_plugin(
+    cfg: Config,
+    rules: List[Tuple[str, Dict[str, Any], List[Dict[str, Any]]]],
+) -> WasmPluginSpec:
+    """The CR that lets the mcp-provider plugin execute MCP policy at the edge.
+
+    One WasmPlugin per gateway. The plugin is loaded on every route
+    (``defaultConfigDisable=False``) and scopes itself through the per-ingress
+    rules, which Higress renders into the plugin's own ``_match_route_`` table:
+    it injects credentials and enforces tool policy only on the listed
+    ``mcp-server-<id>`` routes and is inert everywhere else, so a model route
+    is never touched. Keeping the plugin resident rather than gating it behind
+    ``defaultConfigDisable`` is what makes the rules take effect — a disabled
+    plugin is not invoked at all, and the ingress match alone does not wake it.
+    ``route_match_regexes`` stays as a defence-in-depth gate covering both the
+    per-server ingresses and the hub route (``mcp-server-hub-<suffix>``).
+
+    Each ingress rule layers that server's upstream auth and tool table over
+    the gate. ``tools`` is always rendered, even when empty: the plugin denies
+    a tool it cannot find, and absence is how a not-yet-approved tool reaches
+    the gateway.
+    """
+    return WasmPluginSpec(
+        defaultConfigDisable=False,
+        defaultConfig={
+            "route_match_regexes": [f"^{re.escape(mcp_server_prefix(cfg))}"],
+        },
+        failStrategy="FAIL_CLOSE",
+        matchRules=[
+            WasmPluginMatchRule(
+                ingress=[ingress_name],
+                configDisable=False,
+                config={"auth": auth, "tools": tools},
+            )
+            for ingress_name, auth, tools in rules
+        ],
+        phase="UNSPECIFIED_PHASE",
+        priority=115,
+        **plugin_spec_overrides(mcp_provider_name, cfg=cfg),
+    )
+
+
 class TokenEstimationOverride(BaseModel):
     """The router's ``tokenEstimation`` block as an operator may set it.
 
@@ -811,6 +858,12 @@ def generic_proxy_router_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
     ``defaultConfigDisable``, since flipping that rewrites Envoy's filter
     chain and tears down every live connection.
 
+    The ``mcp`` block names the hub and provider paths for MCP method
+    routing. It is rendered explicitly so the server is the contract rather
+    than the plugin's compiled-in default: discovery methods stay on the hub
+    route, while a namespaced ``tools/call`` is rewritten to its provider
+    route.
+
     Runtime shape after two generic routes (id=1 "route-one", id=2 "route-two")
     have been reconciled:
 
@@ -860,6 +913,15 @@ def generic_proxy_router_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
             "videoRegexes": [dict(rule) for rule in async_video_regexes],
             "videoIdRewriteOnRouteNamePrefix": [model_route_ingress_prefix],
             "aliasNameMapping": {},
+            # The MCP hub method router. Rendered explicitly rather than
+            # inherited from the plugin's default so the CR is the contract:
+            # discovery stays on the hub, a tools/call moves to its provider
+            # route under the fixed default Org.
+            "mcp": {
+                "enabled": True,
+                "hubPath": MCP_HUB_PATH,
+                "providerPathPrefix": "/mcp/default/",
+            },
             # The measurement behind the LB plugin's contextTokens / hasImage
             # group conditions; absent when the operator set nothing, which
             # leaves the plugin's defaults (and path-driven requests
@@ -1150,6 +1212,7 @@ def _spec_diff_for(
         )
     create_only = plugin_name in [
         gpustack_ai_proxy_name,
+        mcp_provider_name,
     ]
     return partial(spec_replace, expected_spec=plugin_spec, create_only=create_only)
 
@@ -1258,6 +1321,9 @@ def initialize_gateway(cfg: Config, timeout: int = 60, interval: int = 5):
             model_pre_route_plugin(cfg=cfg),
         ]
         if cfg.server_role() != Config.ServerRole.WORKER:
+            plugin_list.append(
+                (mcp_provider_name, mcp_provider_plugin(cfg=cfg, rules=[]))
+            )
             plugin_list.append(transformer_plugin(cfg=cfg))
             plugin_list.append(token_usage_plugin(cfg=cfg))
         route_plugin_diffs = _append_route_plugin_entries(cfg, plugin_list)

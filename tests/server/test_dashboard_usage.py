@@ -57,6 +57,9 @@ def test_boundaries_archives_and_scopes_compile_for_supported_dialects(dialect):
     for table in ('model_usages', 'model_usage_details', 'model_usage_details_archive'):
         assert f'{table}.consumer_principal_id = 7' in sql
         assert f'{table}.cluster_id = 3' in sql
+        # MCP tool calls share the tables but are metered per call, with no
+        # tokens to chart.
+        assert f'{table}.call_type = ' in sql
     assert "2026-10-26 16:00:00" in sql
     assert "2026-10-27 06:32:00" in sql
     assert (

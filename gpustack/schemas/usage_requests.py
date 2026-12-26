@@ -127,6 +127,11 @@ class UsageRequestItem(BaseModel):
     # An image request is metered in these rather than in tokens.
     image_count: int = 0
     image_pixels: int = 0
+    # ``model`` for an inference request, ``mcp_tool`` for an MCP tools/call.
+    call_type: Optional[str] = None
+    # The MCP function the call invoked, namespaced ``provider___tool``; null
+    # on a model row.
+    tool_name: Optional[str] = None
     # Streaming only; null on the non-streaming path.
     ttft_ms: Optional[int] = None
 

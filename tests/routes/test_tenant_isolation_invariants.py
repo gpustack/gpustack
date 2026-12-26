@@ -35,7 +35,6 @@ from gpustack.schemas.clusters import CloudCredential
 from gpustack.schemas.principals import OrgRole, PrincipalType
 from tests.routes.test_tenant_isolation_matrix import RUNTIME_ISOLATION_COVERED_TABLES
 
-
 # Non-admin routes mounted on v1_base_router whose handlers intentionally do not
 # take a TenantContext parameter (nor a route-local sub-dependency using one).
 # Adding a new non-tenant handler under v1_base_router requires explicit review

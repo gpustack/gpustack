@@ -1132,6 +1132,16 @@ def management_scope(
         )
 
 
+def mcp_scope(
+    request: Request, _current_user: Annotated[User, Depends(get_current_user)]
+):
+    scopes = get_scopes(request, _current_user)
+    if PermissionScope.ALL not in scopes and PermissionScope.MCP not in scopes:
+        raise ForbiddenException(
+            message="API key does not have permission to access MCP features"
+        )
+
+
 async def authenticate_worker_by_request_headers(
     header_dict: Dict[str, str],
     validate_proxy: Optional[bool] = None,

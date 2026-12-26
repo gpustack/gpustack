@@ -2455,6 +2455,9 @@ async def usage_summary(
     # filter maps onto the token consumer (model_usages.user_id) so the Tokens
     # headline narrows in lockstep with the compute/storage figures.
     tu = select().select_from(ModelUsage)
+    # MCP tool calls share the table but carry no tokens; they are metered per
+    # call and do not belong in the token headline.
+    tu = tu.where(ModelUsage.call_type == "model")
     if effective_scope == USAGE_SCOPE_SELF:
         tu = tu.where(ModelUsage.user_id == user.id)
     if org_id is not None:

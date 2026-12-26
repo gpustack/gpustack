@@ -215,6 +215,8 @@ def _build_request_item(row: Any) -> UsageRequestItem:
         image_count=int(row.image_count or 0),
         image_pixels=int(row.image_pixel_count or 0),
         ttft_ms=row.ttft_ms,
+        call_type=row.call_type,
+        tool_name=row.tool_name,
     )
 
 

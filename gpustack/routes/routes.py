@@ -22,6 +22,8 @@ from gpustack.routes import (
     gpu_instance_templates,
     inference_backend,
     me_orgs,
+    mcp_servers,
+    mcp_tools,
     metrics,
     model_evaluations,
     model_files,
@@ -426,6 +428,31 @@ tenant_routers = model_routers + [
         "prefix": "/model-routes",
         "tags": ["Model Routes"],
         "dependencies": _org_management_only,
+    },
+    # Reads are open to any org member (the handlers filter by
+    # TenantContext); writes gate inside each handler on the Org OWNER
+    # role, because members also list servers and open their detail pages.
+    {
+        "router": mcp_servers.router,
+        "prefix": "/mcp-servers",
+        "tags": ["MCP Servers"],
+    },
+    {
+        "router": mcp_servers.my_mcp_servers_router,
+        "prefix": "/my-mcp-servers",
+        "tags": ["My MCP Servers"],
+    },
+    # Tool catalog: reads filter by the parent server's Org inside the
+    # handlers; governance writes gate on the Org OWNER role.
+    {
+        "router": mcp_tools.router,
+        "prefix": "/mcp-tools",
+        "tags": ["MCP Tools"],
+    },
+    {
+        "router": mcp_tools.my_mcp_tools_router,
+        "prefix": "/my-mcp-tools",
+        "tags": ["My MCP Tools"],
     },
     {
         "router": model_evaluations.router,

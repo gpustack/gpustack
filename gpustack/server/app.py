@@ -23,12 +23,13 @@ from gpustack.routes import ui
 from gpustack.routes.routes import api_router, inference_router
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack.server.assistant_mcp import AssistantMCP
+from gpustack.server.mcp_hub import McpHub
 from gpustack.server.worker_tunnel import start_worker_tunnel_release_watcher
 from gpustack.server.db import async_session
 from gpustack.schemas.workers import Worker
 from gpustack.utils.forwarded import ForwardedHostPortMiddleware
 from gpustack.security import JWTManager
-from gpustack.gateway.utils import worker_websocket_connect_callback
+from gpustack.gateway.utils import MCP_HUB_PATH, worker_websocket_connect_callback
 from gpustack.websocket_proxy.message import RegisteredClientInfo
 from gpustack.websocket_proxy.message_server import MessageServerHandler
 
@@ -57,6 +58,7 @@ def create_app(cfg: Config) -> FastAPI:
     native_inference = cfg.gateway_mode == GatewayModeEnum.disabled
     log_access = log_export_configured(cfg)
     assistant_mcp = AssistantMCP(cfg)
+    mcp_hub = McpHub(cfg)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -97,6 +99,7 @@ def create_app(cfg: Config) -> FastAPI:
             try:
                 async with (
                     assistant_mcp.run(),
+                    mcp_hub.run(),
                     inference_tracing(
                         cfg.effective_trace_otlp_endpoint,
                         "server",
@@ -137,7 +140,19 @@ def create_app(cfg: Config) -> FastAPI:
         redoc_url=None if (cfg and cfg.disable_openapi_docs) else "/redoc",
         openapi_url=None if (cfg and cfg.disable_openapi_docs) else "/openapi.json",
     )
+    # The built-in assistant keeps its public endpoint at /mcp. It
+    # authenticates each request itself (management scope), so no external
+    # upstream or mcp-provider rule is involved.
     app.router.routes.append(Route("/mcp", endpoint=assistant_mcp))
+    # The aggregate hub is a separate endpoint. The gateway's hub ingress
+    # forwards MCP_HUB_PATH here; the hub authenticates each request itself
+    # (mcp scope for API keys). Discovery is answered from the database, and a
+    # tools/call for an external provider is rewritten by the gateway router
+    # to that provider's route before it reaches this process. Without a
+    # gateway there is no hub ingress and no provider routes to call, so the
+    # endpoint is not mounted at all rather than advertised and unreachable.
+    if not native_inference:
+        app.router.routes.append(Route(MCP_HUB_PATH, endpoint=mcp_hub))
     # Before patch_docs: it auto-mounts its own plain StaticFiles at /static
     # unless that path is already taken, and whichever mount lands first wins
     # every request under it. Registering ours first means the docs assets

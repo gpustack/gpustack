@@ -39,6 +39,7 @@ from gpustack.gateway import (
 )
 from gpustack.gateway.ext_auth import ext_auth_override
 from gpustack.gateway.utils import (
+    MCP_HUB_PATH,
     async_video_regexes,
     fallback_ingress_name,
     model_route_ingress_name,
@@ -296,6 +297,7 @@ class TestSupportedPlugins:
             "ai-statistics",
             "gpustack-ext-auth",
             "gpustack-generic-proxy-router",
+            "gpustack-mcp-provider",
             # the standalone model-mapper module was folded into gpustack-lb
             # (the context role reuses its CR name and behaviour), and the lb
             # capability band ships as separate modules.
@@ -342,7 +344,8 @@ class TestExtAuthPlugin:
         _, spec = self._build(namespace="default", gateway_namespace="higress-system")
         assert spec.defaultConfigDisable is False
         assert spec.defaultConfig["route_match_regexes"] == [
-            r"^default/ai\-route\-route\-"
+            r"^default/ai\-route\-route\-",
+            r"^default/mcp\-server\-",
         ]
         # No hand-written _rules_ anywhere: it cannot coexist with matchRules,
         # which the controller overwrites it with as soon as they are non-empty.
@@ -352,7 +355,10 @@ class TestExtAuthPlugin:
         _, spec = self._build(
             namespace="higress-system", gateway_namespace="higress-system"
         )
-        assert spec.defaultConfig["route_match_regexes"] == [r"^ai\-route\-route\-"]
+        assert spec.defaultConfig["route_match_regexes"] == [
+            r"^ai\-route\-route\-",
+            r"^mcp\-server\-",
+        ]
 
     def test_access_policy_never_appears_globally(self):
         """In defaultConfig it would declare every route public -- the exact
@@ -779,6 +785,15 @@ class TestGenericProxyRouterVideo:
             re.escape(model_route_ingress_prefix) + r"[0-9]+(\.fallback)?\.internal",
             fallback_ingress_name(model_route_ingress_name(12)),
         )
+
+    def test_renders_the_mcp_hub_block_explicitly(self):
+        # The CR, not the plugin's compiled-in default, names the hub and
+        # provider paths. The built-in assistant keeps /mcp.
+        assert self._spec().defaultConfig["mcp"] == {
+            "enabled": True,
+            "hubPath": MCP_HUB_PATH,
+            "providerPathPrefix": "/mcp/default/",
+        }
 
     def test_video_paths_are_body_driven_too(self):
         # The create has no regex: it is an ordinary model request whose

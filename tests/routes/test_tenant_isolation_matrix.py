@@ -41,6 +41,7 @@ from gpustack.routes import (
     gpu_instance_templates,
     gpu_instances,
     inference_backend,
+    mcp_servers,
     model_files,
     model_instances,
     model_provider,
@@ -71,6 +72,7 @@ from gpustack.schemas.gpu_instance_ssh_public_keys import GPUInstanceSSHPublicKe
 from gpustack.schemas.gpu_instance_templates import GPUInstanceTemplate
 from gpustack.schemas.gpu_instances import GPUInstance, GPUInstanceSpec
 from gpustack.schemas.inference_backend import InferenceBackend
+from gpustack.schemas.mcp_servers import McpServer
 from gpustack.schemas.model_files import ModelFile
 from gpustack.schemas.model_provider import (
     ModelProvider,
@@ -292,6 +294,18 @@ def _make_model_route() -> ModelRoute:
     )
 
 
+def _make_mcp_server() -> McpServer:
+    return McpServer(
+        id=1,
+        name=ORG_A_MARKER,
+        slug="org-a-server",
+        endpoint_url="https://mcp.example.com/mcp",
+        owner_principal_id=ORG_A_ID,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+
+
 def _make_cache_service() -> CacheService:
     return CacheService(
         id=1,
@@ -496,6 +510,23 @@ TENANT_RESOURCE_SPECS: Tuple[TenantResourceSpec, ...] = (
         build_org_a_row=_make_model_route,
         update_payload={"name": "hijacked"},
         enforces_global_write_guard=False,
+    ),
+    TenantResourceSpec(
+        table_name="mcp_servers",
+        prefix="/mcp-servers",
+        model=McpServer,
+        route_module=mcp_servers,
+        build_org_a_row=_make_mcp_server,
+        update_payload={
+            "name": "hijacked",
+            "endpoint_url": "https://mcp.example.com/mcp",
+        },
+        # GET /{id} is policy-gated rather than owner-gated: a cross-org
+        # AUTHED server is intentionally readable, and a grant can admit a
+        # caller from another Org. The consumption predicate is covered in
+        # test_mcp_server_my_servers.py.
+        has_get_by_id=False,
+        supports_watch=False,
     ),
     TenantResourceSpec(
         table_name="cache_services",

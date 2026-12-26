@@ -754,7 +754,9 @@ def _apply_usage_scope_and_filters(
 
 
 def _base_statement() -> Select:
-    return select().select_from(ModelUsage)
+    # The breakdown is a model-usage view: MCP tool calls share the table but
+    # are metered per call, with no tokens to break down.
+    return select().select_from(ModelUsage).where(ModelUsage.call_type == "model")
 
 
 def _date_scoped_statement(

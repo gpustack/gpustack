@@ -4,7 +4,7 @@ import logging
 import copy
 import math
 from contextlib import asynccontextmanager
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 from weakref import WeakValueDictionary
 from dataclasses import dataclass, field as dataclass_field
 from functools import partial
@@ -116,6 +116,10 @@ gpustack_generic_proxy_router_name = "gpustack-model-router"
 # different locks and the object is read-modify-written concurrently again.
 MCP_BRIDGE_KIND = "McpBridge"
 WASM_PLUGIN_KIND = "WasmPlugin"
+# The port Higress listens on for a ``static`` registry. The cluster's port is
+# 80 and the real address travels in the registry's domain as ``host:port``,
+# the same rule the usage-ingest and gpustack registries follow.
+mcp_registry_port = 80
 model_ingress_prefix = "ai-route-model-"
 model_route_ingress_prefix = "ai-route-route-"
 # Prefix of the EnvoyFilter an LB route carries, ahead of its ingress name.
@@ -1189,6 +1193,446 @@ def route_rule_ingress_names(
 
 def model_ingress_name(model_id: int) -> str:
     return f"{model_ingress_prefix}{model_id}"
+
+
+mcp_server_ingress_prefix = "mcp-server-"
+
+
+def mcp_server_ingress_name(server_id: int) -> str:
+    return f"{mcp_server_ingress_prefix}{server_id}"
+
+
+# The path the aggregate MCP hub is served at. One definition for the server
+# route, its Ingress, /token-auth's hub branch and the generic proxy router CR;
+# every one of them has to agree on where the hub lives.
+MCP_HUB_PATH = "/mcp-hub"
+
+
+mcp_server_hub_ingress_prefix = "mcp-server-hub-"
+
+
+def mcp_server_hub_ingress_name() -> str:
+    """The ingress name of the aggregate hub route.
+
+    The ``mcp-server-`` prefix is a naming contract with the gateway plugins:
+    ``gpustack-mcp-provider`` gates its route match on it, and the hub has to
+    fall inside the gate so the provider can inject the upstream credential
+    and enforce tool policy on a hub ``tools/call`` the router rewrites to a
+    provider route.
+    """
+    return f"{mcp_server_hub_ingress_prefix}mcp"
+
+
+def mcp_server_hub_ingress_names_for_plugins(
+    resource_namespace: str, gateway_namespace: str
+) -> str:
+    """The hub ingress name as a WasmPlugin match rule stores it."""
+    prefix = "" if resource_namespace == gateway_namespace else f"{resource_namespace}/"
+    return f"{prefix}{mcp_server_hub_ingress_name()}"
+
+
+def mcp_server_hub_policy_id() -> str:
+    """The id the hub carries in the flattened ext-auth policy lists.
+
+    The plugin recovers an id by stripping ``mcp-server-`` from the route
+    name, so the hub's ingress yields ``hub-mcp``. Derived from the ingress
+    name rather than spelled out so the two cannot drift.
+    """
+    return mcp_server_hub_ingress_name()[len(mcp_server_ingress_prefix) :]
+
+
+def mcp_server_ingress_names_for_plugins(
+    server_id: int, resource_namespace: str, gateway_namespace: str
+) -> str:
+    """The MCP ingress name as a WasmPlugin match rule stores it.
+
+    One name, not two: an MCP ingress has no ``.fallback`` sibling, so there
+    is no second route name for the rule to cover.
+    """
+    prefix = "" if resource_namespace == gateway_namespace else f"{resource_namespace}/"
+    return f"{prefix}{mcp_server_ingress_name(server_id)}"
+
+
+def mcp_server_registry_name(server_id: int) -> str:
+    return f"mcp-server-{server_id}"
+
+
+def mcp_server_public_path(owner_name: Optional[str], slug: str) -> str:
+    """The path a client connects to: ``/mcp/{owner_name}/{slug}``.
+
+    Always two segments, default Org included (``/mcp/default/{slug}``): the
+    path is the routing key and the readable identity, so it never collapses
+    the default Org away.
+    """
+    return f"/mcp/{owner_name or 'default'}/{slug}"
+
+
+def _is_higress_annotation(key: str) -> bool:
+    """Whether an annotation key belongs to Higress' own namespace.
+
+    Compared by the exact domain before the first ``/`` rather than with a
+    string prefix: ``higress.io`` is a domain, and a prefix test would also
+    accept an unrelated key such as ``higress.io.evil.example/...``.
+    """
+    return key.partition("/")[0] == "higress.io"
+
+
+def mcp_server_registry(server: Any) -> McpBridgeRegistry:
+    """The McpBridge registry entry for one external MCP server.
+
+    Same address-shape rule as providers and the usage ingest: an IP host is
+    ``static`` (Higress connects without DNS, and the cluster listens on 80
+    while the real address is the domain's ``host:port``), a hostname is
+    ``dns`` with the real port. A hostname in a static registry is rejected,
+    so the mode is derived from the address, never assumed.
+    """
+    parsed = urlparse(server.endpoint_url)
+    protocol = parsed.scheme
+    port = parsed.port or (443 if protocol == "https" else 80)
+    registry_type = (
+        "static" if parsed.hostname and is_ipaddress(parsed.hostname) else "dns"
+    )
+    if registry_type == "static":
+        domain = parsed.netloc
+        if parsed.port is None:
+            domain = f"{domain}:{port}"
+        registry_port = mcp_registry_port
+    else:
+        domain = parsed.hostname
+        registry_port = port
+    return McpBridgeRegistry(
+        domain=domain,
+        port=registry_port,
+        name=mcp_server_registry_name(server.id),
+        protocol=protocol,
+        type=registry_type,
+    )
+
+
+def generate_mcp_server_ingress(
+    ingress_name: str,
+    namespace: str,
+    server: Any,
+    public_path: str,
+    registry: McpBridgeRegistry,
+    hostname: Optional[str] = None,
+    tls: Optional[List[V1IngressTLS]] = None,
+    ingress_class_name: str = "higress",
+    tls_protocol_annotations: Optional[Dict[str, str]] = None,
+) -> k8s_client.V1Ingress:
+    """One Ingress per MCP server, routing its public path to the registry.
+
+    v1 speaks Streamable HTTP only, so the Ingress carries none of Higress'
+    MCP server annotations: nothing asks the gateway to run its own MCP
+    session handling, and the route is an ordinary route to the upstream
+    registry. The public path is globally unique per server, so an exact
+    match is enough; a second Exact entry covers the trailing-slash spelling
+    clients send. Neither matches a longer path, so a request below the
+    server's path falls through to the mirror route instead of reaching the
+    upstream. The path is also what ``/token-auth`` authorizes: the gateway
+    plugin derives it from the request before ext-auth runs, so no server id
+    needs to travel in a header -- a route-layer write would only reach the
+    upstream, and would hand an internal id to the external MCP server.
+    """
+    # A Streamable server's own path is whatever its endpoint URL names;
+    # only a root endpoint needs no rewrite.
+    upstream_path = server.upstream_path or (urlsplit(server.endpoint_url).path or None)
+    if upstream_path == "/":
+        upstream_path = None
+    annotations = {
+        "higress.io/destination": registry.get_service_name_with_port(),
+        "higress.io/ignore-path-case": "false",
+        **(tls_protocol_annotations or {}),
+    }
+    if registry.type == "dns" and registry.domain:
+        # Envoy forwards the downstream Host (the gateway's address) unless
+        # told otherwise, which a name-virtualized upstream rejects with 404.
+        annotations["higress.io/upstream-vhost"] = registry.domain
+    if upstream_path:
+        annotations["higress.io/rewrite-target"] = upstream_path
+    metadata = k8s_client.V1ObjectMeta(
+        name=ingress_name,
+        namespace=namespace,
+        annotations=annotations,
+        labels=managed_labels,
+    )
+    expected_rule = k8s_client.V1IngressRule(
+        http=k8s_client.V1HTTPIngressRuleValue(
+            paths=[
+                wrap_route(path=public_path, path_type="Exact"),
+                wrap_route(path=f"{public_path}/", path_type="Exact"),
+            ]
+        )
+    )
+    spec = k8s_client.V1IngressSpec(
+        ingress_class_name=ingress_class_name, rules=[expected_rule]
+    )
+    if hostname is not None:
+        hostname_rule = copy.deepcopy(expected_rule)
+        hostname_rule.host = hostname
+        spec.rules.append(hostname_rule)
+    spec.tls = tls
+    return k8s_client.V1Ingress(
+        api_version="networking.k8s.io/v1",
+        kind="Ingress",
+        metadata=metadata,
+        spec=spec,
+    )
+
+
+@retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
+async def ensure_mcp_server_ingress(
+    ingress_name: str,
+    ingress_class_name: str,
+    namespace: str,
+    server: Any,
+    public_path: str,
+    registry: McpBridgeRegistry,
+    event_type: EventType,
+    networking_api: k8s_client.NetworkingV1Api,
+):
+    """Create, replace or delete one MCP server's Ingress, write-on-diff."""
+    if event_type == EventType.DELETED:
+        try:
+            await networking_api.delete_namespaced_ingress(
+                name=ingress_name, namespace=namespace
+            )
+            logger.info(f"Deleted MCP server ingress {ingress_name}")
+        except ApiException as e:
+            if e.status != 404:
+                logger.error(f"Failed to delete ingress {ingress_name}: {e}")
+        return
+
+    try:
+        existing_ingress: Optional[k8s_client.V1Ingress] = (
+            await networking_api.read_namespaced_ingress(
+                name=ingress_name, namespace=namespace
+            )
+        )
+    except ApiException as e:
+        if e.status != 404:
+            logger.error(f"Failed to get ingress {ingress_name}: {e}")
+            return
+        existing_ingress = None
+    anchor = await mirror_from_anchor_ingress(
+        network_v1_client=networking_api,
+        gateway_namespace=namespace,
+        target_ingress_name=GATEWAY_MIRROR_INGRESS_NAME,
+    )
+    expected_ingress = generate_mcp_server_ingress(
+        ingress_name=ingress_name,
+        namespace=namespace,
+        server=server,
+        public_path=public_path,
+        registry=registry,
+        hostname=anchor.hostname,
+        tls=anchor.tls,
+        ingress_class_name=ingress_class_name,
+        tls_protocol_annotations=anchor.tls_protocol_annotations,
+    )
+
+    if existing_ingress is None:
+        await networking_api.create_namespaced_ingress(
+            namespace=namespace, body=expected_ingress
+        )
+        logger.info(f"Created MCP server ingress {ingress_name}")
+        return
+
+    if mcp_ingress_equal(existing=existing_ingress, expected=expected_ingress):
+        return
+    existing_ingress.spec = expected_ingress.spec
+    metadata = existing_ingress.metadata or k8s_client.V1ObjectMeta()
+    metadata.annotations = metadata.annotations or {}
+    expected_higress_keys = set()
+    for key, value in (expected_ingress.metadata.annotations or {}).items():
+        if _is_higress_annotation(key):
+            metadata.annotations[key] = value
+            expected_higress_keys.add(key)
+    for key in list(metadata.annotations.keys()):
+        if _is_higress_annotation(key) and key not in expected_higress_keys:
+            del metadata.annotations[key]
+    await networking_api.replace_namespaced_ingress(
+        name=ingress_name, namespace=namespace, body=existing_ingress
+    )
+    logger.info(f"Updated MCP server ingress {ingress_name}")
+
+
+def generate_mcp_hub_ingress(
+    ingress_name: str,
+    namespace: str,
+    destination: str,
+    hostname: Optional[str] = None,
+    tls: Optional[List[V1IngressTLS]] = None,
+    ingress_class_name: str = "higress",
+    tls_protocol_annotations: Optional[Dict[str, str]] = None,
+) -> k8s_client.V1Ingress:
+    """The Ingress routing the hub to the control plane.
+
+    The hub is served by the control plane itself, so the destination is the
+    server registry and no path rewrite is needed. The ingress name keeps the
+    ``mcp-server-`` prefix so the mcp-provider and ext-auth route gates cover
+    it even though the hub is not a registered server. The exact hub path and
+    its trailing-slash spelling are routed; anything below it falls through.
+    """
+    annotations = {
+        "higress.io/destination": destination,
+        "higress.io/ignore-path-case": "false",
+        **(tls_protocol_annotations or {}),
+    }
+    metadata = k8s_client.V1ObjectMeta(
+        name=ingress_name,
+        namespace=namespace,
+        annotations=annotations,
+        labels=managed_labels,
+    )
+    expected_rule = k8s_client.V1IngressRule(
+        http=k8s_client.V1HTTPIngressRuleValue(
+            paths=[
+                wrap_route(path=MCP_HUB_PATH, path_type="Exact"),
+                wrap_route(path=f"{MCP_HUB_PATH}/", path_type="Exact"),
+            ]
+        )
+    )
+    spec = k8s_client.V1IngressSpec(
+        ingress_class_name=ingress_class_name, rules=[expected_rule]
+    )
+    if hostname is not None:
+        hostname_rule = copy.deepcopy(expected_rule)
+        hostname_rule.host = hostname
+        spec.rules.append(hostname_rule)
+    spec.tls = tls
+    return k8s_client.V1Ingress(
+        api_version="networking.k8s.io/v1",
+        kind="Ingress",
+        metadata=metadata,
+        spec=spec,
+    )
+
+
+@retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
+async def ensure_mcp_hub_ingress(
+    ingress_name: str,
+    ingress_class_name: str,
+    namespace: str,
+    destination: str,
+    networking_api: k8s_client.NetworkingV1Api,
+):
+    """Create, replace or leave the singleton hub Ingress, write-on-diff."""
+    try:
+        existing_ingress: Optional[k8s_client.V1Ingress] = (
+            await networking_api.read_namespaced_ingress(
+                name=ingress_name, namespace=namespace
+            )
+        )
+    except ApiException as e:
+        if e.status != 404:
+            logger.error(f"Failed to get ingress {ingress_name}: {e}")
+            return
+        existing_ingress = None
+    anchor = await mirror_from_anchor_ingress(
+        network_v1_client=networking_api,
+        gateway_namespace=namespace,
+        target_ingress_name=GATEWAY_MIRROR_INGRESS_NAME,
+    )
+    expected_ingress = generate_mcp_hub_ingress(
+        ingress_name=ingress_name,
+        namespace=namespace,
+        destination=destination,
+        hostname=anchor.hostname,
+        tls=anchor.tls,
+        ingress_class_name=ingress_class_name,
+        tls_protocol_annotations=anchor.tls_protocol_annotations,
+    )
+
+    if existing_ingress is None:
+        await networking_api.create_namespaced_ingress(
+            namespace=namespace, body=expected_ingress
+        )
+        logger.info(f"Created MCP hub ingress {ingress_name}")
+        return
+
+    if mcp_ingress_equal(existing=existing_ingress, expected=expected_ingress):
+        return
+    existing_ingress.spec = expected_ingress.spec
+    metadata = existing_ingress.metadata or k8s_client.V1ObjectMeta()
+    metadata.annotations = metadata.annotations or {}
+    expected_higress_keys = set()
+    for key, value in (expected_ingress.metadata.annotations or {}).items():
+        if _is_higress_annotation(key):
+            metadata.annotations[key] = value
+            expected_higress_keys.add(key)
+    for key in list(metadata.annotations.keys()):
+        if _is_higress_annotation(key) and key not in expected_higress_keys:
+            del metadata.annotations[key]
+    await networking_api.replace_namespaced_ingress(
+        name=ingress_name, namespace=namespace, body=existing_ingress
+    )
+    logger.info(f"Updated MCP hub ingress {ingress_name}")
+
+
+async def cleanup_mcp_server_ingresses(
+    namespace: str,
+    expected_names: List[str],
+    networking_api: k8s_client.NetworkingV1Api,
+):
+    """Delete managed MCP ingresses whose server row no longer exists."""
+    await _cleanup_managed_ingresses(
+        networking_api,
+        namespace=namespace,
+        expected_names=expected_names,
+        cleanup_prefix=mcp_server_ingress_prefix,
+        reason="orphaned",
+    )
+
+
+async def ensure_mcp_server_registries(
+    servers: List[Any],
+    namespace: str,
+    higress_api: NetworkingHigressIoV1Api,
+):
+    """Make the bridge's ``mcp-server-*`` entries match ``servers`` exactly.
+
+    Every MCP registry is recomputed from the rows and the prefix is the
+    delete key, so a server that was deleted -- or disabled, since a disabled
+    server has no ingress to send traffic to its registry -- drops out on the
+    same pass. Unrelated registries are kept: the prefix scopes the deletion.
+    """
+    desired = [mcp_server_registry(server) for server in servers if server.enabled]
+    await ensure_mcp_bridge(
+        client=higress_api,
+        namespace=namespace,
+        mcp_bridge_name=default_mcp_bridge_name,
+        desired_registries=desired,
+        to_delete_prefix=mcp_server_ingress_prefix,
+    )
+
+
+async def cleanup_mcp_server_gateway_artifacts(
+    servers: List[Any],
+    namespace: str,
+    gateway_namespace: str,
+    config: k8s_client.Configuration,
+    networking_api: Optional[k8s_client.NetworkingV1Api] = None,
+):
+    """Startup prune of MCP ingresses and registries whose row is gone."""
+    expected_names = [mcp_server_ingress_name(server.id) for server in servers]
+    # The hub ingress has no server row; keep it or the startup prune deletes
+    # the route the controller just ensured.
+    expected_names.append(mcp_server_hub_ingress_name())
+    await cleanup_ingresses(
+        namespace=namespace,
+        expected_names=expected_names,
+        config=config,
+        cleanup_prefix=mcp_server_ingress_prefix,
+        reason="orphaned",
+        networking_api=networking_api,
+    )
+    async with k8s_client.ApiClient(config) as client:
+        await ensure_mcp_server_registries(
+            servers=servers,
+            namespace=gateway_namespace,
+            higress_api=NetworkingHigressIoV1Api(client),
+        )
 
 
 def cluster_worker_prefix(cluster_id: int) -> str:

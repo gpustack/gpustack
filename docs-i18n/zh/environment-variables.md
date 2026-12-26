@@ -123,6 +123,16 @@ TLS 协议版本配置会写入 `GPUSTACK_GATEWAY_MIRROR_INGRESS_NAME` 指定的
 在 `incluster` 模式下，该 Ingress 由 Helm chart 管理，应在 chart 中设置 `server.ingress.tls.minProtocolVersion` / `maxProtocolVersion`。
 上述环境变量会被忽略，设置时会输出警告。变更会立即应用到该 Ingress，并在下次协调时应用到已有 LLM 路由；重启 Server 可立即传播。
 
+### MCP 服务配置 { #mcp-server-configuration }
+
+| 变量 | 描述 | 默认值 | 适用对象 |
+| --- | --- | --- | --- |
+| `GPUSTACK_MCP_TOOLS_DISCOVER_TIMEOUT_SECONDS` | 单次 MCP 工具发现（`initialize` + `tools/list`）的超时时间，单位为秒。 | `15` | Server |
+| `GPUSTACK_MCP_TOOLS_DISCOVER_CACHE_TTL_SECONDS` | 工具发现结果在内存中的缓存时间，单位为秒。在该时间窗口内重复打开详情页不会再次访问上游。 | `30` | Server |
+| `GPUSTACK_MCP_TOOLS_DISCOVER_MAX_RESPONSE_BYTES` | 单次发现允许读取的响应大小上限。 | `1048576` | Server |
+| `GPUSTACK_MCP_TOOLS_DISCOVER_MAX_TOOLS` | 单次发现保留的工具数量。 | `500` | Server |
+| `GPUSTACK_MCP_ALLOW_PRIVATE_CIDRS` | 逗号分隔的 CIDR 列表，工具发现目标解析到这些私有地址时仍允许访问。留空则拒绝所有私有地址；loopback、link-local、多播和保留地址始终被拒绝。例如 `10.0.0.0/8,fd00::/8` | (empty) | Server |
+
 最终进入网关插件**内部**配置的设置，应放在配置文件的 `gateway_plugin` 下，而不是通过此处的环境变量设置，从而让两种机制各自具有明确的生效时间：配置文件中的值在下次协调时生效，此处的环境变量在重启时生效。
 以下两个设置已移至配置文件，对应环境变量已弃用。但它们仍作为可由配置文件覆盖的默认值生效，避免升级时静默改变已有部署。设置其中任一变量都会输出警告。
 

@@ -100,7 +100,9 @@ def _utc(value: datetime) -> datetime:
 def usage_conditions(
     table: Any, consumer_id: Optional[int], cluster_id: Optional[int]
 ) -> List[Any]:
-    conditions = []
+    # MCP tool calls share the usage tables but are metered per call, with no
+    # tokens to chart. The model dashboard reads the model rows only.
+    conditions = [table.call_type == "model"]
     if consumer_id is not None:
         conditions.append(table.consumer_principal_id == consumer_id)
     if cluster_id is not None:
