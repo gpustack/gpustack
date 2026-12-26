@@ -674,11 +674,17 @@ async def record_model_usage(
         user_id=user.id if user is not None else None,
         model_id=model.id,
         model_route_id=getattr(request.state, "model_route_id", None),
-        # Capture cluster_id at request time so it survives a later model
-        # delete; the unified flusher prefers this over re-reading the
-        # live model row.
+        # Capture cluster_id and API key identity at request time so they
+        # survive a later model or key delete; the unified flusher prefers
+        # live rows when present and falls back to these snapshots.
         cluster_id=getattr(model, "cluster_id", None),
         access_key=api_key.access_key if api_key is not None else None,
+        api_key_id=api_key.id if api_key is not None else None,
+        api_key_name=api_key.name if api_key is not None else None,
+        api_key_is_custom=api_key.is_custom if api_key is not None else None,
+        api_key_owner_principal_id=(
+            api_key.owner_principal_id if api_key is not None else None
+        ),
         operation=operation,
         organization_id=organization_id,
     )

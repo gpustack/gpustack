@@ -27,7 +27,11 @@ from gpustack.schemas.model_usage import ModelUsage
 from gpustack.schemas.model_usage_details import ModelUsageDetails
 from gpustack.schemas.models import Model
 from gpustack.schemas.principals import Principal, PrincipalType
-from gpustack.server.metrics_collector import ModelUsageMetrics, store_usage_metrics
+from gpustack.server.metrics_collector import (
+    ModelUsageMetrics,
+    _make_buffer_key,
+    store_usage_metrics,
+)
 
 NOW = datetime(2026, 9, 11, 12, 0, 0)
 # 1757548800000 ms = 2026-09-11 UTC.
@@ -432,3 +436,185 @@ async def test_a_clean_flush_logs_nothing_at_info(session, caplog):
         await store_usage_metrics([], [_metric()])
 
     assert "usage ingest" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_deleted_api_key_preserves_request_time_attribution(session):
+    """Deleting an API key before pending usage flushes must not drop
+    api_key_id / api_key_name / consumer_principal_id on persisted rows."""
+    org = Principal(
+        id=20,
+        kind=PrincipalType.ORG,
+        name="acme-org",
+        source="local",
+        is_admin=False,
+        is_active=True,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    session.add(org)
+    await session.commit()
+
+    metric = _metric(
+        request_id="req-deleted-key",
+        access_key="ak_deleted_18",
+        api_key_id=18,
+        api_key_name="ephemeral-key",
+        api_key_is_custom=True,
+        api_key_owner_principal_id=20,
+    )
+
+    await store_usage_metrics([metric], [metric])
+
+    (detail,) = await _details(session)
+    (rollup,) = (await session.exec(select(ModelUsage))).all()
+    assert detail.api_key_id == 18
+    assert detail.api_key_name == "ephemeral-key"
+    assert detail.access_key == "ak_deleted_18"
+    assert detail.api_key_is_custom is True
+    assert detail.consumer_principal_id == 20
+    assert detail.consumer_name == "acme-org"
+    assert rollup.api_key_id == 18
+    assert rollup.api_key_name == "ephemeral-key"
+    assert rollup.consumer_principal_id == 20
+
+
+@pytest.mark.asyncio
+async def test_live_api_key_overrides_request_time_snapshot(session):
+    """When the API key row still exists at flush time, live row fields win."""
+    session.add(
+        ApiKey(
+            id=19,
+            name="renamed-key",
+            access_key="ak_live_19",
+            hashed_secret_key="hash_19",
+            user_id=7,
+            is_custom=False,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+    )
+    await session.commit()
+
+    metric = _metric(
+        request_id="req-live-key",
+        access_key="ak_live_19",
+        api_key_id=19,
+        api_key_name="old-name",
+        api_key_is_custom=True,
+    )
+
+    await store_usage_metrics([], [metric])
+
+    (detail,) = await _details(session)
+    assert detail.api_key_id == 19
+    assert detail.api_key_name == "renamed-key"
+    assert detail.api_key_is_custom is False
+
+
+@pytest.mark.asyncio
+async def test_recreated_custom_key_does_not_steal_deleted_key_attribution(session):
+    """Deleting custom key A and creating custom key B with the same access_key
+    before flush must keep key A's buffered metric attributed to key A."""
+    org_a = Principal(
+        id=21,
+        kind=PrincipalType.ORG,
+        name="org-a",
+        source="local",
+        is_admin=False,
+        is_active=True,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    org_b = Principal(
+        id=22,
+        kind=PrincipalType.ORG,
+        name="org-b",
+        source="local",
+        is_admin=False,
+        is_active=True,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    session.add(org_a)
+    session.add(org_b)
+    session.add(
+        ApiKey(
+            id=30,
+            name="recreated-key-b",
+            access_key="ak_shared_custom",
+            hashed_secret_key="hash_30",
+            user_id=7,
+            is_custom=True,
+            owner_principal_id=22,
+            created_at=NOW,
+            updated_at=NOW,
+        )
+    )
+    await session.commit()
+
+    metric_a = _metric(
+        request_id="req-old-custom-a",
+        access_key="ak_shared_custom",
+        api_key_id=29,
+        api_key_name="deleted-key-a",
+        api_key_is_custom=True,
+        api_key_owner_principal_id=21,
+    )
+
+    await store_usage_metrics([metric_a], [metric_a])
+
+    (detail,) = await _details(session)
+    (rollup,) = (await session.exec(select(ModelUsage))).all()
+    assert detail.api_key_id == 29
+    assert detail.api_key_name == "deleted-key-a"
+    assert detail.consumer_principal_id == 21
+    assert detail.consumer_name == "org-a"
+    assert rollup.api_key_id == 29
+    assert rollup.consumer_principal_id == 21
+
+
+@pytest.mark.asyncio
+async def test_gateway_deleted_key_ignores_x_organization_id_fallback(session):
+    """A gateway metric carrying access_key with api_key_id=None (deleted key)
+    must not fall back to client-supplied organization_id."""
+    org_spoof = Principal(
+        id=23,
+        kind=PrincipalType.ORG,
+        name="spoof-org",
+        source="local",
+        is_admin=False,
+        is_active=True,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    session.add(org_spoof)
+    await session.commit()
+
+    metric = _metric(
+        request_id="req-gw-deleted-key",
+        access_key="ak_gw_deleted",
+        api_key_id=None,
+        organization_id="23",
+    )
+
+    await store_usage_metrics([], [metric])
+
+    (detail,) = await _details(session)
+    # Falls back to caller's personal USER principal (user_id=7), not org 23.
+    assert detail.consumer_principal_id == 7
+
+
+def test_make_buffer_key_separates_distinct_keys_sharing_access_key():
+    """Two keys sharing access_key in one flush window must not merge."""
+    metric_a = _metric(
+        access_key="ak_shared_custom",
+        api_key_id=29,
+        api_key_owner_principal_id=21,
+    )
+    metric_b = _metric(
+        access_key="ak_shared_custom",
+        api_key_id=30,
+        api_key_owner_principal_id=22,
+    )
+    assert _make_buffer_key(metric_a) != _make_buffer_key(metric_b)
