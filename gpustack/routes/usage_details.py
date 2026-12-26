@@ -1145,6 +1145,7 @@ async def _export_query_response(
                 prefix=prefix,
                 context=context,
                 limit=envs.USAGE_EXPORT_MAX_ROWS,
+                export_format=request.format,
             )
         members = sum(
             export_split_plan({sheet_key: total}, envs.USAGE_EXPORT_MAX_ROWS).values()
