@@ -122,6 +122,9 @@ from gpustack.worker.backends.base import (
 
 logger = logging.getLogger(__name__)
 
+# Device types whose vLLM Ray workers ask for the "GPU" resource.
+_RAY_GPU_DEVICE_TYPES = ("cuda", "rocm")
+
 # vLLM only accepts a fixed set of values for --max-lora-rank; a rank in between
 # must be rounded up to the next allowed value.
 _VLLM_LORA_RANK_CHOICES = (8, 16, 32, 64, 128, 256, 320, 512)
@@ -2437,6 +2440,13 @@ class VLLMServer(InferenceServer):
             f"--max-worker-port={worker_port_max}",
             f"--node-ip-address={self._worker.ip}",
         ]
+        devices = self._get_selected_gpu_devices()
+        if devices and all(device.type in _RAY_GPU_DEVICE_TYPES for device in devices):
+            # Ray registers one accelerator type per node, the first its
+            # detectors report in no fixed order. Another device, such as the
+            # /dev/accel node of an NPU that Ray takes for a TPU, could win,
+            # and the GPUs the placement group asks for would not be there.
+            arguments.append(f"--num-gpus={len(devices)}")
         ports = [
             ContainerPort(
                 internal=port,
