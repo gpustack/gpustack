@@ -465,7 +465,7 @@ async def test_split_turns_an_over_limit_export_into_periods(client, monkeypatch
     monkeypatch.setattr(usage_routes.envs, "USAGE_EXPORT_MAX_ROWS", 6)
     response = await client.post(
         "/usage/breakdown/export",
-        json={**RANGE, "group_by": ["date", "user"], "split": "auto"},
+        json={**RANGE, "format": "csv", "group_by": ["date", "user"], "split": "auto"},
     )
 
     assert response.status_code == 200, response.text
@@ -505,15 +505,12 @@ async def test_date_grouped_export_defaults_to_date_order(client):
 
 
 @pytest.mark.asyncio
-async def test_split_is_csv_even_when_xlsx_was_requested(client, monkeypatch):
-    """Splitting is the escape hatch for a too-large export, so it has to be
-    the format that streams.
+async def test_split_honors_the_requested_xlsx_format(client, monkeypatch):
+    """Splitting changes the packaging, not the requested format.
 
-    Every part would fit a worksheet, so this is not a format limit — it is a
-    throughput one: a workbook must be assembled in full before any of it is
-    valid, and a split multiplies that by the part count. Measured on a
-    ~108k-row two-part export the download never finished. The estimate says
-    ``effective_format: "csv"`` up front so this is announced, not sprung.
+    The archive holds one workbook per part, each a complete xlsx file, so a
+    client that asked for xlsx never receives CSV shards it cannot parse as
+    the format it requested.
     """
     monkeypatch.setattr(usage_routes.envs, "USAGE_EXPORT_MAX_ROWS", 6)
     response = await client.post(
@@ -522,12 +519,16 @@ async def test_split_is_csv_even_when_xlsx_was_requested(client, monkeypatch):
     )
 
     assert response.status_code == 200, response.text
-    names = zipfile.ZipFile(io.BytesIO(response.content)).namelist()
-    assert all(name.endswith(".csv") for name in names)
+    archive = zipfile.ZipFile(io.BytesIO(response.content))
+    names = archive.namelist()
+    assert names and all(name.endswith(".xlsx") for name in names)
+    for name in names:
+        member = zipfile.ZipFile(io.BytesIO(archive.read(name)))
+        assert "xl/workbook.xml" in member.namelist()
 
 
 @pytest.mark.asyncio
-async def test_estimate_announces_csv_when_splitting_is_the_way_out(
+async def test_estimate_announces_xlsx_when_splitting_is_the_way_out(
     client, monkeypatch
 ):
     monkeypatch.setattr(usage_routes.envs, "USAGE_EXPORT_MAX_ROWS", 6)
@@ -539,9 +540,9 @@ async def test_estimate_announces_csv_when_splitting_is_the_way_out(
     payload = response.json()
     assert payload["exceeds_hard_limit"] is True
     assert payload["split_parts"] == 3
-    # The remedy the dialog is about to offer produces CSV; say so before the
-    # click rather than letting a .zip of .csv arrive unannounced.
-    assert payload["effective_format"] == "csv"
+    # The remedy the dialog is about to offer keeps the requested format;
+    # say so before the click so the promise matches the download.
+    assert payload["effective_format"] == "xlsx"
 
 
 @pytest.mark.asyncio
@@ -556,7 +557,7 @@ async def test_split_member_names_sort_into_reading_order(client, monkeypatch):
     monkeypatch.setattr(usage_routes.envs, "USAGE_EXPORT_MAX_ROWS", 2)
     response = await client.post(
         "/usage/breakdown/export",
-        json={**RANGE, "group_by": ["date", "user"], "split": "auto"},
+        json={**RANGE, "format": "csv", "group_by": ["date", "user"], "split": "auto"},
     )
 
     names = zipfile.ZipFile(io.BytesIO(response.content)).namelist()
@@ -575,6 +576,7 @@ async def test_split_keeps_table_and_period_on_separate_axes(client, monkeypatch
         "/usage/breakdown/export",
         json={
             **RANGE,
+            "format": "csv",
             "split": "auto",
             "sheets": [
                 {"key": "user", "group_by": ["date", "user"]},
@@ -601,7 +603,7 @@ async def test_a_dateless_grouping_can_still_be_split(client, monkeypatch):
     monkeypatch.setattr(usage_routes.envs, "USAGE_EXPORT_MAX_ROWS", 2)
     response = await client.post(
         "/usage/breakdown/export",
-        json={**RANGE, "group_by": ["user"], "split": "auto"},
+        json={**RANGE, "format": "csv", "group_by": ["user"], "split": "auto"},
     )
 
     assert response.status_code == 200, response.text
@@ -637,7 +639,7 @@ async def test_split_periods_each_fit_the_limit(client, monkeypatch):
     monkeypatch.setattr(usage_routes.envs, "USAGE_EXPORT_MAX_ROWS", 6)
     response = await client.post(
         "/usage/breakdown/export",
-        json={**RANGE, "group_by": ["date", "user"], "split": "auto"},
+        json={**RANGE, "format": "csv", "group_by": ["date", "user"], "split": "auto"},
     )
 
     assert response.status_code == 200, response.text
@@ -658,7 +660,7 @@ async def test_split_delivers_exactly_the_promised_number_of_files(client, monke
     then exceeded.
     """
     monkeypatch.setattr(usage_routes.envs, "USAGE_EXPORT_MAX_ROWS", 4)
-    payload = {**RANGE, "group_by": ["date", "user"]}
+    payload = {**RANGE, "format": "csv", "group_by": ["date", "user"]}
 
     estimate = (
         await client.post("/usage/breakdown/export/estimate", json=payload)
@@ -725,7 +727,7 @@ async def test_no_split_remedy_is_offered_when_the_split_would_be_refused(
     """
     monkeypatch.setattr(usage_routes.envs, "USAGE_EXPORT_MAX_ROWS", 1)
     monkeypatch.setattr(usage_routes.envs, "USAGE_EXPORT_MAX_SPLIT_MEMBERS", 2)
-    payload = {**RANGE, "group_by": ["date", "user"]}
+    payload = {**RANGE, "format": "csv", "group_by": ["date", "user"]}
 
     estimate = (
         await client.post("/usage/breakdown/export/estimate", json=payload)
@@ -751,7 +753,7 @@ async def test_split_refuses_to_produce_an_unbounded_number_of_files(
     monkeypatch.setattr(usage_routes.envs, "USAGE_EXPORT_MAX_SPLIT_MEMBERS", 2)
     response = await client.post(
         "/usage/breakdown/export",
-        json={**RANGE, "group_by": ["date", "user"], "split": "auto"},
+        json={**RANGE, "format": "csv", "group_by": ["date", "user"], "split": "auto"},
     )
 
     assert response.status_code == 422
@@ -822,7 +824,7 @@ async def test_estimate_carries_the_columns_the_file_will_have(client):
 @pytest.mark.asyncio
 async def test_estimate_columns_match_the_exported_header_row(client):
     """Whatever the estimate promises, the file must deliver."""
-    payload = {**RANGE, "group_by": ["date", "user"]}
+    payload = {**RANGE, "format": "csv", "group_by": ["date", "user"]}
     estimate = await client.post("/usage/breakdown/export/estimate", json=payload)
     exported = await client.post("/usage/breakdown/export", json=payload)
 
