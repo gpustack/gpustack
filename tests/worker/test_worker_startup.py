@@ -323,9 +323,12 @@ def test_worker_manager_sync_worker_status_serializes_concurrent_reports():
 
     manager = WorkerManager.__new__(WorkerManager)
     manager._status_sync_lock = threading.Lock()
+    manager._on_identity_update = None
     manager._clientset = Mock()
     manager._collector = Mock(timed_collect=timed_collect)
-    manager._status_client = Mock(create=lambda status: posted.append(status))
+    manager._status_client = Mock(
+        create=lambda status, include_identity=False: posted.append(status)
+    )
 
     t1 = threading.Thread(target=manager.sync_worker_status)
     t2 = threading.Thread(target=manager.sync_worker_status)

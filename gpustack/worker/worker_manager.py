@@ -80,6 +80,8 @@ class WorkerManager:
         """
         if self._status_client is None:
             return
+        identity = None
+        identity_rejected = False
         with self._status_sync_lock:
             try:
                 workerStatus = self._collector.timed_collect(self._clientset)
@@ -102,14 +104,18 @@ class WorkerManager:
                         else None
                     )
                 )
-                if status_code in (401, 403, 404) and self._on_identity_update is not None:
-                    try:
-                        self._on_identity_update(None)
-                    except Exception as cb_err:
-                        logger.debug(
-                            f"Failed to refresh worker identity after rejection: {cb_err}"
-                        )
-                return
+                identity_rejected = status_code in (401, 403, 404)
+                if not identity_rejected:
+                    return
+        if identity_rejected:
+            if self._on_identity_update is not None:
+                try:
+                    self._on_identity_update(None)
+                except Exception as cb_err:
+                    logger.debug(
+                        f"Failed to refresh worker identity after rejection: {cb_err}"
+                    )
+            return
         if self._on_identity_update is not None:
             try:
                 self._on_identity_update(identity)
