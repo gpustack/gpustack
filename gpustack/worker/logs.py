@@ -645,7 +645,12 @@ async def log_generator(path: str, options: LogOptions, start_at: Optional[int] 
                     for line in buffer[-options.tail :]:
                         yield line
                 else:
-                    async for line in read_all_lines(file, handoff):
+                    lines = (
+                        read_all_lines(file, handoff)
+                        if options.follow
+                        else _replay_lines(file)
+                    )
+                    async for line in lines:
                         yield line
 
                 if options.follow:
@@ -677,6 +682,19 @@ async def log_generator(path: str, options: LogOptions, start_at: Optional[int] 
         path = str(successor)
         options = replace(options, tail=-1)
         start_at = None
+
+
+async def _replay_lines(file: AsyncTextIOWrapper):
+    """Batch executor calls for finite replays while yielding complete lines."""
+    first = await file.readline()
+    if not first:
+        return
+    yield first
+
+    # The size hint limits read-ahead but allows a single long line to stay intact.
+    while lines := await file.readlines(1024):
+        for line in lines:
+            yield line
 
 
 async def read_all_lines(

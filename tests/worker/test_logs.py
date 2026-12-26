@@ -167,6 +167,35 @@ async def test_log_generator_default(sample_log_file):
 
 
 @pytest.mark.asyncio
+async def test_log_replay_batches_reads_without_combining_lines(tmp_path, monkeypatch):
+    path = tmp_path / "container.log"
+    lines = [
+        "ready\n",
+        *[f"step {i}\n" for i in range(1000)],
+        "图" * 8192 + "\n",
+        "end",
+    ]
+    path.write_text("".join(lines), encoding="utf-8")
+    batches = []
+    readlines = worker_logs.AsyncTextIOWrapper.readlines
+
+    async def record_batch(file, hint=-1):
+        batch = await readlines(file, hint)
+        batches.append(len(batch))
+        return batch
+
+    monkeypatch.setattr(worker_logs.AsyncTextIOWrapper, "readlines", record_batch)
+    stream = log_generator(str(path), LogOptions())
+    try:
+        assert normalize_newlines(await anext(stream)) == lines[0]
+        assert not batches
+        assert normalize_newlines([line async for line in stream]) == lines[1:]
+    finally:
+        await stream.aclose()
+    assert any(1 < size < len(lines) - 1 for size in batches)
+
+
+@pytest.mark.asyncio
 async def test_log_generator_tail(sample_log_file):
     options = LogOptions(tail=2)
     log_path = str(sample_log_file)
