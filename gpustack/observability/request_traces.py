@@ -86,6 +86,17 @@ _MAX_DETAIL_SPANS = 256
 _SEARCH_BATCH_SIZE = 100
 _IDENTIFIER_SEARCH_BATCH_SIZE = 10
 _TRACE_DETAIL_BATCH_SIZE = 10
+# The only span attributes a client is shown as they are, and their types.
+_SHOWN_ATTRIBUTES = {
+    "gpustack.pool.id": str,
+    "gpustack.pool.switch_id": int,
+    "gpustack.pool.queue_position": int,
+    "gpustack.pool.wait_seconds": float,
+    "gpustack.pool.drained_models": list,
+    "gpustack.pool.gpu_uuid": str,
+}
+_MAX_TEXT = 160
+_MAX_ITEMS = 32
 _TEMPO_QUERY_TIMEOUT = 8
 _TRACE_CACHE_TTL = 2
 _TRACE_CACHE_BYTES = 16 * 1024 * 1024
@@ -185,6 +196,9 @@ class RequestTraceSpan(BaseModel):
     engine: Optional[RequestEngineMetrics] = None
     reported_service: Optional[str] = None
     phase: Optional[EnginePhase] = None
+    attributes: Optional[Dict[str, Any]] = None
+    """What is known about a wait for a GPU of a resource pool, by the name of the
+    span attribute. No other attribute of a span is ever passed on."""
 
 
 class RequestTraceDetail(BaseModel):
@@ -386,15 +400,47 @@ def _number(value: Any) -> Optional[float]:
 def _attributes(values: List[dict]) -> Dict[str, Any]:
     result = {}
     for item in values:
-        name = item["key"]
-        for kind, value in item["value"].items():
-            if kind == "intValue":
-                result[name] = int(value)
-            elif kind == "stringValue" and value != "nil":
-                result[name] = value
-            elif kind in ("boolValue", "doubleValue"):
-                result[name] = value
+        value = _attribute_value(item["value"])
+        if value is not None:
+            result[item["key"]] = value
     return result
+
+
+def _attribute_value(value: Dict[str, Any]) -> Any:
+    """The value of an OTel attribute, None for one of a kind nobody needs."""
+    for kind, content in value.items():
+        if kind == "intValue":
+            return int(content)
+        if kind == "stringValue" and content != "nil":
+            return content
+        if kind in ("boolValue", "doubleValue"):
+            return content
+        if kind == "arrayValue":
+            # An empty list comes without its values.
+            items = map(_attribute_value, content.get("values") or [])
+            return [item for item in items if item is not None]
+    return None
+
+
+def _shown_attributes(span: "_Span") -> Optional[Dict[str, Any]]:
+    """What a span says about a wait for a GPU, and nothing else it carries.
+
+    Spans hold prompts, headers and whatever an engine adds, so only what is
+    listed here, in the form it is meant to have, leaves the server.
+    """
+    shown = {}
+    for name, expected in _SHOWN_ATTRIBUTES.items():
+        value = span.attrs.get(name)
+        if expected is list and isinstance(value, list):
+            texts = [item[:_MAX_TEXT] for item in value if isinstance(item, str)]
+            shown[name] = texts[:_MAX_ITEMS]
+        elif expected is str and isinstance(value, str):
+            shown[name] = value[:_MAX_TEXT]
+        elif expected is int and type(value) is int:
+            shown[name] = value
+        elif expected is float and _number(value) is not None:
+            shown[name] = value
+    return shown or None
 
 
 def _span_id(value: Optional[str]) -> Optional[str]:
@@ -1456,6 +1502,7 @@ def _display_span(span: _Span, start: int, parent: Optional[_Span]) -> RequestTr
             if role == "engine"
             else _router_phase(span)
         ),
+        attributes=_shown_attributes(span),
     )
 
 

@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from gpustack.gateway.client.networking_higress_io_v1_api import McpBridgeRegistry
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.model_routes import ModelRoute, ModelRouteTarget, TargetStateEnum
@@ -833,6 +834,39 @@ async def test_legacy_registry_failure_does_not_block_existing_target_notificati
 
 
 @pytest.mark.asyncio
+async def test_routes_learn_of_a_replica_after_its_upstream_and_credential(
+    monkeypatch,
+):
+    """A route written ahead of the upstream or the credential it relies on
+    answers 503 or 401 until the other catches up."""
+    from unittest.mock import MagicMock
+    from gpustack.server import controllers
+
+    order = []
+    monkeypatch.setattr(
+        controllers,
+        'notify_model_route_target',
+        AsyncMock(side_effect=lambda **kwargs: order.append('route')),
+    )
+    monkeypatch.setattr(controllers, 'sync_categories_and_meta', AsyncMock())
+    controller = controllers.ModelController.__new__(controllers.ModelController)
+    controller._disable_gateway = False
+    controller._config = MagicMock()
+    controller._ensure_model_mcp_bridge = AsyncMock(
+        side_effect=lambda *args: order.append('upstream')
+    )
+    controller._sync_model_ai_proxy = AsyncMock(
+        side_effect=lambda *args: order.append('credential')
+    )
+    controller._sync_decision_catalogue = AsyncMock()
+    model = _model()
+    await controller._sync_model_gateway(
+        None, model, Event(type=EventType.UPDATED, data=model)
+    )
+    assert order == ['upstream', 'credential', 'route']
+
+
+@pytest.mark.asyncio
 async def test_managed_rank_and_component_services_use_cluster_credentials(monkeypatch):
     services = [
         'model-5-1-dp0.static',
@@ -1350,3 +1384,46 @@ async def test_a_plain_priority_target_still_reads_the_live_seed(monkeypatch):
 
     assert captured["model"] is model
     assert captured["seeds"] == seeds
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_request_keeps_the_name_that_the_deployment_serves(
+    monkeypatch,
+):
+    """The request that starts a deployment goes through the same provider entry
+    as every later one: an alias becomes the deployment's name on the way to
+    whoever holds it, and a LoRA name stays."""
+    from unittest.mock import MagicMock
+
+    from gpustack.server import cold_start
+
+    model = _model()
+    model.lora_list = [LoraListEntry(lora_name="adapter-a")]
+    name = f"model-{MODEL_ID}-0"
+    monkeypatch.setattr(cold_start, "_gate", MagicMock())
+    monkeypatch.setattr(
+        cold_start,
+        "entry_registry",
+        lambda model_id: McpBridgeRegistry(name=name, type="static"),
+    )
+    nobody = AsyncMock(return_value=(None, [], {}))
+    prefix = "gpustack.server.controllers."
+    monkeypatch.setattr(prefix + "_load_model_destination_inputs", nobody)
+    services = await calculate_model_ai_proxy_services(None, model)
+    assert services == {f"{name}.static"}
+
+    captured = await _run_sync(
+        monkeypatch,
+        model,
+        [_target(1, overridden_model_name="base:adapter-a")],
+        {None: _destinations(*services)},
+    )
+
+    (rule,) = captured["kwargs"]["expected_match_rules"]
+    assert set(rule.service) == services
+    (provider,) = captured["kwargs"]["expected_providers"]
+    assert provider["modelMapping"] == {
+        "base": "base",
+        "base:adapter-a": "base:adapter-a",
+        "*": "base",
+    }

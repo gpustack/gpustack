@@ -46,9 +46,12 @@ from gpustack.gateway.client.extensions_higress_io_v1_api import (
     WasmPluginMatchRule,
 )
 from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
+    ENVOY_RATELIMITED_HEADER,
+    RETRY_ELSEWHERE_HEADER,
     NetworkingIstioIoV1Alpha3Api,
     EnvoyFilter,
     get_ingress_fallback_envoyfilter,
+    get_internal_headers_envoyfilter,
 )
 from gpustack.schemas.models import (
     BackendEnum,
@@ -80,6 +83,7 @@ from gpustack.utils.command import (
     vllm_priority_scheduling_state,
 )
 from gpustack.validation.pd.effective import resolve_parameters
+from gpustack.utils.engine_sleep import REQUEST_UNTOUCHED_HEADER
 from gpustack.utils.model_instance_workers import (
     ModelInstanceEndpoint,
     get_model_instance_workloads,
@@ -1201,6 +1205,14 @@ def model_prefix(model_id: int) -> str:
     return f"{model_id_prefix}{model_id}-"
 
 
+def model_entry_name(model_id: int) -> str:
+    """The upstream a deployment without running replicas has its requests sent to.
+
+    See ``gpustack.server.cold_start``. No instance has the id 0.
+    """
+    return f"{model_prefix(model_id)}0"
+
+
 def model_instance_prefix(
     model_instance: Union[ModelInstance, ModelInstancePublic],
 ) -> str:
@@ -1535,6 +1547,7 @@ def diff_registries(
     desired: List[McpBridgeRegistry],
     to_delete_prefix: Optional[str] = None,
     to_delete_names: Optional[List[str]] = None,
+    to_keep_names: Optional[Set[str]] = None,
 ) -> Tuple[bool, List[McpBridgeRegistry]]:
     desired_map = {
         reg.name: idx for idx, reg in enumerate(desired) if reg.name is not None
@@ -1547,10 +1560,14 @@ def diff_registries(
         if name not in desired_map:
             # delete registries that match the delete prefix or an exact name.
             # ``name`` is Optional[str]; a nameless entry matches nothing and
-            # is kept as unrelated.
-            if name is not None and (
-                (to_delete_prefix is not None and name.startswith(to_delete_prefix))
-                or name in to_delete_name_set
+            # is kept as unrelated, and so is one the caller asked to keep.
+            if (
+                name is not None
+                and name not in (to_keep_names or ())
+                and (
+                    (to_delete_prefix is not None and name.startswith(to_delete_prefix))
+                    or name in to_delete_name_set
+                )
             ):
                 need_update = True
             else:
@@ -1933,19 +1950,55 @@ async def ensure_mcp_bridge(
     desired_proxies: List[McpBridgeProxy] = None,
     to_delete_proxies_prefix: Optional[str] = None,
     to_delete_proxies_names: Optional[List[str]] = None,
+    to_keep_names: Optional[Set[str]] = None,
 ):
-    # Merge against the latest snapshot. Lock one attempt so another writer
-    # can make progress during retry backoff.
+    """Bring one caller's share of the bridge up to date.
+
+    Every deployment and provider has its upstreams in the same object, so a
+    write is a read-modify-write of everybody's entries. The API server built
+    into the all-in-one image accepts several writes of the same revision when
+    they arrive together, and all but one of them are lost. Writers of this
+    process therefore take turns, from the first read on.
+    """
+
+    before: Set[str] = set()
+
+    def update(bridge: McpBridge) -> bool:
+        nonlocal before
+        before = _service_names(bridge.spec.registries)
+        registry_need_update, registry_list = diff_registries(
+            existing=bridge.spec.registries or [],
+            desired=desired_registries,
+            to_delete_prefix=to_delete_prefix,
+            to_delete_names=to_delete_names,
+            to_keep_names=to_keep_names,
+        )
+        proxy_need_update = False
+        proxy_list = bridge.spec.proxies or []
+        if desired_proxies is not None:
+            proxy_need_update, proxy_list = diff_proxies(
+                existing=bridge.spec.proxies or [],
+                desired=desired_proxies,
+                to_delete_prefix=to_delete_proxies_prefix,
+                to_delete_names=to_delete_proxies_names,
+            )
+        if not registry_need_update and not proxy_need_update:
+            return False
+        registry_list.sort(key=lambda r: r.name or "")
+        proxy_list.sort(key=lambda r: r.name or "")
+        bridge.spec.registries = registry_list
+        bridge.spec.proxies = proxy_list
+        return True
+
     async with hold_shared_object_lock(MCP_BRIDGE_KIND, namespace, mcp_bridge_name):
-        existing_bridge = None
-        try:
-            mcpbridge_dict = await client.get_mcpbridge(namespace, mcp_bridge_name)
-            existing_bridge = McpBridge.model_validate(mcpbridge_dict)
-        except ApiException as e:
-            if e.status != 404:
-                raise
-        if existing_bridge is None:
-            mcpbridge_body = McpBridge(
+        bridge = await _read_mcp_bridge(client, namespace, mcp_bridge_name)
+        needs_write = bridge is None or await asyncio.to_thread(update, bridge)
+        if not needs_write:
+            await _name_upstreams(client, namespace, before)
+            return
+        if bridge is None:
+            before = set()
+            body = McpBridge(
                 metadata={
                     "name": mcp_bridge_name,
                     "namespace": namespace,
@@ -1955,43 +2008,17 @@ async def ensure_mcp_bridge(
                     registries=desired_registries, proxies=desired_proxies
                 ),
             )
-            await client.create_mcpbridge(
-                namespace=namespace,
-                body=mcpbridge_body,
-            )
-            logger.info(
-                f"Created MCP Bridge {mcp_bridge_name} in namespace {namespace}."
-            )
+            write, done = partial(client.create_mcpbridge, body=body), "Created"
         else:
-            registry_need_update, registry_list = diff_registries(
-                existing=existing_bridge.spec.registries or [],
-                desired=desired_registries,
-                to_delete_prefix=to_delete_prefix,
-                to_delete_names=to_delete_names,
-            )
-            proxy_need_update = False
-            proxy_list = existing_bridge.spec.proxies or []
-            if desired_proxies is not None:
-                proxy_need_update, proxy_list = diff_proxies(
-                    existing=existing_bridge.spec.proxies or [],
-                    desired=desired_proxies,
-                    to_delete_prefix=to_delete_proxies_prefix,
-                    to_delete_names=to_delete_proxies_names,
-                )
-
-            if registry_need_update or proxy_need_update:
-                registry_list.sort(key=lambda r: r.name or "")
-                proxy_list.sort(key=lambda r: r.name or "")
-                existing_bridge.spec.registries = registry_list
-                existing_bridge.spec.proxies = proxy_list
-                await client.edit_mcpbridge(
-                    name=mcp_bridge_name,
-                    namespace=namespace,
-                    body=existing_bridge,
-                )
-                logger.info(
-                    f"Updated MCP Bridge {mcp_bridge_name} in namespace {namespace}."
-                )
+            body = bridge
+            write = partial(client.edit_mcpbridge, name=mcp_bridge_name, body=body)
+            done = "Updated"
+        after = _service_names(body.spec.registries)
+        await _name_upstreams(client, namespace, before | after)
+        await write(namespace=namespace)
+        logger.info(f"{done} MCP Bridge {mcp_bridge_name} in namespace {namespace}.")
+        # The leading Server may have taken a name away that was unused so far.
+        await _name_upstreams(client, namespace, after)
 
 
 # Higress' spelling of the TLS version enum on an Ingress: dots, not the
@@ -2071,6 +2098,41 @@ def gateway_tls_annotations() -> Dict[str, str]:
     return annotations
 
 
+# When the gateway may send a request again. An engine must not work on the same
+# request twice, and once a request was sent nobody knows whether it began. So
+# only what never left the gateway counts: no connection was made, or the
+# upstream turned the stream away unprocessed. A 502 or 503 does not count, that
+# is also how a Worker reports an engine that broke off.
+#
+# Higress has no word for this. Its "error" and "timeout" stand for any 5xx, a
+# broken connection included. What follows "http_" is handed to Envoy's retry_on
+# as it is, though, which is how Envoy's own conditions get there. Without
+# "non_idempotent" a POST would not be sent again in any case.
+_RETRY_BEFORE_SENDING = "non_idempotent,http_connect-failure,http_refused-stream"
+
+# With other Servers behind the gateway there is one more case: a Server that
+# stops hands back the requests it holds, and says of each that no engine had it.
+# Envoy takes the name of that header from the request. The gateway adds it after
+# it dropped what the client sent, and does not pass it on.
+#
+# Envoy believes whoever answers, whatever the status. So this is only for routes
+# that lead nowhere but to Servers, see ``cold_start.may_ask_another_server``: an
+# engine or a provider that sent the header would be given the request again.
+#
+# More than one retry may be needed to reach the other Server: Envoy avoids the one
+# that failed only for a few draws, and prefers whoever has the fewest requests.
+_RETRY_ANNOTATION = "higress.io/proxy-next-upstream"
+_RETRIES_ANNOTATION = "higress.io/proxy-next-upstream-tries"
+_RETRIES = "2"
+_RETRY_ELSEWHERE = {
+    _RETRIES_ANNOTATION: "5",
+    _RETRY_ANNOTATION: f"{_RETRY_BEFORE_SENDING},http_retriable-headers",
+    "higress.io/request-header-control-add": (
+        f"x-envoy-retriable-header-names {RETRY_ELSEWHERE_HEADER}"
+    ),
+}
+
+
 def generate_model_ingress(
     ingress_name: str,
     namespace: str,
@@ -2083,21 +2145,32 @@ def generate_model_ingress(
     extra_annotations: Optional[Dict[str, str]] = None,
     ingress_class_name: str = "higress",
     tls_protocol_annotations: Optional[Dict[str, str]] = None,
+    retry_elsewhere: bool = False,
 ) -> k8s_client.V1Ingress:
-    retry_policies = "error,timeout,http_503,http_502,non_idempotent"
     matcher_op = "exact"
     annotations = {
         "higress.io/rewrite-target": "/$1$3",
         "higress.io/destination": destinations,
         "higress.io/ignore-path-case": 'true',
-        "higress.io/proxy-next-upstream-tries": '2',
-        "higress.io/proxy-next-upstream": retry_policies,
+        _RETRIES_ANNOTATION: _RETRIES,
+        _RETRY_ANNOTATION: _RETRY_BEFORE_SENDING,
+        # What an upstream says to the gateway or the Activator about retries is
+        # not for clients. Envoy has read it by the time the route removes it.
+        "higress.io/response-header-control-remove": ",".join(
+            (
+                ENVOY_RATELIMITED_HEADER,
+                REQUEST_UNTOUCHED_HEADER.lower(),
+                RETRY_ELSEWHERE_HEADER,
+            )
+        ),
         **higress_http_header_matcher(matcher_op, "x-higress-llm-model", route_name),
         # Copied off the anchor Ingress, not read from the environment: these
         # routes share a TLS listener with it, so a bound set on one and not the
         # other is a bound Higress may or may not end up applying.
         **(tls_protocol_annotations or {}),
     }
+    if retry_elsewhere:
+        annotations.update(_RETRY_ELSEWHERE)
     if extra_annotations is not None:
         annotations.update(extra_annotations)
     metadata = k8s_client.V1ObjectMeta(
@@ -2393,6 +2466,79 @@ def pending_tunnel_service_names(
 _DESTINATION_ANNOTATION = "higress.io/destination"
 
 
+async def add_model_ingress_destinations(
+    ingress_name: str,
+    namespace: str,
+    destinations: DestinationTupleList,
+    networking_api: k8s_client.NetworkingV1Api,
+    only_if: Optional[Callable[[], Awaitable[bool]]] = None,
+    retry_elsewhere: bool = False,
+) -> bool:
+    """Add the upstreams a route is about to name to its existing ingress,
+    keeping the ones it names now. Returns whether the ingress was written.
+
+    The gateway builds an upstream cluster only once an ingress refers to it
+    (Higress ``onlyPushRouteCluster``), while the LB plugin picks a cluster
+    by name from its own rule. A rule that names a new replica before the
+    ingress does sends requests to a cluster that does not exist yet: an
+    empty 503, ``cluster_not_found``. Called before the rule is written;
+    ``ensure_model_ingress`` afterwards settles the exact list, so a
+    replica that went away leaves the ingress only after the rule. The
+    weights written here are even and do not route anything: the LB
+    plugin's cluster_header choice displaces them. ``only_if`` is asked
+    only when there is something to write, and nothing is written unless it
+    holds.
+
+    Without ``retry_elsewhere`` the same write takes that retry off the route,
+    also when no upstream is missing: the rule may send requests to a backup
+    that the ingress does not name. The retry is only ever added by
+    ``ensure_model_ingress``, once nothing else is named any more.
+    """
+    try:
+        existing: k8s_client.V1Ingress = await networking_api.read_namespaced_ingress(
+            name=ingress_name, namespace=namespace
+        )
+    except ApiException as e:
+        if e.status == 404:
+            return False
+        raise
+    metadata = existing.metadata or k8s_client.V1ObjectMeta()
+    annotations = dict(metadata.annotations or {})
+    current = [
+        line.split(None, 1)[1].strip()
+        for line in annotations.get(_DESTINATION_ANNOTATION, "").splitlines()
+        if len(line.split(None, 1)) == 2
+    ]
+    wanted = [registry.get_service_name_with_port() for _, _, registry in destinations]
+    missing = [name for name in dict.fromkeys(wanted) if name not in current]
+    loses_retry = not retry_elsewhere and any(
+        annotations.get(key) == value for key, value in _RETRY_ELSEWHERE.items()
+    )
+    if not (missing or loses_retry) or (only_if is not None and not await only_if()):
+        return False
+    if missing:
+        names = list(dict.fromkeys(current + missing))
+        percentages = hamilton_calculate_weight([(1, len(names))])
+        annotations[_DESTINATION_ANNOTATION] = "\n".join(
+            f"{percentage}% {name}" for percentage, name in zip(percentages, names)
+        )
+    if loses_retry:
+        for key in _RETRY_ELSEWHERE:
+            annotations.pop(key, None)
+        annotations[_RETRY_ANNOTATION] = _RETRY_BEFORE_SENDING
+        annotations[_RETRIES_ANNOTATION] = _RETRIES
+    metadata.annotations = annotations
+    existing.metadata = metadata
+    await networking_api.replace_namespaced_ingress(
+        name=ingress_name, namespace=namespace, body=existing
+    )
+    logger.info(
+        f"Prepared model ingress {ingress_name} for its LB rule, "
+        f"added upstreams: {', '.join(missing) or 'none'}"
+    )
+    return True
+
+
 def _prospective_model_instance_endpoints(
     model_instance: Union[ModelInstance, ModelInstancePublic],
 ) -> List[ModelInstanceEndpoint]:
@@ -2511,6 +2657,7 @@ async def ensure_model_ingress(
     included_generic_route: Optional[bool] = False,
     included_proxy_route: Optional[bool] = False,
     extra_annotations: Optional[Dict[str, str]] = None,
+    retry_elsewhere: bool = False,
 ):
     """
     Ensure the model ingress resource in Kubernetes matches the desired state.
@@ -2526,6 +2673,7 @@ async def ensure_model_ingress(
         tls_secret_name (Optional[str]): TLS secret name for HTTPS ingress.
         included_generic_route (bool): Whether to include a generic '/' route for fallback traffic. Used in worker gateway.
         included_proxy_route (bool): Whether to include a proxy route for model traffic (e.g., /model/proxy/{model_name}). Used in server gateway.
+        retry_elsewhere (bool): Whether another Server may take what one that stops hands back.
     """
     if event_type == EventType.DELETED or not destinations:
         try:
@@ -2575,6 +2723,7 @@ async def ensure_model_ingress(
         extra_annotations=extra_annotations,
         ingress_class_name=ingress_class_name,
         tls_protocol_annotations=anchor.tls_protocol_annotations,
+        retry_elsewhere=retry_elsewhere,
     )
 
     if existing_ingress is None:
@@ -2857,6 +3006,7 @@ async def ensure_model_mcp_bridge(
     namespace: str,
     cluster_id: int,
     workers: Optional[Dict[int, Worker]] = None,
+    extra_registries: Optional[List[McpBridgeRegistry]] = None,
 ) -> List[McpBridgeRegistry]:
     desired_registry: List[McpBridgeRegistry] = []
     to_delete_prefix: Optional[str] = model_prefix(model_id)
@@ -2866,7 +3016,7 @@ async def ensure_model_mcp_bridge(
             for _, _, registry in model_instances_registry_list(
                 model_instances, workers, include_draining=True
             )
-        ]
+        ] + list(extra_registries or [])
     await ensure_mcp_bridge(
         client=networking_higress_api,
         namespace=namespace,
@@ -3088,6 +3238,61 @@ async def cleanup_orphaned_fallback_filters(
     )
 
 
+internal_headers_filter_name = "gpustack-internal-headers"
+
+
+@retry(stop=stop_after_attempt(5), wait=wait_fixed(2), reraise=True)
+async def ensure_internal_headers_filter(
+    namespace: str, networking_istio_api: NetworkingIstioIoV1Alpha3Api
+) -> bool:
+    """Have the gateway drop its own internal headers from clients' requests.
+
+    Returns:
+        Whether it does. The gateway may not know EnvoyFilters yet, or not yet
+        let GPUStack write them.
+    """
+    name = internal_headers_filter_name
+    expected = get_internal_headers_envoyfilter(name, namespace, {**managed_labels})
+    try:
+        await networking_istio_api.create_envoyfilter(namespace, expected)
+        return True
+    except ApiException as e:
+        if e.status in (403, 404):
+            return False
+        if e.status != 409:
+            raise
+    existing = EnvoyFilter.model_validate(
+        await networking_istio_api.get_envoyfilter(namespace, name)
+    )
+    if existing.spec != expected.spec:
+        existing.spec = expected.spec
+        await networking_istio_api.edit_envoyfilter(namespace, name, existing)
+    return True
+
+
+_INTERNAL_HEADERS_MAX_PAUSE_SECONDS = 60
+
+
+async def repeat_internal_headers_filter(
+    namespace: str, networking_istio_api: NetworkingIstioIoV1Alpha3Api
+) -> None:
+    """Try `ensure_internal_headers_filter` again until it succeeds.
+
+    Several Servers may do so at once: all want the same filter, and one that
+    finds it there leaves it alone.
+    """
+    pause = 1
+    while True:
+        await asyncio.sleep(pause)
+        try:
+            if await ensure_internal_headers_filter(namespace, networking_istio_api):
+                break
+        except Exception as e:
+            logger.debug("Cannot write %s: %s", internal_headers_filter_name, e)
+        pause = min(pause * 2, _INTERNAL_HEADERS_MAX_PAUSE_SECONDS)
+    logger.info("The EnvoyFilter %s is in place now", internal_headers_filter_name)
+
+
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
 async def ensure_fallback_filter(
     event_type: EventType,
@@ -3112,6 +3317,13 @@ async def ensure_fallback_filter(
     """
     if event_type == EventType.DELETED:
         try:
+            found = EnvoyFilter.model_validate(
+                await networking_istio_api.get_envoyfilter(
+                    namespace=namespace, name=ingress_name
+                )
+            )
+            if not match_labels((found.metadata or {}).get("labels"), managed_labels):
+                return
             await networking_istio_api.delete_envoyfilter(
                 name=ingress_name, namespace=namespace
             )
@@ -3964,7 +4176,20 @@ async def cleanup_mcpbridge_registry(
     workers: List[Worker],
     namespace: str,
     k8s_config: k8s_client.Configuration,
+    model_ids: Iterable[int] = (),
+    entry_upstream: Optional[McpBridgeRegistry] = None,
 ):
+    """Drop the upstreams of providers, deployments and instances that are gone.
+
+    Args:
+        model_ids: The deployments that exist. Their entries for requests that
+            wait for a replica stay: this runs before plugins are loaded, and
+            on Servers that do not lead, so it cannot tell which of them are in
+            use. The controller drops the ones that are not.
+        entry_upstream: Where those entries lead from now on. For a gateway that
+            starts together with this Server: whatever they led to besides it,
+            such as an activator, ended with the last start. None leaves them.
+    """
     worker_by_id = {worker.id: worker for worker in workers}
     networking_higress_api = NetworkingHigressIoV1Api(k8s_client.ApiClient(k8s_config))
     # cleanup providers
@@ -3995,12 +4220,23 @@ async def cleanup_mcpbridge_registry(
             model_instances, worker_by_id, include_draining=True
         )
     ]
+    entry_names = {model_entry_name(model_id) for model_id in model_ids}
+    if entry_upstream is not None:
+        bridge = await _read_mcp_bridge(
+            networking_higress_api, namespace, default_mcp_bridge_name
+        )
+        desired_registries += [
+            entry_upstream.model_copy(update={"name": registry.name})
+            for registry in (bridge.spec.registries or [] if bridge else [])
+            if registry.name in entry_names
+        ]
     await ensure_mcp_bridge(
         client=networking_higress_api,
         namespace=namespace,
         mcp_bridge_name=default_mcp_bridge_name,
         desired_registries=desired_registries,
         to_delete_prefix=to_delete_prefix,
+        to_keep_names=entry_names,
     )
 
 

@@ -388,3 +388,21 @@ class TestFallbackIngressAndFilter:
 
         assert ingress_calls[0]["event_type"] == EventType.DELETED
         assert filter_calls[0]["event_type"] == EventType.DELETED
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "names, expected",
+    [
+        (["model-1-0.static"], True),
+        (["provider-9.dns"], False),
+        (["model-1-0.static", "provider-9.dns"], False),
+    ],
+)
+async def test_a_backup_that_is_no_server_is_not_asked_again(
+    monkeypatch, names, expected
+):
+    route, target = _route(fallback_codes=["5xx"])
+    ctx = _Ctx(route, fallback_destinations=[(1, "m", _Registry(n)) for n in names])
+    (call,), _ = await _run(monkeypatch, [target], ctx)
+    assert call["retry_elsewhere"] is expected

@@ -271,6 +271,7 @@ from gpustack.server.pd.runtime import (
     pd_execution_model_from_revision,
     pd_state_after_reconcile,
 )
+from gpustack.server import cold_start
 from gpustack.server.engine_sleep import (
     note_refused_sleep,
 )
@@ -647,6 +648,11 @@ class ModelController:
             namespace=self._config.gateway_namespace,
             cluster_id=model.cluster_id,
             workers=worker_by_id,
+            extra_registries=(
+                [cold_start.entry_registry(model.id, self._config)]
+                if cold_start.prepares(model)
+                else None
+            ),
         )
 
     async def _sync_model_gateway(self, session, model, event):
@@ -4559,6 +4565,8 @@ def derive_route_target_state(
         return (
             TargetStateEnum.ACTIVE
             if is_model_servable(model)
+            # A backup is asked because something failed, and has to be ready.
+            or (cold_start.covers(model) and not target.fallback_status_codes)
             else TargetStateEnum.UNAVAILABLE
         )
     return TargetStateEnum.UNAVAILABLE
@@ -6454,6 +6462,23 @@ async def sync_gateway(
         getattr(route_owner, "id", None) == platform_principal_id(),
     )
     ingress_name = mcp_handler.model_route_ingress_name(model_route.id)
+    # The backups count too: the LB rule may pick one that the ingress leaves out.
+    retry_elsewhere = cold_start.may_ask_another_server(
+        cfg, destinations + fallback_destinations
+    )
+    if destinations and event_type != EventType.DELETED:
+        # The ingress is what makes the gateway build a replica's cluster;
+        # it has to name a new replica before the LB rule written below can.
+        from gpustack.routes.plugins.lb.reconciler import route_lb_enabled
+
+        await mcp_handler.add_model_ingress_destinations(
+            ingress_name=ingress_name,
+            namespace=cfg.get_namespace(),
+            destinations=destinations,
+            networking_api=networking_api,
+            only_if=partial(route_lb_enabled, cfg, session, model_route),
+            retry_elsewhere=retry_elsewhere,
+        )
     # One collector across every route plugin: the flush after dispatch turns
     # all their declarations into a single read-modify-write per shared CR.
     # The mapper's fallback rules and the fallback ingress/filter are the
@@ -6477,6 +6502,7 @@ async def sync_gateway(
         networking_api=networking_api,
         included_generic_route=False,
         included_proxy_route=model_route.generic_proxy,
+        retry_elsewhere=retry_elsewhere,
     )
     # Order by direction: when the ingress is going away (route deleted, or
     # no usable destination left), remove it BEFORE the plugins strip the LB
@@ -6562,6 +6588,9 @@ async def calculate_destinations(
         Tuple[int, int, mcp_handler.DestinationTupleList]
     ] = []
     targets = await ModelRouteTarget.all_by_field(session, "route_id", model_route.id)
+    if await cold_start.withholds_route(session, targets):
+        return [], []
+    rendered: List[Tuple[ModelRouteTarget, mcp_handler.DestinationTupleList]] = []
     for target in targets:
         if target.state != TargetStateEnum.ACTIVE:
             continue
@@ -6582,10 +6611,14 @@ async def calculate_destinations(
         if to_extend is None or len(to_extend) == 0:
             # no valid destination found
             continue
-        is_fallback_target = (
-            target.fallback_status_codes is not None
-            and len(target.fallback_status_codes) > 0
-        )
+        rendered.append((target, to_extend))
+    main = [item for item in rendered if not item[0].fallback_status_codes]
+    chosen = cold_start.choose_targets(main)
+    for item in rendered:
+        target, to_extend = item
+        is_fallback_target = bool(target.fallback_status_codes)
+        if not is_fallback_target and item not in chosen:
+            continue
         count = sum([count for count, _, _ in to_extend])
         # A fallback target is the fallback tier, not a share of normal
         # traffic. Its registries belong to the fallback ingress only: the
@@ -6730,12 +6763,20 @@ async def calculate_model_ai_proxy_services(
     model: Model,
 ) -> Set[str]:
     """Return all gateway service names for which ai-proxy should inject this
-    deployment's upstream credentials, including starting or recovering
-    instances that already have a resolvable registry and RUNNING instances on
-    TUNNEL workers whose tunnel address is not yet populated.
+    deployment's upstream credentials, including RUNNING instances on TUNNEL
+    workers whose tunnel address is not yet populated, and draining ones that
+    requests may still be on their way to.
+
+    A replica that is starting, asleep or unreachable gets its credential too.
+    The gateway applies this rule, the replica's upstream and the route that
+    picks it as separate pieces of configuration, in no fixed order. Were the
+    credential added only when the replica turns RUNNING -- the moment the
+    route starts to name it -- a request could reach the replica before it,
+    carrying the caller's own key, and the Worker would answer 401. Added
+    while the replica comes up, it is in place long before that.
     """
     cluster_registry, instances, workers = await _load_model_destination_inputs(
-        session, model, running_only=False
+        session, model, include_draining=True, running_only=False
     )
     if cluster_registry is not None:
         return {cluster_registry.get_service_name()}
@@ -6743,12 +6784,15 @@ async def calculate_model_ai_proxy_services(
         instances,
         workers,
         downstream_model_name=model.name,
+        include_draining=True,
     )
     service_names = {registry.get_service_name() for _, _, registry in destinations}
     service_names.update(mcp_handler.pending_tunnel_service_names(instances, workers))
     service_names.update(
         mcp_handler.prospective_model_instance_service_names(instances, workers)
     )
+    if cold_start.prepares(model):
+        service_names.add(cold_start.entry_registry(model.id).get_service_name())
     return service_names
 
 
@@ -6763,6 +6807,8 @@ async def calculate_model_destinations(
     LoRA module name reach vLLM intact.
     """
     downstream_model_name = overridden_model_name or model.name
+    if cold_start.covers(model):
+        return [(1, downstream_model_name, cold_start.entry_registry(model.id))]
     # The model name rides the destination tuple and is expressed on the
     # mapper/lb CR (candidate.modelName, modelMappers) — never as a
     # distinct service name. Every name a deployment serves, LoRA
@@ -9110,6 +9156,9 @@ async def notify_model_route_target(session: AsyncSession, model: Model, event: 
             "worker_inference_path",
             "instance_endpoints",
         ]
+        if cold_start.gate_installed():
+            # Whether requests go to the cold-start entry hangs on both.
+            related_fields += ["autoscaling_policy", "scaling_status"]
         for field in related_fields:
             if field in event.changed_fields:
                 should_notify = True
@@ -9780,11 +9829,7 @@ class ModelRouteTargetController:
             # `resolve_route_targets` are all defined off this target state,
             # so they follow from here. The route's weight / fallback / alias
             # mechanics are untouched.
-            target_state = (
-                TargetStateEnum.ACTIVE
-                if is_model_servable(model)
-                else TargetStateEnum.UNAVAILABLE
-            )
+            target_state = derive_route_target_state(target, model)
         if target.state != target_state:
             target.state = target_state
             await target.update(session=session, auto_commit=True)

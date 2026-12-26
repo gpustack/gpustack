@@ -19,6 +19,10 @@ HIGRESS_DEFAULT_CONFIG = Path("/etc/gpustack/data/defaultConfig")
 HIGRESS_CONFIGMAP = "configmaps/higress-config.yaml"
 
 _HCM = "envoy.filters.network.http_connection_manager"
+_HCM_TYPE = (
+    "type.googleapis.com/envoy.extensions.filters.network."
+    "http_connection_manager.v3.HttpConnectionManager"
+)
 _ROUTER = "envoy.filters.http.router"
 _CLUSTER = "gpustack-otlp-traces"
 
@@ -229,6 +233,98 @@ class NetworkingIstioIoV1Alpha3Api:
         return await self.custom_api.delete_namespaced_custom_object(
             GROUP, VERSION, namespace, PLURAL, name, body=body
         )
+
+
+# Request headers that scaling relies on and only the gateway itself writes, for the
+# next pass of a request. A later pass is a redirect inside the gateway, so a client
+# has no business sending them.
+INTERNAL_REQUEST_HEADERS = (
+    # Set by gpustack-lb: the deployment the request counts for.
+    "x-gpustack-lb-origin",
+    # Names the upstream, which can be the entry of a deployment.
+    "x-higress-target-cluster",
+    # Belongs to the route that names all upstreams, which no request may take.
+    "x-gpustack-upstreams",
+)
+
+# Envoy puts this on the requests it creates itself by a redirect, and takes it
+# off what clients send, except those from an address it trusts.
+_REDIRECT_MARK = "x-envoy-internal-route"
+
+
+def get_internal_headers_envoyfilter(
+    name: str, namespace: str, labels: Optional[Dict[str, str]] = None
+) -> EnvoyFilter:
+    """Take ``INTERNAL_REQUEST_HEADERS`` off the requests of clients.
+
+    It is the first HTTP filter, so no plugin and no route match sees them. The
+    filter chain runs again for a redirect, whose headers have to stay; only the
+    mark tells the two apart. ``internal_only_headers`` of the route
+    configuration would be the obvious place, but Higress selects routes by
+    scope, and Envoy cleans the headers without knowing the scope yet.
+
+    Envoy also trusts private addresses if the list of trusted ones is empty,
+    and older versions if there is none. So the list names an address nobody
+    has: 192.0.2.1 is reserved for documentation.
+    """
+    removals = "\n".join(
+        f'    headers:remove("{header}")' for header in INTERNAL_REQUEST_HEADERS
+    )
+    script = (
+        "function envoy_on_request(handle)\n"
+        "  local headers = handle:headers()\n"
+        f'  if headers:get("{_REDIRECT_MARK}") ~= "true" then\n'
+        f"{removals}\n"
+        "  end\n"
+        "end\n"
+    )
+    return EnvoyFilter.model_validate(
+        {
+            "metadata": {"name": name, "namespace": namespace, "labels": labels or {}},
+            "spec": {
+                "configPatches": [
+                    _merge_http_filter(
+                        "NETWORK_FILTER",
+                        {"name": _HCM},
+                        {
+                            "name": _HCM,
+                            "typed_config": {
+                                "@type": _HCM_TYPE,
+                                "internal_address_config": {
+                                    "cidr_ranges": [
+                                        {
+                                            "address_prefix": "192.0.2.1",
+                                            "prefix_len": 32,
+                                        }
+                                    ]
+                                },
+                            },
+                        },
+                    ),
+                    {
+                        "applyTo": "HTTP_FILTER",
+                        "match": {
+                            "context": "GATEWAY",
+                            "listener": {"filterChain": {"filter": {"name": _HCM}}},
+                        },
+                        "patch": {
+                            "operation": "INSERT_FIRST",
+                            "value": {
+                                "name": name,
+                                "typed_config": {
+                                    "@type": (
+                                        "type.googleapis.com/envoy.extensions."
+                                        "filters.http.lua.v3.Lua"
+                                    ),
+                                    "default_source_code": {"inline_string": script},
+                                },
+                            },
+                        },
+                    },
+                ]
+            },
+        }
+    )
 
 
 # The redirect budget a route gets when it carries no LB policy section.
@@ -562,10 +658,7 @@ def get_ingress_tracing_envoyfilter(
         "append_action": "ADD_IF_ABSENT",
     }
     hcm = {
-        "@type": (
-            "type.googleapis.com/envoy.extensions.filters.network."
-            "http_connection_manager.v3.HttpConnectionManager"
-        ),
+        "@type": _HCM_TYPE,
         # Treat this public listener as an edge even for private client IPs so
         # Envoy always assigns a fresh X-Request-Id (avoiding duplicate client
         # IDs collapsing usage records) and strips internal-only headers before

@@ -3,7 +3,8 @@ from pathlib import Path
 import grpc
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
-from typing import AsyncIterator, Dict, Iterator, Mapping, Optional
+from datetime import datetime
+from typing import Any, AsyncIterator, Dict, Iterator, Mapping, Optional, Sequence
 from urllib.parse import quote, unquote
 
 from opentelemetry import trace
@@ -130,6 +131,34 @@ def current_inference_span() -> trace.Span:
     if _INFERENCE_TRACER.get() is None:
         return trace.INVALID_SPAN
     return trace.get_current_span()
+
+
+def record_inference_phase(
+    name: str,
+    started: datetime,
+    ended: datetime,
+    attributes: Optional[Mapping[str, Any]] = None,
+    links: Sequence[trace.SpanContext] = (),
+) -> None:
+    """Add a span for something the current request went through.
+
+    Meant for phases whose limits are only known once they are over. Does
+    nothing while the request is not traced.
+
+    Args:
+        links: What else the phase belongs to, such as work that several
+            requests waited for together.
+    """
+    tracer = _INFERENCE_TRACER.get()
+    if tracer is None:
+        return
+    span = tracer.start_span(
+        name,
+        attributes=attributes,
+        links=[trace.Link(context) for context in links if context.is_valid],
+        start_time=int(started.timestamp() * 1_000_000_000),
+    )
+    span.end(end_time=int(ended.timestamp() * 1_000_000_000))
 
 
 def trace_log_fields() -> dict:

@@ -565,6 +565,12 @@ class Config(WorkerConfig, BaseSettings):
         self._derive_gateway_token = hmac.new(
             self.jwt_secret_key.encode(), b"gateway-metrics-push", hashlib.sha256
         ).hexdigest()
+        # Opens the entry of a deployment without running replicas, where nobody is
+        # asked for an API key any more. The gateway puts it on requests to such an
+        # entry only.
+        self._derive_entry_token = hmac.new(
+            self.jwt_secret_key.encode(), b"gateway-cold-start-entry", hashlib.sha256
+        ).hexdigest()
         # This marker only continues gateway tracing context. A separate,
         # domain-separated value keeps it from authorizing metrics, identity,
         # or trusted forwarded addresses if it is exposed independently.
@@ -1445,6 +1451,9 @@ class Config(WorkerConfig, BaseSettings):
 
     def get_derived_gateway_token(self) -> str:
         return self._derive_gateway_token
+
+    def get_derived_entry_token(self) -> str:
+        return self._derive_entry_token
 
     def get_derived_gateway_hop_marker(self) -> str:
         return self._derive_gateway_hop_marker

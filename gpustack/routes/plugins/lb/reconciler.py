@@ -281,11 +281,17 @@ async def render_route(
     candidates: List[Dict[str, Any]] = []
     model_mappers: Dict[str, Dict[str, str]] = {}
 
+    from gpustack.server import cold_start
+
+    if await cold_start.withholds_route(session, targets):
+        return None
     rendered_targets: List[Tuple[ModelRouteTarget, DestinationTupleList]] = []
     for target in active_targets:
         registries = await _destinations_for_target(session, target)
         if registries:
             rendered_targets.append((target, registries))
+    main = [item for item in rendered_targets if not _is_fallback_target(item[0])]
+    rendered_targets = cold_start.choose_targets(main) + rendered_targets[len(main) :]
 
     # A target's weight is its models' TOTAL share, so its endpoints split
     # it: handing the raw target weight to every candidate would scale each

@@ -5,6 +5,7 @@ import os
 import logging
 import yaml
 import copy
+import threading
 from functools import partial
 from typing import Any, Dict, Tuple, List, Optional, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -22,6 +23,7 @@ from gpustack.api.auth import (
     GATEWAY_ASSERTED_ACCESS_KEY_HEADER,
     GATEWAY_ASSERTED_KEY_REF_HEADER,
     GATEWAY_AUTH_TOKEN_HEADER,
+    GATEWAY_ENTRY_TOKEN_HEADER,
     GATEWAY_HOP_HEADER,
     GATEWAY_REQUEST_PRIORITY_HEADER,
 )
@@ -35,6 +37,9 @@ from gpustack.gateway.client import (
     McpBridgeRegistry,
     WasmPluginMatchRule,
     WasmPluginSpec,
+)
+from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
+    NetworkingIstioIoV1Alpha3Api,
 )
 from gpustack.gateway.labels_annotations import managed_labels, match_labels
 from gpustack.gateway.utils import (
@@ -50,6 +55,9 @@ from gpustack.gateway.utils import (
     gpustack_generic_proxy_router_name,
     mcp_ingress_equal,
     get_default_mcpbridge_ref,
+    ensure_internal_headers_filter,
+    internal_headers_filter_name,
+    repeat_internal_headers_filter,
     ensure_wasm_plugin,
     router_header_key,
     gpustack_original_path_header,
@@ -515,6 +523,9 @@ def _transformer_base_req_rules() -> List[Dict[str, Any]]:
             HeaderRule(
                 key=GATEWAY_AUTH_TOKEN_HEADER,
             ),
+            HeaderRule(
+                key=GATEWAY_ENTRY_TOKEN_HEADER,
+            ),
             # A caller must not be able to continue an arbitrary trace;
             # the mirror-ingress rule adds the server-derived value.
             HeaderRule(
@@ -839,6 +850,10 @@ def token_usage_plugin(cfg: Config) -> Tuple[str, WasmPluginSpec]:
             'header_add': {
                 GATEWAY_AUTH_TOKEN_HEADER: cfg.get_derived_gateway_token(),
             },
+            # Opens the entries of deployments, and is on no other request.
+            'entry_header_add': {
+                GATEWAY_ENTRY_TOKEN_HEADER: cfg.get_derived_entry_token(),
+            },
             # Which request headers land on each usage-detail row as tags.
             # The operator's list when configured, else the client's user
             # agent — see ``attribution_headers``.
@@ -1160,6 +1175,24 @@ def _append_route_plugin_entries(
     return route_plugin_diffs
 
 
+def _repeat_internal_headers_filter(cfg: Config) -> None:
+    """Go on in a thread of its own, which the start does not wait for and which
+    ends with the process."""
+
+    async def repeat():
+        configuration = get_async_k8s_config(cfg=cfg)
+        async with k8s_client.ApiClient(configuration=configuration) as api_client:
+            await repeat_internal_headers_filter(
+                cfg.gateway_namespace, NetworkingIstioIoV1Alpha3Api(api_client)
+            )
+
+    threading.Thread(
+        target=lambda: asyncio.run(repeat()),
+        name="internal-headers-filter",
+        daemon=True,
+    ).start()
+
+
 def initialize_gateway(cfg: Config, timeout: int = 60, interval: int = 5):
     if cfg.gateway_mode == GatewayModeEnum.disabled:
         return
@@ -1235,6 +1268,18 @@ def initialize_gateway(cfg: Config, timeout: int = 60, interval: int = 5):
             )
             await ensure_tls_secret(cfg=cfg, api_client=api_client)
             await ensure_mcp_resources(cfg=cfg, api_client=api_client)
+            if not await ensure_internal_headers_filter(
+                namespace=cfg.gateway_namespace,
+                networking_istio_api=NetworkingIstioIoV1Alpha3Api(api_client),
+            ):
+                logger.warning(
+                    "Cannot create the EnvoyFilter %s, since the gateway does not "
+                    "know the kind or GPUStack may not write it. GPUStack tries "
+                    "again, and until it succeeds the counts of requests for each "
+                    "deployment may be wrong",
+                    internal_headers_filter_name,
+                )
+                _repeat_internal_headers_filter(cfg)
             if cfg.gateway_mode != GatewayModeEnum.incluster:
                 await ensure_gateway_timeout(cfg=cfg, api_client=api_client)
                 await ensure_ingress_resources(cfg=cfg, api_client=api_client)

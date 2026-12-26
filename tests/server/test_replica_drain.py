@@ -276,6 +276,46 @@ async def test_a_long_stream_holds_its_replica_until_it_ends(
 
 
 @pytest.mark.asyncio
+async def test_the_upstream_of_a_draining_replica_outlives_its_route(
+    session, loads, monkeypatch
+):
+    """A route that still names a removed upstream fails its requests."""
+    monkeypatch.setattr(
+        controllers, "get_cluster_registry", AsyncMock(return_value=None)
+    )
+
+    async def names():
+        upstreams, workers = await controllers._model_gateway_registry_inputs(
+            session, model
+        )
+        registries = controllers.mcp_handler.model_instances_registry_list(
+            upstreams, workers, include_draining=True
+        )
+        routed = await controllers.calculate_model_destinations(session, model)
+        return (
+            {registry.name for _, _, registry in registries},
+            {registry.name for _, _, registry in routed},
+            await controllers.calculate_model_ai_proxy_services(session, model),
+        )
+
+    model = await _deploy(
+        session, [State.RUNNING, State.RUNNING], replicas=1, policy=POLICY
+    )
+    loads.update({1: BUSY, 2: ReplicaLoad(in_flight=5)})
+    await controllers.sync_replicas(session, model)
+
+    upstreams, routed, credentials = await names()
+    assert len(upstreams) == len(credentials) == 2
+    assert len(routed) == 1 and routed < upstreams
+
+    draining = (await _instances(session))[1]
+    draining.distributed_servers = DistributedServers(workloads=[], stop_requested=True)
+    await session.commit()
+    upstreams, routed, credentials = await names()
+    assert upstreams == routed and len(credentials) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("state", [State.STARTING, State.SLEEPING, State.UNREACHABLE])
 async def test_a_replica_has_its_upstream_and_credential_before_a_route_names_it(
     session, loads, monkeypatch, state

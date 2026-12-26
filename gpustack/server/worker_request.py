@@ -19,14 +19,22 @@ from aiohttp.http_exceptions import ContentLengthError, TransferEncodingError
 from fastapi import status
 
 from gpustack import envs
+from gpustack.api.auth import GATEWAY_ENTRY_TOKEN_HEADER
 from gpustack.api.exceptions import ErrorResponse
 from gpustack.api.responses import StreamInterrupted
+from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
+    RETRY_ELSEWHERE_HEADER,
+)
 from gpustack.observability.tracing import (
     set_http_status,
     worker_request_span,
 )
 from gpustack.schemas.config import ModelInstanceProxyModeEnum
 from gpustack.schemas.workers import Worker
+from gpustack.utils.engine_sleep import (
+    REFUSAL_NONCE_HEADER,
+    REQUEST_UNTOUCHED_HEADER,
+)
 from gpustack.utils.network import format_url_host, use_proxy_env_for_url
 
 logger = logging.getLogger(__name__)
@@ -35,6 +43,36 @@ _TIMEOUT = 15
 _HEALTHZ_ATTEMPT_TIMEOUT = 5
 _LOG_READ_IDLE_TIMEOUT = 120
 _DEFAULT_LOG_STREAM_IDLE_TIMEOUT = 1800
+
+
+# For whoever may send a request again, which is not the client.
+GATE_HEADERS = frozenset(
+    {
+        REQUEST_UNTOUCHED_HEADER.lower(),
+        REFUSAL_NONCE_HEADER.lower(),
+        RETRY_ELSEWHERE_HEADER,
+    }
+)
+
+
+def filter_headers(headers, *, internal_inference: bool = False):
+    """What a Worker may see of the headers of an inference request."""
+    excluded = {
+        "content-length",
+        "host",
+        "content-type",
+        "transfer-encoding",
+        "authorization",
+        "x-api-key",
+        "cookie",
+        "x-gpustack-gateway-hop",
+        GATEWAY_ENTRY_TOKEN_HEADER.lower(),
+        *GATE_HEADERS,
+    }
+    if not internal_inference:
+        # The Worker leg gets its trace context from the platform.
+        excluded.update(("traceparent", "tracestate", "x-gpustack-request-id"))
+    return {key: value for key, value in headers.items() if key.lower() not in excluded}
 
 
 def _format_exception(exc: Exception) -> str:
