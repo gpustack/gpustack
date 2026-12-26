@@ -92,6 +92,7 @@ def create_model_instance_snapshot(
         name=model_instance.name,
         config_source=config_source,
         model_name=model_instance.model_name,
+        model_source_index=model_instance.model_source_index,
         state=model_instance.state,
         state_message=model_instance.state_message,
         worker_id=model_instance.worker_id,
