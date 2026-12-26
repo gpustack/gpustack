@@ -1527,7 +1527,8 @@ def resolve_router_role(  # noqa: C901
                     setting="image_name",
                 )
             )
-    if not managed and not (command or entrypoint):
+    recipe_entrypoint = list(router.entrypoint) if router.entrypoint else None
+    if not managed and not (command or entrypoint or recipe_entrypoint):
         raise PDRoleConflict(
             'router_command_required',
             'Custom transport needs a Router command.',
@@ -1550,14 +1551,18 @@ def resolve_router_role(  # noqa: C901
         image_name=artifact.image_name if artifact else None,
         image_source=image.source,
         run_command=command,
-        command_source='recipe' if managed and not (command or entrypoint) else source,
+        command_source=(
+            'recipe'
+            if (managed or recipe_entrypoint) and not (command or entrypoint)
+            else source
+        ),
         entrypoint=(
             [bundle.entrypoint, *bundle.args]
             if bundle
             else (
                 None
                 if role_replaces_executable and router.adapter != "motor_v1"
-                else entrypoint or (router.entrypoint if managed else None)
+                else entrypoint or recipe_entrypoint
             )
         ),
         artifact=artifact,

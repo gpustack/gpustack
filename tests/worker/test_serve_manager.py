@@ -4988,6 +4988,161 @@ def test_sglang_diffusion_explicit_path_precedes_version_handling(backend_versio
     get.assert_called_once_with("http://10.0.0.1:8000/ready", timeout=1)
 
 
+def test_dynamo_server_class_mapping_and_health_check():
+    from gpustack.schemas.inference_backend import get_built_in_backend
+    from gpustack.schemas.models import DisaggregationSpec, PDModeEnum, PortBand
+    from gpustack.worker.backends.custom import CustomServer
+    from gpustack.worker.serve_manager import _SERVER_CLASS_MAPPING
+
+    assert _SERVER_CLASS_MAPPING.get(BackendEnum.DYNAMO) is CustomServer
+    dynamo_backend = next(
+        b for b in get_built_in_backend() if b.backend_name == BackendEnum.DYNAMO.value
+    )
+    assert "--host" not in dynamo_backend.default_run_command
+    assert "--port" not in dynamo_backend.default_run_command
+
+    model = new_model(
+        1,
+        "dynamo-test",
+        huggingface_repo_id="example/model",
+        backend=BackendEnum.DYNAMO,
+    )
+    mi = new_model_instance(1, "dynamo-test", 1, worker_id=1)
+    mi.worker_ip = "10.0.0.1"
+    mi.port = 8000
+
+    with patch("gpustack.worker.serve_manager.requests.get") as get:
+        get.return_value = SimpleNamespace(status_code=200)
+        assert is_ready(BackendEnum.DYNAMO, mi, None, model) is True
+
+    get.assert_called_once_with("http://10.0.0.1:8000/health", timeout=1)
+
+    pd_model = new_model(
+        2,
+        "dynamo-pd",
+        huggingface_repo_id="example/model",
+        backend=BackendEnum.DYNAMO,
+    )
+    pd_model.disaggregation = DisaggregationSpec(mode=PDModeEnum.DYNAMO_NIXL)
+    prefill = new_model_instance(2, "dynamo-pd-p", 2, worker_id=1)
+    prefill.role = "prefill"
+    prefill.worker_ip = "10.0.0.1"
+    prefill.port = 8001
+    prefill.named_ports = {"system": PortBand(base=18181, count=1)}
+    router = new_model_instance(3, "dynamo-pd-r", 2, worker_id=1)
+    router.role = "router"
+    router.worker_ip = "10.0.0.1"
+    router.port = 8002
+
+    with patch("gpustack.worker.serve_manager.requests.get") as get:
+        get.return_value = SimpleNamespace(status_code=200)
+        assert is_ready(BackendEnum.DYNAMO, prefill, "/health", pd_model) is True
+        get.assert_called_once_with("http://10.0.0.1:18181/health", timeout=3)
+
+    with patch("gpustack.worker.serve_manager.requests.get") as get:
+        get.return_value = SimpleNamespace(status_code=503)
+        assert is_ready(BackendEnum.DYNAMO, router, "/health", pd_model) is False
+        get.assert_called_once_with(
+            "http://10.0.0.1:8002/v1/models/dynamo-pd/ready", timeout=3
+        )
+
+    from gpustack.schemas.models import RoleSpec
+
+    # Role override via --served-model-name (space and '=' forms)
+    override_model = new_model(
+        4,
+        "internal-dynamo-name",
+        huggingface_repo_id="example/model",
+        backend=BackendEnum.DYNAMO,
+    )
+    override_model.disaggregation = DisaggregationSpec(mode=PDModeEnum.DYNAMO_NIXL)
+    override_model.roles = [
+        RoleSpec(
+            name="prefill",
+            replicas=1,
+            backend_parameters=["--served-model-name", "public-alias"],
+        ),
+        RoleSpec(name="decode", replicas=1),
+        RoleSpec(name="router", replicas=1),
+    ]
+    with patch("gpustack.worker.serve_manager.requests.get") as get:
+        get.return_value = SimpleNamespace(status_code=200)
+        assert is_ready(BackendEnum.DYNAMO, router, "/health", override_model) is True
+        get.assert_called_once_with(
+            "http://10.0.0.1:8002/v1/models/public-alias/ready", timeout=3
+        )
+
+    eq_model = new_model(
+        5,
+        "internal-eq-name",
+        huggingface_repo_id="example/model",
+        backend=BackendEnum.DYNAMO,
+    )
+    eq_model.disaggregation = DisaggregationSpec(mode=PDModeEnum.DYNAMO_NIXL)
+    eq_model.roles = [
+        RoleSpec(
+            name="prefill",
+            replicas=1,
+            backend_parameters=["--served-model-name=eq-alias"],
+        )
+    ]
+    with patch("gpustack.worker.serve_manager.requests.get") as get:
+        get.return_value = SimpleNamespace(status_code=200)
+        assert is_ready(BackendEnum.DYNAMO, router, "/health", eq_model) is True
+        get.assert_called_once_with(
+            "http://10.0.0.1:8002/v1/models/eq-alias/ready", timeout=3
+        )
+
+    # Unrendered template placeholder falls back to model.name
+    tpl_model = new_model(
+        6,
+        "fallback-name",
+        huggingface_repo_id="example/model",
+        backend=BackendEnum.DYNAMO,
+    )
+    tpl_model.disaggregation = DisaggregationSpec(mode=PDModeEnum.DYNAMO_NIXL)
+    tpl_model.roles = [
+        RoleSpec(
+            name="prefill",
+            replicas=1,
+            run_command="--model /m --served-model-name {{model_name}}",
+        )
+    ]
+    with patch("gpustack.worker.serve_manager.requests.get") as get:
+        get.return_value = SimpleNamespace(status_code=200)
+        assert is_ready(BackendEnum.DYNAMO, router, "/health", tpl_model) is True
+        get.assert_called_once_with(
+            "http://10.0.0.1:8002/v1/models/fallback-name/ready", timeout=3
+        )
+
+    vllm_pd = new_model(
+        3,
+        "vllm-pd",
+        huggingface_repo_id="example/model",
+        backend=BackendEnum.VLLM,
+    )
+    vllm_pd.disaggregation = DisaggregationSpec(mode=PDModeEnum.VLLM_NIXL)
+    vllm_decode = new_model_instance(4, "vllm-pd-d", 3, worker_id=1)
+    vllm_decode.role = "decode"
+    vllm_decode.worker_ip = "10.0.0.1"
+    vllm_decode.port = 8003
+    with patch("gpustack.worker.serve_manager.requests.get") as get:
+        get.return_value = SimpleNamespace(status_code=200)
+        assert is_ready(BackendEnum.VLLM, vllm_decode, "/health", vllm_pd) is True
+        get.assert_called_once_with("http://10.0.0.1:8003/health", timeout=1)
+
+    # _sync_observed_model_meta skips prefill/decode workers on dynamo-nixl
+    from gpustack.worker.serve_manager import ServeManager
+
+    mgr = object.__new__(ServeManager)
+    with patch("gpustack.worker.serve_manager.get_meta_from_running_instance") as gm:
+        gm.return_value = None
+        mgr._sync_observed_model_meta(prefill, BackendEnum.DYNAMO.value, pd_model)
+        gm.assert_not_called()
+        mgr._sync_observed_model_meta(vllm_decode, BackendEnum.VLLM.value, vllm_pd)
+        gm.assert_called_once()
+
+
 def test_decision_models_skip_the_inference_probe():
     # A decision deployment answers the Jev /v1/systemone contract; the
     # inference probe imitates the OpenAI generation/embedding/rerank

@@ -166,9 +166,11 @@ class ModelInstanceStateError(Exception):
 
 def _uses_builtin_nixl_device(model, instance) -> bool:
     mode = getattr(getattr(model, "disaggregation", None), "mode", None)
-    return mode in (PDModeEnum.VLLM_NIXL, PDModeEnum.SGLANG_NIXL) and getattr(
-        instance, "role", None
-    ) in ("prefill", "decode")
+    return mode in (
+        PDModeEnum.VLLM_NIXL,
+        PDModeEnum.SGLANG_NIXL,
+        PDModeEnum.DYNAMO_NIXL,
+    ) and getattr(instance, "role", None) in ("prefill", "decode")
 
 
 def _normalize_param_format(
@@ -835,7 +837,15 @@ class InferenceServer(ABC):
         uses_nixl = _uses_builtin_nixl_device(model, instance)
         uses_nixl_device = uses_nixl
         frozen = getattr(model, "_frozen_pd_mode", None)
-        if uses_nixl_device and frozen is not None and frozen.name == "vllm-nixl":
+        if (
+            uses_nixl_device
+            and frozen is not None
+            and frozen.name
+            in (
+                "vllm-nixl",
+                "dynamo-nixl",
+            )
+        ):
             settings = frozen.role(instance.role)
             uses_nixl_device = bool(settings and NIXL_DEVICE_ENV in settings.env)
         if uses_nixl_device:

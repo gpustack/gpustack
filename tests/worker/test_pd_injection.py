@@ -2338,3 +2338,37 @@ def test_epd_reserves_all_connector_listeners(epd_execution_model, role, expecte
     spec.backend_parameters = ["--tp=2", "--data_parallel_size=2"]
     projected = role_effective_model(epd_execution_model, role)
     assert connector_port_requests(projected, role, [4]) == expected
+
+
+def test_dynamo_nixl_rejects_system_port_outside_i16_range():
+    from gpustack.worker.backends.base import _uses_builtin_nixl_device
+
+    model = _model(
+        mode=PDModeEnum.DYNAMO_NIXL,
+        backend="Dynamo",
+        roles=[
+            RoleSpec(name="prefill", replicas=1),
+            RoleSpec(name="decode", replicas=1),
+            RoleSpec(name="router", replicas=1),
+        ],
+    )
+    prefill_ok = _instance(
+        "prefill",
+        named_ports={
+            "kv_side_channel": PortBand(base=18200, count=1),
+            "system": PortBand(base=18201, count=1),
+        },
+    )
+    assert _uses_builtin_nixl_device(model, prefill_ok) is True
+    injection = render_pd_injection(model, prefill_ok, _variables())
+    assert injection.env["DYN_SYSTEM_PORT"] == "18201"
+
+    prefill_overflow = _instance(
+        "prefill",
+        named_ports={
+            "kv_side_channel": PortBand(base=40000, count=1),
+            "system": PortBand(base=40001, count=1),
+        },
+    )
+    with pytest.raises(PDInjectionError, match="32767"):
+        render_pd_injection(model, prefill_overflow, _variables())
