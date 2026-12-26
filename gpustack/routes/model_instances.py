@@ -2741,6 +2741,9 @@ def _preserve_managed_fields(
         _preserve_router_recovery_history(
             instance, update, rejection, reporting_worker_id
         )
+        # A snapshot may be older than the drain, or than its end. The Server
+        # alone withdraws a replica and takes it back.
+        update.draining_since = instance.draining_since
         return
     # A legacy snapshot may omit the manifest. Preserve it even if the snapshot
     # carries distributed_servers=null or an old subordinate status list.
@@ -2980,8 +2983,14 @@ def _legacy_readiness_override(instance, worker, reported_state) -> dict:
     if reported_state != ModelInstanceStateEnum.RUNNING:
         return {}
     # A subordinate's full snapshot includes the parent's state, but only
-    # the primary can confirm that the inference endpoint is serving.
-    if worker.id != instance.worker_id or instance.draining_since is not None:
+    # the primary can confirm that the inference endpoint is serving. A replica
+    # that drains does not come up again, but one whose Worker was away for a
+    # moment goes on answering what it has left.
+    ends = (
+        instance.draining_since is not None
+        and instance.state != ModelInstanceStateEnum.UNREACHABLE
+    )
+    if worker.id != instance.worker_id or ends:
         return {"state": instance.state, "state_message": instance.state_message}
     if inference_proxy_unavailable(worker):
         if instance.state == ModelInstanceStateEnum.ERROR:

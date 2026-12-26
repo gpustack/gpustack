@@ -986,6 +986,28 @@ class Scheduler:
                     f"{model_instance.worker_name} gpu {candidate.gpu_indexes}"
                 )
 
+    async def _hold(
+        self,
+        session: AsyncSession,
+        model: Optional[Model],
+        instance: ModelInstance,
+        model_instances: List[ModelInstance],
+    ) -> Optional[ScheduleHolds]:
+        """What the policy withholds from ``instance``, or from its whole group
+        while that is still unplaced."""
+        if self._policy is None or model is None:
+            return None
+        placed_together = [instance]
+        if instance.group_id is not None:
+            group = [
+                i
+                for i in model_instances
+                if i.model_id == model.id and i.group_id == instance.group_id
+            ]
+            if is_group_forming(model, group):
+                placed_together = group
+        return await self._policy.hold(session, placed_together, model_instances)
+
     async def _retry_superseded(
         self, instance: ModelInstance, holds: Optional[ScheduleHolds]
     ) -> None:

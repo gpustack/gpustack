@@ -1437,6 +1437,61 @@ async def test_legacy_runtime_report_is_local_and_generation_fenced(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'state,expected',
+    [('unreachable', 'running'), ('error', 'error'), ('starting', 'starting')],
+)
+async def test_a_draining_replica_is_reachable_again_with_its_worker(
+    report_api, state, expected
+):
+    api = report_api
+    api.instance.distributed_servers = None
+    api.instance.draining_since = datetime.now(timezone.utc)
+    api.instance.state = ModelInstanceStateEnum(state)
+    api.instance.state_message = 'as it was'
+    report = ModelInstanceUpdate(**api.instance.model_dump())
+    report.state = ModelInstanceStateEnum.RUNNING
+    report.state_message = ''
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put(
+            '/model-instances/7', json=report.model_dump(mode='json')
+        )
+    assert response.status_code == 200, response.text
+    assert api.instance.state == expected
+    assert api.instance.state_message == ('' if expected == 'running' else 'as it was')
+    assert api.instance.draining_since is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', ['unreachable', 'running', 'starting'])
+@pytest.mark.parametrize('stored,reported', [(True, False), (False, True)])
+@pytest.mark.parametrize('principal', ['worker', 'admin'])
+async def test_an_old_snapshot_changes_nothing_about_a_drain(
+    report_api, state, stored, reported, principal
+):
+    api = report_api
+    if principal == 'admin':
+        api.ctx.user = SimpleNamespace(id=1, kind='user', worker=None)
+        api.ctx.is_platform_admin = True
+    api.instance.distributed_servers = None
+    api.instance.state = ModelInstanceStateEnum(state)
+    since = datetime.now(timezone.utc)
+    api.instance.draining_since = since if stored else None
+    payload = api.instance.model_dump(mode='json')
+    payload.update(
+        state='running', draining_since=since.isoformat() if reported else None
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.put('/model-instances/7', json=payload)
+    assert response.status_code == 200, response.text
+    assert api.instance.draining_since == (since if stored else None)
+
+
+@pytest.mark.asyncio
 async def test_legacy_metadata_snapshot_cannot_clear_runtime_failure(report_api):
     api = report_api
     _legacy_report_instance(api)
@@ -2486,6 +2541,16 @@ async def test_a_leaving_managed_replica_only_takes_the_message_of_a_refusal(
     )
     assert response.status_code == 200, response.text
     assert api.instance.state_message == (message if noted else 'before')
+
+
+def test_a_snapshot_cannot_change_the_epoch_of_a_stop():
+    instance = new_model_instance(7, "instance", 1, worker_id=1)
+    instance.distributed_servers = DistributedServers()
+    instance.source, instance.local_path = SourceEnum.LOCAL_PATH, "/model"
+    update = routes.ModelInstanceUpdate(**instance.model_dump())
+    update.distributed_servers.stop_epoch = 99
+    routes._preserve_managed_fields(instance, update)
+    assert update.distributed_servers.stop_epoch is None
 
 
 @pytest.mark.asyncio

@@ -6645,6 +6645,19 @@ class ServeManager(SleepManager, ContainerLogPersister):
         endpoint = self.get_instance_endpoint_by_model_instance_id(model_instance_id)
         return endpoint.port if endpoint is not None else None
 
+    def is_instance_asleep(self, model_instance_id: int, model_id: int) -> bool:
+        """Whether an engine of this Worker sleeps, or is on its way there or back."""
+        try:
+            instance = self._clientset.model_instances.get_cached(model_instance_id)
+        except ServiceUnavailableException:
+            instance = self._model_instance_by_instance_id.get(model_instance_id)
+        return (
+            instance is not None
+            and instance.model_id == model_id
+            and instance.worker_id == self._worker_id
+            and instance.sleep_status is not None
+        )
+
     def get_instance_endpoint_by_model_instance_id(
         self,
         model_instance_id: int,

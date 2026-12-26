@@ -155,3 +155,44 @@ async def test_backend_timeout_still_returns_504(monkeypatch):
     assert response["status"] == 504
     assert b"timed out" in b"".join(m.get("body", b"") for m in messages)
     assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_replica_is_answered_after_the_body_is_read():
+    """A request answered with an error is read to its end first; an unread
+    body turns the close into a reset that can overtake the answer."""
+    from starlette.applications import Starlette
+
+    app = Starlette()
+    app.state.get_instance_endpoint_by_model_instance_id = lambda *a, **k: None
+    app.state.is_instance_asleep = lambda *_: False
+    app.add_middleware(proxy.WorkerProxyRoutingMiddleware)
+    chunks = [b"x" * 1024] * 4
+    events = []
+
+    async def receive():
+        if chunks:
+            chunk = chunks.pop()
+            events.append("read")
+            return {"type": "http.request", "body": chunk, "more_body": bool(chunks)}
+        await asyncio.Event().wait()
+
+    async def send(message):
+        events.append(message["type"])
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/chat/completions",
+        "query_string": b"",
+        "headers": [
+            (b"content-length", b"4096"),
+            (proxy.router_header_key.lower().encode(), b"model-1-7.static"),
+        ],
+    }
+    await asyncio.wait_for(app(scope, receive, send), 2)
+    assert events[:4] == ["read"] * 4
+    assert events[4] == "http.response.start"

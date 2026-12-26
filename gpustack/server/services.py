@@ -1,7 +1,7 @@
 import logging
 from datetime import datetime, timezone
 from uuid import uuid4
-from typing import List, NamedTuple, Optional, Tuple, Union, Set
+from typing import Iterable, List, NamedTuple, Optional, Tuple, Union, Set
 from cachetools import LRUCache
 from sqlalchemy import delete, func, or_, inspect
 from sqlalchemy.exc import IntegrityError
@@ -90,6 +90,7 @@ from gpustack.server.cache_services import (
     resolve_instance_cache_config_safe,
 )
 from gpustack.server.cache_service_resources import cache_ram_by_worker
+from gpustack.server.leadership import leader_epoch
 from gpustack.server.worker_allocated_cache import (
     invalidate_cache_workers_ram,
     invalidate_worker_gpu_configs,
@@ -1283,7 +1284,7 @@ class ModelService:
         except Exception:
             await self.session.rollback()
             raise
-        await service._invalidate_instances(locked)
+        await service.invalidate_instances(locked)
         if source:
             await Model._invalidate_cached_all()
             await delete_cache_by_key(self.get_by_id, model.id)
@@ -2689,9 +2690,111 @@ class ModelInstanceService:
                 await instance.update(self.session, source, auto_commit=False)
         if auto_commit:
             await self.session.commit()
-            await self._invalidate_instances(instances)
+            await self.invalidate_instances(instances)
 
-    async def _invalidate_instances(self, instances: List[ModelInstance]) -> None:
+    async def stop_drained(self, instance_ids: Iterable[int]) -> List[int]:
+        """Stop replicas whose drain is over, keeping each row until it is gone.
+
+        The row holds the devices and ports, so it goes only after the owning
+        Workers report the runtime absent. A Worker that is lost, or that
+        cannot report, is retired the way an explicit teardown retires it.
+
+        Only the leader decides this, and each replica is told once: the order
+        stays as it is, with the epoch it was given in, until the replica is gone.
+
+        Args:
+            instance_ids: Draining instances to stop.
+
+        Returns:
+            The ids whose rows no longer exist.
+        """
+        absent, locked = [], []
+        for instance_id in sorted(instance_ids):
+            instance = await ModelInstance.one_by_id(
+                self.session, instance_id, for_update=True, refresh=True
+            )
+            if instance is None:
+                absent.append(instance_id)
+            elif instance.draining_since is not None:
+                locked.append(instance)
+        epoch = await leader_epoch(self.session) if locked else None
+        if locked and epoch is None:
+            logger.warning(
+                "Not stopping replicas %s: this server no longer leads",
+                [row.name for row in locked],
+            )
+            await self.session.rollback()
+            return absent
+        for row in locked:
+            servers = None
+            if get_model_instance_workloads(row) is not None:
+                if not row.distributed_servers.stop_requested:
+                    servers = row.distributed_servers.model_copy(deep=True)
+                    servers.stop_requested = True
+            elif model_instance_legacy_stop(row) is None:
+                members = member_worker_ids(row)
+                workers = await Worker.all_by_ids(self.session, members, refresh=True)
+                if members and len(workers) == len(set(members)):
+                    if all(worker.system_principal_id for worker in workers):
+                        servers = await self._legacy_stop_servers(row)
+            if servers is not None:
+                servers.stop_epoch = epoch
+                await row.update(
+                    self.session, {"distributed_servers": servers}, auto_commit=False
+                )
+        pending = await self.pending_stop_instances(locked, retire_unreachable=True)
+        await self.session.commit()
+        await self.invalidate_instances(locked)
+        pending_ids = {instance.id for instance in pending}
+        stopped = [i for i in locked if i.id not in pending_ids]
+        ids = {instance.name: instance.id for instance in stopped}
+        deleted = await self.batch_delete(stopped, retire_unreachable=True)
+        return absent + [ids[name] for name in deleted]
+
+    async def resume_drained(
+        self, instance_ids: Iterable[int], *, auto_commit: bool = True
+    ) -> List[ModelInstance]:
+        """Return draining replicas to service that nobody asked to stop yet.
+
+        The deployment then has more replicas than it needs if a replacement was
+        created meanwhile, and its next reconcile removes the one that serves
+        least.
+
+        Args:
+            instance_ids: Draining instances to keep.
+            auto_commit: Leave the commit, and ``invalidate_instances`` after
+                it, to the caller when False.
+
+        Returns:
+            The instances that serve again.
+        """
+        resumed = []
+        for instance_id in sorted(instance_ids):
+            instance = await ModelInstance.one_by_id(
+                self.session, instance_id, for_update=True, refresh=True
+            )
+            if (
+                instance is None
+                or instance.draining_since is None
+                # A sleeping engine that drains is being removed for its devices.
+                or instance.sleep_status is not None
+                or model_instance_legacy_stop(instance) is not None
+                or (
+                    get_model_instance_workloads(instance) is not None
+                    and instance.distributed_servers.stop_requested
+                )
+            ):
+                continue
+            await instance.update(
+                self.session, {"draining_since": None}, auto_commit=False
+            )
+            resumed.append(instance)
+        if auto_commit:
+            await self.session.commit()
+            await self.invalidate_instances(resumed)
+        return resumed
+
+    async def invalidate_instances(self, instances: List[ModelInstance]) -> None:
         await ModelInstance._invalidate_cached_all()
         for model_id in {instance.model_id for instance in instances}:
             await delete_cache_by_key(self.get_running_instances, model_id)

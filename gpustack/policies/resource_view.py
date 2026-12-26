@@ -76,6 +76,11 @@ def compute_workers_allocated(
             claim = mi.computed_resource_claim
             if claim is not None:
                 primary.ram += claim.ram or 0
+                sleep = getattr(mi, "sleep_status", None)
+                if sleep is not None:
+                    # A sleeping engine keeps its claim, because it wakes where
+                    # it is, and may hold its weights in host memory besides.
+                    primary.ram += sleep.locked_ram_bytes or 0
                 primary.cpu_millicores += _model_cpu_millicores(mi)
                 if mi.gpu_indexes and (
                     gpu_type is None or mi.gpu_type is None or mi.gpu_type == gpu_type

@@ -432,6 +432,22 @@ def test_gpu_type_filter_preserves_host_ram(
 
 
 @pytest.mark.parametrize(
+    "sleep, expected_ram",
+    [
+        (None, 10),
+        (ModelInstanceSleepStatus(current_level="L2", locked_ram_bytes=0), 10),
+        (ModelInstanceSleepStatus(current_level="L1", locked_ram_bytes=500), 510),
+    ],
+)
+def test_a_sleeping_engine_keeps_its_devices_and_holds_its_weights(sleep, expected_ram):
+    instance = _instance(1)
+    instance.sleep_status = sleep
+    allocated = ResourceView([instance]).allocated(1, "cuda")
+    assert allocated.ram == expected_ram
+    assert allocated.vram == {0: 20}
+
+
+@pytest.mark.parametrize(
     "phase, residual, reason, expected",
     [
         (SleepPhaseEnum.ASLEEP, 3, SleepReasonEnum.POOL, 3),

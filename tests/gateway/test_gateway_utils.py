@@ -1736,6 +1736,23 @@ def test_rank_registry_withdraws_complete_instance(
     assert model_instances_registry_list([instance], rank_workers) == []
 
 
+@pytest.mark.parametrize('stop_requested', [False, True])
+def test_managed_upstreams_stay_until_a_draining_instance_is_stopped(
+    managed_rank_instance, rank_workers, stop_requested
+):
+    from datetime import datetime, timezone
+
+    instance = managed_rank_instance
+    serving = model_instances_registry_list([instance], rank_workers)
+    instance.draining_since = datetime.now(timezone.utc)
+    instance.distributed_servers.stop_requested = stop_requested
+    kept = model_instances_registry_list(
+        [instance], rank_workers, include_draining=True
+    )
+    assert kept == ([] if stop_requested else serving)
+    assert model_instances_registry_list([instance], rank_workers) == []
+
+
 def test_registry_reconcile_removes_generation_and_lora_aliases(
     managed_rank_instance, rank_workers
 ):

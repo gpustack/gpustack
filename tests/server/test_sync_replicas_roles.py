@@ -242,6 +242,9 @@ async def _run(
             AsyncMock(return_value=None),
         ),
         patch("gpustack.server.controllers.ModelInstanceService", recorder),
+        patch("gpustack.server.replica_drain_ops.ModelInstanceService", recorder),
+        patch("gpustack.server.sleep_reconcile.ModelInstanceService", recorder),
+        patch("gpustack.server.pd.router_handover.ModelInstanceService", recorder),
         patch(
             "gpustack.schemas.workers.Worker.all_by_field",
             AsyncMock(
@@ -254,6 +257,9 @@ async def _run(
         # mark is a row write. Recorded rather than performed, for the same
         # reason the deletes are: this harness has no database.
         patch.object(ModelInstance, "update", AsyncMock()),
+        # What a member is started with is written onto its row as well.
+        patch("gpustack.server.controllers._record_launch_spec", AsyncMock()),
+        patch("gpustack.server.pd.router_handover._record_launch_spec", AsyncMock()),
     ):
         current = await model_spec_digest(_pass(), model)
         for stamped in instances:

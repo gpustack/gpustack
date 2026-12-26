@@ -383,3 +383,38 @@ def test_elapsed_stop_barrier_schedules_release_then_waits_for_worker_reports(ma
     if managed:
         instance.distributed_servers.stop_requested = True
         assert _next_drain_due([instance]) is None
+
+
+class TestSupplyOfARole:
+    """A member on its way out does not fill one of its role's places."""
+
+    async def _replace(self, drained):
+        from tests.server.test_sync_replicas_roles import _instance as row
+        from tests.server.test_sync_replicas_roles import _model as group
+        from tests.server.test_sync_replicas_roles import CURRENT, _pd_roles, _run
+
+        members = [
+            row(
+                index,
+                role=role,
+                group_id="g1",
+                spec_digest=CURRENT,
+                state=ModelInstanceStateEnum.RUNNING,
+            )
+            for index, role in enumerate(("prefill", "prefill", "decode", "router"), 1)
+        ]
+        for member in members:
+            if member.id in drained:
+                member.draining_since = datetime.now(timezone.utc)
+        return await _run(group(roles=_pd_roles(prefill=2)), members)
+
+    @pytest.mark.asyncio
+    async def test_a_draining_member_is_replaced_at_once(self):
+        result = await self._replace({1})
+        assert [item.role for item in result.created] == ["prefill"]
+        assert not result.deleted
+
+    @pytest.mark.asyncio
+    async def test_a_group_leaving_as_a_whole_takes_no_new_members(self):
+        result = await self._replace({1, 2, 3, 4})
+        assert not result.created

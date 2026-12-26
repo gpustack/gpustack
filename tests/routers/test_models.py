@@ -407,6 +407,8 @@ def _stored_model(backend, image_name=None, run_command=None, backend_version=No
     model.roles = None
     model.scheduler_validation = None
     model.scaling_schedule = None
+    model.scaling_status = None
+    model.replicas = 1
     model.disaggregation = None
     return model
 

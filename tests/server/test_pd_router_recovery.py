@@ -512,7 +512,9 @@ async def test_static_sglang_epd_retries_transient_encoder_registration(
     monkeypatch.setattr(sglang_epd, "reconcile_sglang_encoders", reconcile)
     static_reasons = []
 
-    async def static_membership(session, model, instances, encoder_reason):
+    async def static_membership(
+        session, model, instances, encoder_reason, *, policy_model=None
+    ):
         # The startup peers still match; only the Encoder wait holds the group.
         static_reasons.append(encoder_reason)
         pd_membership.record(

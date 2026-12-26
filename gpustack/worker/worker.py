@@ -582,6 +582,7 @@ class Worker:
         app.state.get_instance_endpoint_by_model_instance_id = (
             self._serve_manager.get_instance_endpoint_by_model_instance_id
         )
+        app.state.is_instance_asleep = self._serve_manager.is_instance_asleep
         app.state.record_successful_inference = (
             self._serve_manager.record_successful_inference
         )

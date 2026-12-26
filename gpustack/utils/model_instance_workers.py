@@ -911,6 +911,16 @@ def parse_model_instance_target(destination: str) -> ModelInstanceTarget:
     )
 
 
+def is_resting(instance: ModelInstanceBase) -> bool:
+    """Whether an instance sleeps and nobody is waking it.
+
+    It still has its devices, but its deployment does not count on it. One that
+    was lost in its sleep stays in this state until it is removed.
+    """
+    status = getattr(instance, "sleep_status", None)
+    return status is not None and status.phase != SleepPhaseEnum.WAKING
+
+
 def residual_claim(instance: ModelInstanceBase) -> Optional[int]:
     """GPU memory an engine holds that sleeps for the others of its pool.
 
@@ -930,18 +940,43 @@ def residual_claim(instance: ModelInstanceBase) -> Optional[int]:
     return status.residual_vram_bytes
 
 
+def fills_place(instance: ModelInstanceBase) -> bool:
+    """Whether an instance counts towards the replicas its deployment wants."""
+    return instance.draining_since is None and not is_resting(instance)
+
+
+def accepts_routed_requests(instance: ModelInstanceBase) -> bool:
+    """Whether an instance serves requests that were already sent its way.
+
+    A draining instance takes no new traffic and still finishes requests; one
+    whose stop was requested does not.
+    """
+    if instance.draining_since is None:
+        return True
+    servers = instance.distributed_servers
+    return servers is None or not (
+        servers.stop_requested or servers.legacy_stop is not None
+    )
+
+
 def model_instance_endpoints(
-    instance: ModelInstanceBase,
+    instance: ModelInstanceBase, *, include_draining: bool = False
 ) -> List[ModelInstanceEndpoint]:
     """Publish a complete managed generation as one serving/recovery unit.
 
     External mode exposes multiple APIs, but its surviving tasks are stopped
     together when the generation fails. Withdraw all APIs during that recovery
     so requests cannot enter siblings that are about to stop.
+
+    Args:
+        instance: The instance to read.
+        include_draining: Also return the endpoints of a draining instance (see
+            `accepts_routed_requests`).
     """
     if (
         instance.state != ModelInstanceStateEnum.RUNNING
-        or instance.draining_since is not None
+        or (instance.draining_since is not None and not include_draining)
+        or not accepts_routed_requests(instance)
     ):
         return []
     workloads = get_model_instance_workloads(instance)
@@ -1062,10 +1097,15 @@ def resolve_model_instance_endpoint(
     *,
     worker_id: Optional[int] = None,
 ) -> ModelInstanceEndpoint:
-    """Resolve a stable identity against the currently available endpoints."""
+    """Resolve a stable identity against the currently available endpoints.
+
+    The sender has chosen the instance already, and learns of a withdrawal later
+    than this side does. A draining instance therefore still resolves: it serves
+    until its stop is requested.
+    """
     if instance.id != target.instance_id or instance.model_id != target.model_id:
         raise ValueError("Model destination identity mismatch")
-    endpoints = model_instance_endpoints(instance)
+    endpoints = model_instance_endpoints(instance, include_draining=True)
     if target.dp_rank is None and target.worker_id is None:
         endpoints = endpoints if len(endpoints) == 1 else []
     elif target.worker_id is not None:

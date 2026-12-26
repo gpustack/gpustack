@@ -1220,6 +1220,7 @@ def model_instance_registry(
     model_instance: Union[ModelInstance, ModelInstancePublic],
     worker: Optional[Worker] = None,
     endpoint: Optional[ModelInstanceEndpoint] = None,
+    include_draining: bool = False,
 ) -> Optional[McpBridgeRegistry]:
     if (
         model_instance.distributed_servers
@@ -1227,7 +1228,9 @@ def model_instance_registry(
     ):
         if endpoint is None or not _owns_endpoint(worker, model_instance, endpoint):
             return None
-        if endpoint not in model_instance_endpoints(model_instance):
+        if endpoint not in model_instance_endpoints(
+            model_instance, include_draining=include_draining
+        ):
             return None
         model_instance = model_instance.model_copy(
             update={
@@ -2286,11 +2289,14 @@ def model_instances_registry_list(
     model_instances: List[Union[ModelInstance, ModelInstancePublic]],
     workers: Optional[Dict[int, Worker]] = None,
     downstream_model_name: Optional[str] = None,
+    include_draining: bool = False,
 ) -> DestinationTupleList:
     registries: DestinationTupleList = []
     for model_instance in model_instances:
         if get_model_instance_workloads(model_instance) is not None:
-            endpoints = model_instance_endpoints(model_instance)
+            endpoints = model_instance_endpoints(
+                model_instance, include_draining=include_draining
+            )
             instance_registries = []
             for endpoint in endpoints:
                 worker = (workers or {}).get(endpoint.worker_id)
@@ -2300,7 +2306,10 @@ def model_instances_registry_list(
                     continue
                 instance_registries.append(
                     model_instance_registry(
-                        model_instance, worker=worker, endpoint=endpoint
+                        model_instance,
+                        worker=worker,
+                        endpoint=endpoint,
+                        include_draining=include_draining,
                     )
                 )
             # Maintenance withdraws only its API; invalid ownership or runtime
@@ -2855,7 +2864,7 @@ async def ensure_model_mcp_bridge(
         desired_registry = [
             registry
             for _, _, registry in model_instances_registry_list(
-                model_instances, workers
+                model_instances, workers, include_draining=True
             )
         ]
     await ensure_mcp_bridge(
@@ -3983,7 +3992,7 @@ async def cleanup_mcpbridge_registry(
     desired_registries = [
         registry
         for _, _, registry in model_instances_registry_list(
-            model_instances, worker_by_id
+            model_instances, worker_by_id, include_draining=True
         )
     ]
     await ensure_mcp_bridge(

@@ -117,6 +117,7 @@ def model_bindings_statement(worker_ids: List[int], *columns):
                 ModelInstance.role,
                 ModelInstance.deleted_at,
                 ModelInstance.distributed_servers,
+                ModelInstance.sleep_status,
                 *columns,
             )
         )

@@ -549,7 +549,7 @@ async def test_status_pass_preserves_restart_saved_during_router_io(
         controllers, "load_pd_execution_model", AsyncMock(return_value=model)
     )
 
-    async def save_restart(*_args):
+    async def save_restart(*_args, **_kwargs):
         async with AsyncSession(db_session.bind) as writer:
             live = await Model.one_by_id(writer, 1)
             live.replicas = 1
@@ -586,7 +586,7 @@ async def test_unversioned_pd_status_pass_ends_its_transaction_and_rechecks_inte
     )
     open_during_io = []
 
-    async def stop_during_router_io(*_args):
+    async def stop_during_router_io(*_args, **_kwargs):
         open_during_io.append(db_session.in_transaction())
         async with AsyncSession(db_session.bind) as writer:
             live = await Model.one_by_id(writer, 1)

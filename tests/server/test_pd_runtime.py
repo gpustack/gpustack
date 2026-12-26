@@ -408,3 +408,187 @@ def test_needs_restart_ignores_default_fields_in_nested_roles_and_plan(
         plan=latest_plan,
     )
     assert pd_runtime.needs_restart(active, latest) is expected
+
+
+@pytest.mark.parametrize(
+    "active_spec, latest_spec, expected",
+    [
+        # Deployment extended_kv_cache: ram_ratio 1.2 -> None requires restart.
+        (
+            {
+                "replicas": 1,
+                "extended_kv_cache": {
+                    "enabled": True,
+                    "mode": "local",
+                    "ram_ratio": 1.2,
+                },
+            },
+            {
+                "replicas": 1,
+                "extended_kv_cache": {
+                    "enabled": True,
+                    "mode": "local",
+                    "ram_ratio": None,
+                },
+            },
+            True,
+        ),
+        # Deployment extended_kv_cache: ram_ratio None -> 1.2 requires restart.
+        (
+            {
+                "replicas": 1,
+                "extended_kv_cache": {
+                    "enabled": True,
+                    "mode": "local",
+                    "ram_ratio": None,
+                },
+            },
+            {
+                "replicas": 1,
+                "extended_kv_cache": {
+                    "enabled": True,
+                    "mode": "local",
+                    "ram_ratio": 1.2,
+                },
+            },
+            True,
+        ),
+        # Role extended_kv_cache: ram_ratio 1.2 -> None requires restart.
+        (
+            {
+                "replicas": 1,
+                "roles": [
+                    {
+                        "name": "prefill",
+                        "extended_kv_cache": {
+                            "enabled": True,
+                            "mode": "local",
+                            "ram_ratio": 1.2,
+                        },
+                    }
+                ],
+            },
+            {
+                "replicas": 1,
+                "roles": [
+                    {
+                        "name": "prefill",
+                        "extended_kv_cache": {
+                            "enabled": True,
+                            "mode": "local",
+                            "ram_ratio": None,
+                        },
+                    }
+                ],
+            },
+            True,
+        ),
+        # Role extended_kv_cache: ram_ratio None -> 1.2 requires restart.
+        (
+            {
+                "replicas": 1,
+                "roles": [
+                    {
+                        "name": "prefill",
+                        "extended_kv_cache": {
+                            "enabled": True,
+                            "mode": "local",
+                            "ram_ratio": None,
+                        },
+                    }
+                ],
+            },
+            {
+                "replicas": 1,
+                "roles": [
+                    {
+                        "name": "prefill",
+                        "extended_kv_cache": {
+                            "enabled": True,
+                            "mode": "local",
+                            "ram_ratio": 1.2,
+                        },
+                    }
+                ],
+            },
+            True,
+        ),
+        # Deployment speculative_config: field cleared to None requires restart.
+        (
+            {
+                "replicas": 1,
+                "speculative_config": {
+                    "enabled": True,
+                    "algorithm": "eagle3",
+                    "num_draft_tokens": 4,
+                },
+            },
+            {
+                "replicas": 1,
+                "speculative_config": {
+                    "enabled": True,
+                    "algorithm": "eagle3",
+                    "num_draft_tokens": None,
+                },
+            },
+            True,
+        ),
+        # Role speculative_config: field added from None requires restart.
+        (
+            {
+                "replicas": 1,
+                "roles": [
+                    {
+                        "name": "decode",
+                        "speculative_config": {
+                            "enabled": True,
+                            "algorithm": "eagle3",
+                            "num_draft_tokens": None,
+                        },
+                    }
+                ],
+            },
+            {
+                "replicas": 1,
+                "roles": [
+                    {
+                        "name": "decode",
+                        "speculative_config": {
+                            "enabled": True,
+                            "algorithm": "eagle3",
+                            "num_draft_tokens": 4,
+                        },
+                    }
+                ],
+            },
+            True,
+        ),
+        # Unchanged enabled extended_kv_cache with ram_ratio=None stays non-stale.
+        (
+            {
+                "replicas": 1,
+                "extended_kv_cache": {
+                    "enabled": True,
+                    "mode": "local",
+                    "ram_ratio": None,
+                },
+            },
+            {
+                "replicas": 2,
+                "extended_kv_cache": {
+                    "enabled": True,
+                    "mode": "local",
+                    "ram_ratio": None,
+                },
+            },
+            False,
+        ),
+    ],
+)
+def test_needs_restart_detects_switched_field_none_vs_default(
+    active_spec, latest_spec, expected
+):
+    plan = {"mode": "pd", "roles": {"prefill": {"backend": "vllm"}}}
+    active = ModelRevision(id=1, model_id=1, revision=1, spec=active_spec, plan=plan)
+    latest = ModelRevision(id=2, model_id=1, revision=2, spec=latest_spec, plan=plan)
+    assert pd_runtime.needs_restart(active, latest) is expected

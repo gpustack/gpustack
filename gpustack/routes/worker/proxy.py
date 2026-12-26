@@ -23,6 +23,7 @@ from gpustack.api.exceptions import (
     NotFoundException,
     UnauthorizedException,
     ErrorResponse,
+    http_exception_factory,
 )
 from gpustack import envs
 from gpustack.observability.tracing import (
@@ -44,6 +45,12 @@ router = APIRouter(dependencies=[Depends(worker_proxy_auth)])
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+# Whoever holds requests for a deployment knows the reason, and asks again.
+EngineAsleepException = http_exception_factory(
+    503, "TryAgainLater", "The model is asleep or about to wake. Try again shortly."
+)
+_ASLEEP_RETRY_AFTER_SECONDS = 1
 
 # Strip hop-by-hop and server-regenerated headers before forwarding the upstream
 # response; otherwise the ASGI server appends its own Server/Date/Content-Length
@@ -510,6 +517,8 @@ def _resolve_model_instance_endpoint(app: Any, raw_target: str):
         worker_id=target.worker_id,
     )
     if endpoint is None:
+        if app.state.is_instance_asleep(model_instance_id, target.model_id):
+            raise EngineAsleepException()
         raise NotFoundException(
             message=f"No running model instance found for model name: {model_instance_id}",
         )
@@ -565,7 +574,11 @@ class WorkerProxyRoutingMiddleware:
             state["x_target_port"] = str(endpoint.port)
             state["x_target_instance_id"] = model_instance_id
             scope["path"] = f"/proxy{get_route_path(scope)}"
-        except (NotFoundException, ServiceUnavailableException) as e:
+        except (
+            NotFoundException,
+            ServiceUnavailableException,
+            EngineAsleepException,
+        ) as e:
             logger.debug("failed to find model instance for proxying: %s", e.message)
             response = JSONResponse(
                 status_code=e.status_code,
@@ -574,6 +587,11 @@ class WorkerProxyRoutingMiddleware:
                     reason=e.reason,
                     message=e.message,
                 ).model_dump(),
+                headers=(
+                    {"Retry-After": str(_ASLEEP_RETRY_AFTER_SECONDS)}
+                    if isinstance(e, EngineAsleepException)
+                    else None
+                ),
             )
             await _discard_request_body(receive)
             await response(scope, receive, send)
