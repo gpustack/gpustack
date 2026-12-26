@@ -176,6 +176,21 @@ def build_export_estimate(
         if exceeds_hard and members <= envs.USAGE_EXPORT_MAX_SPLIT_MEMBERS
         else None
     )
+    # Split parts keep the requested format, so an over-limit xlsx export
+    # still reports xlsx — unless one part would itself pass the worksheet
+    # ceiling, where the parts fall back to CSV. Saying so here is what
+    # keeps the promise before the click equal to the file after it.
+    if exceeds_hard:
+        effective_format = (
+            USAGE_EXPORT_FORMAT_XLSX
+            if request.format == USAGE_EXPORT_FORMAT_XLSX
+            and envs.USAGE_EXPORT_MAX_ROWS < envs.XLSX_MAX_ROWS_PER_SHEET
+            else USAGE_EXPORT_FORMAT_CSV
+        )
+    else:
+        effective_format = effective_export_format(
+            request.format, [estimate.total for estimate in estimates]
+        )
     return UsageExportEstimateResponse(
         sheets=estimates,
         total=total,
@@ -198,17 +213,7 @@ def build_export_estimate(
             else []
         ),
         split_parts=split_parts,
-        # A split export is always CSV (it is the only format that streams),
-        # so once splitting is the way out, that is the format the user will
-        # get. Saying so here is what keeps the promise before the click equal
-        # to the file after it.
-        effective_format=(
-            USAGE_EXPORT_FORMAT_CSV
-            if exceeds_hard
-            else effective_export_format(
-                request.format, [estimate.total for estimate in estimates]
-            )
-        ),
+        effective_format=effective_format,
     )
 
 
@@ -255,7 +260,13 @@ def split_too_many_parts(planned_members: int) -> InvalidException:
 
 
 def split_member_name(
-    sheet_key: str, index: int, parts: int, many: bool, *, prefix: str = "usage"
+    sheet_key: str,
+    index: int,
+    parts: int,
+    many: bool,
+    *,
+    prefix: str = "usage",
+    extension: str = USAGE_EXPORT_FORMAT_CSV,
 ) -> str:
     """Name for one part of a split export.
 
@@ -273,8 +284,8 @@ def split_member_name(
     width = len(str(parts))
     part = f"part-{index:0{width}d}-of-{parts}"
     if many:
-        return f"by_{sheet_key}/{part}.csv"
-    return f"{prefix}_by_{sheet_key}_{part}.csv"
+        return f"by_{sheet_key}/{part}.{extension}"
+    return f"{prefix}_by_{sheet_key}_{part}.{extension}"
 
 
 def export_columns_payload(
