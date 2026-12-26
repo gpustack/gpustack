@@ -58,6 +58,7 @@ from gpustack.schemas.models import (
     role_takes_no_accelerator,
     BackendEnum,
     BackendSourceEnum,
+    ComputedResourceClaim,
     Model,
     ModelConfigSnapshot,
     ModelInstance,
@@ -72,7 +73,7 @@ from gpustack.schemas.models import (
 )
 from gpustack.schemas.cache_providers import CACHE_ENV_RUNTIME_VARIABLES
 from gpustack.schemas.workers import GPUDevicesStatus
-from gpustack.server.bus import Event
+from gpustack.server.bus import Event, EventType
 from gpustack.utils.command import (
     build_pypi_packages_install_script,
     flatten_to_argv,
@@ -129,6 +130,7 @@ from gpustack.worker.compile_cache import writable_by
 from gpustack.worker.engine_sleep import sleep_control_files, sleep_control_token
 from gpustack.worker.instance_watch import follow_model_instance
 from gpustack.worker.log_export import pod_log_labels
+from gpustack.worker.workload_cleaner import pool_replica_labels
 from gpustack.worker.pd_execution import read_model_for_instance
 from gpustack.worker.pd_injection import (
     PDInjection,
@@ -137,6 +139,11 @@ from gpustack.worker.pd_injection import (
 )
 
 logger = logging.getLogger(__name__)
+
+# On a Pod: the pool whose accelerators it may take, and the only ones it may take
+# of them. The operator keeps it waiting rather than give it another one.
+ACCELERATOR_POOL_ANNOTATION = "device.gpustack.ai/accelerator.pool"
+REQUIRED_ACCELERATOR_ANNOTATION = "device.gpustack.ai/accelerator.required-id"
 
 PD_CONFIGURATION_CHANGED_MESSAGE = (
     "Configuration changed; stop the deployment, wait for all instances to be "
@@ -456,6 +463,13 @@ class InferenceServer(ABC):
             sys.exit(1)
 
     def _stop_when_starting(self, event: Event) -> bool:
+        if event.type == EventType.DELETED:
+            # Its data may be no more than the id.
+            logger.info(
+                "Model instance %s was deleted. Skipping provisioning.",
+                self._model_instance.name,
+            )
+            raise ModelInstanceStateError()
         data = event.data
         launch = self._model_instance
         router = getattr(launch, 'role', None) == RoleNameEnum.ROUTER.value
@@ -1681,6 +1695,14 @@ class InferenceServer(ABC):
             return self._get_accelerator_free_resources(resources)
         if getattr(self._model, "gpu_type_selector", None) is not None:
             return self._get_vgpu_configured_resources(resources)
+        if (claim := self._device_pool_claim()) is not None:
+            # The operator hands out the GPU that the annotations name. A sleeping
+            # replica keeps its Pod, so the next one needs a share of its own, also
+            # if that one cannot sleep.
+            base = self._get_vgpu_resource_base()
+            shared = claim.device_pool.shared or claim.pool_sleep
+            resources[f"{base}.shared" if shared else base] = "1"
+            return resources
         gpu_devices = self._get_selected_gpu_devices()
         if gpu_devices:
             gpu_type = gpu_devices[0].type
@@ -3089,11 +3111,35 @@ exec "$@"
                         str(index) for index in preferred
                     ),
                 }
+        claim = None if accelerator_free else self._device_pool_claim()
+        if claim is not None:
+            workload.instance_type = claim.device_pool.instance_type
+            workload.annotations = {
+                **(workload.annotations or {}),
+                ACCELERATOR_POOL_ANNOTATION: claim.device_pool.pool,
+                REQUIRED_ACCELERATOR_ANNOTATION: ",".join(
+                    uuid for _, uuid in sorted(claim.gpu_uuids.items())
+                ),
+            }
         if get_model_instance_workloads(self._model_instance) is None:
             labels = pod_log_labels(self._config, self._model_instance, self._worker.id)
+            labels.update(pool_replica_labels(self._model_instance, self._config))
             if labels:
                 workload.labels = {**(workload.labels or {}), **labels}
         return transform_workload_plan(self._config, workload, self._fallback_registry)
+
+    def _device_pool_claim(self) -> Optional[ComputedResourceClaim]:
+        """The claim of a replica whose GPU the operator hands out of a pool."""
+        instance = getattr(self, "_model_instance", None)
+        claim = getattr(instance, "computed_resource_claim", None)
+        if getattr(claim, "device_pool", None) is None:
+            return None
+        if not claim.gpu_uuids or not all(claim.gpu_uuids.values()):
+            raise RuntimeError(
+                "The GPU of a resource pool is not known by its UUID: refusing to "
+                "deploy without naming it."
+            )
+        return claim
 
     def _preferred_vgpu_indexes(self) -> Optional[List[int]]:
         """Return healthy GPU indexes of the instance's GPU type when any matching

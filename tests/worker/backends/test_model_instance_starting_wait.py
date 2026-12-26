@@ -209,6 +209,14 @@ def test_waiting_for_starting_outlasts_the_server_it_was_connected_to(
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize("data", [{"id": 1}, {"state": "starting"}])
+def test_a_deleted_replica_does_not_start(data):
+    with pytest.raises(ModelInstanceStateError):
+        _server(worker_id=1)._stop_when_starting(
+            Event(type=EventType.DELETED, data=data)
+        )
+
+
 class _Http:
     """What stands between the Worker and the Servers, as a script of answers."""
 

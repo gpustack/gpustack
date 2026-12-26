@@ -623,6 +623,46 @@ async def test_plugin_hook_completes_and_refuses_writes(session):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_a_plugin_is_told_when_an_import_is_only_previewed(session, dry_run):
+    """It must not lock rows for what nobody is going to write."""
+    told = []
+
+    class Asks(Plugin):
+        @classmethod
+        async def validate_model_write(
+            cls, ctx, session, model_in, stored_model, *, dry_run=False
+        ):
+            told.append(dry_run)
+
+    class Older(Plugin):
+        @classmethod
+        async def validate_model_write(cls, ctx, session, model_in, stored_model):
+            told.append("not asked")
+
+    await routes.import_models(
+        session,
+        _ctx(),
+        DeploymentImportRequest(content=_document(), cluster_id=1, dry_run=dry_run),
+        _request(("a", Asks), ("b", Older)),
+    )
+    assert told == [dry_run, "not asked"]
+
+
+@pytest.mark.asyncio
+async def test_import_reports_a_plugin_refusal_on_its_entry(session):
+    content = _document(DOCUMENT_POLICY.replace("4", "99"))
+    result = await routes.import_models(
+        session,
+        _ctx(),
+        DeploymentImportRequest(content=content, cluster_id=1, dry_run=True),
+        WITH_PLUGIN,
+    )
+    assert result.valid is False
+    assert result.entries[0].errors == ["refused by plugin"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("request_", [WITHOUT_PLUGIN, WITH_PLUGIN])
 async def test_worker_snapshot_cannot_change_the_policy(session, request_):
     """Workers report runtime values by echoing a row they read earlier."""

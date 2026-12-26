@@ -16,7 +16,13 @@ import pytest
 from gpustack_runtime.deployer import WorkloadPlan
 
 import gpustack.worker.backends.base as base_module
-from gpustack.schemas.models import GPUTypeSelector, ModelInstance, SourceEnum
+from gpustack.schemas.models import (
+    ComputedResourceClaim,
+    DevicePoolClaim,
+    GPUTypeSelector,
+    ModelInstance,
+    SourceEnum,
+)
 from gpustack.worker.backends.custom import CustomServer
 
 # An operator-style InstanceType name (see docs/user-guide/gpuservice-instance-types.md).
@@ -827,3 +833,62 @@ def test_custom_create_workload_rdma_follows_accelerator_role(
     run_container = captured[0].containers[0]
     assert getattr(run_container, "rdma", False) is expected_rdma
     assert run_container.execution.privileged is expected_privileged
+
+
+# --- A GPU the operator hands out of a pool --- #
+
+UUID = "GPU-1"
+
+
+def _pooled_backend(**claim):
+    backend = _plan_backend(None)
+    backend._config.data_dir = "/nowhere"
+    backend._model_instance.computed_resource_claim = ComputedResourceClaim(
+        **{
+            "vram": {0: 1},
+            "gpu_uuids": {0: UUID},
+            "device_pool": DevicePoolClaim(pool="pool-1", instance_type=TYPE_NAME),
+            **claim,
+        }
+    )
+    return backend
+
+
+def test_pool_replica_asks_the_operator_for_its_very_gpu(passthrough_transform):
+    backend = _pooled_backend()
+    plan = WorkloadPlan(name="w1", annotations={"kept": "yes"})
+
+    backend._transform_workload_plan(plan)
+
+    assert dict(backend._get_configured_resources()) == {"nvidia.com/gpu": "1"}
+    assert plan.instance_type == TYPE_NAME
+    assert plan.annotations == {
+        "kept": "yes",
+        "device.gpustack.ai/accelerator.pool": "pool-1",
+        "device.gpustack.ai/accelerator.required-id": UUID,
+    }
+
+
+@pytest.mark.parametrize("pool_sleep", [True, False, None])
+def test_replica_asks_for_a_share_of_a_gpu_others_may_sleep_on(pool_sleep):
+    """One that stops instead of sleeping still needs the GPU beside them."""
+    shared = DevicePoolClaim(pool="pool-1", instance_type=TYPE_NAME, shared=True)
+    backend = _pooled_backend(device_pool=shared, pool_sleep=pool_sleep)
+
+    assert dict(backend._get_configured_resources()) == {"nvidia.com/gpu.shared": "1"}
+
+
+@pytest.mark.parametrize("uuids", [None, {}, {0: ""}])
+def test_pool_replica_without_a_known_gpu_is_not_deployed(uuids):
+    with pytest.raises(RuntimeError, match="not known by its UUID"):
+        _pooled_backend(gpu_uuids=uuids)._get_configured_resources()
+
+
+def test_pool_replica_the_operator_does_not_serve_sees_its_gpu(passthrough_transform):
+    backend = _pooled_backend(device_pool=None)
+    plan = WorkloadPlan(name="w1")
+
+    backend._transform_workload_plan(plan)
+
+    assert dict(backend._get_configured_resources()) == {"nvidia.com/devices": "0"}
+    assert (plan.instance_type, plan.annotations) == (None, None)

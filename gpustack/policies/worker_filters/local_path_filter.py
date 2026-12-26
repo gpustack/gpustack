@@ -3,7 +3,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from gpustack.client.worker_filesystem_client import WorkerFilesystemClient
 from gpustack.policies.base import WorkerFilter
@@ -99,6 +99,31 @@ class LocalPathFilter(WorkerFilter):
         return candidates, _path_messages(
             self._model.local_path, invalid_workers, unchecked_workers
         )
+
+
+def unanswered_path_checks() -> Set[int]:
+    """The ids of the Workers that could not be asked, within ``reuse_path_checks``.
+
+    ``LocalPathFilter`` drops them like those without the path, but nothing is known
+    about them.
+    """
+    return {
+        worker_id
+        for (worker_id, _, _), exists in (_path_checks.get() or {}).items()
+        if exists is None
+    }
+
+
+def workers_without_path(path: Optional[str]) -> Set[int]:
+    """The ids of the Workers that said they do not have a path, within
+    ``reuse_path_checks``."""
+    if path is None:
+        return set()
+    return {
+        worker_id
+        for (worker_id, _, asked), exists in (_path_checks.get() or {}).items()
+        if asked == path and exists is False
+    }
 
 
 def cached_path_diagnostics(workers: List[Worker]) -> List[str]:

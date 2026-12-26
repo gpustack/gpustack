@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import http
+import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
-from typing import AsyncIterator, Dict, Optional, Set
+from typing import AsyncIterator, Callable, Dict, List, Optional, Set
 
 from kubernetes_asyncio import client, watch
 
@@ -98,6 +99,8 @@ _DEVICES = _CRDSpec(
     kind="Devices",
     scope=_Scope.CLUSTER,
 )
+# ``v1`` cannot serve a write to Devices, see ``update_accelerator_pools``.
+_DEVICES_STORED = replace(_DEVICES, version="v1alpha1")
 # The operator's own settings catalog, and the only resource here outside
 # ``worker.gpustack.ai``: it lives in ``gpustack.ai/v1``, namespaced beside the
 # operator in the cluster's system namespace rather than in the per-Org
@@ -110,6 +113,37 @@ _SETTING = _CRDSpec(
     scope=_Scope.SYSTEM_NAMESPACED,
     group="gpustack.ai",
 )
+
+
+ACCELERATOR_POOLS_ANNOTATION = "device.gpustack.ai/accelerator.pools"
+"""On a node's Devices: which of its accelerators are set aside for which pool."""
+_OPERATOR_SELECTOR = (
+    "app.kubernetes.io/part-of=gpustack-operator,app.kubernetes.io/component=operator"
+)
+_CONFLICT_ATTEMPTS = 5
+
+
+def accelerator_pools(devices: dict) -> Optional[Dict[str, str]]:
+    """The pool of each accelerator of a node that is set aside, by its ID.
+
+    Returns:
+        None if the record cannot be read. The operator hands out no accelerator
+        of such a node.
+    """
+    annotations = (devices.get("metadata") or {}).get("annotations") or {}
+    raw = annotations.get(ACCELERATOR_POOLS_ANNOTATION)
+    if raw is None:
+        return {}
+    try:
+        pools = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(pools, dict) or not all(
+        isinstance(pool, str) and pool.strip() and id.strip()
+        for id, pool in pools.items()
+    ):
+        return None
+    return pools
 
 
 class ClusterOps:
@@ -810,6 +844,72 @@ class ClusterOps:
         """
         return await self._list(_DEVICES, resource_version)
 
+    async def update_accelerator_pools(
+        self,
+        name: str,
+        change: Callable[[Optional[Dict[str, str]]], Dict[str, str]],
+    ) -> Optional[dict]:
+        """
+        Change which accelerators of a node are set aside for pools.
+
+        The record is written as a whole, so it is read first and the write
+        refused if somebody else changed it in between; then it starts over.
+
+        Args:
+            change: Returns the new record for the present one, which is None if
+                it cannot be read. Called again after a conflict.
+
+        Returns:
+            The node's Devices, or None if it has none.
+        """
+        crd = self._crd()
+        spec = _DEVICES_STORED
+        for attempt in range(_CONFLICT_ATTEMPTS):
+            devices = await self._read(spec, name)
+            if devices is None:
+                return None
+            present = accelerator_pools(devices)
+            wanted = change(present)
+            if wanted == present:
+                return devices
+            value = json.dumps(wanted, sort_keys=True) if wanted else None
+            try:
+                return await crd.patch_cluster_custom_object(
+                    group=spec.group,
+                    version=spec.version,
+                    plural=spec.plural,
+                    name=name,
+                    body={
+                        "metadata": {
+                            "resourceVersion": devices["metadata"]["resourceVersion"],
+                            "annotations": {ACCELERATOR_POOLS_ANNOTATION: value},
+                        }
+                    },
+                    _content_type="application/merge-patch+json",
+                )
+            except client.exceptions.ApiException as e:
+                if e.status == http.HTTPStatus.NOT_FOUND:
+                    return None
+                if (
+                    e.status != http.HTTPStatus.CONFLICT
+                    or attempt == _CONFLICT_ATTEMPTS - 1
+                ):
+                    raise
+
+    #
+    # Node and Pod Operations
+    #
+
+    async def read_node_labels(self, name: str) -> Optional[Dict[str, str]]:
+        """The labels of a node, or None if there is no such node."""
+        try:
+            node = await client.CoreV1Api(self.api_client).read_node(name=name)
+        except client.exceptions.ApiException as e:
+            if e.status == http.HTTPStatus.NOT_FOUND:
+                return None
+            raise
+        return node.metadata.labels or {}
+
     async def list_node_resources(self) -> Dict[str, Set[str]]:
         """The names of the resources each node has for Pods, by node.
 
@@ -824,6 +924,24 @@ class ClusterOps:
             }
             for node in nodes.items
         }
+
+    async def list_operator_images(self) -> List[str]:
+        """The images the operator's own Pods run, none if there is no operator."""
+        pods = await client.CoreV1Api(self.api_client).list_namespaced_pod(
+            namespace=self.system_namespace, label_selector=_OPERATOR_SELECTOR
+        )
+        return sorted({c.image for pod in pods.items for c in pod.spec.containers})
+
+    async def read_pod(self, name: str) -> Optional[client.V1Pod]:
+        """A Pod in the system namespace, where deployments run, None if missing."""
+        try:
+            return await client.CoreV1Api(self.api_client).read_namespaced_pod(
+                name=name, namespace=self.system_namespace
+            )
+        except client.exceptions.ApiException as e:
+            if e.status == http.HTTPStatus.NOT_FOUND:
+                return None
+            raise
 
     #
     # Instance Types Flavor Operations

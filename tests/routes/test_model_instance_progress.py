@@ -2520,6 +2520,53 @@ async def test_guarded_legacy_stop_report_is_narrow_and_fenced(report_api, failu
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    'sent, noted',
+    [
+        ('budget web', 'Eviction refused: budget web'),
+        ('Eviction refused: budget web', 'Eviction refused: budget web'),
+        ('GPU memory not released: GPU 0', 'GPU memory not released: GPU 0'),
+    ],
+)
+async def test_why_a_replica_stays_is_noted_and_confirms_nothing(
+    report_api, sent, noted
+):
+    from uuid import uuid4
+    from gpustack.schemas.models import ModelInstanceLegacyStop
+
+    api = report_api
+    guard = ModelInstanceLegacyStop(
+        token=uuid4(),
+        restart_count=0,
+        worker_ids=[1, 2],
+        worker_principal_ids={1: 10, 2: 20},
+    )
+    api.instance.distributed_servers.workloads = None
+    api.instance.distributed_servers.orchestration_mode = "legacy"
+    api.instance.distributed_servers.legacy_stop = guard
+    api.instance.draining_since = datetime.now(timezone.utc)
+    api.session.get.side_effect = None
+    api.session.get.return_value = SimpleNamespace(
+        id=1,
+        cluster_id=1,
+        system_principal_id=10,
+        deleted_at=None,
+        state='ready',
+        unreachable=False,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api.app), base_url='http://test'
+    ) as client:
+        response = await client.post(
+            '/model-instances/7/stop-confirmation',
+            json={'token': str(guard.token), 'restart_count': 0, 'refused': sent},
+        )
+    assert response.status_code == 200, response.text
+    assert api.instance.state_message == noted
+    assert api.instance.distributed_servers.legacy_stop.confirmed_worker_ids == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     'told, message, noted',
     [
         (True, 'Eviction refused: budget web', True),

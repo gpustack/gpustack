@@ -116,6 +116,7 @@ from gpustack.schemas.models import (
     RoleNameEnum,
     BackendEnum,
     CategoryEnum,
+    ComputedResourceClaim,
     DistributedServers,
     Model,
     ModelInstance,
@@ -180,6 +181,7 @@ from gpustack.utils.command import (
     find_last_parameter,
     find_parameter,
 )
+from gpustack.utils.engine_sleep import POOL_SLEEP_ADAPTER
 from gpustack.utils.envs import should_skip_model_evaluation
 from gpustack.utils.gpu import copy_worker_with_gpu_devices, group_gpu_ids_by_worker
 from gpustack.utils.diffusion import diffusion_model_category
@@ -873,7 +875,8 @@ class Scheduler:
             )
 
             candidate = None
-            messages = []
+            holds = await self._hold(session, model, model_instance, model_instances)
+            workers, messages = _open_workers(workers, holds)
             if workers and model:
                 group_path = bool(model.roles)
                 try:
@@ -888,7 +891,9 @@ class Scheduler:
                         workers,
                         model_instances,
                         families_by_owner=families_by_owner,
+                        holds=holds,
                     ):
+                        await self._retry_superseded(instance, holds)
                         return
                     group_path = False
                     candidate, messages = await find_candidate(
@@ -903,7 +908,13 @@ class Scheduler:
                         is not None,
                         group_id=getattr(model_instance, "group_id", None),
                         families_by_owner=families_by_owner,
+                        resource_view=await _held_resource_view(
+                            session, model, model_instances, holds
+                        ),
                     )
+                    refusal = holds and candidate and holds.refusal(candidate)
+                    if refusal:
+                        candidate, messages = None, [refusal]
                     if candidate and (
                         error := await _validate_placements(
                             session,
@@ -974,11 +985,13 @@ class Scheduler:
                     backend_families=families_by_owner.get(
                         getattr(model, "owner_principal_id", None)
                     ),
+                    holds=holds,
                 ):
                     logger.debug(
                         "Scheduling admission changed for instance %s; retrying on the next pending scan",
                         instance_id,
                     )
+                    await self._retry_superseded(instance, holds)
                     return
 
                 logger.debug(
@@ -1014,6 +1027,20 @@ class Scheduler:
         """Decide again when what is withheld changed during the decision."""
         if holds is not None and holds.stale:
             await self._queue.put(instance)
+
+
+def _open_workers(
+    workers: List[Worker], holds: Optional[ScheduleHolds]
+) -> Tuple[List[Worker], List[str]]:
+    """The Workers the policy leaves open, and why there are none if so."""
+    closed = holds.closed_workers if holds is not None else None
+    if not closed:
+        return workers, []
+    left = [worker for worker in workers if worker.id not in closed]
+    if left:
+        return left, []
+    reasons = {closed[worker.id]: None for worker in workers}
+    return [], [f"{reason}\n" for reason in reasons]
 
 
 async def _held_resource_view(
@@ -1988,7 +2015,13 @@ async def apply_candidate_to_instance(
     model_instance.worker_ip = candidate.worker.ip
     model_instance.worker_advertise_address = candidate.worker.advertise_address
     model_instance.worker_ifname = candidate.worker.ifname
-    model_instance.computed_resource_claim = candidate.computed_resource_claim
+    model_instance.computed_resource_claim = _pinned_claim(
+        model, candidate, model_instance
+    )
+    if holds is not None:
+        model_instance.computed_resource_claim = holds.bind(
+            candidate, model_instance.computed_resource_claim
+        )
     model_instance.gpu_type = candidate.gpu_type
     model_instance.gpu_indexes = candidate.gpu_indexes
     model_instance.gpu_addresses = candidate.gpu_addresses
@@ -2045,6 +2078,35 @@ async def apply_candidate_to_instance(
         await ModelInstanceService(session).update(model_instance)
         _log_validation_warnings(model, model_instance)
     return True
+
+
+def _pinned_claim(
+    model: Model,
+    candidate: ModelInstanceScheduleCandidate,
+    instance: ModelInstance,
+) -> Optional[ComputedResourceClaim]:
+    """The claim of a candidate, bound to the very GPUs in a resource pool.
+
+    An index may come to mean another GPU before the Worker gets to load the
+    model, and that one need not belong to the pool. One whose uuid is not known
+    gets an empty one, which the Worker refuses to load the model onto.
+    """
+    claim = candidate.computed_resource_claim
+    if model.resource_pool_id is None or claim is None:
+        return claim
+    status = candidate.worker.status
+    devices = (status.gpu_devices or []) if status is not None else []
+    uuids = {device.index: device.uuid for device in devices}
+    return claim.model_copy(
+        update={
+            "gpu_uuids": {
+                index: uuids.get(index) or "" for index in candidate.gpu_indexes or []
+            },
+            "pool_sleep": (
+                True if POOL_SLEEP_ADAPTER in (instance.adapter_state or {}) else None
+            ),
+        }
+    )
 
 
 def _cards_per_member(model: Model, *, backend_family: Optional[str] = None) -> int:

@@ -207,6 +207,8 @@ class Worker:
         self._workload_cleaner = WorkloadCleaner(
             worker_id_getter=self.worker_id,
             clientset_getter=self.clientset,
+            worker_uuid_getter=self.worker_uuid,
+            is_tracked=self._serve_manager.is_tracked,
         )
         self._trace_proxy: Optional[LocalOTLPTraceProxy] = None
         self._trace_proxy_lock = Lock()
@@ -444,6 +446,9 @@ class Worker:
             )
             run_periodically_in_thread(
                 self._workload_cleaner.cleanup_orphan_workloads, 120, 15
+            )
+            run_periodically_in_thread(
+                self._workload_cleaner.cleanup_departed_pool_replicas, 10, 5
             )
             run_periodically_in_thread(
                 self._benchmark_manager.sync_benchmark_state, 3, 15

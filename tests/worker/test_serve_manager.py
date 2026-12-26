@@ -27,7 +27,9 @@ from gpustack.schemas.models import (
     DistributedServerCoordinateModeEnum,
     DistributedServers,
     ModelInstanceSubordinateWorker,
+    GPU_SET_ASIDE,
     ModelInstanceStateEnum,
+    POOL_GPU_IN_USE,
     ModelInstanceWorkload,
     SourceEnum,
 )
@@ -3787,6 +3789,28 @@ def test_workload_failure_appends_the_exit_code():
         )
         == "Error (exit code 1)"
     )
+
+
+@pytest.mark.parametrize(
+    "claim, reason, told",
+    [
+        (
+            "outside every resource pool",
+            'it belongs to resource pool "p"',
+            GPU_SET_ASIDE,
+        ),
+        ('[GPU-1] of resource pool "p"', "it does not belong to it", POOL_GPU_IN_USE),
+        ("[GPU-1] outside every resource pool", "it is not one of them", None),
+    ],
+)
+def test_workload_failure_says_plainly_that_a_pool_has_the_gpu(claim, reason, told):
+    message = (
+        "Pod was rejected: Allocate failed due to rpc error: code = "
+        f"FailedPrecondition desc = pod ns/a may take only accelerators {claim}, "
+        f"cannot allocate card rtx:GPU-2: {reason}, which is unexpected"
+    )
+    workload = SimpleNamespace(state_message=message, exits=[])
+    assert _describe_workload_failure(workload) == (told or message)
 
 
 def test_workload_failure_keeps_the_image_pull_diagnosis():

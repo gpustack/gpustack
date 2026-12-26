@@ -306,6 +306,38 @@ async def test_local_path_filter_distinguishes_failed_checks_from_missing_paths(
 
 
 @pytest.mark.asyncio
+async def test_workers_without_a_path_are_told_from_those_that_did_not_answer():
+    from gpustack.policies.worker_filters.local_path_filter import (
+        reuse_path_checks,
+        unanswered_path_checks,
+        workers_without_path,
+    )
+
+    model = make_local_path_model()
+    model.gpu_selector = GPUSelector(gpu_ids=["w1:cuda:0"])
+    workers = [SimpleNamespace(id=id, name=f"w{id}") for id in (1, 2, 3)]
+    probe = AsyncMock(
+        side_effect=[
+            FileExistsResponse(exists=True, path=model.local_path),
+            FileExistsResponse(exists=False, path=model.local_path),
+            OSError("connection refused"),
+        ]
+    )
+    with patch(
+        "gpustack.client.worker_filesystem_client.WorkerFilesystemClient.path_exists",
+        probe,
+    ):
+        with reuse_path_checks():
+            await LocalPathFilter(model).filter(workers)
+            assert workers_without_path(model.local_path) == {2}
+            assert workers_without_path("/another") == set()
+            assert workers_without_path(None) == set()
+            assert unanswered_path_checks() == {3}
+    assert workers_without_path(model.local_path) == set()
+    assert workers_without_path(None) == set()
+
+
+@pytest.mark.asyncio
 async def test_local_path_filter_recovers_when_the_worker_filesystem_api_is_ready():
     model = make_local_path_model()
     model.gpu_selector = GPUSelector(gpu_ids=["worker-0:cuda:0"])

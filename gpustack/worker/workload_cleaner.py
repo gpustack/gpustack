@@ -1,5 +1,6 @@
 import logging
-from typing import Callable, List
+import re
+from typing import Callable, Dict, List, Optional
 from gpustack_runtime.deployer import (
     WorkloadStatus,
     list_workloads,
@@ -8,14 +9,23 @@ from gpustack_runtime.deployer import (
 
 from gpustack import envs
 from gpustack.client.generated_clientset import ClientSet
+from gpustack.config.config import Config
 from gpustack.utils import network
 from gpustack.utils.datetimex import parse_iso8601_to_utc
 from gpustack.schemas.benchmark import BenchmarkStateEnum
+from gpustack.schemas.models import ModelInstance
+from gpustack.utils.uuid import get_legacy_uuid
 from gpustack.utils.runtime import is_benchmark_workload, is_cache_service_workload
 from gpustack.utils.model_instance_workers import get_model_instance_workloads
 
 logger = logging.getLogger(__name__)
 
+POOL_REPLICA_LABEL = "gpustack.ai/pool-replica"
+"""On the engine container of a replica that has its GPU from a resource pool:
+which Worker started it, and for which replica."""
+
+_LABEL_VALUE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?")
+"""What Kubernetes takes as the value of a label. It refuses a Pod with another."""
 
 _TERMINAL_BENCHMARK_STATES = frozenset(
     {
@@ -24,6 +34,42 @@ _TERMINAL_BENCHMARK_STATES = frozenset(
         BenchmarkStateEnum.ERROR,
     }
 )
+
+
+def pool_replica_labels(instance: ModelInstance, config: Config) -> Dict[str, str]:
+    """What tells the container of a pool replica from any other one.
+
+    The Worker is named by the uuid that it keeps from its registration. The
+    Server leaves that uuid out of the Worker records it answers with. A model
+    starts without the mark if the uuid cannot be used.
+    """
+    claim = getattr(instance, "computed_resource_claim", None)
+    if claim is None or not claim.gpu_uuids:
+        return {}
+    try:
+        worker_uuid = get_legacy_uuid(config.data_dir)
+        problem = None if worker_uuid else "is not known"
+    except (OSError, UnicodeError) as e:
+        worker_uuid, problem = None, f"cannot be read: {e}"
+    mark = f"{worker_uuid}.{instance.id}"
+    if problem is None and not _LABEL_VALUE.fullmatch(mark):
+        problem = "does not fit into a label"
+    if problem is not None:
+        logger.warning(
+            f"The container of pool replica {instance.name} is not marked, and may "
+            f"outlive its replica for minutes. The uuid of this worker {problem}"
+        )
+        return {}
+    return {POOL_REPLICA_LABEL: mark}
+
+
+def _pool_replica_id(workload: WorkloadStatus, worker_uuid: str) -> Optional[int]:
+    """The replica a container was started for by this very Worker, if it says so."""
+    label = (getattr(workload, "labels", None) or {}).get(POOL_REPLICA_LABEL, "")
+    owner, _, number = label.rpartition(".")
+    if not worker_uuid or owner != worker_uuid or not number.isdecimal():
+        return None
+    return int(number)
 
 
 class WorkloadCleaner:
@@ -42,9 +88,19 @@ class WorkloadCleaner:
         self,
         worker_id_getter: Callable[[], int],
         clientset_getter: Callable[[], ClientSet],
+        worker_uuid_getter: Callable[[], str] = lambda: "",
+        is_tracked: Callable[[int], bool] = lambda instance_id: False,
     ):
+        """
+        Args:
+            worker_uuid_getter: What this Worker marks its pool replicas with.
+            is_tracked: Whether the replica of an id is still looked after here,
+                so that its container is stopped along with it.
+        """
         self._worker_id_getter = worker_id_getter
         self._clientset_getter = clientset_getter
+        self._worker_uuid_getter = worker_uuid_getter
+        self._is_tracked = is_tracked
 
     def _current_model_instance_names(self, workloads: List[WorkloadStatus]) -> set:
         if not any(
@@ -114,6 +170,43 @@ class WorkloadCleaner:
             if deployment_metadata:
                 names.add(deployment_metadata.name)
         return names
+
+    def cleanup_departed_pool_replicas(self):
+        """Remove the containers of pool replicas that the Server has no more here.
+
+        The Server gives up a replica whose Worker it cannot reach. When that
+        Worker is back, the container still holds the GPU the next deployment of
+        the pool waits for. A replica is assigned to this Worker before its
+        container exists, so one that is missing from a list read after the
+        container was seen is gone or belongs to another Worker by now, however
+        young the container is.
+        """
+        worker_uuid = self._worker_uuid_getter()
+        found = {}
+        for workload in list_workloads() or []:
+            instance_id = _pool_replica_id(workload, worker_uuid)
+            if instance_id is not None and not self._is_tracked(instance_id):
+                found[workload.name] = instance_id
+        if not found:
+            return
+        # The cache is cheap to ask, but may be about to be filled again. Only
+        # what the Server itself says allows a container to be removed.
+        params = {"assigned_worker_id": self._worker_id, "page": -1}
+        for options in ({}, {"params": params, "use_cache": False}):
+            known = self._clientset.model_instances.list(**options).items or []
+            present = {instance.id for instance in known}
+            found = {name: id for name, id in found.items() if id not in present}
+            if not found:
+                return
+        for name, instance_id in found.items():
+            try:
+                delete_workload(name)
+            except Exception as e:
+                logger.warning(f"Cannot remove pool workload {name} yet: {e}")
+                continue
+            logger.info(
+                f"Deleted workload {name}: its pool replica {instance_id} is gone."
+            )
 
     def cleanup_orphan_workloads(self):
         workloads = list_workloads()

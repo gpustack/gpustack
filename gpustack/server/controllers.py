@@ -178,6 +178,7 @@ from gpustack.server.cache_provider_catalog import (
     get_cache_provider,
 )
 from gpustack.validation.pd.pairing import undecidable_factors
+from gpustack.utils.device_pools import POOL_WAITS
 from gpustack.validation.scheduler import (
     EngineValidation,
     skip_legacy_pairing,
@@ -8149,8 +8150,25 @@ async def _promote_to_starting_if_complete(
         if mounted is not None:
             instance.mounted_loras = mounted
     instance.state = ModelInstanceStateEnum.STARTING
-    instance.state_message = "; ".join(lora_skipped) if lora_skipped else ""
+    if lora_skipped:
+        instance.state_message = "; ".join(lora_skipped)
+    elif not _waits_for_pool_gpu(instance):
+        instance.state_message = ""
     return True
+
+
+def _waits_for_pool_gpu(instance: ModelInstance) -> bool:
+    """Whether a replica says that its Pod waits for the GPU of its pool.
+
+    Each Pod that is refused is followed by another start, and the wait goes on.
+    Whoever sees a Pod run, or fail for another reason, takes the message back.
+    """
+    claim = instance.computed_resource_claim
+    return (
+        claim is not None
+        and claim.device_pool is not None
+        and instance.state_message in POOL_WAITS
+    )
 
 
 def _sync_main_worker_downloading(

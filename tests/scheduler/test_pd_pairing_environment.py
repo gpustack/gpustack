@@ -285,9 +285,9 @@ async def test_group_scheduler_binds_scoped_families_before_placement(
     )
 
     async def place(
-        _session, spec, _instance, _workers, allocations, *, families_by_owner
+        _session, spec, _instance, _workers, allocations, *, families_by_owner, holds
     ):
-        assert spec is model
+        assert spec is model and holds is None
         assert [
             get_backend_family(spec, families_by_owner[spec.owner_principal_id], role)
             for role in spec.roles
