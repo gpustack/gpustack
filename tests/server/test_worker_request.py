@@ -239,3 +239,36 @@ def test_build_url_brackets_ipv6_worker_address(
 
     assert url == expected
     assert URL(url).port == 10150
+
+
+@pytest.mark.asyncio
+async def test_stream_response_chunks_yields_long_line_before_reading_more():
+    prefix = b"data: " + b"x" * 4096
+    first_line_consumed = False
+
+    async def chunks(size):
+        for start in range(0, len(prefix), 64):
+            yield prefix[start : start + 64]
+        yield b"\xe2"
+        yield b"\x82\xac\r"
+        yield b"\n\ndata: next\n\nda"
+        assert first_line_consumed
+        yield b"ta: [DONE]"
+
+    resp = SimpleNamespace(content=SimpleNamespace(iter_chunked=chunks))
+    stream = worker_request._stream_response_chunks(resp)
+    assert await anext(stream) == prefix.decode() + "€\n\n"
+    first_line_consumed = True
+    assert [line async for line in stream] == ["data: next\n\n", "data: [DONE]\n\n"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", [b"\n", b""])
+async def test_stream_response_chunks_rejects_truncated_utf8(ending):
+    async def chunks(size):
+        yield b"data: incomplete "
+        yield b"\xe2" + ending
+
+    resp = SimpleNamespace(content=SimpleNamespace(iter_chunked=chunks))
+    with pytest.raises(UnicodeDecodeError):
+        await anext(worker_request._stream_response_chunks(resp))
