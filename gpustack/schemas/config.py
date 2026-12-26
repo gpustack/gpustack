@@ -3,6 +3,7 @@ from typing import Optional
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from gpustack import __benchmark_runner_version__
+from gpustack.utils.network import check_gateway_upstream
 
 
 class GatewayModeEnum(str, Enum):
@@ -78,6 +79,7 @@ class PredefinedConfig(SensitivePredefinedConfig):
     )
     gateway_mode: GatewayModeEnum = GatewayModeEnum.auto
     gateway_kubeconfig: Optional[str] = None
+    gateway_server_address: Optional[str] = None
     gateway_namespace: str = "higress-system"
     service_discovery_name: Optional[str] = None
 
@@ -91,6 +93,53 @@ class PredefinedConfig(SensitivePredefinedConfig):
     benchmark_max_duration_seconds: Optional[int] = None
     system_reserved: Optional[dict] = None
     pipx_path: Optional[str] = None
+
+    @field_validator("gateway_server_address", mode="before")
+    @classmethod
+    def _validate_gateway_server_address(cls, v):
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("gateway_server_address must be a string")
+        raw = v.strip()
+        if not raw:
+            return None
+        from urllib.parse import urlsplit
+
+        entries = []
+        for part in raw.split(","):
+            entry = part.strip()
+            if not entry or any(ch.isspace() for ch in entry) or "://" in entry:
+                raise ValueError(
+                    f"Invalid gateway_server_address entry {part!r}: expected host:port"
+                )
+            parsed = urlsplit(f"//{entry}")
+            try:
+                port = parsed.port
+            except ValueError as e:
+                raise ValueError(
+                    f"Invalid gateway_server_address entry {part!r}: {e}"
+                ) from None
+            if (
+                not parsed.hostname
+                or port is None
+                or not (1 <= port <= 65535)
+                or parsed.path
+                or parsed.query
+                or parsed.fragment
+                or parsed.username is not None
+                or parsed.password is not None
+            ):
+                raise ValueError(
+                    f"Invalid gateway_server_address entry {part!r}: expected host:port"
+                )
+            entries.append(entry)
+        addresses = ",".join(entries)
+        try:
+            check_gateway_upstream(addresses)
+        except ValueError as e:
+            raise ValueError(f"Invalid gateway_server_address {raw!r}: {e}") from None
+        return addresses
 
     @field_validator("system_reserved", mode="before")
     @classmethod

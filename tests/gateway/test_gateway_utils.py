@@ -1967,6 +1967,44 @@ class _Ingresses:
         lines = ingress.metadata.annotations["higress.io/destination"].splitlines()
         return {name: share for share, name in (line.split() for line in lines)}
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rules", [[], None])
+async def test_a_plugin_without_route_rules_is_not_rewritten_unchanged(rules):
+    """The gateway stores no ``matchRules`` for an empty list, so a spec
+    rendered with none must still compare equal to the one read back."""
+    from gpustack.gateway.client.extensions_higress_io_v1_api import WasmPluginSpec
+    from gpustack.gateway.labels_annotations import managed_labels
+    from gpustack.gateway.utils import ensure_wasm_plugin
+
+    stored = {"defaultConfig": {"a": 1}, "url": "oci://plugin:1"}
+    api = MagicMock()
+    api.get_wasmplugin = AsyncMock(
+        return_value={
+            "metadata": {"name": "gpustack-rate-limit", "labels": dict(managed_labels)},
+            "spec": stored,
+        }
+    )
+    api.edit_wasmplugin = AsyncMock()
+
+    def rendered(current):
+        return WasmPluginSpec.model_validate({**stored, "matchRules": rules})
+
+    await ensure_wasm_plugin(
+        api=api, name="gpustack-rate-limit", namespace="ns", spec_diff=rendered
+    )
+    api.edit_wasmplugin.assert_not_awaited()
+
+    def changed(current):
+        return WasmPluginSpec.model_validate(
+            {**stored, "matchRules": [{"ingress": ["r"], "config": {}}]}
+        )
+
+    await ensure_wasm_plugin(
+        api=api, name="gpustack-rate-limit", namespace="ns", spec_diff=changed
+    )
+    api.edit_wasmplugin.assert_awaited_once()
+
     def ingress():
         return k8s_client.V1Ingress(
             metadata=k8s_client.V1ObjectMeta(
@@ -1977,18 +2015,6 @@ class _Ingresses:
                 },
             )
         )
-
-    api = MagicMock()
-    api.read_namespaced_ingress = AsyncMock(return_value=ingress())
-    api.replace_namespaced_ingress = AsyncMock()
-    two = [
-        (
-            50,
-            "m",
-            McpBridgeRegistry(name=n, domain="10.0.0.1:1", port=80, type="static"),
-        )
-        for n in ("model-1-2", "model-1-3")
-    ]
 
 
 @pytest.mark.asyncio

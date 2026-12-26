@@ -65,6 +65,7 @@ from gpustack.gateway.ext_auth import (
 )
 from gpustack.gateway.plugins import plugin_entry, plugin_spec_overrides
 from gpustack.routes.plugins import route_plugins
+from gpustack.utils.network import split_gateway_upstream
 
 logger = logging.getLogger(__name__)
 
@@ -148,10 +149,16 @@ def get_gpustack_higress_registry(cfg: Config) -> McpBridgeRegistry:
         mcp_port = mcp_registry_port
         port = cfg.get_api_port()
         if cfg.gateway_mode == GatewayModeEnum.external:
-            address = cfg.get_advertise_address()
+            if cfg.gateway_server_address:
+                domain = cfg.gateway_server_address
+            else:
+                host = cfg.get_advertise_address()
+                domain = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+            names, names_port = split_gateway_upstream(domain)
+            if names:
+                registry_type, domain, mcp_port = "dns", names, names_port
         elif cfg.gateway_mode == GatewayModeEnum.embedded:
-            address = "127.0.0.1"
-        domain = f"{address}:{port}"
+            domain = f"127.0.0.1:{port}"
 
     mcp_registry_name = (
         "gpustack"

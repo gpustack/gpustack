@@ -2574,57 +2574,63 @@ async def ensure_wasm_plugin(
     spec_diff: Callable[[Optional[WasmPluginSpec]], WasmPluginSpec],
     extra_labels: Optional[Dict[str, str]] = None,
 ):
-    async with hold_shared_object_lock(WASM_PLUGIN_KIND, namespace, name):
-        labels = copy.deepcopy(managed_labels)
-        if extra_labels:
-            labels.update(extra_labels)
-        current_plugin = None
+    """Create or edit a WasmPlugin so that it matches what ``spec_diff`` renders.
+
+    Many callers own a share of the same object, so a write is a
+    read-modify-write of everybody's entries. The API server built into the
+    all-in-one image accepts several writes of the same revision when they
+    arrive together, and all but one of them are lost. Writers of this process
+    therefore take turns, from the first read on. A write carries the revision
+    that was read, so one of another process in between is refused with 409 and
+    the retry starts over from what that process wrote. Two that arrive in the
+    same moment are not refused, so every write is looked up once more and
+    repeated if it is gone.
+    """
+    labels = copy.deepcopy(managed_labels)
+    if extra_labels:
+        labels.update(extra_labels)
+
+    async def read() -> Optional[Dict[str, Any]]:
         try:
-            data: Dict[str, Any] = await api.get_wasmplugin(
-                namespace=namespace, name=name
-            )
-            current_plugin = WasmPlugin.model_validate(data)
+            return await api.get_wasmplugin(namespace=namespace, name=name)
         except ApiException as e:
-            if e.status == 404:
-                current_plugin = None
-            else:
+            if e.status != 404:
                 raise
-        current_spec = getattr(current_plugin, 'spec', None)
-        expected = spec_diff(copy.deepcopy(current_spec))
-        if expected is None:
-            # No owner can author this CR's spec (e.g. a capability whose
-            # module is unavailable): an absent CR stays absent rather than
-            # being created with an empty spec.
+            return None
+
+    async def prepare(data: Optional[Dict[str, Any]]):
+        return await asyncio.to_thread(
+            _prepare_wasm_plugin_action, data, name, namespace, spec_diff, labels
+        )
+
+    async def confirm(written: Any):
+        # Two writes of the same moment end up with the same new revision, so
+        # only the content tells which of them was kept.
+        if not isinstance(written, dict):
             return
-        if current_plugin is None:
-            wasm_plugin_body = WasmPlugin(
-                metadata={
-                    "name": name,
-                    "namespace": namespace,
-                    "labels": labels,
-                },
-                spec=expected,
-            )
-            await api.create_wasmplugin(
+        stored = await read()
+        if stored is not None and stored == written:
+            return
+        if (await prepare(stored))[0] != "noop":
+            raise RuntimeError(f"Another write replaced the one of WasmPlugin {name}")
+
+    async with hold_shared_object_lock(WASM_PLUGIN_KIND, namespace, name):
+        action, body = await prepare(await read())
+        if action == "create" and body is not None:
+            written = await api.create_wasmplugin(
                 namespace=namespace,
-                body=wasm_plugin_body,
+                body=body,
             )
+            await confirm(written)
             logger.info(f"Created WasmPlugin {name} in namespace {namespace}.")
-        elif match_labels(current_plugin.metadata.get("labels", {}), labels):
-            current_spec = (
-                current_plugin.spec.model_dump(exclude_none=True)
-                if current_plugin.spec
-                else {}
+        elif action == "edit" and body is not None:
+            written = await api.edit_wasmplugin(
+                namespace=namespace,
+                name=name,
+                body=body,
             )
-            expected_spec = expected.model_dump(exclude_none=True) if expected else {}
-            if current_spec != expected_spec:
-                current_plugin.spec = expected
-                await api.edit_wasmplugin(
-                    namespace=namespace,
-                    name=name,
-                    body=current_plugin,
-                )
-                logger.info(f"Updated WasmPlugin {name} in namespace {namespace}.")
+            await confirm(written)
+            logger.info(f"Updated WasmPlugin {name} in namespace {namespace}.")
 
 
 async def cleanup_model_mapper(

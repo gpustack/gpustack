@@ -111,6 +111,7 @@ Bu değişkenleri sunucu konteynerinde ayarlayıp konteyneri yeniden başlatın.
 
 | Değişken | Açıklama | Varsayılan | Şunlar için geçerlidir: |
 | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | ---------- |
+| `GPUSTACK_GATEWAY_SERVER_ADDRESS` | Harici ağ geçidinin GPUStack sunucularına erişmek için kullandığı adresler. [`--gateway-server-address`](cli-reference/start.md) ile aynıdır. Birden fazla sunucu `--gateway-mode=external` ile çalışıyorsa ayarlayın. | (boş) | Sunucu |
 | `GPUSTACK_GATEWAY_PORT_CHECK_INTERVAL`             | Saniye cinsinden aralık GPUStack Sunucunun yerleşik ağ geçidi dinleme bağlantı noktasını kontrol etmesi | `2`       | Sunucu |
 | `GPUSTACK_GATEWAY_PORT_CHECK_RETRY_COUNT`          | Yeniden deneme sayısı GPUStack Sunucu, yerleşik ağ geçidi dinleme bağlantı noktasını kontrol ediyor | `300`     | Sunucu |
 | `GPUSTACK_GATEWAY_AUTH_RECONCILE_INTERVAL_SECONDS` | Sunucunun, ağ geçidinin yerel olarak doğruladığı API anahtarlarını veritabanından yeniden hesaplama aralığı. ORM'yi atlayan silmeler olay üretmez; bu nedenle genel bir rotada silinmiş bir anahtarın çalışmaya devam edebileceği en uzun süre budur. | `30`      | Sunucu |

@@ -1687,6 +1687,8 @@ class Server:
         if coordinator is None:
             coordinator = LocalCoordinator(self._config)
             logger.debug("Using LocalCoordinator")
+        elif self._config.gateway_mode == GatewayModeEnum.embedded:
+            self._warn_about_embedded_gateway()
 
         self._coordinator = coordinator
         await self._coordinator.start()
@@ -1720,6 +1722,23 @@ class Server:
         cache_module.set_coordinator(coordinator)
 
         await self._prepare_jwt_secret_key()
+
+    @staticmethod
+    def _warn_about_embedded_gateway():
+        """Say that servers which share a database need to share a gateway too.
+
+        Every embedded gateway is configured by its own server, and only the
+        leader writes routes. Whether there is another server is not known here:
+        it may be started at any time.
+        """
+        logger.warning(
+            "This server uses the embedded gateway together with a database that "
+            "several servers can share. That is fine for a single server. Do not "
+            "run several servers this way: requests sent to a standby server fail "
+            "with 503, and a former leader answers 404 for newer deployments. For "
+            "several servers, use one gateway for all of them with "
+            "--gateway-mode=external, or --gateway-mode=incluster on Kubernetes."
+        )
 
     async def _preload_change_detector_cache(self):
         if isinstance(self._coordinator, LocalCoordinator):

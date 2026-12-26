@@ -1071,6 +1071,10 @@ async def test_a_deleted_model_that_had_no_entry_is_forgotten_too(monkeypatch):
     await sync_model_ai_proxy(_Cfg(), None, None, MODEL_ID, synced_cache=cache)
     assert MODEL_ID in cache
 
+    row.return_value = None
+    await sync_model_ai_proxy(_Cfg(), None, None, MODEL_ID, synced_cache=cache)
+    assert cache == {}
+
 
 @pytest.mark.asyncio
 async def test_a_failed_write_is_not_taken_for_the_state_of_the_gateway(monkeypatch):

@@ -111,6 +111,7 @@ GPUStack 支持通过多种环境变量进行配置。
 
 | 变量                                           | 说明                                                                                                                                                                                                                | 默认值   | 适用对象 |
 | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------- | ---------- |
+| `GPUSTACK_GATEWAY_SERVER_ADDRESS` | 外部网关访问 GPUStack Server 时使用的地址，与 [`--gateway-server-address`](cli-reference/start.md) 相同。使用 `--gateway-mode=external` 运行多个 Server 时需要设置。 | （空） | Server |
 | `GPUSTACK_GATEWAY_PORT_CHECK_INTERVAL`             | GPUStack Server 检查内置网关监听端口的间隔，单位为秒。                                                                                                                                        | `2`       | Server     |
 | `GPUSTACK_GATEWAY_PORT_CHECK_RETRY_COUNT`          | GPUStack Server 检查内置网关监听端口的重试次数。                                                                                                                                                | `300`     | Server     |
 | `GPUSTACK_GATEWAY_AUTH_RECONCILE_INTERVAL_SECONDS` | Server 根据数据库重新计算网关本地认证 API key 的频率。绕过 ORM 的删除不会发出事件，因此在公共路由上，此值表示这类已删除 key 最长可能继续生效的时间。 | `30`      | Server     |
