@@ -302,6 +302,14 @@ worker:
 
 Тогда шлюз несёт только клиентский инференс-трафик, и его перезапуск больше не затрагивает регистрацию, хартбиты и watch воркеров. О самих режимах прокси см. [Режимы подключения воркеров](../user-guide/cluster-management.md#worker-connection-modes).
 
+### Изоляция запросов Watch в Higress { #isolating-watch-requests-in-higress }
+
+Если воркерам необходимо обращаться к серверу через встроенный шлюз Higress, задайте `gateway.watchIsolation.enabled=true` в Helm-релизе сервера. Для этого требуется `higress-core.global.enableIstioAPI=true`. Длительные потоки Watch минуют десять Wasm-фильтров инференса, что позволяет освобождать старые виртуальные машины после пересоздания. Аутентификация и очистка заголовков запросов остаются включёнными.
+
+Отдельный Ingress обрабатывает только новые запросы `GET` с `watch=true`, если путь точно совпадает с одним из следующих путей — `/v2/models`, `/v2/model-instances`, `/v2/model-files`, `/v2/inference-backends`, `/v2/benchmarks` или `/v2/cache-service-instances`. Открытые потоки используют прежний маршрут до переподключения. Остальные запросы обрабатываются как прежде.
+
+Если вы вручную создали Ingress `<release>-watch` или EnvoyFilter `<release>-watch-disable-ai-wasm`, перед включением параметра проверьте, какому релизу Helm принадлежат эти ресурсы.
+
 ### Получение образов из частного реестра { #pulling-images-from-a-private-registry }
 
 Чтобы загружать образы сервера/воркера GPUStack, higress-plugins и входящих в комплект компонентов higress-core (gateway/controller/pilot) из зеркального частного реестра, переопределите `global.hub`:
@@ -363,6 +371,7 @@ global:
 | `server.environmentConfig`             | `{}`                     | Дополнительные переменные среды для сервера GPUStack. |
 | `server.nodeSelector`                  | `{}`                     | Серверный модуль nodeSelector; заменяет `global.nodeSelector`, если не пусто. |
 | `gateway.ingressClassname`             | `higress`                | Higress Имя IngressClass; при обнаружении включает режим шлюза внутри кластера. |
+| `gateway.watchIsolation.enabled`       | `false`                  | Пропускать фильтры инференса для [запросов Watch](#isolating-watch-requests-in-higress) во встроенном шлюзе. |
 | `higress-core.enabled`                 | `true`                   | Разверните входящий в комплект шлюз Higress; отключить, если он уже установлен. |
 | `higress-core.gateway.replicas`        | `2`                      | Число реплик шлюза Higress; держите >= 2 для доступности. |
 | `higress-core.gateway.resources`       | limits `4` CPU / `4096Mi` | Ресурсы шлюза; limits повышены относительно значений субчарта. См. [Настройка ресурсов шлюза Higress](#sizing-the-higress-gateway). |

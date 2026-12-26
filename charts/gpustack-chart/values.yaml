@@ -283,6 +283,10 @@ server:
     successThreshold: 1
 clusterDomain: cluster.local
 gateway:
+  # Keep long-running API Watch streams from retaining inference Wasm VMs.
+  # Requires the bundled Higress gateway with the Istio API enabled.
+  watchIsolation:
+    enabled: false
   # IngressClass name for the Higress gateway; GPUStack checks if it exists in the cluster to enable in-cluster gateway mode
   ingressClassname: higress
   # Namespace where the Higress gateway pods run. Leave empty when the bundled

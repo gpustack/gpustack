@@ -295,6 +295,14 @@ worker:
 
 The gateway then carries only client inference traffic, and a gateway restart no longer touches worker registration, heartbeats or watches. See [Worker Connection Modes](../user-guide/cluster-management.md#worker-connection-modes) for the proxy modes themselves.
 
+### Isolating Watch Requests in Higress
+
+If workers must reach the server through the bundled Higress gateway, set `gateway.watchIsolation.enabled=true` on the server release. This requires `higress-core.global.enableIstioAPI=true`. Long-lived Watch streams skip ten inference Wasm filters, allowing the gateway to release old VMs after a rebuild. Authentication and request header cleanup stay enabled.
+
+A dedicated Ingress matches only new `GET` requests with `watch=true` on the exact paths `/v2/models`, `/v2/model-instances`, `/v2/model-files`, `/v2/inference-backends`, `/v2/benchmarks`, and `/v2/cache-service-instances`. Existing streams keep their original route until they reconnect. Other requests are unchanged.
+
+Before enabling this option, check Helm ownership if you manually created the `<release>-watch` Ingress or the `<release>-watch-disable-ai-wasm` EnvoyFilter.
+
 ### Pulling Images From a Private Registry
 
 To pull the GPUStack server/worker, higress-plugins, and bundled higress-core gateway/controller/pilot images from a mirrored private registry, override `global.hub`:
@@ -357,6 +365,7 @@ The most commonly used parameters are listed below. For the complete and authori
 | `server.environmentConfig`             | `{}`                     | Extra environment variables for the GPUStack server.                      |
 | `server.nodeSelector`                  | `{}`                     | Server pod nodeSelector; replaces `global.nodeSelector` when non-empty.    |
 | `gateway.ingressClassname`             | `higress`                | Higress IngressClass name; enables in-cluster gateway mode when found.     |
+| `gateway.watchIsolation.enabled`       | `false`                  | Skip inference filters for [Watch requests](#isolating-watch-requests-in-higress) on the bundled gateway. |
 | `higress-core.enabled`                 | `true`                   | Deploy the bundled Higress gateway; disable if already installed.          |
 | `higress-core.gateway.replicas`        | `2`                      | Higress gateway replica count; keep >= 2 for availability.                 |
 | `higress-core.gateway.resources`       | limits `4` CPU / `4096Mi` | Gateway resources; limits raised over the sub-chart defaults. See [Sizing the Higress Gateway](#sizing-the-higress-gateway). |

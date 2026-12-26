@@ -1,0 +1,100 @@
+{{- $watchIsolation := .Values.gateway.watchIsolation | default dict }}
+{{- if and .Values.server.enabled (hasKey $watchIsolation "enabled") (not (kindIs "bool" $watchIsolation.enabled)) }}
+{{- fail "gateway.watchIsolation.enabled must be a boolean." }}
+{{- end }}
+{{- if and .Values.server.enabled $watchIsolation.enabled }}
+{{- if not (index .Values "higress-core" "enabled") }}
+{{- fail "gateway.watchIsolation.enabled requires the bundled Higress gateway." }}
+{{- end }}
+{{- if not (index .Values "higress-core" "global" "enableIstioAPI") }}
+{{- fail "gateway.watchIsolation.enabled requires higress-core.global.enableIstioAPI." }}
+{{- end }}
+{{- $gateway := index .Subcharts "higress-core" }}
+{{- $selector := include "gateway.selectorLabels" $gateway | fromYaml }}
+{{- if not $selector }}
+{{- fail "Watch isolation requires a non-empty Higress gateway workload selector." }}
+{{- end }}
+{{- $watchName := printf "%s-watch" .Release.Name }}
+{{- $paths := list
+    "/v2/models"
+    "/v2/model-instances"
+    "/v2/model-files"
+    "/v2/inference-backends"
+    "/v2/benchmarks"
+    "/v2/cache-service-instances"
+}}
+{{- /* Long-running Watch streams can pin old Wasm VMs across rebuilds.
+       Use the WasmPlugin resource names. Auth and header cleanup stay enabled. */}}
+{{- $plugins := list
+    "gpustack-ai-proxy"
+    "gpustack-ai-statistics"
+    "gpustack-model-router"
+    "gpustack-token-usage"
+    "gpustack-model-mapper"
+    "gpustack-lb-session-affinity"
+    "gpustack-lb-least-load"
+    "gpustack-lb-decision-service"
+    "gpustack-lb"
+    "gpustack-set-model-pre-route"
+}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $watchName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+{{ include "chart_labels" . | indent 4 }}
+  annotations:
+    higress.io/match-method: "GET"
+    higress.io/exact-match-query-watch: "true"
+    {{- with (include "ingress_tls_protocol_annotations" . | trim) }}
+    {{- nindent 4 . }}
+    {{- end }}
+spec:
+  ingressClassName: {{ .Values.gateway.ingressClassname | quote }}
+  rules:
+    - {{- if .Values.server.ingress.hostname }}
+      host: {{ .Values.server.ingress.hostname | quote }}
+      {{- end }}
+      http:
+        paths:
+          {{- range $path := $paths }}
+          - path: {{ $path | quote }}
+            pathType: Exact
+            backend:
+              service:
+                name: {{ $.Release.Name }}-server-cluster-ip
+                port:
+                  number: {{ $.Values.server.apiPort }}
+          {{- end }}
+{{ include "ingress_tls" . | indent 2 }}
+---
+apiVersion: networking.istio.io/v1alpha3
+kind: EnvoyFilter
+metadata:
+  name: {{ $watchName }}-disable-ai-wasm
+  namespace: {{ .Release.Namespace }}
+  labels:
+{{ include "chart_labels" . | indent 4 }}
+spec:
+  workloadSelector:
+    labels:
+{{ toYaml $selector | indent 6 }}
+  configPatches:
+    - applyTo: HTTP_ROUTE
+      match:
+        context: GATEWAY
+        routeConfiguration:
+          vhost:
+            route:
+              name: {{ $watchName | quote }}
+      patch:
+        operation: MERGE
+        value:
+          typed_per_filter_config:
+            {{- range $plugin := $plugins }}
+            {{ printf "extensions.istio.io/wasmplugin/%s.%s" $.Release.Namespace $plugin | quote }}:
+              "@type": type.googleapis.com/envoy.config.route.v3.FilterConfig
+              disabled: true
+            {{- end }}
+{{- end }}
