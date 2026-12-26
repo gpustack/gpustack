@@ -1,17 +1,21 @@
 import asyncio
+import hashlib
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlparse
 from urllib.request import url2pathname
+from importlib.metadata import version as package_version
 from importlib.resources import files
-from typing import Any, Dict, Optional, List, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import aiohttp
 
 from gpustack.config.config import Config, GatewayPluginEntry
+from gpustack.gateway.client import WasmPluginSpec
 from gpustack.schemas.config import GatewayModeEnum
 from gpustack_higress_plugins.server import router as higress_plugins_router
 
@@ -19,6 +23,27 @@ logger = logging.getLogger(__name__)
 
 # Reuse the same prefix as the plugin server router
 http_path_prefix = higress_plugins_router.prefix.removeprefix("/")
+
+# The first version of each plugin that does what this server relies on, and what
+# happens with an older one.
+MIN_PLUGIN_VERSIONS: Dict[str, Tuple[str, str]] = {
+    # Sends the token this server asks for with the requests that enter for a
+    # deployment.
+    "gpustack-token-usage": (
+        "1.7.0",
+        "Requests to deployments that scale to zero can fail with 503 "
+        "(gateway_not_ready).",
+    ),
+    "gpustack-lb": (
+        "0.5.0",
+        "The gateway does not report its load: deployments cannot scale by it, and "
+        "a replica that is removed may lose requests on their way to it.",
+    ),
+    "ai-data-masking": (
+        "2.0.3-patched2",
+        "Requests without a body can hang where data masking is on.",
+    ),
+}
 
 # Where the plugin package keeps the module bytes it also serves over HTTP.
 _plugins_dir = Path(str(files("gpustack_higress_plugins").joinpath("plugins")))
@@ -38,6 +63,17 @@ class HigressPlugin:
     def get_local_path(self) -> Path:
         """Where this module sits on disk, served or not."""
         return _plugins_dir / self.name / self.version / "plugin.wasm"
+
+    def get_local_sha256(self) -> Optional[str]:
+        """Hex SHA-256 digest of the bundled local module, or None if absent."""
+        path = self.get_local_path()
+        if not path.is_file():
+            return None
+        hasher = hashlib.sha256()
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                hasher.update(chunk)
+        return hasher.hexdigest()
 
 
 def _load_plugins_from_manifest() -> List[HigressPlugin]:
@@ -92,28 +128,67 @@ def resolve_plugin(name: str, version: Optional[str] = None) -> HigressPlugin:
     return target
 
 
+def _version_key(version: str) -> Tuple[int, ...]:
+    """The numbers of a version in order. A plugin that was forked has versions
+    like ``2.0.3-patched10``, which come after ``2.0.3``."""
+    return tuple(int(number) for number in re.findall(r"\d+", version))
+
+
+def report_outdated_plugins(cfg: Config, specs: Iterable[WasmPluginSpec]) -> None:
+    """Log an error for each plugin that is too old for this server.
+
+    The gateway loads it all the same and ignores the settings it does not know, so
+    nothing else tells what is wrong. The version of a module that the operator
+    points to is not known.
+
+    Args:
+        cfg: The server's configuration.
+        specs: The plugins this server publishes. Others are not judged.
+    """
+    published = {spec.url for spec in specs}
+    for plugin in supported_plugins:
+        minimum, effect = MIN_PLUGIN_VERSIONS.get(plugin.name, (None, None))
+        if minimum is None or _version_key(plugin.version) >= _version_key(minimum):
+            continue
+        entry = plugin_entry(plugin.name, cfg)
+        if entry is not None and entry.url:
+            continue
+        if plugin_spec_overrides(plugin.name, cfg=cfg)["url"] not in published:
+            continue
+        from gpustack import __version__, __git_commit__
+
+        logger.error(
+            "The gateway plugin %s %s (package gpustack-higress-plugins %s) is too "
+            "old for GPUStack %s (%s), which needs %s or later. %s Install a later "
+            "gpustack-higress-plugins.",
+            plugin.name,
+            plugin.version,
+            package_version("gpustack-higress-plugins"),
+            __version__,
+            __git_commit__,
+            minimum,
+            effect,
+        )
+
+
 def get_plugin_url_prefix(cfg: Optional[Config] = None) -> str:
     """Where Envoy fetches plugin modules from.
 
     This setting decides something the code cannot: whether a gateway pod can
     still load its modules while the GPUStack server is down. Unset, the server
-    serves them itself, so a pod cold-starting during an outage gets nothing --
-    and ``failStrategy: FAIL_OPEN`` turns a module that fails to load into
-    inference routes served with no authentication at all. The chart points it
-    at a separate deployment, which is what takes module distribution out of
-    the server's availability domain; embedded mode does not, and relies on
-    Envoy having cached the module for the life of the pod.
+    serves them itself, so a pod cold-starting during an outage cannot fetch
+    them and its listener stays warming with its port unbound. The chart points
+    it at a separate deployment, which takes module distribution out of the
+    server's availability domain; embedded mode reads modules off the local
+    filesystem instead.
 
-    Deliberately no ``sha256`` on what comes back, though the spec accepts one
-    and an operator can supply it. The URL already carries the plugin version
-    and a version's bytes do not change, so a digest adds no discrimination the
-    path does not; and tampering with this fetch requires the same position on
-    the network as tampering with the authorization calls to ``/token-auth``,
-    which is the stronger attack of the two. It would harden a link that is not
-    the weakest one.
+    Initial WasmPlugin publication omits ``spec.sha256`` unless an operator
+    supplies one; for HTTP-served bundled modules, ``refresh_http_wasm_plugins``
+    verifies the endpoints after startup and stamps ``spec.sha256`` once the
+    rollout stabilizes.
     """
     base_url = "http://127.0.0.1"
-    if cfg is not None and cfg.gateway_plugin_server_url:
+    if cfg is not None and getattr(cfg, "gateway_plugin_server_url", None):
         base_url = cfg.gateway_plugin_server_url
     return f"{base_url}/{http_path_prefix}"
 
@@ -165,7 +240,7 @@ def plugin_entry(name: str, cfg: Optional[Config]) -> Optional[GatewayPluginEntr
     """
     if cfg is None:
         return None
-    return (cfg.gateway_plugin or {}).get(name)
+    return (getattr(cfg, "gateway_plugin", None) or {}).get(name)
 
 
 def plugin_spec_overrides(

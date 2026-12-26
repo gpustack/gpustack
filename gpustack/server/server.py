@@ -147,6 +147,7 @@ from gpustack.gateway.utils import (
     resolve_instance_address_from_model_header,
 )
 from gpustack.gateway import get_async_k8s_config
+from gpustack.gateway.plugin_refresh import refresh_http_wasm_plugins
 from gpustack.gateway.plugins import verify_published_plugin_modules
 from gpustack.envs import (
     GATEWAY_PORT_CHECK_INTERVAL,
@@ -309,6 +310,7 @@ class Server:
         self._uvicorn_server: Optional[uvicorn.Server] = None
         self._uvicorn_serve_task: Optional[asyncio.Task] = None
         self._pid_file: Optional[Path] = None
+        self._gateway_plugin_refresh_task: Optional[asyncio.Task] = None
 
     @property
     def all_processes(self):
@@ -450,10 +452,26 @@ class Server:
             self._uvicorn_server = server
             self._uvicorn_serve_task = self._create_async_task(server.serve())
             self._create_async_task(self._check_gateway_startup(server))
+            # Kept outside ``_async_tasks`` so cancelling it at the start of
+            # ``_graceful_shutdown`` does not abort ``asyncio.gather`` before
+            # waiting requests are handed back and buffered usage is flushed.
+            self._gateway_plugin_refresh_task = asyncio.create_task(
+                self._refresh_gateway_plugins(server)
+            )
 
             await asyncio.gather(*self._async_tasks)
         finally:
             self._remove_server_pid_file()
+
+    async def _cancel_gateway_plugin_refresh(self):
+        task = self._gateway_plugin_refresh_task
+        if task is None or task.done():
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
     async def _check_gateway_startup(self, server: uvicorn.Server):
         """Confirm the gateway can load its modules and did come up.
@@ -480,6 +498,30 @@ class Server:
             raise
         except Exception as e:
             logger.warning(f"Gateway startup check failed to complete: {e}")
+
+    async def _refresh_gateway_plugins(self, server: uvicorn.Server):
+        """Background refresh for HTTP-fetched WasmPlugins after startup.
+
+        Waits until the local HTTP server is accepting requests, then verifies
+        that bundled HTTP plugin URLs return the expected digest consecutively
+        before stamping ``spec.sha256`` onto managed WasmPlugin CRs. Never
+        blocks or fails server startup, and stops cleanly on shutdown.
+        """
+        if self._config.gateway_mode not in (
+            GatewayModeEnum.external,
+            GatewayModeEnum.incluster,
+        ):
+            return
+        try:
+            while not server.started:
+                if server.should_exit:
+                    return
+                await asyncio.sleep(0.05)
+            await refresh_http_wasm_plugins(self._config)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"Background gateway plugin refresh failed: {e}")
 
     def _start_default_registry_checker(self):
         registration.determine_default_registry(
@@ -673,6 +715,7 @@ class Server:
     async def _graceful_shutdown(self) -> None:
         """Stop accepting HTTP requests, wait for in-flight requests, then flush usage."""
         try:
+            await self._cancel_gateway_plugin_refresh()
             if (
                 self._uvicorn_server is not None
                 and self._uvicorn_serve_task is not None
