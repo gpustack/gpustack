@@ -758,6 +758,80 @@ def _pd_model(mode, **overrides):
     return SimpleNamespace(**fields)
 
 
+async def _collect_model_metrics(model):
+    exporter = MetricExporter(SimpleNamespace(metrics_port=10161))
+    with (
+        patch(
+            "gpustack.exporter.exporter.Cluster.all",
+            return_value=[_cluster_with_model(model)],
+        ),
+        patch("gpustack.exporter.exporter.CacheService.all_by_fields", return_value=[]),
+    ):
+        return await exporter._collect_metrics(session=SimpleNamespace())
+
+
+@pytest.mark.asyncio
+async def test_plain_model_ignores_previous_role_status_after_disabling_pd():
+    model = _pd_model(
+        PDModeEnum.VLLM_NIXL,
+        roles=[],
+        role_status={"encoder": RoleStatus(desired=1, ready=0)},
+    )
+    model.disaggregation = None
+    metrics = await _collect_model_metrics(model)
+
+    assert _sample_value(metrics, "gpustack:model_desired_instances") == 2
+    assert _sample_value(metrics, "gpustack:model_unready_instances") == 0
+    for metric in metrics:
+        if metric.name.startswith("gpustack:model_role_"):
+            assert not metric.samples
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "saved_encoder, active_encoder, stale",
+    [
+        pytest.param(False, True, True, id="rollback-to-pd-without-restart"),
+        pytest.param(True, False, True, id="save-epd-without-restart"),
+        pytest.param(False, True, None, id="rollback-before-stale-flag"),
+        pytest.param(True, False, False, id="save-before-stale-flag"),
+    ],
+)
+async def test_metrics_follow_active_topology_until_restart(
+    saved_encoder, active_encoder, stale
+):
+    roles = [RoleSpec(name="prefill", replicas=1), RoleSpec(name="decode", replicas=1)]
+    if saved_encoder:
+        roles.append(RoleSpec(name="encoder", replicas=1))
+    statuses = {
+        name: RoleStatus(desired=1, ready=1) for name in ("prefill", "decode", "router")
+    }
+    if active_encoder:
+        statuses["encoder"] = RoleStatus(desired=1, ready=0)
+    model = _pd_model(
+        PDModeEnum.VLLM_NIXL,
+        replicas=1,
+        ready_replicas=3,
+        roles=roles,
+        role_status=statuses,
+        stale=stale,
+    )
+    metrics = await _collect_model_metrics(model)
+
+    assert _sample_value(metrics, "gpustack:model_desired_instances") == len(statuses)
+    assert _sample_value(metrics, "gpustack:model_running_instances") == 3
+    assert _sample_value(metrics, "gpustack:model_unready_instances") == int(
+        active_encoder
+    )
+    for kind in ("desired", "ready"):
+        metric = next(
+            m for m in metrics if m.name == f"gpustack:model_role_{kind}_instances"
+        )
+        assert {s.labels["role"]: s.value for s in metric.samples} == {
+            name: getattr(status, kind) for name, status in statuses.items()
+        }
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "replicas, running, targets, ready, expected",
@@ -796,16 +870,7 @@ async def test_model_instance_counts(replicas, running, targets, ready, expected
     )
     if not targets:
         model.disaggregation = None
-    exporter = MetricExporter(SimpleNamespace(metrics_port=10161))
-    with (
-        patch(
-            "gpustack.exporter.exporter.Cluster.all",
-            return_value=[_cluster_with_model(model)],
-        ),
-        patch("gpustack.exporter.exporter.CacheService.all_by_fields", return_value=[]),
-    ):
-        metrics = await exporter._collect_metrics(session=SimpleNamespace())
-
+    metrics = await _collect_model_metrics(model)
     desired, unready = expected
     assert _sample_value(metrics, "gpustack:model_desired_instances") == desired
     assert _sample_value(metrics, "gpustack:model_running_instances") == (running or 0)

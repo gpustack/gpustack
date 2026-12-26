@@ -27,7 +27,6 @@ from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.models import (
     CategoryEnum,
     Model,
-    RoleNameEnum,
     shared_cache_service_ids_by_role,
 )
 from gpustack.schemas.workers import Worker, WorkerStateEnum
@@ -71,19 +70,20 @@ def _runtime_source_labels(source) -> dict:
 
 
 def _role_instance_counts(model: Model) -> Dict[str, Tuple[int, int]]:
-    """Count configured roles and managed members of the bound PD plan."""
+    """Count instances by role in the active execution plan."""
     roles = getattr(model, "roles", None)
     if not roles:
         return {}
 
-    # The controller records the effective plan in role_status, including
-    # managed roles absent from the spec. Explicit targets take precedence
-    # while status catches up with a resize.
     statuses = getattr(model, "role_status", None) or {}
-    targets = {role.name: role.replicas or 0 for role in roles}
-    for name in (RoleNameEnum.ROUTER.value, RoleNameEnum.KV_CONDUCTOR.value):
-        if name not in targets and name in statuses:
-            targets[name] = statuses[name].desired or 0
+    targets = {name: status.desired or 0 for name, status in statuses.items()}
+
+    # The controller reports every active role, even when none are ready.
+    # A resize can precede reconciliation, but a new role needs a restart.
+    if not statuses or not getattr(model, "stale", False):
+        for role in roles:
+            if not statuses or role.name in statuses:
+                targets[role.name] = role.replicas or 0
 
     counts = {}
     for name, target in targets.items():
