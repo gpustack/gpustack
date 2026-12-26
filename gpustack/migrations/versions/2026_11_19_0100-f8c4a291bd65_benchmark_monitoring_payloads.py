@@ -11,7 +11,7 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects.mysql import LONGBLOB
 
-from gpustack.migrations.utils import column_exists, table_exists
+from gpustack.migrations.utils import column_exists, index_exists, table_exists
 
 revision: str = 'f8c4a291bd65'
 down_revision: Union[str, None] = 'd2f7b81c4e60'
@@ -79,12 +79,11 @@ def upgrade() -> None:
             sa.Column('retry_at', sa.Double(), nullable=False),
             sa.Column('last_error', sa.String(128)),
         )
-    names = {item['name'] for item in sa.inspect(connection).get_indexes(_PAYLOAD_TABLE)}
     for index, fields in (
         ('ix_benchmark_monitoring_payloads_due', ['sealed', 'retry_at']),
         ('ix_benchmark_monitoring_payloads_expiry', ['expires_at']),
     ):
-        if index not in names:
+        if not index_exists(_PAYLOAD_TABLE, index):
             op.create_index(index, _PAYLOAD_TABLE, fields)
 
 

@@ -219,12 +219,10 @@ def test_new_revision_emits_portable_archive_ddl(monkeypatch, dialect, binary):
         emitted.append(sa.Table(name, metadata, *columns))
 
     operations.create_table.side_effect = create_table
-    inspector = MagicMock()
-    inspector.get_indexes.return_value = []
     monkeypatch.setattr(migration, 'op', operations)
     monkeypatch.setattr(migration, 'table_exists', lambda name: name == 'benchmarks')
     monkeypatch.setattr(migration, 'column_exists', lambda *args: False)
-    monkeypatch.setattr(migration.sa, 'inspect', lambda bind: inspector)
+    monkeypatch.setattr(migration, 'index_exists', lambda *args: False)
     migration.upgrade()
     assert [table.name for table in emitted] == [
         'artifact_storage_capacity',
