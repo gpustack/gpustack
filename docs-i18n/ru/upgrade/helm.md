@@ -20,6 +20,39 @@ translation_status: translated
 
     Если вы используете внешнюю базу данных (`server.externalDatabaseURL`), вместо этого следуйте процедуре резервного копирования вашего поставщика базы данных.
 
+!!! note "Проверка плагинов шлюза после обновления внешнего Higress"
+
+    Это относится к случаям, когда внешний шлюз Higress загружает модули плагинов с серверов GPUStack по HTTP. Если во время поочерёдного обновления загрузка завершается ошибкой, пока старые серверы ещё работают, шлюз сохраняет предыдущий плагин до отправки нового обновления spec ресурса `WasmPlugin`. Обновлённые серверы автоматически проверяют HTTP-адреса и записывают `spec.sha256` в каждый управляемый `WasmPlugin` после стабилизации обновления.
+
+    Любой `WasmPlugin` в пространстве имён шлюза, который не удаётся загрузить (включая сторонний или пользовательский `WasmPlugin`), задерживает обновления всех плагинов в Higress, поэтому каждый `WasmPlugin` в пространстве имён шлюза должен быть доступен для загрузки.
+
+    Чтобы сравнить дайджесты плагинов, загруженных в Envoy (`15000/config_dump`, `EcdsConfigDump`), с встроенными дайджестами на обновлённом сервере, выполните первую команду на рабочей станции с установленным `python3` (образ шлюза не содержит `python3`, а `127.0.0.1:15000` доступен только внутри пода шлюза), а вторую — в обновлённом поде сервера. Имена ресурсов отличаются от имён в манифесте (например, `gpustack-llm-ext-auth` и `gpustack-ext-auth`, `gpustack-model-mapper` и `gpustack-lb`), поэтому сравнивайте дайджесты SHA-256:
+
+    ```bash
+    kubectl exec -n higress-system <gateway-pod> -- curl -sS http://127.0.0.1:15000/config_dump | python3 -c '
+    import json, os, sys
+    doc = json.load(sys.stdin)
+    for cfg in doc.get("configs", []):
+        if cfg.get("@type", "").endswith("EcdsConfigDump"):
+            for item in cfg.get("ecds_filters", []):
+                ec = item.get("ecds_filter", {})
+                name = ec.get("name", "")
+                fn = ec.get("typed_config", {}).get("config", {}).get("vm_config", {}).get("code", {}).get("local", {}).get("filename", "")
+                if "gpustack" in name and fn:
+                    print(name, os.path.basename(fn).removesuffix(".wasm"))
+    '
+    ```
+
+    ```bash
+    kubectl exec -n gpustack-system <gpustack-server-pod> -- python3 -c '
+    from gpustack.gateway.plugins import supported_plugins
+    for p in supported_plugins:
+        print(p.name, p.version, p.get_local_sha256())
+    '
+    ```
+
+    Если после остановки всех старых серверов шлюз по-прежнему сохраняет предыдущий плагин, убедитесь, что старые серверы не работают и каждый `WasmPlugin` в пространстве имён шлюза доступен для загрузки, затем обновите `spec.sha256` у затронутого `WasmPlugin` до встроенного дайджеста сервера (или перезапустите под шлюза).
+
 ## Хранилище трассировок при обновлении Helm { #trace-storage-on-helm-upgrades }
 
 Встроенный Tempo работает как самостоятельная нагрузка. При обновлении релиза, в котором Tempo работал внутри пода сервера, новая нагрузка Tempo использует собственный том. Helm оставляет старые файлы `<data_dir>/tempo` на томе данных сервера. Если нужно сохранить историю трассировок, сделайте отдельную резервную копию этих файлов.

@@ -28,6 +28,39 @@ V0.7'den önceki kurulumlar için lütfen [geçiş kılavuzuna](../migration.md)
 
     Harici bir veritabanı kullanıyorsanız, bunun yerine veritabanı sağlayıcınızın yedekleme prosedürünü izleyin.
 
+!!! note "Harici bir Higress yükseltildikten sonra ağ geçidi eklentilerini doğrulama"
+
+    Bu durum, harici bir Higress ağ geçidi eklenti modüllerini GPUStack sunucularından HTTP üzerinden aldığında geçerlidir. Kademeli yükseltme sırasında eski sunucular hâlâ çalışırken bir indirme başarısız olursa, ağ geçidi yeni bir `WasmPlugin` spec güncellemesi gönderilene kadar önceki eklentiyi korur. Yükseltilen sunucular, dağıtım kararlı hâle geldiğinde HTTP uç noktalarını otomatik olarak doğrular ve yönetilen her `WasmPlugin` üzerine `spec.sha256` yazar.
+
+    Ağ geçidi ad alanında indirilemeyen tek bir `WasmPlugin` bile (üçüncü taraf veya özel bir `WasmPlugin` dâhil) Higress'teki tüm eklentilerin güncellemelerini bekletir; bu nedenle ağ geçidi ad alanındaki her `WasmPlugin` indirilebilir olmalıdır.
+
+    Envoy içinde şu anda yüklü olan eklenti özetlerini (`15000/config_dump`, `EcdsConfigDump`) yükseltilen sunucudaki yerleşik özetlerle karşılaştırmak için ilk komutu `python3` kurulu bir ana bilgisayardan çalıştırın (ağ geçidi imajı `python3` içermez ve `127.0.0.1:15000` yalnızca ağ geçidi konteynerine özeldir), ikinci komutu ise yükseltilen sunucu konteyneri üzerinde çalıştırın. Kaynak adları bildirim adlarından farklı olabilir (örneğin `gpustack-llm-ext-auth` ve `gpustack-ext-auth`, `gpustack-model-mapper` ve `gpustack-lb`), bu nedenle SHA-256 özetlerini karşılaştırın:
+
+    ```bash
+    docker exec <gateway-container> curl -sS http://127.0.0.1:15000/config_dump | python3 -c '
+    import json, os, sys
+    doc = json.load(sys.stdin)
+    for cfg in doc.get("configs", []):
+        if cfg.get("@type", "").endswith("EcdsConfigDump"):
+            for item in cfg.get("ecds_filters", []):
+                ec = item.get("ecds_filter", {})
+                name = ec.get("name", "")
+                fn = ec.get("typed_config", {}).get("config", {}).get("vm_config", {}).get("code", {}).get("local", {}).get("filename", "")
+                if "gpustack" in name and fn:
+                    print(name, os.path.basename(fn).removesuffix(".wasm"))
+    '
+    ```
+
+    ```bash
+    docker exec <gpustack-server-container> python3 -c '
+    from gpustack.gateway.plugins import supported_plugins
+    for p in supported_plugins:
+        print(p.name, p.version, p.get_local_sha256())
+    '
+    ```
+
+    Tüm eski sunucular durduktan sonra ağ geçidi hâlâ önceki eklentiyi koruyorsa, çalışan eski sunucu kalmadığını ve ağ geçidi ad alanındaki her `WasmPlugin` kaynağının indirilebilir olduğunu doğrulayın, ardından etkilenen `WasmPlugin` kaynağındaki `spec.sha256` alanını sunucunun yerleşik özetiyle güncelleyin (veya ağ geçidi konteynerini yeniden başlatın).
+
 Önce **sunucuyu**, ardından **worker'ları** yükseltin. Sunucuyu yükseltmek için yeni imajı (belirli bir sürüm etiketi veya `latest` etiketi) çekin, eski konteyneri kaldırın ve güncellenmiş imajdan **aynı argümanlar ve birimlerle** yeni bir konteyner başlatın.
 
 ## Sunucuyu Yükseltme { #upgrade-the-server }

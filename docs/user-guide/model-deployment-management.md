@@ -90,6 +90,8 @@ For a built-in vLLM or SGLang backend, `run_command` supplies initial startup ar
 
     After editing the model deployment, the configuration will not be applied to existing model instances. You need to delete the existing model instances. GPUStack will recreate new instances based on the updated model configuration.
 
+    Manually reducing `Replicas` stops excess replicas immediately without waiting for in-flight requests to drain. For zero-downtime scale-down, use GPUStack Enterprise autoscaling (which drains in-flight requests before stopping replicas) or remove traffic from the route before reducing the replica count.
+
 ## Stop Model Deployment
 
 Stopping a model deployment sets its replica target to zero, deletes its instances, and releases resources. For deployments with scheduled scaling enabled, it also sets `scaling_schedule.paused` to suspend schedule execution. The enabled setting, baseline, and rules are preserved. Edits and rollbacks that keep the schedule enabled preserve its pause state; ordinary deployments use replica scaling without any pause state.
@@ -348,6 +350,19 @@ This schedule type allows users to specify which GPU to deploy the model instanc
 Auto: The system automatically calculates the GPU count per replica, using powers of two by default and capped by the selected GPUs.
 
 Manual: Select the number of GPUs each replica should use from the dropdown.
+
+### Choosing GPUs and scaling modes
+
+Use automatic placement for the widest choice of free GPUs. Pin specific devices with `gpu_selector` only when placement matters. Check that enough selected GPUs are available for each replica. A selector does not reserve capacity.
+
+**GPUStack Enterprise** adds autoscaling, placement preview and resource pools. Choose a **GPU usage** option based on your workload.
+
+- **Per-replica allocation** keeps models available together when they fit. Scaling several models independently from zero to one on the same GPU gives no turn-taking guarantee. Check memory warnings in the preview before saving. Fixed replicas, schedule-only deployments and deployments without priority are protected. With `gpu_type_selector` on the deployment or a role, the deployment neither preempts nor can be preempted. Cross-organization preemption is off by default.
+- **[Shared resource pool](https://docs.gpustack-enterprise.ai/enterprise/resource-pools/#configure-stop-rotation)** suits models that cannot fit together and can tolerate cold starts. Clear GPU and Worker selectors and schedules, then confirm on-demand scaling (0–1). The pool serves waiting models in strict FIFO order. A model that gives way stops, or sleeps if the pool is set to do so. Sleep Mode remains an option for eligible deployments with per-replica allocation. Pools do not support PD deployments. MindIE PD does not support autoscaling.
+
+When [choosing autoscaling metrics](https://docs.gpustack-enterprise.ai/enterprise/autoscaling/#choose-metrics) for per-replica allocation, start with concurrency for interactive traffic or RPS for steady, similar requests. Use queue depth or KV cache pressure to spot overload. For LLMs, pair RPS with in-flight requests or KV cache usage.
+
+Before enabling `instance_saturation`, benchmark one running instance (`target_mode=model_instance`) with representative traffic and latency targets. Use `concurrency` for concurrent requests or `fixed_rate` for RPS. Check for a positive `slo_met_rate` and `VERIFIED` across all ready replicas with matching configuration and GPU type. On mixed GPUs use request metrics instead. On `DRIFT`, repeat the benchmark after checking the image, parameters and GPUs. For slow requests, [inspect traces](observability.md#inference-logs-and-traces).
 
 ## Advanced Configuration
 

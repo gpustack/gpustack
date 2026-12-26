@@ -28,6 +28,39 @@ v0.7 より前のインストールについては、[移行ガイド](../migrat
 
     外部データベースを使用する場合は、そのデータベースプロバイダーのバックアップ手順に従ってください。
 
+!!! note "外部の Higress をアップグレードした後にゲートウェイプラグインを確認する"
+
+    外部の Higress ゲートウェイが HTTP 経由で GPUStack サーバーからプラグインモジュールを取得する場合に該当します。ローリングアップグレード中に古いサーバーがまだ動作している状態で取得が失敗すると、新しい `WasmPlugin` spec の更新がプッシュされるまで、ゲートウェイは以前のプラグインを保持します。アップグレード後のサーバーは、ロールアウトが安定すると HTTP エンドポイントを自動的に検証し、管理対象の `WasmPlugin` に `spec.sha256` を書き込みます。
+
+    ゲートウェイ名前空間内で取得できない `WasmPlugin` が 1 つでもあると（サードパーティ製またはカスタムの `WasmPlugin` を含む）、Higress のすべてのプラグインの更新が保留されます。ゲートウェイ名前空間内のすべての `WasmPlugin` が取得可能であることを確認してください。
+
+    Envoy に現在読み込まれているプラグインのダイジェスト（`15000/config_dump`、`EcdsConfigDump`）を、アップグレード後のサーバーに同梱されているダイジェストと比較するには、`python3` が利用可能なホストから 1 つ目のコマンドを実行し（ゲートウェイイメージには `python3` が含まれておらず、`127.0.0.1:15000` はゲートウェイコンテナー内でのみ到達可能です）、2 つ目のコマンドをアップグレード後のサーバーコンテナーに対して実行します。リソース名とマニフェスト名は異なる場合があるため（例：`gpustack-llm-ext-auth` と `gpustack-ext-auth`、`gpustack-model-mapper` と `gpustack-lb`）、SHA-256 ダイジェストを比較してください。
+
+    ```bash
+    docker exec <gateway-container> curl -sS http://127.0.0.1:15000/config_dump | python3 -c '
+    import json, os, sys
+    doc = json.load(sys.stdin)
+    for cfg in doc.get("configs", []):
+        if cfg.get("@type", "").endswith("EcdsConfigDump"):
+            for item in cfg.get("ecds_filters", []):
+                ec = item.get("ecds_filter", {})
+                name = ec.get("name", "")
+                fn = ec.get("typed_config", {}).get("config", {}).get("vm_config", {}).get("code", {}).get("local", {}).get("filename", "")
+                if "gpustack" in name and fn:
+                    print(name, os.path.basename(fn).removesuffix(".wasm"))
+    '
+    ```
+
+    ```bash
+    docker exec <gpustack-server-container> python3 -c '
+    from gpustack.gateway.plugins import supported_plugins
+    for p in supported_plugins:
+        print(p.name, p.version, p.get_local_sha256())
+    '
+    ```
+
+    すべての古いサーバーが停止した後もゲートウェイが以前のプラグインを保持している場合は、古いサーバーが動作していないことと、ゲートウェイ名前空間内のすべての `WasmPlugin` が取得可能であることを確認してから、対象の `WasmPlugin` の `spec.sha256` をサーバー同梱のダイジェストにパッチする（またはゲートウェイコンテナーを再起動する）ことで解消できます。
+
 最初に**サーバー**、次に**ワーカー**をアップグレードします。サーバーは、新しいイメージ（特定のバージョンタグまたは `latest` タグ）を取得し、古いコンテナーを削除して、以前と**同じ引数とボリューム**で新しいイメージのコンテナーを起動することでアップグレードします。
 
 ## サーバーのアップグレード { #upgrade-the-server }

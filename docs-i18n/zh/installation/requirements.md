@@ -28,6 +28,7 @@ GPUStack Server 将状态存储在 SQL 数据库中。GPUStack Server 容器镜�
 
     - openGauss 兼容 PostgreSQL，OceanBase 兼容 MySQL，因此分别使用 `postgresql://` 和 `mysql://` URL 格式。
     - 使用 openGauss 时，不支持默认的仅 `sha256` 密码格式（`password_encryption_type = 2`）。请在创建或更新数据库角色前，通过 `gs_guc reload` 将 `password_encryption_type` 设置为 `1`（推荐）或 `0`（例如 `gs_guc reload -D <data_dir> -c "password_encryption_type = 1"`，集群环境可使用 `-N all -I all`；不支持在会话中执行 `SET`），然后创建角色或使用 `ALTER USER` 重置已有角色的密码。
+    - 在 Kubernetes（Helm）上首次连接到空 OceanBase 数据库安装时，初始迁移耗时可能超过默认的 300 秒 Server `startupProbe` 时限。请在首次安装时设置 `--set server.startupProbe.failureThreshold=90`（15 分钟）。
 
 配置示例见[使用外部数据库](installation.md#using-an-external-database)。
 
@@ -123,6 +124,10 @@ sudo docker info 2>/dev/null | grep -q "ascend" \
     && echo "Ascend Container Toolkit OK" \
     || (echo "Ascend Container Toolkit not configured"; exit 1)
 ```
+
+!!! note "使用昇腾运行时启动 Worker"
+
+    使用 Docker 时，请按照 `添加 Worker` 显示的命令，使用 `--runtime ascend` 启动 Worker。推理容器会继承 Worker 的容器运行时，`npu-smi` 等宿主机工具由该运行时提供给容器。缺少 `npu-smi` 时，MindIE 无法启动。
 
 #### 支持的设备 { #supported-devices }
 

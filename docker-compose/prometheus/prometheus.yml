@@ -31,10 +31,11 @@ scrape_configs:
   scrape_interval: 5s
   proxy_url: 'http://gpustack-server:30079'
   # The server's forward proxy authenticates every request it relays to a
-  # tunnel worker, metrics scrapes included. Present a GPUStack API key as
-  # the hop credential: create one in the UI, copy it unchanged (a generated
-  # key looks like gpustack_<access_key>_<secret_key>) and write it into
+  # tunnel worker, metrics scrapes included. Present the registration token
+  # of a cluster as the hop credential: copy it from the command the UI shows
+  # when you add a worker and write it into
   # prometheus/proxy-token — a single line; a trailing newline is fine.
+  # An API key created in the UI is refused.
   # Prometheus does not expand environment variables here, so the token is
   # read from a file instead of interpolated into this config. With the file
   # absent this job alone degrades (visible on the Prometheus targets page);

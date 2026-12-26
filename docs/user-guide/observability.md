@@ -75,14 +75,14 @@ If you already have an external Prometheus/Grafana stack, you can configure it m
          - targets: ["<gpustack_server_host>:10161"]
    ```
 
-   Workers in `tunnel` proxy mode are only reachable through the server's forward proxy (default port `30079`), which authenticates every request it relays. To scrape those workers, add a job that presents a GPUStack API key (create one in the UI and copy it unchanged — a generated key looks like `gpustack_<access_key>_<secret_key>`) as the credential for the proxy hop:
+   Workers in `tunnel` proxy mode are only reachable through the server's forward proxy (default port `30079`), which authenticates every request it relays. To scrape those workers, add a job that presents the registration token of a cluster as the credential for the proxy hop. The command that the UI shows when you add a worker contains it. Keep it secret, because it also allows workers to join the cluster. API keys created in the UI are refused with 401. With the embedded gateway, which is the default, this port only accepts connections from inside the server container:
 
    ```yaml
      - job_name: gpustack-proxy-worker-discovery
        scrape_interval: 5s
        proxy_url: "http://<gpustack_server_host>:30079"
        authorization:
-         credentials: "<gpustack_api_key>"
+         credentials: "<cluster_registration_token>"
        http_sd_configs:
          - url: "http://<gpustack_server_host>:10161/metrics/proxy-targets"
            refresh_interval: 1m
@@ -120,7 +120,11 @@ Tempo removes expired blocks during periodic cleanup. Retention controls block a
 
 Estimate the space for retained blocks by multiplying the ingested trace rate by the average on-disk block bytes per trace and the retention duration in seconds. For a worked example, assume 10 requests per second, 100% sampling, one trace per sampled request, and 1,000 on-disk block bytes per trace. That gives about 864 MB of blocks per day, or 6.05 GB over seven days. Adding an illustrative 50% headroom brings the estimate to about 9.1 GB. Measure block bytes per trace and peak space for WAL, compaction, and pending deletions under a representative workload to size the volume and its headroom.
 
-The `Request Tracing` tab in deployment details initially searches the last 24 hours. Viewing traces requires the organization Owner role or platform administrator access. GPUStack applies the same model visibility rules as deployment metrics. Page through the results or paste the Request ID or Trace ID as it appears in GPUStack or Tempo. A 503 response from a single-model route, where every target points to the same model, appears here as an error without engine metrics. When log export is configured, copy the Request ID from the request detail and search for it in your log backend. For external Tempo, set the query endpoint using `GPUSTACK_TRACE_QUERY_URL` or `tracing.queryURL`.
+To investigate a slow request, sign in as a platform administrator and open **Request Tracing** (Request Traces) in the deployment details. The console searches the last 24 hours by default. An organization Owner role alone does not show the tab.
+
+1. Check `GET /v2/models/{id}/request-traces/capabilities`. Both `tracing_enabled` and `trace_query_configured` must be `true`. If the first is false, check trace export. If only the second is false, check the Server's Tempo query client and HTTP endpoint (`GPUSTACK_TRACE_QUERY_URL` or Helm `tracing.queryURL`). An OTLP receiver alone cannot answer queries.
+2. Search by `X-GPUStack-Request-Id` or Trace ID. Check the time range and compare gateway, Worker and engine spans where available. Use the request ID to find matching exported logs. A 503 response from a single-model route, where every target points to the same model, appears here as an error without engine metrics.
+3. For [Enterprise resource pools](https://docs.gpustack-enterprise.ai/enterprise/resource-pools/#investigate-a-slow-request-with-request-traces), check `pool.queue_wait` (waiting for a GPU), `pool.drain_previous` (previous requests finishing) and `pool.model_switch` (starting the next model). If switching dominates, compare instance startup logs with the pool's switch history. Without trace queries, authorized users can still inspect that history.
 
 The default **Platform requests** scope shows one row per model entry. A fallback can appear under both models. Choose **Router calls** or **Engine calls** to inspect individual downstream calls, including separate prefill and decode executions. HTTP status filters apply to platform and Router requests. A stream that disconnects after receiving HTTP 200 can match both **2xx** and **Disconnected**. Open the row to check the final outcome, retries and engine timings.
 

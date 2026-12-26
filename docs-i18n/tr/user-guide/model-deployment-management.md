@@ -94,6 +94,8 @@ Yerleşik bir vLLM veya SGLang arka ucu için, `run_command` yürütülebilir do
 
     Model dağıtımını düzenledikten sonra yapılandırma mevcut model örneklerine uygulanmayacaktır. Mevcut model örneklerini silmeniz gerekir. GPUStack, güncellenen model yapılandırmasına göre yeni örnekleri yeniden oluşturacaktır.
 
+    `Replicas` sayısını elle azaltmak, devam eden isteklerin tamamlanmasını beklemeden fazla kopyaları hemen durdurur. Kesintisiz küçültme için GPUStack Enterprise otomatik ölçeklendirmesini (kopyaları durdurmadan önce devam eden istekleri boşaltır) kullanın veya kopya sayısını azaltmadan önce rotadaki trafiği kaldırın.
+
 ## Model Dağıtımını Durdurun { #stop-model-deployment }
 
 Bir model dağıtımını durdurmak, kopya hedefini sıfıra ayarlar, örneklerini siler ve kaynakları serbest bırakır. Zamanlanmış ölçeklendirmenin etkin olduğu dağıtımlar için, aynı zamanda zamanlama yürütmesini askıya almak üzere `scaling_schedule.paused` değerini de ayarlar. Etkinleştirilen ayar, temel ve kurallar korunur. Zamanlamayı etkin tutan düzenlemeler ve geri almalar, duraklatma durumunu korur; sıradan dağıtımlar, herhangi bir duraklatma durumu olmadan replika ölçeklendirmeyi kullanır.
@@ -352,6 +354,19 @@ Bu zamanlama türü, kullanıcıların model örneğinin hangi GPU'ya dağıtıl
 Otomatik: Sistem, varsayılan olarak ikinin katlarını kullanarak ve seçilen GPU'lar tarafından sınırlandırılarak kopya başına GPU sayısını otomatik olarak hesaplar.
 
 Manuel: Açılır menüden her kopyanın kullanması gereken GPU sayısını seçin.
+
+### GPU ve ölçeklendirme modu seçimi { #choosing-gpus-and-scaling-modes }
+
+Otomatik yerleştirme, zamanlayıcının daha fazla boş GPU arasından seçim yapmasını sağlar. Belirli cihazlar gerekiyorsa `gpu_selector` kullanın ve her kopya için yeterli sayıda boş GPU bulunduğunu doğrulayın. Seçim, kapasite ayırmaz.
+
+**GPUStack Enterprise** otomatik ölçeklendirme, yerleştirme önizlemesi ve kaynak havuzları sunar. **GPU kullanımı** alanında iş yükünüze uygun seçeneği belirleyin.
+
+- **Replika başına ayırma**, belleğe aynı anda sığan modeller için uygundur. Aynı GPU üzerinde her modeli ayrı ayrı 0–1 kopyaya ayarlamak sırayla çalışmayı garanti etmez. Kaydetmeden önce önizlemedeki bellek uyarılarını inceleyin. Sabit kopyalı, yalnızca zamanlamaya bağlı veya önceliği atanmamış dağıtımlar korunur. Dağıtımda veya bir rolde `gpu_type_selector` varsa dağıtım başka bir dağıtımın kaynağını öncelikle devralamaz ve kendi kaynağı da bu yolla alınamaz. Kuruluşlar arası öncelikli devralma varsayılan olarak kapalıdır.
+- **[Ortak kaynak havuzu](https://docs.gpustack-enterprise.ai/enterprise/resource-pools/#configure-stop-rotation)** belleğe birlikte sığmayan ve soğuk başlatmayı tolere edebilen modeller için uygundur. GPU ve Worker seçicilerini ve zamanlamayı kaldırıp isteğe bağlı ölçeklendirmeyi (0–1) onaylayın. Bekleyen modeller kesin FIFO sırasıyla çalışır. GPU’yu bırakan model durur; havuzda Sleep seçiliyse uyur. “Replika başına ayırma” seçeneğini kullanan uygun dağıtımlarda Sleep Mode kullanılabilir. Havuzlar PD dağıtımlarını, MindIE PD ise otomatik ölçeklendirmeyi desteklemez.
+
+“Replika başına ayırma” seçeneği için [metrik seçerken](https://docs.gpustack-enterprise.ai/enterprise/autoscaling/#choose-metrics) etkileşimli trafik için eşzamanlı istek sayısını, benzer ve düzenli istekler için RPS'yi seçin. Aşırı yükü kuyruk uzunluğu veya KV önbellek kullanımından izleyin. LLM'lerde RPS ile birlikte devam eden istek sayısı veya KV önbellek kullanımı zorunludur.
+
+`instance_saturation` özelliğini açmadan önce çalışan tek bir örneği (`target_mode=model_instance`) tipik trafik ve gecikme hedefleriyle test edin. Eşzamanlılık için `concurrency`, RPS için `fixed_rate` kullanın. `slo_met_rate` pozitif olmalı, tüm hazır kopyaların yapılandırması ve GPU türü eşleşmeli ve kalibrasyon durumu `VERIFIED` olmalıdır. Farklı GPU türlerinde istek metriklerini kullanın. `DRIFT` durumunda imajı, parametreleri ve GPU'ları kontrol edip testi tekrarlayın. Yavaş istekler için [izleri inceleyin](observability.md#inference-logs-and-traces).
 
 ## Gelişmiş Yapılandırma { #advanced-configuration }
 

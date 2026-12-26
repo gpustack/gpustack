@@ -49,7 +49,7 @@ gpustack start [OPTIONS]
 | `--system-default-container-registry` 値 | `docker.io`                            | GPUStackがシステム用および推論用イメージを取得するデフォルトのコンテナーレジストリー。<br/>GPUStackの業務用イメージはすべて`gpustack`名前空間に配置してください。多階層の名前空間が必要な場合も、`awesome.com/amazing-group/amazing-subgroup/gpustack`のように最終階層を`gpustack`にします。このフラグ（またはサーバー/ワーカーの設定キー`system_default_container_registry`、環境変数`GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY`）には、`awesome.com/amazing-group/amazing-subgroup`のように親のパスを指定してください。<br/>デフォルトのGPUStackワーカー、ランナー、ランタイムイメージを別の名前空間に移すには、サーバー/ワーカーの設定キー`container_namespace`を設定してください。`--image-repo`と`--benchmark-image-repo`は、リポジトリー個別の上書きに使用します。 |
 | `--container-namespace` 値               | （空）                                | GPUStack のワーカー、ランナー、ランタイム、ベンチマーク、キャッシュサービスイメージのデフォルト名前空間。`container_namespace` 設定キーまたは `GPUSTACK_CONTAINER_NAMESPACE` 環境変数でも設定できます。 |
 | `--image-repo` 値                        | `gpustack/gpustack`                    | GPUStackコンテナーのデフォルトのイメージリポジトリーを上書きします。値にタグを含めないでください。GPUStackがバージョンタグを自動で付加します。<br/>イメージ`gpustack/gpustack:<tag>`が`gpustack`名前空間の外（例：`awesome.com/amazing-group/amazing-subgroup/gpustack-ai/gpustack:<tag>`）にある場合、まず`--system-default-container-registry=awesome.com/amazing-group/amazing-subgroup`で親の名前空間を含むレジストリーを指定し、次にこのフラグ（またはサーバー/ワーカーの設定キー`image_repo`、環境変数`GPUSTACK_IMAGE_REPO`）を`gpustack-ai/gpustack`に設定してください。 |
-| `--gateway-mode` 値                      | `auto`                                 | ゲートウェイの動作モード。選択肢はembedded、in-cluster、external、disabled、auto（デフォルト）です。 |
+| `--gateway-mode` 値                      | `auto`                                 | ゲートウェイの動作モード。選択肢はembedded、incluster、external、disabled、auto（デフォルト）です。 |
 | `--gateway-kubeconfig` 値                | （空）                                | ゲートウェイ用kubeconfigファイルのパス。gateway-modeがexternalの場合のみ有効です。 |
 | `--gateway-server-address` 値            | （空）                                | 外部ゲートウェイが `gpustack` アップストリームとコールドスタートのエントリー用アップストリームで GPUStack サーバーに接続するための `host:port` 形式のアドレスをカンマで区切って指定します（例：`10.0.0.10:8080,10.0.0.11:8080`）。すべて IP アドレスにするか、すべて同じポートの完全な DNS 名（例：`lb.internal:8080`）にします。未設定時のデフォルトは `<advertise-address>:<api-port>` です。`--gateway-mode=external` で複数のサーバーを実行する場合は必須です。 |
 | `--gateway-namespace` 値                 | `higress-system`                       | ゲートウェイコンポーネントをデプロイする名前空間。 |
@@ -59,6 +59,11 @@ gpustack start [OPTIONS]
 | `--disable-tracing` | `False` | GPUStack が管理するトレースのエクスポートと組み込み Tempo を無効にします。 |
 | `--trace-otlp-endpoint` value | (空) | トレースを外部レシーバーにエクスポートするための OTLP/gRPC の `host:port`。設定すると組み込み Tempo に代わって使用されます。 |
 | `--log-otlp-endpoint` value | (空) | 構造化ログの収集とエクスポートを有効にする完全な OTLP/HTTP ログ URL。例は `http://<collector-host>:4318/v1/logs` です。 |
+
+!!! note "外部 Higress ゲートウェイ"
+
+    - 2 つの GPUStack インスタンスで同じ外部 Higress ゲートウェイを共有しないでください。`gpustack-upstreams` のパスは名前空間で分離されていますが、`McpBridge`、モデルエントリー名、`WasmPlugin` CR はゲートウェイ全体で共有されます。
+    - `gpustack-internal-headers` の `EnvoyFilter` はゲートウェイのリスナー全体に適用されるため、GPUStack と外部 Higress ゲートウェイを共有する他のルートでは、プライベート IP からのリクエストで `x-envoy-internal` を受け取らなくなります。
 
 ### サーバーオプション { #server-options }
 

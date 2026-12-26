@@ -49,7 +49,7 @@ gpustack start [OPTIONS]
 | `--system-default-container-registry` value | `docker.io`                            | GPUStack 拉取系统镜像和推理镜像的默认容器镜像仓库。<br/>所有 GPUStack 业务镜像应放在 `gpustack` 命名空间下；如果需要多级命名空间，应将 `gpustack` 保留为最后一级，例如 `awesome.com/amazing-group/amazing-subgroup/gpustack`。然后将此参数（或 Server/Worker 的 `system_default_container_registry` 配置键，或 `GPUSTACK_SYSTEM_DEFAULT_CONTAINER_REGISTRY` 环境变量）设置为父路径，例如 `awesome.com/amazing-group/amazing-subgroup`。<br/>如需将默认的 GPUStack Worker、Runner 和 Runtime 镜像迁移到其他命名空间，请设置 Server/Worker 的 `container_namespace` 配置键；`--image-repo` 和 `--benchmark-image-repo` 用于覆盖特定镜像仓库。 |
 | `--container-namespace` value               | (empty)                                | GPUStack Worker、Runner、Runtime、Benchmark 和 Cache Service 镜像的默认命名空间。也可通过 `container_namespace` 配置键或 `GPUSTACK_CONTAINER_NAMESPACE` 环境变量设置。 |
 | `--image-repo` value                        | `gpustack/gpustack`                    | 覆盖 GPUStack 容器的默认镜像仓库。值中不要包含标签，GPUStack 会自动追加版本标签。<br/>如果镜像 `gpustack/gpustack:<tag>` 位于 `gpustack` 命名空间之外，例如 `awesome.com/amazing-group/amazing-subgroup/gpustack-ai/gpustack:<tag>`，请先将 `--system-default-container-registry=awesome.com/amazing-group/amazing-subgroup` 指向包含父命名空间的镜像仓库，再将此参数（或 Server/Worker 的 `image_repo` 配置键，或 `GPUSTACK_IMAGE_REPO` 环境变量）设置为 `gpustack-ai/gpustack`。 |
-| `--gateway-mode` value                      | `auto`                                 | 网关运行模式。可选值：embedded、in-cluster、external、disabled 或 auto（默认）。                                           |
+| `--gateway-mode` value                      | `auto`                                 | 网关运行模式。可选值：embedded、incluster、external、disabled 或 auto（默认）。                                           |
 | `--gateway-kubeconfig` value                | (empty)                                | 网关使用的 kubeconfig 文件路径。仅对 external gateway-mode 有效。                                                       |
 | `--gateway-server-address` value            | (empty)                                | 外部网关为 `gpustack` 上游和冷启动入口上游访问 GPUStack Server 时使用的 `host:port` 地址，以逗号分隔（例如 `10.0.0.10:8080,10.0.0.11:8080`）。可以全部使用 IP 地址，也可以全部使用端口相同的完整 DNS 域名（例如 `lb.internal:8080`）。未设置时默认为 `<advertise-address>:<api-port>`。使用 `--gateway-mode=external` 运行多个 Server 时必填。 |
 | `--gateway-namespace` value                 | `higress-system`                       | 网关组件部署所在的命名空间。                                                                                |
@@ -59,6 +59,11 @@ gpustack start [OPTIONS]
 | `--disable-tracing` | `False` | 禁用 GPUStack 管理的追踪上报和内置 Tempo。 |
 | `--trace-otlp-endpoint` value | (empty) | 将 Trace 上报到外部接收端的 OTLP/gRPC `host:port`。配置后替代内置 Tempo。 |
 | `--log-otlp-endpoint` value | (empty) | 启用结构化日志采集和上报的完整 OTLP/HTTP 日志 URL，例如 `http://<collector-host>:4318/v1/logs`。 |
+
+!!! note "外部 Higress 网关"
+
+    - 请勿让两套 GPUStack 实例共用同一个外部 Higress 网关。虽然 `gpustack-upstreams` 路径已按命名空间隔离，但 `McpBridge`、模型入口名和 `WasmPlugin` CR 仍在网关层面共享。
+    - `gpustack-internal-headers` `EnvoyFilter` 作用于整个网关监听器，因此与 GPUStack 共用外部 Higress 网关的其他路由将不再收到来自私网 IP 请求的 `x-envoy-internal`。
 
 ### Server 选项 { #server-options }
 

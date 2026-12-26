@@ -4,6 +4,10 @@ translation_status: translated
 
 # Çıkarım API'leri { #inference-apis }
 
+!!! note
+
+    Yeni bir dağıtım (veya Prefill/Decode ayrıştırma grubu) ilk kez `RUNNING` durumuna geçtikten sonraki yaklaşık 1 saniye boyunca ağ geçidi yeni oluşturulan rotayı ve yukarı akış kümesini hâlâ yayıyor olur. Bu kısa aralıkta gelen istekler HTTP `503` döndürebilir; istemciler `503` yanıtları için standart yeniden deneme uygulamalıdır.
+
 ## OpenAI Uyumlu API'ler { #openai-compatible-apis }
 
 GPUStack, `/v1` uç noktasında [OpenAI uyumlu API'ler](https://platform.openai.com/docs/api-reference) sağlar.

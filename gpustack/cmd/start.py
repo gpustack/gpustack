@@ -163,7 +163,10 @@ def start_cmd_options(parser_server: argparse.ArgumentParser):
     common_group.add_argument(
         "--gateway-mode",
         type=str,
-        help="Gateway running mode. Options: embedded, in-cluster, external, disabled, or auto (default).",
+        help=(
+            "Gateway running mode. Options: embedded, incluster, external, "
+            "disabled, or auto (default)."
+        ),
         default=get_gpustack_env("GATEWAY_MODE"),
     )
     common_group.add_argument(

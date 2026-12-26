@@ -189,6 +189,17 @@ helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart 
   --set server.externalDatabaseURL="postgresql://user:password@host:port/dbname"
 ```
 
+!!! note
+
+    空の OceanBase データベースへ初めてインストールする場合、初期スキーママイグレーションがデフォルトの 300 秒のサーバー起動プローブ上限（`server.startupProbe.failureThreshold=30`、`periodSeconds=10`）を超えることがあります。初回インストール時は `server.startupProbe.failureThreshold` を引き上げてください（例：`90` で 15 分）：
+
+    ```bash
+    helm install gpustack-server oci://registry-1.docker.io/gpustack/gpustack-chart \
+      --namespace gpustack-system --create-namespace \
+      --set server.externalDatabaseURL="mysql://user:password@host:port/dbname" \
+      --set server.startupProbe.failureThreshold=90
+    ```
+
 ### カスタム証明書による HTTPS の有効化 { #enabling-https-with-a-custom-certificate }
 
 `server.ingress.tls` で PEM 形式の証明書と秘密鍵の内容を指定します。両方を指定すると、Ingress のスキームが HTTPS になります。

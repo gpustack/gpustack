@@ -79,14 +79,14 @@ Zaten harici bir Prometheus/Grafana yığınınız varsa, bunu manuel olarak yap
          - targets: ["<gpustack_server_host>:10161"]
    ```
 
-   `tunnel` proxy modundaki worker'lara yalnızca sunucunun ileri vekil sunucusu (varsayılan port `30079`) üzerinden erişilebilir ve bu vekil, aktardığı her isteği doğrular. Bu worker'ların ölçümlerini kazanmak için, vekil atlama kimlik bilgisi olarak bir GPUStack API anahtarı (arayüzde oluşturun ve değiştirmeden kopyalayın — üretilen anahtar `gpustack_<access_key>_<secret_key>` biçimindedir) sunan bir iş ekleyin:
+   `tunnel` proxy modundaki worker'lara yalnızca sunucunun ileri vekil sunucusu (varsayılan port `30079`) üzerinden erişilebilir ve bu vekil, aktardığı her isteği doğrular. Bu worker'ların ölçümlerini kazanmak için, vekil atlama kimlik bilgisi olarak bir kümenin kayıt belirtecini sunan bir iş ekleyin. Bu belirteç, worker eklerken arayüzde gösterilen komutta yer alır. Gizli tutun, çünkü bu belirteçle kümeye worker da eklenebilir. Arayüzde oluşturulan API anahtarları 401 ile reddedilir. Varsayılan olan gömülü ağ geçidinde bu bağlantı noktası yalnızca sunucu konteynerinin içinden gelen bağlantıları kabul eder:
 
    ```yaml
      - job_name: gpustack-proxy-worker-discovery
        scrape_interval: 5s
        proxy_url: "http://<gpustack_server_host>:30079"
        authorization:
-         credentials: "<gpustack_api_key>"
+         credentials: "<cluster_registration_token>"
        http_sd_configs:
          - url: "http://<gpustack_server_host>:10161/metrics/proxy-targets"
            refresh_interval: 1m
@@ -124,7 +124,11 @@ Tempo, saklama süresi dolan blokları düzenli temizlik sırasında siler. Sakl
 
 Saklanan blokların kaplayacağı alanı hesaplamak için saniyede alınan iz sayısını, iz başına diskteki ortalama blok baytı ve saniye cinsinden saklama süresiyle çarpın. Örnek hesapta saniyede 10 istek, %100 örnekleme, örneklenen istek başına bir iz ve iz başına diskte 1.000 blok baytı varsayın. Bu, günde yaklaşık 864 MB ve yedi günde yaklaşık 6,05 GB blok alanı demektir. Örnek olarak %50 ek alan ayrıldığında toplam yaklaşık 9,1 GB olur. Gerekli birim kapasitesini ve ek alanı belirlemek için temsili bir iş yükünde iz başına blok baytını ve WAL, blok birleştirme ve silinmeyi bekleyen blokların en yüksek alan kullanımını ölçün.
 
-Dağıtım ayrıntılarındaki `Request Tracing` sekmesi başlangıçta son 24 saati arar. İzleri görüntülemek için kuruluş sahibi rolü veya platform yöneticisi yetkisi gerekir. GPUStack, dağıtım metrikleriyle aynı model görünürlüğü kurallarını uygular. Sonuçlar arasında gezinin veya İstek Kimliğini ya da İz Kimliğini GPUStack veya Tempo'da göründüğü biçimde yapıştırın. Tüm hedefleri aynı modeli gösteren bir rotadan gelen 503 yanıtı burada motor metrikleri olmadan hata olarak görünür. Günlük aktarımı yapılandırılmışsa istek ayrıntılarındaki İstek Kimliğini kopyalayıp günlük arka ucunuzda arayın. Harici Tempo için sorgu uç noktasını `GPUSTACK_TRACE_QUERY_URL` veya `tracing.queryURL` ile ayarlayın.
+Yavaş bir isteği incelemek için platform yöneticisi olarak dağıtım ayrıntılarındaki **İstek izleme** (Request Traces) sekmesini açın. Varsayılan aralık son 24 saattir. Yalnızca kuruluş sahibi rolüne sahip kullanıcılar bu sekmeyi göremez.
+
+1. `GET /v2/models/{id}/request-traces/capabilities` yanıtında hem `tracing_enabled` hem de `trace_query_configured` değeri `true` olmalıdır. İlki `false` ise iz aktarımını, yalnızca ikincisi `false` ise sunucudaki Tempo sorgu istemcisini ve HTTP uç noktasını (`GPUSTACK_TRACE_QUERY_URL` veya Helm'de `tracing.queryURL`) kontrol edin. Tek başına OTLP alıcısı sorguları yanıtlayamaz.
+2. `X-GPUStack-Request-Id` değeri veya Trace ID ile arayın. Zaman aralığını kontrol edin ve varsa ağ geçidi, Worker ve motor span sürelerini karşılaştırın. Dışa aktarılan günlüklerde istek kimliğini arayın. Tüm hedefleri aynı modeli gösteren bir rotadan gelen 503 yanıtı burada motor metrikleri olmadan hata olarak görünür.
+3. [Enterprise kaynak havuzlarında](https://docs.gpustack-enterprise.ai/enterprise/resource-pools/#investigate-a-slow-request-with-request-traces) `pool.queue_wait` (GPU bekleme), `pool.drain_previous` (önceki isteklerin tamamlanması) ve `pool.model_switch` (sonraki modelin başlatılması) sürelerini karşılaştırın. Geçiş uzuyorsa örnek başlangıç günlüklerini havuzun geçiş geçmişiyle karşılaştırın. İz sorguları yapılandırılmamış olsa da yetkili kullanıcılar geçmişi görebilir.
 
 Varsayılan **Platform istekleri** kapsamında her satır bir modele gelen bir isteği gösterir. Yedek modele geçildiğinde her iki modelde de bir kayıt görünebilir. Ayrı Prefill ve Decode işlemleri dahil her çağrıyı incelemek için **Yönlendirici çağrıları** veya **Motor çağrıları** seçeneğini kullanın. Platform ve yönlendirici isteklerini HTTP durumuna göre filtreleyebilirsiniz. HTTP 200 alındıktan sonra akış kesilirse istek hem 2xx hem de bağlantısı kesilen istekler filtresiyle eşleşir. Nihai sonucu, yeniden denemeleri ve motor sürelerini görmek için satırı açın.
 

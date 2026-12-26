@@ -32,6 +32,7 @@ GPUStack サーバーは状態を SQL データベースに保存します。サ
 
     - openGauss は PostgreSQL、OceanBase は MySQL と互換性があるため、URL スキームにはそれぞれ `postgresql://` と `mysql://` を使用します。
     - openGauss を使用する場合、デフォルトの `sha256` 専用パスワード形式（`password_encryption_type = 2`）はサポートされていません。データベースロールを作成または更新する前に、`gs_guc reload` を使用して `password_encryption_type = 1`（推奨）または `0` を設定し（例：`gs_guc reload -D <data_dir> -c "password_encryption_type = 1"`、クラスターの場合は `-N all -I all`。セッション内の `SET` は使用できません）、ロールを作成するか `ALTER USER` で既存ロールのパスワードを再設定してください。
+    - Kubernetes（Helm）で空の OceanBase データベースへ初めてインストールする場合、初期マイグレーションがデフォルトの 300 秒のサーバー `startupProbe` 上限を超えることがあります。初回インストール時は `--set server.startupProbe.failureThreshold=90`（15 分）を設定してください。
 
 設定例は、[外部データベースの使用](installation.md#using-an-external-database)をご覧ください。
 
@@ -127,6 +128,10 @@ sudo docker info 2>/dev/null | grep -q "ascend" \
     && echo "Ascend Container Toolkit OK" \
     || (echo "Ascend Container Toolkit not configured"; exit 1)
 ```
+
+!!! note "Ascend ランタイムでワーカーを起動する"
+
+    Docker を使用する場合は、ワーカーの追加画面に表示されるコマンドのとおり、`--runtime ascend` を付けてワーカーを起動してください。推論コンテナはワーカーのランタイムを引き継ぎ、`npu-smi` などのホストのツールはこのランタイムがコンテナに提供します。`npu-smi` がないと MindIE は起動しません。
 
 #### 対応デバイス { #supported-devices }
 

@@ -32,6 +32,7 @@ Alternatif olarak, `--database-url` bağımsız değişkenini (veya `GPUSTACK_DA
 
     - openGauss PostgreSQL uyumludur ve OceanBase MySQL uyumludur, dolayısıyla sırasıyla `postgresql://` ve `mysql://` URL şemalarını kullanırlar.
     - openGauss kullanırken varsayılan yalnızca `sha256` parola biçimi (`password_encryption_type = 2`) desteklenmez. Veritabanı rolünü oluşturmadan veya güncellemeden önce `gs_guc reload` ile `password_encryption_type = 1` (önerilen) veya `0` olarak yapılandırın (örneğin, `gs_guc reload -D <data_dir> -c "password_encryption_type = 1"` veya küme için `-N all -I all`; oturum içi `SET` desteklenmez), ardından rolü oluşturun veya mevcut bir rolün parolasını `ALTER USER` ile sıfırlayın.
+    - Kubernetes (Helm) üzerinde boş bir OceanBase veritabanına ilk kurulumda, başlangıç geçişleri varsayılan 300 saniyelik sunucu `startupProbe` süresini aşabilir. İlk kurulum sırasında `--set server.startupProbe.failureThreshold=90` (15 dakika) ayarlayın.
 
 Yapılandırma örnekleri için [Harici Veritabanı Kullanma](installation.md#using-an-external-database) konusuna bakın.
 
@@ -127,6 +128,10 @@ sudo docker info 2>/dev/null | grep -q "ascend" \
     && echo "Ascend Container Toolkit OK" \
     || (echo "Ascend Container Toolkit not configured"; exit 1)
 ```
+
+!!! note "Worker'ı Ascend çalışma zamanıyla başlatın"
+
+    Docker kullanırken worker'ı, `Add Worker` ekranında gösterilen komuttaki gibi `--runtime ascend` ile başlatın. Çıkarım konteynerleri worker'ın çalışma zamanını devralır ve `npu-smi` gibi ana makine araçlarını onlara bu çalışma zamanı sağlar. `npu-smi` olmadan MindIE başlamaz.
 
 #### Desteklenen Cihazlar { #supported-devices }
 
