@@ -52,6 +52,10 @@ GPUStack 提供模型路由管理能力。通过模型路由，可以实现模�
 
 - `Session Keys (Ordered, First Match Wins)`——按顺序排列的键来源链，首个产生值的来源生效。每个条目可以是请求 `Header`（例如 `session-id`）或 `Body Key`（例如 `prompt_cache_key`）。启用会话亲和性时，至少需要一个会话键。
 
+默认情况下，网关只在路径以 `/responses` 或 `/messages` 结尾时检查请求体中的键。对于 `/v1/chat/completions`，仅设置 `prompt_cache_key` 无法让同一会话的请求持续路由到同一目标。请在同一会话的每次请求中发送相同的 `session-id` 请求头。默认键链已包含此请求头。如果自定义键链中没有此键，请将 `session-id` 作为 `Header` 添加。
+
+如果客户端只能发送 `prompt_cache_key`，可在路由 API 请求的 `plugins["session-affinity"]` 中将 `enableOnPathSuffix` 设为 `["/responses", "/messages", "/v1/chat/completions"]`。这样既保留了默认后缀，也支持聊天补全请求。提交此配置段会替换已保存的配置，因此请发送包含 `sessionKeys` 的完整配置段，并确保键链包含作为 `Body Key` 的 `prompt_cache_key`。网关在检查请求体中的键时会缓冲一份请求体副本。
+
 #### 最少在途请求 { #least-inflight-request }
 
 根据各目标正在处理的请求数评分，优先将请求路由到在途请求最少的目标。
