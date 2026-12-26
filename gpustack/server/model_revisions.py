@@ -12,6 +12,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from gpustack.api.exceptions import BadRequestException
 from gpustack.api.tenant import TenantContext, assert_resource_visible
 from gpustack.schemas.models import (
+    SWITCHED_FIELDS,
     Model,
     ModelBase,
     ModelInstance,
@@ -21,6 +22,9 @@ from gpustack.schemas.models import (
     PDRevisionState,
     PDRevisionStatus,
     default_backend,
+    schedule_sets_floor,
+    switched_role_settings,
+    switched_settings,
 )
 from gpustack.schemas.pd_mode_resolution import PDDeploymentPlan
 from gpustack.schemas.model_revisions import ModelRevision, ModelRollbackPreview
@@ -61,6 +65,8 @@ REVISION_FIELDS = (
     "extended_kv_cache",
     "speculative_config",
     "scaling_schedule",
+    "autoscaling_policy",
+    "resource_pool_id",
     "lora_list",
     "roles",
     "disaggregation",
@@ -74,7 +80,11 @@ def deployment_spec(model: ModelBase) -> Dict[str, Any]:
     schedule = data.get("scaling_schedule")
     if schedule:
         schedule.pop("paused", None)
-    if schedule and schedule.get("enabled"):
+    if (
+        schedule
+        and schedule.get("enabled")
+        and not schedule_sets_floor(model.autoscaling_policy, model.scaling_schedule)
+    ):
         data["replicas"] = schedule["baseline_replicas"]
     _normalize_spec(data, model.name)
     return data
@@ -231,6 +241,8 @@ _NON_EXECUTION_FIELDS = frozenset(
         "native_anthropic_api",
         "generic_proxy",
         "scaling_schedule",
+        "autoscaling_policy",
+        "resource_pool_id",
         "scheduler_validation",
     }
 )
@@ -241,6 +253,8 @@ def execution_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
     executable = {
         key: value for key, value in spec.items() if key not in _NON_EXECUTION_FIELDS
     }
+    for field in SWITCHED_FIELDS:
+        executable[field] = switched_settings(field, spec.get(field))
     if not executable.get("volume_mounts"):
         executable.pop("volume_mounts", None)
     if spec.get("roles"):
@@ -255,6 +269,10 @@ def execution_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
             # identically while preserving an explicit empty list [] override.
             if entry.get("volume_mounts") is None:
                 entry.pop("volume_mounts", None)
+            for field in SWITCHED_FIELDS:
+                entry[field] = switched_role_settings(
+                    field, role.get(field), spec.get(field)
+                )
             roles.append(entry)
         executable["roles"] = roles
     return executable

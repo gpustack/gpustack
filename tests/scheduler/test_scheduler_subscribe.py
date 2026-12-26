@@ -43,6 +43,19 @@ def test_periodic_scheduling_waits_until_the_manifest_is_retired(state, workload
     assert scheduler._should_schedule(instance)
 
 
+def test_a_new_scheduler_places_what_its_predecessor_left_analyzing():
+    """A placement cut short by a Server that went away is taken up as soon as
+    a scheduler starts, not after the instance has sat still for minutes."""
+    scheduler = Scheduler(SimpleNamespace(cache_dir=None), check_interval=180)
+    instance = new_model_instance(7, 'left', 1, state='analyzing')
+    instance.worker_id = None
+    instance.created_at = datetime.now(timezone.utc) - timedelta(seconds=40)
+    instance.updated_at = datetime.now(timezone.utc) - timedelta(seconds=30)
+
+    assert not scheduler._should_schedule(instance)
+    assert scheduler._should_schedule(instance, taking_over=True)
+
+
 @pytest.mark.asyncio
 async def test_the_startup_scan_is_a_takeover():
     scheduler = Scheduler(SimpleNamespace(cache_dir=None), check_interval=180)

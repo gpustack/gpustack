@@ -268,11 +268,15 @@ def v24_migration_config(url=None):
     return config
 
 
-def test_v24_uses_one_revision_after_monitoring():
+def test_v24_uses_one_bundle_after_monitoring():
     from alembic.script import ScriptDirectory
 
     scripts = ScriptDirectory.from_config(v24_migration_config())
-    assert scripts.get_heads() == ["b6e37a509d24"]
+    assert scripts.get_heads() == ["e4b7a1d90c52"]
+    assert set(scripts.get_revision("e4b7a1d90c52").down_revision) == {
+        "b6e37a509d24",
+        "d2a6f0c93e71",
+    }
     assert scripts.get_revision("b6e37a509d24").down_revision == "f8c4a291bd65"
 
 
@@ -427,7 +431,7 @@ def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path
                 ],
             )
         command.stamp(config, "f8c4a291bd65")
-        command.upgrade(config, "head")
+        command.upgrade(config, "b6e37a509d24")
 
         with engine.begin() as connection:
             models = sa.Table("models", sa.MetaData(), autoload_with=connection)
@@ -461,7 +465,7 @@ def test_v24_upgrade_preserves_unbound_pd_and_downgrade_restores_parent(tmp_path
                 for ix in inspector.get_indexes("router_override_entries")
             )
 
-        command.upgrade(config, "head")
+        command.upgrade(config, "b6e37a509d24")
         with engine.connect() as connection:
             assert connection.execute(states).scalars().all() == [
                 current_state,
@@ -513,7 +517,7 @@ def test_v24_router_source_tables_create_missing_indexes_when_tables_preexist(tm
         # The bundle runs from the previous release's head: the tables are
         # already there, and it must only add what they lack.
         command.stamp(config, "f8c4a291bd65")
-        command.upgrade(config, "head")
+        command.upgrade(config, "b6e37a509d24")
 
         with engine.connect() as connection:
             inspector = sa.inspect(connection)

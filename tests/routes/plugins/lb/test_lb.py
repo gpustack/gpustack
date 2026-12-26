@@ -1437,7 +1437,8 @@ class TestEnvoyFilter:
             route_match = patch.match.routeConfiguration.vhost.route
             assert route_match.name == "ai-route-route-2.internal"
         assert cluster_patch.patch.value == {
-            "route": {"cluster_header": "x-higress-target-cluster"}
+            "route": {"cluster_header": "x-higress-target-cluster"},
+            "response_headers_to_remove": ["x-envoy-ratelimited"],
         }
         policy = redirect_patch.patch.value["typed_per_filter_config"][
             "envoy.filters.http.custom_response"
@@ -1586,7 +1587,8 @@ class TestEnvoyFilter:
         )
         (cluster_patch,) = body.spec.configPatches
         assert cluster_patch.patch.value == {
-            "route": {"cluster_header": "x-higress-target-cluster"}
+            "route": {"cluster_header": "x-higress-target-cluster"},
+            "response_headers_to_remove": ["x-envoy-ratelimited"],
         }
 
 

@@ -95,7 +95,7 @@ gpustack start [OPTIONS]
 | `--allow-credentials`                            | `False`                                          | Çapraz kaynak isteklerinde çerezlere ve kimlik bilgilerine izin verir. |
 | `--allow-origins` değer                          | `["*"]`                                          | Çapraz kaynak isteklerinde izin verilen kaynaklar. Birden çok kaynak için bayrağı tekrarlayın. Örnek: `--allow-origins https://example.com --allow-origins https://api.example.com` |
 | `--allow-methods` değer                          | `["GET", "POST"]`                                | Çapraz kaynak isteklerinde izin verilen HTTP yöntemleri. Birden çok yöntem için bayrağı tekrarlayın. Örnek: `--allow-methods GET --allow-methods POST` |
-| `--allow-headers` değer                          | `["Authorization", "Content-Type", "X-API-Key"]` | Çapraz kaynak isteklerinde izin verilen HTTP istek başlıkları. Birden çok başlık için bayrağı tekrarlayın. Örnek: `--allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type` |
+| `--allow-headers` değer                          | `["Authorization", "Content-Type", "X-API-Key", "X-GPUStack-Expected-Updated-At"]` | Çapraz kaynak isteklerinde izin verilen HTTP istek başlıkları. Birden çok başlık için bayrağı tekrarlayın. Örnek: `--allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type` |
 | `--oidc-issuer` değer                            | (boş)                                          | OpenID Connect veren kuruluş URL'si. |
 | `--oidc-client-id` değer                         | (boş)                                          | OpenID Connect istemci kimliği. |
 | `--oidc-client-secret` değer                     | (boş)                                          | OpenID Connect istemci sırrı. |
@@ -223,7 +223,7 @@ enable_cors: false
 allow_credentials: false
 allow_origins: [ "*" ]
 allow_methods: [ "GET", "POST" ]
-allow_headers: [ "Authorization", "Content-Type", "X-API-Key" ]
+allow_headers: [ "Authorization", "Content-Type", "X-API-Key", "X-GPUStack-Expected-Updated-At" ]
 oidc_issuer: https://your_oidc_issuer
 oidc_client_id: your_oidc_client_id
 oidc_client_secret: your_oidc_client_secret

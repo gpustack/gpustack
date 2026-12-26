@@ -92,7 +92,7 @@ gpustack start [OPTIONS]
 | `--allow-credentials`                            | `False`                                          | クロスオリジンリクエストでCookieと認証情報を許可します。 |
 | `--allow-origins` 値                          | `["*"]`                                          | クロスオリジンリクエストで許可するオリジン。複数のオリジンを指定する場合はフラグを繰り返します。例：`--allow-origins https://example.com --allow-origins https://api.example.com` |
 | `--allow-methods` 値                          | `["GET", "POST"]`                                | クロスオリジンリクエストで許可するHTTPメソッド。複数のメソッドを指定する場合はフラグを繰り返します。例：`--allow-methods GET --allow-methods POST` |
-| `--allow-headers` 値                          | `["Authorization", "Content-Type", "X-API-Key"]` | クロスオリジンリクエストで許可するHTTPリクエストヘッダー。複数のヘッダーを指定する場合はフラグを繰り返します。例：`--allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type` |
+| `--allow-headers` 値                          | `["Authorization", "Content-Type", "X-API-Key", "X-GPUStack-Expected-Updated-At"]` | クロスオリジンリクエストで許可するHTTPリクエストヘッダー。複数のヘッダーを指定する場合はフラグを繰り返します。例：`--allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type` |
 | `--oidc-issuer` 値                            | （空）                                          | OpenID Connectの発行者URL。 |
 | `--oidc-client-id` 値                         | （空）                                          | OpenID ConnectのクライアントID。 |
 | `--oidc-client-secret` 値                     | （空）                                          | OpenID Connectのクライアントシークレット。 |
@@ -220,7 +220,7 @@ enable_cors: false
 allow_credentials: false
 allow_origins: [ "*" ]
 allow_methods: [ "GET", "POST" ]
-allow_headers: [ "Authorization", "Content-Type", "X-API-Key" ]
+allow_headers: [ "Authorization", "Content-Type", "X-API-Key", "X-GPUStack-Expected-Updated-At" ]
 oidc_issuer: https://your_oidc_issuer
 oidc_client_id: your_oidc_client_id
 oidc_client_secret: your_oidc_client_secret

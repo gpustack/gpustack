@@ -35,6 +35,7 @@ from gpustack.gateway.client.extensions_higress_io_v1_api import (
     WasmPluginMatchRule,
 )
 from gpustack.gateway.client.networking_istio_io_v1alpha3_api import (
+    ENVOY_RATELIMITED_HEADER,
     EnvoyFilter,
     NetworkingIstioIoV1Alpha3Api,
     get_4xx_5xx_fallback_value,
@@ -412,7 +413,10 @@ def lb_route_envoy_filter(
             "match": dict(route_match),
             "patch": {
                 "operation": "MERGE",
-                "value": {"route": {"cluster_header": TARGET_CLUSTERS_HEADER}},
+                "value": {
+                    "route": {"cluster_header": TARGET_CLUSTERS_HEADER},
+                    "response_headers_to_remove": [ENVOY_RATELIMITED_HEADER],
+                },
             },
         }
     ]

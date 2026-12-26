@@ -166,6 +166,9 @@ async def test_managed_restart_resolves_family_before_rebinding_launch_inputs(
     monkeypatch.setattr(Model, 'one_by_id', AsyncMock(return_value=model))
     monkeypatch.setattr(controllers, 'model_spec_digest', AsyncMock(return_value='new'))
     monkeypatch.setattr(
+        controllers, 'matches_model_spec', AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(
         InferenceBackend, 'one_by_fields', AsyncMock(side_effect=[None, definition])
     )
     service = ModelInstanceService(AsyncMock())

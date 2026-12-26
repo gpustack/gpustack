@@ -193,6 +193,7 @@ replicas: 1
 | `extended_kv_cache` | [`Extended KV Cache`](#extended-kv-cache) |
 | `speculative_config` | `Performance` → умозрительное декодирование |
 | `scaling_schedule` | `Scheduled Scaling` |
+| `autoscaling_policy` | Автомасштабирование; там, где оно недоступно, импорт файла с этим полем отклоняется |
 | `generic_proxy` | [`Enable Generic Proxy`](#enable-generic-proxy) |
 | `lora_list` | [`LoRA Adapters`](#lora-adapters) |
 | `enable_model_route` | `Enable Model Route`, которые форма предлагает только при создании развертывания |

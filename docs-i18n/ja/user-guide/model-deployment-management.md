@@ -189,6 +189,7 @@ replicas: 1
 | `extended_kv_cache` | [`Extended KV Cache`](#extended-kv-cache) |
 | `speculative_config` | `Performance` → 投機的デコード |
 | `scaling_schedule` | `Scheduled Scaling` |
+| `autoscaling_policy` | オートスケーリング。この機能を利用できない環境では、この項目を設定したファイルのインポートは拒否されます |
 | `generic_proxy` | [`Enable Generic Proxy`](#enable-generic-proxy) |
 | `lora_list` | [`LoRA Adapters`](#lora-adapters) |
 | `enable_model_route` | `Enable Model Route`。フォームではデプロイ作成時にのみ設定できます |

@@ -179,6 +179,7 @@ def test_get_ingress_fallback_envoyfilter_shape():
     policy = _redirect_policy(patch.patch.value)
     req_keys = [h["header"]["key"] for h in policy["request_headers_to_add"]]
     assert gpustack_fallback_path_header in req_keys
+    assert patch.patch.value["response_headers_to_remove"] == ["x-envoy-ratelimited"]
 
 
 @pytest.mark.parametrize(

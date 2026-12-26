@@ -291,3 +291,120 @@ async def test_conductor_startup_failure_is_bound_to_active_worker_and_revision(
         persist.assert_not_called()
 
     lookup.assert_awaited_once_with(session, instance.id, for_update=True, refresh=True)
+
+
+@pytest.mark.parametrize(
+    "changes, expected",
+    [
+        ({}, False),
+        ({"replicas": 3, "autoscaling_policy": {"enabled": True}}, False),
+        # What the scheduler works out for the selected GPUs and writes down.
+        (
+            {
+                "gpu_selector": {"gpu_ids": ["w:cuda:0"], "gpus_per_replica": 1},
+                "distributed_inference_across_workers": True,
+            },
+            False,
+        ),
+        (
+            {"gpu_selector": {"gpu_ids": ["w:cuda:1"], "gpus_per_replica": 1}},
+            True,
+        ),
+        ({"env": {"A": "2"}}, True),
+        # Fields added by a newer release at their default value do not mark
+        # unmodified members as stale.
+        ({"request_priority_mode": "OFF"}, False),
+        ({"placement_strategy": "spread"}, False),
+        ({"future_optional_field": None}, False),
+        # Non-default values on newly present fields still require a restart.
+        ({"request_priority_mode": "ON"}, True),
+        ({"future_optional_field": "custom"}, True),
+    ],
+)
+def test_only_a_revision_that_starts_members_differently_needs_a_restart(
+    changes, expected
+):
+    spec = {
+        "replicas": 1,
+        "env": None,
+        "gpu_selector": {"gpu_ids": ["w:cuda:0"], "gpus_per_replica": None},
+        "distributed_inference_across_workers": False,
+    }
+    active = ModelRevision(id=1, model_id=1, revision=1, spec=spec, plan={"a": 1})
+    latest = ModelRevision(
+        id=2, model_id=1, revision=2, spec={**spec, **changes}, plan={"a": 1}
+    )
+
+    assert pd_runtime.needs_restart(active, latest) is expected
+    assert pd_runtime.needs_restart(active, active) is False
+    latest.plan = {"a": 2}
+    assert pd_runtime.needs_restart(active, latest) is True
+
+
+@pytest.mark.parametrize(
+    "active_roles, latest_roles, active_plan, latest_plan, expected",
+    [
+        # New optional role field at None default does not trigger restart.
+        (
+            [{"name": "prefill", "env": None}],
+            [{"name": "prefill", "env": None, "default_suppressions": None}],
+            {"mode": "pd", "roles": {"prefill": {"backend": "vllm"}}},
+            {"mode": "pd", "roles": {"prefill": {"backend": "vllm"}}},
+            False,
+        ),
+        # Explicit empty volume_mounts override on a role differs from omitted None.
+        (
+            [{"name": "prefill", "env": None}],
+            [{"name": "prefill", "env": None, "volume_mounts": []}],
+            {"mode": "pd", "roles": {"prefill": {"backend": "vllm"}}},
+            {"mode": "pd", "roles": {"prefill": {"backend": "vllm"}}},
+            True,
+        ),
+        # Plan fields added at schema defaults do not trigger restart.
+        (
+            [{"name": "prefill", "env": None}],
+            [{"name": "prefill", "env": None}],
+            {"mode": "pd", "roles": {"prefill": {"backend": "vllm"}}},
+            {
+                "mode": "pd",
+                "vendor": None,
+                "features": [],
+                "roles": {
+                    "prefill": {"backend": "vllm", "backend_frameworks": []},
+                },
+            },
+            False,
+        ),
+        # Plan field added with a non-default value does trigger restart.
+        (
+            [{"name": "prefill", "env": None}],
+            [{"name": "prefill", "env": None}],
+            {"mode": "pd", "roles": {"prefill": {"backend": "vllm"}}},
+            {
+                "mode": "pd",
+                "features": ["nixl"],
+                "roles": {"prefill": {"backend": "vllm"}},
+            },
+            True,
+        ),
+    ],
+)
+def test_needs_restart_ignores_default_fields_in_nested_roles_and_plan(
+    active_roles, latest_roles, active_plan, latest_plan, expected
+):
+    base_spec = {"replicas": 1, "env": None}
+    active = ModelRevision(
+        id=1,
+        model_id=1,
+        revision=1,
+        spec={**base_spec, "roles": active_roles},
+        plan=active_plan,
+    )
+    latest = ModelRevision(
+        id=2,
+        model_id=1,
+        revision=2,
+        spec={**base_spec, "roles": latest_roles},
+        plan=latest_plan,
+    )
+    assert pd_runtime.needs_restart(active, latest) is expected

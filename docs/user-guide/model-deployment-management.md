@@ -189,6 +189,7 @@ Every field in the file is something you set on the deploy form. Below is what e
 | `extended_kv_cache` | [`Extended KV Cache`](#extended-kv-cache) |
 | `speculative_config` | `Performance` → speculative decoding |
 | `scaling_schedule` | `Scheduled Scaling` |
+| `autoscaling_policy` | Autoscaling; importing a file that sets it is refused where autoscaling is not available |
 | `generic_proxy` | [`Enable Generic Proxy`](#enable-generic-proxy) |
 | `lora_list` | [`LoRA Adapters`](#lora-adapters) |
 | `enable_model_route` | `Enable Model Route`, which the form offers only while creating a deployment |

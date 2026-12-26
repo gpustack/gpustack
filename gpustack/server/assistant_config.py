@@ -528,15 +528,22 @@ def _model_update_patch(row: dict, args: "_ModelChange") -> dict:
     return patch
 
 
+def _schedule_owns_replicas(row: dict) -> bool:
+    """Whether the schedule sets the count. Beside autoscaling it is a floor."""
+
+    def enabled(field: str) -> bool:
+        return bool((row.get(field) or {}).get("enabled"))
+
+    return enabled("scaling_schedule") and not enabled("autoscaling_policy")
+
+
 def _proposal_update(row: dict, args: "_ModelChange"):
     patch = _model_update_patch(row, args)
     resume = None
     replicas = row.get("replicas", 0)
     requested = args.replicas if args.replicas is not None else (replicas or 1)
     if args.start and requested != replicas:
-        if (row.get("scaling_schedule") or {}).get("enabled") or (
-            patch.get("scaling_schedule") or {}
-        ).get("enabled"):
+        if _schedule_owns_replicas(row) or _schedule_owns_replicas({**row, **patch}):
             raise ValueError(
                 "Scheduled scaling owns replicas. Resume or disable the schedule "
                 "in the deployment's scaling controls."
@@ -660,7 +667,7 @@ async def model_change(
     evaluated_model = None
     replacement_id = args.model_id
     if args.operation == "scale":
-        if row.get("roles") or (row.get("scaling_schedule") or {}).get("enabled"):
+        if row.get("roles") or _schedule_owns_replicas(row):
             return {"error": "Use the deployment scaling form for this model."}
         if args.replicas is None:
             return {"error": "Provide the desired replica count."}

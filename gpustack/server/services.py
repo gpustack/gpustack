@@ -2369,11 +2369,15 @@ class ModelInstanceService:
             )
         configuration_changed = False
         if not instance.group_id and instance.spec_digest:
-            from gpustack.server.controllers import model_spec_digest
+            from gpustack.server.controllers import (
+                matches_model_spec,
+                model_spec_digest,
+            )
 
-            target = await model_spec_digest(self.session, model)
-            source['spec_digest'] = target
-            configuration_changed = instance.spec_digest != target
+            source['spec_digest'] = await model_spec_digest(self.session, model)
+            configuration_changed = not await matches_model_spec(
+                self.session, model, instance.spec_digest
+            ) or await self._draft_model_changed(instance, model)
             if configuration_changed:
                 # Every old task has stopped; preparation can reserve a new layout.
                 source.update(
@@ -2427,6 +2431,20 @@ class ModelInstanceService:
                     update={"ram": max(0, (claim.ram or 0) - ROUTER_DEFAULT_MEMORY)}
                 )
         return source, None
+
+    async def _draft_model_changed(self, instance: ModelInstance, model: Model) -> bool:
+        """Whether other draft weights are to be fetched than the instance has.
+
+        They are fetched even while speculative decoding is off, when they are
+        no part of what the engine is started with.
+        """
+        from gpustack.utils.model_source import get_draft_model_source
+
+        wanted = await get_draft_model_source(self.session, model)
+        own = instance.draft_model_source
+        return (own and own.model_source_index) != (
+            wanted and wanted.model_source_index
+        )
 
     async def _managed_restart_configuration(
         self,

@@ -88,6 +88,7 @@ from gpustack.schemas.models import (
     SourceEnum,
     shared_cache_service_ids_by_role,
     require_backend_family,
+    schedule_sets_floor,
 )
 from gpustack.schemas.cache_services import (
     CacheService,
@@ -230,10 +231,12 @@ from gpustack.utils.inference_backend import (
 )
 from gpustack.routes.model_common import (
     ModelStateFilterEnum,
+    ScalingModeFilterEnum,
     build_category_conditions,
     categories_filter,
     model_state_condition,
     model_state_stream_filter,
+    RunModeFilterEnum,
 )
 from gpustack.config.config import get_global_config
 from gpustack.utils.grafana import (
@@ -289,6 +292,15 @@ async def get_models(
     cluster_id: DatabaseId = None,
     backend: Optional[str] = Query(None, description="Filter by backend."),
     include_pd_status: bool = False,
+    scaling_mode: Optional[ScalingModeFilterEnum] = Query(
+        default=None,
+        description="Filter by who sets the replica count.",
+    ),
+    run_mode: Optional[RunModeFilterEnum] = Query(
+        default=None,
+        description="Filter by whether the deployment runs in a resource pool.",
+    ),
+    request: Request = None,
 ):
     fuzzy_fields = {}
     if search:
@@ -349,7 +361,9 @@ async def get_models(
         )
         if not include_pd_status:
             return result
-        _, statuses = await list_pd_revision_status(session, result.items)
+        statuses = {}
+        if include_pd_status:
+            _, statuses = await list_pd_revision_status(session, result.items)
         rows = []
         for model in result.items:
             row = ModelPublic.model_validate(model)
@@ -424,6 +438,7 @@ async def get_model(
     session: SessionDep,
     ctx: TenantContextDep,
     id: int,
+    request: Request = None,
 ):
     model = await Model.one_by_id(session, id, options=[selectinload(Model.instances)])
     assert_resource_visible(ctx, model, not_found_message="Model not found")
@@ -797,6 +812,7 @@ def _merge_scaling_schedule_update(
     if (
         schedule
         and schedule.enabled
+        and not schedule_sets_floor(model_in.autoscaling_policy, schedule)
         and "replicas" in model_in.model_fields_set
         and model_in.replicas != stored.replicas
     ):
@@ -820,6 +836,9 @@ def apply_scaling_schedule_baseline(
     effective right now so the model doesn't run at a stale count until the
     scheduler's next tick. A submitted ``replicas`` is ignored in this mode.
 
+    Beside an enabled autoscaling policy the schedule is only a floor and the
+    submitted count stands.
+
     Call this as a server-side assignment *after* validation. Validating a
     rewritten ``replicas`` would make checks depend on the current wall clock:
     the value is a point-in-time output of the schedule, not caller intent.
@@ -827,12 +846,22 @@ def apply_scaling_schedule_baseline(
     schedule = getattr(model_in, "scaling_schedule", None)
     if not schedule or not schedule.enabled:
         return
+    if schedule_sets_floor(model_in.autoscaling_policy, schedule):
+        return
     if schedule.paused:
         model_in.replicas = 0
         return
     effective = compute_desired_replicas(schedule)
     if effective is not None:
         model_in.replicas = effective
+
+
+def _schedule_owns_replicas(spec: ModelSpecBase) -> bool:
+    """Whether the schedule sets the count, which nobody sets by hand then."""
+    schedule = spec.scaling_schedule
+    return bool(schedule and schedule.enabled) and not schedule_sets_floor(
+        spec.autoscaling_policy, schedule
+    )
 
 
 def _max_intended_replicas(
@@ -852,11 +881,10 @@ def _max_intended_replicas(
     if not schedule or not schedule.enabled:
         return model_in.replicas
     # An enabled schedule always carries a baseline and at least one rule.
-    return max(
-        model_in.replicas,
-        schedule.baseline_replicas,
-        *(rule.replicas for rule in schedule.rules),
-    )
+    counts = [model_in.replicas, *(rule.replicas for rule in schedule.rules)]
+    if not schedule_sets_floor(model_in.autoscaling_policy, schedule):
+        counts.append(schedule.baseline_replicas)
+    return max(counts)
 
 
 def _is_schedule_pause_only_update(
@@ -905,7 +933,7 @@ def _is_stop_only_update(
     """Whether the only change is pausing a schedule or scaling manually to zero."""
     if not isinstance(model_in, ModelUpdate) or stored is None:
         return False
-    if effective.scaling_schedule and effective.scaling_schedule.enabled:
+    if _schedule_owns_replicas(effective):
         return _is_schedule_pause_only_update(model_in, stored)
     return (
         "replicas" in model_in.model_fields_set
@@ -1121,15 +1149,11 @@ async def validate_model_in(
     # A stricter engine policy must not prevent releasing an existing allocation.
     # A zero-replica edit can still change runtime settings and needs validation.
     stopping_only = _is_stop_only_update(model_in, stored, effective)
-    pause_only = (
-        stopping_only
-        and effective.scaling_schedule
-        and effective.scaling_schedule.enabled
-    )
+    pause_only = stopping_only and _schedule_owns_replicas(effective)
     stopping_existing = (
         stored is not None
         and isinstance(getattr(effective, "disaggregation", None), DisaggregationSpec)
-        and (pause_only or _max_intended_replicas(effective) == 0)
+        and (stopping_only or _max_intended_replicas(effective) == 0)
     )
     await validate_pd_config(
         session,
@@ -1161,7 +1185,7 @@ async def validate_model_in(
             await validate_gpu_type_selector(session, effective, cluster_id=cluster_id)
 
     if (
-        not pause_only
+        not stopping_only
         and effective.gpu_selector is not None
         and _max_intended_replicas(effective) > 0
     ):
@@ -2673,7 +2697,7 @@ def _apply_replica_override(model_in: ModelCreate, replicas: int) -> None:
     the form's Replicas field edits in that mode too.
     """
     model_in.replicas = replicas
-    if model_in.scaling_schedule and model_in.scaling_schedule.enabled:
+    if _schedule_owns_replicas(model_in):
         model_in.scaling_schedule.baseline_replicas = replicas
 
 
@@ -3012,6 +3036,7 @@ async def _plan_import(
     import_in: DeploymentImportRequest,
     target_org_id: int,
     clusters: _ClusterMaps,
+    request: Optional[Request] = None,
 ) -> List[_ImportItem]:
     """Work out what importing this document would do, writing nothing.
 
@@ -3170,6 +3195,7 @@ async def import_models(
     session: SessionDep,
     ctx: TenantContextDep,
     import_in: DeploymentImportRequest,
+    request: Request = None,
 ):
     """Apply a deployment document, or none of it.
 
@@ -3214,7 +3240,9 @@ async def import_models(
     )
 
     clusters = await _org_cluster_maps(session, target_org_id)
-    items = await _plan_import(session, loaded, import_in, target_org_id, clusters)
+    items = await _plan_import(
+        session, loaded, import_in, target_org_id, clusters, request
+    )
     plans = [item.plan for item in items]
     valid = not any(plan.errors for plan in plans)
     if import_in.dry_run:
@@ -3305,7 +3333,13 @@ async def _persist_model_update(
     patch["scaling_schedule"] = _preserve_scaling_schedule_pause(
         model_in.scaling_schedule, existing
     )
-    if patch["scaling_schedule"] and patch["scaling_schedule"].paused:
+    if (
+        patch["scaling_schedule"]
+        and patch["scaling_schedule"].paused
+        and not schedule_sets_floor(
+            patch["autoscaling_policy"], patch["scaling_schedule"]
+        )
+    ):
         patch["replicas"] = 0
     await ModelService(session).update(existing, patch, auto_commit=False)
     # Same decision-API image contract as the create and PUT paths: an
@@ -3525,10 +3559,17 @@ async def update_model(
             not model.updated_at
             or expected.replace("Z", "+00:00") != model.updated_at.isoformat()
         ):
+            # Consoles without the code take an unknown text for this conflict,
+            # and tell others apart by phrases that must not appear here: see
+            # test_console_of_an_earlier_release_knows_the_conflict.
             raise ConflictException(
-                message="Model changed after the proposal. Request a new proposal."
+                message="The deployment has changed since it was opened. "
+                "Refresh it and try again.",
+                details={"code": "model_updated_at_conflict"},
             )
         options = {"pd_probe": pd_probe} if pd_probe is not None else {}
+        if request is not None:
+            options["request"] = request
         return await save_model_update(
             session, ctx, model, model_in, audit=audit, **options
         )
@@ -3606,6 +3647,7 @@ async def save_model_update(
     rollback_revision: Optional[ModelRevision] = None,
     restart: bool = False,
     pd_probe: Optional[PDModelProbe] = None,
+    request: Optional[Request] = None,
 ) -> Model:
     """Apply a validated edit and its history atomically; the parent is locked."""
     try:
@@ -4239,6 +4281,7 @@ async def _apply_model_update(
         "cluster_id",
         "image_name",
         "backend_version",
+        "autoscaling_policy",
     ):
         if field not in fields_set:
             object.__setattr__(model_in, field, getattr(model, field))
@@ -4263,7 +4306,13 @@ async def _apply_model_update(
     )
     # Server-side assignment, after validation: validation must see the replica
     # count the caller submitted, not the schedule-driven one.
-    if "scaling_schedule" in fields_set:
+    # A policy that is turned on or off decides whether the stored schedule sets
+    # the count or is only a floor, so the edit concerns the schedule too.
+    owner_changes = user_kind != PrincipalType.SYSTEM and (
+        schedule_sets_floor(model.autoscaling_policy, model.scaling_schedule)
+        != schedule_sets_floor(model_in.autoscaling_policy, model_in.scaling_schedule)
+    )
+    if owner_changes or "scaling_schedule" in fields_set:
         apply_scaling_schedule_baseline(model_in)
     await validate_shared_kv_cache(
         session,

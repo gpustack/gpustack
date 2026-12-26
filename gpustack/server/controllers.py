@@ -10,11 +10,13 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from importlib.resources import files
 from functools import partial
+from itertools import product
 from typing import (
     AsyncIterator,
     Mapping,
     Any,
     Dict,
+    FrozenSet,
     Iterable,
     List,
     NamedTuple,
@@ -94,6 +96,7 @@ from gpustack.schemas.models import (
     Model,
     RequestPriorityModeEnum,
     ROLE_BACKEND_FIELDS,
+    SWITCHED_FIELDS,
     ModelInstance,
     ModelInstanceCreate,
     ModelInstanceStateEnum,
@@ -113,6 +116,8 @@ from gpustack.schemas.models import (
     member_worker_ids,
     role_effective_model,
     shared_cache_service_ids_by_role,
+    switched_role_settings,
+    switched_settings,
 )
 from gpustack.schemas.gpu_instance_types import GPUInstanceType
 from gpustack.utils.model_instance_workers import (
@@ -2469,6 +2474,8 @@ _DIGEST_EXCLUDED_SPEC_FIELDS = frozenset(
         "replicas",
         "ready_replicas",
         "scaling_schedule",
+        "autoscaling_policy",
+        "resource_pool_id",
         # Supervisor behaviour and routing, not container shape.
         "restart_on_error",
         "generic_proxy",
@@ -2615,12 +2622,108 @@ async def model_spec_digest(
     the key so a model rewritten mid-pass recomputes; it can only cost an
     extra computation, never return a stale one.
     """
-    memo: Dict[Any, str] = session.info.setdefault("model_spec_digests", {})
+    current, _ = await _spec_digests(session, model, backend_version)
+    return current
+
+
+async def matches_model_spec(
+    session: AsyncSession,
+    model: Model,
+    recorded: Optional[str],
+    backend_version: Optional[str] = _UNSET,
+) -> bool:
+    """Whether `recorded` is a digest of what `model` starts now.
+
+    Use this rather than comparing with `model_spec_digest`. Digests recorded by
+    Servers that told a feature that is off from one that is not set stay on
+    running members, and none of those members needs a restart for it.
+    """
+    current, former = await _spec_digests(session, model, backend_version)
+    return recorded == current or recorded in former
+
+
+async def _spec_digests(
+    session: AsyncSession, model: Model, backend_version: Optional[str]
+) -> Tuple[str, FrozenSet[str]]:
+    """The digest of `model`, and those it may have been recorded under."""
+    memo: Dict[Any, Tuple[str, FrozenSet[str]]] = session.info.setdefault(
+        "model_spec_digests", {}
+    )
     memo_key = (model.id, model.updated_at, backend_version)
     cached = memo.get(memo_key)
     if cached is not None:
         return cached
 
+    written = await _spec_payload(session, model, backend_version)
+    payload = {**written, **_switched_payload(written)}
+    current = _payload_digest(payload)
+    former = {
+        _payload_digest({**written, "roles": roles, **dict(zip(SWITCHED_FIELDS, own))})
+        for roles in (written["roles"], payload["roles"])
+        for own in product(
+            *(
+                (written[field], payload[field], *_former_spellings(field, payload))
+                for field in SWITCHED_FIELDS
+            )
+        )
+    }
+    memo[memo_key] = current, frozenset(former - {current})
+    return memo[memo_key]
+
+
+# How a deployment form writes a feature nobody has touched. A digest cannot be
+# read back, so members recorded with these are recognized by trying them.
+_UNTOUCHED_SPELLINGS: Dict[str, Tuple[Dict[str, Any], ...]] = {
+    "extended_kv_cache": ({"enabled": False, "mode": "local", "ram_ratio": 1.2},),
+    "speculative_config": (
+        {"enabled": False},
+        {
+            "enabled": False,
+            "num_draft_tokens": 4,
+            "ngram_min_match_length": 1,
+            "ngram_max_match_length": 10,
+        },
+    ),
+}
+
+
+def _former_spellings(
+    field: str, payload: Mapping[str, Any]
+) -> Tuple[Dict[str, Any], ...]:
+    return _UNTOUCHED_SPELLINGS[field] if payload[field] is None else ()
+
+
+def _switched_payload(written: Mapping[str, Any]) -> Dict[str, Any]:
+    """The part of a digest's payload that depends on features with a switch.
+
+    Equal for every way to write the same engine. What is not set stays out of
+    a role and None in the deployment, as in digests recorded without this.
+    """
+    roles = []
+    for role in written["roles"] or []:
+        role = dict(role)
+        for field in SWITCHED_FIELDS:
+            own = switched_role_settings(field, role.pop(field, None), written[field])
+            if own is not None:
+                role[field] = own
+        roles.append(role)
+    return {
+        "roles": roles or None,
+        **{
+            field: switched_settings(field, written[field]) for field in SWITCHED_FIELDS
+        },
+    }
+
+
+def _payload_digest(payload: Mapping[str, Any]) -> str:
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return f"sha1:{hashlib.sha1(blob.encode('utf-8')).hexdigest()}"
+
+
+async def _spec_payload(
+    session: AsyncSession, model: Model, backend_version: Optional[str]
+) -> Dict[str, Any]:
+    """What a digest is made of, with every value as it is written."""
     payload: Dict[str, Any] = {}
     independent_backends = bool(model.roles) and all(
         role.backend for role in model.roles
@@ -2666,11 +2769,7 @@ async def model_spec_digest(
         payload[field] = value
 
     payload["_instance_types"] = await _instance_type_snapshots(session, model)
-
-    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
-    digest = f"sha1:{hashlib.sha1(blob.encode('utf-8')).hexdigest()}"
-    memo[memo_key] = digest
-    return digest
+    return payload
 
 
 async def model_members_stale(
@@ -2732,17 +2831,14 @@ async def model_members_stale(
     if not digested:
         return None
 
-    current = await model_spec_digest(session, model)
-    if all(i.spec_digest == current for i in digested):
-        return False
-
-    unpinned = await model_spec_digest(session, model, backend_version=None)
     recorded = model.backend_version
 
-    def is_current(instance: ModelInstance) -> bool:
-        if instance.spec_digest == current:
+    async def is_current(instance: ModelInstance) -> bool:
+        if await matches_model_spec(session, model, instance.spec_digest):
             return True
-        if instance.spec_digest != unpinned or recorded is None:
+        if recorded is None or not await matches_model_spec(
+            session, model, instance.spec_digest, backend_version=None
+        ):
             return False
         if instance.backend_version is not None:
             return instance.backend_version == recorded
@@ -2761,7 +2857,10 @@ async def model_members_stale(
             ModelInstanceStateEnum.ERROR,
         )
 
-    return not all(is_current(i) for i in digested)
+    for instance in digested:
+        if not await is_current(instance):
+            return True
+    return False
 
 
 def _generation_group_id(model: Model, digest: str) -> str:
@@ -6363,6 +6462,13 @@ async def _load_model_destination_inputs(
     List[ModelInstance],
     Dict[int, Worker],
 ]:
+    """The inputs a deployment's gateway destinations are built from.
+
+    ``running_only=False`` also returns replicas that have an address but are
+    not RUNNING (starting, asleep, unreachable): the ones a route may name
+    next. Managed replicas publish their endpoints only once
+    RUNNING either way (see ``model_instance_endpoints``).
+    """
     cluster_registry = await get_cluster_registry(session, model.cluster_id)
     if cluster_registry is not None:
         return cluster_registry, [], {}
@@ -6623,16 +6729,15 @@ class WorkerController:
                         matched_instances.append((instance, match))
             if not matched_instances:
                 return
-
-            if event.type == EventType.DELETED:
-                instance_names = await ModelInstanceService(session).batch_delete(
-                    [instance for instance, _ in matched_instances]
+            if not (
+                reconcile_legacy or unavailable or maintenance or legacy_unreachable
+            ):
+                await self._clear_unreachable_messages(
+                    session, [instance for instance, _ in matched_instances]
                 )
-                if instance_names:
-                    logger.info(
-                        f"Delete instance {', '.join(instance_names)} "
-                        f"since worker {worker.name} is deleted"
-                    )
+                return
+            if event.type == EventType.DELETED:
+                await self._delete_instances_of(session, worker, matched_instances)
                 return
 
             await self.update_impacted_instance_states_to_unreachable(
@@ -6693,6 +6798,17 @@ class WorkerController:
                 if is_waiting(current):
                     ModelInstance.publish_unchanged(session, current)
                 await session.commit()
+
+    @staticmethod
+    async def _delete_instances_of(session, worker: Worker, matched_instances) -> None:
+        instance_names = await ModelInstanceService(session).batch_delete(
+            [instance for instance, _ in matched_instances]
+        )
+        if instance_names:
+            logger.info(
+                f"Delete instance {', '.join(instance_names)} "
+                f"since worker {worker.name} is deleted"
+            )
 
     @staticmethod
     def _managed_worker_unavailable(worker: Optional[Worker]) -> bool:

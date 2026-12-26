@@ -403,6 +403,7 @@ def _stored_model(backend, image_name=None, run_command=None, backend_version=No
     # read as "both selectors set" and trip their own mutual exclusion first.
     model.gpu_type_selector = None
     model.gpu_selector = None
+    model.autoscaling_policy = None
     model.roles = None
     model.scheduler_validation = None
     model.scaling_schedule = None
@@ -1221,6 +1222,7 @@ def test_entry_fields_are_pinned():
         "extended_kv_cache",
         "speculative_config",
         "scaling_schedule",
+        "autoscaling_policy",
         "generic_proxy",
         "lora_list",
         "roles",

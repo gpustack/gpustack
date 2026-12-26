@@ -95,7 +95,7 @@ gpustack start [OPTIONS]
 | `--allow-credentials`                            | `False`                                          | Разрешить cookie и учётные данные в междоменных запросах. |
 | `--allow-origins` значение                          | `["*"]`                                          | Источники, разрешённые для междоменных запросов. Для нескольких источников укажите флаг несколько раз. Пример: `--allow-origins https://example.com --allow-origins https://api.example.com` |
 | `--allow-methods` значение                          | `["GET", "POST"]`                                | HTTP-методы, разрешённые в междоменных запросах. Для нескольких методов укажите флаг несколько раз. Пример: `--allow-methods GET --allow-methods POST` |
-| `--allow-headers` значение                          | `["Authorization", "Content-Type", "X-API-Key"]` | HTTP-заголовки, разрешённые в междоменных запросах. Для нескольких заголовков укажите флаг несколько раз. Пример: `--allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type` |
+| `--allow-headers` значение                          | `["Authorization", "Content-Type", "X-API-Key", "X-GPUStack-Expected-Updated-At"]` | HTTP-заголовки, разрешённые в междоменных запросах. Для нескольких заголовков укажите флаг несколько раз. Пример: `--allow-headers Authorization --allow-headers X-API-Key --allow-headers Content-Type` |
 | `--oidc-issuer` значение                            | (пусто)                                          | URL издателя OpenID Connect. |
 | `--oidc-client-id` значение                         | (пусто)                                          | Идентификатор клиента OpenID Connect. |
 | `--oidc-client-secret` значение                     | (пусто)                                          | Секрет клиента OpenID Connect. |
@@ -223,7 +223,7 @@ enable_cors: false
 allow_credentials: false
 allow_origins: [ "*" ]
 allow_methods: [ "GET", "POST" ]
-allow_headers: [ "Authorization", "Content-Type", "X-API-Key" ]
+allow_headers: [ "Authorization", "Content-Type", "X-API-Key", "X-GPUStack-Expected-Updated-At" ]
 oidc_issuer: https://your_oidc_issuer
 oidc_client_id: your_oidc_client_id
 oidc_client_secret: your_oidc_client_secret

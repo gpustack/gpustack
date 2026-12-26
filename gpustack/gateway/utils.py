@@ -1666,6 +1666,21 @@ async def hold_shared_object_lock(
             raise
 
 
+async def _read_mcp_bridge(
+    client: NetworkingHigressIoV1Api, namespace: str, name: str
+) -> Optional[McpBridge]:
+    try:
+        data = await client.get_mcpbridge(namespace, name)
+    except ApiException as e:
+        if e.status != 404:
+            raise
+        return None
+    bridge = await asyncio.to_thread(McpBridge.model_validate, data)
+    if bridge.spec is None:
+        bridge.spec = McpBridgeSpec()
+    return bridge
+
+
 # The one route that names every upstream of the bridge, see
 # _name_upstreams.
 upstreams_ingress_name = "gpustack-upstreams"
@@ -1822,12 +1837,86 @@ async def _edit_upstream_names(
             await asyncio.sleep(random.uniform(0, 0.05) * attempt)
 
 
+async def _name_upstreams(
+    client: NetworkingHigressIoV1Api, gateway_namespace: str, needed: Set[str]
+) -> None:
+    """Have the gateway follow the address of these upstreams, used or not.
+
+    The control plane of Higress (``onlyPushRouteCluster``, on by default) does
+    not tell Envoy of a new address while no route names the upstream, and does
+    not make up for it when an existing route turns to it: Envoy then asks the
+    old address. Many upstreams have no route for a while, such as the entry of
+    a deployment that has replicas at the moment.
+
+    One ingress therefore names them all. No request can meet its condition, and
+    if one did, it would only reach the Server, like any other without a route.
+
+    This only adds. A name without an upstream does no harm, and only
+    tidy_upstream_names takes one away.
+    """
+
+    async def add(names: Set[str]) -> Set[str]:
+        return names | needed
+
+    await _edit_upstream_names(client, gateway_namespace, add)
+
+
+async def tidy_upstream_names(
+    client: NetworkingHigressIoV1Api,
+    gateway_namespace: str,
+    unused: Set[str],
+    bridge_name: str = default_mcp_bridge_name,
+) -> Set[str]:
+    """Take away the names whose upstreams are gone, and add missing ones.
+
+    Args:
+        unused: The names without an upstream at the last look. Only those that
+            still have none go: the others may be of a Server that writes the
+            bridge next.
+
+    Returns:
+        The names without an upstream at this look.
+    """
+    idle: Set[str] = set()
+
+    async def live_names() -> Set[str]:
+        bridge = await _read_mcp_bridge(client, gateway_namespace, bridge_name)
+        return _service_names(bridge.spec.registries if bridge else None)
+
+    async def tidy(names: Set[str]) -> Set[str]:
+        nonlocal idle
+        live = await live_names()
+        idle = names - live
+        return live | (idle - unused)
+
+    await _edit_upstream_names(client, gateway_namespace, tidy)
+    # An upstream may have come back before its name went. One that comes later
+    # than this look is seen by its writer, who looks after writing the bridge.
+    await _name_upstreams(client, gateway_namespace, await live_names())
+    return idle
+
+
 async def keep_upstream_names_tidy(
     cfg: Config,
     first: float = _UPSTREAMS_FIRST_TIDY_SECONDS,
     interval: float = _UPSTREAMS_TIDY_SECONDS,
 ) -> None:
     """The loop of the leading Server around tidy_upstream_names. It never ends."""
+    from gpustack.gateway import get_async_k8s_config
+
+    unused: Set[str] = set()
+    async with k8s_client.ApiClient(get_async_k8s_config(cfg=cfg)) as api_client:
+        client = NetworkingHigressIoV1Api(api_client)
+        await asyncio.sleep(first)
+        while True:
+            try:
+                unused = await tidy_upstream_names(
+                    client, cfg.gateway_namespace, unused
+                )
+            except Exception as e:
+                unused = set()
+                logger.warning("Cannot tidy ingress %s: %s", upstreams_ingress_name, e)
+            await asyncio.sleep(interval)
 
 
 @retry(stop=stop_after_attempt(5), wait=wait_fixed(2), reraise=True)

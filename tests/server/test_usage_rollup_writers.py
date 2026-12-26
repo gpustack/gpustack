@@ -18,7 +18,7 @@ from gpustack.schemas.model_usage import ModelUsage
 from gpustack.schemas.model_usage_details import ModelUsageDetails
 from gpustack.schemas.models import Model
 from gpustack.schemas.principals import Principal, PrincipalType
-from gpustack.server.metrics_collector import ModelUsageMetrics
+from gpustack.server.metrics_collector import ModelUsageMetrics, store_usage_metrics
 
 NOW = datetime(2026, 9, 11, 12, 0, 0)
 COMPLETED_AT_MS = 1757548800000
@@ -97,3 +97,12 @@ def lookups(monkeypatch):
 
     monkeypatch.setattr(ModelUsage, "one_by_fields", classmethod(spy))
     return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("users", [(7, 9), (9, 7)])
+async def test_a_flush_locks_the_daily_rows_it_adds_to_in_one_order(
+    session, lookups, users
+):
+    await store_usage_metrics([_metric(user) for user in users], [])
+    assert lookups == [(7, True), (9, True)]

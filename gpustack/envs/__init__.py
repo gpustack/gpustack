@@ -485,6 +485,28 @@ SCHEDULER_GROUP_CANDIDATE_LIMIT = int(
 SCHEDULER_DRAIN_WINDOW_SECONDS = int(
     os.getenv("GPUSTACK_SCHEDULER_DRAIN_WINDOW_SECONDS", 60)
 )
+# How long an engine that is to go to sleep, and could refuse requests from then on,
+# still answers them after it was withdrawn. The gateway follows a withdrawal within
+# about a second and sends requests to the engine until then. 0 has it refuse them
+# at once.
+SLEEP_HOLD_DELAY_SECONDS = max(
+    0.0, float(os.getenv("GPUSTACK_SLEEP_HOLD_DELAY_SECONDS", 1.5))
+)
+# How long the successor of a static PD router may take to come up before it is
+# given up. A router loads no weights; what takes long is pulling its image, and
+# the default leaves room for a first pull.
+#
+# A Prefill or Decode that leaves such a group finishes its requests only after
+# the successor serves. Whoever waits for its GPUs may give up earlier than
+# this: GPUs promised to another deployment are promised for the grace period of
+# the leaving member plus a time to confirm the release, a few minutes in all.
+# If the successor takes longer, that promise lapses, the member returns to
+# service, and nothing is interrupted. A shorter timeout does not make such a
+# promise hold. It only retries earlier, and never gets a router up whose image
+# takes longer to pull.
+PD_ROUTER_START_TIMEOUT_SECONDS = max(
+    30, int(os.getenv("GPUSTACK_PD_ROUTER_START_TIMEOUT_SECONDS", 600))
+)
 # Scale-down scoring weights (relative, normalized in score chain)
 SCHEDULER_SCALE_DOWN_STATUS_MAX_SCORE = float(
     os.getenv("GPUSTACK_SCHEDULER_SCALE_DOWN_STATUS_MAX_SCORE", 100)

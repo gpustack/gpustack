@@ -38,8 +38,44 @@ from sqlalchemy import (
 )
 from sqlalchemy import false as sa_false
 from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.state import InstanceState
 from sqlmodel import Field, Relationship, SQLModel, Text, select
 
+from gpustack.schemas.autoscaling import (  # noqa: F401
+    DEFAULT_DRAIN_TIMEOUT_SECONDS,
+    EVICTION_REFUSED,
+    GPU_MEMORY_NOT_RELEASED,
+    GPU_SET_ASIDE,
+    MAX_DRAIN_TIMEOUT_SECONDS,
+    POOL_GPU_IN_USE,
+    POOL_GPU_UNHEALTHY,
+    STOP_OBSTACLES,
+    AutoscalingColdStart,
+    AutoscalingPolicy,
+    AutoscalingRolePolicy,
+    AutoscalingSleep,
+    AutoscalingTrigger,
+    DevicePoolClaim,
+    ModelInstanceLifecycleRequest,
+    ModelInstanceLifecycleResult,
+    ModelInstanceSleepStatus,
+    PoolSleepRefusal,
+    RoleScalingStatus,
+    ScalingCalibration,
+    ScalingCondition,
+    ScalingCounts,
+    ScalingDryRun,
+    ScalingEvaluation,
+    ScalingMetric,
+    ScalingRouteOutcome,
+    ScalingRouting,
+    ScalingRunIntentEnum,
+    ScalingStatus,
+    ScalingStoppedByEnum,
+    ScalingSummary,
+    SleepPhaseEnum,
+    SleepReasonEnum,
+)
 from gpustack.schemas.common import (
     ListParams,
     PaginatedList,
@@ -414,7 +450,12 @@ class ScalingScheduleRule(BaseModel):
 
 
 class ScalingSchedule(BaseModel):
-    """Scheduled scaling configuration attached to a Model."""
+    """Scheduled scaling configuration attached to a Model.
+
+    Together with an enabled autoscaling policy the counts of its windows are
+    only a floor for what autoscaling decides, and the baseline has no effect,
+    see ``schedule_sets_floor``.
+    """
 
     enabled: bool = False
     """Whether scheduled scaling drives this model's replicas."""
@@ -465,6 +506,22 @@ class ScalingSchedule(BaseModel):
                     "schedule is enabled."
                 )
         return self
+
+
+def schedule_sets_floor(
+    policy: Optional[AutoscalingPolicy], schedule: Optional[ScalingSchedule]
+) -> bool:
+    """Whether the schedule only keeps a deployment from going below a count.
+
+    It does beside autoscaling, which then decides on the count itself. On its own
+    a schedule sets the count.
+    """
+    return (
+        policy is not None
+        and policy.enabled
+        and schedule is not None
+        and schedule.enabled
+    )
 
 
 class ModelSource(BaseModel):
@@ -586,6 +643,54 @@ class SpeculativeConfig(BaseModel):
                 "and underscores, e.g. eagle3 or deepseek_mtp."
             )
         return value
+
+
+SWITCHED_FIELDS = ("extended_kv_cache", "speculative_config")
+"""Features of an engine that have a switch of their own."""
+
+
+def switched_settings(
+    field: str, value: Union[BaseModel, Mapping[str, Any], None]
+) -> Optional[Dict[str, Any]]:
+    """What an engine is given of one of ``SWITCHED_FIELDS``, None for nothing.
+
+    Two values with the same answer start the same engine. No engine is told
+    anything of a feature that is off, so the values a form keeps beside the
+    switch make no difference, nor does leaving all of it out.
+
+    Args:
+        field: The name of the field.
+        value: Its value, as a model or as the JSON one was saved as.
+    """
+    if isinstance(value, BaseModel):
+        value = value.model_dump(mode="json")
+    if not isinstance(value, Mapping) or not value.get("enabled"):
+        return None
+    settings = {name: item for name, item in value.items() if item is not None}
+    if field == "extended_kv_cache":
+        # A cache that does not say its mode is a local one.
+        settings.setdefault("mode", KVCacheModeEnum.LOCAL.value)
+    return settings
+
+
+def switched_role_settings(
+    field: str,
+    value: Union[BaseModel, Mapping[str, Any], None],
+    inherited: Union[BaseModel, Mapping[str, Any], None],
+) -> Optional[Dict[str, Any]]:
+    """The same for a role's own value, where None takes over the deployment's.
+
+    Switching a feature off for a role says something only where the deployment
+    has it on.
+    """
+    settings = switched_settings(field, value)
+    if (
+        settings is None
+        and value is not None
+        and switched_settings(field, inherited) is not None
+    ):
+        return {"enabled": False}
+    return settings
 
 
 # Prefill/decode disaggregation. A Model with `roles` set is a *group*: one
@@ -1374,6 +1479,16 @@ class ModelSpecBase(SQLModel, ModelSource):
     scaling_schedule: Optional[ScalingSchedule] = Field(
         sa_type=pydantic_column_type(ScalingSchedule), default=None
     )
+    # Autoscaling. A plugin provides it: without that plugin, a write
+    # carrying a value is refused (see `validate_model_write` in
+    # `gpustack.server.model_write_hooks`).
+    autoscaling_policy: Optional[AutoscalingPolicy] = Field(
+        sa_type=pydantic_column_type(AutoscalingPolicy), default=None
+    )
+    # The pool of GPUs this deployment takes turns on with others, None for the
+    # GPUs of the cluster. The same plugin keeps the pools, so no foreign key can
+    # point at them.
+    resource_pool_id: Optional[str] = Field(default=None, max_length=64)
 
     # Enable generic proxy for model, the control of generic proxy
     # is migrated to ModelAccess. Keeping this field for backward compatibility
@@ -1451,6 +1566,105 @@ class PDRevisionState(BaseModel):
     execution_id: Optional[str] = None
 
 
+_MODEL_STATUS_ONLY_FIELDS = frozenset(
+    {
+        "ready_replicas",
+        "state",
+        "state_message",
+        "role_status",
+        "stale",
+        "degradations",
+        "restarting_since",
+        "pd_revision_state",
+    }
+)
+
+
+def _scaling_intent_key(status: Any) -> Tuple[Any, Any]:
+    """Return ``(run_intent, stopped_by)`` normalized for comparison."""
+    if status is None:
+        return (ScalingRunIntentEnum.ACTIVE.value, None)
+    if isinstance(status, dict):
+        intent = status.get("run_intent", ScalingRunIntentEnum.ACTIVE.value)
+        stopped_by = status.get("stopped_by")
+    else:
+        intent = status.run_intent
+        stopped_by = status.stopped_by
+    if isinstance(intent, Enum):
+        intent = intent.value
+    if isinstance(stopped_by, Enum):
+        stopped_by = stopped_by.value
+    return (intent, stopped_by)
+
+
+def _autoscaling_active(policy: Any) -> bool:
+    """Whether ``policy`` moves the count (matching keep_autoscaled_replicas)."""
+    if policy is None:
+        return False
+    if isinstance(policy, dict):
+        return bool(policy.get("enabled")) and not (
+            policy.get("paused") or policy.get("dry_run")
+        )
+    return policy.enabled and not (policy.paused or policy.dry_run)
+
+
+def _autoscaled_role_names(policy: Any) -> set[str]:
+    if policy is None:
+        return set()
+    role_policies = (
+        policy.get("role_policies")
+        if isinstance(policy, dict)
+        else policy.role_policies
+    )
+    return set(role_policies or {})
+
+
+def _role_without_replicas(role: Any) -> Optional[Tuple[str, int, Dict[str, Any]]]:
+    if isinstance(role, RoleSpec):
+        return (role.name, role.replicas, role.model_dump(exclude={"replicas"}))
+    if isinstance(role, dict) and "name" in role and "replicas" in role:
+        rest = {k: v for k, v in role.items() if k != "replicas"}
+        return (role["name"], role["replicas"], rest)
+    return None
+
+
+def _roles_only_autoscaled_positive_replicas(
+    old_roles: Any,
+    new_roles: Any,
+    policy: Any,
+) -> bool:
+    """True iff ``roles`` only changed positive counts of autoscaled PD roles."""
+    if (
+        not _autoscaling_active(policy)
+        or not isinstance(old_roles, list)
+        or not isinstance(new_roles, list)
+        or len(old_roles) != len(new_roles)
+    ):
+        return False
+    scaled = _autoscaled_role_names(policy)
+    if not scaled:
+        return False
+    for old_role, new_role in zip(old_roles, new_roles):
+        old_parts = _role_without_replicas(old_role)
+        new_parts = _role_without_replicas(new_role)
+        if old_parts is None or new_parts is None:
+            return False
+        old_name, old_count, old_rest = old_parts
+        new_name, new_count, new_rest = new_parts
+        if old_name != new_name or old_rest != new_rest:
+            return False
+        if old_count != new_count:
+            if (
+                old_name not in scaled
+                or not isinstance(old_count, int)
+                or not isinstance(new_count, int)
+                or old_count <= 0
+                or new_count <= 0
+            ):
+                return False
+    return True
+
+
 class Model(ModelBase, BaseModelMixin, table=True):
     __tablename__ = 'models'
     __table_args__ = (
@@ -1520,6 +1734,12 @@ class Model(ModelBase, BaseModelMixin, table=True):
         sa_type=pydantic_column_type(PDRevisionState), default=None
     )
 
+    scaling_status: Optional[ScalingStatus] = Field(
+        sa_type=pydantic_column_type(ScalingStatus), default=None
+    )
+    """Who stopped the deployment and what scaling last did to it. Server-owned,
+    and so declared here rather than on `ModelBase`."""
+
     instances: list["ModelInstance"] = Relationship(
         sa_relationship_kwargs={"cascade": "delete", "lazy": "noload"},
         back_populates="model",
@@ -1547,6 +1767,78 @@ class Model(ModelBase, BaseModelMixin, table=True):
             "overlaps": "model,model_route_targets,route_targets,model_route",
         },
     )
+
+    def _should_preserve_updated_at(self, state: InstanceState) -> bool:
+        """Return True iff this flush only mutates fields an edit form cannot undo.
+
+        Preserves ``updated_at`` for pure status columns, ``scaling_status``
+        updates that leave ``run_intent`` and ``stopped_by`` unchanged, and
+        strictly positive (>0 -> >0) replica changes on actively autoscaled
+        deployments (including autoscaled PD role counts kept on save). Any
+        0 <-> >0 transition, ``run_intent``/``stopped_by`` change, metadata
+        change (``categories``, ``meta``, ``backend_version``), or other
+        form-submittable field change advances ``updated_at``.
+        """
+        column_keys = {col.key for col in self.__mapper__.column_attrs}
+        updated_at_key = getattr(self, "__updated_at_name__", "updated_at")
+        changed_any = False
+
+        replicas_hist = state.attrs["replicas"].history
+        new_replicas = state.dict.get("replicas")
+        if replicas_hist.has_changes():
+            old_replicas = replicas_hist.deleted[0] if replicas_hist.deleted else None
+        else:
+            old_replicas = new_replicas
+
+        policy = state.dict.get("autoscaling_policy")
+
+        for key in column_keys:
+            if key == updated_at_key:
+                continue
+            hist = state.attrs[key].history
+            if not hist.has_changes():
+                continue
+            if hist.deleted and hist.added and hist.deleted[0] == hist.added[0]:
+                continue
+            changed_any = True
+
+            if key in _MODEL_STATUS_ONLY_FIELDS:
+                continue
+            if key == "scaling_status":
+                if not hist.deleted or not hist.added:
+                    return False
+                if _scaling_intent_key(hist.deleted[0]) != _scaling_intent_key(
+                    hist.added[0]
+                ):
+                    return False
+                continue
+            if key == "replicas":
+                if (
+                    not _autoscaling_active(policy)
+                    or not isinstance(old_replicas, int)
+                    or not isinstance(new_replicas, int)
+                    or old_replicas <= 0
+                    or new_replicas <= 0
+                ):
+                    return False
+                continue
+            if key == "roles":
+                if (
+                    not hist.deleted
+                    or not hist.added
+                    or not isinstance(old_replicas, int)
+                    or not isinstance(new_replicas, int)
+                    or old_replicas <= 0
+                    or new_replicas <= 0
+                    or not _roles_only_autoscaled_positive_replicas(
+                        hist.deleted[0], hist.added[0], policy
+                    )
+                ):
+                    return False
+                continue
+            return False
+
+        return changed_any
 
 
 class ModelListParams(ListParams):
@@ -1736,6 +2028,10 @@ class ModelPublic(
     )
     pd_revision_status: Optional[PDRevisionStatus] = None
     pd_running_plan: Optional[PDPlanSummary] = None
+    # Filled in by `Plugin.enrich_models`; None without a plugin providing it.
+    scaling_summary: Optional[ScalingSummary] = PydanticField(
+        default=None, json_schema_extra={"readOnly": True}
+    )
 
     @field_validator("categories", mode="before")
     @classmethod
@@ -2174,6 +2470,11 @@ class ModelInstanceStateEnum(str, Enum):
                                   |                  ERROR                                       |(Worker unreachable)
                                   └--------------------┘                                         v
                                     (Restart on Error)                                       UNREACHABLE
+
+    An idle RUNNING instance whose deployment keeps engines may become SLEEPING
+    instead of being stopped, and RUNNING again when it is woken. The Controller
+    decides both; the ServeManager carries them out. A SLEEPING instance whose
+    container fails becomes ERROR and is removed, not restarted.
     """
 
     INITIALIZING = "initializing"
@@ -2185,6 +2486,10 @@ class ModelInstanceStateEnum(str, Enum):
     DOWNLOADING = "downloading"
     ANALYZING = "analyzing"
     UNREACHABLE = "unreachable"
+    SLEEPING = "sleeping"
+    """The container keeps its devices and ports while its engine has given most
+    of the GPU memory back. It serves nothing until it is RUNNING again; see
+    ``ModelInstanceSleepStatus`` for how far along it is."""
 
     def __str__(self):
         return self.value
@@ -2200,6 +2505,15 @@ class ComputedResourceClaim(BaseModel):
     """CPU reserved by a PD Router on its assigned Worker."""
     tensor_split: Optional[List[int]] = Field(default=None)
     vram_utilization: Optional[float] = Field(default=None)
+    gpu_uuids: Optional[Dict[int, str]] = Field(default=None)
+    """The GPUs by index, where the replica must get exactly these. The Worker
+    checks them and their free memory. None leaves it at the indexes."""
+    pool_sleep: Optional[bool] = Field(default=None)
+    """Whether the replica is to be started so that it can sleep when its
+    resource pool gives the GPU to another deployment."""
+    device_pool: Optional[DevicePoolClaim] = Field(default=None)
+    """Set where the operator hands out the GPUs of ``gpu_uuids``. None leaves the
+    replica to make them visible to its container itself."""
 
 
 class ModelInstanceSubordinateWorker(BaseModel):
@@ -2559,6 +2873,8 @@ class ModelInstanceStopReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
     token: UUID
     restart_count: int = PydanticField(ge=0)
+    # Why the replica still holds its GPUs. Without one it is confirmed to be gone.
+    refused: Optional[str] = None
 
 
 class RouterCPURejection(BaseModel):
@@ -2602,6 +2918,11 @@ class DistributedServers(BaseModel):
     # Server releases physical teardown after any traffic drain window.
     stop_requested: bool = PydanticField(
         default=False, json_schema_extra={"readOnly": True}
+    )
+    # The leader's term in which it ended the replica's drain, None when the stop
+    # is part of a teardown somebody asked for.
+    stop_epoch: Optional[int] = PydanticField(
+        default=None, json_schema_extra={"readOnly": True}
     )
     legacy_stop: Optional[ModelInstanceLegacyStop] = PydanticField(
         default=None, json_schema_extra={"readOnly": True}
@@ -2814,6 +3135,12 @@ class ModelInstanceBase(SQLModel, ModelSource):
     The type strips the zone on the way in and puts UTC back on the way out,
     which is why every other timestamp on this table already uses it."""
 
+    sleep_status: Optional[ModelInstanceSleepStatus] = Field(
+        default=None,
+        sa_column=Column(pydantic_column_type(ModelInstanceSleepStatus), nullable=True),
+    )
+    """Server-owned. NULL unless the engine sleeps, is put to sleep or wakes."""
+
     def get_deployment_metadata(
         self,
         worker_id: int,
@@ -2884,6 +3211,8 @@ class ModelInstance(ModelInstanceBase, BaseModelMixin, table=True):
     )
     """Server-owned state of this instance, partitioned by adapter."""
     pd_revision_id: Optional[int] = Field(default=None)
+    boot_id: Optional[str] = Field(default=None, max_length=64)
+    """Identity of the running process, None where nothing has recorded one."""
     model_config_snapshot: Optional[ModelConfigSnapshot] = Field(
         default=None,
         sa_column=Column(pydantic_column_type(ModelConfigSnapshot), nullable=True),

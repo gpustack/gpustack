@@ -301,7 +301,14 @@ class Config(WorkerConfig, BaseSettings):
     allow_origins: Optional[List[str]] = ['*']
     allow_credentials: bool = False
     allow_methods: Optional[List[str]] = ['GET', 'POST']
-    allow_headers: Optional[List[str]] = ['Authorization', 'Content-Type', 'X-API-Key']
+    # The last one is what the UI sends with an edit of a deployment, to not
+    # overwrite one that somebody else saved in between.
+    allow_headers: Optional[List[str]] = [
+        'Authorization',
+        'Content-Type',
+        'X-API-Key',
+        'X-GPUStack-Expected-Updated-At',
+    ]
     external_auth_type: Optional[str] = None  # external auth type
     # Human-readable name of the identity provider behind the active SSO
     # provider (e.g. "Okta"), shown on the login page's SSO button. When

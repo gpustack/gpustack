@@ -193,6 +193,7 @@ replicas: 1
 | `extended_kv_cache` | [`Extended KV Cache`](#extended-kv-cache) |
 | `speculative_config` | `Performance` → 推测解码 |
 | `scaling_schedule` | `Scheduled Scaling` |
+| `autoscaling_policy` | 自动扩缩；在不提供自动扩缩的环境中，导入设置了该字段的文件会被拒绝 |
 | `generic_proxy` | [`Enable Generic Proxy`](#enable-generic-proxy) |
 | `lora_list` | [`LoRA Adapters`](#lora-adapters) |
 | `enable_model_route` | `Enable Model Route`，表单仅在创建部署时提供 |

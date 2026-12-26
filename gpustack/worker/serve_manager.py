@@ -4149,7 +4149,16 @@ class ServeManager(ContainerLogPersister):
                 )
                 return
             if mi.state == ModelInstanceStateEnum.ERROR:
-                self._error_model_instances[mi.id] = mi
+                if mi.sleep_status is None:
+                    self._error_model_instances[mi.id] = mi
+                return
+            if self._launched_here(mi):
+                # A replica still starting is replayed as well; launching it
+                # again would throw away the start already under way.
+                logger.debug(
+                    f"Model instance {mi.name} was started here already. "
+                    "Skipping start."
+                )
                 return
             self._start_model_instance(mi)
             logger.trace(f"CREATED event: started created model instance {mi.name}.")

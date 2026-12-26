@@ -288,7 +288,7 @@ class Scheduler:
                 pending = [
                     instance
                     for instance in instances
-                    if self._should_schedule(instance)
+                    if self._should_schedule(instance, taking_over=taking_over)
                 ]
 
             if pending:
@@ -563,7 +563,7 @@ class Scheduler:
                 # Reschedule while it stays in analyzing state for too long,
                 # maybe the server restarted or a bound evaluation did not commit.
                 instance.state == ModelInstanceStateEnum.ANALYZING
-                and update_delta > timedelta(minutes=3)
+                and (taking_over or update_delta > timedelta(minutes=3))
             )
             or (
                 # Reschedule while it stays in scheduled state for too long,
@@ -1556,8 +1556,15 @@ async def _load_vram_reservations(
     )
 
 
-async def _lock_scheduling_admission(
-    session, model, expected, candidates, instances=None, *, reasons=None
+async def _lock_scheduling_admission(  # noqa: C901
+    session,
+    model,
+    expected,
+    candidates,
+    instances=None,
+    holds=None,
+    *,
+    reasons=None,
 ):
     """Lock Workers before current-reading the complete instance cohort."""
     labels = {row.id: getattr(row, "name", None) or str(row.id) for row in expected}

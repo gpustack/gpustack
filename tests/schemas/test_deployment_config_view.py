@@ -7,7 +7,14 @@ from gpustack.schemas.deployment_document import (
     deployment_entry,
     entry_document_form,
 )
-from gpustack.schemas.models import Model, ModelCreate, RoleSpec, SpeculativeConfig
+from gpustack.schemas.models import (
+    AutoscalingPolicy,
+    Model,
+    ModelCreate,
+    RoleSpec,
+    ScalingSchedule,
+    SpeculativeConfig,
+)
 
 
 def test_view_cleans_typed_fields_without_losing_explicit_values():
@@ -97,3 +104,22 @@ def test_yaml_projections_share_the_configuration_view():
     assert imported["roles"] == expected["roles"]
     assert imported["speculative_config"] == {"enabled": False}
     assert "image_name" not in imported
+
+
+@pytest.mark.parametrize("autoscaled, replicas", [(False, 0), (True, 3)])
+def test_an_export_has_the_count_the_schedule_does_not_own(autoscaled, replicas):
+    model = Model(
+        name="m",
+        source="huggingface",
+        huggingface_repo_id="org/repo",
+        backend="vLLM",
+        replicas=3,
+        autoscaling_policy=AutoscalingPolicy(enabled=autoscaled),
+        scaling_schedule=ScalingSchedule(
+            enabled=True,
+            baseline_replicas=0,
+            rules=[{"start_cron": "0 9 * * *", "duration_seconds": 60, "replicas": 2}],
+        ),
+    )
+    entry = deployment_entry(model, False, None)
+    assert entry.get("replicas") == replicas

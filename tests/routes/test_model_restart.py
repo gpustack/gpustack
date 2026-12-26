@@ -543,6 +543,7 @@ async def test_independent_sglang_restart_rechecks_family_after_stop(
     monkeypatch.setattr(
         controllers, 'model_spec_digest', AsyncMock(return_value=instance.spec_digest)
     )
+    monkeypatch.setattr(controllers, 'matches_model_spec', AsyncMock(return_value=True))
     monkeypatch.setattr(
         InferenceBackend,
         'one_by_fields',

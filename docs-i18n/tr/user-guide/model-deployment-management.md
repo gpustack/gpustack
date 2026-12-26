@@ -193,6 +193,7 @@ Dosyadaki her alan, dağıtım formunda ayarladığınız bir şeydir. Aşağıd
 | `extended_kv_cache` | [`Extended KV Cache`](#extended-kv-cache) |
 | `speculative_config` | `Performance` → spekülatif kod çözme |
 | `scaling_schedule` | `Scheduled Scaling` |
+| `autoscaling_policy` | Otomatik ölçeklendirme; bu özelliğin kullanılamadığı yerlerde bu alanı ayarlayan bir dosyanın içe aktarılması reddedilir |
 | `generic_proxy` | [`Enable Generic Proxy`](#enable-generic-proxy) |
 | `lora_list` | [`LoRA Adapters`](#lora-adapters) |
 | `enable_model_route` | `Enable Model Route`, formun yalnızca dağıtım oluştururken sunduğu |

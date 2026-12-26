@@ -1494,6 +1494,14 @@ async def _resolve_consumer_info_by_id(
     }
 
 
+async def _add_to_daily_rows(session: AsyncSession, usages: List[ModelUsage]):
+    # The databases without a rollup lock still lock the rows. In one order on
+    # every Server, two flushes that touch the same rows wait for each other
+    # instead of deadlocking.
+    for usage in sorted(usages, key=_usage_row_order):
+        await create_or_update_model_usage(session, usage, auto_commit=False)
+
+
 async def store_usage_metrics(
     metrics: List[ModelUsageMetrics],
     detail_metrics: Optional[List[ModelUsageMetrics]] = None,
@@ -1603,6 +1611,7 @@ async def store_usage_metrics(
                     session, api_keys, all_metrics, users
                 )
 
+                usages: List[ModelUsage] = []
                 rollup_dropped = 0
                 for metric in metrics:
                     if not _validate_usage_metric(
@@ -1671,9 +1680,8 @@ async def store_usage_metrics(
                         ),
                         **snapshot,
                     )
-                    await create_or_update_model_usage(
-                        session, model_usage, auto_commit=False
-                    )
+                    usages.append(model_usage)
+                await _add_to_daily_rows(session, usages)
 
                 detail_rows: List[dict] = []
                 detail_dropped = 0
